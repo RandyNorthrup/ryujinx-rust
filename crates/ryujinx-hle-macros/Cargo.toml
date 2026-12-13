@@ -1,0 +1,15 @@
+[package]
+name = "ryujinx-hle-macros"
+description = "Proc macros for HLE service registration and IPC dispatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+syn = { workspace = true }
+quote = { workspace = true }

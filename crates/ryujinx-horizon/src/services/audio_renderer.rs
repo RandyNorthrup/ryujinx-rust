@@ -1,0 +1,754 @@
+//! The `audren:u` audio-renderer service: `IAudioRendererManager` and its
+//! `IAudioRenderer`/`IAudioDevice` sub-objects.
+//!
+//! A guest queries the work-buffer size, opens an `IAudioRenderer` for a
+//! configuration, then drives it with `RequestUpdate` each audio frame (the DSP
+//! graph parsed + folded by [`AudioRenderSystem`]). The actual mixing/decoding
+//! lives in `ryujinx-audio`; this is the IPC surface over it.
+//!
+//! Rendered frames are routed to a hardware device session: on `Start` the
+//! renderer opens an output session on the host driver, and each render tick
+//! interleaves the final mix to PCM16 and queues it for playback. The per-frame
+//! `QuerySystemEvent` hands the guest a real waitable event that is signalled on
+//! every `RequestUpdate`, so a thread blocking on it is woken each frame (there
+//! is no separate periodic timer thread; the event is driven by the update call).
+
+use std::sync::Arc;
+
+use ryujinx_audio::common::{AudioBuffer, SampleFormat};
+use ryujinx_audio::integration::{
+    AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
+};
+use ryujinx_audio::renderer::interleave_pcm16;
+use ryujinx_audio::renderer::parameter::AudioRendererConfiguration;
+use ryujinx_audio::renderer::server::AudioRenderSystem;
+
+/// The output device channel count (the stereo jack the HLE renderer exposes).
+const OUTPUT_CHANNEL_COUNT: usize = 2;
+
+use crate::services::{INVALID_REQUEST, UNKNOWN_COMMAND};
+use crate::sf::event::ServiceEvent;
+use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+mod rc {
+    use crate::services::result;
+    const MODULE: u32 = 153; // Audio.
+    pub const OPERATION_FAILED: u32 = result(MODULE, 2);
+    pub const INVALID_UPDATE_INFO: u32 = result(MODULE, 41);
+}
+
+/// Size in bytes of a `DeviceName` entry.
+const DEVICE_NAME_SIZE: usize = 0x100;
+
+/// Writes a NUL-padded device name into the first receive buffer, if present.
+fn write_device_name(memory: &dyn AudioMemoryManager, ctx: &ServiceContext, name: &str) {
+    if let Some(desc) = ctx.request.recv_buffers.first() {
+        let len = usize::try_from(desc.size)
+            .unwrap_or(0)
+            .min(DEVICE_NAME_SIZE);
+        if len == 0 {
+            return;
+        }
+        let mut buffer = vec![0u8; len];
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(len.saturating_sub(1));
+        buffer[..n].copy_from_slice(&bytes[..n]);
+        memory.write(desc.address, &buffer);
+    }
+}
+
+/// An `IAudioRenderer` instance: wraps an [`AudioRenderSystem`] and drives it
+/// from guest `RequestUpdate` blobs. Mirrors C# `IAudioRenderer`.
+pub struct AudioRenderer {
+    system: AudioRenderSystem,
+    memory: Arc<dyn AudioMemoryManager>,
+    driver: Arc<dyn HardwareDeviceDriver>,
+    /// The output session, opened lazily on the first `Start`.
+    session: Option<Arc<dyn HardwareDeviceSession>>,
+    next_buffer_tag: u64,
+    /// The per-frame event signalled after each `RequestUpdate`; handed to the
+    /// guest (as a real handle) by `QuerySystemEvent`.
+    system_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+    rendering_time_limit: u32,
+}
+
+impl AudioRenderer {
+    /// Command 4/10: `RequestUpdate` -- parse the input blob (a send buffer),
+    /// fold it into the renderer state, write the reply blob (a receive buffer),
+    /// and advance one render frame (routing its output to the device session).
+    fn request_update(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        // The input blob is the first send buffer, resolved from real guest memory
+        // by the CPU<->service bridge (`send_data`) -- like every other buffer-taking
+        // service. `self.memory` is the audio-output backing (the unbound
+        // `NullAudioMemory` placeholder host-side), NOT the IPC buffers, so reading
+        // the blob from it yielded zeros and rejected every update (`InvalidUpdateInfo`).
+        let input = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+        let output_len = ctx
+            .request
+            .out_buffer(0)
+            .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
+        let mut output = vec![0u8; output_len];
+
+        match self.system.update(input, &mut output) {
+            Ok(()) => {
+                self.render_frame();
+                // The frame is ready: wake any thread waiting on the system event.
+                self.system_event.signal();
+                // The reply blob goes back through the bridge into the guest's
+                // receive buffer.
+                ServiceReply {
+                    recv_data: output,
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+            Err(_) => ServiceReply::err(rc::INVALID_UPDATE_INFO),
+        }
+    }
+
+    /// Renders one frame (executing sinks, 5.1->stereo downmix, and upsampling)
+    /// and, if playback is active, queues its interleaved PCM16 output to the
+    /// device session.
+    fn render_frame(&mut self) {
+        let mix = self.system.render_device_output(self.memory.as_ref());
+        self.push_output(&mix);
+    }
+
+    /// Interleaves the final mix's first two buffers to PCM16 and queues them on
+    /// the output session (a no-op until the session is opened on `Start`).
+    fn push_output(&mut self, mix: &[Vec<f32>]) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if mix.is_empty() {
+            return;
+        }
+        let inputs: Vec<&[f32]> = mix
+            .iter()
+            .take(OUTPUT_CHANNEL_COUNT)
+            .map(Vec::as_slice)
+            .collect();
+        let interleaved = interleave_pcm16(&inputs, OUTPUT_CHANNEL_COUNT);
+        let mut data = Vec::with_capacity(interleaved.len() * 2);
+        for sample in interleaved {
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let data_size = u64::try_from(data.len()).unwrap_or(0);
+        self.next_buffer_tag += 1;
+        // `data_pointer` is a non-zero sentinel so the session uses the host-side
+        // `data` directly instead of reading guest memory.
+        let mut buffer = AudioBuffer {
+            buffer_tag: self.next_buffer_tag,
+            data_pointer: 1,
+            data_size,
+            played_timestamp: 0,
+            data,
+        };
+        session.register_buffer(&mut buffer);
+        session.queue_buffer(buffer);
+    }
+
+    /// Command 5: `Start` -- mark the renderer active and open the output session
+    /// on the first start. A driver with no host device fails gracefully (the
+    /// render still advances; there is just no audio output).
+    fn start(&mut self) {
+        self.system.set_active(true);
+        if self.session.is_none() {
+            let channels = u32::try_from(OUTPUT_CHANNEL_COUNT).unwrap_or(2);
+            let output_rate = if matches!(self.system.sample_count(), 40 | 80 | 160) {
+                ryujinx_audio::constants::TARGET_SAMPLE_RATE
+            } else {
+                self.system.sample_rate()
+            };
+            if let Ok(session) = self.driver.open_device_session(
+                Direction::Output,
+                Arc::clone(&self.memory),
+                SampleFormat::PcmInt16,
+                output_rate,
+                channels,
+            ) {
+                session.start();
+                self.session = Some(session);
+            }
+        }
+    }
+
+    /// Command 6: `Stop` -- mark the renderer inactive and stop the session.
+    fn stop(&mut self) {
+        self.system.set_active(false);
+        if let Some(session) = &self.session {
+            session.stop();
+        }
+    }
+}
+
+impl IpcService for AudioRenderer {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetSampleRate.
+            0 => ServiceReply::ok(self.system.sample_rate().to_le_bytes().to_vec()),
+            // GetSampleCount.
+            1 => {
+                let count = u32::try_from(self.system.sample_count()).unwrap_or(0);
+                ServiceReply::ok(count.to_le_bytes().to_vec())
+            }
+            // GetMixBufferCount.
+            2 => {
+                let count = u32::try_from(self.system.mix_buffer_count()).unwrap_or(0);
+                ServiceReply::ok(count.to_le_bytes().to_vec())
+            }
+            // GetState: 0 = Started, 1 = Stopped.
+            3 => {
+                let state = u32::from(!self.system.is_active());
+                ServiceReply::ok(state.to_le_bytes().to_vec())
+            }
+            // RequestUpdate / RequestUpdateAuto.
+            4 | 10 => self.request_update(ctx),
+            // Start.
+            5 => {
+                self.start();
+                ServiceReply::ok(vec![])
+            }
+            // Stop.
+            6 => {
+                self.stop();
+                ServiceReply::ok(vec![])
+            }
+            // QuerySystemEvent -> a copy handle to the per-frame event.
+            7 => {
+                self.pending_events.push(self.system_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // SetRenderingTimeLimit.
+            8 => {
+                if ctx.input.len() >= 4 {
+                    self.rendering_time_limit =
+                        u32::from_le_bytes(ctx.input[0..4].try_into().unwrap_or([0; 4]));
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetRenderingTimeLimit.
+            9 => ServiceReply::ok(self.rendering_time_limit.to_le_bytes().to_vec()),
+            // ExecuteAudioRenderer (manual-execution render tick).
+            11 => {
+                self.render_frame();
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// A minimal `IAudioDevice`: device enumeration + volume/event queries. Mirrors
+/// C# `IAudioDevice` (the common subset).
+pub struct AudioDevice {
+    /// The device-change event handed to the guest by the device-event queries
+    /// (no device changes occur here, so it stays unsignalled).
+    device_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl AudioDevice {
+    /// The single output device this HLE renderer exposes.
+    const ACTIVE_DEVICE_NAME: &'static str = "AudioStereoJackOutput";
+}
+
+impl IpcService for AudioDevice {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        // A small mock memory-less reply set; names go to the recv buffer where
+        // one is provided. We do not have the renderer's memory manager here, so
+        // name writes use the request's receive buffer only when the framework
+        // exposes one (handled by the manager for device queries).
+        match ctx.command_id {
+            // ListAudioDeviceName / *Auto and GetActiveAudioDeviceName / *Auto ->
+            // report one device (names written to the recv buffer is a follow-up).
+            0 | 3 | 6 | 10 => ServiceReply::ok(1u32.to_le_bytes().to_vec()),
+            // SetAudioDeviceOutputVolume / *Auto.
+            1 | 7 => ServiceReply::ok(vec![]),
+            // GetAudioDeviceOutputVolume / *Auto -> 1.0.
+            2 | 8 => ServiceReply::ok(1.0f32.to_le_bytes().to_vec()),
+            // QueryAudioDeviceSystemEvent / input / output event.
+            4 | 11 | 12 => {
+                self.pending_events.push(self.device_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // GetActiveChannelCount -> stereo.
+            5 => ServiceReply::ok(2u32.to_le_bytes().to_vec()),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// The `audren:u` service: `IAudioRendererManager`. Mirrors C#
+/// `IAudioRendererManager`.
+pub struct AudioRendererManager {
+    driver: Arc<dyn HardwareDeviceDriver>,
+    memory: Arc<dyn AudioMemoryManager>,
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl AudioRendererManager {
+    /// Creates the manager over the host audio `driver` (used to open each
+    /// renderer's output session) and the guest-memory accessor the renderers use
+    /// to read voice data and the update blobs.
+    #[must_use]
+    pub fn new(driver: Arc<dyn HardwareDeviceDriver>, memory: Arc<dyn AudioMemoryManager>) -> Self {
+        Self {
+            driver,
+            memory,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Command 0: `OpenAudioRenderer` -- create an `IAudioRenderer` for the
+    /// configuration in the request (the work-buffer handle and process handle
+    /// are accepted but unused, as the HLE renderer keeps its state host-side).
+    fn open_audio_renderer(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        let Some(config) = AudioRendererConfiguration::from_bytes(ctx.input) else {
+            return ServiceReply::err(INVALID_REQUEST);
+        };
+        if !config.is_sample_rate_valid() {
+            return ServiceReply::err(rc::OPERATION_FAILED);
+        }
+        self.pending.push(Box::new(AudioRenderer {
+            system: AudioRenderSystem::new(&config),
+            memory: Arc::clone(&self.memory),
+            driver: Arc::clone(&self.driver),
+            session: None,
+            next_buffer_tag: 0,
+            system_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+            rendering_time_limit: 100,
+        }));
+        ServiceReply::ok(vec![])
+    }
+
+    /// Command 1: `GetWorkBufferSize` -- the buffer size the guest must allocate
+    /// for the configuration.
+    fn get_work_buffer_size(ctx: &ServiceContext) -> ServiceReply {
+        let Some(config) = AudioRendererConfiguration::from_bytes(ctx.input) else {
+            return ServiceReply::err(INVALID_REQUEST);
+        };
+        let size = AudioRenderSystem::work_buffer_size(&config);
+        ServiceReply::ok(size.to_le_bytes().to_vec())
+    }
+
+    /// Command 2/4: `GetAudioDeviceService` -- create an `IAudioDevice`.
+    fn get_audio_device_service(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        write_device_name(self.memory.as_ref(), ctx, AudioDevice::ACTIVE_DEVICE_NAME);
+        self.pending.push(Box::new(AudioDevice {
+            device_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }));
+        ServiceReply::ok(vec![])
+    }
+}
+
+impl IpcService for AudioRendererManager {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 => self.open_audio_renderer(ctx),
+            1 => Self::get_work_buffer_size(ctx),
+            2 | 4 => self.get_audio_device_service(ctx),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AudioRendererManager;
+    use crate::sf::cmif::{self, CmifOutHeader};
+    use crate::sf::hipc::{HipcBufferDescriptor, HipcMessage};
+    use crate::sf::server::{SM_HANDLE, ServerManager, service_name};
+    use parking_lot::Mutex;
+    use ryujinx_audio::backends::DummyHardwareDeviceDriver;
+    use ryujinx_audio::common::{AudioBuffer, SampleFormat};
+    use ryujinx_audio::integration::{
+        AudioError, AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
+        ResetEvent,
+    };
+    use ryujinx_audio::renderer::parameter::{
+        AudioRendererConfiguration, ExecutionMode, MixParameter, RenderingDevice, UpdateDataHeader,
+    };
+    use ryujinx_audio::renderer::server::behaviour::BehaviourInfo;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn dummy_driver() -> Arc<dyn HardwareDeviceDriver> {
+        Arc::new(DummyHardwareDeviceDriver::new())
+    }
+
+    /// A test driver whose sessions accumulate the byte size of every queued
+    /// buffer, so a test can assert that rendered frames reached the device.
+    struct CountingDriver {
+        queued_bytes: Arc<AtomicU64>,
+        event: Arc<ResetEvent>,
+    }
+
+    struct CountingSession {
+        queued_bytes: Arc<AtomicU64>,
+    }
+
+    impl HardwareDeviceDriver for CountingDriver {
+        fn open_device_session(
+            &self,
+            _direction: Direction,
+            _memory_manager: Arc<dyn AudioMemoryManager>,
+            _sample_format: SampleFormat,
+            _sample_rate: u32,
+            _channel_count: u32,
+        ) -> Result<Arc<dyn HardwareDeviceSession>, AudioError> {
+            Ok(Arc::new(CountingSession {
+                queued_bytes: Arc::clone(&self.queued_bytes),
+            }))
+        }
+        fn update_required_event(&self) -> Arc<ResetEvent> {
+            Arc::clone(&self.event)
+        }
+        fn pause_event(&self) -> Arc<ResetEvent> {
+            Arc::clone(&self.event)
+        }
+        fn supports_direction(&self, _direction: Direction) -> bool {
+            true
+        }
+        fn supports_sample_rate(&self, _sample_rate: u32) -> bool {
+            true
+        }
+        fn supports_sample_format(&self, _sample_format: SampleFormat) -> bool {
+            true
+        }
+        fn supports_channel_count(&self, _channel_count: u32) -> bool {
+            true
+        }
+        fn volume(&self) -> f32 {
+            1.0
+        }
+        fn set_volume(&self, _volume: f32) {}
+    }
+
+    impl HardwareDeviceSession for CountingSession {
+        fn register_buffer(&self, _buffer: &mut AudioBuffer) -> bool {
+            true
+        }
+        fn unregister_buffer(&self, _buffer: &AudioBuffer) {}
+        fn queue_buffer(&self, buffer: AudioBuffer) {
+            self.queued_bytes
+                .fetch_add(buffer.data_size, Ordering::AcqRel);
+        }
+        fn was_buffer_fully_consumed(&self, _buffer: &AudioBuffer) -> bool {
+            true
+        }
+        fn set_volume(&self, _volume: f32) {}
+        fn get_volume(&self) -> f32 {
+            1.0
+        }
+        fn get_played_sample_count(&self) -> u64 {
+            0
+        }
+        fn start(&self) {}
+        fn stop(&self) {}
+        fn prepare_to_close(&self) {}
+    }
+
+    struct FlatMemory(Mutex<Vec<u8>>);
+    impl AudioMemoryManager for FlatMemory {
+        fn read(&self, address: u64, data: &mut [u8]) {
+            let start = usize::try_from(address).unwrap();
+            data.copy_from_slice(&self.0.lock()[start..start + data.len()]);
+        }
+        fn write(&self, address: u64, data: &[u8]) {
+            let start = usize::try_from(address).unwrap();
+            self.0.lock()[start..start + data.len()].copy_from_slice(data);
+        }
+    }
+
+    fn config() -> AudioRendererConfiguration {
+        AudioRendererConfiguration {
+            sample_rate: 48000,
+            sample_count: 240,
+            mix_buffer_count: 2,
+            sub_mix_buffer_count: 0,
+            voice_count: 0,
+            sink_count: 0,
+            effect_count: 0,
+            performance_metric_frames_count: 0,
+            voice_drop_enabled: false,
+            rendering_device: RenderingDevice::Dsp,
+            execution_mode: ExecutionMode::Auto,
+            splitter_count: 0,
+            splitter_destination_count: 0,
+            external_context_size: 0,
+            revision: BehaviourInfo::revision_magic(15),
+        }
+    }
+
+    /// A minimal `RequestUpdate` input blob for the empty (0-voice/effect/sink,
+    /// 1-mix) config: header + behaviour + one mix (with REV7+ dirty header) + performance.
+    fn update_blob(revision: i32) -> Vec<u8> {
+        let mut info = BehaviourInfo::new();
+        info.set_user_revision(revision);
+        let dirty_mix = info.is_mix_in_parameter_dirty_only_update_supported();
+
+        let mut header = UpdateDataHeader::new(revision);
+        header.behaviour_size = 16;
+        header.mixes_size = u32::try_from(if dirty_mix {
+            32 + MixParameter::SIZE
+        } else {
+            MixParameter::SIZE
+        })
+        .unwrap();
+        header.performance_buffer_size = 16;
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&header.to_bytes());
+        let mut behaviour = [0u8; 16];
+        behaviour[0..4].copy_from_slice(&revision.to_le_bytes());
+        blob.extend_from_slice(&behaviour);
+        if dirty_mix {
+            let mut dirty_hdr = [0u8; 32];
+            dirty_hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+            blob.extend_from_slice(&dirty_hdr);
+        }
+        blob.extend_from_slice(&MixParameter::default().to_bytes());
+        blob.extend_from_slice(&[0u8; 16]);
+        let total = u32::try_from(blob.len()).unwrap();
+        blob[60..64].copy_from_slice(&total.to_le_bytes());
+        blob
+    }
+
+    fn req(command_id: u32, args: &[u8]) -> Vec<u8> {
+        HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command_id, args),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    fn buf(address: u64, size: u64) -> HipcBufferDescriptor {
+        HipcBufferDescriptor {
+            address,
+            size,
+            mode: 0,
+        }
+    }
+
+    fn out_result(reply: &[u8]) -> u32 {
+        CmifOutHeader::parse(&HipcMessage::parse(reply).unwrap().raw_data)
+            .unwrap()
+            .result
+    }
+
+    fn out_u32(reply: &[u8]) -> u32 {
+        u32::from_le_bytes(
+            HipcMessage::parse(reply).unwrap().raw_data[16..20]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// E2E: a guest opens `audren:u`, sizes the work buffer, opens a renderer,
+    /// queries it, runs a `RequestUpdate`, and starts/stops -- all over the full
+    /// sm -> service -> sub-object IPC path.
+    #[test]
+    fn guest_drives_audio_renderer_over_ipc() {
+        let memory: Arc<dyn AudioMemoryManager> =
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x10_000])));
+        let mut server = ServerManager::new();
+        server.register_service(
+            "audren:u",
+            Box::new(AudioRendererManager::new(
+                dummy_driver(),
+                Arc::clone(&memory),
+            )),
+        );
+
+        // 1) Obtain audren:u.
+        let get = req(1, &service_name("audren:u").to_le_bytes());
+        let audren = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        // 2) GetWorkBufferSize(config) -> non-zero, page-aligned.
+        let reply = server
+            .process(audren, &req(1, &config().to_bytes()))
+            .unwrap();
+        assert_eq!(out_result(&reply), 0);
+        let size = u64::from_le_bytes(
+            HipcMessage::parse(&reply).unwrap().raw_data[16..24]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(size > 0 && size % 0x1000 == 0);
+
+        // 3) OpenAudioRenderer(config) -> IAudioRenderer handle.
+        let reply = server
+            .process(audren, &req(0, &config().to_bytes()))
+            .unwrap();
+        assert_eq!(out_result(&reply), 0);
+        let renderer = HipcMessage::parse(&reply).unwrap().move_handles[0];
+        assert_ne!(renderer, audren);
+
+        // 4) Getters.
+        assert_eq!(
+            out_u32(&server.process(renderer, &req(0, &[])).unwrap()),
+            48_000
+        );
+        assert_eq!(
+            out_u32(&server.process(renderer, &req(1, &[])).unwrap()),
+            240
+        );
+        assert_eq!(out_u32(&server.process(renderer, &req(2, &[])).unwrap()), 2);
+
+        // 5) Start -> State == 0 (Started).
+        assert_eq!(
+            out_result(&server.process(renderer, &req(5, &[])).unwrap()),
+            0
+        );
+        assert_eq!(out_u32(&server.process(renderer, &req(3, &[])).unwrap()), 0);
+
+        // 6) RequestUpdate: the input blob arrives as a send buffer (the bridge
+        //    resolves it into `send_data`); the reply blob comes back in recv_data.
+        let blob = update_blob(BehaviourInfo::revision_magic(15));
+        let update = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(4, &[]),
+            recv_buffers: vec![buf(0x4000, 0x2000)],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let reply = server
+            .process_with_send_buffers(renderer, &update, vec![blob], None)
+            .unwrap();
+        assert_eq!(out_result(&reply.reply), 0);
+        // The reply blob's header was written (revision echoed at offset 0).
+        assert_eq!(
+            i32::from_le_bytes(reply.recv_data[0..4].try_into().unwrap()),
+            BehaviourInfo::revision_magic(15)
+        );
+
+        // 7) QuerySystemEvent -> a copy handle.
+        let reply = server.process(renderer, &req(7, &[])).unwrap();
+        assert_eq!(HipcMessage::parse(&reply).unwrap().copy_handles.len(), 1);
+
+        // 8) Stop -> State == 1 (Stopped).
+        assert_eq!(
+            out_result(&server.process(renderer, &req(6, &[])).unwrap()),
+            0
+        );
+        assert_eq!(out_u32(&server.process(renderer, &req(3, &[])).unwrap()), 1);
+    }
+
+    /// After `Start`, a `RequestUpdate` routes its rendered frame to the device
+    /// session; before `Start` (no session) nothing is queued.
+    #[test]
+    fn started_renderer_routes_frames_to_the_device_session() {
+        let memory: Arc<dyn AudioMemoryManager> =
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x10_000])));
+        let queued = Arc::new(AtomicU64::new(0));
+        let driver: Arc<dyn HardwareDeviceDriver> = Arc::new(CountingDriver {
+            queued_bytes: Arc::clone(&queued),
+            event: Arc::new(ResetEvent::new(false)),
+        });
+        let mut server = ServerManager::new();
+        server.register_service(
+            "audren:u",
+            Box::new(AudioRendererManager::new(driver, Arc::clone(&memory))),
+        );
+
+        let get = req(1, &service_name("audren:u").to_le_bytes());
+        let audren = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        let reply = server
+            .process(audren, &req(0, &config().to_bytes()))
+            .unwrap();
+        let renderer = HipcMessage::parse(&reply).unwrap().move_handles[0];
+
+        let blob = update_blob(BehaviourInfo::revision_magic(15));
+        let update = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(4, &[]),
+            recv_buffers: vec![buf(0x4000, 0x2000)],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let run_update = |server: &mut ServerManager, blob: Vec<u8>| {
+            out_result(
+                &server
+                    .process_with_send_buffers(renderer, &update, vec![blob], None)
+                    .unwrap()
+                    .reply,
+            )
+        };
+
+        // Before Start there is no session, so nothing is routed.
+        assert_eq!(run_update(&mut server, blob.clone()), 0);
+        assert_eq!(queued.load(Ordering::Acquire), 0);
+
+        // Start opens the session; the next RequestUpdate routes one stereo frame
+        // of sample_count(240) * 2 channels * 2 bytes = 960 bytes.
+        assert_eq!(
+            out_result(&server.process(renderer, &req(5, &[])).unwrap()),
+            0
+        );
+        assert_eq!(run_update(&mut server, blob), 0);
+        assert_eq!(queued.load(Ordering::Acquire), 960);
+    }
+
+    #[test]
+    fn open_renderer_rejects_bad_sample_rate() {
+        let memory: Arc<dyn AudioMemoryManager> =
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x100])));
+        let mut server = ServerManager::new();
+        server.register_service(
+            "audren:u",
+            Box::new(AudioRendererManager::new(dummy_driver(), memory)),
+        );
+        let get = req(1, &service_name("audren:u").to_le_bytes());
+        let audren = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        let mut bad = config();
+        bad.sample_rate = 44_100;
+        let reply = server.process(audren, &req(0, &bad.to_bytes())).unwrap();
+        assert_ne!(out_result(&reply), 0);
+        assert!(HipcMessage::parse(&reply).unwrap().move_handles.is_empty());
+    }
+
+    /// `GetAudioDeviceService` returns an `IAudioDevice` that answers queries.
+    #[test]
+    fn audio_device_service_answers_queries() {
+        let memory: Arc<dyn AudioMemoryManager> =
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x1000])));
+        let mut server = ServerManager::new();
+        server.register_service(
+            "audren:u",
+            Box::new(AudioRendererManager::new(dummy_driver(), memory)),
+        );
+        let get = req(1, &service_name("audren:u").to_le_bytes());
+        let audren = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        let reply = server.process(audren, &req(2, &[])).unwrap();
+        let device = HipcMessage::parse(&reply).unwrap().move_handles[0];
+        // GetActiveChannelCount -> 2.
+        assert_eq!(out_u32(&server.process(device, &req(5, &[])).unwrap()), 2);
+    }
+}

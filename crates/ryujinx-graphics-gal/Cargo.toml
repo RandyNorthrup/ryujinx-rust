@@ -1,0 +1,16 @@
+[package]
+name = "ryujinx-graphics-gal"
+description = "Graphics Abstraction Layer -- traits, enums, and interfaces for Ryujinx rendering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+thiserror = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+
+[dev-dependencies]
+mockall = { workspace = true }

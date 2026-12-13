@@ -1,0 +1,471 @@
+//! Native context: the raw CPU state block that JIT-compiled code reads and writes.
+//!
+//! This is a `#[repr(C)]` struct allocated on the heap, whose address is
+//! passed directly to guest functions.  Field offsets are stable and match
+//! the C# `NativeCtxStorage` layout.
+
+use std::mem::offset_of;
+
+use super::fp_state::FpState;
+use super::fpsr::Fpsr;
+use super::pstate::PState;
+use super::register_consts::RegisterConsts;
+use super::v128::V128;
+use crate::intermediate_repr::{Register, RegisterType};
+
+/// Raw, `repr(C)` storage that lives on the heap.
+///
+/// The JIT code accesses fields at known byte-offsets from the base pointer.
+#[repr(C)]
+struct NativeCtxStorage {
+    x: [u64; RegisterConsts::INT_REGS_COUNT as usize],
+    v: [u64; (RegisterConsts::VEC_REGS_COUNT as usize) * 2],
+    flags: [u32; RegisterConsts::FLAGS_COUNT as usize],
+    fp_flags: [u32; RegisterConsts::FP_FLAGS_COUNT as usize],
+    tpidr_el0: i64,
+    tpidr_ro_el0: i64,
+    counter: i32,
+    _pad0: i32,
+    dispatch_address: u64,
+    exclusive_address: u64,
+    exclusive_value_low: u64,
+    exclusive_value_high: u64,
+    running: i32,
+    _pad1: i32,
+    tpidr2_el0: i64,
+    call_depth: i32,
+    _pad2: i32,
+    debug_precise_pc: u64,
+    /// Host base of the guest address space: a guest virtual address `va` maps
+    /// to host address `memory_base + va` (so `memory_base == 0` is an identity
+    /// mapping). Set by the runtime before executing guest code.
+    memory_base: u64,
+    /// Anchor host function pointer (`check_synchronization`) used by JIT code
+    /// to compute ASLR-independent host helper targets (`host_fn_base + delta`),
+    /// making compiled machine code 100% position-independent for native PPTC.
+    host_fn_base: u64,
+}
+
+/// Manages the native CPU context memory.
+///
+/// The storage is heap-allocated via `Box` and its address is passed
+/// to JIT-compiled guest code.
+pub struct NativeContext {
+    storage: Box<NativeCtxStorage>,
+}
+
+impl NativeContext {
+    /// Initial value of the synchronization counter: how many synchronization
+    /// points (loop back-edges / supervisor calls) JIT'd code passes between
+    /// `check_synchronization` host calls. C# `ExecutionContext.MinCountForCheck`
+    /// (`ARMeilleure/State/ExecutionContext.cs:8`).
+    pub const MIN_COUNT_FOR_CHECK: i32 = 4000;
+
+    /// Allocate a new zero-initialized native context.
+    #[must_use]
+    pub fn new() -> Self {
+        // SAFETY: NativeCtxStorage is repr(C) with all-integer types; zero is valid.
+        let mut storage: Box<NativeCtxStorage> = unsafe {
+            let layout = std::alloc::Layout::new::<NativeCtxStorage>();
+            let ptr = std::alloc::alloc_zeroed(layout);
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            // The allocation uses `Layout::new::<NativeCtxStorage>()`, so `ptr`
+            // is correctly aligned for `NativeCtxStorage`.
+            #[allow(clippy::cast_ptr_alignment)]
+            Box::from_raw(ptr.cast::<NativeCtxStorage>())
+        };
+        storage.exclusive_address = u64::MAX;
+        // A fresh context is runnable with a full synchronization budget --
+        // C# sets both in the `ExecutionContext` constructor
+        // (`Running = true; _nativeContext.SetCounter(MinCountForCheck);`,
+        // `ExecutionContext.cs:120-122`); this port folds that into the context
+        // itself, since the executors here drive the `NativeContext` directly.
+        storage.running = 1;
+        storage.counter = Self::MIN_COUNT_FOR_CHECK;
+        storage.host_fn_base = crate::instructions::native_interface::host_fn_anchor();
+        Self { storage }
+    }
+
+    /// Stop this context's guest execution: JIT'd code returns to the
+    /// dispatcher at its next synchronization point (the zeroed counter makes
+    /// that point consult [`get_running`](Self::get_running) immediately).
+    /// C# `ExecutionContext.StopRunning` (`ExecutionContext.cs:195-200`).
+    pub fn stop_running(&self) {
+        self.set_running(false);
+        self.set_counter(0);
+    }
+
+    /// Raw pointer to the start of the native context storage.
+    ///
+    /// This pointer is passed to JIT-compiled guest functions.
+    #[must_use]
+    pub fn base_ptr(&self) -> *mut u8 {
+        (&raw const *self.storage).cast_mut().cast::<u8>()
+    }
+
+    /// Get the current PC value (debug or dispatch address).
+    #[must_use]
+    pub fn get_pc(&self, enable_debugging: bool) -> u64 {
+        if enable_debugging {
+            self.storage().debug_precise_pc
+        } else {
+            self.storage().dispatch_address
+        }
+    }
+
+    /// Read an integer register.
+    ///
+    /// # Panics
+    /// Panics if `index >= INT_REGS_COUNT`.
+    #[must_use]
+    pub fn get_x(&self, index: usize) -> u64 {
+        assert!(index < RegisterConsts::INT_REGS_COUNT as usize);
+        self.storage().x[index]
+    }
+
+    /// Write an integer register.
+    ///
+    /// # Panics
+    /// Panics if `index >= INT_REGS_COUNT`.
+    pub fn set_x(&self, index: usize, value: u64) {
+        assert!(index < RegisterConsts::INT_REGS_COUNT as usize);
+        self.storage_mut().x[index] = value;
+    }
+
+    /// Read a vector register as `V128`.
+    ///
+    /// # Panics
+    /// Panics if `index >= VEC_REGS_COUNT`.
+    #[must_use]
+    pub fn get_v(&self, index: usize) -> V128 {
+        assert!(index < RegisterConsts::VEC_REGS_COUNT as usize);
+        let s = self.storage();
+        V128::from_u64(s.v[index * 2], s.v[index * 2 + 1])
+    }
+
+    /// Write a vector register.
+    ///
+    /// # Panics
+    /// Panics if `index >= VEC_REGS_COUNT`.
+    pub fn set_v(&self, index: usize, value: V128) {
+        assert!(index < RegisterConsts::VEC_REGS_COUNT as usize);
+        let s = self.storage_mut();
+        s.v[index * 2] = value.get_u64_e0();
+        s.v[index * 2 + 1] = value.get_u64_e1();
+    }
+
+    /// Read a processor state flag.
+    #[must_use]
+    pub fn get_pstate_flag(&self, flag: PState) -> bool {
+        let idx = flag as usize;
+        assert!(idx < RegisterConsts::FLAGS_COUNT as usize);
+        self.storage().flags[idx] != 0
+    }
+
+    /// Write a processor state flag.
+    pub fn set_pstate_flag(&self, flag: PState, value: bool) {
+        let idx = flag as usize;
+        assert!(idx < RegisterConsts::FLAGS_COUNT as usize);
+        self.storage_mut().flags[idx] = u32::from(value);
+    }
+
+    /// Read the composite PSTATE value (one bit per flag).
+    #[must_use]
+    pub fn get_pstate(&self) -> u32 {
+        let s = self.storage();
+        let mut value = 0u32;
+        for flag in 0..RegisterConsts::FLAGS_COUNT as usize {
+            if s.flags[flag] != 0 {
+                value |= 1u32 << flag;
+            }
+        }
+        value
+    }
+
+    /// Write the composite PSTATE value (one bit per flag).
+    pub fn set_pstate(&self, value: u32) {
+        let s = self.storage_mut();
+        for flag in 0..RegisterConsts::FLAGS_COUNT as usize {
+            let bit = 1u32 << flag;
+            s.flags[flag] = u32::from(value & bit == bit);
+        }
+    }
+
+    /// Read a floating-point state flag.
+    #[must_use]
+    pub fn get_fp_state_flag(&self, flag: FpState) -> bool {
+        let idx = flag as usize;
+        assert!(idx < RegisterConsts::FP_FLAGS_COUNT as usize);
+        self.storage().fp_flags[idx] != 0
+    }
+
+    /// Write a floating-point state flag.
+    pub fn set_fp_state_flag(&self, flag: FpState, value: bool) {
+        let idx = flag as usize;
+        assert!(idx < RegisterConsts::FP_FLAGS_COUNT as usize);
+        self.storage_mut().fp_flags[idx] = u32::from(value);
+    }
+
+    /// Read the composite FP state value (masked).
+    #[must_use]
+    pub fn get_fp_state(&self, mask: u32) -> u32 {
+        let s = self.storage();
+        let mut value = 0u32;
+        for flag in 0..RegisterConsts::FP_FLAGS_COUNT as usize {
+            let bit = 1u32 << flag;
+            if (mask & bit) == bit && s.fp_flags[flag] != 0 {
+                value |= bit;
+            }
+        }
+        value
+    }
+
+    /// Write the composite FP state value (masked).
+    pub fn set_fp_state(&self, value: u32, mask: u32) {
+        let s = self.storage_mut();
+        for flag in 0..RegisterConsts::FP_FLAGS_COUNT as usize {
+            let bit = 1u32 << flag;
+            if (mask & bit) == bit {
+                s.fp_flags[flag] = u32::from(value & bit == bit);
+            }
+        }
+    }
+
+    /// Sticky-OR cumulative FPSR exception bits into the guest FPSR storage,
+    /// given the raw context base pointer the JIT passes as argument 0.
+    ///
+    /// The `SoftFloat` helper thunks evaluate in a throwaway [`ExecutionContext`]
+    /// and accumulate the exception flags they raise (`IOC`/`DZC`/`OFC`/`UFC`/
+    /// `IXC`/`IDC`) into its `fpsr`; this propagates those into the live guest
+    /// FPSR so a subsequent `MRS Xt, FPSR` observes them. Bits are only *set*
+    /// (never cleared) -- cumulative flags persist until the guest clears them
+    /// with `MSR FPSR`. Mirrors C# `SoftFloat`'s `context.Fpsr |= ...`.
+    ///
+    /// [`ExecutionContext`]: super::ExecutionContext
+    ///
+    /// # Safety
+    ///
+    /// `ctx_ptr` must be the live `NativeContext` base pointer for the executing
+    /// guest function (JIT argument 0), valid for writes for the duration of the
+    /// call. Each `fp_flags` slot is a `u32`, and the storage is allocated with
+    /// `NativeCtxStorage` alignment, so the computed slot address is well-aligned.
+    pub unsafe fn accumulate_fpsr_exceptions(ctx_ptr: *mut u8, fpsr_bits: u32) {
+        let bits = fpsr_bits & Fpsr::MASK.bits();
+        if bits == 0 {
+            return;
+        }
+        let flags_offset = offset_of!(NativeCtxStorage, fp_flags);
+        // Each set flag is written as the native-endian bytes of `1u32` directly
+        // through the `u8` context pointer -- no `u8`->`u32` pointer cast, so the
+        // store needs no alignment assumption (the JIT reads the same slot with a
+        // native `u32` load; the slot's address is in fact `u32`-aligned).
+        let one = 1u32.to_ne_bytes();
+        for bit in 0..RegisterConsts::FP_FLAGS_COUNT as usize {
+            if bits & (1u32 << bit) != 0 {
+                let byte_off = flags_offset + bit * size_of::<u32>();
+                // SAFETY: `bit < FP_FLAGS_COUNT`, so `[byte_off, byte_off + 4)`
+                // lies within the `fp_flags` array of the context storage.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(one.as_ptr(), ctx_ptr.add(byte_off), one.len());
+                }
+            }
+        }
+    }
+
+    /// Read `TPIDR_EL0`.
+    #[must_use]
+    pub fn get_tpidr_el0(&self) -> i64 {
+        self.storage().tpidr_el0
+    }
+
+    /// Write `TPIDR_EL0`.
+    pub fn set_tpidr_el0(&self, value: i64) {
+        self.storage_mut().tpidr_el0 = value;
+    }
+
+    /// Read `TPIDRRO_EL0`.
+    #[must_use]
+    pub fn get_tpidr_ro_el0(&self) -> i64 {
+        self.storage().tpidr_ro_el0
+    }
+
+    /// Write `TPIDRRO_EL0`.
+    pub fn set_tpidr_ro_el0(&self, value: i64) {
+        self.storage_mut().tpidr_ro_el0 = value;
+    }
+
+    /// Read `TPIDR2_EL0`.
+    #[must_use]
+    pub fn get_tpidr2_el0(&self) -> i64 {
+        self.storage().tpidr2_el0
+    }
+
+    /// Write `TPIDR2_EL0`.
+    pub fn set_tpidr2_el0(&self, value: i64) {
+        self.storage_mut().tpidr2_el0 = value;
+    }
+
+    /// Read the counter.
+    #[must_use]
+    pub fn get_counter(&self) -> i32 {
+        self.storage().counter
+    }
+
+    /// Write the counter.
+    pub fn set_counter(&self, value: i32) {
+        self.storage_mut().counter = value;
+    }
+
+    /// Read the running flag.
+    #[must_use]
+    pub fn get_running(&self) -> bool {
+        self.storage().running != 0
+    }
+
+    /// Write the running flag.
+    pub fn set_running(&self, value: bool) {
+        self.storage_mut().running = i32::from(value);
+    }
+
+    /// Reset the call depth to zero.
+    pub fn reset_call_depth(&self) {
+        self.storage_mut().call_depth = 0;
+    }
+
+    /// Compute the byte offset of a register from the context base pointer.
+    ///
+    /// This is used by the JIT to emit loads/stores at the correct offsets.
+    #[must_use]
+    pub fn get_register_offset(reg: Register) -> usize {
+        // SAFETY: we compute offsets from a dummy value; no actual memory access.
+        match reg.reg_type() {
+            RegisterType::Integer => {
+                assert!((reg.index() as usize) < RegisterConsts::INT_REGS_COUNT as usize);
+                offset_of!(NativeCtxStorage, x) + (reg.index() as usize) * size_of::<u64>()
+            }
+            RegisterType::Vector => {
+                assert!((reg.index() as usize) < RegisterConsts::VEC_REGS_COUNT as usize);
+                offset_of!(NativeCtxStorage, v) + (reg.index() as usize) * 2 * size_of::<u64>()
+            }
+            RegisterType::Flag => {
+                assert!((reg.index() as usize) < RegisterConsts::FLAGS_COUNT as usize);
+                offset_of!(NativeCtxStorage, flags) + (reg.index() as usize) * size_of::<u32>()
+            }
+            RegisterType::FpFlag => {
+                assert!((reg.index() as usize) < RegisterConsts::FP_FLAGS_COUNT as usize);
+                offset_of!(NativeCtxStorage, fp_flags) + (reg.index() as usize) * size_of::<u32>()
+            }
+        }
+    }
+
+    /// Byte offset of `TPIDR_EL0` from context base.
+    #[must_use]
+    pub const fn tpidr_el0_offset() -> usize {
+        offset_of!(NativeCtxStorage, tpidr_el0)
+    }
+
+    /// Byte offset of `TPIDRRO_EL0` from context base.
+    #[must_use]
+    pub const fn tpidr_ro_el0_offset() -> usize {
+        offset_of!(NativeCtxStorage, tpidr_ro_el0)
+    }
+
+    /// Byte offset of `TPIDR2_EL0` from context base.
+    #[must_use]
+    pub const fn tpidr2_el0_offset() -> usize {
+        offset_of!(NativeCtxStorage, tpidr2_el0)
+    }
+
+    /// Byte offset of the counter from context base.
+    #[must_use]
+    pub const fn counter_offset() -> usize {
+        offset_of!(NativeCtxStorage, counter)
+    }
+
+    /// Byte offset of the guest-address-space `memory_base` from context base.
+    /// JIT-generated memory accesses load this and add it to the guest address.
+    #[must_use]
+    pub const fn memory_base_offset() -> usize {
+        offset_of!(NativeCtxStorage, memory_base)
+    }
+
+    /// Byte offset of the host helper anchor (`host_fn_base`) from context base.
+    #[must_use]
+    pub const fn host_fn_base_offset() -> usize {
+        offset_of!(NativeCtxStorage, host_fn_base)
+    }
+
+    /// The host base of the guest address space.
+    #[must_use]
+    pub fn memory_base(&self) -> u64 {
+        self.storage().memory_base
+    }
+
+    /// Set the host base of the guest address space: a guest virtual address
+    /// `va` will be accessed at host address `memory_base + va`.
+    pub fn set_memory_base(&self, base: u64) {
+        self.storage_mut().memory_base = base;
+    }
+
+    /// Byte offset of the dispatch address from context base.
+    #[must_use]
+    pub const fn dispatch_address_offset() -> usize {
+        offset_of!(NativeCtxStorage, dispatch_address)
+    }
+
+    /// Byte offset of the exclusive address from context base.
+    #[must_use]
+    pub const fn exclusive_address_offset() -> usize {
+        offset_of!(NativeCtxStorage, exclusive_address)
+    }
+
+    /// Byte offset of the exclusive value (low 64 bits) from context base.
+    #[must_use]
+    pub const fn exclusive_value_offset() -> usize {
+        offset_of!(NativeCtxStorage, exclusive_value_low)
+    }
+
+    /// Byte offset of the running flag from context base.
+    #[must_use]
+    pub const fn running_offset() -> usize {
+        offset_of!(NativeCtxStorage, running)
+    }
+
+    /// Byte offset of the debug precise PC from context base.
+    #[must_use]
+    pub const fn debug_precise_pc_offset() -> usize {
+        offset_of!(NativeCtxStorage, debug_precise_pc)
+    }
+
+    /// Byte offset of the call depth from context base.
+    #[must_use]
+    pub const fn call_depth_offset() -> usize {
+        offset_of!(NativeCtxStorage, call_depth)
+    }
+
+    /// Get a reference to the storage.
+    fn storage(&self) -> &NativeCtxStorage {
+        &self.storage
+    }
+
+    /// Get a mutable reference to the storage.
+    ///
+    /// We use `&self` (not `&mut self`) to match the C# API where getters/setters
+    /// are called on a shared reference. Interior mutability is safe because the
+    /// native context is only accessed by the owning thread (JIT code + host
+    /// helpers on the same execution thread).
+    #[allow(clippy::mut_from_ref)]
+    fn storage_mut(&self) -> &mut NativeCtxStorage {
+        // SAFETY: The caller ensures single-thread access. The Box pointer
+        // is valid for the lifetime of self.
+        unsafe { &mut *(&raw const *self.storage).cast_mut() }
+    }
+}
+
+impl Default for NativeContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}

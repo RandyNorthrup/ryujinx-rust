@@ -1,0 +1,1071 @@
+//! Texture pass.
+//!
+//! Rewrites texture operations to insert scale factors for
+//! resolution-independent rendering, normalise coordinates,
+//! add gather bias, emulate non-constant offsets, and normalise
+//! SNORM format reads.
+
+use crate::enums::{SamplerType, ShaderStage, TextureFormat};
+use crate::gpu_accessor::GpuAccessor;
+use crate::ir::{
+    BasicBlock, Instruction, IrNode, Operand, OperandType, Operation, TextureFlags,
+    TextureOperation,
+};
+use crate::translation::emitter_context;
+use crate::translation::feature_flags::FeatureFlags;
+use crate::translation::helper_function_manager::HelperFunctionManager;
+use crate::translation::helper_function_name::HelperFunctionName;
+use crate::translation::resource_manager::ResourceManager;
+use crate::translation::target::TargetLanguage;
+
+/// Returns `true` if this pass should run (always `true` in C#).
+#[must_use]
+pub const fn is_enabled(
+    _gpu_accessor: &dyn GpuAccessor,
+    _stage: ShaderStage,
+    _target_language: TargetLanguage,
+    _used_features: FeatureFlags,
+) -> bool {
+    true
+}
+
+/// Runs the texture pass over a single block.
+///
+/// # Panics
+///
+/// Panics if a texture operation node is not actually a `TextureOp` variant.
+pub fn run_pass(
+    hfm: &mut HelperFunctionManager,
+    resource_manager: &mut ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    block: &mut BasicBlock,
+    stage: ShaderStage,
+) {
+    let mut i = 0;
+    while i < block.operations.len() {
+        if block.operations[i].as_texture_op().is_none() {
+            i += 1;
+            continue;
+        }
+
+        i = insert_texel_fetch_scale(hfm, resource_manager, block, stage, i);
+        i = insert_texture_size_unscale(hfm, resource_manager, block, stage, i);
+
+        let inst = block.operations[i].as_texture_op().unwrap().op.inst;
+
+        if inst == Instruction::TEXTURE_SAMPLE {
+            i = insert_coord_normalization(hfm, resource_manager, gpu_accessor, block, stage, i);
+            i = insert_coord_gather_bias(resource_manager, gpu_accessor, block, i);
+            i = insert_const_offsets(resource_manager, gpu_accessor, block, stage, i);
+
+            let tex_op = block.operations[i].as_texture_op().unwrap();
+            if tex_op.sampler_type == SamplerType::TEXTURE_BUFFER
+                && !gpu_accessor.query_host_supports_snorm_buffer_texture_format()
+            {
+                i = insert_snorm_normalization(resource_manager, gpu_accessor, block, i);
+            }
+        }
+
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// InsertTexelFetchScale
+// ---------------------------------------------------------------------------
+
+/// Inserts calls to the texel-fetch scale helper for integer-coordinate
+/// texture samples and image loads. Returns the (possibly shifted) current
+/// index.
+fn insert_texel_fetch_scale(
+    hfm: &mut HelperFunctionManager,
+    resource_manager: &ResourceManager,
+    block: &mut BasicBlock,
+    stage: ShaderStage,
+    idx: usize,
+) -> usize {
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
+    let int_coords = tex_op.flags.contains(TextureFlags::INT_COORDS);
+    let is_image = is_image_instruction_with_scale(tex_op.op.inst);
+    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, is_image);
+    let sampler_type = tex_op.sampler_type;
+    let binding = tex_op.binding;
+    let inst = tex_op.op.inst;
+
+    if (is_image || (inst == Instruction::TEXTURE_SAMPLE && int_coords))
+        && !is_bindless
+        && !is_indexed
+        && stage.supports_render_scale()
+        && type_supports_scale(sampler_type)
+    {
+        let function_id = hfm.get_or_create_function_id(HelperFunctionName::TexelFetchScale);
+        let sampler_index = if is_image {
+            let tex_desc_len = resource_manager.get_texture_descriptors(false).len();
+            #[allow(clippy::cast_sign_loss)]
+            let img_idx = resource_manager.find_image_descriptor_index(binding) as usize;
+            tex_desc_len + img_idx
+        } else {
+            #[allow(clippy::cast_sign_loss)]
+            {
+                resource_manager.find_texture_descriptor_index(binding) as usize
+            }
+        };
+
+        let coords_count = sampler_type.dimensions() as usize;
+        let coords_index = usize::from(is_bindless);
+        let mut cur = idx;
+
+        for index in 0..coords_count {
+            let scaled_coord = emitter_context::local();
+            let tex_op = block.operations[cur].as_texture_op().unwrap();
+            let coord_src = *tex_op.op.source(coords_index + index);
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let call_args = if stage == ShaderStage::Fragment {
+                vec![
+                    Operand::constant(function_id as i32),
+                    coord_src,
+                    Operand::constant(sampler_index as i32),
+                    Operand::constant(index as i32),
+                ]
+            } else {
+                vec![
+                    Operand::constant(function_id as i32),
+                    coord_src,
+                    Operand::constant(sampler_index as i32),
+                ]
+            };
+
+            block.operations.insert(
+                cur,
+                IrNode::Op(Operation::new(
+                    Instruction::CALL,
+                    0,
+                    vec![scaled_coord],
+                    call_args,
+                )),
+            );
+            cur += 1; // shifted the tex op
+
+            let tex_op = block.operations[cur].as_texture_op_mut().unwrap();
+            tex_op.set_source(coords_index + index, scaled_coord);
+        }
+        cur
+    } else {
+        idx
+    }
+}
+
+// ---------------------------------------------------------------------------
+// InsertTextureSizeUnscale
+// ---------------------------------------------------------------------------
+
+/// Inserts calls to the texture-size-unscale helper after
+/// `TextureQuerySize` operations. Returns the (possibly shifted) current
+/// index.
+fn insert_texture_size_unscale(
+    hfm: &mut HelperFunctionManager,
+    resource_manager: &ResourceManager,
+    block: &mut BasicBlock,
+    stage: ShaderStage,
+    idx: usize,
+) -> usize {
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
+    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, false);
+    let inst = tex_op.op.inst;
+    let index_val = tex_op.op.index;
+    let sampler_type = tex_op.sampler_type;
+    let binding = tex_op.binding;
+
+    if inst != Instruction::TEXTURE_QUERY_SIZE
+        || index_val >= 2
+        || is_bindless
+        || is_indexed
+        || !stage.supports_render_scale()
+        || !type_supports_scale(sampler_type)
+    {
+        return idx;
+    }
+
+    let function_id = hfm.get_or_create_function_id(HelperFunctionName::TextureSizeUnscale);
+    let sampler_index = resource_manager.find_texture_descriptor_index(binding);
+
+    let dests: Vec<Operand> = block.operations[idx]
+        .as_texture_op()
+        .unwrap()
+        .op
+        .dests
+        .clone();
+
+    // Insert unscale calls after the current op, in reverse dest order.
+    let mut after = idx;
+    for dest in dests.iter().rev() {
+        let unscaled_size = emitter_context::local();
+
+        // Replace all uses of `dest` with `unscaled_size` in subsequent
+        // operations (simulates C# `dest.UseOps` replacement).
+        replace_uses_after(block, after + 1, *dest, unscaled_size);
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let call_args = vec![
+            Operand::constant(function_id as i32),
+            *dest,
+            Operand::constant(sampler_index),
+        ];
+
+        after += 1;
+        block.operations.insert(
+            after,
+            IrNode::Op(Operation::new(
+                Instruction::CALL,
+                0,
+                vec![unscaled_size],
+                call_args,
+            )),
+        );
+    }
+
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// InsertCoordNormalization
+// ---------------------------------------------------------------------------
+
+/// Normalises non-normalised texture coordinates by dividing by the
+/// texture size. Returns the (possibly shifted) current index.
+#[allow(clippy::too_many_arguments)]
+fn insert_coord_normalization(
+    hfm: &mut HelperFunctionManager,
+    resource_manager: &mut ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    block: &mut BasicBlock,
+    stage: ShaderStage,
+    idx: usize,
+) -> usize {
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
+    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, false);
+    let binding = tex_op.binding;
+
+    if is_bindless || is_indexed {
+        return idx;
+    }
+
+    let Some((cbuf_slot, handle)) =
+        resource_manager.try_get_cbuf_slot_and_handle_for_texture(binding)
+    else {
+        return idx;
+    };
+
+    let int_coords = block.operations[idx]
+        .as_texture_op()
+        .unwrap()
+        .flags
+        .contains(TextureFlags::INT_COORDS);
+    let is_coord_normalized = gpu_accessor.query_texture_coord_normalized(handle, cbuf_slot);
+
+    if is_coord_normalized || int_coords {
+        return idx;
+    }
+
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let sampler_type = tex_op.sampler_type;
+    let format = tex_op.format;
+    let flags = tex_op.flags;
+    let set = tex_op.set;
+    let tex_binding = tex_op.binding;
+    let coords_count = sampler_type.dimensions() as usize;
+    let base_type = SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK);
+    let norm_coords_count = if base_type == SamplerType::TEXTURE_CUBE {
+        2
+    } else {
+        coords_count
+    };
+
+    let mut cur = idx;
+    for index in 0..norm_coords_count {
+        let coord_size = emitter_context::local();
+
+        let tex_size_sources = vec![Operand::constant(0)];
+
+        let tex_size_op = IrNode::TextureOp(Box::new(TextureOperation::new(
+            Instruction::TEXTURE_QUERY_SIZE,
+            sampler_type,
+            format,
+            flags,
+            set,
+            tex_binding,
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            {
+                index as i32
+            },
+            vec![coord_size],
+            tex_size_sources,
+        )));
+
+        block.operations.insert(cur, tex_size_op);
+        cur += 1;
+
+        resource_manager.set_usage_flags_for_texture_query(tex_binding, sampler_type);
+
+        let source = *block.operations[cur]
+            .as_texture_op()
+            .unwrap()
+            .op
+            .source(index);
+
+        let coord_normalized = emitter_context::local();
+        let i2f_result = generate_i2f(block, &mut cur, coord_size);
+
+        block.operations.insert(
+            cur,
+            IrNode::Op(Operation::new(
+                Instruction::FP32 | Instruction::DIVIDE,
+                0,
+                vec![coord_normalized],
+                vec![source, i2f_result],
+            )),
+        );
+        cur += 1;
+
+        let tex_op = block.operations[cur].as_texture_op_mut().unwrap();
+        tex_op.set_source(index, coord_normalized);
+
+        // Run unscale on the texture size query we just inserted.
+        // The query node is at cur - 2 (before i2f and divide).
+        let query_idx = cur - 2;
+        insert_texture_size_unscale(hfm, resource_manager, block, stage, query_idx);
+    }
+
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// InsertCoordGatherBias
+// ---------------------------------------------------------------------------
+
+/// Adds a small bias to gather coordinates for precision. Returns the
+/// (possibly shifted) current index.
+fn insert_coord_gather_bias(
+    resource_manager: &ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    block: &mut BasicBlock,
+    idx: usize,
+) -> usize {
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
+    let is_gather = tex_op.flags.contains(TextureFlags::GATHER);
+    let gather_bias_precision = gpu_accessor.query_host_gather_bias_precision();
+
+    if !is_gather || gather_bias_precision == 0 {
+        return idx;
+    }
+
+    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, false);
+    let sampler_type = tex_op.sampler_type;
+    let format = tex_op.format;
+    let flags = tex_op.flags;
+    let set = tex_op.set;
+    let binding = tex_op.binding;
+    let coords_count = sampler_type.dimensions() as usize;
+    let coords_index = usize::from(is_bindless || is_indexed);
+
+    let base_type = SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK);
+    let norm_coords_count = if base_type == SamplerType::TEXTURE_CUBE {
+        2
+    } else {
+        coords_count
+    };
+
+    let mut cur = idx;
+    for index in 0..norm_coords_count {
+        let coord_size = emitter_context::local();
+        let scaled_size = emitter_context::local();
+        let bias = emitter_context::local();
+
+        let tex_size_sources = if is_bindless || is_indexed {
+            let handle_src = *block.operations[cur].as_texture_op().unwrap().op.source(0);
+            vec![handle_src, Operand::constant(0)]
+        } else {
+            vec![Operand::constant(0)]
+        };
+
+        block.operations.insert(
+            cur,
+            IrNode::TextureOp(Box::new(TextureOperation::new(
+                Instruction::TEXTURE_QUERY_SIZE,
+                sampler_type,
+                format,
+                flags,
+                set,
+                binding,
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                {
+                    index as i32
+                },
+                vec![coord_size],
+                tex_size_sources,
+            ))),
+        );
+        cur += 1;
+
+        let i2f_result = generate_i2f(block, &mut cur, coord_size);
+
+        #[allow(clippy::cast_precision_loss)]
+        let scale_factor = (1 << (gather_bias_precision + 1)) as f32;
+
+        block.operations.insert(
+            cur,
+            IrNode::Op(Operation::new(
+                Instruction::FP32 | Instruction::MULTIPLY,
+                0,
+                vec![scaled_size],
+                vec![i2f_result, Operand::const_f(scale_factor)],
+            )),
+        );
+        cur += 1;
+
+        block.operations.insert(
+            cur,
+            IrNode::Op(Operation::new(
+                Instruction::FP32 | Instruction::DIVIDE,
+                0,
+                vec![bias],
+                vec![Operand::const_f(1.0), scaled_size],
+            )),
+        );
+        cur += 1;
+
+        let source = *block.operations[cur]
+            .as_texture_op()
+            .unwrap()
+            .op
+            .source(coords_index + index);
+
+        let coord_biased = emitter_context::local();
+
+        block.operations.insert(
+            cur,
+            IrNode::Op(Operation::new(
+                Instruction::FP32 | Instruction::ADD,
+                0,
+                vec![coord_biased],
+                vec![source, bias],
+            )),
+        );
+        cur += 1;
+
+        let tex_op = block.operations[cur].as_texture_op_mut().unwrap();
+        tex_op.set_source(coords_index + index, coord_biased);
+    }
+
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// InsertConstOffsets
+// ---------------------------------------------------------------------------
+
+/// Emulates non-constant texture offsets. Returns the (possibly shifted)
+/// current index.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn insert_const_offsets(
+    resource_manager: &ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    block: &mut BasicBlock,
+    stage: ShaderStage,
+    idx: usize,
+) -> usize {
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let has_offset = tex_op.flags.contains(TextureFlags::OFFSET);
+    let has_offsets = tex_op.flags.contains(TextureFlags::OFFSETS);
+    let needs_offsets_emulation =
+        has_offsets && !gpu_accessor.query_host_supports_texture_gather_offsets();
+    let has_invalid_offset = needs_offsets_emulation
+        || ((has_offset || has_offsets)
+            && !gpu_accessor.query_host_supports_non_constant_texture_offset());
+    let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
+
+    if !has_invalid_offset {
+        return idx;
+    }
+
+    extract_and_replace_offsets(
+        resource_manager,
+        block,
+        stage,
+        idx,
+        has_offset,
+        has_offsets,
+        needs_offsets_emulation,
+        is_bindless,
+    )
+}
+
+/// Core logic for offset emulation, split out for line-count compliance.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
+fn extract_and_replace_offsets(
+    resource_manager: &ResourceManager,
+    block: &mut BasicBlock,
+    stage: ShaderStage,
+    idx: usize,
+    has_offset: bool,
+    has_offsets: bool,
+    needs_offsets_emulation: bool,
+    is_bindless: bool,
+) -> usize {
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    let sampler_type = tex_op.sampler_type;
+    let format = tex_op.format;
+    let flags = tex_op.flags;
+    let set = tex_op.set;
+    let binding = tex_op.binding;
+    let component_index = tex_op.op.index;
+
+    let is_gather = flags.contains(TextureFlags::GATHER);
+    let has_derivatives = flags.contains(TextureFlags::DERIVATIVES);
+    let int_coords = flags.contains(TextureFlags::INT_COORDS);
+    let has_lod_bias = flags.contains(TextureFlags::LOD_BIAS);
+    let has_lod_level = flags.contains(TextureFlags::LOD_LEVEL);
+    let is_array = (sampler_type.bits() & SamplerType::ARRAY.bits()) != 0;
+    let is_multisample = (sampler_type.bits() & SamplerType::MULTISAMPLE.bits()) != 0;
+    let is_shadow = (sampler_type.bits() & SamplerType::SHADOW.bits()) != 0;
+    let coords_count = sampler_type.dimensions() as usize;
+    let is_indexed = resource_manager.is_array_of_textures_or_images(binding, false);
+
+    let offsets_count = if has_offsets {
+        coords_count * 4
+    } else if has_offset {
+        coords_count
+    } else {
+        0
+    };
+
+    // Collect source operands and separate offsets from the rest.
+    let total_sources = tex_op.op.sources.len();
+    let all_sources: Vec<Operand> = tex_op.op.sources.clone();
+    let dests: Vec<Operand> = tex_op.op.dests.clone();
+
+    let mut copy_count = usize::from(is_bindless || is_indexed);
+    let lod_sources: Vec<Operand> = all_sources[..copy_count + coords_count].to_vec();
+    copy_count += coords_count;
+    if is_array {
+        copy_count += 1;
+    }
+    if is_shadow {
+        copy_count += 1;
+    }
+    if has_derivatives {
+        copy_count += coords_count * 2;
+    }
+    if is_multisample || has_lod_level {
+        copy_count += 1;
+    }
+
+    let mut sources: Vec<Operand> = Vec::with_capacity(total_sources - offsets_count);
+    let mut offsets: Vec<Operand> = Vec::with_capacity(offsets_count);
+    let mut src_idx = 0;
+    for _ in 0..copy_count {
+        sources.push(all_sources[src_idx]);
+        src_idx += 1;
+    }
+    let mut are_all_offsets_constant = true;
+    for _ in 0..offsets_count {
+        let off = all_sources[src_idx];
+        are_all_offsets_constant &= off.op_type == OperandType::Constant;
+        offsets.push(off);
+        src_idx += 1;
+    }
+
+    if !needs_offsets_emulation && are_all_offsets_constant {
+        return idx;
+    }
+
+    if has_lod_bias {
+        sources.push(all_sources[src_idx]);
+        src_idx += 1;
+    }
+    if is_gather && !is_shadow {
+        sources.push(all_sources[src_idx]);
+        src_idx += 1;
+    }
+    // Copy any remaining sources.
+    while src_idx < total_sources {
+        sources.push(all_sources[src_idx]);
+        src_idx += 1;
+    }
+
+    let coords_index = usize::from(is_bindless || is_indexed);
+    let bindless_handle = if is_bindless || is_indexed {
+        Some(sources[0])
+    } else {
+        None
+    };
+
+    let mut cur = idx;
+
+    if is_gather && !is_shadow && has_offsets {
+        let tex_sizes = insert_texture_base_size(
+            block,
+            &mut cur,
+            sampler_type,
+            format,
+            flags,
+            set,
+            binding,
+            bindless_handle,
+            coords_count,
+        );
+
+        let mut dest_index = 0;
+        for comp_index in 0..4u32 {
+            #[allow(clippy::cast_sign_loss)]
+            if ((component_index as u32 >> comp_index) & 1) == 0 {
+                continue;
+            }
+
+            let mut new_sources = sources.clone();
+
+            for index in 0..coords_count {
+                let offset_var = emitter_context::local();
+                let int_offset = offsets[index + comp_index as usize * coords_count];
+                let i2f_off = generate_i2f(block, &mut cur, int_offset);
+                let i2f_sz = generate_i2f(block, &mut cur, tex_sizes[index]);
+
+                block.operations.insert(
+                    cur,
+                    IrNode::Op(Operation::new(
+                        Instruction::FP32 | Instruction::DIVIDE,
+                        0,
+                        vec![offset_var],
+                        vec![i2f_off, i2f_sz],
+                    )),
+                );
+                cur += 1;
+
+                let coord_plus_offset = emitter_context::local();
+                block.operations.insert(
+                    cur,
+                    IrNode::Op(Operation::new(
+                        Instruction::FP32 | Instruction::ADD,
+                        0,
+                        vec![coord_plus_offset],
+                        vec![new_sources[coords_index + index], offset_var],
+                    )),
+                );
+                cur += 1;
+                new_sources[coords_index + index] = coord_plus_offset;
+            }
+
+            let new_tex_op = TextureOperation::new(
+                Instruction::TEXTURE_SAMPLE,
+                sampler_type,
+                format,
+                flags & !(TextureFlags::OFFSET | TextureFlags::OFFSETS),
+                set,
+                binding,
+                1 << 3, // W component: i=0, j=0
+                vec![dests[dest_index]],
+                new_sources.clone(),
+            );
+            dest_index += 1;
+
+            block
+                .operations
+                .insert(cur, IrNode::TextureOp(Box::new(new_tex_op)));
+            cur += 1;
+        }
+    } else {
+        if int_coords {
+            for index in 0..coords_count {
+                let coord_plus_offset = emitter_context::local();
+                block.operations.insert(
+                    cur,
+                    IrNode::Op(Operation::new(
+                        Instruction::ADD,
+                        0,
+                        vec![coord_plus_offset],
+                        vec![sources[coords_index + index], offsets[index]],
+                    )),
+                );
+                cur += 1;
+                sources[coords_index + index] = coord_plus_offset;
+            }
+        } else {
+            let tex_sizes = if is_gather {
+                insert_texture_base_size(
+                    block,
+                    &mut cur,
+                    sampler_type,
+                    format,
+                    flags,
+                    set,
+                    binding,
+                    bindless_handle,
+                    coords_count,
+                )
+            } else {
+                insert_texture_lod(
+                    block,
+                    &mut cur,
+                    sampler_type,
+                    format,
+                    flags,
+                    set,
+                    binding,
+                    &lod_sources,
+                    bindless_handle,
+                    coords_count,
+                    stage,
+                )
+            };
+
+            for index in 0..coords_count {
+                let offset_var = emitter_context::local();
+                let i2f_off = generate_i2f(block, &mut cur, offsets[index]);
+                let i2f_sz = generate_i2f(block, &mut cur, tex_sizes[index]);
+
+                block.operations.insert(
+                    cur,
+                    IrNode::Op(Operation::new(
+                        Instruction::FP32 | Instruction::DIVIDE,
+                        0,
+                        vec![offset_var],
+                        vec![i2f_off, i2f_sz],
+                    )),
+                );
+                cur += 1;
+
+                let coord_plus_offset = emitter_context::local();
+                block.operations.insert(
+                    cur,
+                    IrNode::Op(Operation::new(
+                        Instruction::FP32 | Instruction::ADD,
+                        0,
+                        vec![coord_plus_offset],
+                        vec![sources[coords_index + index], offset_var],
+                    )),
+                );
+                cur += 1;
+                sources[coords_index + index] = coord_plus_offset;
+            }
+        }
+
+        let new_tex_op = TextureOperation::new(
+            Instruction::TEXTURE_SAMPLE,
+            sampler_type,
+            format,
+            flags & !(TextureFlags::OFFSET | TextureFlags::OFFSETS),
+            set,
+            binding,
+            component_index,
+            dests,
+            sources,
+        );
+
+        block
+            .operations
+            .insert(cur, IrNode::TextureOp(Box::new(new_tex_op)));
+        cur += 1;
+    }
+
+    // Remove the original texture op (now at `cur`).
+    block.operations.remove(cur);
+
+    // Return position of the last inserted node.
+    cur.saturating_sub(1)
+}
+
+// ---------------------------------------------------------------------------
+// InsertSnormNormalization
+// ---------------------------------------------------------------------------
+
+/// Normalises SNORM reads by converting integer results to FP and dividing
+/// by the max positive value. Returns the current index.
+fn insert_snorm_normalization(
+    resource_manager: &ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+    block: &mut BasicBlock,
+    idx: usize,
+) -> usize {
+    let tex_op = block.operations[idx].as_texture_op().unwrap();
+    if tex_op.flags.contains(TextureFlags::BINDLESS) {
+        return idx;
+    }
+    let binding = tex_op.binding;
+
+    let Some((cbuf_slot, handle)) =
+        resource_manager.try_get_cbuf_slot_and_handle_for_texture(binding)
+    else {
+        return idx;
+    };
+
+    let format = gpu_accessor.query_texture_format(handle, cbuf_slot);
+
+    let max_positive: i32 = match format {
+        TextureFormat::R8Snorm | TextureFormat::R8G8Snorm | TextureFormat::R8G8B8A8Snorm => {
+            i32::from(i8::MAX)
+        }
+        TextureFormat::R16Snorm | TextureFormat::R16G16Snorm | TextureFormat::R16G16B16A16Snorm => {
+            i32::from(i16::MAX)
+        }
+        _ => 0,
+    };
+
+    if max_positive == 0 {
+        return idx;
+    }
+
+    let dests: Vec<Operand> = block.operations[idx]
+        .as_texture_op()
+        .unwrap()
+        .op
+        .dests
+        .clone();
+
+    let mut after = idx;
+    for dest in &dests {
+        let conv_dest = emitter_context::local();
+        let norm_dest = emitter_context::local();
+
+        // Replace downstream uses of `dest` with `norm_dest` before
+        // inserting the conversion (same as C#: replace uses first).
+        replace_uses_after(block, after + 1, *dest, norm_dest);
+
+        after += 1;
+        block.operations.insert(
+            after,
+            IrNode::Op(Operation::new(
+                Instruction::CONVERT_S32_TO_FP32,
+                0,
+                vec![conv_dest],
+                vec![*dest],
+            )),
+        );
+
+        #[allow(clippy::cast_precision_loss)]
+        let scale = 1.0_f32 / max_positive as f32;
+
+        after += 1;
+        block.operations.insert(
+            after,
+            IrNode::Op(Operation::new(
+                Instruction::FP32 | Instruction::MULTIPLY,
+                0,
+                vec![norm_dest],
+                vec![conv_dest, Operand::const_f(scale)],
+            )),
+        );
+    }
+
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Inserts `ConvertS32ToFP32` before `cur`, increments `cur`, and returns
+/// the result operand.
+fn generate_i2f(block: &mut BasicBlock, cur: &mut usize, value: Operand) -> Operand {
+    let res = emitter_context::local();
+    block.operations.insert(
+        *cur,
+        IrNode::Op(Operation::new(
+            Instruction::CONVERT_S32_TO_FP32,
+            0,
+            vec![res],
+            vec![value],
+        )),
+    );
+    *cur += 1;
+    res
+}
+
+/// Inserts `ConvertFP32ToS32` before `cur`, increments `cur`, and returns
+/// the result operand.
+fn generate_f2i(block: &mut BasicBlock, cur: &mut usize, value: Operand) -> Operand {
+    let res = emitter_context::local();
+    block.operations.insert(
+        *cur,
+        IrNode::Op(Operation::new(
+            Instruction::CONVERT_FP32_TO_S32,
+            0,
+            vec![res],
+            vec![value],
+        )),
+    );
+    *cur += 1;
+    res
+}
+
+/// Inserts `TextureQuerySize` per coordinate for the base texture size.
+#[allow(clippy::too_many_arguments)]
+fn insert_texture_base_size(
+    block: &mut BasicBlock,
+    cur: &mut usize,
+    sampler_type: SamplerType,
+    format: crate::enums::TextureFormat,
+    flags: TextureFlags,
+    set: i32,
+    binding: i32,
+    bindless_handle: Option<Operand>,
+    coords_count: usize,
+) -> Vec<Operand> {
+    let mut tex_sizes = Vec::with_capacity(coords_count);
+    for index in 0..coords_count {
+        let size_var = emitter_context::local();
+        let sources = bindless_handle.map_or_else(
+            || vec![Operand::constant(0)],
+            |h| vec![h, Operand::constant(0)],
+        );
+
+        block.operations.insert(
+            *cur,
+            IrNode::TextureOp(Box::new(TextureOperation::new(
+                Instruction::TEXTURE_QUERY_SIZE,
+                sampler_type,
+                format,
+                flags,
+                set,
+                binding,
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                {
+                    index as i32
+                },
+                vec![size_var],
+                sources,
+            ))),
+        );
+        *cur += 1;
+        tex_sizes.push(size_var);
+    }
+    tex_sizes
+}
+
+/// Inserts LOD query + `TextureQuerySize` per coordinate using the LOD.
+#[allow(clippy::too_many_arguments)]
+fn insert_texture_lod(
+    block: &mut BasicBlock,
+    cur: &mut usize,
+    sampler_type: SamplerType,
+    format: crate::enums::TextureFormat,
+    flags: TextureFlags,
+    set: i32,
+    binding: i32,
+    lod_sources: &[Operand],
+    bindless_handle: Option<Operand>,
+    coords_count: usize,
+    stage: ShaderStage,
+) -> Vec<Operand> {
+    let lod = if stage == ShaderStage::Fragment {
+        let lod_var = emitter_context::local();
+        block.operations.insert(
+            *cur,
+            IrNode::TextureOp(Box::new(TextureOperation::new(
+                Instruction::LOD,
+                sampler_type,
+                format,
+                flags,
+                set,
+                binding,
+                0,
+                vec![lod_var],
+                lod_sources.to_vec(),
+            ))),
+        );
+        *cur += 1;
+        lod_var
+    } else {
+        Operand::constant(0)
+    };
+
+    let mut tex_sizes = Vec::with_capacity(coords_count);
+    for index in 0..coords_count {
+        let size_var = emitter_context::local();
+        let f2i_lod = generate_f2i(block, cur, lod);
+
+        let sources = bindless_handle.map_or_else(|| vec![f2i_lod], |h| vec![h, f2i_lod]);
+
+        block.operations.insert(
+            *cur,
+            IrNode::TextureOp(Box::new(TextureOperation::new(
+                Instruction::TEXTURE_QUERY_SIZE,
+                sampler_type,
+                format,
+                flags,
+                set,
+                binding,
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                {
+                    index as i32
+                },
+                vec![size_var],
+                sources,
+            ))),
+        );
+        *cur += 1;
+        tex_sizes.push(size_var);
+    }
+    tex_sizes
+}
+
+/// Replaces all uses of `old_operand` with `new_operand` in operations
+/// starting from `start_idx` in the block. Simulates C# `dest.UseOps`.
+fn replace_uses_after(
+    block: &mut BasicBlock,
+    start_idx: usize,
+    old_operand: Operand,
+    new_operand: Operand,
+) {
+    for op_idx in start_idx..block.operations.len() {
+        let node = &mut block.operations[op_idx];
+        match node {
+            IrNode::Op(op) => {
+                for src_idx in 0..op.sources.len() {
+                    if op.sources[src_idx].op_type == old_operand.op_type
+                        && op.sources[src_idx].value == old_operand.value
+                    {
+                        op.sources[src_idx] = new_operand;
+                    }
+                }
+            }
+            IrNode::TextureOp(tex_op) => {
+                for src_idx in 0..tex_op.op.sources.len() {
+                    if tex_op.op.sources[src_idx].op_type == old_operand.op_type
+                        && tex_op.op.sources[src_idx].value == old_operand.value
+                    {
+                        tex_op.op.sources[src_idx] = new_operand;
+                    }
+                }
+            }
+            IrNode::Phi(phi) => {
+                for src_idx in 0..phi.sources_count() {
+                    if phi.source(src_idx).op_type == old_operand.op_type
+                        && phi.source(src_idx).value == old_operand.value
+                    {
+                        phi.set_source(src_idx, new_operand);
+                    }
+                }
+            }
+            IrNode::Comment(_) => {}
+        }
+    }
+}
+
+/// Returns `true` for image instructions that support scaling.
+const fn is_image_instruction_with_scale(inst: Instruction) -> bool {
+    inst.bits() == Instruction::IMAGE_LOAD.bits()
+}
+
+/// Returns `true` if the sampler type supports render scale.
+fn type_supports_scale(sampler_type: SamplerType) -> bool {
+    SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK) == SamplerType::TEXTURE_2D
+}

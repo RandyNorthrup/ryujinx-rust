@@ -1,0 +1,24 @@
+//! Ryujinx -- Nintendo Switch emulator written in Rust.
+//!
+//! This is the main entry point for the Ryujinx emulator application.
+
+#![deny(warnings)]
+#![deny(clippy::all)]
+#![deny(clippy::pedantic)]
+#![deny(clippy::nursery)]
+// clippy::cargo is checked at workspace level
+#![deny(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
+#![deny(unsafe_code)]
+
+mod app;
+mod cli;
+mod config;
+mod emulator;
+mod gui;
+mod locale;
+mod window;
+
+fn main() -> anyhow::Result<()> {
+    app::run()
+}

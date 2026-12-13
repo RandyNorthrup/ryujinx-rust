@@ -1,0 +1,20 @@
+[package]
+name = "ryujinx-graphics-vic"
+description = "Video Image Compositor (VIC) for frame post-processing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-graphics-device = { workspace = true }
+ryujinx-graphics-gpu = { workspace = true }
+ryujinx-graphics-texture = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+byteorder = { workspace = true }
+
+[dev-dependencies]
+mockall = { workspace = true }
+ryujinx-graphics-host1x = { workspace = true }

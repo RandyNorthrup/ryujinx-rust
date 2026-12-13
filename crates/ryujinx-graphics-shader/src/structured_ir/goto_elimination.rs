@@ -1,0 +1,565 @@
+//! Goto elimination algorithm.
+//!
+//! Implements a modified version of the algorithm from the paper
+//! "Taming Control Flow: A Structured Approach to Eliminating Goto
+
+#![allow(
+    clippy::missing_const_for_fn,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::missing_panics_doc
+)]
+//! Statements".  Converts unstructured gotos into structured control
+//! flow (if/else, do-while) within the AST.
+
+use crate::ir::Instruction;
+
+use super::ast_node::{AstArena, AstBlockType, AstNodeData, NodeId};
+use super::goto_statement::GotoStatement;
+
+/// Eliminates all goto statements by restructuring the AST.
+pub fn eliminate(arena: &mut AstArena, gotos: &mut [GotoStatement]) {
+    for index in (0..gotos.len()).rev() {
+        let stmt = &gotos[index];
+        let goto_node = stmt.goto_node;
+        let label_node = stmt.goto_temp_asg;
+
+        let mut g_block = parent_block(arena, goto_node);
+        let l_block = parent_block(arena, label_node);
+
+        let mut g_level = level(arena, g_block);
+        let l_level = level(arena, l_block);
+
+        if indirectly_related(arena, g_block, l_block, g_level, l_level) {
+            let mut dr_block = g_block;
+            let mut dr_level = g_level;
+
+            loop {
+                dr_block = arena.parent(dr_block).expect("parent expected");
+                dr_level -= 1;
+                if directly_related(arena, dr_block, l_block, dr_level, l_level) {
+                    break;
+                }
+            }
+
+            move_outward(arena, &gotos[index], g_level, dr_level);
+
+            // Check if the previous sibling is an else block.
+            if let Some(prev) = arena.previous_sibling(gotos[index].goto_node) {
+                if arena.is_block(prev) && arena.block_type(prev) == AstBlockType::Else {
+                    let new_l_block = parent_block(arena, gotos[index].goto_temp_asg);
+                    let new_l_level = level(arena, new_l_block);
+
+                    if !indirectly_related(arena, prev, new_l_block, g_level + 1, new_l_level) {
+                        gotos[index].is_loop = true;
+                    }
+                }
+            }
+        }
+
+        // Reload in case moved.
+        g_block = parent_block(arena, gotos[index].goto_node);
+        let l_block = parent_block(arena, gotos[index].goto_temp_asg);
+        g_level = level(arena, g_block);
+        let l_level = level(arena, l_block);
+
+        if directly_related(arena, g_block, l_block, g_level, l_level) {
+            if g_level > l_level {
+                move_outward(arena, &gotos[index], g_level, l_level);
+            } else {
+                if gotos[index].is_loop {
+                    lift(arena, &mut gotos[index]);
+                }
+                move_inward(arena, &gotos[index]);
+            }
+        }
+
+        let goto_node = gotos[index].goto_node;
+        let label_node = gotos[index].goto_temp_asg;
+        g_block = parent_block(arena, goto_node);
+
+        if gotos[index].is_loop {
+            enclose_do_while(arena, &gotos[index].clone(), g_block, label_node);
+        } else {
+            let cond = gotos[index].condition(arena);
+            let first = arena.next_sibling(goto_node);
+            if let Some(first) = first {
+                enclose(
+                    arena,
+                    g_block,
+                    AstBlockType::If,
+                    Some(cond),
+                    first,
+                    Some(label_node),
+                );
+            }
+        }
+
+        let goto_node = gotos[index].goto_node;
+        let g_block = parent_block(arena, goto_node);
+        arena.block_remove(g_block, goto_node);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relationship checks
+// ---------------------------------------------------------------------------
+
+fn indirectly_related(
+    arena: &AstArena,
+    l_block: NodeId,
+    r_block: NodeId,
+    l_level: i32,
+    r_level: i32,
+) -> bool {
+    l_block != r_block && !directly_related(arena, l_block, r_block, l_level, r_level)
+}
+
+fn directly_related(
+    arena: &AstArena,
+    l_block: NodeId,
+    r_block: NodeId,
+    l_level: i32,
+    r_level: i32,
+) -> bool {
+    if l_level == r_level {
+        return false;
+    }
+
+    let (mut block, mut block_lvl, other, other_lvl) = if l_level > r_level {
+        (l_block, l_level, r_block, r_level)
+    } else {
+        (r_block, r_level, l_block, l_level)
+    };
+
+    while block_lvl >= other_lvl {
+        if block == other {
+            return true;
+        }
+        if let Some(p) = arena.parent(block) {
+            block = p;
+        } else {
+            break;
+        }
+        block_lvl -= 1;
+    }
+
+    false
+}
+
+fn level(arena: &AstArena, mut node: NodeId) -> i32 {
+    let mut lvl = 0;
+    loop {
+        lvl += 1;
+        if let Some(p) = arena.parent(node) {
+            node = p;
+        } else {
+            break;
+        }
+    }
+    lvl
+}
+
+fn parent_block(arena: &AstArena, node: NodeId) -> NodeId {
+    if arena.is_block(node) {
+        return arena.parent(node).expect("block must have parent");
+    }
+    let mut n = node;
+    loop {
+        if let Some(p) = arena.parent(n) {
+            if arena.is_block(p) {
+                return p;
+            }
+            n = p;
+        } else {
+            return n;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree transformations
+// ---------------------------------------------------------------------------
+
+fn lift(arena: &mut AstArena, stmt: &mut GotoStatement) {
+    let block = parent_block(arena, stmt.goto_node);
+    let label_parent = parent_block(arena, stmt.goto_temp_asg);
+    let path = backwards_path(arena, block, label_parent);
+
+    let mut loop_first = *path.last().expect("path non-empty");
+
+    if arena.is_block(loop_first) && arena.block_type(loop_first) == AstBlockType::Else {
+        if let Some(prev) = arena.previous_sibling(loop_first) {
+            if arena.is_block(prev) && arena.block_type(prev) == AstBlockType::If {
+                loop_first = prev;
+            } else {
+                panic!("Found an else without a matching if.");
+            }
+        } else {
+            panic!("Found an else without a matching if.");
+        }
+    }
+
+    let stmt_clone = stmt.clone();
+    let new_block = enclose_do_while(arena, &stmt_clone, block, loop_first);
+
+    let goto_node = stmt.goto_node;
+    arena.block_remove(block, goto_node);
+
+    if let Some(nb) = new_block {
+        arena.block_add_first(nb, goto_node);
+    }
+
+    stmt.is_loop = false;
+}
+
+fn move_outward(arena: &mut AstArena, stmt: &GotoStatement, g_level: i32, l_level: i32) {
+    let origin = parent_block(arena, stmt.goto_node);
+    let mut block = origin;
+    let mut current_g_level = g_level;
+
+    // Handle loop breaks.
+    let mut loop_block = origin;
+    let mut loop_level = g_level;
+
+    while loop_level > l_level {
+        let child = loop_block;
+        loop_block = arena.parent(loop_block).unwrap_or(loop_block);
+        loop_level -= 1;
+
+        if arena.is_block(child) && arena.block_type(child) == AstBlockType::DoWhile {
+            enclose_single_inst(arena, stmt, Instruction::LOOP_BREAK);
+
+            let goto_node = stmt.goto_node;
+            arena.block_remove(block, goto_node);
+            arena.block_add_after(loop_block, child, goto_node);
+
+            block = loop_block;
+            current_g_level = loop_level;
+        }
+    }
+
+    let try_insert_else =
+        stmt.is_unconditional(arena) && arena.block_type(origin) == AstBlockType::If;
+
+    while current_g_level > l_level {
+        let cond = stmt.condition(arena);
+        let next = arena.next_sibling(stmt.goto_node);
+        if let Some(next) = next {
+            enclose(arena, block, AstBlockType::If, Some(cond), next, None);
+        }
+
+        let goto_node = stmt.goto_node;
+        arena.block_remove(block, goto_node);
+
+        let mut child = block;
+
+        // Skip past else blocks.
+        if let Some(next_sib) = arena.next_sibling(child) {
+            if arena.is_block(next_sib) && arena.block_type(next_sib) == AstBlockType::Else {
+                child = next_sib;
+            }
+        }
+
+        block = arena.parent(block).unwrap_or(block);
+        arena.block_add_after(block, child, goto_node);
+
+        current_g_level -= 1;
+
+        if try_insert_else && child == origin {
+            let l_block = parent_block(arena, stmt.goto_temp_asg);
+            let last = if block == l_block && !stmt.is_loop {
+                Some(stmt.goto_temp_asg)
+            } else {
+                None
+            };
+
+            let next = arena.next_sibling(stmt.goto_node);
+            if let Some(next) = next {
+                let new_block = enclose(arena, block, AstBlockType::Else, None, next, last);
+
+                if let Some(nb) = new_block {
+                    let goto_node = stmt.goto_node;
+                    arena.block_remove(block, goto_node);
+                    arena.block_add_after(block, nb, goto_node);
+                }
+            }
+        }
+    }
+}
+
+fn move_inward(arena: &mut AstArena, stmt: &GotoStatement) {
+    let block = parent_block(arena, stmt.goto_node);
+    let label_parent = parent_block(arena, stmt.goto_temp_asg);
+    let path = backwards_path(arena, block, label_parent);
+
+    let mut current_block = block;
+
+    for &child in path.iter().rev() {
+        let mut last = child;
+
+        if arena.is_block(child) && arena.block_type(child) == AstBlockType::If {
+            let cond = stmt.condition(arena);
+            if !arena
+                .block_or_condition(child)
+                .is_some_and(|c| contains_cond_comb(arena, c, Instruction::LOGICAL_OR, cond))
+            {
+                let or_cond = arena.block_or_condition(child);
+                if let Some(old_or) = or_cond {
+                    let combined = arena.alloc_operation(
+                        Instruction::LOGICAL_OR,
+                        crate::ir::StorageKind::None,
+                        false,
+                        0,
+                        vec![old_or, cond],
+                        2,
+                    );
+                    arena.set_block_or_condition(child, Some(combined));
+                } else {
+                    arena.set_block_or_condition(child, Some(cond));
+                }
+            }
+        } else if arena.is_block(child) && arena.block_type(child) == AstBlockType::Else {
+            if let Some(prev) = arena.previous_sibling(child) {
+                assert!(
+                    arena.is_block(prev) && arena.block_type(prev) == AstBlockType::If,
+                    "Found an else without a matching if."
+                );
+                let cond = stmt.condition(arena);
+                let inv_cond = inverse_cond(arena, cond);
+
+                let existing_and = arena.block_and_condition(prev);
+                if !existing_and.is_some_and(|c| {
+                    contains_cond_comb(arena, c, Instruction::LOGICAL_AND, inv_cond)
+                }) {
+                    if let Some(old_and) = arena.block_and_condition(prev) {
+                        let combined = arena.alloc_operation(
+                            Instruction::LOGICAL_AND,
+                            crate::ir::StorageKind::None,
+                            false,
+                            0,
+                            vec![old_and, inv_cond],
+                            2,
+                        );
+                        arena.set_block_and_condition(prev, Some(combined));
+                    } else {
+                        arena.set_block_and_condition(prev, Some(inv_cond));
+                    }
+                }
+                last = prev;
+            } else {
+                panic!("Found an else without a matching if.");
+            }
+        }
+
+        let cond = stmt.condition(arena);
+        let next = arena.next_sibling(stmt.goto_node);
+        if let Some(next) = next {
+            enclose(
+                arena,
+                current_block,
+                AstBlockType::If,
+                Some(cond),
+                next,
+                Some(last),
+            );
+        }
+
+        let goto_node = stmt.goto_node;
+        arena.block_remove(current_block, goto_node);
+        arena.block_add_first(child, goto_node);
+
+        current_block = child;
+    }
+}
+
+fn contains_cond_comb(
+    arena: &AstArena,
+    mut node: NodeId,
+    inst: Instruction,
+    new_cond: NodeId,
+) -> bool {
+    loop {
+        match arena.get(node) {
+            AstNodeData::Operation {
+                inst: op_inst,
+                sources,
+                sources_count,
+                ..
+            } if *sources_count == 2 => {
+                if *op_inst == inst && is_same_cond(arena, sources[1], new_cond) {
+                    return true;
+                }
+                node = sources[0];
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn enclose_do_while(
+    arena: &mut AstArena,
+    stmt: &GotoStatement,
+    block: NodeId,
+    first: NodeId,
+) -> Option<NodeId> {
+    if arena.is_block(block) && arena.block_type(block) == AstBlockType::DoWhile {
+        if let Some(first_child) = arena.block_first_child(block) {
+            if first_child == first {
+                let next = arena.next_sibling(stmt.goto_node);
+                let block_cond = arena.block_condition(block);
+                let stmt_cond = stmt.condition(arena);
+
+                if next.is_some() || !block_cond.is_some_and(|c| is_same_cond(arena, c, stmt_cond))
+                {
+                    enclose_single_inst(arena, stmt, Instruction::LOOP_CONTINUE);
+                }
+
+                // Extend the do-while condition.
+                let stmt_cond = stmt.condition(arena);
+                let or_cond = arena.block_or_condition(block);
+                if !or_cond.is_some_and(|c| {
+                    contains_cond_comb(arena, c, Instruction::LOGICAL_OR, stmt_cond)
+                }) {
+                    if let Some(old_or) = or_cond {
+                        let combined = arena.alloc_operation(
+                            Instruction::LOGICAL_OR,
+                            crate::ir::StorageKind::None,
+                            false,
+                            0,
+                            vec![old_or, stmt_cond],
+                            2,
+                        );
+                        arena.set_block_or_condition(block, Some(combined));
+                    } else {
+                        arena.set_block_or_condition(block, Some(stmt_cond));
+                    }
+                }
+
+                return Some(block);
+            }
+        }
+    }
+
+    let cond = stmt.condition(arena);
+    enclose(
+        arena,
+        block,
+        AstBlockType::DoWhile,
+        Some(cond),
+        first,
+        Some(stmt.goto_node),
+    )
+}
+
+fn enclose_single_inst(arena: &mut AstArena, stmt: &GotoStatement, inst: Instruction) {
+    let block = parent_block(arena, stmt.goto_node);
+    let cond = stmt.condition(arena);
+
+    let new_block = arena.alloc_block(AstBlockType::If, Some(cond));
+    arena.block_add_after(block, stmt.goto_node, new_block);
+
+    let op = arena.alloc_operation(inst, crate::ir::StorageKind::None, false, 0, vec![], 0);
+    arena.block_add(new_block, op);
+}
+
+fn enclose(
+    arena: &mut AstArena,
+    block: NodeId,
+    block_type: AstBlockType,
+    cond: Option<NodeId>,
+    first: NodeId,
+    last: Option<NodeId>,
+) -> Option<NodeId> {
+    if Some(first) == last {
+        return None;
+    }
+
+    let actual_cond = if block_type == AstBlockType::If {
+        cond.map(|c| inverse_cond(arena, c))
+    } else {
+        cond
+    };
+
+    // Check if we can reuse an existing block.
+    let next = arena.next_sibling(first);
+    let has_single_node = next == last;
+
+    if has_single_node
+        && arena.is_block(first)
+        && arena.block_type(first) == block_type
+        && cond_matches(arena, arena.block_condition(first), actual_cond)
+    {
+        return Some(first);
+    }
+
+    let new_block = arena.alloc_block(block_type, actual_cond);
+    arena.block_add_before(block, first, new_block);
+
+    let mut current = first;
+    loop {
+        if Some(current) == last {
+            break;
+        }
+        let next = arena.next_sibling(current);
+        arena.block_remove(block, current);
+        arena.block_add(new_block, current);
+        match next {
+            Some(n) => current = n,
+            None => break,
+        }
+    }
+
+    Some(new_block)
+}
+
+fn cond_matches(arena: &AstArena, a: Option<NodeId>, b: Option<NodeId>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => is_same_cond(arena, a, b),
+        _ => false,
+    }
+}
+
+fn is_same_cond(arena: &AstArena, l: NodeId, r: NodeId) -> bool {
+    // Unwrap LogicalNot on both sides.
+    let (l_inner, l_is_not) = unwrap_not(arena, l);
+    let (r_inner, r_is_not) = unwrap_not(arena, r);
+
+    if l_is_not != r_is_not {
+        return false;
+    }
+
+    l_inner == r_inner
+}
+
+fn unwrap_not(arena: &AstArena, node: NodeId) -> (NodeId, bool) {
+    if let AstNodeData::Operation { inst, sources, .. } = arena.get(node) {
+        if *inst == Instruction::LOGICAL_NOT && !sources.is_empty() {
+            return (sources[0], true);
+        }
+    }
+    (node, false)
+}
+
+/// Creates a `LogicalNot` wrapping the given condition.
+pub fn inverse_cond(arena: &mut AstArena, cond: NodeId) -> NodeId {
+    arena.alloc_operation(
+        Instruction::LOGICAL_NOT,
+        crate::ir::StorageKind::None,
+        false,
+        0,
+        vec![cond],
+        1,
+    )
+}
+
+fn backwards_path(arena: &AstArena, top: NodeId, mut bottom: NodeId) -> Vec<NodeId> {
+    let mut path = Vec::new();
+    while bottom != top {
+        path.push(bottom);
+        bottom = arena.parent(bottom).expect("expected parent");
+    }
+    path
+}

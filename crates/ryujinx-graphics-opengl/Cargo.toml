@@ -1,0 +1,26 @@
+[package]
+name = "ryujinx-graphics-opengl"
+description = "OpenGL backend implementing the GAL renderer traits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-graphics-gal = { workspace = true }
+ryujinx-graphics-shader = { workspace = true }
+ryujinx-graphics-texture = { workspace = true }
+gl = { workspace = true }
+glutin = { workspace = true }
+glutin-winit = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+num-traits = { workspace = true }
+parking_lot = { workspace = true }
+raw-window-handle = { workspace = true }
+
+[dev-dependencies]
+mockall = { workspace = true }

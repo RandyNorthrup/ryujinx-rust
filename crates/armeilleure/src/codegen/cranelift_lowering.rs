@@ -1,0 +1,3390 @@
+//! Shared Cranelift IR lowering for all architecture backends.
+//!
+//! This module contains the architecture-independent logic that translates
+//! the `ARMeilleure` IR (`ControlFlowGraph`) into Cranelift IR and compiles
+//! it to machine code. The `x86_64` and ARM64 backends provide thin wrappers
+//! that select the appropriate Cranelift ISA and delegate here.
+
+use std::sync::{Arc, OnceLock};
+
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types;
+use cranelift_codegen::ir::{
+    AbiParam, Endianness, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value,
+};
+use cranelift_codegen::isa::TargetIsa;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+
+use crate::codegen::compiled_function::CompiledFunction;
+use crate::codegen::intrinsic_helpers;
+use crate::codegen::linking::RelocInfo;
+use crate::codegen::unwinding::UnwindInfo;
+use crate::intermediate_repr::{
+    BasicBlockId, Comparison, Instruction, Intrinsic, OperandId, OperandKind, OperandType,
+    OperationId, Register, RegisterType,
+};
+use crate::state::NativeContext;
+use crate::translation::{CompilerContext, CompilerOptions};
+
+/// Cached `LOWER_TRACE` environment flag (avoids per-instruction `getenv`).
+static LOWER_TRACE: OnceLock<bool> = OnceLock::new();
+
+fn lower_trace_enabled() -> bool {
+    *LOWER_TRACE.get_or_init(|| std::env::var_os("LOWER_TRACE").is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+/// Errors that can occur during code generation.
+#[derive(Debug, thiserror::Error)]
+pub enum CodeGenError {
+    /// Cranelift compilation failed.
+    #[error("cranelift compilation failed: {0}")]
+    Cranelift(String),
+    /// Cranelift ISA builder error.
+    #[error("cranelift ISA lookup failed: {0}")]
+    IsaLookup(String),
+    /// Cranelift settings error.
+    #[error("cranelift settings error: {0}")]
+    Settings(#[from] cranelift_codegen::settings::SetError),
+    /// Unsupported IR instruction encountered.
+    #[error("unsupported instruction: {0:?}")]
+    UnsupportedInstruction(Instruction),
+    /// Unsupported IR intrinsic encountered.
+    #[error("unsupported intrinsic: {0:?}")]
+    UnsupportedIntrinsic(Intrinsic),
+    /// Operand type mismatch or missing operand.
+    #[error("invalid operand: {0}")]
+    InvalidOperand(String),
+}
+
+// ---------------------------------------------------------------------------
+// Type mapping
+// ---------------------------------------------------------------------------
+
+/// Map an `ARMeilleure` [`OperandType`] to a Cranelift IR type.
+pub(crate) const fn to_cl_type(ty: OperandType) -> cranelift_codegen::ir::Type {
+    match ty {
+        OperandType::I32 => types::I32,
+        OperandType::I64 => types::I64,
+        OperandType::FP32 => types::F32,
+        OperandType::FP64 => types::F64,
+        OperandType::V128 => types::I8X16,
+        OperandType::None => types::I64, // fallback for void/unknown
+    }
+}
+
+/// The Cranelift SIMD vector type whose lane width matches scalar `ty`, used to
+/// reinterpret the `I8X16` register representation for lane operations: `I32` ->
+/// `I32X4`, `I64` -> `I64X2`, `FP32` -> `F32X4`, `FP64` -> `F64X2`.
+const fn laned_type(ty: OperandType) -> cranelift_codegen::ir::Type {
+    match ty {
+        OperandType::I32 => types::I32X4,
+        OperandType::I64 => types::I64X2,
+        OperandType::FP32 => types::F32X4,
+        OperandType::FP64 => types::F64X2,
+        OperandType::V128 | OperandType::None => types::I8X16,
+    }
+}
+
+/// Reinterpret a vector value as another same-size vector type. The guest's
+/// V128 register is held as `I8X16`; lane operations bit-cast it to the lane
+/// width they need (and back) with little-endian lane order, matching `AArch64`
+/// (`V.D[0]`/`V.S[0]` are the low bytes) on a little-endian host.
+fn vec_bitcast(
+    builder: &mut FunctionBuilder,
+    to: cranelift_codegen::ir::Type,
+    value: Value,
+) -> Value {
+    if builder.func.dfg.value_type(value) == to {
+        return value;
+    }
+    let flags = MemFlags::new().with_endianness(Endianness::Little);
+    builder.ins().bitcast(to, flags, value)
+}
+
+/// Map a [`Comparison`] to a Cranelift integer condition code.
+pub(crate) const fn to_int_cc(cmp: Comparison) -> IntCC {
+    match cmp {
+        Comparison::Equal => IntCC::Equal,
+        Comparison::NotEqual => IntCC::NotEqual,
+        Comparison::Greater => IntCC::SignedGreaterThan,
+        Comparison::LessOrEqual => IntCC::SignedLessThanOrEqual,
+        Comparison::GreaterUi => IntCC::UnsignedGreaterThan,
+        Comparison::LessOrEqualUi => IntCC::UnsignedLessThanOrEqual,
+        Comparison::GreaterOrEqual => IntCC::SignedGreaterThanOrEqual,
+        Comparison::Less => IntCC::SignedLessThan,
+        Comparison::GreaterOrEqualUi => IntCC::UnsignedGreaterThanOrEqual,
+        Comparison::LessUi => IntCC::UnsignedLessThan,
+    }
+}
+
+/// Map a [`Comparison`] to a Cranelift float condition code.
+pub(crate) const fn to_float_cc(cmp: Comparison) -> FloatCC {
+    match cmp {
+        Comparison::Equal => FloatCC::Equal,
+        Comparison::NotEqual => FloatCC::NotEqual,
+        Comparison::Greater => FloatCC::GreaterThan,
+        Comparison::LessOrEqual => FloatCC::LessThanOrEqual,
+        Comparison::GreaterOrEqual => FloatCC::GreaterThanOrEqual,
+        Comparison::Less => FloatCC::LessThan,
+        // Unsigned comparisons map to ordered comparisons for floats.
+        Comparison::GreaterUi => FloatCC::GreaterThan,
+        Comparison::LessOrEqualUi => FloatCC::LessThanOrEqual,
+        Comparison::GreaterOrEqualUi => FloatCC::GreaterThanOrEqual,
+        Comparison::LessUi => FloatCC::LessThan,
+    }
+}
+
+/// Convert an i32 constant to a [`Comparison`] enum variant.
+pub(crate) const fn comparison_from_i32(val: i32) -> Comparison {
+    match val {
+        0 => Comparison::Equal,
+        1 => Comparison::NotEqual,
+        2 => Comparison::Greater,
+        3 => Comparison::LessOrEqual,
+        4 => Comparison::GreaterUi,
+        5 => Comparison::LessOrEqualUi,
+        6 => Comparison::GreaterOrEqual,
+        7 => Comparison::Less,
+        8 => Comparison::GreaterOrEqualUi,
+        9 => Comparison::LessUi,
+        _ => Comparison::Equal, // fallback
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Code generation state
+// ---------------------------------------------------------------------------
+
+/// Total guest register slots across Integer (32), Vector (32), Flag (32), `FpFlag` (32).
+const TOTAL_GUEST_REG_SLOTS: usize = 128;
+
+/// Maximum CFG block count for promoting guest registers during Tier-0 (`opt_level = none`)
+/// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally.
+const TIER0_PROMOTE_MAX_BLOCKS: usize = 64;
+
+/// A guest architectural register promoted to a Cranelift SSA `Variable`.
+#[derive(Clone, Copy)]
+struct PromotedReg {
+    var: Variable,
+    cl_ty: cranelift_codegen::ir::Type,
+    offset: i32,
+}
+
+/// Map a guest [`Register`] into `0..TOTAL_GUEST_REG_SLOTS`.
+fn guest_reg_slot(reg: Register) -> Option<usize> {
+    let idx = usize::try_from(reg.index()).ok()?;
+    if idx >= 32 {
+        return None;
+    }
+    Some((reg.reg_type() as usize) * 32 + idx)
+}
+
+/// Reconstruct a guest [`Register`] from its flat slot index.
+const fn register_from_slot(slot: usize) -> Register {
+    let reg_type = match slot / 32 {
+        0 => RegisterType::Integer,
+        1 => RegisterType::Vector,
+        2 => RegisterType::Flag,
+        _ => RegisterType::FpFlag,
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    Register::new((slot % 32) as i32, reg_type)
+}
+
+/// Transient state for a single function compilation (reused across compiles
+/// via a thread-local scratch container).
+struct CodeGenState {
+    /// Dense map from `BasicBlockId::index()` to Cranelift `Block`.
+    block_map: Vec<Option<cranelift_codegen::ir::Block>>,
+    /// Dense map from `OperandId::index()` (local variables) to Cranelift `Variable`.
+    var_map: Vec<Option<Variable>>,
+    /// Dense map from `OperandId::index()` to cached Cranelift `Value`.
+    value_cache: Vec<Option<Value>>,
+    /// Promoted guest architectural registers indexed by [`guest_reg_slot`].
+    promoted_regs: [Option<PromotedReg>; TOTAL_GUEST_REG_SLOTS],
+    /// Compact list of all promoted register slot indices (for reload after `Call`).
+    promoted_indices: Vec<u8>,
+    /// Compact list of written promoted register slot indices (for flush before `Call`/`Return`).
+    written_promoted_indices: Vec<u8>,
+    /// Guest CPU-context pointer (the function's first argument), if any.
+    ctx_ptr: Option<Value>,
+    /// Dedicated Cranelift entry block holding the function parameters.
+    param_block: Option<cranelift_codegen::ir::Block>,
+}
+
+impl CodeGenState {
+    fn new() -> Self {
+        Self {
+            block_map: Vec::new(),
+            var_map: Vec::new(),
+            value_cache: Vec::new(),
+            promoted_regs: [None; TOTAL_GUEST_REG_SLOTS],
+            promoted_indices: Vec::with_capacity(32),
+            written_promoted_indices: Vec::with_capacity(32),
+            ctx_ptr: None,
+            param_block: None,
+        }
+    }
+
+    /// Clear transient entries while preserving heap allocations for reuse.
+    fn reset(&mut self) {
+        self.block_map.clear();
+        self.var_map.clear();
+        self.value_cache.clear();
+        for &slot in &self.promoted_indices {
+            self.promoted_regs[usize::from(slot)] = None;
+        }
+        self.promoted_indices.clear();
+        self.written_promoted_indices.clear();
+        self.ctx_ptr = None;
+        self.param_block = None;
+    }
+
+    fn set_block(&mut self, idx: u32, block: cranelift_codegen::ir::Block) {
+        let i = idx as usize;
+        if i >= self.block_map.len() {
+            self.block_map.resize(i + 1, None);
+        }
+        self.block_map[i] = Some(block);
+    }
+
+    fn get_block(&self, idx: u32) -> Option<cranelift_codegen::ir::Block> {
+        self.block_map.get(idx as usize).copied().flatten()
+    }
+
+    fn set_cached_value(&mut self, idx: u32, val: Value) {
+        let i = idx as usize;
+        if i >= self.value_cache.len() {
+            self.value_cache.resize(i + 1, None);
+        }
+        self.value_cache[i] = Some(val);
+    }
+
+    fn get_cached_value(&self, idx: u32) -> Option<Value> {
+        self.value_cache.get(idx as usize).copied().flatten()
+    }
+
+    /// Get or create a Cranelift Variable for the given local variable operand.
+    fn get_or_create_var(
+        &mut self,
+        operand_id: OperandId,
+        ty: cranelift_codegen::ir::Type,
+        builder: &mut FunctionBuilder,
+    ) -> Variable {
+        let i = operand_id.index() as usize;
+        if let Some(Some(var)) = self.var_map.get(i) {
+            return *var;
+        }
+        let var = builder.declare_var(ty);
+        if i >= self.var_map.len() {
+            self.var_map.resize(i + 1, None);
+        }
+        self.var_map[i] = Some(var);
+        var
+    }
+}
+
+/// Thread-local reusable Cranelift compilation scratch buffers.
+struct CompileScratch {
+    builder_ctx: FunctionBuilderContext,
+    cl_ctx: Context,
+    state: CodeGenState,
+}
+
+thread_local! {
+    static COMPILE_SCRATCH: std::cell::RefCell<CompileScratch> = std::cell::RefCell::new(CompileScratch {
+        builder_ctx: FunctionBuilderContext::new(),
+        cl_ctx: Context::new(),
+        state: CodeGenState::new(),
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Compile the IR in `cctx` using the given Cranelift ISA.
+///
+/// This is the shared backend used by both `x86_64` and ARM64 code generators.
+///
+/// # Errors
+///
+/// Returns [`CodeGenError`] if compilation fails.
+// Takes the target ISA by value: callers hand it to the compiler for the
+// duration of this compilation.
+#[allow(clippy::needless_pass_by_value)]
+pub fn compile_with_isa(
+    cctx: &CompilerContext,
+    isa: Arc<dyn TargetIsa>,
+) -> Result<CompiledFunction, CodeGenError> {
+    // -- 1. Build function signature -----------------------------------------
+    let call_conv = isa.default_call_conv();
+    let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+
+    for &arg_ty in &cctx.func_arg_types {
+        sig.params.push(AbiParam::new(to_cl_type(arg_ty)));
+    }
+    if cctx.func_return_type != OperandType::None {
+        sig.returns
+            .push(AbiParam::new(to_cl_type(cctx.func_return_type)));
+    }
+
+    // -- 2-5. Lower and compile reusing thread-local Cranelift buffers -------
+    COMPILE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let CompileScratch {
+            builder_ctx,
+            cl_ctx,
+            state,
+        } = &mut *scratch;
+
+        cl_ctx.clear();
+        cl_ctx.func.signature = sig;
+        state.reset();
+
+        {
+            let mut builder = FunctionBuilder::new(&mut cl_ctx.func, builder_ctx);
+            create_blocks(cctx, &mut builder, state);
+            lower_cfg(cctx, &mut builder, state)?;
+            builder.finalize();
+        }
+
+        let compiled = cl_ctx
+            .compile(
+                &*isa,
+                &mut cranelift_codegen::control::ControlPlane::default(),
+            )
+            .map_err(|e| CodeGenError::Cranelift(format!("{e:?}")))?;
+
+        let code = compiled.code_buffer().to_vec();
+
+        Ok(CompiledFunction::new(
+            code,
+            UnwindInfo::default(),
+            RelocInfo::default(),
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Block creation
+// ---------------------------------------------------------------------------
+
+/// Create a Cranelift block for each live block in the CFG.
+fn create_blocks(cctx: &CompilerContext, builder: &mut FunctionBuilder, state: &mut CodeGenState) {
+    let cfg = &cctx.cfg;
+
+    // Dedicated entry block carrying the function parameters; it jumps to the
+    // CFG entry. This keeps the CFG entry branch-targetable (loop back-edges).
+    let param_block = builder.create_block();
+    builder.append_block_params_for_function_params(param_block);
+    state.param_block = Some(param_block);
+
+    let mut block_id = cfg.blocks_first();
+    while !block_id.is_none() {
+        let cl_block = builder.create_block();
+        state.set_block(block_id.index(), cl_block);
+        block_id = cfg.block(block_id).list_next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest register SSA promotion
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegScan {
+    Unused,
+    Single(OperandType),
+    Conflict,
+}
+
+impl RegScan {
+    fn observe(&mut self, ty: OperandType) {
+        if ty == OperandType::None {
+            *self = Self::Conflict;
+            return;
+        }
+        match *self {
+            Self::Unused => *self = Self::Single(ty),
+            Self::Single(prev) if prev == ty => {}
+            Self::Single(_) | Self::Conflict => *self = Self::Conflict,
+        }
+    }
+}
+
+/// Promote all single-type guest registers touched in `cctx` to Cranelift SSA
+/// `Variable`s loaded once in `param_block`.
+fn promote_guest_registers(
+    cctx: &CompilerContext,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+) {
+    let Some(base) = state.ctx_ptr else {
+        return;
+    };
+    let cfg = &cctx.cfg;
+    if !cctx.options.contains(CompilerOptions::OPTIMIZE)
+        && cfg.blocks_count() > TIER0_PROMOTE_MAX_BLOCKS
+    {
+        return;
+    }
+
+    let mut scan = [RegScan::Unused; TOTAL_GUEST_REG_SLOTS];
+    let mut written = [false; TOTAL_GUEST_REG_SLOTS];
+
+    let mut block_id = cfg.blocks_first();
+    while !block_id.is_none() {
+        let mut op_id = cfg.block(block_id).operations_first;
+        while !op_id.is_none() {
+            let op = cfg.operation(op_id);
+            for &src_id in &op.sources {
+                if !src_id.is_none() {
+                    let operand = cfg.operand(src_id);
+                    if operand.kind == OperandKind::Register {
+                        let reg = Register::unpack(operand.value);
+                        if let Some(slot) = guest_reg_slot(reg) {
+                            scan[slot].observe(operand.ty);
+                        }
+                    }
+                }
+            }
+            for &dest_id in &op.destinations {
+                if !dest_id.is_none() {
+                    let operand = cfg.operand(dest_id);
+                    if operand.kind == OperandKind::Register {
+                        let reg = Register::unpack(operand.value);
+                        if let Some(slot) = guest_reg_slot(reg) {
+                            scan[slot].observe(operand.ty);
+                            written[slot] = true;
+                        }
+                    }
+                }
+            }
+            op_id = op.list_next;
+        }
+        block_id = cfg.block(block_id).list_next;
+    }
+
+    for slot in 0..TOTAL_GUEST_REG_SLOTS {
+        if let RegScan::Single(ir_ty) = scan[slot] {
+            let reg = register_from_slot(slot);
+            let offset = i32::try_from(NativeContext::get_register_offset(reg))
+                .expect("register offset fits in i32");
+            let cl_ty = to_cl_type(ir_ty);
+            let var = builder.declare_var(cl_ty);
+            let initial = builder.ins().load(cl_ty, MemFlags::trusted(), base, offset);
+            builder.def_var(var, initial);
+            state.promoted_regs[slot] = Some(PromotedReg { var, cl_ty, offset });
+            #[allow(clippy::cast_possible_truncation)]
+            let slot_u8 = slot as u8;
+            state.promoted_indices.push(slot_u8);
+            if written[slot] {
+                state.written_promoted_indices.push(slot_u8);
+            }
+        }
+    }
+}
+
+/// Store every written promoted guest register back to `NativeContext` (before
+/// a `Call`, `Tailcall`, or `Return`).
+fn flush_guest_registers(builder: &mut FunctionBuilder, state: &CodeGenState) {
+    let Some(base) = state.ctx_ptr else {
+        return;
+    };
+    for &slot in &state.written_promoted_indices {
+        if let Some(p) = state.promoted_regs[usize::from(slot)] {
+            let val = builder.use_var(p.var);
+            builder
+                .ins()
+                .store(MemFlags::trusted(), val, base, p.offset);
+        }
+    }
+}
+
+/// Reload promoted guest registers from `NativeContext` after a host `Call`
+/// (which may have modified guest registers, e.g. `svc` or `SoftFloat` FPSR).
+fn reload_guest_registers(builder: &mut FunctionBuilder, state: &CodeGenState) {
+    let Some(base) = state.ctx_ptr else {
+        return;
+    };
+    for &slot in &state.promoted_indices {
+        if let Some(p) = state.promoted_regs[usize::from(slot)] {
+            let val = builder
+                .ins()
+                .load(p.cl_ty, MemFlags::trusted(), base, p.offset);
+            builder.def_var(p.var, val);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CFG lowering
+// ---------------------------------------------------------------------------
+
+/// Walk the CFG in block-list order and lower each operation.
+fn lower_cfg(
+    cctx: &CompilerContext,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+) -> Result<(), CodeGenError> {
+    let cfg = &cctx.cfg;
+
+    // Emit the dedicated entry/param block: bind arguments (capturing the guest
+    // context pointer), promote guest registers into SSA variables, then jump
+    // to the CFG entry block.
+    let param_block = state.param_block.expect("param block created");
+    builder.switch_to_block(param_block);
+    state.ctx_ptr = builder.block_params(param_block).first().copied();
+    bind_function_args(cctx, builder, state, param_block);
+    promote_guest_registers(cctx, builder, state);
+    let cfg_entry = state
+        .get_block(cfg.entry().index())
+        .expect("cfg entry block");
+    builder.ins().jump(cfg_entry, &[]);
+
+    let mut block_id = cfg.blocks_first();
+
+    while !block_id.is_none() {
+        let cl_block = state.get_block(block_id.index()).expect("cfg block");
+        builder.switch_to_block(cl_block);
+
+        // Walk the operation linked list for this block.
+        let block = cfg.block(block_id);
+        let mut op_id = block.operations_first;
+
+        while !op_id.is_none() {
+            lower_operation(cctx, builder, state, op_id, block_id)?;
+            op_id = cfg.operation(op_id).list_next;
+        }
+
+        // Ensure the block is terminated. If the last operation was not a
+        // branch/return, emit a fall-through jump to the next block.
+        ensure_block_terminated(cfg, builder, state, block_id);
+
+        block_id = cfg.block(block_id).list_next;
+    }
+
+    // Seal every block only after all blocks and their edges are emitted: a
+    // loop header's predecessors include the later back-edge, so per-block
+    // sealing in list order would seal it before that edge is known.
+    builder.seal_all_blocks();
+    Ok(())
+}
+
+/// Bind function argument values (from block params) to our IR variables.
+///
+/// Defines a variable for every `LoadArgument` op *anywhere* in the function,
+/// not just in the entry block: a guest `RET` in a later block loads the context
+/// pointer (argument 0) via `LoadArgument`, and that must resolve to the real
+/// parameter rather than an undefined value. The definitions are emitted while
+/// switched to the entry block, whose parameters dominate all blocks, so uses in
+/// any block are valid.
+fn bind_function_args(
+    cctx: &CompilerContext,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    entry_block: cranelift_codegen::ir::Block,
+) {
+    let cfg = &cctx.cfg;
+    let params = builder.block_params(entry_block).to_vec();
+
+    // Walk every block looking for LoadArgument instructions.
+    let mut block_id = cfg.blocks_first();
+    while !block_id.is_none() {
+        let mut op_id = cfg.block(block_id).operations_first;
+        while !op_id.is_none() {
+            let op = cfg.operation(op_id);
+            if op.instruction == Instruction::LoadArgument {
+                let dest_id = op.destination();
+                let arg_idx_id = op.get_source(0);
+                let arg_idx_operand = cfg.operand(arg_idx_id);
+
+                if arg_idx_operand.kind == OperandKind::Constant {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let idx = arg_idx_operand.value as usize;
+                    if idx < params.len() {
+                        let dest_operand = cfg.operand(dest_id);
+                        let cl_ty = to_cl_type(dest_operand.ty);
+                        let var = state.get_or_create_var(dest_id, cl_ty, builder);
+                        builder.def_var(var, params[idx]);
+                    }
+                }
+            }
+            op_id = cfg.operation(op_id).list_next;
+        }
+        block_id = cfg.block(block_id).list_next;
+    }
+}
+
+/// Ensure a block ends with a terminator instruction.
+fn ensure_block_terminated(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &CodeGenState,
+    block_id: BasicBlockId,
+) {
+    // Check if the block's last operation was already a terminator.
+    let block = cfg.block(block_id);
+    if !block.operations_last.is_none() {
+        let last_op = cfg.operation(block.operations_last);
+        match last_op.instruction {
+            Instruction::Return | Instruction::Tailcall => return,
+            Instruction::BranchIf => return,
+            _ => {}
+        }
+    }
+
+    let block = cfg.block(block_id);
+    let succ_count = block.successors_count();
+
+    if succ_count == 0 {
+        // No successors and no terminator: emit a trap (unreachable code).
+        builder
+            .ins()
+            .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+    } else if succ_count == 1 {
+        // Unconditional jump to the single successor.
+        let target = block.get_successor(0);
+        if let Some(cl_target) = state.get_block(target.index()) {
+            builder.ins().jump(cl_target, &[]);
+        } else {
+            builder
+                .ins()
+                .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        }
+    }
+    // If succ_count == 2, the BranchIf lowering should have already
+    // emitted the conditional branch + fallthrough jump.
+}
+
+// ---------------------------------------------------------------------------
+// Operation lowering
+// ---------------------------------------------------------------------------
+
+/// Resolve an operand to a Cranelift Value.
+fn resolve_operand(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    operand_id: OperandId,
+) -> Value {
+    if operand_id.is_none() {
+        // Return a dummy zero value for NONE operands.
+        return builder.ins().iconst(types::I64, 0);
+    }
+
+    // Check cache first.
+    if let Some(val) = state.get_cached_value(operand_id.index()) {
+        return val;
+    }
+
+    let operand = cfg.operand(operand_id);
+    let cl_ty = to_cl_type(operand.ty);
+
+    match operand.kind {
+        OperandKind::Constant => {
+            let val = materialize_constant(builder, operand.ty, operand.value);
+            state.set_cached_value(operand_id.index(), val);
+            val
+        }
+        OperandKind::LocalVariable => {
+            let var = state.get_or_create_var(operand_id, cl_ty, builder);
+            builder.use_var(var)
+        }
+        OperandKind::Register => {
+            // Promoted guest registers stay in Cranelift SSA variables (host CPU
+            // registers) across the function; unpromoted fall back to context load.
+            if let Some(base) = state.ctx_ptr {
+                let reg = Register::unpack(operand.value);
+                if let Some(slot) = guest_reg_slot(reg) {
+                    if let Some(p) = state.promoted_regs[slot] {
+                        return builder.use_var(p.var);
+                    }
+                }
+                let offset = i32::try_from(NativeContext::get_register_offset(reg))
+                    .expect("register offset fits in i32");
+                builder.ins().load(cl_ty, MemFlags::trusted(), base, offset)
+            } else {
+                // No context bound (non-guest function): fall back to a proxy
+                // variable, matching the previous behaviour.
+                let var = state.get_or_create_var(operand_id, cl_ty, builder);
+                builder.use_var(var)
+            }
+        }
+        _ => {
+            // Label, Memory, Undefined, None -- produce a zero.
+            builder.ins().iconst(types::I64, 0)
+        }
+    }
+}
+
+/// Materialize a constant operand as a Cranelift Value.
+fn materialize_constant(builder: &mut FunctionBuilder, ty: OperandType, value: u64) -> Value {
+    match ty {
+        OperandType::I32 => {
+            #[allow(clippy::cast_possible_wrap)]
+            let v = value as i32;
+            builder.ins().iconst(types::I32, i64::from(v))
+        }
+        OperandType::I64 => {
+            #[allow(clippy::cast_possible_wrap)]
+            let v = value as i64;
+            builder.ins().iconst(types::I64, v)
+        }
+        OperandType::FP32 => {
+            let f = f32::from_bits(value as u32);
+            builder.ins().f32const(f)
+        }
+        OperandType::FP64 => {
+            let f = f64::from_bits(value);
+            builder.ins().f64const(f)
+        }
+        OperandType::V128 => {
+            // Represent as i64 for now; full vector constant support deferred.
+            #[allow(clippy::cast_possible_wrap)]
+            let v = value as i64;
+            builder.ins().iconst(types::I64, v)
+        }
+        OperandType::None => builder.ins().iconst(types::I64, 0),
+    }
+}
+
+/// Read a lane index from a constant operand (the index the IR emitter encoded
+/// for a vector extract/insert).
+fn lane_index(cfg: &crate::translation::ControlFlowGraph, idx_id: OperandId) -> u8 {
+    (cfg.operand(idx_id).value & 0xFF) as u8
+}
+
+/// Define a destination operand variable with the given Cranelift Value.
+fn define_dest(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    dest_id: OperandId,
+    val: Value,
+) {
+    if dest_id.is_none() {
+        return;
+    }
+    let operand = cfg.operand(dest_id);
+
+    // Writes to a guest register update the promoted SSA variable (flushed on
+    // Call/Return) or store directly into the NativeContext when unpromoted.
+    if operand.kind == OperandKind::Register {
+        if let Some(base) = state.ctx_ptr {
+            let reg = Register::unpack(operand.value);
+            if let Some(slot) = guest_reg_slot(reg) {
+                if let Some(p) = state.promoted_regs[slot] {
+                    builder.def_var(p.var, val);
+                    return;
+                }
+            }
+            let offset = i32::try_from(NativeContext::get_register_offset(reg))
+                .expect("register offset fits in i32");
+            builder.ins().store(MemFlags::trusted(), val, base, offset);
+            return;
+        }
+    }
+
+    let cl_ty = to_cl_type(operand.ty);
+    // Env-gated (`LOWER_TRACE`, cached in OnceLock) mismatch diagnostic.
+    if lower_trace_enabled() {
+        let actual = builder.func.dfg.value_type(val);
+        if actual != cl_ty {
+            let inst = CURRENT_INST.with(std::cell::Cell::get);
+            eprintln!(
+                "[lower] def_var mismatch: inst {inst:?} declared {cl_ty} (ir {:?}) value {actual}",
+                operand.ty
+            );
+        }
+    }
+    let var = state.get_or_create_var(dest_id, cl_ty, builder);
+    builder.def_var(var, val);
+}
+
+thread_local! {
+    /// The IR instruction currently being lowered, for the `LOWER_TRACE`
+    /// mismatch diagnostic in [`define_dest`].
+    static CURRENT_INST: std::cell::Cell<Option<Instruction>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lower a single operation to Cranelift IR.
+#[allow(clippy::too_many_lines)]
+fn lower_operation(
+    cctx: &CompilerContext,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op_id: OperationId,
+    block_id: BasicBlockId,
+) -> Result<(), CodeGenError> {
+    let cfg = &cctx.cfg;
+    let op = cfg.operation(op_id);
+    let inst = op.instruction;
+    let dest_id = op.destination();
+    CURRENT_INST.with(|c| c.set(Some(inst)));
+
+    match inst {
+        // -- Arithmetic -----------------------------------------------------
+        Instruction::Add => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let ty = cfg.operand(s0).ty;
+            let result = if ty == OperandType::FP32 || ty == OperandType::FP64 {
+                builder.ins().fadd(a, b)
+            } else {
+                builder.ins().iadd(a, b)
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::Subtract => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let ty = cfg.operand(s0).ty;
+            let result = if ty == OperandType::FP32 || ty == OperandType::FP64 {
+                builder.ins().fsub(a, b)
+            } else {
+                builder.ins().isub(a, b)
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::Multiply => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let ty = cfg.operand(s0).ty;
+            let result = if ty == OperandType::FP32 || ty == OperandType::FP64 {
+                builder.ins().fmul(a, b)
+            } else {
+                builder.ins().imul(a, b)
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::Divide => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let ty = cfg.operand(s0).ty;
+            let result = if ty == OperandType::FP32 || ty == OperandType::FP64 {
+                builder.ins().fdiv(a, b)
+            } else {
+                builder.ins().sdiv(a, b)
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::DivideUI => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().udiv(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::Negate => {
+            let s0 = op.get_source(0);
+            let a = resolve_operand(cfg, builder, state, s0);
+            let ty = cfg.operand(s0).ty;
+            let result = if ty == OperandType::FP32 || ty == OperandType::FP64 {
+                builder.ins().fneg(a)
+            } else {
+                builder.ins().ineg(a)
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::Multiply64HighSI => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().smulhi(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::Multiply64HighUI => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().umulhi(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+
+        // -- Bitwise --------------------------------------------------------
+        Instruction::BitwiseAnd => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().band(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::BitwiseOr => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().bor(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::BitwiseExclusiveOr => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().bxor(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::BitwiseNot => {
+            let s0 = op.get_source(0);
+            let a = resolve_operand(cfg, builder, state, s0);
+            let result = builder.ins().bnot(a);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+
+        // -- Shifts ---------------------------------------------------------
+        Instruction::ShiftLeft => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().ishl(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::ShiftRightSI => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().sshr(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::ShiftRightUI => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().ushr(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::RotateRight => {
+            let (s0, s1) = (op.get_source(0), op.get_source(1));
+            let a = resolve_operand(cfg, builder, state, s0);
+            let b = resolve_operand(cfg, builder, state, s1);
+            let result = builder.ins().rotr(a, b);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+
+        // -- Extensions -----------------------------------------------------
+        Instruction::SignExtend8 => {
+            lower_sign_extend(cfg, builder, state, op, dest_id, 8)?;
+        }
+        Instruction::SignExtend16 => {
+            lower_sign_extend(cfg, builder, state, op, dest_id, 16)?;
+        }
+        Instruction::SignExtend32 => {
+            lower_sign_extend(cfg, builder, state, op, dest_id, 32)?;
+        }
+        Instruction::ZeroExtend8 => {
+            lower_zero_extend(cfg, builder, state, op, dest_id, 8)?;
+        }
+        Instruction::ZeroExtend16 => {
+            lower_zero_extend(cfg, builder, state, op, dest_id, 16)?;
+        }
+        Instruction::ZeroExtend32 => {
+            lower_zero_extend(cfg, builder, state, op, dest_id, 32)?;
+        }
+
+        // -- Conversions ----------------------------------------------------
+        Instruction::ConvertI64ToI32 => {
+            let s0 = op.get_source(0);
+            let a = resolve_operand(cfg, builder, state, s0);
+            // `ireduce` requires a source strictly wider than the target; if the
+            // value is already 32-bit (the convert is a no-op), pass it through.
+            let result = if builder.func.dfg.value_type(a) == types::I32 {
+                a
+            } else {
+                builder.ins().ireduce(types::I32, a)
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::ConvertToFP => {
+            let s0 = op.get_source(0);
+            let a = resolve_operand(cfg, builder, state, s0);
+            let dest_ty = if dest_id.is_none() {
+                types::F64
+            } else {
+                to_cl_type(cfg.operand(dest_id).ty)
+            };
+            let src_ty = builder.func.dfg.value_type(a);
+            let result = match (src_ty, dest_ty) {
+                (types::F32, types::F64) => builder.ins().fpromote(types::F64, a),
+                (types::F64, types::F32) => builder.ins().fdemote(types::F32, a),
+                (s, d) if s == d => a,
+                _ => builder.ins().fcvt_from_sint(dest_ty, a),
+            };
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::ConvertToFPUI => {
+            let s0 = op.get_source(0);
+            let a = resolve_operand(cfg, builder, state, s0);
+            let dest_ty = if dest_id.is_none() {
+                types::F64
+            } else {
+                to_cl_type(cfg.operand(dest_id).ty)
+            };
+            let result = builder.ins().fcvt_from_uint(dest_ty, a);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::ConvertToSIntSat => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let dest_ty = to_cl_type(cfg.operand(dest_id).ty);
+            // `fcvt_to_sint_sat` truncates toward zero, clamps out-of-range to
+            // INT_MIN/MAX, and maps NaN -> 0 -- exactly AArch64 `FCVTZS`.
+            let result = builder.ins().fcvt_to_sint_sat(dest_ty, a);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::ConvertToUIntSat => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let dest_ty = to_cl_type(cfg.operand(dest_id).ty);
+            // `fcvt_to_uint_sat` clamps to 0..=UINT_MAX and maps NaN -> 0 -- `FCVTZU`.
+            let result = builder.ins().fcvt_to_uint_sat(dest_ty, a);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::FpRound => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            // Source 1 is the rounding-mode selector constant.
+            let mode = cfg.operand(op.get_source(1)).value;
+            let result = lower_fp_round(builder, a, mode);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+
+        // -- Misc -----------------------------------------------------------
+        Instruction::ByteSwap => {
+            let s0 = op.get_source(0);
+            let a = resolve_operand(cfg, builder, state, s0);
+            let result = builder.ins().bswap(a);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::CountLeadingZeros => {
+            let s0 = op.get_source(0);
+            let a = resolve_operand(cfg, builder, state, s0);
+            let result = builder.ins().clz(a);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+
+        // -- Copy -----------------------------------------------------------
+        Instruction::Copy => {
+            let s0 = op.get_source(0);
+            let val = resolve_operand(cfg, builder, state, s0);
+            define_dest(cfg, builder, state, dest_id, val);
+        }
+
+        // -- Compare --------------------------------------------------------
+        Instruction::Compare => {
+            lower_compare(cfg, builder, state, op, dest_id)?;
+        }
+
+        // -- Conditional select ---------------------------------------------
+        Instruction::ConditionalSelect => {
+            // sources: [cond, true_val, false_val]
+            let cond = resolve_operand(cfg, builder, state, op.get_source(0));
+            let true_val = resolve_operand(cfg, builder, state, op.get_source(1));
+            let false_val = resolve_operand(cfg, builder, state, op.get_source(2));
+            let result = builder.ins().select(cond, true_val, false_val);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+
+        // -- Memory ---------------------------------------------------------
+        Instruction::Load => {
+            let s0 = op.get_source(0); // address
+            let addr = resolve_operand(cfg, builder, state, s0);
+            let dest_ty = if dest_id.is_none() {
+                types::I64
+            } else {
+                to_cl_type(cfg.operand(dest_id).ty)
+            };
+            let result = builder.ins().load(dest_ty, MemFlags::new(), addr, 0);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::Load8 => {
+            let s0 = op.get_source(0);
+            let addr = resolve_operand(cfg, builder, state, s0);
+            let result = builder.ins().load(types::I8, MemFlags::new(), addr, 0);
+            let extended = builder.ins().uextend(types::I32, result);
+            define_dest(cfg, builder, state, dest_id, extended);
+        }
+        Instruction::Load16 => {
+            let s0 = op.get_source(0);
+            let addr = resolve_operand(cfg, builder, state, s0);
+            let result = builder.ins().load(types::I16, MemFlags::new(), addr, 0);
+            let extended = builder.ins().uextend(types::I32, result);
+            define_dest(cfg, builder, state, dest_id, extended);
+        }
+        Instruction::Store => {
+            let s0 = op.get_source(0); // address
+            let s1 = op.get_source(1); // value
+            let addr = resolve_operand(cfg, builder, state, s0);
+            let val = resolve_operand(cfg, builder, state, s1);
+            builder.ins().store(MemFlags::new(), val, addr, 0);
+        }
+        Instruction::Store8 => {
+            let s0 = op.get_source(0);
+            let s1 = op.get_source(1);
+            let addr = resolve_operand(cfg, builder, state, s0);
+            let val = resolve_operand(cfg, builder, state, s1);
+            let truncated = builder.ins().ireduce(types::I8, val);
+            builder.ins().store(MemFlags::new(), truncated, addr, 0);
+        }
+        Instruction::Store16 => {
+            let s0 = op.get_source(0);
+            let s1 = op.get_source(1);
+            let addr = resolve_operand(cfg, builder, state, s0);
+            let val = resolve_operand(cfg, builder, state, s1);
+            let truncated = builder.ins().ireduce(types::I16, val);
+            builder.ins().store(MemFlags::new(), truncated, addr, 0);
+        }
+        Instruction::StackAlloc => {
+            // Emit a stack slot and return its address.
+            let s0 = op.get_source(0); // size
+            let size_operand = cfg.operand(s0);
+            #[allow(clippy::cast_possible_truncation)]
+            let size = if size_operand.kind == OperandKind::Constant {
+                size_operand.value as u32
+            } else {
+                16 // default allocation size
+            };
+            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                size,
+                0,
+            ));
+            let result = builder.ins().stack_addr(types::I64, slot, 0);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::MemoryBarrier => {
+            builder.ins().fence();
+        }
+
+        // -- Control flow ---------------------------------------------------
+        Instruction::BranchIf => {
+            lower_branch_if(cfg, builder, state, op, block_id)?;
+        }
+        Instruction::Return => {
+            if op.sources.is_empty() {
+                flush_guest_registers(builder, state);
+                builder.ins().return_(&[]);
+            } else {
+                let s0 = op.get_source(0);
+                let val = resolve_operand(cfg, builder, state, s0);
+                flush_guest_registers(builder, state);
+                builder.ins().return_(&[val]);
+            }
+        }
+        Instruction::Call => {
+            lower_call(cctx, cfg, builder, state, op, dest_id)?;
+        }
+        Instruction::Tailcall => {
+            // Lower as a regular call followed by return for now.
+            // True tail calls require Cranelift tail-call support.
+            lower_call(cctx, cfg, builder, state, op, dest_id)?;
+            flush_guest_registers(builder, state);
+            if let Some(val) = state.get_cached_value(dest_id.index()) {
+                builder.ins().return_(&[val]);
+            } else {
+                builder.ins().return_(&[]);
+            }
+        }
+
+        // -- Argument loading -----------------------------------------------
+        Instruction::LoadArgument => {
+            // Already handled in bind_function_args; but if we encounter it
+            // during normal lowering, just produce the variable read.
+            if !dest_id.is_none() {
+                let dest_operand = cfg.operand(dest_id);
+                let cl_ty = to_cl_type(dest_operand.ty);
+                let var = state.get_or_create_var(dest_id, cl_ty, builder);
+                let val = builder.use_var(var);
+                state.set_cached_value(dest_id.index(), val);
+            }
+        }
+
+        // -- Compare-and-swap (atomics) ------------------------------------
+        Instruction::CompareAndSwap
+        | Instruction::CompareAndSwap16
+        | Instruction::CompareAndSwap8 => {
+            lower_compare_and_swap(cfg, builder, state, op, inst, dest_id)?;
+        }
+
+        // -- Vector operations ----------------------------------------------
+        Instruction::VectorZero => {
+            // An all-zero V128 (broadcast a zero byte across all 16 lanes).
+            let zero = builder.ins().iconst(types::I8, 0);
+            let result = builder.ins().splat(types::I8X16, zero);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::VectorOne => {
+            // An all-ones V128 (broadcast 0xFF across all 16 byte lanes).
+            let ones = builder.ins().iconst(types::I8, 0xFF);
+            let result = builder.ins().splat(types::I8X16, ones);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::VectorCreateScalar => {
+            // Scalar -> vector with the scalar in lane 0 (rest zero).
+            let scalar = resolve_operand(cfg, builder, state, op.get_source(0));
+            let scalar_ty = cfg.operand(op.get_source(0)).ty;
+            let vec = builder
+                .ins()
+                .scalar_to_vector(laned_type(scalar_ty), scalar);
+            let result = vec_bitcast(builder, types::I8X16, vec);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::VectorExtract => {
+            // Extract lane `index` (units of the destination scalar width).
+            let vec = resolve_operand(cfg, builder, state, op.get_source(0));
+            let index = lane_index(cfg, op.get_source(1));
+            let dest_ty = cfg.operand(dest_id).ty;
+            let laned = vec_bitcast(builder, laned_type(dest_ty), vec);
+            let result = builder.ins().extractlane(laned, index);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::VectorExtract16 | Instruction::VectorExtract8 => {
+            // Extract a 16- or 8-bit lane, zero-extended into the I32 destination.
+            let vec_ty = if inst == Instruction::VectorExtract16 {
+                types::I16X8
+            } else {
+                types::I8X16
+            };
+            let vec = resolve_operand(cfg, builder, state, op.get_source(0));
+            let index = lane_index(cfg, op.get_source(1));
+            let laned = vec_bitcast(builder, vec_ty, vec);
+            let lane = builder.ins().extractlane(laned, index);
+            let result = builder.ins().uextend(types::I32, lane);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::VectorInsert => {
+            // Insert a scalar into lane `index` (units of the scalar width).
+            let vec = resolve_operand(cfg, builder, state, op.get_source(0));
+            let value = resolve_operand(cfg, builder, state, op.get_source(1));
+            let value_ty = cfg.operand(op.get_source(1)).ty;
+            let index = lane_index(cfg, op.get_source(2));
+            let laned = vec_bitcast(builder, laned_type(value_ty), vec);
+            let inserted = builder.ins().insertlane(laned, value, index);
+            let result = vec_bitcast(builder, types::I8X16, inserted);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::VectorInsert16 | Instruction::VectorInsert8 => {
+            // Insert the low 16/8 bits of an I32 value into a lane.
+            let (narrow_ty, vec_ty) = if inst == Instruction::VectorInsert16 {
+                (types::I16, types::I16X8)
+            } else {
+                (types::I8, types::I8X16)
+            };
+            let vec = resolve_operand(cfg, builder, state, op.get_source(0));
+            let value = resolve_operand(cfg, builder, state, op.get_source(1));
+            let index = lane_index(cfg, op.get_source(2));
+            let narrowed = builder.ins().ireduce(narrow_ty, value);
+            let laned = vec_bitcast(builder, vec_ty, vec);
+            let inserted = builder.ins().insertlane(laned, narrowed, index);
+            let result = vec_bitcast(builder, types::I8X16, inserted);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+        Instruction::VectorZeroUpper64 | Instruction::VectorZeroUpper96 => {
+            // Keep lane 0 (the low 64 or 32 bits) and zero the rest by rebuilding
+            // the vector from that lane alone.
+            let laned_ty = if inst == Instruction::VectorZeroUpper64 {
+                types::I64X2
+            } else {
+                types::I32X4
+            };
+            let vec = resolve_operand(cfg, builder, state, op.get_source(0));
+            let laned = vec_bitcast(builder, laned_ty, vec);
+            let lane0 = builder.ins().extractlane(laned, 0u8);
+            let zeroed = builder.ins().scalar_to_vector(laned_ty, lane0);
+            let result = vec_bitcast(builder, types::I8X16, zeroed);
+            define_dest(cfg, builder, state, dest_id, result);
+        }
+
+        // -- Register allocator internals -----------------------------------
+        Instruction::Phi | Instruction::Spill | Instruction::SpillArg | Instruction::Fill => {
+            // Phi is handled by Cranelift's SSA construction (block params).
+            // Spill/Fill are register allocator concerns handled by Cranelift.
+            if !op.sources.is_empty() && !dest_id.is_none() {
+                let val = resolve_operand(cfg, builder, state, op.get_source(0));
+                define_dest(cfg, builder, state, dest_id, val);
+            }
+        }
+        Instruction::Clobber => {
+            // No-op: Cranelift manages clobbers internally.
+        }
+
+        // -- Context load/store (guest CPU state) ---------------------------
+        Instruction::LoadFromContext | Instruction::StoreToContext => {
+            // These are lowered as memory operations against the context
+            // pointer (first function argument). For now, treated as no-ops
+            // since the full context handling requires M2.8 (CPU state mgmt).
+        }
+
+        // -- Extended (intrinsic) instructions ------------------------------
+        Instruction::Extended => {
+            lower_intrinsic(cfg, builder, state, op, dest_id)?;
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Instruction-specific lowering helpers
+// ---------------------------------------------------------------------------
+
+/// Lower an `Extended` (intrinsic) operation to native Cranelift IR or a
+/// bit-exact `extern "C"` helper call. Returns [`CodeGenError::UnsupportedIntrinsic`]
+/// if an unmapped intrinsic is encountered rather than silently passing through
+/// operands.
+fn lower_intrinsic(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+) -> Result<(), CodeGenError> {
+    // Handle ARM64 FPSR system-register intrinsics first because `MRS_FPSR` has
+    // 0 sources and `MSR_FPSR` has no destination.
+    let base_opcode = Intrinsic::from_raw(op.intrinsic.opcode());
+    if base_opcode == Intrinsic::ARM64_MRS_FPSR {
+        if !dest_id.is_none() {
+            let zero = builder.ins().iconst(types::I32, 0);
+            define_dest(cfg, builder, state, dest_id, zero);
+        }
+        return Ok(());
+    }
+    if base_opcode == Intrinsic::ARM64_MSR_FPSR {
+        return Ok(());
+    }
+
+    if dest_id.is_none() || op.sources.is_empty() {
+        return Ok(());
+    }
+
+    // The packed integer compare intrinsics operate on a specific lane width:
+    // `PCMPEQ*` (equal) and `PCMPGT*` (signed greater-than, the TBL index range
+    // check and CMGT/CMLT NEON forms).
+    let cmp_lane = match op.intrinsic {
+        Intrinsic::X86_PCMPEQB => Some((types::I8X16, IntCC::Equal)),
+        Intrinsic::X86_PCMPEQW => Some((types::I16X8, IntCC::Equal)),
+        Intrinsic::X86_PCMPEQD => Some((types::I32X4, IntCC::Equal)),
+        Intrinsic::X86_PCMPEQQ => Some((types::I64X2, IntCC::Equal)),
+        Intrinsic::X86_PCMPGTB => Some((types::I8X16, IntCC::SignedGreaterThan)),
+        Intrinsic::X86_PCMPGTW => Some((types::I16X8, IntCC::SignedGreaterThan)),
+        Intrinsic::X86_PCMPGTD => Some((types::I32X4, IntCC::SignedGreaterThan)),
+        Intrinsic::X86_PCMPGTQ => Some((types::I64X2, IntCC::SignedGreaterThan)),
+        _ => None,
+    };
+    if let Some((lane_ty, cc)) = cmp_lane {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let (a, b) = (
+            vec_bitcast(builder, lane_ty, a),
+            vec_bitcast(builder, lane_ty, b),
+        );
+        // Vector `icmp` yields an all-ones / all-zeros mask per lane, matching
+        // `PCMPEQ`/`PCMPGT` (and AArch64 `CMEQ`/`CMGT`). Reinterpret it back to
+        // the `I8X16` register representation.
+        let mask = builder.ins().icmp(cc, a, b);
+        let result = vec_bitcast(builder, types::I8X16, mask);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // MOVLHPS builds a 128-bit vector from the low 64 bits of two operands:
+    // `dst = [src0.low64, src1.low64]` -- the primitive `x86_get_elements` uses
+    // to construct vector constants/immediates.
+    if op.intrinsic == Intrinsic::X86_MOVLHPS {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let a64 = vec_bitcast(builder, types::I64X2, a);
+        let b64 = vec_bitcast(builder, types::I64X2, b);
+        let lo = builder.ins().extractlane(a64, 0);
+        let hi = builder.ins().extractlane(b64, 0);
+        let v = builder.ins().scalar_to_vector(types::I64X2, lo);
+        let v = builder.ins().insertlane(v, hi, 1);
+        let result = vec_bitcast(builder, types::I8X16, v);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // The bitwise intrinsics act on the whole 128-bit register (`I8X16`).
+    let bitwise = matches!(
+        op.intrinsic,
+        Intrinsic::X86_PAND | Intrinsic::X86_POR | Intrinsic::X86_PXOR | Intrinsic::X86_PANDN
+    );
+    if bitwise {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let result = match op.intrinsic {
+            Intrinsic::X86_PAND => builder.ins().band(a, b),
+            Intrinsic::X86_POR => builder.ins().bor(a, b),
+            Intrinsic::X86_PXOR => builder.ins().bxor(a, b),
+            // PANDN(a, b) = (NOT a) AND b == `band_not(b, a)` (`b & ~a`).
+            _ => builder.ins().band_not(b, a),
+        };
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed integer add / subtract / multiply at the lane width (`PADD*` / `PSUB*` / `PMULL*`).
+    let addsubmul = match op.intrinsic {
+        Intrinsic::X86_PADDB | Intrinsic::X86_PSUBB => Some(types::I8X16),
+        Intrinsic::X86_PADDW | Intrinsic::X86_PSUBW | Intrinsic::X86_PMULLW => Some(types::I16X8),
+        Intrinsic::X86_PADDD | Intrinsic::X86_PSUBD | Intrinsic::X86_PMULLD => Some(types::I32X4),
+        Intrinsic::X86_PADDQ | Intrinsic::X86_PSUBQ => Some(types::I64X2),
+        _ => None,
+    };
+    if let Some(lane_ty) = addsubmul {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let (a, b) = (
+            vec_bitcast(builder, lane_ty, a),
+            vec_bitcast(builder, lane_ty, b),
+        );
+        let r = match op.intrinsic {
+            Intrinsic::X86_PADDB
+            | Intrinsic::X86_PADDW
+            | Intrinsic::X86_PADDD
+            | Intrinsic::X86_PADDQ => builder.ins().iadd(a, b),
+            Intrinsic::X86_PMULLW | Intrinsic::X86_PMULLD => builder.ins().imul(a, b),
+            _ => builder.ins().isub(a, b),
+        };
+        let result = vec_bitcast(builder, types::I8X16, r);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // PBLENDVB: per-byte select using sign bit (bit 7) of mask lane.
+    if op.intrinsic == Intrinsic::X86_PBLENDVB {
+        lower_fp_blendv(cfg, builder, state, op, dest_id, types::I8X16, 7);
+        return Ok(());
+    }
+
+    // Packed move with zero/sign extend (`PMOVZX*` / `PMOVSX*`).
+    let widen = match op.intrinsic {
+        Intrinsic::X86_PMOVZXBW => Some((types::I8X16, false)),
+        Intrinsic::X86_PMOVZXWD => Some((types::I16X8, false)),
+        Intrinsic::X86_PMOVZXDQ => Some((types::I32X4, false)),
+        Intrinsic::X86_PMOVSXBW => Some((types::I8X16, true)),
+        Intrinsic::X86_PMOVSXWD => Some((types::I16X8, true)),
+        Intrinsic::X86_PMOVSXDQ => Some((types::I32X4, true)),
+        _ => None,
+    };
+    if let Some((src_ty, signed)) = widen {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let a = vec_bitcast(builder, src_ty, a);
+        let widened = if signed {
+            builder.ins().swiden_low(a)
+        } else {
+            builder.ins().uwiden_low(a)
+        };
+        let result = vec_bitcast(builder, types::I8X16, widened);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed shift by a scalar count (`PSLL*`/`PSRL*`/`PSRA*`).
+    let packed_shift = match op.intrinsic {
+        Intrinsic::X86_PSLLW => Some((types::I16X8, PackedShiftKind::Left)),
+        Intrinsic::X86_PSLLD => Some((types::I32X4, PackedShiftKind::Left)),
+        Intrinsic::X86_PSLLQ => Some((types::I64X2, PackedShiftKind::Left)),
+        Intrinsic::X86_PSRLW => Some((types::I16X8, PackedShiftKind::LogicalRight)),
+        Intrinsic::X86_PSRLD => Some((types::I32X4, PackedShiftKind::LogicalRight)),
+        Intrinsic::X86_PSRLQ => Some((types::I64X2, PackedShiftKind::LogicalRight)),
+        Intrinsic::X86_PSRAW => Some((types::I16X8, PackedShiftKind::ArithRight)),
+        Intrinsic::X86_PSRAD => Some((types::I32X4, PackedShiftKind::ArithRight)),
+        _ => None,
+    };
+    if let Some((lane_ty, kind)) = packed_shift {
+        let result = lower_packed_shift(cfg, builder, state, op, lane_ty, kind);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Scalar move to a general register (`MOVD`/`MOVQ`; C# `X86Cvtsi2si`).
+    if op.intrinsic == Intrinsic::X86_CVTSI2SI {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let lane_ty = if cfg.operand(dest_id).ty == OperandType::I64 {
+            types::I64X2
+        } else {
+            types::I32X4
+        };
+        let av = vec_bitcast(builder, lane_ty, a);
+        let result = builder.ins().extractlane(av, 0);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed f32 -> f64 widen (`CVTPS2PD`).
+    if op.intrinsic == Intrinsic::X86_CVTPS2PD {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let x = vec_bitcast(builder, types::F32X4, a);
+        let f = builder.ins().fvpromote_low(x);
+        let result = vec_bitcast(builder, types::I8X16, f);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed f64 -> f32 narrow (`CVTPD2PS`): demote 2 f64 lanes into low 2 f32 lanes,
+    // zeroing upper 2 f32 lanes per x86 semantics.
+    if op.intrinsic == Intrinsic::X86_CVTPD2PS {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let av = vec_bitcast(builder, types::F64X2, a);
+        let f0 = builder.ins().extractlane(av, 0);
+        let f1 = builder.ins().extractlane(av, 1);
+        let d0 = builder.ins().fdemote(types::F32, f0);
+        let d1 = builder.ins().fdemote(types::F32, f1);
+        let z = builder.ins().f32const(0.0f32);
+        let zv = builder.ins().splat(types::F32X4, z);
+        let r = builder.ins().insertlane(zv, d0, 0);
+        let r = builder.ins().insertlane(r, d1, 1);
+        let result = vec_bitcast(builder, types::I8X16, r);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Scalar signed int32/int64 -> f64 (`CVTSI2SD`): convert src1 to f64 in lane 0,
+    // preserving lane 1 from src0.
+    if op.intrinsic == Intrinsic::X86_CVTSI2SD {
+        let base = resolve_operand(cfg, builder, state, op.get_source(0));
+        let iv = resolve_operand(cfg, builder, state, op.get_source(1));
+        let f = builder.ins().fcvt_from_sint(types::F64, iv);
+        let basef = vec_bitcast(builder, types::F64X2, base);
+        let res = builder.ins().insertlane(basef, f, 0);
+        let result = vec_bitcast(builder, types::I8X16, res);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Scalar f64 or f32 -> integer (`CVTSD2SI` / `CVTSS2SI`): lane 0, rounded
+    // to nearest-even with x86 integer indefinite (`iN::MIN`) for NaN / out-of-range.
+    if matches!(
+        op.intrinsic,
+        Intrinsic::X86_CVTSD2SI | Intrinsic::X86_CVTSS2SI
+    ) {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let x = if op.intrinsic == Intrinsic::X86_CVTSD2SI {
+            let av = vec_bitcast(builder, types::F64X2, a);
+            builder.ins().extractlane(av, 0)
+        } else {
+            let av = vec_bitcast(builder, types::F32X4, a);
+            let f32_lane = builder.ins().extractlane(av, 0);
+            // Exact promotion to f64 preserves all values, infinities, NaNs, and
+            // ties-to-even rounding behaviour.
+            builder.ins().fpromote(types::F64, f32_lane)
+        };
+        let r = builder.ins().nearest(x);
+        let wide = cfg.operand(dest_id).ty == OperandType::I64;
+        #[allow(clippy::cast_precision_loss)]
+        let (int_ty, lo_c, hi_c, indef_c) = if wide {
+            (types::I64, i64::MIN as f64, -(i64::MIN as f64), i64::MIN)
+        } else {
+            (
+                types::I32,
+                f64::from(i32::MIN),
+                -f64::from(i32::MIN),
+                i64::from(i32::MIN),
+            )
+        };
+        let i = builder.ins().fcvt_to_sint_sat(int_ty, r);
+        let lo = builder.ins().f64const(lo_c);
+        let hi = builder.ins().f64const(hi_c);
+        let ge = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, r, lo);
+        let lt = builder.ins().fcmp(FloatCC::LessThan, r, hi);
+        let ok = builder.ins().band(ge, lt);
+        let indef = builder.ins().iconst(int_ty, indef_c);
+        let result = builder.ins().select(ok, i, indef);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed integer min/max at the lane width (`PMAX*`/`PMIN*`, signed and
+    // unsigned) -- the NEON SMAX/SMIN/UMAX/UMIN vector forms.
+    let minmax = match op.intrinsic {
+        Intrinsic::X86_PMAXSB | Intrinsic::X86_PMINSB => Some((types::I8X16, true)),
+        Intrinsic::X86_PMAXSW | Intrinsic::X86_PMINSW => Some((types::I16X8, true)),
+        Intrinsic::X86_PMAXSD | Intrinsic::X86_PMINSD => Some((types::I32X4, true)),
+        Intrinsic::X86_PMAXUB | Intrinsic::X86_PMINUB => Some((types::I8X16, false)),
+        Intrinsic::X86_PMAXUW | Intrinsic::X86_PMINUW => Some((types::I16X8, false)),
+        Intrinsic::X86_PMAXUD | Intrinsic::X86_PMINUD => Some((types::I32X4, false)),
+        _ => None,
+    };
+    if let Some((lane_ty, signed)) = minmax {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let (a, b) = (
+            vec_bitcast(builder, lane_ty, a),
+            vec_bitcast(builder, lane_ty, b),
+        );
+        let is_max = matches!(
+            op.intrinsic,
+            Intrinsic::X86_PMAXSB
+                | Intrinsic::X86_PMAXSW
+                | Intrinsic::X86_PMAXSD
+                | Intrinsic::X86_PMAXUB
+                | Intrinsic::X86_PMAXUW
+                | Intrinsic::X86_PMAXUD
+        );
+        let r = match (is_max, signed) {
+            (true, true) => builder.ins().smax(a, b),
+            (true, false) => builder.ins().umax(a, b),
+            (false, true) => builder.ins().smin(a, b),
+            (false, false) => builder.ins().umin(a, b),
+        };
+        let result = vec_bitcast(builder, types::I8X16, r);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed int32 -> f32 (`CVTDQ2PS`): per-lane signed convert, rounding to
+    // nearest-even -- exactly x86 under the default MXCSR the JIT runs with.
+    if op.intrinsic == Intrinsic::X86_CVTDQ2PS {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let ai = vec_bitcast(builder, types::I32X4, a);
+        let f = builder.ins().fcvt_from_sint(types::F32X4, ai);
+        let result = vec_bitcast(builder, types::I8X16, f);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed f32 -> int32 (`CVTPS2DQ`): round to nearest-even (default MXCSR),
+    // with the x86 "integer indefinite" 0x8000_0000 for NaN / out-of-range lanes.
+    if op.intrinsic == Intrinsic::X86_CVTPS2DQ {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let x = vec_bitcast(builder, types::F32X4, a);
+        let r = builder.ins().nearest(x);
+        let i = builder.ins().fcvt_to_sint_sat(types::I32X4, r);
+        let lo = builder.ins().f32const(-2_147_483_648.0f32);
+        let lo = builder.ins().splat(types::F32X4, lo);
+        let hi = builder.ins().f32const(2_147_483_648.0f32);
+        let hi = builder.ins().splat(types::F32X4, hi);
+        let ge = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, r, lo);
+        let lt = builder.ins().fcmp(FloatCC::LessThan, r, hi);
+        let ok = builder.ins().band(ge, lt);
+        let indef = builder.ins().iconst(types::I32, i64::from(i32::MIN));
+        let indef = builder.ins().splat(types::I32X4, indef);
+        let fixed = builder.ins().bitselect(ok, i, indef);
+        let result = vec_bitcast(builder, types::I8X16, fixed);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Packed / scalar FP round with an immediate mode (`ROUNDPS`/`ROUNDPD`/
+    // `ROUNDSS`/`ROUNDSD`).
+    let round = match op.intrinsic {
+        Intrinsic::X86_ROUNDPS => Some((types::F32X4, false)),
+        Intrinsic::X86_ROUNDPD => Some((types::F64X2, false)),
+        Intrinsic::X86_ROUNDSS => Some((types::F32X4, true)),
+        Intrinsic::X86_ROUNDSD => Some((types::F64X2, true)),
+        _ => None,
+    };
+    if let Some((fty, scalar)) = round {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let av = vec_bitcast(builder, fty, a);
+        let imm = intrinsic_imm(cfg, op.get_source(1));
+        let full = match imm & 3 {
+            0 => builder.ins().nearest(av),
+            1 => builder.ins().floor(av),
+            2 => builder.ins().ceil(av),
+            _ => builder.ins().trunc(av),
+        };
+        let res = if scalar {
+            fp_scalar_splice(builder, av, full)
+        } else {
+            full
+        };
+        let result = vec_bitcast(builder, types::I8X16, res);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // FP reciprocal / reciprocal-square-root (`RCPPS`/`RCPSS`/`RSQRTPS`/`RSQRTSS`).
+    let recip = match op.intrinsic {
+        Intrinsic::X86_RCPPS => Some((false, false)),
+        Intrinsic::X86_RCPSS => Some((true, false)),
+        Intrinsic::X86_RSQRTPS => Some((false, true)),
+        Intrinsic::X86_RSQRTSS => Some((true, true)),
+        _ => None,
+    };
+    if let Some((scalar, rsqrt)) = recip {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let av = vec_bitcast(builder, types::F32X4, a);
+        let one = builder.ins().f32const(1.0f32);
+        let one = builder.ins().splat(types::F32X4, one);
+        let denom = if rsqrt { builder.ins().sqrt(av) } else { av };
+        let full = builder.ins().fdiv(one, denom);
+        let res = if scalar {
+            fp_scalar_splice(builder, av, full)
+        } else {
+            full
+        };
+        let result = vec_bitcast(builder, types::I8X16, res);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Scalar FP flag-producing compares (`COMISSEQ`/`GE`/`LT`, `COMISDEQ`/`GE`/`LT`).
+    let comis = match op.intrinsic {
+        Intrinsic::X86_COMISSEQ => Some((types::F32X4, FloatCC::UnorderedOrEqual)),
+        Intrinsic::X86_COMISSGE => Some((types::F32X4, FloatCC::GreaterThanOrEqual)),
+        Intrinsic::X86_COMISSLT => Some((types::F32X4, FloatCC::UnorderedOrLessThan)),
+        Intrinsic::X86_COMISDEQ => Some((types::F64X2, FloatCC::UnorderedOrEqual)),
+        Intrinsic::X86_COMISDGE => Some((types::F64X2, FloatCC::GreaterThanOrEqual)),
+        Intrinsic::X86_COMISDLT => Some((types::F64X2, FloatCC::UnorderedOrLessThan)),
+        _ => None,
+    };
+    if let Some((fty, cc)) = comis {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let av = vec_bitcast(builder, fty, a);
+        let bv = vec_bitcast(builder, fty, b);
+        let a0 = builder.ins().extractlane(av, 0);
+        let b0 = builder.ins().extractlane(bv, 0);
+        let cmp = builder.ins().fcmp(cc, a0, b0);
+        let res = builder.ins().uextend(types::I32, cmp);
+        define_dest(cfg, builder, state, dest_id, res);
+        return Ok(());
+    }
+
+    // Horizontal FP add (`HADDPS` / `HADDPD`).
+    if op.intrinsic == Intrinsic::X86_HADDPS {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let av = vec_bitcast(builder, types::F32X4, a);
+        let bv = vec_bitcast(builder, types::F32X4, b);
+        let a0 = builder.ins().extractlane(av, 0);
+        let a1 = builder.ins().extractlane(av, 1);
+        let a2 = builder.ins().extractlane(av, 2);
+        let a3 = builder.ins().extractlane(av, 3);
+        let b0 = builder.ins().extractlane(bv, 0);
+        let b1 = builder.ins().extractlane(bv, 1);
+        let b2 = builder.ins().extractlane(bv, 2);
+        let b3 = builder.ins().extractlane(bv, 3);
+        let s0 = builder.ins().fadd(a0, a1);
+        let s1 = builder.ins().fadd(a2, a3);
+        let s2 = builder.ins().fadd(b0, b1);
+        let s3 = builder.ins().fadd(b2, b3);
+        let mut r = builder.ins().insertlane(av, s0, 0);
+        r = builder.ins().insertlane(r, s1, 1);
+        r = builder.ins().insertlane(r, s2, 2);
+        r = builder.ins().insertlane(r, s3, 3);
+        let result = vec_bitcast(builder, types::I8X16, r);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+    if op.intrinsic == Intrinsic::X86_HADDPD {
+        let a = resolve_operand(cfg, builder, state, op.get_source(0));
+        let b = resolve_operand(cfg, builder, state, op.get_source(1));
+        let av = vec_bitcast(builder, types::F64X2, a);
+        let bv = vec_bitcast(builder, types::F64X2, b);
+        let a0 = builder.ins().extractlane(av, 0);
+        let a1 = builder.ins().extractlane(av, 1);
+        let b0 = builder.ins().extractlane(bv, 0);
+        let b1 = builder.ins().extractlane(bv, 1);
+        let s0 = builder.ins().fadd(a0, a1);
+        let s1 = builder.ins().fadd(b0, b1);
+        let mut r = builder.ins().insertlane(av, s0, 0);
+        r = builder.ins().insertlane(r, s1, 1);
+        let result = vec_bitcast(builder, types::I8X16, r);
+        define_dest(cfg, builder, state, dest_id, result);
+        return Ok(());
+    }
+
+    // Scalar/packed floating-point arithmetic, compare, logical and blend.
+    if lower_fp_intrinsic(cfg, builder, state, op, dest_id) {
+        return Ok(());
+    }
+
+    // x86 lane shuffles / unpacks / byte shifts (`SHUF*`, `PUNPCK*`, `UNPCK*`,
+    // `PSHUFD`, `INSERTPS`, `PALIGNR`, `PSHUFB`, `PSRLDQ`/`PSLLDQ`).
+    if lower_x86_shuffle(cfg, builder, state, op, dest_id) {
+        return Ok(());
+    }
+
+    // Helper-backed crypto / CRC32 / carry-less mul / F16C intrinsics.
+    if lower_helper_intrinsic(cfg, builder, state, op, dest_id) {
+        return Ok(());
+    }
+
+    // ARM64 vector / FP / scalar intrinsics.
+    if lower_arm64_intrinsic(cfg, builder, state, op, dest_id) {
+        return Ok(());
+    }
+
+    Err(CodeGenError::UnsupportedIntrinsic(op.intrinsic))
+}
+
+/// Read the constant value of an intrinsic's immediate source operand.
+fn intrinsic_imm(cfg: &crate::translation::ControlFlowGraph, idx_id: OperandId) -> u64 {
+    cfg.operand(idx_id).value
+}
+
+/// Lower the x86 lane shuffle / unpack / byte-shift intrinsics with native
+/// Cranelift lane ops. Each reproduces the x86 instruction's lane permutation
+/// exactly, operating on the guest `I8X16` register representation. Returns
+/// `true` when `op.intrinsic` was handled.
+fn lower_x86_shuffle(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+) -> bool {
+    use Intrinsic as I;
+    let result = match op.intrinsic {
+        // SHUFPS: r[0..2] from a, r[2..4] from b, each lane selected by 2 bits
+        // of the immediate.
+        I::X86_SHUFPS => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let imm = intrinsic_imm(cfg, op.get_source(2));
+            let a32 = vec_bitcast(builder, types::I32X4, a);
+            let b32 = vec_bitcast(builder, types::I32X4, b);
+            // Start from `a32` and overwrite every lane (avoids a gpr->xmm
+            // `scalar_to_vector`, which x64 does not lower for narrow lanes).
+            let e0 = builder.ins().extractlane(a32, (imm & 0x3) as u8);
+            let mut r = builder.ins().insertlane(a32, e0, 0);
+            let e1 = builder.ins().extractlane(a32, ((imm >> 2) & 0x3) as u8);
+            r = builder.ins().insertlane(r, e1, 1);
+            let e2 = builder.ins().extractlane(b32, ((imm >> 4) & 0x3) as u8);
+            r = builder.ins().insertlane(r, e2, 2);
+            let e3 = builder.ins().extractlane(b32, ((imm >> 6) & 0x3) as u8);
+            r = builder.ins().insertlane(r, e3, 3);
+            vec_bitcast(builder, types::I8X16, r)
+        }
+        // SHUFPD: r[0] from a, r[1] from b, each selected by 1 bit of the imm.
+        I::X86_SHUFPD => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let imm = intrinsic_imm(cfg, op.get_source(2));
+            let a64 = vec_bitcast(builder, types::I64X2, a);
+            let b64 = vec_bitcast(builder, types::I64X2, b);
+            let e0 = builder.ins().extractlane(a64, (imm & 1) as u8);
+            let e1 = builder.ins().extractlane(b64, ((imm >> 1) & 1) as u8);
+            let mut r = builder.ins().insertlane(a64, e0, 0);
+            r = builder.ins().insertlane(r, e1, 1);
+            vec_bitcast(builder, types::I8X16, r)
+        }
+        // Interleave the low halves at the given lane width.
+        I::X86_PUNPCKLBW => unpack(builder, state, cfg, op, types::I8X16, 8, 0),
+        I::X86_PUNPCKLWD => unpack(builder, state, cfg, op, types::I16X8, 4, 0),
+        I::X86_PUNPCKLDQ | I::X86_UNPCKLPS => unpack(builder, state, cfg, op, types::I32X4, 2, 0),
+        I::X86_PUNPCKLQDQ | I::X86_UNPCKLPD => unpack(builder, state, cfg, op, types::I64X2, 1, 0),
+        // Interleave the high halves at the given lane width.
+        I::X86_PUNPCKHBW => unpack(builder, state, cfg, op, types::I8X16, 8, 8),
+        I::X86_PUNPCKHWD => unpack(builder, state, cfg, op, types::I16X8, 4, 4),
+        I::X86_PUNPCKHDQ => unpack(builder, state, cfg, op, types::I32X4, 2, 2),
+        I::X86_PUNPCKHQDQ | I::X86_UNPCKHPD => unpack(builder, state, cfg, op, types::I64X2, 1, 1),
+        // PSHUFD: shuffle 32-bit lanes of a single source by 8-bit imm.
+        I::X86_PSHUFD => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let imm = intrinsic_imm(cfg, op.get_source(1));
+            let a32 = vec_bitcast(builder, types::I32X4, a);
+            let e0 = builder.ins().extractlane(a32, (imm & 3) as u8);
+            let e1 = builder.ins().extractlane(a32, ((imm >> 2) & 3) as u8);
+            let e2 = builder.ins().extractlane(a32, ((imm >> 4) & 3) as u8);
+            let e3 = builder.ins().extractlane(a32, ((imm >> 6) & 3) as u8);
+            let mut r = builder.ins().insertlane(a32, e0, 0);
+            r = builder.ins().insertlane(r, e1, 1);
+            r = builder.ins().insertlane(r, e2, 2);
+            r = builder.ins().insertlane(r, e3, 3);
+            vec_bitcast(builder, types::I8X16, r)
+        }
+        // INSERTPS: insert single 32-bit lane from b[(imm>>6)&3] into a[(imm>>4)&3],
+        // then zero any lane i where (imm & (1 << i)) != 0.
+        I::X86_INSERTPS => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let imm = intrinsic_imm(cfg, op.get_source(2));
+            let a32 = vec_bitcast(builder, types::I32X4, a);
+            let b32 = vec_bitcast(builder, types::I32X4, b);
+            let src_lane = ((imm >> 6) & 3) as u8;
+            let dst_lane = ((imm >> 4) & 3) as u8;
+            let val = builder.ins().extractlane(b32, src_lane);
+            let mut r = builder.ins().insertlane(a32, val, dst_lane);
+            let zero = builder.ins().iconst(types::I32, 0);
+            for lane in 0..4u8 {
+                if (imm & (1 << lane)) != 0 {
+                    r = builder.ins().insertlane(r, zero, lane);
+                }
+            }
+            vec_bitcast(builder, types::I8X16, r)
+        }
+        // PALIGNR: concatenate (a << 128) | b and right-shift by `imm` bytes.
+        I::X86_PALIGNR => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let count = (intrinsic_imm(cfg, op.get_source(2)) & 0xff) as usize;
+            let a8 = vec_bitcast(builder, types::I8X16, a);
+            let b8 = vec_bitcast(builder, types::I8X16, b);
+            let zero = builder.ins().iconst(types::I8, 0);
+            let mut r = b8;
+            for i in 0..16usize {
+                let idx = i + count;
+                let byte = if idx < 16 {
+                    builder
+                        .ins()
+                        .extractlane(b8, u8::try_from(idx).expect("lane < 16"))
+                } else if idx < 32 {
+                    builder
+                        .ins()
+                        .extractlane(a8, u8::try_from(idx - 16).expect("lane < 16"))
+                } else {
+                    zero
+                };
+                r = builder
+                    .ins()
+                    .insertlane(r, byte, u8::try_from(i).expect("lane < 16"));
+            }
+            r
+        }
+        // MOVHLPS: r.low64 = b.high64, r.high64 = a.high64.
+        I::X86_MOVHLPS => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a64 = vec_bitcast(builder, types::I64X2, a);
+            let b64 = vec_bitcast(builder, types::I64X2, b);
+            let lo = builder.ins().extractlane(b64, 1u8);
+            let hi = builder.ins().extractlane(a64, 1u8);
+            let mut r = builder.ins().insertlane(a64, lo, 0);
+            r = builder.ins().insertlane(r, hi, 1);
+            vec_bitcast(builder, types::I8X16, r)
+        }
+        // PSRLDQ: shift the whole 128-bit register right by `imm` bytes, zero
+        // filling. PSLLDQ shifts left.
+        I::X86_PSRLDQ => byte_shift(cfg, builder, state, op, true),
+        I::X86_PSLLDQ => byte_shift(cfg, builder, state, op, false),
+        // PSHUFB: per-byte table lookup within the 16 bytes of `x` controlled by
+        // `mask`.
+        I::X86_PSHUFB => {
+            let x = resolve_operand(cfg, builder, state, op.get_source(0));
+            let mask = resolve_operand(cfg, builder, state, op.get_source(1));
+            let x8 = vec_bitcast(builder, types::I8X16, x);
+            let m8 = vec_bitcast(builder, types::I8X16, mask);
+            builder.ins().x86_pshufb(x8, m8)
+        }
+        _ => return false,
+    };
+    define_dest(cfg, builder, state, dest_id, result);
+    true
+}
+
+/// Emit an ABI-safe indirect call to a `V128` helper function taking stack-slot
+/// byte pointers (`out: *mut u8, inputs..., [imm: u32]`).
+fn call_v128_helper(
+    builder: &mut FunctionBuilder,
+    fn_addr: usize,
+    inputs: &[Value],
+    imm: Option<u64>,
+) -> Value {
+    let out_slot =
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+    let out_ptr = builder.ins().stack_addr(types::I64, out_slot, 0);
+
+    let mut sig = builder.func.signature.clone();
+    sig.params.clear();
+    sig.returns.clear();
+    sig.params.push(AbiParam::new(types::I64));
+
+    let mut args = Vec::with_capacity(1 + inputs.len() + usize::from(imm.is_some()));
+    args.push(out_ptr);
+
+    for &v in inputs {
+        let slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        builder.ins().stack_store(v, slot, 0);
+        let ptr = builder.ins().stack_addr(types::I64, slot, 0);
+        sig.params.push(AbiParam::new(types::I64));
+        args.push(ptr);
+    }
+
+    if let Some(imm_val) = imm {
+        sig.params.push(AbiParam::new(types::I32));
+        #[allow(clippy::cast_possible_truncation)]
+        args.push(builder.ins().iconst(types::I32, i64::from(imm_val as u32)));
+    }
+
+    let sig_ref = builder.import_signature(sig);
+    #[allow(clippy::cast_possible_wrap)]
+    let callee = builder.ins().iconst(types::I64, fn_addr as i64);
+    builder.ins().call_indirect(sig_ref, callee, &args);
+    builder.ins().stack_load(types::I8X16, out_slot, 0)
+}
+
+/// Lower helper-backed crypto, CRC32C, carry-less multiply, and F16C intrinsics.
+fn lower_helper_intrinsic(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+) -> bool {
+    use Intrinsic as I;
+
+    let result = match op.intrinsic {
+        I::X86_AESENC => {
+            let s = resolve_operand(cfg, builder, state, op.get_source(0));
+            let k = resolve_operand(cfg, builder, state, op.get_source(1));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_aesenc as *const () as usize,
+                &[s, k],
+                None,
+            )
+        }
+        I::X86_AESENCLAST => {
+            let s = resolve_operand(cfg, builder, state, op.get_source(0));
+            let k = resolve_operand(cfg, builder, state, op.get_source(1));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_aesenclast as *const () as usize,
+                &[s, k],
+                None,
+            )
+        }
+        I::X86_AESDEC => {
+            let s = resolve_operand(cfg, builder, state, op.get_source(0));
+            let k = resolve_operand(cfg, builder, state, op.get_source(1));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_aesdec as *const () as usize,
+                &[s, k],
+                None,
+            )
+        }
+        I::X86_AESDECLAST => {
+            let s = resolve_operand(cfg, builder, state, op.get_source(0));
+            let k = resolve_operand(cfg, builder, state, op.get_source(1));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_aesdeclast as *const () as usize,
+                &[s, k],
+                None,
+            )
+        }
+        I::X86_AESIMC => {
+            let s = resolve_operand(cfg, builder, state, op.get_source(0));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_aesimc as *const () as usize,
+                &[s],
+                None,
+            )
+        }
+        I::X86_SHA256_MSG1 => {
+            let d = resolve_operand(cfg, builder, state, op.get_source(0));
+            let s = resolve_operand(cfg, builder, state, op.get_source(1));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_sha256_msg1 as *const () as usize,
+                &[d, s],
+                None,
+            )
+        }
+        I::X86_SHA256_MSG2 => {
+            let d = resolve_operand(cfg, builder, state, op.get_source(0));
+            let s = resolve_operand(cfg, builder, state, op.get_source(1));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_sha256_msg2 as *const () as usize,
+                &[d, s],
+                None,
+            )
+        }
+        I::X86_SHA256_RNDS2 => {
+            let s1 = resolve_operand(cfg, builder, state, op.get_source(0));
+            let s2 = resolve_operand(cfg, builder, state, op.get_source(1));
+            let wk = resolve_operand(cfg, builder, state, op.get_source(2));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_sha256_rnds2 as *const () as usize,
+                &[s1, s2, wk],
+                None,
+            )
+        }
+        I::X86_PCLMULQDQ => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let imm = intrinsic_imm(cfg, op.get_source(2));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_pclmulqdq as *const () as usize,
+                &[a, b],
+                Some(imm),
+            )
+        }
+        I::X86_VCVTPH2PS => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_vcvtph2ps as *const () as usize,
+                &[a],
+                None,
+            )
+        }
+        I::X86_VCVTPS2PH => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let imm = intrinsic_imm(cfg, op.get_source(1));
+            call_v128_helper(
+                builder,
+                intrinsic_helpers::x86_vcvtps2ph as *const () as usize,
+                &[a],
+                Some(imm),
+            )
+        }
+        I::X86_CRC32_8 | I::X86_CRC32_16 | I::X86_CRC32 => {
+            let mut crc = resolve_operand(cfg, builder, state, op.get_source(0));
+            let mut val = resolve_operand(cfg, builder, state, op.get_source(1));
+            let wide = op.intrinsic == I::X86_CRC32 && cfg.operand(dest_id).ty == OperandType::I64;
+            let (ty, fn_addr) = if wide {
+                (
+                    types::I64,
+                    intrinsic_helpers::x86_crc32_64 as *const () as usize,
+                )
+            } else {
+                let addr = match op.intrinsic {
+                    I::X86_CRC32_8 => intrinsic_helpers::x86_crc32_8 as *const () as usize,
+                    I::X86_CRC32_16 => intrinsic_helpers::x86_crc32_16 as *const () as usize,
+                    _ => intrinsic_helpers::x86_crc32_32 as *const () as usize,
+                };
+                (types::I32, addr)
+            };
+            if builder.func.dfg.value_type(crc) != ty {
+                crc = if ty == types::I64 {
+                    builder.ins().uextend(types::I64, crc)
+                } else {
+                    builder.ins().ireduce(types::I32, crc)
+                };
+            }
+            if builder.func.dfg.value_type(val) != ty {
+                val = if ty == types::I64 {
+                    builder.ins().uextend(types::I64, val)
+                } else {
+                    builder.ins().ireduce(types::I32, val)
+                };
+            }
+            let mut sig = builder.func.signature.clone();
+            sig.params.clear();
+            sig.returns.clear();
+            sig.params.push(AbiParam::new(ty));
+            sig.params.push(AbiParam::new(ty));
+            sig.returns.push(AbiParam::new(ty));
+            let sig_ref = builder.import_signature(sig);
+            #[allow(clippy::cast_possible_wrap)]
+            let callee = builder.ins().iconst(types::I64, fn_addr as i64);
+            let call = builder.ins().call_indirect(sig_ref, callee, &[crc, val]);
+            builder.inst_results(call)[0]
+        }
+        _ => return false,
+    };
+
+    define_dest(cfg, builder, state, dest_id, result);
+    true
+}
+
+/// Zero the upper 64 bits of an `I8X16` vector when `is_v128` is false (ARM64 V64 semantics).
+fn mask_v64_if_needed(builder: &mut FunctionBuilder, v: Value, is_v128: bool) -> Value {
+    if is_v128 {
+        return v;
+    }
+    let v64 = vec_bitcast(builder, types::I64X2, v);
+    let lo = builder.ins().extractlane(v64, 0);
+    let zeroed = builder.ins().scalar_to_vector(types::I64X2, lo);
+    vec_bitcast(builder, types::I8X16, zeroed)
+}
+
+/// Lower ARM64 `AdvSIMD` / FP intrinsics emitted by the ARM64 helper paths.
+fn lower_arm64_intrinsic(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+) -> bool {
+    use Intrinsic as I;
+
+    let base = I::from_raw(op.intrinsic.opcode());
+    let is_v128 = (op.intrinsic.raw() & I::ARM64_V_TYPE_MASK) != 0;
+    let size_bits = (op.intrinsic.raw() & I::ARM64_V_SIZE_MASK) >> I::ARM64_V_SIZE_SHIFT;
+
+    let int_lane_ty = match size_bits {
+        0 => types::I8X16,
+        1 => types::I16X8,
+        2 => types::I32X4,
+        _ => types::I64X2,
+    };
+    let fp_lane_ty = if size_bits == 1 {
+        types::F64X2
+    } else {
+        types::F32X4
+    };
+
+    let result = match base {
+        // DUP (element) across vector.
+        I::ARM64_DUP_VE => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let idx = u8::try_from(intrinsic_imm(cfg, op.get_source(1))).expect("lane idx");
+            let av = vec_bitcast(builder, int_lane_ty, a);
+            let elem = builder.ins().extractlane(av, idx);
+            let splat = builder.ins().splat(int_lane_ty, elem);
+            let raw = vec_bitcast(builder, types::I8X16, splat);
+            mask_v64_if_needed(builder, raw, is_v128)
+        }
+        // DUP (scalar element): extract lane `idx` into lane 0, zero upper lanes.
+        I::ARM64_DUP_SE => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let idx = u8::try_from(intrinsic_imm(cfg, op.get_source(1))).expect("lane idx");
+            let av = vec_bitcast(builder, int_lane_ty, a);
+            let elem = builder.ins().extractlane(av, idx);
+            let zero_b = builder.ins().iconst(types::I8, 0);
+            let zero_v = builder.ins().splat(types::I8X16, zero_b);
+            let zero_typed = vec_bitcast(builder, int_lane_ty, zero_v);
+            let inserted = builder.ins().insertlane(zero_typed, elem, 0);
+            vec_bitcast(builder, types::I8X16, inserted)
+        }
+        // INS (element): dst[dst_idx] = src[src_idx].
+        I::ARM64_INS_VE => {
+            let dst = resolve_operand(cfg, builder, state, op.get_source(0));
+            let dst_idx = u8::try_from(intrinsic_imm(cfg, op.get_source(1))).expect("dst lane");
+            let src = resolve_operand(cfg, builder, state, op.get_source(2));
+            let src_idx = u8::try_from(intrinsic_imm(cfg, op.get_source(3))).expect("src lane");
+            let dv = vec_bitcast(builder, int_lane_ty, dst);
+            let sv = vec_bitcast(builder, int_lane_ty, src);
+            let elem = builder.ins().extractlane(sv, src_idx);
+            let inserted = builder.ins().insertlane(dv, elem, dst_idx);
+            vec_bitcast(builder, types::I8X16, inserted)
+        }
+        // Vector FP comparisons against register or zero.
+        I::ARM64_FCMEQ_V
+        | I::ARM64_FCMGE_V
+        | I::ARM64_FCMGT_V
+        | I::ARM64_FCMEQ_VZ
+        | I::ARM64_FCMGE_VZ
+        | I::ARM64_FCMGT_VZ
+        | I::ARM64_FCMLE_VZ
+        | I::ARM64_FCMLT_VZ => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let av = vec_bitcast(builder, fp_lane_ty, a);
+            let bv = if matches!(base, I::ARM64_FCMEQ_V | I::ARM64_FCMGE_V | I::ARM64_FCMGT_V) {
+                let b = resolve_operand(cfg, builder, state, op.get_source(1));
+                vec_bitcast(builder, fp_lane_ty, b)
+            } else if fp_lane_ty == types::F64X2 {
+                let z = builder.ins().f64const(0.0);
+                builder.ins().splat(types::F64X2, z)
+            } else {
+                let z = builder.ins().f32const(0.0);
+                builder.ins().splat(types::F32X4, z)
+            };
+            let cc = match base {
+                I::ARM64_FCMEQ_V | I::ARM64_FCMEQ_VZ => FloatCC::Equal,
+                I::ARM64_FCMGE_V | I::ARM64_FCMGE_VZ => FloatCC::GreaterThanOrEqual,
+                I::ARM64_FCMGT_V | I::ARM64_FCMGT_VZ => FloatCC::GreaterThan,
+                I::ARM64_FCMLE_VZ => FloatCC::LessThanOrEqual,
+                _ => FloatCC::LessThan,
+            };
+            let mask = builder.ins().fcmp(cc, av, bv);
+            let raw = vec_bitcast(builder, types::I8X16, mask);
+            mask_v64_if_needed(builder, raw, is_v128)
+        }
+        // Scalar FP compare returning NZCV in bits 31..28.
+        I::ARM64_FCMP_S | I::ARM64_FCMPE_S => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let av = vec_bitcast(builder, fp_lane_ty, a);
+            let a0 = builder.ins().extractlane(av, 0);
+            let b0 = if cfg.operand(op.get_source(1)).ty == OperandType::V128 {
+                let b = resolve_operand(cfg, builder, state, op.get_source(1));
+                let bv = vec_bitcast(builder, fp_lane_ty, b);
+                builder.ins().extractlane(bv, 0)
+            } else if fp_lane_ty == types::F64X2 {
+                builder.ins().f64const(0.0)
+            } else {
+                builder.ins().f32const(0.0)
+            };
+            let is_lt = builder.ins().fcmp(FloatCC::LessThan, a0, b0);
+            let is_eq = builder.ins().fcmp(FloatCC::Equal, a0, b0);
+            let is_ge_or_un = builder
+                .ins()
+                .fcmp(FloatCC::UnorderedOrGreaterThanOrEqual, a0, b0);
+            let is_un = builder.ins().fcmp(FloatCC::Unordered, a0, b0);
+
+            let n_bit = builder.ins().uextend(types::I32, is_lt);
+            let n_sh = builder.ins().ishl_imm(n_bit, 31);
+            let z_bit = builder.ins().uextend(types::I32, is_eq);
+            let z_sh = builder.ins().ishl_imm(z_bit, 30);
+            let c_bit = builder.ins().uextend(types::I32, is_ge_or_un);
+            let c_sh = builder.ins().ishl_imm(c_bit, 29);
+            let v_bit = builder.ins().uextend(types::I32, is_un);
+            let v_sh = builder.ins().ishl_imm(v_bit, 28);
+
+            let nz = builder.ins().bor(n_sh, z_sh);
+            let cv = builder.ins().bor(c_sh, v_sh);
+            builder.ins().bor(nz, cv)
+        }
+        _ => return false,
+    };
+
+    define_dest(cfg, builder, state, dest_id, result);
+    true
+}
+
+/// The direction/signedness of a packed shift-by-scalar-count.
+#[derive(Clone, Copy)]
+enum PackedShiftKind {
+    /// `PSLL*` -- logical left.
+    Left,
+    /// `PSRL*` -- logical right.
+    LogicalRight,
+    /// `PSRA*` -- arithmetic (sign-extending) right.
+    ArithRight,
+}
+
+/// Lower a packed shift-by-scalar-count intrinsic (`PSLL*`/`PSRL*`/`PSRA*`) over
+/// the lane width `lane_ty`, reproducing x86 semantics exactly: once the scalar
+/// count reaches the lane width the logical shifts yield all-zero lanes and the
+/// arithmetic shift yields a full sign fill -- whereas Cranelift's shift masks
+/// the count modulo the lane width, so the out-of-range case is handled here.
+/// Returns the result in the guest `I8X16` register form.
+fn lower_packed_shift(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    lane_ty: cranelift_codegen::ir::Type,
+    kind: PackedShiftKind,
+) -> Value {
+    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    // The shift count is always a compile-time constant operand (every NEON shift
+    // emitter passes `const_i32(shift)`), so read it as an immediate -- mirroring
+    // `byte_shift` (`PSRLDQ`) -- rather than materializing a value.
+    let count = intrinsic_imm(cfg, op.get_source(1));
+    let av = vec_bitcast(builder, lane_ty, a);
+    let width = u64::from(lane_ty.lane_type().bits());
+    let const_amt = |builder: &mut FunctionBuilder, n: u64| {
+        builder
+            .ins()
+            .iconst(types::I32, i64::try_from(n).expect("shift amount fits i64"))
+    };
+    let r = match kind {
+        PackedShiftKind::ArithRight => {
+            // x86 PSRA saturates the count at width-1 (a full sign fill); an
+            // arithmetic shift by width-1 already produces all sign bits.
+            let amt = const_amt(builder, count.min(width - 1));
+            builder.ins().sshr(av, amt)
+        }
+        // x86 logical shift by >= the lane width yields all-zero lanes (Cranelift
+        // would instead mask the count modulo the width).
+        PackedShiftKind::Left | PackedShiftKind::LogicalRight if count >= width => {
+            let z = builder.ins().iconst(lane_ty.lane_type(), 0);
+            builder.ins().splat(lane_ty, z)
+        }
+        PackedShiftKind::Left => {
+            let amt = const_amt(builder, count);
+            builder.ins().ishl(av, amt)
+        }
+        PackedShiftKind::LogicalRight => {
+            let amt = const_amt(builder, count);
+            builder.ins().ushr(av, amt)
+        }
+    };
+    vec_bitcast(builder, types::I8X16, r)
+}
+
+/// Interleave `count` lanes of the two operands at `lane_ty`, starting at lane
+/// `base`: `r[2i] = a[base+i]`, `r[2i+1] = b[base+i]`. `base == 0` is the x86
+/// `PUNPCKL*` (low) form, `base == count` the `PUNPCKH*` (high) form.
+///
+/// Built by overwriting the lanes of one input vector with `insertlane` rather
+/// than a gpr->xmm `scalar_to_vector`, which x64 does not lower for narrow
+/// lanes. Since `2 * count` equals the lane count of `lane_ty`, every result
+/// lane is written.
+fn unpack(
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    cfg: &crate::translation::ControlFlowGraph,
+    op: &crate::intermediate_repr::OperationData,
+    lane_ty: cranelift_codegen::ir::Type,
+    count: u8,
+    base: u8,
+) -> Value {
+    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    let b = resolve_operand(cfg, builder, state, op.get_source(1));
+    let av = vec_bitcast(builder, lane_ty, a);
+    let bv = vec_bitcast(builder, lane_ty, b);
+    let mut r = av;
+    for i in 0..count {
+        let ai = builder.ins().extractlane(av, base + i);
+        r = builder.ins().insertlane(r, ai, 2 * i);
+        let bi = builder.ins().extractlane(bv, base + i);
+        r = builder.ins().insertlane(r, bi, 2 * i + 1);
+    }
+    vec_bitcast(builder, types::I8X16, r)
+}
+
+/// Shift the whole 128-bit register by `imm` bytes, zero filling (x86
+/// `PSRLDQ`/`PSLLDQ`). `right` selects the shift direction. Built by
+/// overwriting the lanes of the input vector (no `scalar_to_vector`).
+fn byte_shift(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    right: bool,
+) -> Value {
+    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    let count = (intrinsic_imm(cfg, op.get_source(1)) & 0xff) as usize;
+    let a8 = vec_bitcast(builder, types::I8X16, a);
+    let zero = builder.ins().iconst(types::I8, 0);
+    // `src(i)` is the source byte feeding result byte `i` (None => zero fill).
+    let src = |i: usize| -> Option<u8> {
+        let s = if right {
+            let s = i + count;
+            (s < 16).then_some(s)
+        } else {
+            i.checked_sub(count)
+        };
+        s.and_then(|s| u8::try_from(s).ok())
+    };
+    let mut r = a8;
+    for i in 0..16usize {
+        let v = src(i).map_or(zero, |s| builder.ins().extractlane(a8, s));
+        r = builder.ins().insertlane(r, v, u8::try_from(i).unwrap());
+    }
+    vec_bitcast(builder, types::I8X16, r)
+}
+
+/// Classify the lane shape of a scalar/packed FP intrinsic as
+/// `(float vector type, integer vector type, is-scalar)`. Single precision
+/// (`.PS`/`.SS`) maps to `F32X4`/`I32X4`, double (`.PD`/`.SD`) to `F64X2`/
+/// `I64X2`; the `.SS`/`.SD` scalar forms operate on lane 0 only.
+const fn fp_intrinsic_shape(
+    intrinsic: Intrinsic,
+) -> Option<(
+    cranelift_codegen::ir::Type,
+    cranelift_codegen::ir::Type,
+    bool,
+)> {
+    use Intrinsic as I;
+    let (f, i, scalar) = match intrinsic {
+        I::X86_ADDPS
+        | I::X86_SUBPS
+        | I::X86_MULPS
+        | I::X86_DIVPS
+        | I::X86_MINPS
+        | I::X86_MAXPS
+        | I::X86_SQRTPS
+        | I::X86_CMPPS => (types::F32X4, types::I32X4, false),
+        I::X86_ADDSS
+        | I::X86_SUBSS
+        | I::X86_MULSS
+        | I::X86_DIVSS
+        | I::X86_MINSS
+        | I::X86_MAXSS
+        | I::X86_SQRTSS
+        | I::X86_CMPSS => (types::F32X4, types::I32X4, true),
+        I::X86_ADDPD
+        | I::X86_SUBPD
+        | I::X86_MULPD
+        | I::X86_DIVPD
+        | I::X86_MINPD
+        | I::X86_MAXPD
+        | I::X86_SQRTPD
+        | I::X86_CMPPD => (types::F64X2, types::I64X2, false),
+        I::X86_ADDSD
+        | I::X86_SUBSD
+        | I::X86_MULSD
+        | I::X86_DIVSD
+        | I::X86_MINSD
+        | I::X86_MAXSD
+        | I::X86_SQRTSD
+        | I::X86_CMPSD => (types::F64X2, types::I64X2, true),
+        _ => return None,
+    };
+    Some((f, i, scalar))
+}
+
+/// Lower the scalar/packed x86 floating-point intrinsics with native Cranelift
+/// FP ops. The NEON FP emitters are written against these x86 intrinsic
+/// semantics (the AArch64-specific NaN handling is composed *around* them by
+/// the emitters), so each intrinsic reproduces its x86 instruction exactly.
+/// Returns `true` when `op.intrinsic` was handled.
+fn lower_fp_intrinsic(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+) -> bool {
+    use Intrinsic as I;
+
+    // FP logical ops act on the whole 128-bit register, like the integer bitops.
+    match op.intrinsic {
+        I::X86_ANDPS
+        | I::X86_ANDPD
+        | I::X86_ANDNPS
+        | I::X86_ANDNPD
+        | I::X86_XORPS
+        | I::X86_XORPD => {
+            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let res = match op.intrinsic {
+                I::X86_ANDPS | I::X86_ANDPD => builder.ins().band(a, b),
+                I::X86_XORPS | I::X86_XORPD => builder.ins().bxor(a, b),
+                // ANDN(a, b) = (~a) & b == `band_not(b, a)`.
+                _ => builder.ins().band_not(b, a),
+            };
+            define_dest(cfg, builder, state, dest_id, res);
+            return true;
+        }
+        I::X86_BLENDVPS => {
+            lower_fp_blendv(cfg, builder, state, op, dest_id, types::I32X4, 31);
+            return true;
+        }
+        I::X86_BLENDVPD => {
+            lower_fp_blendv(cfg, builder, state, op, dest_id, types::I64X2, 63);
+            return true;
+        }
+        // CVTSS2SD: low f32 of source 1 -> f64 in lane 0; upper 64 bits taken
+        // from source 0 (the destination), exactly like the x86 instruction.
+        I::X86_CVTSS2SD => {
+            let base = resolve_operand(cfg, builder, state, op.get_source(0));
+            let src = resolve_operand(cfg, builder, state, op.get_source(1));
+            let srcf = vec_bitcast(builder, types::F32X4, src);
+            let lane = builder.ins().extractlane(srcf, 0);
+            let promoted = builder.ins().fpromote(types::F64, lane);
+            let basef = vec_bitcast(builder, types::F64X2, base);
+            let res = builder.ins().insertlane(basef, promoted, 0);
+            let res = vec_bitcast(builder, types::I8X16, res);
+            define_dest(cfg, builder, state, dest_id, res);
+            return true;
+        }
+        // CVTSD2SS: low f64 of source 1 -> f32 in lane 0; upper 96 bits taken
+        // from source 0 (the destination), exactly like the x86 instruction.
+        I::X86_CVTSD2SS => {
+            let base = resolve_operand(cfg, builder, state, op.get_source(0));
+            let src = resolve_operand(cfg, builder, state, op.get_source(1));
+            let srcf = vec_bitcast(builder, types::F64X2, src);
+            let lane = builder.ins().extractlane(srcf, 0);
+            let demoted = builder.ins().fdemote(types::F32, lane);
+            let basef = vec_bitcast(builder, types::F32X4, base);
+            let res = builder.ins().insertlane(basef, demoted, 0);
+            let res = vec_bitcast(builder, types::I8X16, res);
+            define_dest(cfg, builder, state, dest_id, res);
+            return true;
+        }
+        _ => {}
+    }
+
+    let Some((fty, ity, scalar)) = fp_intrinsic_shape(op.intrinsic) else {
+        return false;
+    };
+    match op.intrinsic {
+        I::X86_SQRTPS | I::X86_SQRTSS | I::X86_SQRTPD | I::X86_SQRTSD => {
+            lower_fp_sqrt(cfg, builder, state, op, dest_id, fty, scalar);
+        }
+        I::X86_CMPPS | I::X86_CMPSS | I::X86_CMPPD | I::X86_CMPSD => {
+            lower_fp_compare(cfg, builder, state, op, dest_id, fty, ity, scalar);
+        }
+        _ => lower_fp_binary(cfg, builder, state, op, dest_id, fty, ity, scalar),
+    }
+    true
+}
+
+/// Replace lane 0 of `base` with lane 0 of `full` (the upper lanes of a scalar
+/// `.SS`/`.SD` result are preserved from the first operand, per x86).
+fn fp_scalar_splice(builder: &mut FunctionBuilder, base: Value, full: Value) -> Value {
+    let lane0 = builder.ins().extractlane(full, 0);
+    builder.ins().insertlane(base, lane0, 0)
+}
+
+/// Lower an FP binary intrinsic (add/sub/mul/div/min/max).
+fn lower_fp_binary(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+    fty: cranelift_codegen::ir::Type,
+    ity: cranelift_codegen::ir::Type,
+    scalar: bool,
+) {
+    use Intrinsic as I;
+    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    let b = resolve_operand(cfg, builder, state, op.get_source(1));
+    let av = vec_bitcast(builder, fty, a);
+    let bv = vec_bitcast(builder, fty, b);
+    let full = match op.intrinsic {
+        I::X86_ADDPS | I::X86_ADDSS | I::X86_ADDPD | I::X86_ADDSD => builder.ins().fadd(av, bv),
+        I::X86_SUBPS | I::X86_SUBSS | I::X86_SUBPD | I::X86_SUBSD => builder.ins().fsub(av, bv),
+        I::X86_MULPS | I::X86_MULSS | I::X86_MULPD | I::X86_MULSD => builder.ins().fmul(av, bv),
+        I::X86_DIVPS | I::X86_DIVSS | I::X86_DIVPD | I::X86_DIVSD => builder.ins().fdiv(av, bv),
+        I::X86_MAXPS | I::X86_MAXSS | I::X86_MAXPD | I::X86_MAXSD => {
+            fp_x86_minmax(builder, av, bv, fty, ity, true)
+        }
+        // MIN.
+        _ => fp_x86_minmax(builder, av, bv, fty, ity, false),
+    };
+    let res = if scalar {
+        fp_scalar_splice(builder, av, full)
+    } else {
+        full
+    };
+    let res = vec_bitcast(builder, types::I8X16, res);
+    define_dest(cfg, builder, state, dest_id, res);
+}
+
+/// x86 `MINPS`/`MAXPS` semantics: `lane = (a OP b) ? a : b` with an *ordered*
+/// strict comparison -- so a NaN operand or an exact tie yields `b` (the second
+/// source), unlike IEEE `fmin`/`fmax`. The NEON emitters rely on this exact
+/// behaviour for their sign-of-zero / NaN fix-ups.
+fn fp_x86_minmax(
+    builder: &mut FunctionBuilder,
+    av: Value,
+    bv: Value,
+    fty: cranelift_codegen::ir::Type,
+    ity: cranelift_codegen::ir::Type,
+    is_max: bool,
+) -> Value {
+    let cc = if is_max {
+        FloatCC::GreaterThan
+    } else {
+        FloatCC::LessThan
+    };
+    let mask = builder.ins().fcmp(cc, av, bv);
+    let ai = vec_bitcast(builder, ity, av);
+    let bi = vec_bitcast(builder, ity, bv);
+    // bitselect(mask, a, b) = mask ? a : b.
+    let sel = builder.ins().bitselect(mask, ai, bi);
+    vec_bitcast(builder, fty, sel)
+}
+
+/// Lower an FP square-root intrinsic.
+fn lower_fp_sqrt(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+    fty: cranelift_codegen::ir::Type,
+    scalar: bool,
+) {
+    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    let av = vec_bitcast(builder, fty, a);
+    let full = builder.ins().sqrt(av);
+    let res = if scalar {
+        fp_scalar_splice(builder, av, full)
+    } else {
+        full
+    };
+    let res = vec_bitcast(builder, types::I8X16, res);
+    define_dest(cfg, builder, state, dest_id, res);
+}
+
+/// Lower an FP compare intrinsic (`CMPPS`/`CMPSS`/`CMPPD`/`CMPSD`). Source 2 is
+/// the predicate immediate (the x86 `CMP` 5-bit encoding); the result is a
+/// per-lane all-ones / all-zeros mask.
+fn lower_fp_compare(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+    fty: cranelift_codegen::ir::Type,
+    ity: cranelift_codegen::ir::Type,
+    scalar: bool,
+) {
+    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    let b = resolve_operand(cfg, builder, state, op.get_source(1));
+    let pred = cfg.operand(op.get_source(2)).value;
+    let cc = fp_cmp_condition(pred);
+    let av = vec_bitcast(builder, fty, a);
+    let bv = vec_bitcast(builder, fty, b);
+    let mask = builder.ins().fcmp(cc, av, bv);
+    let res = if scalar {
+        // Scalar compare: lane 0 holds the mask, upper lanes keep `a`'s bits.
+        let ai = vec_bitcast(builder, ity, av);
+        let lane0 = builder.ins().extractlane(mask, 0);
+        builder.ins().insertlane(ai, lane0, 0)
+    } else {
+        mask
+    };
+    let res = vec_bitcast(builder, types::I8X16, res);
+    define_dest(cfg, builder, state, dest_id, res);
+}
+
+/// Map an x86 `CMP` predicate immediate (the `CmpCondition` values the NEON FP
+/// emitters pass) to a Cranelift `FloatCC`.
+const fn fp_cmp_condition(pred: u64) -> FloatCC {
+    match pred {
+        1 => FloatCC::LessThan,
+        2 => FloatCC::LessThanOrEqual,
+        3 => FloatCC::Unordered,
+        5 => FloatCC::UnorderedOrGreaterThanOrEqual,
+        6 => FloatCC::UnorderedOrGreaterThan,
+        7 | 23 => FloatCC::Ordered,
+        13 => FloatCC::GreaterThanOrEqual,
+        14 => FloatCC::GreaterThan,
+        // 0 (EQ_OQ) and any unmodelled predicate.
+        _ => FloatCC::Equal,
+    }
+}
+
+/// Lower a `BLENDVPS`/`BLENDVPD` select: per lane, take source 1 when the mask
+/// lane's sign bit is set, else source 0. The sign bit is broadcast across the
+/// lane (an arithmetic shift) so any mask -- not just all-ones -- behaves like
+/// the hardware's sign-bit test.
+fn lower_fp_blendv(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+    ity: cranelift_codegen::ir::Type,
+    sign_shift: i64,
+) {
+    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    let b = resolve_operand(cfg, builder, state, op.get_source(1));
+    let mask = resolve_operand(cfg, builder, state, op.get_source(2));
+    let ai = vec_bitcast(builder, ity, a);
+    let bi = vec_bitcast(builder, ity, b);
+    let mi = vec_bitcast(builder, ity, mask);
+    let smear = builder.ins().sshr_imm(mi, sign_shift);
+    // bitselect(smear, b, a) = sign-bit ? b : a.
+    let sel = builder.ins().bitselect(smear, bi, ai);
+    let res = vec_bitcast(builder, types::I8X16, sel);
+    define_dest(cfg, builder, state, dest_id, res);
+}
+
+/// Round a floating-point value to an integral value (keeping its FP type) per
+/// an `fp_rounding_mode` selector, using only Cranelift ops that lower inline on
+/// x86-64 (`trunc` + compares + arithmetic). Cranelift's dedicated
+/// `ceil`/`floor`/`nearest` lower to libcalls, which this JIT does not link (it
+/// discards relocations), so they would call an unrelocated address; `trunc`
+/// lowers inline (`ROUNDSS`/`ROUNDSD`), so the other modes are built from it.
+fn lower_fp_round(builder: &mut FunctionBuilder, a: Value, mode: u64) -> Value {
+    use cranelift_codegen::ir::condcodes::FloatCC;
+
+    // TOWARDS_ZERO is a plain `trunc` and needs no rounding constants. Returning
+    // early avoids materialising dead `f32const`/`f64const` values (each lowers to
+    // a constant-pool entry), which keeps the common `FCVTZ*` path constant-free.
+    if mode == 3 {
+        return builder.ins().trunc(a);
+    }
+
+    let ty = builder.func.dfg.value_type(a);
+    let one = if ty == types::F32 {
+        builder.ins().f32const(1.0f32)
+    } else {
+        builder.ins().f64const(1.0f64)
+    };
+    let half = if ty == types::F32 {
+        builder.ins().f32const(0.5f32)
+    } else {
+        builder.ins().f64const(0.5f64)
+    };
+
+    // floor(v), built from trunc (which rounds toward zero): a negative value with
+    // a dropped fraction (v < trunc(v)) rounds one too high, so subtract one.
+    let floor = |b: &mut FunctionBuilder, v: Value| -> Value {
+        let t = b.ins().trunc(v);
+        let lt = b.ins().fcmp(FloatCC::LessThan, v, t);
+        let tm = b.ins().fsub(t, one);
+        b.ins().select(lt, tm, t)
+    };
+
+    match mode {
+        // TOWARDS_ZERO.
+        3 => builder.ins().trunc(a),
+        // TOWARDS_PLUS_INFINITY (ceil): trunc, +1 when a positive fraction was dropped.
+        1 => {
+            let t = builder.ins().trunc(a);
+            let gt = builder.ins().fcmp(FloatCC::GreaterThan, a, t);
+            let tp = builder.ins().fadd(t, one);
+            builder.ins().select(gt, tp, t)
+        }
+        // TOWARDS_MINUS_INFINITY (floor).
+        2 => floor(builder, a),
+        // TO_NEAREST_AWAY (ties away from zero): trunc(x + copysign(0.5, x)).
+        4 => {
+            let bias = builder.ins().fcopysign(half, a);
+            let biased = builder.ins().fadd(a, bias);
+            builder.ins().trunc(biased)
+        }
+        // TO_NEAREST (ties to even): r = floor(x + 0.5) rounds halves up; correct
+        // a halfway case (r - x == 0.5) whose result is odd down to the even one.
+        _ => {
+            let xph = builder.ins().fadd(a, half);
+            let r = floor(builder, xph);
+            let rmx = builder.ins().fsub(r, a);
+            let is_tie = builder.ins().fcmp(FloatCC::Equal, rmx, half);
+            // r is odd when floor(r/2) != r/2.
+            let halfr = builder.ins().fmul(r, half);
+            let fhr = floor(builder, halfr);
+            let is_odd = builder.ins().fcmp(FloatCC::NotEqual, halfr, fhr);
+            let need = builder.ins().band(is_tie, is_odd);
+            let rm = builder.ins().fsub(r, one);
+            builder.ins().select(need, rm, r)
+        }
+    }
+}
+
+/// Lower a Compare instruction.
+///
+/// Sources: `[op1, op2, comparison_const]`
+fn lower_compare(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+) -> Result<(), CodeGenError> {
+    let s0 = op.get_source(0);
+    let s1 = op.get_source(1);
+    let s2 = op.get_source(2); // comparison kind constant
+
+    let a = resolve_operand(cfg, builder, state, s0);
+    let b = resolve_operand(cfg, builder, state, s1);
+
+    let cmp_val = cfg.operand(s2);
+    #[allow(clippy::cast_possible_truncation)]
+    let comparison = comparison_from_i32(cmp_val.value as i32);
+
+    let src_ty = cfg.operand(s0).ty;
+    let is_float = src_ty == OperandType::FP32 || src_ty == OperandType::FP64;
+
+    let cmp = if is_float {
+        let cc = to_float_cc(comparison);
+        builder.ins().fcmp(cc, a, b)
+    } else {
+        let cc = to_int_cc(comparison);
+        builder.ins().icmp(cc, a, b)
+    };
+
+    // Cranelift `icmp`/`fcmp` yield an `I8` boolean, but the IR models a
+    // comparison result as `I32` (see `EmitterContext::i_compare`). Widen it so
+    // the materialized value matches the destination variable's declared type
+    // (e.g. when a comparison feeds a register write rather than a branch).
+    let result = builder.ins().uextend(types::I32, cmp);
+
+    define_dest(cfg, builder, state, dest_id, result);
+    Ok(())
+}
+
+/// Lower a `BranchIf` instruction.
+///
+/// Sources: `[op1, op2, comparison_const]`
+/// Block successor 0 = fall-through (false), successor 1 = branch target (true).
+fn lower_branch_if(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    block_id: BasicBlockId,
+) -> Result<(), CodeGenError> {
+    let s0 = op.get_source(0);
+    let s1 = op.get_source(1);
+    let s2 = op.get_source(2); // comparison kind constant
+
+    let a = resolve_operand(cfg, builder, state, s0);
+    let b = resolve_operand(cfg, builder, state, s1);
+
+    let cmp_val = cfg.operand(s2);
+    #[allow(clippy::cast_possible_truncation)]
+    let comparison = comparison_from_i32(cmp_val.value as i32);
+
+    let src_ty = cfg.operand(s0).ty;
+    let is_float = src_ty == OperandType::FP32 || src_ty == OperandType::FP64;
+
+    // Produce a boolean condition.
+    let cond = if is_float {
+        let cc = to_float_cc(comparison);
+        builder.ins().fcmp(cc, a, b)
+    } else {
+        let cc = to_int_cc(comparison);
+        builder.ins().icmp(cc, a, b)
+    };
+
+    let block = cfg.block(block_id);
+
+    // successor[0] = false/fall-through, successor[1] = true/branch target
+    if block.successors_count() >= 2 {
+        let false_target = block.get_successor(0);
+        let true_target = block.get_successor(1);
+
+        let cl_true_block = state
+            .get_block(true_target.index())
+            .expect("true target block");
+        let cl_false_block = state
+            .get_block(false_target.index())
+            .expect("false target block");
+
+        builder
+            .ins()
+            .brif(cond, cl_true_block, &[], cl_false_block, &[]);
+    } else if block.successors_count() == 1 {
+        // Degenerate case: conditional branch with only one successor.
+        let target = block.get_successor(0);
+        let cl_target = state
+            .get_block(target.index())
+            .expect("branch target block");
+        builder.ins().brif(cond, cl_target, &[], cl_target, &[]);
+    }
+
+    Ok(())
+}
+
+/// Lower a Call instruction.
+///
+/// Sources: `[address, arg0, arg1, ...]`
+fn lower_call(
+    cctx: &CompilerContext,
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+) -> Result<(), CodeGenError> {
+    // Build the callee signature from the argument types.
+    let mut sig = builder.func.signature.clone();
+    sig.params.clear();
+    sig.returns.clear();
+
+    // Resolve all argument values (skip source[0] which is the address).
+    //
+    // The callees are Rust `extern "C"` soft-fallback functions, and a `V128`
+    // there is a `#[repr(C)]` pair of `u64`s -- an INTEGER-class 16-byte struct
+    // that the System V C ABI passes in a *pair of general registers* (and
+    // returns in `rax:rdx`), not in an XMM register. Cranelift's `I8X16` uses the
+    // vector (XMM) ABI, which would mismatch (the callee would read garbage). So
+    // a `V128` argument is split into two `I64` params (low half `e0`, high half
+    // `e1`) and a `V128` return into a two-`I64` multi-value return -- which
+    // cranelift places in exactly the registers the C struct uses -- then
+    // reassembled into the IR's `I8X16` representation.
+    let mut arg_values = Vec::with_capacity(op.sources.len());
+    for i in 1..op.sources.len() {
+        let src = op.get_source(i);
+        let val = resolve_operand(cfg, builder, state, src);
+        if cfg.operand(src).ty == OperandType::V128 {
+            let halves = vec_bitcast(builder, types::I64X2, val);
+            arg_values.push(builder.ins().extractlane(halves, 0));
+            arg_values.push(builder.ins().extractlane(halves, 1));
+            sig.params.push(AbiParam::new(types::I64));
+            sig.params.push(AbiParam::new(types::I64));
+        } else {
+            arg_values.push(val);
+            sig.params
+                .push(AbiParam::new(to_cl_type(cfg.operand(src).ty)));
+        }
+    }
+
+    // Determine return type (a `V128` return uses two `I64`s, per the ABI note).
+    let ret_is_v128 = !dest_id.is_none() && cfg.operand(dest_id).ty == OperandType::V128;
+    if !dest_id.is_none() {
+        let dest_ty = cfg.operand(dest_id).ty;
+        if ret_is_v128 {
+            sig.returns.push(AbiParam::new(types::I64));
+            sig.returns.push(AbiParam::new(types::I64));
+        } else if dest_ty != OperandType::None {
+            sig.returns.push(AbiParam::new(to_cl_type(dest_ty)));
+        }
+    }
+
+    let sig_ref = builder.import_signature(sig);
+
+    // Source[0] is the function address. Constant host helper pointers are
+    // lowered relative to `NativeContext::host_fn_base` (`check_synchronization`)
+    // so emitted native machine code is 100% ASLR-independent and directly
+    // reusable across process runs in the on-disk PPTC cache.
+    let addr_src = op.get_source(0);
+    let addr_op = cfg.operand(addr_src);
+    let addr_val = if addr_op.kind == OperandKind::Constant {
+        if let Some(ctx_ptr) = state.ctx_ptr {
+            let anchor = crate::instructions::native_interface::host_fn_anchor();
+            let delta = i64::from_ne_bytes(addr_op.value.wrapping_sub(anchor).to_ne_bytes());
+            let off = i32::try_from(NativeContext::host_fn_base_offset()).unwrap_or(0);
+            let base = builder
+                .ins()
+                .load(types::I64, MemFlags::trusted(), ctx_ptr, off);
+            builder.ins().iadd_imm(base, delta)
+        } else {
+            resolve_operand(cfg, builder, state, addr_src)
+        }
+    } else {
+        resolve_operand(cfg, builder, state, addr_src)
+    };
+
+    // Flush dirty promoted guest registers to `NativeContext` so host helpers
+    // (SVC handler, `SoftFloat` FPSR accumulation, synchronization checks) see
+    // exact guest state, then reload after the call in case the helper wrote
+    // guest registers back.
+    flush_guest_registers(builder, state);
+
+    let call_inst = builder.ins().call_indirect(sig_ref, addr_val, &arg_values);
+
+    reload_guest_registers(builder, state);
+
+    // Extract return value.
+    if !dest_id.is_none() {
+        let results = builder.inst_results(call_inst).to_vec();
+        if ret_is_v128 && results.len() == 2 {
+            let (e0, e1) = (results[0], results[1]);
+            let lane0 = builder.ins().scalar_to_vector(types::I64X2, e0);
+            let halves = builder.ins().insertlane(lane0, e1, 1);
+            let ret_val = vec_bitcast(builder, types::I8X16, halves);
+            define_dest(cfg, builder, state, dest_id, ret_val);
+        } else if let Some(&ret_val) = results.first() {
+            define_dest(cfg, builder, state, dest_id, ret_val);
+        }
+    }
+
+    _ = cctx; // Used for potential future context pointer resolution.
+    Ok(())
+}
+
+/// Lower a Compare-and-Swap instruction.
+///
+/// Sources: `[address, expected, new_value]`
+fn lower_compare_and_swap(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    inst: Instruction,
+    dest_id: OperandId,
+) -> Result<(), CodeGenError> {
+    let addr = resolve_operand(cfg, builder, state, op.get_source(0));
+    let mut expected = resolve_operand(cfg, builder, state, op.get_source(1));
+    let mut new_val = resolve_operand(cfg, builder, state, op.get_source(2));
+
+    let flags = cranelift_codegen::ir::MemFlags::new();
+
+    // A sub-word compare-and-swap (`CompareAndSwap8`/`16`, used by `STLXRB`/`STLXRH`,
+    // `CASB`/`CASH`) carries its operands as `I32` (the register representation), but
+    // the atomic must act on exactly the target byte/halfword. A wider `atomic_cas`
+    // reads the adjacent bytes too, so when a neighbour is non-zero the compare can
+    // never match -- a store-exclusive retry loop (`LDAXRH`/`STLXRH`) then spins
+    // forever. Narrow the operands to the real CAS width and zero-extend the old
+    // value back to the `I32` destination.
+    let narrow_ty = match inst {
+        Instruction::CompareAndSwap8 => Some(types::I8),
+        Instruction::CompareAndSwap16 => Some(types::I16),
+        _ => None,
+    };
+
+    // A 128-bit pair compare-and-swap (`LDAXP`/`STXP`, `CASP`) carries its operands
+    // as the `I8X16` register representation, but Cranelift's `atomic_cas` only
+    // accepts scalar integers (lowering to `CMPXCHG16B` for `I128`). Reinterpret
+    // the vector operands as `I128` for the CAS and the old value back to `I8X16`.
+    let is_pair = builder.func.dfg.value_type(expected) == types::I8X16;
+    // A lane-count-changing bitcast (`I8X16` <-> `I128`) needs an explicit byte
+    // order; the guest register file is little-endian.
+    let cast_flags = cranelift_codegen::ir::MemFlags::new().with_endianness(Endianness::Little);
+    if is_pair {
+        expected = builder.ins().bitcast(types::I128, cast_flags, expected);
+        new_val = builder.ins().bitcast(types::I128, cast_flags, new_val);
+    } else if let Some(ty) = narrow_ty {
+        expected = builder.ins().ireduce(ty, expected);
+        new_val = builder.ins().ireduce(ty, new_val);
+    }
+
+    // Cranelift's atomic_cas: addr, expected, replacement -> old_value
+    let mut result = builder.ins().atomic_cas(flags, addr, expected, new_val);
+    if is_pair {
+        result = builder.ins().bitcast(types::I8X16, cast_flags, result);
+    } else if narrow_ty.is_some() {
+        let dest_ty = to_cl_type(cfg.operand(dest_id).ty);
+        result = builder.ins().uextend(dest_ty, result);
+    }
+    define_dest(cfg, builder, state, dest_id, result);
+    Ok(())
+}
+
+/// Lower a sign-extend operation.
+fn lower_sign_extend(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+    from_bits: u32,
+) -> Result<(), CodeGenError> {
+    let s0 = op.get_source(0);
+    let a = resolve_operand(cfg, builder, state, s0);
+
+    let dest_ty = if dest_id.is_none() {
+        types::I64
+    } else {
+        to_cl_type(cfg.operand(dest_id).ty)
+    };
+
+    // Narrow to the source width, then sign-extend to the destination width.
+    // Each `ireduce`/`sextend` is only valid when the widths actually differ, so
+    // a value already at the source width (e.g. `SignExtend32` of an `I32`, as
+    // produced by `SMOV Xd, Vn.S[i]`) is passed through rather than fed to a
+    // degenerate `ireduce`.
+    let narrow_ty = match from_bits {
+        8 => types::I8,
+        16 => types::I16,
+        _ => types::I32,
+    };
+
+    let narrowed = if builder.func.dfg.value_type(a).bits() > narrow_ty.bits() {
+        builder.ins().ireduce(narrow_ty, a)
+    } else {
+        a
+    };
+    let result = if builder.func.dfg.value_type(narrowed).bits() < dest_ty.bits() {
+        builder.ins().sextend(dest_ty, narrowed)
+    } else {
+        narrowed
+    };
+    define_dest(cfg, builder, state, dest_id, result);
+    Ok(())
+}
+
+/// Lower a zero-extend operation.
+fn lower_zero_extend(
+    cfg: &crate::translation::ControlFlowGraph,
+    builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
+    op: &crate::intermediate_repr::OperationData,
+    dest_id: OperandId,
+    from_bits: u32,
+) -> Result<(), CodeGenError> {
+    let s0 = op.get_source(0);
+    let a = resolve_operand(cfg, builder, state, s0);
+
+    let dest_ty = if dest_id.is_none() {
+        types::I64
+    } else {
+        to_cl_type(cfg.operand(dest_id).ty)
+    };
+
+    let narrow_ty = match from_bits {
+        8 => types::I8,
+        16 => types::I16,
+        _ => types::I32,
+    };
+
+    // Narrow the source to `narrow_ty`, then zero-extend to the destination
+    // type. Each step is only valid when the widths actually differ, so an
+    // already-correctly-sized value (e.g. `ZeroExtend32` of an `I32`) is passed
+    // through rather than fed to a degenerate `ireduce`/`uextend`.
+    let narrowed = resize_int(builder, a, narrow_ty);
+    let result = resize_int(builder, narrowed, dest_ty);
+    define_dest(cfg, builder, state, dest_id, result);
+    Ok(())
+}
+
+/// Resize an integer value to `target` via `ireduce`/`uextend`, or pass it
+/// through unchanged when it is already `target`.
+fn resize_int(
+    builder: &mut FunctionBuilder,
+    value: Value,
+    target: cranelift_codegen::ir::Type,
+) -> Value {
+    let cur = builder.func.dfg.value_type(value);
+    if cur == target {
+        value
+    } else if cur.bits() > target.bits() {
+        builder.ins().ireduce(target, value)
+    } else {
+        builder.ins().uextend(target, value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intermediate_repr::*;
+    use crate::translation::{CompilerContext, CompilerOptions, ControlFlowGraph};
+
+    /// Helper: build a Cranelift ISA for the native host.
+    fn native_isa() -> Arc<dyn TargetIsa> {
+        use cranelift_codegen::settings::{self, Configurable};
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", "speed").unwrap();
+        flag_builder.enable("is_pic").unwrap();
+        let isa_builder = cranelift_native::builder().unwrap();
+        isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .unwrap()
+    }
+
+    /// Helper: build a minimal CFG with one block, compile it.
+    fn compile_single_block<F>(
+        arg_types: &[OperandType],
+        ret_type: OperandType,
+        build: F,
+    ) -> Result<CompiledFunction, CodeGenError>
+    where
+        F: FnOnce(&mut Vec<OperandData>, &mut Vec<OperationData>, &mut BasicBlock),
+    {
+        let mut operands: Vec<OperandData> = Vec::new();
+        let mut operations: Vec<OperationData> = Vec::new();
+        let mut block = BasicBlock::new(0);
+
+        build(&mut operands, &mut operations, &mut block);
+
+        // Link operations into a list inside the block.
+        #[allow(clippy::cast_possible_truncation)]
+        for i in 0..operations.len() {
+            let op_id = OperationId::new(i as u32);
+            if i > 0 {
+                operations[i].list_prev = OperationId::new((i - 1) as u32);
+            }
+            if i + 1 < operations.len() {
+                operations[i].list_next = OperationId::new((i + 1) as u32);
+            }
+            if i == 0 {
+                block.operations_first = op_id;
+            }
+            if i == operations.len() - 1 {
+                block.operations_last = op_id;
+            }
+        }
+        block.operations_count = operations.len() as u32;
+
+        let blocks = vec![block];
+        let entry = BasicBlockId::new(0);
+        let cfg = ControlFlowGraph::new(operands, operations, blocks, entry, entry, entry, 1, 0);
+
+        let cctx = CompilerContext {
+            cfg,
+            func_arg_types: arg_types.to_vec(),
+            func_return_type: ret_type,
+            options: CompilerOptions::empty(),
+        };
+
+        compile_with_isa(&cctx, native_isa())
+    }
+
+    #[test]
+    fn compile_empty_void_function() {
+        let result =
+            compile_single_block(&[], OperandType::None, |operands, operations, _block| {
+                _ = operands;
+                operations.push(OperationData {
+                    instruction: Instruction::Return,
+                    sources: Vec::new(),
+                    destinations: vec![OperandId::NONE],
+                    ..OperationData::default()
+                });
+            });
+
+        assert!(result.is_ok());
+        let func = result.unwrap();
+        assert!(!func.code().is_empty(), "compiled code should not be empty");
+    }
+
+    #[test]
+    fn compile_identity_i64() {
+        let result = compile_single_block(
+            &[OperandType::I64],
+            OperandType::I64,
+            |operands, operations, _block| {
+                operands.push(operand_factory::const_i32(0));
+                operands.push(OperandData::new(
+                    OperandKind::LocalVariable,
+                    OperandType::I64,
+                    0,
+                ));
+
+                operations.push(OperationData {
+                    instruction: Instruction::LoadArgument,
+                    destinations: vec![OperandId::new(1)],
+                    sources: vec![OperandId::new(0)],
+                    ..OperationData::default()
+                });
+                operations.push(OperationData {
+                    instruction: Instruction::Return,
+                    destinations: vec![OperandId::NONE],
+                    sources: vec![OperandId::new(1)],
+                    ..OperationData::default()
+                });
+            },
+        );
+
+        assert!(result.is_ok());
+        assert!(!result.unwrap().code().is_empty());
+    }
+
+    #[test]
+    fn compile_add_two_args() {
+        let result = compile_single_block(
+            &[OperandType::I64, OperandType::I64],
+            OperandType::I64,
+            |operands, operations, _block| {
+                operands.push(operand_factory::const_i32(0));
+                operands.push(operand_factory::const_i32(1));
+                operands.push(OperandData::new(
+                    OperandKind::LocalVariable,
+                    OperandType::I64,
+                    0,
+                ));
+                operands.push(OperandData::new(
+                    OperandKind::LocalVariable,
+                    OperandType::I64,
+                    1,
+                ));
+                operands.push(OperandData::new(
+                    OperandKind::LocalVariable,
+                    OperandType::I64,
+                    2,
+                ));
+
+                operations.push(OperationData {
+                    instruction: Instruction::LoadArgument,
+                    destinations: vec![OperandId::new(2)],
+                    sources: vec![OperandId::new(0)],
+                    ..OperationData::default()
+                });
+                operations.push(OperationData {
+                    instruction: Instruction::LoadArgument,
+                    destinations: vec![OperandId::new(3)],
+                    sources: vec![OperandId::new(1)],
+                    ..OperationData::default()
+                });
+                operations.push(OperationData {
+                    instruction: Instruction::Add,
+                    destinations: vec![OperandId::new(4)],
+                    sources: vec![OperandId::new(2), OperandId::new(3)],
+                    ..OperationData::default()
+                });
+                operations.push(OperationData {
+                    instruction: Instruction::Return,
+                    destinations: vec![OperandId::NONE],
+                    sources: vec![OperandId::new(4)],
+                    ..OperationData::default()
+                });
+            },
+        );
+
+        assert!(result.is_ok());
+        assert!(!result.unwrap().code().is_empty());
+    }
+
+    #[test]
+    fn type_mapping_is_correct() {
+        assert_eq!(to_cl_type(OperandType::I32), types::I32);
+        assert_eq!(to_cl_type(OperandType::I64), types::I64);
+        assert_eq!(to_cl_type(OperandType::FP32), types::F32);
+        assert_eq!(to_cl_type(OperandType::FP64), types::F64);
+        assert_eq!(to_cl_type(OperandType::V128), types::I8X16);
+    }
+
+    #[test]
+    fn comparison_mapping_round_trip() {
+        for val in 0..=9 {
+            let cmp = comparison_from_i32(val);
+            let _ = to_int_cc(cmp);
+            let _ = to_float_cc(cmp);
+        }
+    }
+}

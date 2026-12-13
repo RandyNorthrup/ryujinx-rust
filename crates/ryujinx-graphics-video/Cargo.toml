@@ -1,0 +1,14 @@
+[package]
+name = "ryujinx-graphics-video"
+description = "Video codec traits and surface definitions shared by NVDEC/VP9"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+thiserror = { workspace = true }
+bitflags = { workspace = true }
+
+[dev-dependencies]

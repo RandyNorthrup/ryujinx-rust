@@ -1,0 +1,1404 @@
+//! The display manager -- the core of `vi` (`IApplicationDisplayService`).
+//!
+//! The guest opens a *display* by name, creates *layers* on it (each layer owns
+//! a `SurfaceFlinger` [`BufferQueue`] that frames are pushed through), and the
+//! compositor scans the layers out. This is the display/layer registry; the
+//! `vi` IPC surface and the binder transact path are wrappers over it.
+//!
+//! Mirrors C# `Ryujinx.HLE.HOS.Services.Vi` + `SurfaceFlinger`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+
+use super::binder::HosBinderDriver;
+use super::buffer_queue::BufferQueue;
+use crate::services::UNKNOWN_COMMAND;
+use crate::sf::event::ServiceEvent;
+use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+/// A [`DisplayManager`] shared between the `vi` service and `am`'s managed
+/// display layers (both composite onto the same display registry, as `vi` and
+/// `am` share one `SurfaceFlinger` on hardware).
+pub type SharedDisplay = Arc<Mutex<DisplayManager>>;
+
+/// Drives the display vsync at 60 Hz on a dedicated thread.
+///
+/// The analogue of C# `SurfaceFlinger.HandleComposition`, which pulses the one
+/// `Horizon.VsyncEvent` once per frame. A guest blocked on `GetDisplayVsyncEvent`
+/// wakes each pulse and clears the event before waiting again, so its frame loop
+/// paces at ~60 Hz instead of spinning. Dropping the compositor stops and joins
+/// the thread, so it lives exactly as long as the guest run it backs.
+pub struct VsyncCompositor {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VsyncCompositor {
+    /// The Switch display refreshes at 60 Hz (16.666 ms per frame).
+    const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+    /// Start a thread that pulses `vsync` once per frame until the returned
+    /// guard is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host cannot spawn the compositor thread.
+    #[must_use]
+    pub fn start(vsync: ServiceEvent) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("vsync-compositor".to_owned())
+            .spawn(move || {
+                while !stop_thread.load(Ordering::Acquire) {
+                    vsync.signal();
+                    thread::park_timeout(Self::FRAME_INTERVAL);
+                }
+            })
+            .expect("spawn vsync compositor thread");
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for VsyncCompositor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            // Wake the thread immediately if it is mid-`park_timeout`.
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Default number of buffer slots per layer.
+pub const DEFAULT_LAYER_SLOTS: usize = 8;
+
+/// The names of the displays the console exposes.
+pub const DISPLAY_NAMES: [&str; 5] = ["Default", "External", "Edid", "Internal", "Null"];
+
+/// A layer: a composited surface backed by a buffer queue.
+#[derive(Debug)]
+pub struct Layer {
+    /// The display this layer belongs to.
+    pub display_id: u64,
+    /// The layer's frame buffer queue (producer = guest, consumer = compositor).
+    pub queue: BufferQueue,
+}
+
+/// One open display and its layers.
+#[derive(Debug)]
+struct Display {
+    name: String,
+    layers: Vec<u64>,
+}
+
+/// Errors from display/layer operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DisplayError {
+    /// The requested display name is not one the console exposes.
+    #[error("unknown display name")]
+    UnknownDisplay,
+    /// The display/layer id does not refer to an open object.
+    #[error("invalid display or layer id")]
+    InvalidId,
+    /// The display is already open (C# `ResultCode.AlreadyOpened`).
+    #[error("display already opened")]
+    AlreadyOpened,
+}
+
+/// The display manager: opens displays and their layers.
+#[derive(Debug, Default)]
+pub struct DisplayManager {
+    /// Compositor-side displays (where layers live) -- C# `SurfaceFlinger`.
+    displays: HashMap<u64, Display>,
+    /// Displays the guest holds open -- C# `IApplicationDisplayService`'s
+    /// `_openDisplays`, tracked apart from the compositor: `am` managed layers
+    /// use the compositor without marking any display guest-open.
+    open: std::collections::HashSet<u64>,
+    layers: HashMap<u64, Layer>,
+    next_layer_id: u64,
+    /// The internal display managed layers are created on (opened on first use).
+    internal_display: Option<u64>,
+    /// The single display vsync event, shared by every `GetDisplayVsyncEvent`
+    /// handle and pulsed once per frame by the compositor (mirrors the one
+    /// `Horizon.VsyncEvent` that `SurfaceFlinger` signals). The guest clears it
+    /// after each wait, so a periodic signal paces its frame loop at ~60 Hz.
+    vsync_event: ServiceEvent,
+    /// The GPU syncpoint surface the consumer's fence gating reads (C#
+    /// `SurfaceFlinger` reaching `_device.Gpu.Synchronization` through the
+    /// device it was built with). `None` on the headless/no-GPU boot, where
+    /// queued buffers recycle immediately.
+    gpu_syncpoints: Option<Arc<dyn crate::services::syncpoints::GpuSyncpoints>>,
+    /// The GPU command backend the consumer interrupts after scan-out (C#
+    /// `_device.Gpu.GPFifo.Interrupt()`).
+    gpu_backend: Option<Arc<dyn crate::services::gpu_backend::GpuChannelBackend>>,
+    /// Shared `nvmap` table (shared with `nvdrv` sessions) used to resolve
+    /// queued `NvGraphicBuffer` handles to guest CPU addresses for presentation.
+    nvmap: Option<Arc<Mutex<super::nvmap::NvMap>>>,
+    /// Whether the console is currently docked (`1920x1080`) vs handheld (`1280x720`).
+    docked: bool,
+}
+
+impl DisplayManager {
+    /// Create an empty display manager.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether the console is currently docked (`1920x1080`) or handheld (`1280x720`).
+    pub const fn set_docked(&mut self, docked: bool) {
+        self.docked = docked;
+    }
+
+    /// Returns whether the console is currently docked.
+    #[must_use]
+    pub const fn is_docked(&self) -> bool {
+        self.docked
+    }
+
+    /// Returns the active display resolution (`1920x1080` docked, `1280x720` handheld).
+    #[must_use]
+    pub const fn resolution(&self) -> (u64, u64) {
+        if self.docked {
+            DOCKED_RESOLUTION
+        } else {
+            HANDHELD_RESOLUTION
+        }
+    }
+
+    /// Attach the live GPU to the compositor: the syncpoint surface fence
+    /// gating waits on and the command backend it interrupts after scan-out.
+    /// The C# analogue is `SurfaceFlinger` being constructed over the `Switch`
+    /// device whose `Gpu` it presents through.
+    pub fn set_gpu(
+        &mut self,
+        syncpoints: Arc<dyn crate::services::syncpoints::GpuSyncpoints>,
+        backend: Arc<dyn crate::services::gpu_backend::GpuChannelBackend>,
+    ) {
+        self.gpu_syncpoints = Some(syncpoints);
+        self.gpu_backend = Some(backend);
+    }
+
+    /// Attach the process's shared `nvmap` table so `SurfaceFlinger` can resolve
+    /// `NvGraphicBuffer` handles to guest CPU addresses when presenting frames.
+    pub fn set_nvmap(&mut self, nvmap: Arc<Mutex<super::nvmap::NvMap>>) {
+        self.nvmap = Some(nvmap);
+    }
+
+    /// The shared `nvmap` table, if attached.
+    #[must_use]
+    pub fn nvmap(&self) -> Option<Arc<Mutex<super::nvmap::NvMap>>> {
+        self.nvmap.clone()
+    }
+
+    /// The attached GPU's syncpoint surface (`None` on the headless boot).
+    #[must_use]
+    pub fn gpu_syncpoints(&self) -> Option<Arc<dyn crate::services::syncpoints::GpuSyncpoints>> {
+        self.gpu_syncpoints.clone()
+    }
+
+    /// The attached GPU's command backend (`None` on the headless boot).
+    #[must_use]
+    pub fn gpu_backend(&self) -> Option<Arc<dyn crate::services::gpu_backend::GpuChannelBackend>> {
+        self.gpu_backend.clone()
+    }
+
+    /// A clone of the shared vsync event, for handing to a guest (the
+    /// `GetDisplayVsyncEvent` handle) or to the compositor driver thread.
+    #[must_use]
+    pub fn vsync_event(&self) -> ServiceEvent {
+        self.vsync_event.clone()
+    }
+
+    /// Pulse the vsync event -- the compositor's once-per-frame
+    /// `Horizon.SignalVsync`. A guest waiting on the event proceeds; it clears
+    /// the event before waiting again, so the next pulse paces the next frame.
+    pub fn signal_vsync(&self) {
+        self.vsync_event.signal();
+    }
+
+    /// Open the named display, returning its id. Mirrors `OpenDisplayImpl`: the
+    /// id is the display's index in the fixed display table (`"Default"` is 0),
+    /// and reopening an open display fails.
+    ///
+    /// # Errors
+    ///
+    /// [`DisplayError::UnknownDisplay`] if `name` is empty or not a known
+    /// display; [`DisplayError::AlreadyOpened`] if it is already open.
+    pub fn open_display(&mut self, name: &str) -> Result<u64, DisplayError> {
+        let index = DISPLAY_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .ok_or(DisplayError::UnknownDisplay)?;
+        // The display table has 5 entries, so the index always fits.
+        let id = index as u64;
+        if !self.open.insert(id) {
+            return Err(DisplayError::AlreadyOpened);
+        }
+        self.ensure_display(id, name);
+        Ok(id)
+    }
+
+    /// Make sure the compositor-side display `id` exists (layers can land on a
+    /// display the guest has not opened -- `am` managed layers do).
+    fn ensure_display(&mut self, id: u64, name: &str) {
+        self.displays.entry(id).or_insert_with(|| Display {
+            name: name.to_owned(),
+            layers: Vec::new(),
+        });
+    }
+
+    /// Release the guest's open mark on a display. Mirrors `CloseDisplay` (C#
+    /// removes from `_openDisplays` only -- compositor layers are closed by
+    /// their own commands).
+    ///
+    /// # Errors
+    ///
+    /// [`DisplayError::InvalidId`] if `display_id` is not open.
+    pub fn close_display(&mut self, display_id: u64) -> Result<(), DisplayError> {
+        if self.open.remove(&display_id) {
+            Ok(())
+        } else {
+            Err(DisplayError::InvalidId)
+        }
+    }
+
+    /// Create a layer on `display_id`, returning its id. The layer gets a fresh
+    /// buffer queue with [`DEFAULT_LAYER_SLOTS`] slots. Mirrors `OpenLayer` /
+    /// `CreateStrayLayer`.
+    ///
+    /// # Errors
+    ///
+    /// [`DisplayError::InvalidId`] if `display_id` is not open.
+    pub fn open_layer(&mut self, display_id: u64) -> Result<u64, DisplayError> {
+        let display = self
+            .displays
+            .get_mut(&display_id)
+            .ok_or(DisplayError::InvalidId)?;
+        self.next_layer_id += 1;
+        let layer_id = self.next_layer_id;
+        display.layers.push(layer_id);
+        self.layers.insert(
+            layer_id,
+            Layer {
+                display_id,
+                queue: BufferQueue::new(DEFAULT_LAYER_SLOTS),
+            },
+        );
+        Ok(layer_id)
+    }
+
+    /// Close a layer. Mirrors `CloseLayer` / `DestroyStrayLayer`.
+    ///
+    /// # Errors
+    ///
+    /// [`DisplayError::InvalidId`] if `layer_id` is not open.
+    pub fn close_layer(&mut self, layer_id: u64) -> Result<(), DisplayError> {
+        let layer = self
+            .layers
+            .remove(&layer_id)
+            .ok_or(DisplayError::InvalidId)?;
+        if let Some(display) = self.displays.get_mut(&layer.display_id) {
+            display.layers.retain(|&l| l != layer_id);
+        }
+        Ok(())
+    }
+
+    /// The buffer queue of `layer_id`, for the binder transact path.
+    #[must_use]
+    pub fn layer_queue_mut(&mut self, layer_id: u64) -> Option<&mut BufferQueue> {
+        self.layers.get_mut(&layer_id).map(|l| &mut l.queue)
+    }
+
+    /// Number of open layers.
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The name of an open display.
+    #[must_use]
+    pub fn display_name(&self, display_id: u64) -> Option<&str> {
+        self.displays.get(&display_id).map(|d| d.name.as_str())
+    }
+
+    /// The id of the internal display managed layers live on, opening the
+    /// `"Default"` display on first use.
+    fn internal_display(&mut self) -> u64 {
+        if let Some(id) = self.internal_display {
+            return id;
+        }
+        // Managed layers live on the compositor's "Default" display (index 0)
+        // without marking it guest-open (C# `SurfaceFlinger.CreateLayer` never
+        // touches `_openDisplays`).
+        self.ensure_display(0, "Default");
+        self.internal_display = Some(0);
+        0
+    }
+
+    /// Create an `am` managed display layer on the internal display, returning its
+    /// id. Mirrors `SurfaceFlinger.CreateLayer` for `am`'s managed layers, which
+    /// share the same compositor as `vi`'s layers.
+    pub fn create_managed_layer(&mut self) -> u64 {
+        let display_id = self.internal_display();
+        // The internal display is guaranteed open, so this cannot fail.
+        self.open_layer(display_id).unwrap_or_default()
+    }
+}
+
+/// `vi`/`IApplicationDisplayService` command ids (this HLE subset).
+mod vi_command {
+    /// `GetRelayService() -> object<IHOSBinderDriver>`.
+    pub const GET_RELAY_SERVICE: u32 = 100;
+    /// `GetSystemDisplayService() -> object<ISystemDisplayService>`.
+    pub const GET_SYSTEM_DISPLAY_SERVICE: u32 = 101;
+    /// `GetManagerDisplayService() -> object<IManagerDisplayService>`.
+    pub const GET_MANAGER_DISPLAY_SERVICE: u32 = 102;
+    /// `GetIndirectDisplayTransactionService() -> object<IHOSBinderDriver>`.
+    pub const GET_INDIRECT_DISPLAY_TRANSACTION_SERVICE: u32 = 103;
+    /// `OpenDisplay(name) -> display_id`.
+    pub const OPEN_DISPLAY: u32 = 1010;
+    /// `OpenDefaultDisplay() -> display_id` (== `OpenDisplay("Default")`).
+    pub const OPEN_DEFAULT_DISPLAY: u32 = 1011;
+    /// `CloseDisplay(display_id)`.
+    pub const CLOSE_DISPLAY: u32 = 1020;
+    /// `GetDisplayResolution(display_id) -> (u64 width, u64 height)`.
+    pub const GET_DISPLAY_RESOLUTION: u32 = 1102;
+    /// `OpenLayer(display_id) -> layer_id`.
+    pub const OPEN_LAYER: u32 = 2020;
+    /// `CloseLayer(layer_id)`.
+    pub const CLOSE_LAYER: u32 = 2021;
+    /// `CreateStrayLayer(u32 flags, u64 display_id) -> (u64 layer_id, u64 parcel_len, parcel)`.
+    pub const CREATE_STRAY_LAYER: u32 = 2030;
+    /// `DestroyStrayLayer(u64 layer_id)`.
+    pub const DESTROY_STRAY_LAYER: u32 = 2031;
+    /// `SetLayerScalingMode(u32 scaling_mode, u64 layer_id)`.
+    pub const SET_LAYER_SCALING_MODE: u32 = 2101;
+    /// `ConvertScalingMode(u32 source) -> u64 destination` (5.0.0+).
+    pub const CONVERT_SCALING_MODE: u32 = 2102;
+    /// `GetDisplayVsyncEvent(u64 display_id) -> handle<copy, event>`.
+    pub const GET_DISPLAY_VSYNC_EVENT: u32 = 5202;
+}
+
+/// `IManagerDisplayService` command ids (this HLE subset).
+mod manager_command {
+    /// `GetDisplayResolution(u64 display_id) -> (u64 width, u64 height)`.
+    pub const GET_DISPLAY_RESOLUTION: u32 = 1102;
+    /// `CreateManagedLayer(u32, u64 display_id, u64 aruid) -> u64 layer_id`.
+    pub const CREATE_MANAGED_LAYER: u32 = 2010;
+    /// `DestroyManagedLayer(u64 layer_id)`.
+    pub const DESTROY_MANAGED_LAYER: u32 = 2011;
+    /// `AddToLayerStack(u32, u64)`.
+    pub const ADD_TO_LAYER_STACK: u32 = 6000;
+    /// `SetLayerVisibility(b8, u64)`.
+    pub const SET_LAYER_VISIBILITY: u32 = 6002;
+}
+
+/// `ISystemDisplayService` command ids (this HLE subset).
+mod system_command {
+    /// `SetLayerZ(u64, u64)`.
+    pub const SET_LAYER_Z: u32 = 2205;
+    /// `SetLayerVisibility(b8, u64)`.
+    pub const SET_LAYER_VISIBILITY: u32 = 2207;
+    /// `GetDisplayMode(u64 display_id) -> nn::vi::DisplayModeInfo`.
+    pub const GET_DISPLAY_MODE: u32 = 3200;
+}
+
+/// The resolution `vi` reports for a display in handheld (undocked) mode.
+const HANDHELD_RESOLUTION: (u64, u64) = (1280, 720);
+
+/// The resolution `vi` reports for a display in docked console mode.
+const DOCKED_RESOLUTION: (u64, u64) = (1920, 1080);
+
+/// The refresh rate `GetDisplayMode` reports (Hz).
+const DISPLAY_REFRESH_RATE: f32 = 60.0;
+
+mod rc {
+    use crate::services::result;
+    /// An operation referenced an object that does not exist (`vi` module 114);
+    /// also `vi` `InvalidArguments`.
+    pub const ILLEGAL_OPERATION: u32 = result(114, 1);
+    /// `vi` `InvalidScalingMode`: a valid-but-unconvertible source scaling mode.
+    pub const INVALID_SCALING_MODE: u32 = result(114, 6);
+    /// `vi` `InvalidValue`: an unknown display name or id.
+    pub const INVALID_VALUE: u32 = result(114, 7);
+    /// `vi` `AlreadyOpened`: the display is already open.
+    pub const ALREADY_OPENED: u32 = result(114, 9);
+}
+
+/// Reply for `OpenDisplay`/`OpenDefaultDisplay`, mirroring C# `OpenDisplayImpl`:
+/// success writes the display id, an unknown/empty name is `InvalidValue`, and
+/// reopening an open display is `AlreadyOpened`.
+fn open_display_reply(result: Result<u64, DisplayError>) -> ServiceReply {
+    match result {
+        Ok(id) => ServiceReply::ok(id.to_le_bytes().to_vec()),
+        Err(DisplayError::AlreadyOpened) => ServiceReply::err(rc::ALREADY_OPENED),
+        Err(DisplayError::UnknownDisplay | DisplayError::InvalidId) => {
+            ServiceReply::err(rc::INVALID_VALUE)
+        }
+    }
+}
+
+/// Which `vi` root port a [`ViService`] fronts.
+///
+/// Each root vends an `IApplicationDisplayService` through `GetDisplayService`,
+/// but at a different command id: `vi:u` ([`Application`](Self::Application)) at
+/// 0, `vi:s` ([`System`](Self::System)) at 1, `vi:m` ([`Manager`](Self::Manager))
+/// at 2. Mirrors C# `IApplicationRootService` / `ISystemRootService` /
+/// `IManagerRootService`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViPort {
+    /// `vi:u` -- `IApplicationRootService`.
+    Application,
+    /// `vi:s` -- `ISystemRootService`.
+    System,
+    /// `vi:m` -- `IManagerRootService`.
+    Manager,
+}
+
+impl ViPort {
+    /// The `GetDisplayService` command id for this root port.
+    #[must_use]
+    const fn get_display_service_command(self) -> u32 {
+        match self {
+            Self::Application => 0,
+            Self::System => 1,
+            Self::Manager => 2,
+        }
+    }
+}
+
+/// A `vi` root service (`IApplicationRootService` / `ISystemRootService` /
+/// `IManagerRootService`).
+///
+/// Its sole modelled command, `GetDisplayService`, vends an
+/// [`ApplicationDisplayService`] sub-object over the shared display manager.
+///
+/// The command id depends on the port ([`ViPort`]); the `u32` argument (the
+/// display-service "policy", e.g. privileged vs. not) is not modelled. Mirrors
+/// C# `Ryujinx.HLE.HOS.Services.Vi` root services.
+pub struct ViService {
+    displays: SharedDisplay,
+    port: ViPort,
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl ViService {
+    /// Create a `vi` root service for `port` over a `displays` manager shared
+    /// with `am`.
+    #[must_use]
+    pub fn with_manager(displays: SharedDisplay, port: ViPort) -> Self {
+        Self {
+            displays,
+            port,
+            pending: Vec::new(),
+        }
+    }
+
+    /// The shared display manager backing this service.
+    #[must_use]
+    pub fn manager(&self) -> SharedDisplay {
+        Arc::clone(&self.displays)
+    }
+}
+
+impl IpcService for ViService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        if ctx.command_id == self.port.get_display_service_command() {
+            self.pending
+                .push(Box::new(ApplicationDisplayService::with_manager(
+                    self.manager(),
+                )));
+            return ServiceReply::ok(vec![]);
+        }
+        ServiceReply::err(UNKNOWN_COMMAND)
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// The `vi` display service (`IApplicationDisplayService`): wraps the tested
+/// [`DisplayManager`] as an [`IpcService`]. Vended by a [`ViService`] root
+/// through `GetDisplayService`.
+///
+/// The live service passes the display name + parcels by guest-memory
+/// descriptor and hands out sub-interfaces; here the name is carried inline and
+/// display/layer ids are returned in the CMIF payload. The display/layer
+/// lifecycle is the tested [`DisplayManager`] core. Mirrors C#
+/// `Ryujinx.HLE.HOS.Services.Vi.RootService.IApplicationDisplayService`.
+#[derive(Default)]
+pub struct ApplicationDisplayService {
+    displays: SharedDisplay,
+    pending: Vec<Box<dyn IpcService>>,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl ApplicationDisplayService {
+    /// Create a display service over its own fresh display manager.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a display service over a `displays` manager shared with `am`.
+    #[must_use]
+    pub fn with_manager(displays: SharedDisplay) -> Self {
+        Self {
+            displays,
+            ..Self::default()
+        }
+    }
+
+    /// The shared display manager backing this service.
+    #[must_use]
+    pub fn manager(&self) -> SharedDisplay {
+        Arc::clone(&self.displays)
+    }
+}
+
+impl IpcService for ApplicationDisplayService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        // GetSystemDisplayService (101) / GetManagerDisplayService (102) vend a
+        // display sub-interface; GetRelayService (100) / GetIndirectDisplay-
+        // TransactionService (103) vend the binder relay -- all over the same
+        // shared compositor.
+        match ctx.command_id {
+            vi_command::GET_SYSTEM_DISPLAY_SERVICE => {
+                self.pending
+                    .push(Box::new(SystemDisplayService::new(self.manager())));
+                return ServiceReply::ok(vec![]);
+            }
+            vi_command::GET_MANAGER_DISPLAY_SERVICE => {
+                self.pending
+                    .push(Box::new(ManagerDisplayService::new(self.manager())));
+                return ServiceReply::ok(vec![]);
+            }
+            vi_command::GET_RELAY_SERVICE
+            | vi_command::GET_INDIRECT_DISPLAY_TRANSACTION_SERVICE => {
+                self.pending
+                    .push(Box::new(HosBinderDriver::new(self.manager())));
+                return ServiceReply::ok(vec![]);
+            }
+            // GetDisplayResolution(display_id) -> (u64 width, u64 height).
+            vi_command::GET_DISPLAY_RESOLUTION => {
+                let (width, height) = self.displays.lock().resolution();
+                let mut out = width.to_le_bytes().to_vec();
+                out.extend_from_slice(&height.to_le_bytes());
+                return ServiceReply::ok(out);
+            }
+            // SetLayerScalingMode(scaling_mode, layer_id): C# converts the mode but
+            // does nothing with it, so this is a Success no-op.
+            vi_command::SET_LAYER_SCALING_MODE => return ServiceReply::ok(vec![]),
+            // ConvertScalingMode(source) -> u64 destination. C# maps the source enum
+            // to the destination enum, then only ScaleToWindow / PreserveAspectRatio
+            // are accepted (others valid-but-rejected -> InvalidScalingMode; out of
+            // range -> InvalidArguments).
+            vi_command::CONVERT_SCALING_MODE => {
+                let source = ctx.input.get(0..4).map_or(u32::MAX, |b| {
+                    u32::from_le_bytes(b.try_into().expect("4 bytes"))
+                });
+                return match source {
+                    2 => ServiceReply::ok(1u64.to_le_bytes().to_vec()), // ScaleToWindow -> ScaleToWindow
+                    4 => ServiceReply::ok(4u64.to_le_bytes().to_vec()), // PreserveAspectRatio -> PreserveAspectRatio
+                    0 | 1 | 3 => ServiceReply::err(rc::INVALID_SCALING_MODE), // None/Freeze/ScaleAndCrop
+                    _ => ServiceReply::err(rc::ILLEGAL_OPERATION),            // InvalidArguments
+                };
+            }
+            _ => {}
+        }
+        let read_u64 = |offset: usize| {
+            ctx.input
+                .get(offset..offset + 8)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        };
+        let mut displays = self.displays.lock();
+        match ctx.command_id {
+            vi_command::OPEN_DISPLAY => {
+                // C# `OpenDisplay` reads at most the first 8 bytes of the
+                // `nn::vi::DisplayName` block, keeping only printable ASCII --
+                // the rest of the 0x40-byte name buffer may be uninitialised.
+                let name: String = ctx
+                    .input
+                    .iter()
+                    .take(8)
+                    .filter(|&&b| (0x20..0x7f).contains(&b))
+                    .map(|&b| char::from(b))
+                    .collect();
+                open_display_reply(displays.open_display(&name))
+            }
+            // OpenDefaultDisplay() == OpenDisplayImpl("Default").
+            vi_command::OPEN_DEFAULT_DISPLAY => {
+                open_display_reply(displays.open_display("Default"))
+            }
+            vi_command::CLOSE_DISPLAY => {
+                let Some(id) = read_u64(0) else {
+                    return ServiceReply::err(rc::ILLEGAL_OPERATION);
+                };
+                // C# `CloseDisplay` reports `InvalidValue` for an unopened id.
+                displays.close_display(id).map_or_else(
+                    |_| ServiceReply::err(rc::INVALID_VALUE),
+                    |()| ServiceReply::ok(vec![]),
+                )
+            }
+            // OpenLayer(displayName[0x40], layerId u64, userId u64) ->
+            // (u64 parcel_len, recv buffer = IGraphicBufferProducer parcel).
+            // The caller passes the layer id it received from am
+            // `CreateManagedDisplayLayer`; the parcel's binder id must be THAT
+            // layer's producer (C# `SurfaceFlinger.OpenLayer(pid, layerId)`),
+            // so the guest's binder transactions drive the same queue am
+            // created. An unknown id is InvalidValue.
+            vi_command::OPEN_LAYER => match read_u64(0x40) {
+                Some(id) if displays.layer_queue_mut(id).is_some() => producer_reply(id),
+                _ => ServiceReply::err(rc::INVALID_VALUE),
+            },
+            // CloseLayer(layer_id) / DestroyStrayLayer(layer_id): both close the
+            // layer by id (identical bodies, so merged).
+            vi_command::CLOSE_LAYER | vi_command::DESTROY_STRAY_LAYER => {
+                let Some(layer_id) = read_u64(0) else {
+                    return ServiceReply::err(rc::ILLEGAL_OPERATION);
+                };
+                displays.close_layer(layer_id).map_or_else(
+                    |_| ServiceReply::err(rc::ILLEGAL_OPERATION),
+                    |()| ServiceReply::ok(vec![]),
+                )
+            }
+            // CreateStrayLayer(u32 flags, u64 display_id) -> (u64 layer_id, u64
+            // parcel_len, parcel). Like OpenLayer but with no caller-supplied layer
+            // id: mint a managed layer and return its id plus the producer parcel
+            // (C# `SurfaceFlinger.CreateLayer(LayerState.Stray)`). Games create their
+            // main framebuffer layer this way.
+            vi_command::CREATE_STRAY_LAYER => {
+                let layer_id = displays.create_managed_layer();
+                let parcel = producer_parcel(layer_id);
+                let len = u64::try_from(parcel.len()).unwrap_or(0);
+                let mut out = layer_id.to_le_bytes().to_vec();
+                out.extend_from_slice(&len.to_le_bytes());
+                ServiceReply {
+                    output: out,
+                    recv_data: parcel,
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+            // GetDisplayVsyncEvent(display_id) -> the shared display vsync event
+            // as a copy handle; the guest waits on it once per frame and the
+            // compositor pulses it (`Horizon.SignalVsync`). Mirrors C# returning
+            // the one `Horizon.VsyncEvent` -- not signalled here.
+            vi_command::GET_DISPLAY_VSYNC_EVENT => {
+                let vsync = displays.vsync_event();
+                drop(displays);
+                self.pending_events.push(vsync);
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// The `vi` manager display service (`IManagerDisplayService`).
+///
+/// The privileged layer-management interface (`am`/the home menu create and
+/// stack managed layers through it), over the same shared [`DisplayManager`]
+/// compositor. Mirrors C#
+/// `Ryujinx.HLE.HOS.Services.Vi.RootService.ApplicationDisplayService.IManagerDisplayService`.
+#[derive(Debug)]
+pub struct ManagerDisplayService {
+    displays: SharedDisplay,
+}
+
+impl ManagerDisplayService {
+    /// Create a manager display service over a shared display manager.
+    #[must_use]
+    pub const fn new(displays: SharedDisplay) -> Self {
+        Self { displays }
+    }
+}
+
+impl IpcService for ManagerDisplayService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetDisplayResolution(display_id) -> (width u64, height u64).
+            manager_command::GET_DISPLAY_RESOLUTION => {
+                let (width, height) = self.displays.lock().resolution();
+                let mut out = width.to_le_bytes().to_vec();
+                out.extend_from_slice(&height.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // CreateManagedLayer(flags u32 +pad, display_id u64, aruid u64) -> layer_id.
+            // The layer is created on the shared compositor (the internal display),
+            // mirroring `SurfaceFlinger.CreateLayer`; the aruid/display args bind the
+            // owner on hardware but route to the same registry here.
+            manager_command::CREATE_MANAGED_LAYER => {
+                let layer_id = self.displays.lock().create_managed_layer();
+                ServiceReply::ok(layer_id.to_le_bytes().to_vec())
+            }
+            // DestroyManagedLayer(layer_id u64).
+            manager_command::DESTROY_MANAGED_LAYER => {
+                let Some(layer_id) = read_le_u64(ctx.input, 0) else {
+                    return ServiceReply::err(rc::ILLEGAL_OPERATION);
+                };
+                // A destroy of an already-gone layer is not an error upstream.
+                let _ = self.displays.lock().close_layer(layer_id);
+                ServiceReply::ok(vec![])
+            }
+            // AddToLayerStack / SetLayerVisibility: stubbed in the original service.
+            manager_command::ADD_TO_LAYER_STACK | manager_command::SET_LAYER_VISIBILITY => {
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// The `vi` system display service (`ISystemDisplayService`).
+///
+/// Layer Z-order / visibility / display-mode queries, over the same shared
+/// [`DisplayManager`]. Mirrors C#
+/// `Ryujinx.HLE.HOS.Services.Vi.RootService.ApplicationDisplayService.ISystemDisplayService`.
+#[derive(Debug)]
+pub struct SystemDisplayService {
+    displays: SharedDisplay,
+}
+
+impl SystemDisplayService {
+    /// Create a system display service over a shared display manager.
+    #[must_use]
+    pub const fn new(displays: SharedDisplay) -> Self {
+        Self { displays }
+    }
+}
+
+impl IpcService for SystemDisplayService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        let _ = &self.displays;
+        match ctx.command_id {
+            // SetLayerZ / SetLayerVisibility: stubbed in the original service.
+            system_command::SET_LAYER_Z | system_command::SET_LAYER_VISIBILITY => {
+                ServiceReply::ok(vec![])
+            }
+            // GetDisplayMode(display_id) -> (width u32, height u32, f32 refresh, u32 0).
+            system_command::GET_DISPLAY_MODE => {
+                let (width, height) = self.displays.lock().resolution();
+                let mut out = u32::try_from(width).unwrap_or(0).to_le_bytes().to_vec();
+                out.extend_from_slice(&u32::try_from(height).unwrap_or(0).to_le_bytes());
+                out.extend_from_slice(&DISPLAY_REFRESH_RATE.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// Read a little-endian `u64` at `offset` (`None` if out of range).
+fn read_le_u64(input: &[u8], offset: usize) -> Option<u64> {
+    input
+        .get(offset..offset + 8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Build the `IGraphicBufferProducer` parcel `OpenLayer` hands back for
+/// `binder_id` -- the producer the guest then drives through the binder relay.
+///
+/// This is the `SurfaceFlinger` Parcel: a 16-byte `ParcelHeader`
+/// (`PayloadSize`, `PayloadOffset`, `ObjectsSize`, `ObjectOffset`) + a `0x28`-byte
+/// The `OpenLayer`/`CreateStrayLayer` reply body for a layer's producer: the
+/// parcel in the receive buffer, its length as the u64 output.
+fn producer_reply(layer_id: u64) -> ServiceReply {
+    let parcel = producer_parcel(layer_id);
+    let len = u64::try_from(parcel.len()).unwrap_or(0);
+    ServiceReply {
+        output: len.to_le_bytes().to_vec(),
+        recv_data: parcel,
+        ..ServiceReply::ok(vec![])
+    }
+}
+
+/// `FlatBinderObject` payload (`Type=2`, `Flags=0`, `BinderId`, `Cookie=0`, an
+/// 8-byte `"dispdrv\0"` service name, padding) + a 4-byte object-offset table
+/// (the binder object sits at payload offset 0). Mirrors C#
+/// `Parcel(0x28, 0x4).WriteObject(producer, "dispdrv\0")`.
+fn producer_parcel(binder_id: u64) -> Vec<u8> {
+    const HEADER_SIZE: u32 = 0x10;
+    const PAYLOAD_SIZE: u32 = 0x28;
+    const OBJECTS_SIZE: u32 = 0x04;
+    let mut p = Vec::with_capacity(0x3C);
+    // ParcelHeader.
+    p.extend_from_slice(&PAYLOAD_SIZE.to_le_bytes());
+    p.extend_from_slice(&HEADER_SIZE.to_le_bytes());
+    p.extend_from_slice(&OBJECTS_SIZE.to_le_bytes());
+    p.extend_from_slice(&(HEADER_SIZE + PAYLOAD_SIZE).to_le_bytes()); // ObjectOffset
+    // FlatBinderObject (0x28 bytes).
+    p.extend_from_slice(&2u32.to_le_bytes()); // Type
+    p.extend_from_slice(&0u32.to_le_bytes()); // Flags
+    p.extend_from_slice(&binder_id.to_le_bytes()); // BinderId
+    p.extend_from_slice(&0u64.to_le_bytes()); // Cookie
+    p.extend_from_slice(b"dispdrv\0"); // ServiceName[8]
+    p.extend_from_slice(&[0u8; 8]); // padding to 0x28
+    // Object-offset table: the flat binder object is at payload offset 0.
+    p.extend_from_slice(&0u32.to_le_bytes());
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ApplicationDisplayService, DEFAULT_LAYER_SLOTS, DISPLAY_REFRESH_RATE, DisplayError,
+        DisplayManager, HANDHELD_RESOLUTION, ManagerDisplayService, SharedDisplay,
+        SystemDisplayService, ViPort, ViService, VsyncCompositor,
+    };
+    use crate::sf::event::ServiceEvent;
+    use crate::sf::hipc::HipcMessage;
+    use crate::sf::service::{IpcService, ServiceContext};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    /// Poll `event` for up to ~250 ms, returning whether it became signalled.
+    fn waits_until_signalled(event: &ServiceEvent) -> bool {
+        for _ in 0..50 {
+            if event.is_signaled() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn vsync_compositor_pulses_each_frame_then_stops_on_drop() {
+        let event = ServiceEvent::new();
+        assert!(!event.is_signaled(), "starts un-signalled");
+
+        let compositor = VsyncCompositor::start(event.clone());
+        assert!(
+            waits_until_signalled(&event),
+            "compositor pulses the vsync event"
+        );
+
+        // It keeps pulsing every frame: clear it, and the next frame re-signals.
+        event.clear();
+        assert!(
+            waits_until_signalled(&event),
+            "compositor re-pulses each frame"
+        );
+
+        // Dropping stops and joins the thread (a hang here would fail the test).
+        drop(compositor);
+
+        // With the thread stopped, a cleared event stays cleared -- no more pulses.
+        event.clear();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !event.is_signaled(),
+            "no pulses after the compositor is dropped"
+        );
+    }
+
+    #[test]
+    fn get_display_vsync_event_returns_the_shared_compositor_driven_event() {
+        // The event a guest receives from `GetDisplayVsyncEvent` is the same one
+        // the compositor drives -- a pulse on the manager reaches the handle.
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let mut svc = ApplicationDisplayService::with_manager(Arc::clone(&displays));
+        let request = HipcMessage::default();
+        let display_id = 1u64;
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: 5202,
+            input: &display_id.to_le_bytes(),
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        let events = svc.take_pending_events();
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].is_signaled());
+        displays.lock().signal_vsync();
+        assert!(
+            events[0].is_signaled(),
+            "the vended handle observes the shared pulse"
+        );
+    }
+
+    #[test]
+    fn application_display_service_vends_manager_and_system_sub_interfaces() {
+        let request = HipcMessage::default();
+        let mut svc = ApplicationDisplayService::new();
+        // GetManagerDisplayService (102) then GetSystemDisplayService (101) each
+        // stage one sub-object.
+        for cmd in [102u32, 101] {
+            let reply = svc.dispatch(&ServiceContext {
+                command_id: cmd,
+                input: &[],
+                request: &request,
+            });
+            assert_eq!(reply.result, 0);
+        }
+        assert_eq!(
+            svc.take_pending_objects().len(),
+            2,
+            "both sub-interfaces vended"
+        );
+    }
+
+    #[test]
+    fn application_display_service_default_display_stray_layer_and_scaling() {
+        let request = HipcMessage::default();
+        let mut svc = ApplicationDisplayService::new();
+        let call =
+            |svc: &mut ApplicationDisplayService, id: u32, input: &[u8]| -> super::ServiceReply {
+                svc.dispatch(&ServiceContext {
+                    command_id: id,
+                    input,
+                    request: &request,
+                })
+            };
+
+        // OpenDefaultDisplay (1011) opens "Default", whose id is its index in
+        // the fixed display table: 0 (C# `_displayInfo.FindIndex`).
+        let open = call(&mut svc, super::vi_command::OPEN_DEFAULT_DISPLAY, &[]);
+        assert_eq!(open.result, 0);
+        assert_eq!(u64::from_le_bytes(open.output[0..8].try_into().unwrap()), 0);
+
+        // GetDisplayResolution (1102) -> the handheld pair.
+        let res = call(
+            &mut svc,
+            super::vi_command::GET_DISPLAY_RESOLUTION,
+            &0u64.to_le_bytes(),
+        );
+        assert_eq!(
+            u64::from_le_bytes(res.output[0..8].try_into().unwrap()),
+            HANDHELD_RESOLUTION.0
+        );
+        assert_eq!(
+            u64::from_le_bytes(res.output[8..16].try_into().unwrap()),
+            HANDHELD_RESOLUTION.1
+        );
+
+        // CreateStrayLayer (2030) -> (layer_id, parcel_len, parcel).
+        let stray = call(&mut svc, super::vi_command::CREATE_STRAY_LAYER, &[0u8; 16]);
+        assert_eq!(stray.result, 0);
+        let layer_id = u64::from_le_bytes(stray.output[0..8].try_into().unwrap());
+        assert_ne!(layer_id, 0);
+        assert_eq!(
+            u64::from_le_bytes(stray.output[8..16].try_into().unwrap()),
+            stray.recv_data.len() as u64
+        );
+        // DestroyStrayLayer (2031) closes it.
+        assert_eq!(
+            call(
+                &mut svc,
+                super::vi_command::DESTROY_STRAY_LAYER,
+                &layer_id.to_le_bytes()
+            )
+            .result,
+            0
+        );
+
+        // SetLayerScalingMode (2101) acks.
+        assert_eq!(
+            call(
+                &mut svc,
+                super::vi_command::SET_LAYER_SCALING_MODE,
+                &[0u8; 12]
+            )
+            .result,
+            0
+        );
+
+        // ConvertScalingMode (2102): ScaleToWindow(2)->1, PreserveAspectRatio(4)->4;
+        // None(0) is valid-but-rejected; an out-of-range value is InvalidArguments.
+        assert_eq!(
+            u64::from_le_bytes(
+                call(
+                    &mut svc,
+                    super::vi_command::CONVERT_SCALING_MODE,
+                    &2u32.to_le_bytes()
+                )
+                .output[0..8]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                call(
+                    &mut svc,
+                    super::vi_command::CONVERT_SCALING_MODE,
+                    &4u32.to_le_bytes()
+                )
+                .output[0..8]
+                    .try_into()
+                    .unwrap()
+            ),
+            4
+        );
+        assert_eq!(
+            call(
+                &mut svc,
+                super::vi_command::CONVERT_SCALING_MODE,
+                &0u32.to_le_bytes()
+            )
+            .result,
+            super::rc::INVALID_SCALING_MODE
+        );
+        assert_eq!(
+            call(
+                &mut svc,
+                super::vi_command::CONVERT_SCALING_MODE,
+                &99u32.to_le_bytes()
+            )
+            .result,
+            super::rc::ILLEGAL_OPERATION
+        );
+    }
+
+    #[test]
+    fn manager_display_service_creates_a_real_layer_and_reports_resolution() {
+        let request = HipcMessage::default();
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let mut mgr = ManagerDisplayService::new(Arc::clone(&displays));
+
+        // GetDisplayResolution(display_id) -> (width, height) = the handheld pair.
+        let reply = mgr.dispatch(&ServiceContext {
+            command_id: 1102,
+            input: &0u64.to_le_bytes(),
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        assert_eq!(
+            u64::from_le_bytes(reply.output[0..8].try_into().unwrap()),
+            HANDHELD_RESOLUTION.0
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply.output[8..16].try_into().unwrap()),
+            HANDHELD_RESOLUTION.1
+        );
+
+        // CreateManagedLayer(flags, display_id, aruid) -> a real layer on the
+        // shared compositor.
+        let args = [0u8; 24];
+        let reply = mgr.dispatch(&ServiceContext {
+            command_id: 2010,
+            input: &args,
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        let layer_id = u64::from_le_bytes(reply.output[0..8].try_into().unwrap());
+        assert_ne!(layer_id, 0);
+        assert_eq!(
+            displays.lock().layer_count(),
+            1,
+            "layer landed in the shared registry"
+        );
+
+        // DestroyManagedLayer(layer_id) removes it; AddToLayerStack/visibility ack.
+        let reply = mgr.dispatch(&ServiceContext {
+            command_id: 2011,
+            input: &layer_id.to_le_bytes(),
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        assert_eq!(displays.lock().layer_count(), 0);
+        for cmd in [6000u32, 6002] {
+            assert_eq!(
+                mgr.dispatch(&ServiceContext {
+                    command_id: cmd,
+                    input: &[],
+                    request: &request
+                })
+                .result,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn system_display_service_reports_display_mode() {
+        let request = HipcMessage::default();
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let mut sys = SystemDisplayService::new(displays);
+
+        // GetDisplayMode(display_id) -> (w u32, h u32, f32 refresh, u32 0).
+        let reply = sys.dispatch(&ServiceContext {
+            command_id: 3200,
+            input: &0u64.to_le_bytes(),
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        let (w, h) = (
+            u32::try_from(HANDHELD_RESOLUTION.0).unwrap(),
+            u32::try_from(HANDHELD_RESOLUTION.1).unwrap(),
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
+            w
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply.output[4..8].try_into().unwrap()),
+            h
+        );
+        assert_eq!(
+            &reply.output[8..12],
+            &DISPLAY_REFRESH_RATE.to_le_bytes(),
+            "60 Hz refresh"
+        );
+
+        // SetLayerZ / SetLayerVisibility ack.
+        for cmd in [2205u32, 2207] {
+            assert_eq!(
+                sys.dispatch(&ServiceContext {
+                    command_id: cmd,
+                    input: &[],
+                    request: &request
+                })
+                .result,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn open_display_validates_the_name() {
+        let mut dm = DisplayManager::new();
+        let id = dm.open_display("Default").expect("open");
+        assert_eq!(id, 0, "display ids are fixed display-table indices");
+        assert_eq!(dm.display_name(id), Some("Default"));
+        assert_eq!(dm.open_display("Nope"), Err(DisplayError::UnknownDisplay));
+        assert_eq!(dm.open_display(""), Err(DisplayError::UnknownDisplay));
+        assert_eq!(dm.open_display("Default"), Err(DisplayError::AlreadyOpened));
+        assert_eq!(dm.open_display("External"), Ok(1), "External is index 1");
+        // Closing frees the slot for reopening (C# `_openDisplays.Remove`).
+        dm.close_display(0).expect("close");
+        assert_eq!(dm.open_display("Default"), Ok(0));
+    }
+
+    #[test]
+    fn vi_root_vends_the_display_service() {
+        // Each root port vends the IApplicationDisplayService at its own command
+        // id (vi:u -> 0, vi:s -> 1, vi:m -> 2) and nowhere else.
+        let request = HipcMessage::default();
+        for (port, cmd) in [
+            (ViPort::Application, 0u32),
+            (ViPort::System, 1),
+            (ViPort::Manager, 2),
+        ] {
+            let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+            let mut root = ViService::with_manager(displays, port);
+            // The wrong command id is rejected; the right one stages a sub-object.
+            assert_ne!(
+                root.dispatch(&ServiceContext {
+                    command_id: cmd + 7,
+                    input: &[],
+                    request: &request
+                })
+                .result,
+                0,
+            );
+            let reply = root.dispatch(&ServiceContext {
+                command_id: cmd,
+                input: &[],
+                request: &request,
+            });
+            assert_eq!(reply.result, 0);
+            assert_eq!(
+                root.take_pending_objects().len(),
+                1,
+                "GetDisplayService vends one object"
+            );
+        }
+    }
+
+    #[test]
+    fn vi_ipc_service_opens_a_display_and_layer() {
+        let request = HipcMessage::default();
+        let mut svc = ApplicationDisplayService::new();
+
+        // OpenDisplay("Default") -> display_id (u64). The game sends a 0x40-byte
+        // `nn::vi::DisplayName` whose tail may be uninitialised garbage; C# only
+        // reads the first 8 bytes, keeping printable ASCII. "Default" is display
+        // table index 0.
+        let mut name_block = [0xCCu8; 0x40];
+        name_block[..7].copy_from_slice(b"Default");
+        name_block[7] = 0;
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: 1010,
+            input: &name_block,
+            request: &request,
+        });
+        assert_eq!(reply.result, 0, "trailing garbage after the NUL is ignored");
+        let display_id = u64::from_le_bytes(reply.output[0..8].try_into().unwrap());
+        assert_eq!(display_id, 0, "Default is display-table index 0");
+
+        // Reopening an open display is AlreadyOpened (C# `TryAdd` fails).
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: 1010,
+            input: &name_block,
+            request: &request,
+        });
+        assert_eq!(reply.result, super::rc::ALREADY_OPENED);
+
+        // An unknown display name is InvalidValue.
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: 1010,
+            input: b"Nope",
+            request: &request,
+        });
+        assert_eq!(reply.result, super::rc::INVALID_VALUE);
+
+        // OpenLayer(displayName, layerId, userId) -> (u64 parcel_len, recv buffer
+        // = IGraphicBufferProducer parcel). The layer id at input+0x40 names an
+        // EXISTING layer (the one am `CreateManagedDisplayLayer` made); an
+        // unknown id is InvalidValue.
+        let mut open_input = vec![0u8; 0x50];
+        open_input[..7].copy_from_slice(b"Default");
+        open_input[0x40..0x48].copy_from_slice(&99u64.to_le_bytes());
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: 2020,
+            input: &open_input,
+            request: &request,
+        });
+        assert_eq!(reply.result, super::rc::INVALID_VALUE, "unknown layer id");
+
+        let layer_id = svc.manager().lock().create_managed_layer();
+        open_input[0x40..0x48].copy_from_slice(&layer_id.to_le_bytes());
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: 2020,
+            input: &open_input,
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        // The producer parcel is the receive-buffer data; its length is the output.
+        assert_eq!(
+            u64::from_le_bytes(reply.output[0..8].try_into().unwrap()),
+            0x3C
+        );
+        assert_eq!(reply.recv_data.len(), 0x3C);
+        assert_eq!(
+            svc.manager().lock().layer_count(),
+            1,
+            "OpenLayer reuses the existing layer"
+        );
+        // The binder id sits in the flat binder object: header(0x10) + Type(4) +
+        // Flags(4) -> offset 0x18; it is the am-created layer's id, so binder
+        // transactions drive the queue am registered.
+        let binder_id = u64::from_le_bytes(reply.recv_data[0x18..0x20].try_into().unwrap());
+        assert_eq!(
+            binder_id, layer_id,
+            "the parcel names the requested layer's producer"
+        );
+        // FlatBinderObject: Type(4) Flags(4) BinderId(8) Cookie(8) ServiceName@0x28.
+        assert_eq!(
+            &reply.recv_data[0x28..0x30],
+            b"dispdrv\0",
+            "service-name tag"
+        );
+
+        // GetDisplayVsyncEvent (5202) hands back the shared vsync event the
+        // compositor drives (not signalled at vend, matching C#).
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: 5202,
+            input: &display_id.to_le_bytes(),
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        let events = svc.take_pending_events();
+        assert_eq!(events.len(), 1, "vsync event vended");
+        assert!(
+            !events[0].is_signaled(),
+            "vsync starts un-signalled; the compositor pulses it"
+        );
+        // A compositor frame pulse is observed on the vended handle (it is the
+        // shared event), then the guest clears it before waiting again.
+        svc.manager().lock().signal_vsync();
+        assert!(
+            events[0].is_signaled(),
+            "compositor pulse reaches the vended vsync handle"
+        );
+        events[0].clear();
+        assert!(
+            !events[0].is_signaled(),
+            "guest clears vsync between frames"
+        );
+
+        // CloseLayer(binder_id) then CloseDisplay(display_id).
+        assert_eq!(
+            svc.dispatch(&ServiceContext {
+                command_id: 2021,
+                input: &binder_id.to_le_bytes(),
+                request: &request
+            })
+            .result,
+            0,
+        );
+        assert_eq!(svc.manager().lock().layer_count(), 0);
+        assert_eq!(
+            svc.dispatch(&ServiceContext {
+                command_id: 1020,
+                input: &display_id.to_le_bytes(),
+                request: &request
+            })
+            .result,
+            0,
+        );
+    }
+
+    #[test]
+    fn layers_carry_independent_buffer_queues() {
+        let mut dm = DisplayManager::new();
+        let display = dm.open_display("Default").unwrap();
+        let a = dm.open_layer(display).unwrap();
+        let b = dm.open_layer(display).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(dm.layer_count(), 2);
+
+        // Push a frame through layer `a`'s queue.
+        let queue = dm.layer_queue_mut(a).expect("queue");
+        assert_eq!(queue.slot_count(), DEFAULT_LAYER_SLOTS);
+        let slot = queue.dequeue().unwrap();
+        queue.queue(slot).unwrap();
+        assert_eq!(queue.queued_count(), 1);
+
+        // Layer `b`'s queue is independent.
+        assert_eq!(dm.layer_queue_mut(b).unwrap().queued_count(), 0);
+    }
+
+    #[test]
+    fn closing_a_display_releases_the_open_mark_but_not_its_layers() {
+        // C# `CloseDisplay` removes the display from `_openDisplays` only;
+        // compositor layers are closed by their own commands (`CloseLayer` /
+        // `DestroyStrayLayer`), and a closed display can be reopened.
+        let mut dm = DisplayManager::new();
+        let display = dm.open_display("Internal").unwrap();
+        let a = dm.open_layer(display).unwrap();
+        let b = dm.open_layer(display).unwrap();
+        assert_eq!(dm.layer_count(), 2);
+
+        dm.close_display(display).unwrap();
+        assert_eq!(dm.layer_count(), 2, "layers outlive the guest's open mark");
+        assert_eq!(dm.close_display(display), Err(DisplayError::InvalidId));
+        assert_eq!(dm.open_display("Internal"), Ok(display), "reopen allowed");
+
+        dm.close_layer(a).unwrap();
+        dm.close_layer(b).unwrap();
+        assert_eq!(dm.layer_count(), 0);
+    }
+}

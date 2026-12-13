@@ -1,0 +1,951 @@
+//! GPU-modified buffer range tracking.
+//!
+//! Tracks which byte ranges within a buffer have been modified by the GPU.
+//! These ranges cannot be updated from CPU until a sync point is reached.
+//! At sync, write tracking fires, waits for GPU sync, and flushes data back.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferModifiedRangeList`.
+
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+
+use super::buffer_migration::{BufferFlushAction, BufferMigration, BufferMigrationSpan};
+
+// ---------------------------------------------------------------------------
+// BufferModifiedRange
+// ---------------------------------------------------------------------------
+
+/// A range within a buffer that has been modified by the GPU.
+#[derive(Clone)]
+pub struct BufferModifiedRange {
+    /// Start address in guest memory.
+    pub address: u64,
+    /// Size in bytes.
+    pub size: u64,
+    /// GPU sync number at the time of last modification.
+    pub sync_number: u64,
+    /// Index of the parent range list that originally owned this range.
+    /// Used during migration to identify the source.
+    pub parent_id: u64,
+}
+
+impl BufferModifiedRange {
+    /// End address of this range.
+    #[must_use]
+    pub const fn end_address(&self) -> u64 {
+        self.address + self.size
+    }
+
+    /// Check if this range overlaps `[address, end_address)`.
+    #[must_use]
+    pub const fn overlaps_with(&self, address: u64, end_address: u64) -> bool {
+        self.address < end_address && address < self.end_address()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BufferModifiedRangeList
+// ---------------------------------------------------------------------------
+
+/// Tracks GPU-modified byte ranges within a buffer.
+///
+/// This is a sorted, non-overlapping list of modified ranges. When new
+/// modifications come in, existing ranges are split/merged as needed.
+pub struct BufferModifiedRangeList {
+    /// The sorted ranges. Protected by `RwLock` for concurrent access.
+    ranges: RwLock<Vec<BufferModifiedRange>>,
+    /// Flush action for the parent buffer.
+    flush_action: BufferFlushAction,
+    /// Source migration (if any). Set during buffer merges.
+    source: RwLock<Option<Arc<BufferMigration>>>,
+    /// Migration target. If set, operations forward to this list.
+    migration_target: RwLock<Option<*const Self>>,
+    /// Unique ID for this range list (used as `parent_id` on ranges).
+    id: u64,
+    /// Sync number accessor.
+    sync_number_fn: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+// Safety: The raw pointer in migration_target is only used for forwarding
+// during WaitForAndFlushRanges / RemoveRangesAndFlush. The target always
+// outlives the migration because it is the NEW buffer's range list.
+unsafe impl Send for BufferModifiedRangeList {}
+unsafe impl Sync for BufferModifiedRangeList {}
+
+/// Unique ID counter for range lists.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl BufferModifiedRangeList {
+    /// Create a new modified range list.
+    pub fn new(
+        flush_action: BufferFlushAction,
+        sync_number_fn: Box<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        Self {
+            ranges: RwLock::new(Vec::with_capacity(8)),
+            flush_action,
+            source: RwLock::new(None),
+            migration_target: RwLock::new(None),
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            sync_number_fn,
+        }
+    }
+
+    /// Returns the unique ID of this range list.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether any modified ranges exist.
+    pub fn has_ranges(&self) -> bool {
+        !self.ranges.read().is_empty()
+    }
+
+    /// Number of ranges.
+    pub fn count(&self) -> usize {
+        self.ranges.read().len()
+    }
+
+    // -----------------------------------------------------------------------
+    // Core range operations
+    // -----------------------------------------------------------------------
+
+    /// Signal that a region has been modified by the GPU.
+    ///
+    /// Cuts into any overlapping existing ranges and inserts the new one.
+    pub fn signal_modified(&self, address: u64, size: u64) {
+        let end_address = address + size;
+        let sync_number = (self.sync_number_fn)();
+        let mut ranges = self.ranges.write();
+
+        // Find overlapping range indices.
+        let overlaps: Vec<usize> = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.overlaps_with(address, end_address))
+            .map(|(i, _)| i)
+            .collect();
+
+        if overlaps.is_empty() {
+            // No overlap -- insert sorted.
+            let pos = ranges
+                .binary_search_by_key(&address, |r| r.address)
+                .unwrap_or_else(|p| p);
+            ranges.insert(
+                pos,
+                BufferModifiedRange {
+                    address,
+                    size,
+                    sync_number,
+                    parent_id: self.id,
+                },
+            );
+            return;
+        }
+
+        if overlaps.len() == 1 {
+            let idx = overlaps[0];
+            let r = &ranges[idx];
+
+            if r.address == address && r.end_address() == end_address {
+                // Exact match -- just update.
+                ranges[idx].sync_number = sync_number;
+                ranges[idx].parent_id = self.id;
+                return;
+            }
+
+            let r_addr = r.address;
+            let r_end = r.end_address();
+            let r_sync = r.sync_number;
+            let r_parent = r.parent_id;
+
+            if r_addr < address {
+                // Left portion survives.
+                ranges[idx].size = address - r_addr;
+
+                if r_end > end_address {
+                    // Right portion also survives -- need to insert it.
+                    let right = BufferModifiedRange {
+                        address: end_address,
+                        size: r_end - end_address,
+                        sync_number: r_sync,
+                        parent_id: r_parent,
+                    };
+                    // Insert new range after the left portion, then the right.
+                    ranges.insert(
+                        idx + 1,
+                        BufferModifiedRange {
+                            address,
+                            size,
+                            sync_number,
+                            parent_id: self.id,
+                        },
+                    );
+                    ranges.insert(idx + 2, right);
+                    return;
+                }
+
+                // Insert new range after.
+                let pos = idx + 1;
+                ranges.insert(
+                    pos,
+                    BufferModifiedRange {
+                        address,
+                        size,
+                        sync_number,
+                        parent_id: self.id,
+                    },
+                );
+                return;
+            }
+
+            // r_addr >= address
+            if r_end > end_address {
+                // Right portion survives.
+                ranges[idx].address = end_address;
+                ranges[idx].size = r_end - end_address;
+
+                ranges.insert(
+                    idx,
+                    BufferModifiedRange {
+                        address,
+                        size,
+                        sync_number,
+                        parent_id: self.id,
+                    },
+                );
+                return;
+            }
+
+            // Fully contained -- replace.
+            ranges[idx] = BufferModifiedRange {
+                address,
+                size,
+                sync_number,
+                parent_id: self.id,
+            };
+            return;
+        }
+
+        // Multiple overlaps.
+        let first_idx = overlaps[0];
+        let last_idx = *overlaps.last().unwrap();
+
+        // Trim first if it extends before our range.
+        if ranges[first_idx].address < address {
+            ranges[first_idx].size = address - ranges[first_idx].address;
+        }
+
+        // Trim last if it extends after our range.
+        let last_end = ranges[last_idx].end_address();
+        if last_end > end_address {
+            ranges[last_idx].address = end_address;
+            ranges[last_idx].size = last_end - end_address;
+        }
+
+        // Remove fully covered ranges (between trimmed first and last).
+        let remove_start = if ranges[first_idx].address < address {
+            first_idx + 1
+        } else {
+            first_idx
+        };
+        let remove_end = if ranges
+            .get(last_idx)
+            .is_some_and(|r| r.address >= end_address)
+        {
+            last_idx
+        } else {
+            last_idx + 1
+        };
+
+        if remove_start < remove_end {
+            ranges.drain(remove_start..remove_end);
+        }
+
+        // Insert the new range at the right position.
+        let pos = ranges
+            .binary_search_by_key(&address, |r| r.address)
+            .unwrap_or_else(|p| p);
+        ranges.insert(
+            pos,
+            BufferModifiedRange {
+                address,
+                size,
+                sync_number,
+                parent_id: self.id,
+            },
+        );
+    }
+
+    /// Calls `action` for sub-ranges of `[address, address+size)` that are
+    /// NOT covered by any modified range. Used for loading unmodified data.
+    pub fn exclude_modified_regions(&self, address: u64, size: u64, action: &dyn Fn(u64, u64)) {
+        let ranges = self.ranges.read();
+        let end = address + size;
+
+        let mut current = address;
+        let mut remaining = size;
+
+        for r in ranges.iter() {
+            if !r.overlaps_with(address, end) {
+                continue;
+            }
+
+            if r.address > current {
+                action(current, r.address - current);
+            }
+
+            remaining = remaining.saturating_sub(r.end_address() - current);
+            current = r.end_address();
+        }
+
+        if remaining > 0 && (current as i64) < (end as i64) {
+            action(current, end - current);
+        }
+    }
+
+    /// Gets modified ranges at a specific sync number within the region.
+    pub fn get_ranges_at_sync(
+        &self,
+        address: u64,
+        size: u64,
+        sync_number: u64,
+        action: &dyn Fn(u64, u64),
+    ) {
+        let ranges = self.ranges.read();
+        let end = address + size;
+
+        for r in ranges.iter() {
+            if !r.overlaps_with(address, end) {
+                continue;
+            }
+            if r.sync_number == sync_number {
+                action(r.address, r.size);
+            }
+        }
+    }
+
+    /// Gets all modified ranges within the region.
+    pub fn get_ranges(&self, address: u64, size: u64, action: &dyn Fn(u64, u64)) {
+        // Clone to release lock before calling action (avoids deadlock).
+        let overlaps: Vec<(u64, u64)> = {
+            let ranges = self.ranges.read();
+            let end = address + size;
+            ranges
+                .iter()
+                .filter(|r| r.overlaps_with(address, end))
+                .map(|r| (r.address, r.size))
+                .collect()
+        };
+
+        for (addr, sz) in overlaps {
+            action(addr, sz);
+        }
+    }
+
+    /// Query if a range exists within the specified region.
+    pub fn has_range(&self, address: u64, size: u64) -> bool {
+        let ranges = self.ranges.read();
+        let end = address + size;
+        ranges.iter().any(|r| r.overlaps_with(address, end))
+    }
+
+    /// Perform the given range action, or one from a migration that overlaps
+    /// and has not synced yet.
+    pub fn range_action_with_migration(
+        &self,
+        offset: u64,
+        size: u64,
+        sync_number: u64,
+        range_action: &dyn Fn(u64, u64, u64),
+    ) {
+        let source = self.source.read();
+        if let Some(migration) = source.as_ref() {
+            migration.range_action_with_migration(offset, size, sync_number, range_action);
+        } else {
+            range_action(offset, size, sync_number);
+        }
+    }
+
+    /// Waits for and flushes modified ranges within the given region.
+    ///
+    /// `wait_sync_fn` is called to wait for GPU sync when needed.
+    pub fn wait_for_and_flush_ranges(
+        &self,
+        address: u64,
+        size: u64,
+        current_sync: u64,
+        wait_sync_fn: &dyn Fn(u64),
+    ) {
+        // Check migration target -- forward if needed.
+        {
+            let target = self.migration_target.read();
+            if let Some(target_ptr) = *target {
+                // Safety: target outlives this list.
+                let target_ref = unsafe { &*target_ptr };
+                target_ref.wait_for_and_flush_ranges(address, size, current_sync, wait_sync_fn);
+                return;
+            }
+        }
+
+        let end_address = address + size;
+        let mut ranges = self.ranges.write();
+
+        let overlaps: Vec<(usize, u64, u64, u64)> = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.overlaps_with(address, end_address))
+            .map(|(i, r)| (i, r.address, r.size, r.sync_number))
+            .collect();
+
+        if overlaps.is_empty() {
+            return;
+        }
+
+        // Find highest diff (most recent sync number that is in the past).
+        let mut highest_diff = i64::MIN;
+        for &(_, _, _, sync_num) in &overlaps {
+            let diff = sync_num as i64 - current_sync as i64;
+            if diff < 0 && diff > highest_diff {
+                highest_diff = diff;
+            }
+        }
+
+        if highest_diff == i64::MIN {
+            return;
+        }
+
+        let wait_sync = current_sync.wrapping_add(highest_diff as u64);
+        wait_sync_fn(wait_sync);
+
+        // Flush and remove ranges.
+        // Process in reverse to maintain index validity.
+        let mut to_remove = Vec::new();
+        for &(idx, r_addr, r_size, sync_num) in &overlaps {
+            let diff = sync_num as i64 - current_sync as i64;
+            if diff <= highest_diff {
+                let clamp_addr = address.max(r_addr);
+                let clamp_end = end_address.min(r_addr + r_size);
+
+                // Partially or fully remove the range.
+                if clamp_addr == r_addr && clamp_end == r_addr + r_size {
+                    to_remove.push(idx);
+                } else {
+                    // Partial removal -- trim the range.
+                    Self::clear_part_inner(&mut ranges, idx, clamp_addr, clamp_end);
+                }
+
+                self.range_action_with_migration(
+                    clamp_addr,
+                    clamp_end - clamp_addr,
+                    wait_sync,
+                    &*self.flush_action,
+                );
+            }
+        }
+
+        // Remove fully consumed ranges in reverse order.
+        for idx in to_remove.into_iter().rev() {
+            if idx < ranges.len() {
+                ranges.remove(idx);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Migration
+    // -----------------------------------------------------------------------
+
+    /// Inherit ranges from another modified range list during buffer merge.
+    ///
+    /// `register_range_action` is called for each inherited range whose sync
+    /// number differs from the current sync (to re-register tracking).
+    pub fn inherit_ranges(
+        &self,
+        from: &Self,
+        from_parent_address: u64,
+        from_parent_size: u64,
+        from_flush_action: BufferFlushAction,
+        increment_ref: Box<dyn Fn() + Send + Sync>,
+        register_range_action: &dyn Fn(u64, u64),
+        register_migration_fn: &dyn Fn(Arc<BufferMigration>),
+        current_sync: u64,
+    ) {
+        let inherited: Vec<BufferModifiedRange> = from.ranges.read().clone();
+        let old_migration = from.source.write().take();
+
+        let span = BufferMigrationSpan::new(
+            from_parent_address,
+            from_parent_size,
+            Box::new(increment_ref),
+            from_flush_action,
+            old_migration,
+        );
+
+        {
+            let mut source = self.source.write();
+            if source.is_none() {
+                let migration = Arc::new(BufferMigration::new(vec![span], current_sync));
+                register_migration_fn(migration.clone());
+                *source = Some(migration);
+            } else {
+                // Arc::get_mut is safe here because we hold the write lock
+                // and registration hasn't shared the Arc yet for this path.
+                Arc::get_mut(source.as_mut().unwrap())
+                    .expect("migration should not be shared yet")
+                    .add_span_to_end(span);
+            }
+        }
+
+        // Set migration target on source.
+        {
+            let mut target = from.migration_target.write();
+            *target = Some(std::ptr::from_ref::<Self>(self));
+        }
+
+        // Add inherited ranges.
+        {
+            let mut ranges = self.ranges.write();
+            for r in &inherited {
+                let pos = ranges
+                    .binary_search_by_key(&r.address, |r| r.address)
+                    .unwrap_or_else(|p| p);
+                ranges.insert(pos, r.clone());
+            }
+        }
+
+        // Register tracking for ranges with different sync numbers.
+        for r in &inherited {
+            if r.sync_number != current_sync {
+                register_range_action(r.address, r.size);
+            }
+        }
+    }
+
+    /// Register a self-migration (backing buffer change).
+    pub fn self_migration(
+        &self,
+        snapshot_dispose: Box<dyn Fn() + Send + Sync>,
+        snapshot_flush: BufferFlushAction,
+        parent_address: u64,
+        parent_size: u64,
+        register_migration_fn: &dyn Fn(Arc<BufferMigration>),
+        current_sync: u64,
+    ) {
+        let old_source = self.source.write().take();
+        let span = BufferMigrationSpan::new(
+            parent_address,
+            parent_size,
+            snapshot_dispose,
+            snapshot_flush,
+            old_source,
+        );
+        let migration = Arc::new(BufferMigration::new(vec![span], current_sync));
+        register_migration_fn(migration.clone());
+        *self.source.write() = Some(migration);
+    }
+
+    /// Remove a source migration.
+    pub fn remove_migration(&self, migration_sync: u64) {
+        let mut source = self.source.write();
+        if let Some(m) = source.as_ref() {
+            if m.sync_number == migration_sync {
+                *source = None;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Clear
+    // -----------------------------------------------------------------------
+
+    /// Clear all modified ranges within `[address, address+size)`.
+    pub fn clear(&self, address: u64, size: u64) {
+        let end_address = address + size;
+        let mut ranges = self.ranges.write();
+
+        let overlaps: Vec<usize> = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.overlaps_with(address, end_address))
+            .map(|(i, _)| i)
+            .collect();
+
+        if overlaps.is_empty() {
+            return;
+        }
+
+        if overlaps.len() == 1 {
+            let idx = overlaps[0];
+            Self::clear_part_inner(&mut ranges, idx, address, end_address);
+            return;
+        }
+
+        // Multiple overlaps -- handle first and last specially.
+        let first_idx = overlaps[0];
+        let last_idx = *overlaps.last().unwrap();
+
+        let mut to_add = Vec::new();
+
+        // Check if first extends before clear region.
+        if ranges[first_idx].address < address {
+            let old_end = ranges[first_idx].end_address();
+            let old_sync = ranges[first_idx].sync_number;
+            let old_parent = ranges[first_idx].parent_id;
+            ranges[first_idx].size = address - ranges[first_idx].address;
+            if old_end > end_address {
+                to_add.push(BufferModifiedRange {
+                    address: end_address,
+                    size: old_end - end_address,
+                    sync_number: old_sync,
+                    parent_id: old_parent,
+                });
+            }
+        }
+
+        // Check if last extends after clear region.
+        if ranges[last_idx].end_address() > end_address {
+            let r = &ranges[last_idx];
+            if r.address >= address {
+                ranges[last_idx].size = ranges[last_idx].end_address() - end_address;
+                ranges[last_idx].address = end_address;
+            }
+        }
+
+        // Remove fully contained ranges.
+        let remove_start = if ranges[first_idx].address < address {
+            first_idx + 1
+        } else {
+            first_idx
+        };
+        let remove_end = if ranges
+            .get(last_idx)
+            .is_some_and(|r| r.address >= end_address)
+        {
+            last_idx
+        } else {
+            last_idx + 1
+        };
+
+        if remove_start < remove_end {
+            ranges.drain(remove_start..remove_end);
+        }
+
+        for r in to_add {
+            let pos = ranges
+                .binary_search_by_key(&r.address, |r| r.address)
+                .unwrap_or_else(|p| p);
+            ranges.insert(pos, r);
+        }
+    }
+
+    /// Clear all ranges.
+    pub fn clear_all(&self) {
+        self.ranges.write().clear();
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    /// Partially clear a range at the given index.
+    fn clear_part_inner(
+        ranges: &mut Vec<BufferModifiedRange>,
+        idx: usize,
+        address: u64,
+        end_address: u64,
+    ) {
+        let r = &ranges[idx];
+        let r_addr = r.address;
+        let r_end = r.end_address();
+
+        if r_addr < address {
+            // Left portion survives.
+            ranges[idx].size = address - r_addr;
+            if r_end > end_address {
+                // Right portion too.
+                let sync = ranges[idx].sync_number;
+                let parent = ranges[idx].parent_id;
+                ranges.insert(
+                    idx + 1,
+                    BufferModifiedRange {
+                        address: end_address,
+                        size: r_end - end_address,
+                        sync_number: sync,
+                        parent_id: parent,
+                    },
+                );
+            }
+        } else if r_end > end_address {
+            // Right portion survives.
+            ranges[idx].address = end_address;
+            ranges[idx].size = r_end - end_address;
+        } else {
+            // Fully contained -- remove.
+            ranges.remove(idx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    fn make_list(sync: u64) -> BufferModifiedRangeList {
+        BufferModifiedRangeList::new(Box::new(|_, _, _| {}), Box::new(move || sync))
+    }
+
+    fn make_list_with_flush(
+        sync: u64,
+        log: Arc<StdMutex<Vec<(u64, u64, u64)>>>,
+    ) -> BufferModifiedRangeList {
+        BufferModifiedRangeList::new(
+            Box::new(move |addr, size, sn| {
+                log.lock().unwrap().push((addr, size, sn));
+            }),
+            Box::new(move || sync),
+        )
+    }
+
+    #[test]
+    fn signal_modified_no_overlap() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x100);
+        list.signal_modified(0x2000, 0x100);
+        assert_eq!(list.count(), 2);
+    }
+
+    #[test]
+    fn signal_modified_exact_overlap() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x100);
+        list.signal_modified(0x1000, 0x100);
+        assert_eq!(list.count(), 1);
+        let ranges = list.ranges.read();
+        assert_eq!(ranges[0].sync_number, 1);
+    }
+
+    #[test]
+    fn signal_modified_splits_left() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x200);
+        // Overwrite right half.
+        list.signal_modified(0x1100, 0x100);
+        assert_eq!(list.count(), 2);
+        let ranges = list.ranges.read();
+        assert_eq!(ranges[0].address, 0x1000);
+        assert_eq!(ranges[0].size, 0x100);
+        assert_eq!(ranges[1].address, 0x1100);
+        assert_eq!(ranges[1].size, 0x100);
+    }
+
+    #[test]
+    fn signal_modified_splits_both() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x300);
+        // Overwrite middle.
+        list.signal_modified(0x1100, 0x100);
+        assert_eq!(list.count(), 3);
+        let ranges = list.ranges.read();
+        assert_eq!(ranges[0].address, 0x1000);
+        assert_eq!(ranges[0].size, 0x100);
+        assert_eq!(ranges[1].address, 0x1100);
+        assert_eq!(ranges[1].size, 0x100);
+        assert_eq!(ranges[2].address, 0x1200);
+        assert_eq!(ranges[2].size, 0x100);
+    }
+
+    #[test]
+    fn signal_modified_covers_multiple() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x100);
+        list.signal_modified(0x1200, 0x100);
+        list.signal_modified(0x1400, 0x100);
+        assert_eq!(list.count(), 3);
+        // Now overwrite all.
+        list.signal_modified(0x1000, 0x500);
+        assert_eq!(list.count(), 1);
+        let ranges = list.ranges.read();
+        assert_eq!(ranges[0].address, 0x1000);
+        assert_eq!(ranges[0].size, 0x500);
+    }
+
+    #[test]
+    fn exclude_modified_regions() {
+        let list = make_list(1);
+        list.signal_modified(0x1100, 0x100);
+
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let log2 = log.clone();
+        list.exclude_modified_regions(0x1000, 0x300, &move |addr, size| {
+            log2.lock().unwrap().push((addr, size));
+        });
+
+        let entries = log.lock().unwrap();
+        // Should get 0x1000..0x1100 and 0x1200..0x1300.
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (0x1000, 0x100));
+        assert_eq!(entries[1], (0x1200, 0x100));
+    }
+
+    #[test]
+    fn has_range() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x100);
+        assert!(list.has_range(0x1000, 0x100));
+        assert!(list.has_range(0x1050, 0x10));
+        assert!(!list.has_range(0x1100, 0x100));
+        assert!(!list.has_range(0x0F00, 0x100));
+    }
+
+    #[test]
+    fn clear_exact() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x100);
+        list.clear(0x1000, 0x100);
+        assert_eq!(list.count(), 0);
+    }
+
+    #[test]
+    fn clear_partial_left() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x200);
+        list.clear(0x1000, 0x100);
+        assert_eq!(list.count(), 1);
+        let ranges = list.ranges.read();
+        assert_eq!(ranges[0].address, 0x1100);
+        assert_eq!(ranges[0].size, 0x100);
+    }
+
+    #[test]
+    fn clear_partial_right() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x200);
+        list.clear(0x1100, 0x100);
+        assert_eq!(list.count(), 1);
+        let ranges = list.ranges.read();
+        assert_eq!(ranges[0].address, 0x1000);
+        assert_eq!(ranges[0].size, 0x100);
+    }
+
+    #[test]
+    fn clear_middle() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x300);
+        list.clear(0x1100, 0x100);
+        assert_eq!(list.count(), 2);
+        let ranges = list.ranges.read();
+        assert_eq!(ranges[0].address, 0x1000);
+        assert_eq!(ranges[0].size, 0x100);
+        assert_eq!(ranges[1].address, 0x1200);
+        assert_eq!(ranges[1].size, 0x100);
+    }
+
+    #[test]
+    fn clear_all() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x100);
+        list.signal_modified(0x2000, 0x100);
+        list.clear_all();
+        assert_eq!(list.count(), 0);
+    }
+
+    #[test]
+    fn get_ranges() {
+        let list = make_list(1);
+        list.signal_modified(0x1000, 0x100);
+        list.signal_modified(0x2000, 0x100);
+
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let log2 = log.clone();
+        list.get_ranges(0x0000, 0x3000, &move |addr, size| {
+            log2.lock().unwrap().push((addr, size));
+        });
+
+        let entries = log.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn get_ranges_at_sync() {
+        let list = make_list(5);
+        list.signal_modified(0x1000, 0x100); // sync=5
+        // Hack: change sync for second range.
+        {
+            let mut ranges = list.ranges.write();
+            ranges.push(BufferModifiedRange {
+                address: 0x2000,
+                size: 0x100,
+                sync_number: 10,
+                parent_id: list.id,
+            });
+        }
+
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let log2 = log.clone();
+        list.get_ranges_at_sync(0x0000, 0x3000, 5, &move |addr, size| {
+            log2.lock().unwrap().push((addr, size));
+        });
+
+        let entries = log.lock().unwrap();
+        // Only the range with sync_number=5 should fire.
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], (0x1000, 0x100));
+    }
+
+    #[test]
+    fn wait_for_and_flush() {
+        let flush_log = Arc::new(StdMutex::new(Vec::new()));
+        let list = make_list_with_flush(10, flush_log.clone());
+
+        // Add a range with past sync number.
+        {
+            let mut ranges = list.ranges.write();
+            ranges.push(BufferModifiedRange {
+                address: 0x1000,
+                size: 0x100,
+                sync_number: 5,
+                parent_id: list.id,
+            });
+        }
+
+        let wait_log = Arc::new(StdMutex::new(Vec::new()));
+        let wait_log2 = wait_log.clone();
+
+        list.wait_for_and_flush_ranges(0x1000, 0x100, 10, &move |sync| {
+            wait_log2.lock().unwrap().push(sync);
+        });
+
+        // Wait should have been called.
+        assert!(!wait_log.lock().unwrap().is_empty());
+        // Flush should have been called.
+        assert!(!flush_log.lock().unwrap().is_empty());
+        // Range should be removed.
+        assert_eq!(list.count(), 0);
+    }
+
+    #[test]
+    fn signal_updates_sync_number() {
+        let sync = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let sync2 = sync.clone();
+        let list = BufferModifiedRangeList::new(
+            Box::new(|_, _, _| {}),
+            Box::new(move || sync2.load(std::sync::atomic::Ordering::Relaxed)),
+        );
+
+        list.signal_modified(0x1000, 0x100);
+        {
+            let ranges = list.ranges.read();
+            assert_eq!(ranges[0].sync_number, 1);
+        }
+
+        sync.store(5, std::sync::atomic::Ordering::Relaxed);
+        list.signal_modified(0x1000, 0x100);
+        {
+            let ranges = list.ranges.read();
+            assert_eq!(ranges[0].sync_number, 5);
+        }
+    }
+}

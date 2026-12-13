@@ -1,0 +1,32 @@
+[package]
+name = "ryujinx-graphics-gpu"
+description = "GPU emulation core -- Maxwell engine, shader cache, texture management"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-cpu = { workspace = true }
+ryujinx-memory = { workspace = true }
+ryujinx-graphics-gal = { workspace = true }
+ryujinx-graphics-device = { workspace = true }
+ryujinx-graphics-shader = { workspace = true }
+ryujinx-graphics-texture = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+num_enum = { workspace = true }
+parking_lot = { workspace = true }
+crossbeam = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }
+
+[dev-dependencies]
+mockall = { workspace = true }
+proptest = { workspace = true }
+ryujinx-memory = { workspace = true, features = ["test-helpers"] }
+ryujinx-graphics-vulkan = { workspace = true }
+tempfile.workspace = true

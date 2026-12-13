@@ -1,0 +1,2259 @@
+//! Server manager + the service manager (`sm`) protocol.
+//!
+//! The [`ServerManager`] owns the host-side HLE services (registered by name)
+//! and routes incoming HIPC requests to them by handle. The well-known `sm`
+//! port (handle [`SM_HANDLE`]) is handled specially: a guest connects to it
+//! first and calls `GetServiceHandle` to obtain a handle to another registered
+//! service, which it then sends requests to.
+//!
+//! Mirrors C# `Ryujinx.Horizon.Sm` (`ServiceManager`) + `ServerManager`.
+
+use std::collections::{HashMap, HashSet};
+
+use super::cmif::CmifInHeader;
+use super::event::ServiceEvent;
+use super::hipc::HipcMessage;
+use super::memory::ServiceMemory;
+use super::service::{
+    DispatchError, IpcService, RequestMemory, ServiceContext, ServiceReply, dispatch_parsed,
+    encode_reply,
+};
+
+/// Factory producing an independent per-session [`IpcService`] instance for
+/// each `sm.GetServiceHandle` connection (e.g. `nvdrv:*` per-session fd tables,
+/// `fsp-srv` per-session PIDs).
+pub type ServiceFactory = Box<dyn Fn() -> Box<dyn IpcService> + Send>;
+
+/// A reference-counted slot storing a live [`IpcService`] or [`Domain`].
+///
+/// Used so `CloneCurrentObject`, `ConvertCurrentObjectToDomain`, and
+/// `CopyFromCurrentDomain` can share an object across multiple session handles
+/// without dangling when the original handle is closed first.
+struct RefSlot<T> {
+    value: T,
+    refs: usize,
+}
+
+/// What a client session handle points to inside [`ServerManager`].
+#[derive(Clone, Copy)]
+enum SessionRef {
+    /// A singleton registered named service in [`ServerManager::services`].
+    Named(u64),
+    /// A refcounted service or sub-object slot in [`ServerManager::object_slots`].
+    Object(u64),
+    /// A refcounted domain slot in [`ServerManager::domain_slots`].
+    Domain(u64),
+}
+
+/// Resolves the input-object `handles` to the registered sub-objects they refer
+/// to (unknown or non-object handles are skipped).
+fn resolve_objects<'a>(
+    sessions: &HashMap<u32, SessionRef>,
+    object_slots: &'a HashMap<u64, RefSlot<Box<dyn IpcService>>>,
+    handles: &[u32],
+) -> Vec<&'a dyn IpcService> {
+    handles
+        .iter()
+        .filter_map(|h| match sessions.get(h) {
+            Some(SessionRef::Object(slot_id)) => {
+                object_slots.get(slot_id).map(|slot| slot.value.as_ref())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The sub-objects / events / memory regions a command produced, drained from
+/// the dispatched service for the [`ServerManager`] to register and hand back.
+struct Pending {
+    objects: Vec<Box<dyn IpcService>>,
+    events: Vec<ServiceEvent>,
+    memories: Vec<ServiceMemory>,
+}
+
+impl Pending {
+    fn take_from(service: &mut dyn IpcService) -> Self {
+        Self {
+            objects: service.take_pending_objects(),
+            events: service.take_pending_events(),
+            memories: service.take_pending_memories(),
+        }
+    }
+}
+
+/// The reserved handle for the `sm:` service-manager port.
+pub const SM_HANDLE: u32 = 1;
+
+/// HIPC message type at which **TIPC** (Tiny IPC) requests begin.
+///
+/// A TIPC request encodes its command id in the message type as
+/// `TIPC_COMMAND_BASE + command`, with no CMIF header. Modern firmware uses TIPC
+/// for `sm:`.
+pub const TIPC_COMMAND_BASE: u16 = 16;
+
+/// Env-gated (`RYUJINX_IPC_TRACE`) trace of one `sm.GetServiceHandle`: the decoded
+/// service name and whether it resolved. A bring-up aid for spotting a service a
+/// stuck boot needs but that is not registered; off (zero cost) by default.
+fn sm_trace(name: u64, handle: Option<u32>) {
+    if std::env::var_os("RYUJINX_IPC_TRACE").is_none() {
+        return;
+    }
+    let bytes = name.to_le_bytes();
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let decoded = String::from_utf8_lossy(&bytes[..end]);
+    match handle {
+        Some(h) => eprintln!("[sm] GetServiceHandle(\"{decoded}\") -> handle {h:#x}"),
+        None => eprintln!("[sm] GetServiceHandle(\"{decoded}\") -> NOT REGISTERED"),
+    }
+}
+
+/// Encode an up-to-8-byte service name (as Switch does) into a `u64`.
+#[must_use]
+pub fn service_name(name: &str) -> u64 {
+    let mut bytes = [0u8; 8];
+    let n = name.len().min(8);
+    bytes[..n].copy_from_slice(&name.as_bytes()[..n]);
+    u64::from_le_bytes(bytes)
+}
+
+/// Whether a HIPC message of the given `kind` is a framework **Control**
+/// (session-management) request rather than a service command.
+///
+/// `CommandType::Control` (5) and `ControlWithContext` (7) carry the
+/// object-management commands (domain conversion, object cloning, pointer-buffer
+/// query) that the session manager handles itself -- not the target service.
+/// `Request` (4) / `RequestWithContext` (6) go to the service. Mirrors C#
+/// `ServerSessionManager.ProcessRequest`'s dispatch on the command type.
+const fn is_control_request(kind: u16) -> bool {
+    kind == 5 || kind == 7
+}
+
+/// The HIPC `CommandType::Close` (2): the client's `hipcClose` sends this on a
+/// session before dropping its handle, asking the server to tear the session
+/// down. C# `ServerSessionManager.ProcessRequest` closes the session and replies
+/// `Success`.
+const HIPC_CLOSE_COMMAND: u16 = 2;
+
+/// HIPC control (session-management) command ids, dispatched to the framework's
+/// session manager (the analogue of C# `HipcManager`).
+mod control_cmd {
+    /// `ConvertCurrentObjectToDomain` -- promote the session to a domain.
+    pub const CONVERT_CURRENT_OBJECT_TO_DOMAIN: u32 = 0;
+    /// `CopyFromCurrentDomain` -- copy a domain object into a standalone session handle.
+    pub const COPY_FROM_CURRENT_DOMAIN: u32 = 1;
+    /// `CloneCurrentObject` -- duplicate the session into a new handle.
+    pub const CLONE_CURRENT_OBJECT: u32 = 2;
+    /// `QueryPointerBufferSize` -- the receive pointer-buffer capacity (`u16`).
+    pub const QUERY_POINTER_BUFFER_SIZE: u32 = 3;
+    /// `CloneCurrentObjectEx` -- `CloneCurrentObject` with a session-manager tag.
+    pub const CLONE_CURRENT_OBJECT_EX: u32 = 4;
+}
+
+/// A domain message's request type (the leading byte of [`CmifDomainInHeader`]).
+mod domain_request {
+    /// `SendMessage` -- dispatch a command to one of the domain's objects.
+    pub const SEND_MESSAGE: u8 = 1;
+    /// `Close` -- release one of the domain's objects.
+    pub const CLOSE: u8 = 2;
+}
+
+/// Size of the `CmifDomainInHeader` / `CmifDomainOutHeader` (both 16 bytes).
+const DOMAIN_HEADER_SIZE: usize = 16;
+
+/// One object multiplexed within a [`Domain`]: either a singleton registered
+/// named service or a refcounted object slot in [`ServerManager::object_slots`].
+#[derive(Clone, Copy)]
+enum DomainObject {
+    /// A registered singleton named service, dispatched through [`ServerManager::services`].
+    Named(u64),
+    /// A refcounted service or sub-object slot in [`ServerManager::object_slots`].
+    Object(u64),
+}
+
+/// A domain: several service objects multiplexed over one session handle, each
+/// addressed by an object id in the domain message header. Modern firmware
+/// converts most sessions to domains to conserve kernel handles. Mirrors C#
+/// `ServerDomainBase` / `DomainServiceObject`.
+struct Domain {
+    /// Object id -> the object it dispatches to.
+    objects: HashMap<i32, DomainObject>,
+    /// Next object id to hand out for a sub-object created within the domain
+    /// (ids start at 1, which the converted object always takes).
+    next_object_id: i32,
+}
+
+impl Domain {
+    /// A new domain whose object id 1 is `object` (the session's original
+    /// object), with subsequent ids starting at 2.
+    fn new(object: DomainObject) -> Self {
+        let mut objects = HashMap::new();
+        objects.insert(1, object);
+        Self {
+            objects,
+            next_object_id: 2,
+        }
+    }
+
+    /// Register `object` under a fresh object id, returning the id.
+    fn register(&mut self, object: DomainObject) -> i32 {
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        self.objects.insert(id, object);
+        id
+    }
+}
+
+/// Receive pointer-buffer capacity this host reports for `QueryPointerBufferSize`.
+///
+/// On hardware each service server reserves a pointer buffer into which the
+/// kernel copies small `AutoSelect`/`Pointer` IPC buffers; the value tells the
+/// client how large a buffer the pointer (type-X send / type-C receive) path can
+/// carry. The client's SDK marshalling code checks `requiredSize <=
+/// pointerBufferSize` *before sending* a command that uses a pointer buffer, so
+/// reporting `0` makes it fail any such command with
+/// `InsufficientPointerTransferBuffer` (HIPC `0x11A0B`) -- which aborted retail
+/// boots (e.g. Pokémon Scarlet) that use them.
+///
+/// Mirror C# `ServerBase`, which reports a fixed `0x8000` for every service ("the
+/// maximum value used by services"); our framework resolves the resulting type-X
+/// send statics / type-C receive lists straight from guest memory through their
+/// descriptors, so the size is purely the client-side capacity that check uses.
+const POINTER_BUFFER_SIZE: u16 = 0x8000;
+
+/// `sm` command ids.
+mod sm_cmd {
+    pub const REGISTER_CLIENT: u32 = 0;
+    pub const GET_SERVICE_HANDLE: u32 = 1;
+}
+
+/// Hosts the registered HLE services and routes HIPC requests to them.
+#[derive(Default)]
+pub struct ServerManager {
+    /// Registered singleton services, keyed by their packed 8-byte name.
+    services: HashMap<u64, Box<dyn IpcService>>,
+    /// Registered per-session service factories, keyed by packed 8-byte name.
+    /// Each `sm.GetServiceHandle` creates a fresh independent service object.
+    factories: HashMap<u64, ServiceFactory>,
+    /// Live session handles -> target (singleton service, refcounted object, or domain).
+    sessions: HashMap<u32, SessionRef>,
+    /// Refcounted per-session service objects and sub-objects (shared across
+    /// standalone handles, clones, and domains).
+    object_slots: HashMap<u64, RefSlot<Box<dyn IpcService>>>,
+    /// Refcounted domains (shared across cloned domain handles).
+    domain_slots: HashMap<u64, RefSlot<Domain>>,
+    /// Waitable events returned to callers (e.g. buffer-release / applet
+    /// state-changed events), keyed by the handle handed back.
+    events: HashMap<u32, ServiceEvent>,
+    /// Memory regions returned to callers (e.g. the `hid` input block, the applet
+    /// capture buffer), keyed by the handle handed back.
+    memories: HashMap<u32, ServiceMemory>,
+    /// Session handles whose server-side session was already torn down by an
+    /// IPC `Close` (`type = 2`) message and are awaiting the guest's matching
+    /// `svcCloseHandle` call to release the kernel handle itself.
+    closed_by_ipc: HashSet<u32>,
+    /// Host-side per-tick hooks (the C# frontend's `AppHost.UpdateFrame` work:
+    /// input polling into the hid shared memory). The executor invokes
+    /// [`Self::tick`] periodically while the guest runs.
+    tick_hooks: Vec<Box<dyn FnMut() + Send>>,
+    next_handle: u32,
+    next_slot_id: u64,
+}
+
+/// The outcome of servicing one request.
+///
+/// Carries the encoded HIPC reply destined for the guest's message buffer, plus
+/// any data destined for a receive buffer in guest memory (e.g. `IStorage::Read`
+/// output) that the CPU<->service bridge copies in separately.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProcessReply {
+    /// The encoded HIPC reply packet (for the thread's IPC message buffer).
+    pub reply: Vec<u8>,
+    /// Bytes to copy into the request's first receive buffer (empty for the
+    /// common case of a command with no out buffer).
+    pub recv_data: Vec<u8>,
+    /// Bytes to copy into the request's second receive buffer (e.g. the `nvdrv`
+    /// `Ioctl3` inline output buffer); empty for the common case.
+    pub inline_recv_data: Vec<u8>,
+    /// Absolute guest-memory writes the command produced (e.g. `nvdrv`
+    /// `SubmitGpfifo` releasing a semaphore); applied by the CPU<->service bridge
+    /// after the reply. Empty for the common case.
+    pub guest_writes: Vec<(u64, Vec<u8>)>,
+}
+
+impl ProcessReply {
+    /// A reply with no receive-buffer data (the common case).
+    #[must_use]
+    const fn reply_only(reply: Vec<u8>) -> Self {
+        Self {
+            reply,
+            recv_data: Vec::new(),
+            inline_recv_data: Vec::new(),
+            guest_writes: Vec::new(),
+        }
+    }
+}
+
+impl ServerManager {
+    /// Create an empty server manager.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            services: HashMap::new(),
+            factories: HashMap::new(),
+            sessions: HashMap::new(),
+            object_slots: HashMap::new(),
+            domain_slots: HashMap::new(),
+            events: HashMap::new(),
+            memories: HashMap::new(),
+            closed_by_ipc: HashSet::new(),
+            tick_hooks: Vec::new(),
+            // Handles start above the reserved `sm` port.
+            next_handle: SM_HANDLE + 1,
+            next_slot_id: 1,
+        }
+    }
+
+    fn alloc_object_slot(&mut self, object: Box<dyn IpcService>) -> u64 {
+        let id = self.next_slot_id;
+        self.next_slot_id += 1;
+        self.object_slots.insert(
+            id,
+            RefSlot {
+                value: object,
+                refs: 1,
+            },
+        );
+        id
+    }
+
+    fn retain_object_slot(&mut self, slot_id: u64) {
+        if let Some(slot) = self.object_slots.get_mut(&slot_id) {
+            slot.refs += 1;
+        }
+    }
+
+    fn release_object_slot(&mut self, slot_id: u64) {
+        let drop_slot = match self.object_slots.get_mut(&slot_id) {
+            Some(slot) if slot.refs > 1 => {
+                slot.refs -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if drop_slot {
+            self.object_slots.remove(&slot_id);
+        }
+    }
+
+    fn alloc_domain_slot(&mut self, domain: Domain) -> u64 {
+        let id = self.next_slot_id;
+        self.next_slot_id += 1;
+        self.domain_slots.insert(
+            id,
+            RefSlot {
+                value: domain,
+                refs: 1,
+            },
+        );
+        id
+    }
+
+    fn retain_domain_slot(&mut self, slot_id: u64) {
+        if let Some(slot) = self.domain_slots.get_mut(&slot_id) {
+            slot.refs += 1;
+        }
+    }
+
+    fn release_domain_slot(&mut self, slot_id: u64) {
+        let drop_slot = match self.domain_slots.get_mut(&slot_id) {
+            Some(slot) if slot.refs > 1 => {
+                slot.refs -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if drop_slot {
+            if let Some(slot) = self.domain_slots.remove(&slot_id) {
+                for obj in slot.value.objects.into_values() {
+                    if let DomainObject::Object(obj_id) = obj {
+                        self.release_object_slot(obj_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Registers a host-side per-tick hook (see the `tick_hooks` field).
+    pub fn register_tick_hook(&mut self, hook: Box<dyn FnMut() + Send>) {
+        self.tick_hooks.push(hook);
+    }
+
+    /// Runs every registered per-tick hook. The executor calls this
+    /// periodically while the guest runs — the analogue of the C# frontend's
+    /// input loop calling `NpadManager.Update` between frames.
+    pub fn tick(&mut self) {
+        for hook in &mut self.tick_hooks {
+            hook();
+        }
+    }
+
+    /// Register a waitable event under a fresh handle, returning the handle.
+    fn register_event(&mut self, event: ServiceEvent) -> u32 {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.events.insert(handle, event);
+        handle
+    }
+
+    /// Whether the event registered under `handle` is currently signalled
+    /// (`None` if the handle is not a known event). The HLE analogue of a guest
+    /// polling / waiting on the event through `svcWaitSynchronization`.
+    #[must_use]
+    pub fn event_is_signaled(&self, handle: u32) -> Option<bool> {
+        self.events.get(&handle).map(ServiceEvent::is_signaled)
+    }
+
+    /// The shared readable half of the service event registered under `handle`,
+    /// if any. The CPU<->service bridge uses this to register the event in the
+    /// guest process's kernel handle table, so the copy handle an IPC reply hands
+    /// back resolves through `svcWaitSynchronization`.
+    #[must_use]
+    pub fn event_readable(
+        &self,
+        handle: u32,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<ryujinx_kernel::threading::event::KReadableEvent>>>
+    {
+        self.events
+            .get(&handle)
+            .map(super::event::ServiceEvent::readable)
+    }
+
+    /// Clears the event registered under `handle`, returning whether it existed.
+    #[must_use]
+    pub fn clear_event(&self, handle: u32) -> bool {
+        let Some(event) = self.events.get(&handle) else {
+            return false;
+        };
+        event.clear();
+        true
+    }
+
+    /// Register a memory region under a fresh handle, returning the handle.
+    fn register_memory(&mut self, memory: ServiceMemory) -> u32 {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.memories.insert(handle, memory);
+        handle
+    }
+
+    /// The current bytes of the memory region registered under `handle` (`None`
+    /// if it is not a known memory handle). The HLE analogue of a guest mapping
+    /// and reading the region.
+    #[must_use]
+    pub fn read_memory(&self, handle: u32) -> Option<Vec<u8>> {
+        self.memories.get(&handle).map(ServiceMemory::read)
+    }
+
+    /// Clones the [`ServiceMemory`] handle registered under `handle`, if any.
+    #[must_use]
+    pub fn memory(&self, handle: u32) -> Option<ServiceMemory> {
+        self.memories.get(&handle).cloned()
+    }
+
+    /// Register singleton `service` under `name` (an up-to-8-character Switch
+    /// service name, e.g. `"echo"`).
+    pub fn register_service(&mut self, name: &str, service: Box<dyn IpcService>) {
+        self.services.insert(service_name(name), service);
+    }
+
+    /// Register a per-session factory under `name`. Each `sm.GetServiceHandle`
+    /// call constructs a fresh independent [`IpcService`] instance for the
+    /// opened session (used for stateful-per-session services like `nvdrv:*`
+    /// and `fsp-srv`).
+    pub fn register_service_factory(&mut self, name: &str, factory: ServiceFactory) {
+        self.factories.insert(service_name(name), factory);
+    }
+
+    /// `true` if a handle refers to a live session (a named service, sub-object,
+    /// or domain).
+    #[must_use]
+    pub fn has_handle(&self, handle: u32) -> bool {
+        self.sessions.contains_key(&handle)
+    }
+
+    /// Resolve a named IPC port to a session handle -- the guest's
+    /// `svcConnectToNamedPort`. The HLE host exposes the service-manager port
+    /// `"sm:"` (handle [`SM_HANDLE`]); every service is reached through it, so no
+    /// other named port exists. Returns `None` for an unknown port.
+    #[must_use]
+    pub fn connect_to_named_port(name: &str) -> Option<u32> {
+        (name == "sm:").then_some(SM_HANDLE)
+    }
+
+    /// Assign a fresh session handle to the service named `name`, if registered.
+    fn assign_handle(&mut self, name: u64) -> Option<u32> {
+        if let Some(factory) = self.factories.get(&name) {
+            let service = factory();
+            let slot_id = self.alloc_object_slot(service);
+            let handle = self.next_handle;
+            self.next_handle += 1;
+            self.sessions.insert(handle, SessionRef::Object(slot_id));
+            return Some(handle);
+        }
+        if !self.services.contains_key(&name) {
+            return None;
+        }
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.sessions.insert(handle, SessionRef::Named(name));
+        Some(handle)
+    }
+
+    /// Register a sub-object under a fresh session handle, returning the handle.
+    fn register_object(&mut self, object: Box<dyn IpcService>) -> u32 {
+        let slot_id = self.alloc_object_slot(object);
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.sessions.insert(handle, SessionRef::Object(slot_id));
+        handle
+    }
+
+    /// Process a HIPC request sent to `handle`, returning the HIPC reply.
+    ///
+    /// `handle` [`SM_HANDLE`] is the `sm` port; any other handle routes to the
+    /// service its session was opened for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError`] if the request packet is malformed, or
+    /// [`ServerError`] if the handle/service is unknown.
+    pub fn process(&mut self, handle: u32, request: &[u8]) -> Result<Vec<u8>, ServerError> {
+        self.process_collecting(handle, request).map(|r| r.reply)
+    }
+
+    /// Service a request, returning the encoded HIPC reply **and** any
+    /// receive-buffer data (e.g. `IStorage::Read` output) the CPU<->service
+    /// bridge must copy into guest memory at the request's receive-buffer
+    /// address. [`process`](Self::process) is the reply-only convenience wrapper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for an unknown handle/service or a malformed
+    /// request, as [`process`](Self::process).
+    pub fn process_collecting(
+        &mut self,
+        handle: u32,
+        request: &[u8],
+    ) -> Result<ProcessReply, ServerError> {
+        self.process_with_send_buffers(handle, request, Vec::new(), None)
+    }
+
+    /// Like [`process_collecting`](Self::process_collecting), but with the request's
+    /// `A` send-buffer contents already resolved from guest memory (one entry per
+    /// send-buffer descriptor). The CPU<->service bridge resolves these so a
+    /// service (e.g. the binder `TransactParcel`'s input parcel) can read its
+    /// input buffer; in-process callers with no guest memory use the empty-buffer
+    /// wrapper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] for an unknown handle/service or a malformed
+    /// request, as [`process`](Self::process).
+    pub fn process_with_send_buffers(
+        &mut self,
+        handle: u32,
+        request: &[u8],
+        send_data: Vec<Vec<u8>>,
+        memory: Option<&dyn RequestMemory>,
+    ) -> Result<ProcessReply, ServerError> {
+        if handle == SM_HANDLE {
+            return Ok(ProcessReply::reply_only(self.process_sm(request)?));
+        }
+
+        // Parse once so input objects (passed as move handles) can be resolved
+        // against the registered sub-objects before dispatching. The resolved
+        // send-buffer contents ride on the message so the service can read them.
+        let mut message = HipcMessage::parse(request).map_err(DispatchError::from)?;
+        message.send_data = send_data;
+
+        // A Close (CommandType.Close, type 2) tears down this session handle and
+        // replies Success, mirroring C# `ServerSessionManager.ProcessRequest`.
+        // Refcounted objects/domains stay alive while any clone or domain copy
+        // still references them and are dropped when the last handle closes.
+        if message.kind == HIPC_CLOSE_COMMAND {
+            if self.close_session(handle) {
+                self.closed_by_ipc.insert(handle);
+            }
+            return Ok(ProcessReply::reply_only(encode_reply(
+                message.kind,
+                &ServiceReply::ok(vec![]),
+            )));
+        }
+
+        let session_ref = self
+            .sessions
+            .get(&handle)
+            .copied()
+            .ok_or(ServerError::UnknownHandle)?;
+
+        // A framework Control request (session management) is serviced by the
+        // manager itself, not the target service.
+        if is_control_request(message.kind) {
+            return Ok(ProcessReply::reply_only(
+                self.process_control(handle, &message),
+            ));
+        }
+
+        // A command whose out-pointer data travels by `C` recv-list needs the
+        // reply to carry matching `X` descriptors (see [`reply_pointer_statics`]).
+        let reply_statics = reply_pointer_statics(&message);
+
+        // A domain session multiplexes several objects over the handle: the
+        // request carries a domain header selecting which object to dispatch to.
+        if let SessionRef::Domain(domain_id) = session_ref {
+            let mut out = self.process_domain_request(domain_id, &message, memory)?;
+            attach_reply_statics(&mut out.reply, &reply_statics);
+            return Ok(out);
+        }
+
+        // Dispatch to the singleton named service or the refcounted object the
+        // handle refers to, collecting the reply plus any sub-objects / events /
+        // shared memories the command created.
+        let (kind, mut reply, pending) = match session_ref {
+            SessionRef::Named(name) => {
+                // Singleton named service and object_slots are disjoint maps.
+                let in_objects =
+                    resolve_objects(&self.sessions, &self.object_slots, &message.move_handles);
+                let service = self
+                    .services
+                    .get_mut(&name)
+                    .ok_or(ServerError::UnknownService)?;
+                let (kind, reply) =
+                    dispatch_parsed(service.as_mut(), &message, &in_objects, memory)?;
+                (kind, reply, Pending::take_from(service.as_mut()))
+            }
+            SessionRef::Object(slot_id) => {
+                // Temporarily remove the target slot so input objects (also in
+                // object_slots) resolve without aliasing.
+                let mut slot = self
+                    .object_slots
+                    .remove(&slot_id)
+                    .ok_or(ServerError::UnknownHandle)?;
+                let in_objects =
+                    resolve_objects(&self.sessions, &self.object_slots, &message.move_handles);
+                let dispatched =
+                    dispatch_parsed(slot.value.as_mut(), &message, &in_objects, memory);
+                drop(in_objects);
+                let result = dispatched
+                    .map(|(kind, reply)| (kind, reply, Pending::take_from(slot.value.as_mut())));
+                self.object_slots.insert(slot_id, slot);
+                result?
+            }
+            SessionRef::Domain(_) => unreachable!("handled above"),
+        };
+
+        // Register each new sub-object (move handle) and event / memory region
+        // (copy handles), handing the assigned handles to the caller.
+        for object in pending.objects {
+            let object_handle = self.register_object(object);
+            reply.move_handles.push(object_handle);
+        }
+        for event in pending.events {
+            reply.copy_handles.push(self.register_event(event));
+        }
+        for memory in pending.memories {
+            reply.copy_handles.push(self.register_memory(memory));
+        }
+        let recv_data = std::mem::take(&mut reply.recv_data);
+        let inline_recv_data = std::mem::take(&mut reply.inline_recv_data);
+        let guest_writes = std::mem::take(&mut reply.guest_writes);
+        let mut encoded = encode_reply(kind, &reply);
+        attach_reply_statics(&mut encoded, &reply_statics);
+        Ok(ProcessReply {
+            reply: encoded,
+            recv_data,
+            inline_recv_data,
+            guest_writes,
+        })
+    }
+
+    /// Closes a session handle (the guest's `CloseSession` or `svcCloseHandle`).
+    pub fn close_object(&mut self, handle: u32) {
+        self.close_session(handle);
+    }
+
+    /// Closes a session handle if present (returns `true` if a live session or
+    /// a handle previously torn down via IPC `Close` was released, or if the
+    /// reserved `sm:` handle was closed).
+    pub fn close_session_handle(&mut self, handle: u32) -> bool {
+        handle == SM_HANDLE || self.close_session(handle) || self.closed_by_ipc.remove(&handle)
+    }
+
+    /// Tear down whichever session a handle names -- a named-service session, a
+    /// refcounted object/sub-object, or a domain -- decrementing reference counts
+    /// and freeing the underlying object only when its last reference closes.
+    fn close_session(&mut self, handle: u32) -> bool {
+        let Some(session) = self.sessions.remove(&handle) else {
+            return false;
+        };
+        match session {
+            SessionRef::Named(_) => {}
+            SessionRef::Object(slot_id) => self.release_object_slot(slot_id),
+            SessionRef::Domain(domain_id) => self.release_domain_slot(domain_id),
+        }
+        true
+    }
+
+    /// Handle a request to the `sm` port itself.
+    ///
+    /// Modern firmware (incl. 22.1.0) speaks **TIPC** to `sm:` -- the command id is
+    /// the HIPC message type minus [`TIPC_COMMAND_BASE`] and there is no CMIF
+    /// (`SFCI`) header, the request args follow the headers directly. Older callers
+    /// (and the in-tree tests) use CMIF (type 4). Detect by the message type.
+    fn process_sm(&mut self, request: &[u8]) -> Result<Vec<u8>, ServerError> {
+        let msg = HipcMessage::parse(request).map_err(DispatchError::from)?;
+        if msg.kind == HIPC_CLOSE_COMMAND {
+            return Ok(encode_reply(msg.kind, &ServiceReply::ok(vec![])));
+        }
+        if is_control_request(msg.kind) {
+            return Ok(self.process_control(SM_HANDLE, &msg));
+        }
+        if msg.kind >= TIPC_COMMAND_BASE {
+            return Ok(self.process_sm_tipc(&msg));
+        }
+
+        let header = CmifInHeader::parse(&msg.raw_data).map_err(DispatchError::from)?;
+        let input = &msg.raw_data[super::cmif::CMIF_HEADER_SIZE..];
+
+        let reply = match header.command_id {
+            sm_cmd::REGISTER_CLIENT => ServiceReply::ok(vec![]),
+            sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service(input),
+            _ => ServiceReply::err(ResultModule::SM_UNKNOWN_COMMAND),
+        };
+
+        let response_raw = super::cmif::build_response(reply.result, &reply.output);
+        Ok(HipcMessage {
+            kind: msg.kind,
+            raw_data: response_raw,
+            move_handles: reply.move_handles,
+            ..HipcMessage::default()
+        }
+        .encode())
+    }
+
+    /// Resolve a `GetServiceHandle` for the 8-byte service name in `input`,
+    /// returning the session handle as a move handle (or an `sm` error).
+    fn sm_get_service(&mut self, input: &[u8]) -> ServiceReply {
+        if input.len() < 8 {
+            return ServiceReply::err(ResultModule::SM_INVALID_CLIENT);
+        }
+        let name = u64::from_le_bytes(input[0..8].try_into().expect("8 bytes"));
+        let handle = self.assign_handle(name);
+        sm_trace(name, handle);
+        handle.map_or_else(
+            || ServiceReply::err(ResultModule::SM_NOT_REGISTERED),
+            |h| ServiceReply {
+                result: 0,
+                move_handles: vec![h],
+                ..ServiceReply::default()
+            },
+        )
+    }
+
+    /// Handle a TIPC request to the `sm:` port (the modern transport). The command
+    /// is `msg.kind - TIPC_COMMAND_BASE`; the response is a HIPC message of type 0
+    /// whose data begins with the result code, with any session handle returned as
+    /// a move handle.
+    fn process_sm_tipc(&mut self, msg: &HipcMessage) -> Vec<u8> {
+        let reply = match u32::from(msg.kind - TIPC_COMMAND_BASE) {
+            // RegisterClient/Initialize: the client just registers (its pid arrives
+            // via the special header); acknowledge with success.
+            sm_cmd::REGISTER_CLIENT => ServiceReply::ok(vec![]),
+            sm_cmd::GET_SERVICE_HANDLE => self.sm_get_service(&msg.raw_data),
+            _ => ServiceReply::err(ResultModule::SM_UNKNOWN_COMMAND),
+        };
+
+        // TIPC response: type 0, the result code as the leading data word, then any
+        // move handle.
+        HipcMessage {
+            kind: 0,
+            raw_data: reply.result.to_le_bytes().to_vec(),
+            move_handles: reply.move_handles,
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    /// Service a framework **Control** (session-management) request -- the
+    /// analogue of C# `HipcManager`. These HIPC type-5/7 messages are handled by
+    /// the manager itself, not the target service: a fresh session queries its
+    /// pointer-buffer capacity or promotes itself to a domain.
+    ///
+    /// `QueryPointerBufferSize` (see [`POINTER_BUFFER_SIZE`]) and
+    /// `ConvertCurrentObjectToDomain` are serviced; the copy/clone commands return
+    /// `UnknownCommandType` until a booted guest needs them. The reply echoes the
+    /// request's `kind` so the CMIF response stays 16-byte aligned, as the client
+    /// expects for the request it sent.
+    fn process_control(&mut self, handle: u32, message: &HipcMessage) -> Vec<u8> {
+        let Ok(header) = CmifInHeader::parse(&message.raw_data) else {
+            return encode_reply(
+                message.kind,
+                &ServiceReply::err(ResultModule::HIPC_INVALID_CMIF_REQUEST),
+            );
+        };
+        let input = &message.raw_data[super::cmif::CMIF_HEADER_SIZE..];
+        match header.command_id {
+            control_cmd::QUERY_POINTER_BUFFER_SIZE => encode_reply(
+                message.kind,
+                &ServiceReply::ok(POINTER_BUFFER_SIZE.to_le_bytes().to_vec()),
+            ),
+            control_cmd::CONVERT_CURRENT_OBJECT_TO_DOMAIN => {
+                self.convert_to_domain(handle, message.kind)
+            }
+            control_cmd::COPY_FROM_CURRENT_DOMAIN => {
+                self.copy_from_domain(handle, message.kind, input)
+            }
+            // CloneCurrentObject / ...Ex duplicate the session into a fresh
+            // handle sharing the same underlying object/domain via refcounting.
+            control_cmd::CLONE_CURRENT_OBJECT | control_cmd::CLONE_CURRENT_OBJECT_EX => {
+                self.clone_session(handle, message.kind)
+            }
+            _ => encode_reply(
+                message.kind,
+                &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
+            ),
+        }
+    }
+
+    /// Service `CopyFromCurrentDomain` (control cmd 1): extract an object by
+    /// `object_id` from a domain session and return a fresh standalone session
+    /// handle to the same refcounted object as a move handle. Mirrors C#
+    /// `HipcManager.CopyFromCurrentDomain`.
+    fn copy_from_domain(&mut self, handle: u32, kind: u16, input: &[u8]) -> Vec<u8> {
+        if input.len() < 4 {
+            return encode_reply(
+                kind,
+                &ServiceReply::err(ResultModule::HIPC_INVALID_CMIF_REQUEST),
+            );
+        }
+        let object_id = i32::from_le_bytes(input[0..4].try_into().expect("4 bytes"));
+        let Some(SessionRef::Domain(domain_id)) = self.sessions.get(&handle).copied() else {
+            return encode_reply(
+                kind,
+                &ServiceReply::err(ResultModule::HIPC_TARGET_NOT_DOMAIN),
+            );
+        };
+        let target = self
+            .domain_slots
+            .get(&domain_id)
+            .and_then(|slot| slot.value.objects.get(&object_id).copied());
+        let Some(target) = target else {
+            return encode_reply(
+                kind,
+                &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
+            );
+        };
+        let new_ref = match target {
+            DomainObject::Named(name) => SessionRef::Named(name),
+            DomainObject::Object(slot_id) => {
+                self.retain_object_slot(slot_id);
+                SessionRef::Object(slot_id)
+            }
+        };
+        let new_handle = self.next_handle;
+        self.next_handle += 1;
+        self.sessions.insert(new_handle, new_ref);
+        encode_reply(
+            kind,
+            &ServiceReply {
+                result: 0,
+                move_handles: vec![new_handle],
+                ..ServiceReply::default()
+            },
+        )
+    }
+
+    /// Service `CloneCurrentObject`/`CloneCurrentObjectEx`: hand back a fresh
+    /// session handle to the **same** underlying object or domain (returned as a
+    /// *move* handle in the reply), incrementing its reference count so closing
+    /// either handle never dangles the other. Mirrors C#
+    /// `HipcManager.CloneCurrentObject`.
+    fn clone_session(&mut self, handle: u32, kind: u16) -> Vec<u8> {
+        let Some(session_ref) = self.sessions.get(&handle).copied() else {
+            return encode_reply(
+                kind,
+                &ServiceReply::err(ResultModule::HIPC_DOMAIN_OBJECT_NOT_FOUND),
+            );
+        };
+        match session_ref {
+            SessionRef::Named(_) => {}
+            SessionRef::Object(slot_id) => self.retain_object_slot(slot_id),
+            SessionRef::Domain(domain_id) => self.retain_domain_slot(domain_id),
+        }
+        let clone_handle = self.next_handle;
+        self.next_handle += 1;
+        self.sessions.insert(clone_handle, session_ref);
+        encode_reply(
+            kind,
+            &ServiceReply {
+                result: 0,
+                move_handles: vec![clone_handle],
+                ..ServiceReply::default()
+            },
+        )
+    }
+
+    /// Service `ConvertCurrentObjectToDomain`: promote the session at `handle` to
+    /// a domain whose object id 1 is the object the handle currently refers to
+    /// (a named service or a refcounted object slot), and return that id.
+    fn convert_to_domain(&mut self, handle: u32, kind: u16) -> Vec<u8> {
+        let Some(current) = self.sessions.get(&handle).copied() else {
+            return encode_reply(
+                kind,
+                &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
+            );
+        };
+        let domain_obj = match current {
+            SessionRef::Named(name) => DomainObject::Named(name),
+            SessionRef::Object(slot_id) => DomainObject::Object(slot_id),
+            // Already a domain: nothing to convert.
+            SessionRef::Domain(_) => {
+                return encode_reply(
+                    kind,
+                    &ServiceReply::err(ResultModule::HIPC_UNKNOWN_COMMAND_TYPE),
+                );
+            }
+        };
+        // Ownership of `handle`'s reference to `slot_id` transfers directly into
+        // the new domain's object id 1 (refcount stays balanced).
+        let domain_id = self.alloc_domain_slot(Domain::new(domain_obj));
+        self.sessions.insert(handle, SessionRef::Domain(domain_id));
+        // The reserved object id (always 1) is the reply's i32 output.
+        encode_reply(kind, &ServiceReply::ok(1i32.to_le_bytes().to_vec()))
+    }
+
+    /// Dispatch a request to a domain session: parse the domain header, route the
+    /// inner message to the addressed object (or release it), and frame the reply
+    /// with the domain out header plus any out-object ids the command produced.
+    fn process_domain_request(
+        &mut self,
+        domain_id: u64,
+        message: &HipcMessage,
+        memory: Option<&dyn RequestMemory>,
+    ) -> Result<ProcessReply, ServerError> {
+        let raw = &message.raw_data;
+        if raw.len() < DOMAIN_HEADER_SIZE {
+            return Ok(ProcessReply::reply_only(domain_reply(
+                message.kind,
+                ResultModule::SF_INVALID_HEADER_SIZE,
+                &[],
+                &[],
+                &[],
+            )));
+        }
+        let req_type = raw[0];
+        let in_object_count = usize::from(raw[1]);
+        let data_size = usize::from(u16::from_le_bytes([raw[2], raw[3]]));
+        let object_id = i32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+
+        // Take the domain slot out so its objects do not alias `self` while a
+        // request is being dispatched.
+        let mut slot = self
+            .domain_slots
+            .remove(&domain_id)
+            .ok_or(ServerError::UnknownHandle)?;
+
+        let reply = match req_type {
+            domain_request::CLOSE => {
+                if let Some(DomainObject::Object(obj_id)) = slot.value.objects.remove(&object_id) {
+                    self.release_object_slot(obj_id);
+                }
+                Ok(ProcessReply::reply_only(domain_reply(
+                    message.kind,
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                )))
+            }
+            domain_request::SEND_MESSAGE => self.dispatch_domain_message(
+                &mut slot.value,
+                message,
+                object_id,
+                data_size,
+                in_object_count,
+                memory,
+            ),
+            _ => Ok(ProcessReply::reply_only(domain_reply(
+                message.kind,
+                ResultModule::SF_INVALID_IN_HEADER,
+                &[],
+                &[],
+                &[],
+            ))),
+        };
+
+        self.domain_slots.insert(domain_id, slot);
+        reply
+    }
+
+    /// Dispatch a domain `SendMessage`: route the inner CMIF message to the object
+    /// `object_id` in `domain`, registering any out sub-objects as new domain
+    /// objects (their ids go in the reply) and events/memory as copy handles.
+    fn dispatch_domain_message(
+        &mut self,
+        domain: &mut Domain,
+        message: &HipcMessage,
+        object_id: i32,
+        data_size: usize,
+        in_object_count: usize,
+        memory: Option<&dyn RequestMemory>,
+    ) -> Result<ProcessReply, ServerError> {
+        let raw = &message.raw_data;
+        let data_end = DOMAIN_HEADER_SIZE + data_size;
+        if data_end > raw.len() {
+            return Ok(ProcessReply::reply_only(domain_reply(
+                message.kind,
+                ResultModule::SF_INVALID_HEADER_SIZE,
+                &[],
+                &[],
+                &[],
+            )));
+        }
+        // The inner CMIF message carries ALL the outer message's buffer
+        // descriptors, pid, AND copy/move handles (the domain header sits above
+        // them). Dropping copy/move handles broke domain commands that accept
+        // transfer memory / event handles (e.g. nvdrv::Initialize over a domain).
+        let inner = HipcMessage {
+            kind: 4,
+            raw_data: raw[DOMAIN_HEADER_SIZE..data_end].to_vec(),
+            send_buffers: message.send_buffers.clone(),
+            recv_buffers: message.recv_buffers.clone(),
+            exch_buffers: message.exch_buffers.clone(),
+            send_statics: message.send_statics.clone(),
+            recv_list: message.recv_list.clone(),
+            send_pid: message.send_pid,
+            copy_handles: message.copy_handles.clone(),
+            move_handles: message.move_handles.clone(),
+            send_data: message.send_data.clone(),
+        };
+        // The in-object ids (each an i32) follow the inner message.
+        let mut in_ids = Vec::with_capacity(in_object_count);
+        for i in 0..in_object_count {
+            let off = data_end + i * 4;
+            let Some(bytes) = raw.get(off..off + 4) else {
+                return Ok(ProcessReply::reply_only(domain_reply(
+                    message.kind,
+                    ResultModule::SF_INVALID_HEADER_SIZE,
+                    &[],
+                    &[],
+                    &[],
+                )));
+            };
+            in_ids.push(i32::from_le_bytes(bytes.try_into().expect("4 bytes")));
+        }
+
+        let Some(target) = domain.objects.get(&object_id).copied() else {
+            return Ok(ProcessReply::reply_only(domain_reply(
+                message.kind,
+                ResultModule::SF_TARGET_NOT_FOUND,
+                &[],
+                &[],
+                &[],
+            )));
+        };
+        let (reply, pending) = match target {
+            DomainObject::Named(name) => {
+                let in_objects =
+                    resolve_domain_objects(&domain.objects, &self.object_slots, &in_ids);
+                let Some(service) = self.services.get_mut(&name) else {
+                    return Err(ServerError::UnknownService);
+                };
+                let dispatched = dispatch_parsed(service.as_mut(), &inner, &in_objects, memory);
+                drop(in_objects);
+                dispatched
+                    .map(|(_, reply)| (reply, Pending::take_from(service.as_mut())))
+                    .map_err(ServerError::from)?
+            }
+            DomainObject::Object(slot_id) => {
+                // Temporarily remove the target slot from `object_slots` so input
+                // objects (other slots in `object_slots`) resolve without aliasing.
+                let mut obj_slot = self
+                    .object_slots
+                    .remove(&slot_id)
+                    .ok_or(ServerError::UnknownHandle)?;
+                let in_objects =
+                    resolve_domain_objects(&domain.objects, &self.object_slots, &in_ids);
+                let dispatched =
+                    dispatch_parsed(obj_slot.value.as_mut(), &inner, &in_objects, memory);
+                drop(in_objects);
+                let result = dispatched
+                    .map(|(_, reply)| (reply, Pending::take_from(obj_slot.value.as_mut())));
+                self.object_slots.insert(slot_id, obj_slot);
+                result.map_err(ServerError::from)?
+            }
+        };
+
+        // Out sub-objects become new refcounted domain objects (ids returned in
+        // the reply); events, memory regions, and direct copy_handles ride out as
+        // copy handles.
+        let out_ids: Vec<i32> = pending
+            .objects
+            .into_iter()
+            .map(|o| {
+                let slot_id = self.alloc_object_slot(o);
+                domain.register(DomainObject::Object(slot_id))
+            })
+            .collect();
+        let mut copy_handles = reply.copy_handles;
+        for event in pending.events {
+            copy_handles.push(self.register_event(event));
+        }
+        for memory in pending.memories {
+            copy_handles.push(self.register_memory(memory));
+        }
+
+        Ok(ProcessReply {
+            reply: domain_reply(
+                message.kind,
+                reply.result,
+                &reply.output,
+                &out_ids,
+                &copy_handles,
+            ),
+            recv_data: reply.recv_data,
+            inline_recv_data: reply.inline_recv_data,
+            guest_writes: reply.guest_writes,
+        })
+    }
+}
+
+/// Resolve domain in-object ids to the services they refer to.
+fn resolve_domain_objects<'a>(
+    objects: &HashMap<i32, DomainObject>,
+    object_slots: &'a HashMap<u64, RefSlot<Box<dyn IpcService>>>,
+    ids: &[i32],
+) -> Vec<&'a dyn IpcService> {
+    ids.iter()
+        .filter_map(|id| match objects.get(id) {
+            Some(DomainObject::Object(slot_id)) => {
+                object_slots.get(slot_id).map(|slot| slot.value.as_ref())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `X` (send-static) descriptors a reply must carry for a request whose
+/// out-pointer data travels by `C` recv-list.
+///
+/// Port of C# `ServerBase` (the block before `IpcCall`): when every `B`
+/// receive buffer is a zero placeholder and the request has recv-list
+/// descriptors, the response is pre-populated with one pointer descriptor per
+/// recv-list entry -- the guest's cmif client locates its out-pointer data
+/// through them and fails the whole call when they are missing (Let's Go
+/// aborted 2162-0001 in `nn::applet::ReadFromStorage` exactly this way). The
+/// data itself is written directly to the client's `C` buffer address, so each
+/// descriptor points there.
+fn reply_pointer_statics(message: &HipcMessage) -> Vec<super::hipc::HipcStaticDescriptor> {
+    if message.recv_list.is_empty()
+        || !message.recv_buffers.iter().all(|b| b.address == 0)
+        || !matches!(message.kind, 4 | 6)
+    {
+        return Vec::new();
+    }
+    message
+        .recv_list
+        .iter()
+        .enumerate()
+        .map(|(i, c)| super::hipc::HipcStaticDescriptor {
+            address: c.address,
+            size: u16::try_from(c.size).unwrap_or(u16::MAX),
+            index: u8::try_from(i).unwrap_or(u8::MAX),
+        })
+        .collect()
+}
+
+/// Insert `statics` into an already-encoded HIPC `reply` as its send-static
+/// (`X`) descriptors (see [`reply_pointer_statics`]). No-op when `statics` is
+/// empty or the reply does not parse (error frames pass through unchanged).
+fn attach_reply_statics(reply: &mut Vec<u8>, statics: &[super::hipc::HipcStaticDescriptor]) {
+    if statics.is_empty() {
+        return;
+    }
+    let Ok(mut message) = HipcMessage::parse(reply) else {
+        return;
+    };
+    message.send_statics = statics.to_vec();
+    *reply = message.encode();
+}
+
+/// Frame a domain reply as the client parses it: the 16-byte domain out header
+/// (the out-object count), the CMIF response, then the out-object ids.
+fn domain_reply(
+    kind: u16,
+    result: u32,
+    output: &[u8],
+    out_ids: &[i32],
+    copy_handles: &[u32],
+) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(DOMAIN_HEADER_SIZE + output.len() + out_ids.len() * 4);
+    // CmifDomainOutHeader: the out-object count, then padding to 16 bytes.
+    raw.extend_from_slice(
+        &u32::try_from(out_ids.len())
+            .unwrap_or_default()
+            .to_le_bytes(),
+    );
+    raw.resize(DOMAIN_HEADER_SIZE, 0);
+    raw.extend_from_slice(&super::cmif::build_response(result, output));
+    for id in out_ids {
+        raw.extend_from_slice(&id.to_le_bytes());
+    }
+    HipcMessage {
+        kind,
+        raw_data: raw,
+        copy_handles: copy_handles.to_vec(),
+        ..HipcMessage::default()
+    }
+    .encode()
+}
+
+/// A small set of result codes used by the server manager.
+struct ResultModule;
+impl ResultModule {
+    /// Horizon result code: `module | (description << 9)`.
+    const fn make(module: u16, description: u16) -> u32 {
+        (module as u32) | ((description as u32) << 9)
+    }
+    /// `sm` (module 21) service not registered.
+    const SM_NOT_REGISTERED: u32 = Self::make(21, 1023);
+    /// Invalid `sm` (module 21) client request.
+    const SM_INVALID_CLIENT: u32 = Self::make(21, 2);
+    /// Unknown `sm` (module 21) command.
+    const SM_UNKNOWN_COMMAND: u32 = Self::make(21, 1022);
+    /// HIPC (module 11) unknown control command type.
+    const HIPC_UNKNOWN_COMMAND_TYPE: u32 = Self::make(11, 403);
+    /// HIPC (module 11) invalid CMIF request (a malformed control message).
+    const HIPC_INVALID_CMIF_REQUEST: u32 = Self::make(11, 420);
+    /// HIPC (module 11) `CopyFromCurrentDomain` target is not a domain.
+    const HIPC_TARGET_NOT_DOMAIN: u32 = Self::make(11, 491);
+    /// HIPC (module 11) the object a clone/copy targeted could not be resolved.
+    const HIPC_DOMAIN_OBJECT_NOT_FOUND: u32 = Self::make(11, 492);
+    /// sf (module 10) domain header size invalid.
+    const SF_INVALID_HEADER_SIZE: u32 = Self::make(10, 202);
+    /// sf (module 10) domain in-header invalid (unknown request type).
+    const SF_INVALID_IN_HEADER: u32 = Self::make(10, 211);
+    /// sf (module 10) domain target object id not found.
+    const SF_TARGET_NOT_FOUND: u32 = Self::make(10, 261);
+}
+
+/// Errors routing a request through the server manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ServerError {
+    /// No session is open for the given handle.
+    #[error("unknown session handle")]
+    UnknownHandle,
+    /// The handle's service is no longer registered.
+    #[error("unknown service")]
+    UnknownService,
+    /// The request packet could not be processed.
+    #[error("dispatch: {0}")]
+    Dispatch(#[from] DispatchError),
+}
+
+/// Convenience: a closure-backed [`IpcService`].
+pub struct FnService<F>(pub F);
+impl<F: FnMut(&ServiceContext) -> ServiceReply + Send> IpcService for FnService<F> {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        (self.0)(ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FnService, SM_HANDLE, ServerManager, service_name};
+    use crate::sf::cmif::{self, CmifOutHeader};
+    use crate::sf::hipc::HipcMessage;
+    use crate::sf::service::{ServiceContext, ServiceReply};
+
+    /// Echo service: command 1 returns its `u32` input + 100.
+    fn echo(ctx: &ServiceContext) -> ServiceReply {
+        if ctx.command_id == 1 {
+            let x = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap());
+            ServiceReply::ok((x + 100).to_le_bytes().to_vec())
+        } else {
+            ServiceReply::err(0xF601)
+        }
+    }
+
+    /// Build a HIPC request packet for `command_id` with `args`.
+    fn req(command_id: u32, args: &[u8]) -> Vec<u8> {
+        HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command_id, args),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    /// Modern firmware speaks TIPC to `sm:`: `Initialize` (type 16) then
+    /// `GetServiceHandle` (type 17, the 8-byte service name as the body) returning
+    /// the session as a move handle -- the handshake the real 22.1.0 sysmodules do.
+    #[test]
+    fn tipc_sm_handshake_initialize_then_get_service() {
+        use super::TIPC_COMMAND_BASE;
+
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+
+        // TIPC RegisterClient/Initialize (command 0): pid via the special header.
+        let init = HipcMessage {
+            kind: TIPC_COMMAND_BASE,
+            send_pid: Some(0),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let reply = HipcMessage::parse(&server.process(SM_HANDLE, &init).expect("init")).unwrap();
+        assert_eq!(
+            &reply.raw_data[0..4],
+            &[0, 0, 0, 0],
+            "Initialize succeeds (result 0)"
+        );
+
+        // TIPC GetServiceHandle (command 1): the 8-byte name is the request body.
+        let get = HipcMessage {
+            kind: TIPC_COMMAND_BASE + 1,
+            raw_data: service_name("echo").to_le_bytes().to_vec(),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let reply = HipcMessage::parse(&server.process(SM_HANDLE, &get).expect("get")).unwrap();
+        assert_eq!(
+            &reply.raw_data[0..4],
+            &[0, 0, 0, 0],
+            "GetServiceHandle succeeds"
+        );
+        assert_eq!(
+            reply.move_handles.len(),
+            1,
+            "the session is returned as a move handle"
+        );
+
+        // The returned handle reaches the echo service over a normal CMIF request.
+        let handle = reply.move_handles[0];
+        let call = req(1, &7u32.to_le_bytes());
+        let echo_reply = HipcMessage::parse(&server.process(handle, &call).unwrap()).unwrap();
+        let value = u32::from_le_bytes(echo_reply.raw_data[16..20].try_into().unwrap());
+        assert_eq!(
+            value, 107,
+            "echo(7) = 107 through the TIPC-acquired session"
+        );
+    }
+
+    /// M7.5 [E2E]: guest -> sm.GetServiceHandle("echo") -> service.cmd1 -> reply.
+    #[test]
+    fn full_ipc_round_trip_through_sm_to_a_service() {
+        let mut server = ServerManager::new();
+
+        // Host registers an "echo" service: command 1 returns input + 100.
+        server.register_service("echo", Box::new(FnService(echo)));
+
+        // 1) Guest asks sm for a handle to "echo".
+        let get = req(1, &service_name("echo").to_le_bytes());
+        let sm_reply = server.process(SM_HANDLE, &get).expect("sm reply");
+        let sm_msg = HipcMessage::parse(&sm_reply).unwrap();
+        assert_eq!(CmifOutHeader::parse(&sm_msg.raw_data).unwrap().result, 0);
+        let echo_handle = sm_msg.move_handles[0];
+        assert!(server.has_handle(echo_handle));
+
+        // 2) Guest sends command 1 to the echo service via that handle.
+        let call = req(1, &7u32.to_le_bytes());
+        let reply = server.process(echo_handle, &call).expect("service reply");
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_eq!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
+        let value = u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap());
+        assert_eq!(
+            value, 107,
+            "echo service computed 7 + 100 over the full IPC path"
+        );
+    }
+
+    #[test]
+    fn get_handle_for_unregistered_service_errors() {
+        let mut server = ServerManager::new();
+        let get = req(1, &service_name("nope").to_le_bytes());
+        let reply = server.process(SM_HANDLE, &get).unwrap();
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_ne!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
+        assert!(msg.move_handles.is_empty());
+    }
+
+    #[test]
+    fn unknown_handle_is_an_error() {
+        let mut server = ServerManager::new();
+        assert!(server.process(0x9999, &req(1, &[])).is_err());
+    }
+
+    /// A HIPC Close (type 2) on a session acks Success and tears the session down,
+    /// mirroring C# `ServerSessionManager.ProcessRequest`. A client's `hipcClose`
+    /// sends this before dropping its handle; returning an error would make the
+    /// client's `nn::sf` layer abort (the `pl:u` boot regression).
+    #[test]
+    fn close_request_acks_and_drops_the_session() {
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+        let handle = HipcMessage::parse(
+            &server
+                .process(SM_HANDLE, &req(1, &service_name("echo").to_le_bytes()))
+                .unwrap(),
+        )
+        .unwrap()
+        .move_handles[0];
+
+        // The session answers commands (echo handles command 1), then a Close
+        // acks Success.
+        assert_eq!(
+            CmifOutHeader::parse(
+                &HipcMessage::parse(
+                    &server
+                        .process(handle, &req(1, &7u32.to_le_bytes()))
+                        .unwrap()
+                )
+                .unwrap()
+                .raw_data
+            )
+            .unwrap()
+            .result,
+            0
+        );
+        let close = HipcMessage {
+            kind: 2,
+            ..HipcMessage::default()
+        }
+        .encode();
+        let reply = server.process(handle, &close).expect("close acked");
+        assert_eq!(
+            CmifOutHeader::parse(&HipcMessage::parse(&reply).unwrap().raw_data)
+                .unwrap()
+                .result,
+            0
+        );
+        // After Close the session is gone: further requests fail as an unknown handle.
+        assert!(
+            server
+                .process(handle, &req(1, &7u32.to_le_bytes()))
+                .is_err()
+        );
+    }
+
+    /// Build a HIPC framework **Control** request (type 7, `ControlWithContext`).
+    fn control_req(command_id: u32) -> Vec<u8> {
+        HipcMessage {
+            kind: 7,
+            raw_data: cmif::build_request(command_id, &[]),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    /// A Control `QueryPointerBufferSize` (type 7, command 3) on a session is
+    /// serviced by the framework, not the target service: it returns success and
+    /// the pointer-buffer size even though the `echo` service has no command 3.
+    #[test]
+    fn control_query_pointer_buffer_size_is_serviced_by_the_framework() {
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+        let handle = HipcMessage::parse(
+            &server
+                .process(SM_HANDLE, &req(1, &service_name("echo").to_le_bytes()))
+                .unwrap(),
+        )
+        .unwrap()
+        .move_handles[0];
+
+        let reply = server
+            .process(handle, &control_req(3))
+            .expect("control reply");
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_eq!(
+            CmifOutHeader::parse(&msg.raw_data).unwrap().result,
+            0,
+            "QueryPointerBufferSize ok"
+        );
+        let size = u16::from_le_bytes(msg.raw_data[16..18].try_into().unwrap());
+        assert_eq!(
+            size,
+            super::POINTER_BUFFER_SIZE,
+            "reports the pointer-buffer size"
+        );
+        // Must be the faithful C# `ServerBase` value (`0x8000`), not `0`: a `0`
+        // makes the client SDK reject any pointer-buffer command with
+        // `InsufficientPointerTransferBuffer`, which aborted retail boots.
+        assert_eq!(
+            size, 0x8000,
+            "matches the firmware-faithful pointer-buffer size"
+        );
+    }
+
+    /// An unknown Control command returns HIPC `UnknownCommandType` (and is not
+    /// routed to the target service), while `CopyFromCurrentDomain` on a
+    /// non-domain session returns `TargetNotDomain`.
+    #[test]
+    fn unimplemented_control_command_returns_unknown_command_type() {
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+        let handle = HipcMessage::parse(
+            &server
+                .process(SM_HANDLE, &req(1, &service_name("echo").to_le_bytes()))
+                .unwrap(),
+        )
+        .unwrap()
+        .move_handles[0];
+
+        let not_dom = server
+            .process(handle, &control_req(1))
+            .expect("control reply");
+        let not_dom_msg = HipcMessage::parse(&not_dom).unwrap();
+        assert_eq!(
+            CmifOutHeader::parse(&not_dom_msg.raw_data).unwrap().result,
+            super::ResultModule::HIPC_TARGET_NOT_DOMAIN,
+        );
+
+        let reply = server
+            .process(handle, &control_req(99))
+            .expect("control reply");
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_eq!(
+            CmifOutHeader::parse(&msg.raw_data).unwrap().result,
+            super::ResultModule::HIPC_UNKNOWN_COMMAND_TYPE,
+        );
+    }
+
+    /// A Control request to a handle with no open session is an error (the session
+    /// must exist even though the command is framework-serviced).
+    #[test]
+    fn control_request_on_unknown_handle_errors() {
+        let mut server = ServerManager::new();
+        assert!(server.process(0x9999, &control_req(3)).is_err());
+    }
+
+    /// `process_with_send_buffers` makes the resolved `A` send-buffer contents
+    /// available to the service through `ctx.request.send_data` -- the input
+    /// analogue of the receive-buffer bridge.
+    #[test]
+    fn send_buffer_contents_reach_the_service() {
+        use crate::sf::hipc::HipcBufferDescriptor;
+        use crate::sf::service::IpcService;
+
+        // A service that echoes its first send buffer back as receive-buffer data.
+        struct Echoer;
+        impl IpcService for Echoer {
+            fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+                let data = ctx.request.send_data.first().cloned().unwrap_or_default();
+                ServiceReply {
+                    recv_data: data,
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(Echoer));
+        let handle = handle_for(&mut server, "echo");
+
+        // A request declaring one send buffer; its bytes are supplied separately
+        // (as the CPU<->service bridge resolves them from guest memory).
+        let request = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(0, &[]),
+            send_buffers: vec![HipcBufferDescriptor {
+                address: 0x1000,
+                size: 4,
+                mode: 0,
+            }],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let payload = vec![0xAAu8, 0xBB, 0xCC, 0xDD];
+        let out = server
+            .process_with_send_buffers(handle, &request, vec![payload.clone()], None)
+            .expect("dispatch");
+        assert_eq!(
+            out.recv_data, payload,
+            "the send buffer reached the service"
+        );
+    }
+
+    /// `CloneCurrentObjectEx` (control command 4) hands back a fresh *move* handle
+    /// to the **same** service object: both handles dispatch to the one `echo`.
+    #[test]
+    fn control_clone_current_object_returns_a_second_handle_to_the_same_service() {
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+        let handle = handle_for(&mut server, "echo");
+
+        // Clone (command 4): success, with the new handle in the move list.
+        let reply = server
+            .process(handle, &control_req(4))
+            .expect("control reply");
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_eq!(
+            CmifOutHeader::parse(&msg.raw_data).unwrap().result,
+            0,
+            "clone ok"
+        );
+        let clone = msg.move_handles[0];
+        assert_ne!(clone, handle, "a distinct handle");
+
+        // Both the original and the clone reach the echo service (command 1: +100).
+        for h in [handle, clone] {
+            let out = server.process(h, &req(1, &7u32.to_le_bytes())).unwrap();
+            let raw = HipcMessage::parse(&out).unwrap().raw_data;
+            assert_eq!(CmifOutHeader::parse(&raw).unwrap().result, 0);
+            assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 107);
+        }
+    }
+
+    /// Cloning a **sub-object** session hands back a fresh handle aliased to the
+    /// same object (matching C# `ServiceObjectHolder.Clone`): both dispatch to the
+    /// one object, and closing the clone leaves the original working. A retail boot
+    /// clones a sub-object early; rejecting it (the old behaviour) aborted the game.
+    #[test]
+    fn control_clone_of_a_sub_object_handle_shares_the_object() {
+        let mut server = ServerManager::new();
+        let object_handle = server.register_object(Box::new(FnService(echo)));
+
+        // Clone (command 4): success, with a distinct handle.
+        let reply = server
+            .process(object_handle, &control_req(4))
+            .expect("control reply");
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_eq!(
+            CmifOutHeader::parse(&msg.raw_data).unwrap().result,
+            0,
+            "clone ok"
+        );
+        let clone = msg.move_handles[0];
+        assert_ne!(clone, object_handle, "a distinct handle");
+
+        // Both the original and the clone reach the same object (echo cmd 1: +100).
+        for h in [object_handle, clone] {
+            let raw = HipcMessage::parse(&server.process(h, &req(1, &7u32.to_le_bytes())).unwrap())
+                .unwrap()
+                .raw_data;
+            assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 107);
+        }
+
+        // Closing the clone (HIPC type 2) drops only the alias; the original works.
+        let close_msg = HipcMessage {
+            kind: 2,
+            ..HipcMessage::default()
+        }
+        .encode();
+        assert_eq!(
+            CmifOutHeader::parse(
+                &HipcMessage::parse(&server.process(clone, &close_msg).unwrap())
+                    .unwrap()
+                    .raw_data
+            )
+            .unwrap()
+            .result,
+            0
+        );
+        assert!(
+            server.process(clone, &req(1, &7u32.to_le_bytes())).is_err(),
+            "clone handle gone"
+        );
+        let raw = HipcMessage::parse(
+            &server
+                .process(object_handle, &req(1, &7u32.to_le_bytes()))
+                .unwrap(),
+        )
+        .unwrap()
+        .raw_data;
+        assert_eq!(
+            u32::from_le_bytes(raw[16..20].try_into().unwrap()),
+            107,
+            "original still works"
+        );
+    }
+
+    /// Resolve a service handle through `sm`.
+    fn handle_for(server: &mut ServerManager, name: &str) -> u32 {
+        HipcMessage::parse(
+            &server
+                .process(SM_HANDLE, &req(1, &service_name(name).to_le_bytes()))
+                .unwrap(),
+        )
+        .unwrap()
+        .move_handles[0]
+    }
+
+    /// Build a domain `SendMessage` request: the 16-byte domain header (targeting
+    /// `object_id`) then the inner CMIF request.
+    fn domain_send(object_id: i32, command_id: u32, args: &[u8]) -> Vec<u8> {
+        let inner = cmif::build_request(command_id, args);
+        let mut raw = vec![0u8; super::DOMAIN_HEADER_SIZE];
+        raw[0] = super::domain_request::SEND_MESSAGE;
+        raw[2..4].copy_from_slice(&u16::try_from(inner.len()).unwrap().to_le_bytes());
+        raw[4..8].copy_from_slice(&object_id.to_le_bytes());
+        raw.extend_from_slice(&inner);
+        HipcMessage {
+            kind: 4,
+            raw_data: raw,
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    /// A domain request whose out-pointer data travels by `C` recv-list (a zero
+    /// `B` placeholder) gets the recv-list carried into the inner message AND a
+    /// matching `X` (send-static) descriptor on the reply -- the guest's cmif
+    /// client locates its out-pointer data through it (C# `ServerBase`
+    /// pre-populates `response.PtrBuff`; missing descriptors aborted Let's Go's
+    /// `nn::applet::ReadFromStorage` with 2162-0001).
+    #[test]
+    fn domain_reply_carries_pointer_statics_for_recv_list_requests() {
+        use crate::sf::hipc::{HipcBufferDescriptor, HipcRecvListDescriptor};
+
+        /// Replies 4 bytes of receive-buffer data sized by the effective out buffer.
+        fn pointer_reply(ctx: &ServiceContext) -> ServiceReply {
+            assert_eq!(
+                ctx.request.out_buffer(0),
+                Some((0x100c_2ff1a0, 0x88)),
+                "the C recv-list rides into the inner domain message"
+            );
+            ServiceReply {
+                recv_data: vec![0xAA; 0x88],
+                ..ServiceReply::ok(vec![])
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service("ptr", Box::new(FnService(pointer_reply)));
+        let handle = handle_for(&mut server, "ptr");
+        server.process(handle, &control_req(0)).unwrap(); // convert to domain
+
+        // Rebuild the domain request with a zero-B placeholder + C descriptor.
+        let mut message = HipcMessage::parse(&domain_send(1, 11, &0u64.to_le_bytes())).unwrap();
+        message.recv_buffers = vec![HipcBufferDescriptor {
+            address: 0,
+            size: 0,
+            mode: 0,
+        }];
+        message.recv_list = vec![HipcRecvListDescriptor {
+            address: 0x100c_2ff1a0,
+            size: 0x88,
+        }];
+        let out = server
+            .process_collecting(handle, &message.encode())
+            .unwrap();
+
+        let reply = HipcMessage::parse(&out.reply).unwrap();
+        assert_eq!(reply.send_statics.len(), 1, "one X descriptor per C entry");
+        assert_eq!(reply.send_statics[0].address, 0x100c_2ff1a0);
+        assert_eq!(reply.send_statics[0].size, 0x88);
+        assert_eq!(reply.send_statics[0].index, 0);
+        assert_eq!(
+            out.recv_data,
+            vec![0xAA; 0x88],
+            "the payload rides recv_data"
+        );
+        let cmif = &reply.raw_data[super::DOMAIN_HEADER_SIZE..];
+        assert_eq!(CmifOutHeader::parse(cmif).unwrap().result, 0);
+    }
+
+    /// Build a domain `Close` request releasing `object_id`.
+    fn domain_close(object_id: i32) -> Vec<u8> {
+        let mut raw = vec![0u8; super::DOMAIN_HEADER_SIZE];
+        raw[0] = super::domain_request::CLOSE;
+        raw[4..8].copy_from_slice(&object_id.to_le_bytes());
+        HipcMessage {
+            kind: 4,
+            raw_data: raw,
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    /// The CMIF response of a domain reply lives after the 16-byte domain out
+    /// header; return `(result, the bytes after the CMIF out-header)`.
+    fn parse_domain_reply(reply: &[u8]) -> (u32, Vec<u8>) {
+        let msg = HipcMessage::parse(reply).unwrap();
+        let cmif = &msg.raw_data[super::DOMAIN_HEADER_SIZE..];
+        (
+            CmifOutHeader::parse(cmif).unwrap().result,
+            cmif[cmif::CMIF_HEADER_SIZE..].to_vec(),
+        )
+    }
+
+    /// After `ConvertCurrentObjectToDomain`, the session is a domain whose object
+    /// id 1 is the original service: a domain `SendMessage` to id 1 reaches it.
+    #[test]
+    fn converted_domain_dispatches_to_the_original_object() {
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+        let handle = handle_for(&mut server, "echo");
+
+        // ConvertCurrentObjectToDomain (control command 0) returns object id 1.
+        let conv = HipcMessage::parse(&server.process(handle, &control_req(0)).unwrap()).unwrap();
+        assert_eq!(CmifOutHeader::parse(&conv.raw_data).unwrap().result, 0);
+        let object_id = i32::from_le_bytes(conv.raw_data[16..20].try_into().unwrap());
+        assert_eq!(object_id, 1, "the converted object takes id 1");
+
+        // A domain request to object id 1 reaches the echo service.
+        let (result, out) = parse_domain_reply(
+            &server
+                .process(handle, &domain_send(1, 1, &7u32.to_le_bytes()))
+                .unwrap(),
+        );
+        assert_eq!(result, 0);
+        assert_eq!(
+            u32::from_le_bytes(out[0..4].try_into().unwrap()),
+            107,
+            "echo(7) over the domain"
+        );
+    }
+
+    /// A domain command that vends a sub-object registers it as a new domain
+    /// object id (returned in the reply), reachable by a later domain request;
+    /// `Close` then releases it.
+    #[test]
+    fn domain_vended_object_gets_an_id_and_can_be_closed() {
+        use crate::sf::service::IpcService;
+
+        /// A leaf object: command 1 returns `0xCAFE`.
+        struct Leaf;
+        impl IpcService for Leaf {
+            fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+                assert_eq!(ctx.command_id, 1);
+                ServiceReply::ok(0xCAFEu32.to_le_bytes().to_vec())
+            }
+        }
+        /// A vendor: command 1 vends a `Leaf` sub-object.
+        struct Vendor {
+            pending: Vec<Box<dyn IpcService>>,
+        }
+        impl IpcService for Vendor {
+            fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+                self.pending.push(Box::new(Leaf));
+                ServiceReply::ok(vec![])
+            }
+            fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+                std::mem::take(&mut self.pending)
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service("vend", Box::new(Vendor { pending: vec![] }));
+        let handle = handle_for(&mut server, "vend");
+        server.process(handle, &control_req(0)).unwrap(); // convert to domain
+
+        // The vend command's out-object becomes a new domain object id.
+        let reply = server.process(handle, &domain_send(1, 1, &[])).unwrap();
+        let msg = HipcMessage::parse(&reply).unwrap();
+        let out_count = u32::from_le_bytes(msg.raw_data[0..4].try_into().unwrap());
+        assert_eq!(out_count, 1, "one out object");
+        // The out-object id follows the CMIF response (no output args here).
+        let id_off = super::DOMAIN_HEADER_SIZE + cmif::CMIF_HEADER_SIZE;
+        let leaf_id = i32::from_le_bytes(msg.raw_data[id_off..id_off + 4].try_into().unwrap());
+        assert_eq!(leaf_id, 2, "the vended object takes the next domain id");
+
+        // The vended object is reachable at its domain id.
+        let (result, out) = parse_domain_reply(
+            &server
+                .process(handle, &domain_send(leaf_id, 1, &[]))
+                .unwrap(),
+        );
+        assert_eq!(result, 0);
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0xCAFE);
+
+        // Close it, then a request to it reports the target is gone.
+        server.process(handle, &domain_close(leaf_id)).unwrap();
+        let (result, _) = parse_domain_reply(
+            &server
+                .process(handle, &domain_send(leaf_id, 1, &[]))
+                .unwrap(),
+        );
+        assert_eq!(result, super::ResultModule::SF_TARGET_NOT_FOUND);
+    }
+
+    /// A command that vends a [`ServiceEvent`] gets a real, queryable handle back
+    /// (not a placeholder): the server registers the event, hands it back as a
+    /// copy handle, and the service's host-side signal is observable through it.
+    #[test]
+    fn vended_events_become_real_queryable_handles() {
+        use crate::sf::event::ServiceEvent;
+        use crate::sf::service::IpcService;
+
+        struct EventVendor {
+            event: ServiceEvent,
+            pending: Vec<ServiceEvent>,
+        }
+        impl IpcService for EventVendor {
+            fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+                if ctx.command_id == 1 {
+                    self.pending.push(self.event.clone());
+                    ServiceReply::ok(vec![])
+                } else {
+                    ServiceReply::err(0xF601)
+                }
+            }
+            fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+                std::mem::take(&mut self.pending)
+            }
+        }
+
+        let event = ServiceEvent::new();
+        let mut server = ServerManager::new();
+        server.register_service(
+            "evt",
+            Box::new(EventVendor {
+                event: event.clone(),
+                pending: Vec::new(),
+            }),
+        );
+
+        // Open the service, then fetch the event handle (returned as a copy handle).
+        let get = req(1, &service_name("evt").to_le_bytes());
+        let svc_handle = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+        let reply = server.process(svc_handle, &req(1, &[])).unwrap();
+        let event_handle = HipcMessage::parse(&reply).unwrap().copy_handles[0];
+
+        // The handle is a real, queryable event: unsignalled, then the service
+        // signals it host-side and the query reflects it, and it can be cleared.
+        assert_eq!(server.event_is_signaled(event_handle), Some(false));
+        event.signal();
+        assert_eq!(server.event_is_signaled(event_handle), Some(true));
+        assert!(server.clear_event(event_handle));
+        assert_eq!(server.event_is_signaled(event_handle), Some(false));
+        // An unknown handle is not an event.
+        assert_eq!(server.event_is_signaled(0xDEAD), None);
+    }
+
+    /// A child sub-object: command 1 returns `0xC0DE`.
+    struct Child;
+    impl crate::sf::service::IpcService for Child {
+        fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+            if ctx.command_id == 1 {
+                ServiceReply::ok(0xC0DEu32.to_le_bytes().to_vec())
+            } else {
+                ServiceReply::err(0xF601)
+            }
+        }
+    }
+
+    /// A parent service whose command 1 creates a `Child` sub-object.
+    #[derive(Default)]
+    struct Parent {
+        pending: Vec<Box<dyn crate::sf::service::IpcService>>,
+    }
+    impl crate::sf::service::IpcService for Parent {
+        fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+            if ctx.command_id == 1 {
+                self.pending.push(Box::new(Child));
+                ServiceReply::ok(vec![])
+            } else {
+                ServiceReply::err(0xF601)
+            }
+        }
+        fn take_pending_objects(&mut self) -> Vec<Box<dyn crate::sf::service::IpcService>> {
+            std::mem::take(&mut self.pending)
+        }
+    }
+
+    #[test]
+    fn command_returns_a_sub_object_routed_by_its_own_handle() {
+        let mut server = ServerManager::new();
+        server.register_service("parent", Box::new(Parent::default()));
+
+        // Open a session to the parent.
+        let get = req(1, &service_name("parent").to_le_bytes());
+        let sm_reply = server.process(SM_HANDLE, &get).unwrap();
+        let parent_handle = HipcMessage::parse(&sm_reply).unwrap().move_handles[0];
+
+        // Parent command 1 returns a child sub-object as a move handle.
+        let reply = server.process(parent_handle, &req(1, &[])).unwrap();
+        let child_handle = HipcMessage::parse(&reply).unwrap().move_handles[0];
+        assert_ne!(child_handle, parent_handle);
+        assert!(server.has_handle(child_handle));
+
+        // Requests routed to the child handle hit the child object.
+        let child_reply = server.process(child_handle, &req(1, &[])).unwrap();
+        let msg = HipcMessage::parse(&child_reply).unwrap();
+        assert_eq!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
+        assert_eq!(
+            u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap()),
+            0xC0DE
+        );
+
+        // Closing the child handle drops it.
+        server.close_object(child_handle);
+        assert!(!server.has_handle(child_handle));
+    }
+
+    /// A sub-object carrying a value, exposed as an input object via `as_any`.
+    struct ValueObject(u32);
+    impl crate::sf::service::IpcService for ValueObject {
+        fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+            ServiceReply::ok(vec![])
+        }
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
+    }
+
+    /// A service whose command 1 creates a `ValueObject(0xBEEF)` sub-object.
+    #[derive(Default)]
+    struct ValueProvider {
+        pending: Vec<Box<dyn crate::sf::service::IpcService>>,
+    }
+    impl crate::sf::service::IpcService for ValueProvider {
+        fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+            if ctx.command_id == 1 {
+                self.pending.push(Box::new(ValueObject(0xBEEF)));
+                ServiceReply::ok(vec![])
+            } else {
+                ServiceReply::err(0xF601)
+            }
+        }
+        fn take_pending_objects(&mut self) -> Vec<Box<dyn crate::sf::service::IpcService>> {
+            std::mem::take(&mut self.pending)
+        }
+    }
+
+    /// A service whose command returns the value of its first input object.
+    struct ValueReader;
+    impl crate::sf::service::IpcService for ValueReader {
+        fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+            ServiceReply::err(0xF601) // no input object provided
+        }
+        fn dispatch_with_in_objects(
+            &mut self,
+            _ctx: &ServiceContext,
+            in_objects: &[&dyn crate::sf::service::IpcService],
+        ) -> ServiceReply {
+            let value = in_objects
+                .first()
+                .and_then(|object| object.as_any())
+                .and_then(|any| any.downcast_ref::<ValueObject>())
+                .map_or(0, |object| object.0);
+            ServiceReply::ok(value.to_le_bytes().to_vec())
+        }
+    }
+
+    fn open(server: &mut ServerManager, name: &str) -> u32 {
+        let get = req(1, &service_name(name).to_le_bytes());
+        HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0]
+    }
+
+    #[test]
+    fn input_object_is_resolved_and_read_through_the_server() {
+        let mut server = ServerManager::new();
+        server.register_service("provider", Box::new(ValueProvider::default()));
+        server.register_service("reader", Box::new(ValueReader));
+
+        // The provider creates a value sub-object (registered under its handle).
+        let provider_handle = open(&mut server, "provider");
+        let create = server.process(provider_handle, &req(1, &[])).unwrap();
+        let object_handle = HipcMessage::parse(&create).unwrap().move_handles[0];
+
+        // Call the reader, passing the value object as an input (move) handle.
+        let reader_handle = open(&mut server, "reader");
+        let call = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(0, &[]),
+            move_handles: vec![object_handle],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let reply = server.process(reader_handle, &call).unwrap();
+        let msg = HipcMessage::parse(&reply).unwrap();
+        // The reader downcast the input object and returned its value.
+        assert_eq!(
+            u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap()),
+            0xBEEF
+        );
+    }
+
+    #[test]
+    fn service_factory_isolates_per_session_state() {
+        #[derive(Default)]
+        struct CounterService(u32);
+        impl crate::sf::service::IpcService for CounterService {
+            fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+                if ctx.command_id == 0 {
+                    self.0 += 1;
+                    ServiceReply::ok(self.0.to_le_bytes().to_vec())
+                } else {
+                    ServiceReply::err(0xF601)
+                }
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service_factory("cnt", Box::new(|| Box::new(CounterService::default())));
+
+        let h1 = open(&mut server, "cnt");
+        let h2 = open(&mut server, "cnt");
+
+        let read_u32 = |srv: &mut ServerManager, h: u32| {
+            let r = srv.process(h, &req(0, &[])).unwrap();
+            let msg = HipcMessage::parse(&r).unwrap();
+            u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap())
+        };
+
+        assert_eq!(read_u32(&mut server, h1), 1);
+        assert_eq!(read_u32(&mut server, h1), 2);
+        // Second session has its own independent state starting at 1!
+        assert_eq!(read_u32(&mut server, h2), 1);
+    }
+
+    #[test]
+    fn clone_current_object_survives_closing_canonical_handle() {
+        #[derive(Default)]
+        struct CounterService(u32);
+        impl crate::sf::service::IpcService for CounterService {
+            fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+                self.0 += 1;
+                ServiceReply::ok(self.0.to_le_bytes().to_vec())
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service_factory("cnt", Box::new(|| Box::new(CounterService::default())));
+        let h1 = open(&mut server, "cnt");
+
+        // Clone h1 -> h2 sharing the SAME CounterService.
+        let clone_reply = server.process(h1, &control_req(2)).unwrap();
+        let h2 = HipcMessage::parse(&clone_reply).unwrap().move_handles[0];
+
+        let read_u32 = |srv: &mut ServerManager, h: u32| {
+            let r = srv.process(h, &req(0, &[])).unwrap();
+            let msg = HipcMessage::parse(&r).unwrap();
+            u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap())
+        };
+        assert_eq!(read_u32(&mut server, h1), 1);
+
+        // Close canonical handle h1 first!
+        let close = HipcMessage {
+            kind: 2,
+            ..HipcMessage::default()
+        }
+        .encode();
+        server.process(h1, &close).unwrap();
+        assert!(
+            server.process(h1, &req(0, &[])).is_err(),
+            "closed canonical handle rejects"
+        );
+
+        // Clone h2 MUST still be alive and observe counter == 2!
+        assert_eq!(
+            read_u32(&mut server, h2),
+            2,
+            "clone survives canonical close via refcount"
+        );
+    }
+
+    #[test]
+    fn copy_from_current_domain_and_domain_handle_preservation() {
+        struct HandleEchoService;
+        impl crate::sf::service::IpcService for HandleEchoService {
+            fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+                let copy = ctx.request.copy_handles.first().copied().unwrap_or(0);
+                let mv = ctx.request.move_handles.first().copied().unwrap_or(0);
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&copy.to_le_bytes());
+                out.extend_from_slice(&mv.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service_factory("hecho", Box::new(|| Box::new(HandleEchoService)));
+        server.register_service("provider", Box::new(ValueProvider::default()));
+
+        // 1) Convert hecho to domain and verify copy_handles/move_handles arrive intact.
+        let h = open(&mut server, "hecho");
+        let conv = server.process(h, &control_req(0)).unwrap();
+        let conv_msg = HipcMessage::parse(&conv).unwrap();
+        let obj_id = i32::from_le_bytes(conv_msg.raw_data[16..20].try_into().unwrap());
+        assert_eq!(obj_id, 1);
+
+        let inner_cmif = cmif::build_request(0, &[]);
+        let mut dom_raw = vec![0u8; 16];
+        dom_raw[0] = 1; // SendMessage
+        dom_raw[2..4].copy_from_slice(&u16::try_from(inner_cmif.len()).unwrap().to_le_bytes());
+        dom_raw[4..8].copy_from_slice(&obj_id.to_le_bytes());
+        dom_raw.extend_from_slice(&inner_cmif);
+        let dom_request = HipcMessage {
+            kind: 4,
+            raw_data: dom_raw,
+            copy_handles: vec![0xCAFE],
+            move_handles: vec![0xBABE],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let dom_reply = HipcMessage::parse(&server.process(h, &dom_request).unwrap()).unwrap();
+        let copy_got = u32::from_le_bytes(dom_reply.raw_data[32..36].try_into().unwrap());
+        let move_got = u32::from_le_bytes(dom_reply.raw_data[36..40].try_into().unwrap());
+        assert_eq!(
+            copy_got, 0xCAFE,
+            "domain SendMessage preserves copy_handles"
+        );
+        assert_eq!(
+            move_got, 0xBABE,
+            "domain SendMessage preserves move_handles"
+        );
+
+        // 2) CopyFromCurrentDomain extracts object id 2 (ValueObject) from a domain.
+        let p = open(&mut server, "provider");
+        server.process(p, &control_req(0)).unwrap();
+        let create_cmif = cmif::build_request(1, &[]);
+        let mut create_raw = vec![0u8; 16];
+        create_raw[0] = 1;
+        create_raw[2..4].copy_from_slice(&u16::try_from(create_cmif.len()).unwrap().to_le_bytes());
+        create_raw[4..8].copy_from_slice(&1i32.to_le_bytes());
+        create_raw.extend_from_slice(&create_cmif);
+        let create_reply = HipcMessage::parse(
+            &server
+                .process(
+                    p,
+                    &HipcMessage {
+                        kind: 4,
+                        raw_data: create_raw,
+                        ..HipcMessage::default()
+                    }
+                    .encode(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let out_obj_id = i32::from_le_bytes(create_reply.raw_data[32..36].try_into().unwrap());
+        assert_eq!(out_obj_id, 2);
+
+        // Control cmd 1: CopyFromCurrentDomain(object_id = 2) -> standalone session handle.
+        let copy_request = HipcMessage {
+            kind: 7,
+            raw_data: cmif::build_request(1, &out_obj_id.to_le_bytes()),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let copy_reply = HipcMessage::parse(&server.process(p, &copy_request).unwrap()).unwrap();
+        assert_eq!(
+            CmifOutHeader::parse(&copy_reply.raw_data).unwrap().result,
+            0
+        );
+        let copied_handle = copy_reply.move_handles[0];
+        assert!(
+            server.has_handle(copied_handle),
+            "CopyFromCurrentDomain yields a live handle"
+        );
+    }
+}

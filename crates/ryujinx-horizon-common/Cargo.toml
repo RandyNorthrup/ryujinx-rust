@@ -1,0 +1,13 @@
+[package]
+name = "ryujinx-horizon-common"
+description = "Common kernel structures and constants for Ryujinx Horizon OS emulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

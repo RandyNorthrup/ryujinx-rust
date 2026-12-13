@@ -1,0 +1,16 @@
+[package]
+name = "ryujinx-shader-tools"
+description = "CLI tool for offline shader compilation and inspection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-graphics-shader = { workspace = true }
+spv-generator = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

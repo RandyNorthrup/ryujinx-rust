@@ -1,0 +1,1341 @@
+//! GPU emulation context.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.GpuContext`.
+//!
+//! This is the central hub of the GPU emulation subsystem. It holds the host
+//! renderer, synchronization manager, FIFO device, presentation window, and
+//! per-process physical memory registry.
+
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::thread::{self, ThreadId};
+
+use parking_lot::{Mutex, RwLock};
+use ryujinx_common::configuration::DirtyHacks;
+use ryujinx_common::performance_counter::PerformanceCounter;
+use ryujinx_graphics_gal::types::{Capabilities, ImageCrop};
+use ryujinx_graphics_gal::{Renderer, Window as GalWindow};
+
+use crate::graphics_config::GraphicsConfig;
+use crate::image::TextureSearchFlags;
+use crate::image::texture_cache::TextureCache;
+use crate::memory::support_buffer_updater::SupportBufferUpdater;
+use crate::memory::{BufferCache, BufferMigration, CpuMemoryBackend, PhysicalMemory};
+use crate::shader::ShaderCache;
+use crate::synchronization::{HostSyncFlags, SyncActionHandler, SynchronizationManager};
+use crate::window::Window as PresentationWindow;
+
+/// Per-process GPU resource caches shared across every channel bound to the
+/// same guest [`PhysicalMemory`] (mirrors C# `PhysicalMemory.BufferCache` /
+/// `TextureCache` / `ShaderCache`).
+pub struct ProcessGpuCaches<R: Renderer + 'static> {
+    /// Shared buffer cache for this process.
+    pub buffer_cache: Arc<Mutex<BufferCache>>,
+    /// Shared texture cache for this process.
+    pub texture_cache: Arc<Mutex<TextureCache<R>>>,
+    /// Shared shader cache for this process.
+    pub shader_cache: Arc<Mutex<ShaderCache<R>>>,
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Numerator of the nanosecond-to-Maxwell-tick fraction (614400000 Hz).
+const NS_TO_TICKS_NUMERATOR: u64 = 384;
+
+/// Denominator of the nanosecond-to-Maxwell-tick fraction.
+const NS_TO_TICKS_DENOMINATOR: u64 = 625;
+
+// ---------------------------------------------------------------------------
+// GpuContext
+// ---------------------------------------------------------------------------
+
+/// GPU emulation context.
+///
+/// Generic over the host renderer `R`, which provides buffer/texture/shader
+/// creation and the presentation window.
+pub struct GpuContext<R: Renderer> {
+    // -- Host renderer --
+    /// Host renderer backend. `Arc`-held so the one live backend instance can
+    /// be shared with owners that need their own reference (the shader cache);
+    /// with a real backend (one `VkDevice`) a second instance would be wrong.
+    renderer: Arc<R>,
+
+    // -- Synchronization --
+    /// GPU synchronization manager (syncpoints).
+    ///
+    /// Held behind an [`Arc`] so the HLE layer can observe the *same* counters
+    /// (C# shares the one `GpuContext.Synchronization` object reference with
+    /// `Ryujinx.HLE`'s nvdrv services); see
+    /// [`synchronization_arc`](Self::synchronization_arc).
+    synchronization: Arc<SynchronizationManager>,
+    /// Internal sequence number -- forces resource data updates.
+    sequence_number: AtomicI32,
+    /// Internal sync number -- denotes points where host sync can be requested.
+    sync_number: AtomicU64,
+    /// Actions to run when a CPU waiting syncpoint or barrier triggers.
+    sync_actions: Mutex<Vec<Box<dyn SyncActionHandler + Send>>>,
+    /// Actions to run only when a syncpoint is incremented.
+    syncpoint_actions: Mutex<Vec<Box<dyn SyncActionHandler + Send>>>,
+    /// Whether a sync is pending.
+    pending_sync: AtomicBool,
+
+    // -- Deferred actions --
+    /// Queue of actions to run on the render thread.
+    deferred_actions: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+
+    // -- Physical memory registry --
+    /// Per-process physical memory instances, keyed by PID.
+    physical_memory_registry: RwLock<HashMap<u64, Arc<PhysicalMemory>>>,
+
+    // -- Timing --
+    /// First GPU timestamp (subtracted for guest-relative time).
+    first_timestamp: u64,
+    /// Monotonically increasing modification sequence.
+    modified_sequence: AtomicI64,
+    /// Graphics configuration.
+    config: GraphicsConfig,
+
+    // -- Thread tracking --
+    /// Thread ID of the GPU thread. Set by [`set_gpu_thread`](Self::set_gpu_thread).
+    gpu_thread: Mutex<Option<ThreadId>>,
+
+    // -- Host capabilities (lazily set) --
+    /// Host hardware capabilities, populated by [`set_gpu_thread`](Self::set_gpu_thread).
+    capabilities: Mutex<Option<Capabilities>>,
+
+    // -- Dirty hacks --
+    /// Enabled dirty hacks for the current title.
+    dirty_hacks: DirtyHacks,
+
+    // -- Buffer migrations --
+    /// Pending buffer migrations waiting for sync completion.
+    buffer_migrations: Mutex<Vec<Arc<BufferMigration>>>,
+
+    // -- Shared support buffer & per-process GPU caches --
+    /// Support buffer UBO updater shared by all channels (C# `GpuContext.SupportBufferUpdater`).
+    support_buffer_updater: Mutex<SupportBufferUpdater>,
+    /// Per-`PhysicalMemory` shared [`TextureCache`], keyed by
+    /// `Arc::as_ptr(&physical_memory) as usize`. Shared by both
+    /// [`ChannelProcessorContext`](crate::engine::channel_context::ChannelProcessorContext)
+    /// and [`present`](Self::present).
+    texture_caches: Mutex<HashMap<usize, Arc<Mutex<TextureCache<R>>>>>,
+    /// Per-`PhysicalMemory` shared GPU caches (`ProcessGpuCaches<R>`), keyed by
+    /// `Arc::as_ptr(&physical_memory) as usize`.
+    process_caches: Mutex<HashMap<usize, Arc<dyn Any + Send + Sync>>>,
+
+    // -- Presentation window --
+    /// Lock-free display presentation queue (C# `GpuContext.Window`).
+    window: PresentationWindow,
+}
+
+impl<R: Renderer> GpuContext<R> {
+    /// Creates a new GPU emulation context.
+    pub fn new(renderer: R, config: GraphicsConfig, dirty_hacks: DirtyHacks) -> Self {
+        let first_timestamp =
+            convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds());
+
+        Self {
+            renderer: Arc::new(renderer),
+            synchronization: Arc::new(SynchronizationManager::new()),
+            sequence_number: AtomicI32::new(0),
+            sync_number: AtomicU64::new(0),
+            sync_actions: Mutex::new(Vec::new()),
+            syncpoint_actions: Mutex::new(Vec::new()),
+            pending_sync: AtomicBool::new(false),
+            deferred_actions: Mutex::new(VecDeque::new()),
+            physical_memory_registry: RwLock::new(HashMap::new()),
+            first_timestamp,
+            modified_sequence: AtomicI64::new(0),
+            config,
+            gpu_thread: Mutex::new(None),
+            capabilities: Mutex::new(None),
+            dirty_hacks,
+            buffer_migrations: Mutex::new(Vec::new()),
+            support_buffer_updater: Mutex::new(SupportBufferUpdater::new()),
+            texture_caches: Mutex::new(HashMap::new()),
+            process_caches: Mutex::new(HashMap::new()),
+            window: PresentationWindow::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Accessors
+    // -----------------------------------------------------------------------
+
+    /// Returns a reference to the GPU presentation window (C# `GpuContext.Window`).
+    #[must_use]
+    pub const fn window(&self) -> &PresentationWindow {
+        &self.window
+    }
+
+    /// Returns a reference to the host renderer.
+    pub fn renderer(&self) -> &R {
+        &self.renderer
+    }
+
+    /// Returns a shared handle to the one live renderer instance (for owners
+    /// that hold their own reference, e.g. the shader cache -- C# shares the
+    /// single `IRenderer` object reference everywhere).
+    pub fn renderer_arc(&self) -> Arc<R> {
+        Arc::clone(&self.renderer)
+    }
+
+    /// Returns a reference to the synchronization manager.
+    pub fn synchronization(&self) -> &SynchronizationManager {
+        &self.synchronization
+    }
+
+    /// Returns a shared handle to the synchronization manager.
+    ///
+    /// Mirrors C# `GpuContext.Synchronization` being one object reference
+    /// shared by everything that observes syncpoints: the HLE nvdrv services
+    /// (`GpuBackedSyncpoints` in `ryujinx-hle`) clone this `Arc` so guest
+    /// syncpoint reads/waits see exactly the counters the GPU engines advance.
+    #[must_use]
+    pub fn synchronization_arc(&self) -> Arc<SynchronizationManager> {
+        Arc::clone(&self.synchronization)
+    }
+
+    /// Returns the current sequence number.
+    pub fn sequence_number(&self) -> i32 {
+        self.sequence_number.load(Ordering::Acquire)
+    }
+
+    /// Returns the current sync number.
+    pub fn sync_number(&self) -> u64 {
+        self.sync_number.load(Ordering::Acquire)
+    }
+
+    /// Returns a reference to the graphics configuration.
+    pub const fn config(&self) -> &GraphicsConfig {
+        &self.config
+    }
+
+    /// Returns a reference to the dirty hacks.
+    pub const fn dirty_hacks(&self) -> &DirtyHacks {
+        &self.dirty_hacks
+    }
+
+    /// Returns the host hardware capabilities.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`set_gpu_thread`](Self::set_gpu_thread) has not been called.
+    pub fn capabilities(&self) -> Capabilities {
+        self.capabilities
+            .lock()
+            .as_ref()
+            .expect("capabilities not yet initialized -- call set_gpu_thread first")
+            .clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // Memory management
+    // -----------------------------------------------------------------------
+
+    /// Creates a new GPU memory manager for the given process.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pid` is not registered.
+    pub fn create_memory_manager(
+        &self,
+        pid: u64,
+        cpu_memory_size: u64,
+    ) -> crate::memory::MemoryManager {
+        let registry = self.physical_memory_registry.read();
+        let physical = registry
+            .get(&pid)
+            .unwrap_or_else(|| panic!("PID {pid} is not registered"));
+        // The process's `PhysicalMemory` is shared (Arc): the registry keeps one
+        // reference and the MemoryManager takes another, mirroring how C#
+        // `MemoryManager` and the GPU context share the same `PhysicalMemory`.
+        // The texture/buffer caches (which in C# live on `PhysicalMemory`) are
+        // attached separately once a process begins submitting GPU work.
+        let _ = cpu_memory_size;
+        crate::memory::MemoryManager::new(Box::new(Arc::clone(physical)))
+    }
+
+    /// Registers a process's CPU memory for GPU access.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pid` is already registered.
+    pub fn register_process(&self, pid: u64, cpu_memory: Box<dyn CpuMemoryBackend>) {
+        let physical_memory = Arc::new(PhysicalMemory::new(cpu_memory));
+        let mut registry = self.physical_memory_registry.write();
+        assert!(
+            !registry.contains_key(&pid),
+            "PID {pid} was already registered"
+        );
+        registry.insert(pid, physical_memory);
+    }
+
+    /// Returns the registered [`PhysicalMemory`] for the given process, if any.
+    ///
+    /// The channel host resources (`BufferCache`/`TextureCache`, C#
+    /// `PhysicalMemory.BufferCache` and the texture cache reached through
+    /// `PhysicalMemory`) are constructed over this shared instance; see
+    /// [`crate::engine::channel_context::ChannelProcessorContext`].
+    #[must_use]
+    pub fn physical_memory(&self, pid: u64) -> Option<Arc<PhysicalMemory>> {
+        self.physical_memory_registry.read().get(&pid).cloned()
+    }
+
+    /// Returns the shared [`SupportBufferUpdater`] (C# `GpuContext.SupportBufferUpdater`).
+    #[must_use]
+    pub const fn support_buffer_updater(&self) -> &Mutex<SupportBufferUpdater> {
+        &self.support_buffer_updater
+    }
+
+    /// Disposes context-owned GPU resources (mirrors C# `GpuContext.Dispose`).
+    pub fn dispose(&self) {
+        self.support_buffer_updater.lock().dispose(&*self.renderer);
+        self.process_caches.lock().clear();
+        self.texture_caches.lock().clear();
+    }
+
+    /// Returns (creating on first use) the shared [`TextureCache`] for
+    /// `physical_memory`.
+    ///
+    /// Shared between every GPU channel and [`present`](Self::present) so a
+    /// framebuffer rendered by the 3D/2D/DMA engines is presented directly from
+    /// its live host texture without a CPU round-trip, and software-rendered
+    /// framebuffers still upload cleanly on first present.
+    #[must_use]
+    pub fn get_or_create_texture_cache(
+        self: &Arc<Self>,
+        physical_memory: &Arc<PhysicalMemory>,
+    ) -> Arc<Mutex<TextureCache<R>>> {
+        let key = Arc::as_ptr(physical_memory) as usize;
+        let mut map = self.texture_caches.lock();
+        if let Some(existing) = map.get(&key) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(Mutex::new(TextureCache::new(
+            Arc::clone(self),
+            Arc::clone(physical_memory),
+        )));
+        map.insert(key, Arc::clone(&created));
+        created
+    }
+
+    /// Presents the next queued frame on [`window`](Self::window) to the host
+    /// renderer's window surface.
+    ///
+    /// Mirrors C# `Ryujinx.Graphics.Gpu.Window.Present(Action)`:
+    /// 1. Advances the GPU sequence number.
+    /// 2. Dequeues the next [`PresentationTexture`](crate::window::PresentationTexture).
+    /// 3. Invokes `acquire_callback`.
+    /// 4. Looks up (or creates and synchronizes) the matching host texture in
+    ///    the owning process's [`TextureCache`], scales and clamps the crop
+    ///    rectangle, and submits it to `self.renderer().window().present(...)`.
+    /// 5. Always invokes `release_callback` so the guest's `BufferQueue` slot is
+    ///    never leaked.
+    ///
+    /// Returns `true` if a frame was dequeued and presented.
+    pub fn present(self: &Arc<Self>, swap_buffers_callback: Box<dyn FnOnce() + Send>) -> bool
+    where
+        R: 'static,
+    {
+        self.advance_sequence();
+
+        let Some(pt) = self.window.dequeue_frame() else {
+            return false;
+        };
+
+        (pt.acquire_callback)(&*pt.user_obj);
+
+        let mut presented = false;
+        if let Some(physical_memory) = self.physical_memory(pt.pid) {
+            // Drain any finished shader compilations to the background disk cache writer.
+            let key = Arc::as_ptr(&physical_memory) as usize;
+            let shader_cache = {
+                let map = self.process_caches.lock();
+                map.get(&key)
+                    .and_then(|c| Arc::clone(c).downcast::<ProcessGpuCaches<R>>().ok())
+                    .map(|c| Arc::clone(&c.shader_cache))
+            };
+            if let Some(sc) = shader_cache {
+                sc.lock().process_shader_cache_queue();
+            }
+            let texture_cache = self.get_or_create_texture_cache(&physical_memory);
+            let addr = pt.range.base_address();
+            let trace = std::env::var_os("RYUJINX_GPU_TRACE").is_some();
+            let before_count = if trace {
+                texture_cache.lock().indexed_count()
+            } else {
+                0
+            };
+            let texture = texture_cache.lock().find_or_create_texture(
+                addr,
+                pt.info,
+                TextureSearchFlags::WITH_UPSCALE,
+                Some(pt.range.clone()),
+                0,
+            );
+            if trace {
+                let after_count = texture_cache.lock().indexed_count();
+                eprintln!(
+                    "[gpu-present] addr={addr:#x} size={}x{} fmt={:?} linear={} gob_y={} cache_cnt={before_count}->{after_count} has_data={}",
+                    pt.info.width,
+                    pt.info.height,
+                    pt.info.format_info.format,
+                    pt.info.is_linear,
+                    pt.info.gob_blocks_in_y,
+                    texture.as_ref().is_some_and(|t| t.has_data()),
+                );
+            }
+
+            if let Some(texture) = texture {
+                texture.synchronize_memory();
+
+                let scale = texture.scale_factor();
+                let mut crop = ImageCrop {
+                    left: (pt.crop.left as f32 * scale) as i32,
+                    right: (pt.crop.right as f32 * scale).ceil() as i32,
+                    top: (pt.crop.top as f32 * scale) as i32,
+                    bottom: (pt.crop.bottom as f32 * scale).ceil() as i32,
+                    flip_x: pt.crop.flip_x,
+                    flip_y: pt.crop.flip_y,
+                    is_stretched: pt.crop.is_stretched,
+                    aspect_ratio_x: pt.crop.aspect_ratio_x,
+                    aspect_ratio_y: pt.crop.aspect_ratio_y,
+                };
+
+                let tex_info = texture.info();
+                if tex_info.width > pt.info.width || tex_info.height > pt.info.height {
+                    if crop.top == 0 && crop.bottom == 0 {
+                        crop.bottom = tex_info.height.min(pt.info.height);
+                    }
+                    if crop.left == 0 && crop.right == 0 {
+                        crop.right = tex_info.width.min(pt.info.width);
+                    }
+                }
+
+                if let Some(host_tex) = texture.host_texture_guard() {
+                    self.renderer
+                        .window()
+                        .present(&host_tex, crop, swap_buffers_callback);
+                    presented = true;
+                } else {
+                    swap_buffers_callback();
+                }
+            } else {
+                swap_buffers_callback();
+            }
+        } else {
+            swap_buffers_callback();
+        }
+
+        (pt.release_callback)(&*pt.user_obj);
+        presented
+    }
+
+    /// Returns (creating on first use) the shared per-process GPU caches for
+    /// `physical_memory`, ensuring every channel belonging to the same guest
+    /// process shares one [`BufferCache`], [`TextureCache`], and [`ShaderCache`].
+    #[must_use]
+    pub fn get_or_create_process_caches(
+        &self,
+        physical_memory: &Arc<PhysicalMemory>,
+        create: impl FnOnce() -> ProcessGpuCaches<R>,
+    ) -> Arc<ProcessGpuCaches<R>>
+    where
+        R: 'static,
+    {
+        let key = Arc::as_ptr(physical_memory) as usize;
+        let mut map = self.process_caches.lock();
+        if let Some(existing) = map.get(&key) {
+            if let Ok(typed) = Arc::clone(existing).downcast::<ProcessGpuCaches<R>>() {
+                return typed;
+            }
+        }
+        let created = Arc::new(create());
+        map.insert(key, Arc::clone(&created) as Arc<dyn Any + Send + Sync>);
+        created
+    }
+
+    /// Unregisters a process, freeing its physical memory and cached GPU resources.
+    pub fn unregister_process(&self, pid: u64) {
+        let removed = {
+            let mut registry = self.physical_memory_registry.write();
+            registry.remove(&pid)
+        };
+        if let Some(phys) = removed {
+            let key = Arc::as_ptr(&phys) as usize;
+            self.process_caches.lock().remove(&key);
+            self.texture_caches.lock().remove(&key);
+        }
+    }
+
+    /// Returns `true` if the given process ID is registered.
+    pub fn is_process_registered(&self, pid: u64) -> bool {
+        self.physical_memory_registry.read().contains_key(&pid)
+    }
+
+    // -----------------------------------------------------------------------
+    // Sequence / timing
+    // -----------------------------------------------------------------------
+
+    /// Advances the internal sequence number, forcing resource data updates.
+    pub fn advance_sequence(&self) {
+        self.sequence_number.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Gets and increments the modification sequence number.
+    pub fn get_modified_sequence(&self) -> i64 {
+        self.modified_sequence.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Gets the current GPU timestamp in Maxwell ticks.
+    ///
+    /// Guest timestamp starts at 0 rather than using the host epoch.
+    pub fn get_timestamp(&self) -> u64 {
+        let mut ticks = convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds())
+            - self.first_timestamp;
+
+        if self.config.fast_gpu_time {
+            ticks /= 256;
+        }
+
+        ticks
+    }
+
+    // -----------------------------------------------------------------------
+    // Sync actions
+    // -----------------------------------------------------------------------
+
+    /// Registers a sync action to run the next time a syncpoint or barrier fires.
+    ///
+    /// If `syncpoint_only` is true, the action only runs on syncpoint increments.
+    pub fn register_sync_action(
+        &self,
+        action: Box<dyn SyncActionHandler + Send>,
+        syncpoint_only: bool,
+    ) {
+        if syncpoint_only {
+            self.syncpoint_actions.lock().push(action);
+        } else {
+            self.sync_actions.lock().push(action);
+            self.pending_sync.store(true, Ordering::Release);
+        }
+    }
+
+    /// Registers a buffer migration for cleanup when its sync completes.
+    pub fn register_buffer_migration(&self, migration: Arc<BufferMigration>) {
+        self.buffer_migrations.lock().push(migration);
+    }
+
+    /// Creates a host sync object if there are pending sync actions.
+    ///
+    /// Runs pre-actions, creates a sync in the renderer, increments the sync
+    /// number, then runs post-actions.
+    pub fn create_host_sync_if_needed(&self, flags: HostSyncFlags) {
+        let syncpoint = flags.contains(HostSyncFlags::SYNCPOINT);
+        let strict = flags.contains(HostSyncFlags::STRICT);
+        let force = flags.contains(HostSyncFlags::FORCE);
+
+        // Clean up completed buffer migrations.
+        {
+            let mut migrations = self.buffer_migrations.lock();
+            if !migrations.is_empty() {
+                let current_sync = self.renderer.get_current_sync();
+                migrations.retain(|m| {
+                    let diff = current_sync as i64 - m.sync_number as i64;
+                    if diff >= 0 {
+                        m.dispose();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+
+        let pending = self.pending_sync.load(Ordering::Acquire);
+        let has_syncpoint_actions = !self.syncpoint_actions.lock().is_empty();
+
+        if force || pending || (syncpoint && has_syncpoint_actions) {
+            // Run pre-actions on sync_actions.
+            {
+                let mut actions = self.sync_actions.lock();
+                actions.retain_mut(|action| !action.sync_pre_action(syncpoint));
+            }
+            // Run pre-actions on syncpoint_actions.
+            {
+                let mut actions = self.syncpoint_actions.lock();
+                for action in actions.iter_mut() {
+                    action.sync_pre_action(syncpoint);
+                }
+            }
+
+            let current_sync = self.sync_number.load(Ordering::Acquire);
+            self.renderer.create_sync(current_sync, strict);
+            self.sync_number.fetch_add(1, Ordering::AcqRel);
+
+            // Run post-actions on sync_actions.
+            {
+                let mut actions = self.sync_actions.lock();
+                actions.retain_mut(|action| !action.sync_action(syncpoint));
+            }
+            // Run post-actions on syncpoint_actions.
+            {
+                let mut actions = self.syncpoint_actions.lock();
+                actions.retain_mut(|action| !action.sync_action(syncpoint));
+            }
+        }
+
+        self.pending_sync.store(false, Ordering::Release);
+    }
+
+    // -----------------------------------------------------------------------
+    // Deferred actions
+    // -----------------------------------------------------------------------
+
+    /// Enqueues an action to run on the render thread.
+    pub fn enqueue_deferred_action(&self, action: Box<dyn FnOnce() + Send>) {
+        self.deferred_actions.lock().push_back(action);
+    }
+
+    /// Runs all pending deferred actions.
+    ///
+    /// This must be called from the render thread.
+    pub fn run_deferred_actions(&self) {
+        let mut queue = self.deferred_actions.lock();
+        while let Some(action) = queue.pop_front() {
+            action();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Thread management
+    // -----------------------------------------------------------------------
+
+    /// Sets the current thread as the GPU thread and populates host capabilities.
+    pub fn set_gpu_thread(&self) {
+        *self.gpu_thread.lock() = Some(thread::current().id());
+        *self.capabilities.lock() = Some(self.renderer.get_capabilities());
+    }
+
+    /// Returns `true` if the current thread is the GPU thread.
+    pub fn is_gpu_thread(&self) -> bool {
+        self.gpu_thread
+            .lock()
+            .is_some_and(|id| id == thread::current().id())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free functions
+// ---------------------------------------------------------------------------
+
+/// Converts nanoseconds to Maxwell GPU ticks (614400000 Hz).
+const fn convert_nanoseconds_to_ticks(nanoseconds: u64) -> u64 {
+    let divided = nanoseconds / NS_TO_TICKS_DENOMINATOR;
+    let rounded = divided * NS_TO_TICKS_DENOMINATOR;
+    let error_bias = (nanoseconds - rounded) * NS_TO_TICKS_NUMERATOR / NS_TO_TICKS_DENOMINATOR;
+    divided * NS_TO_TICKS_NUMERATOR + error_bias
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ryujinx_graphics_gal::enums::*;
+    use ryujinx_graphics_gal::traits::*;
+    use ryujinx_graphics_gal::types::*;
+
+    // -- Minimal mock renderer --
+
+    pub struct MockRenderer {
+        syncs_created: Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl MockRenderer {
+        fn new() -> Self {
+            Self {
+                syncs_created: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    // Dummy associated types for mock renderer.
+    pub struct MockPipeline;
+    pub struct MockWindow;
+    /// Mock texture with interior-mutable backing storage, so `set_data` /
+    /// `get_data` round-trip data exactly like a real host texture. The texture
+    /// upload (`synchronize_full`) and flush (`flush_texture_data_to_guest`)
+    /// paths use this to validate the full guest -> host -> guest round-trip.
+    #[derive(Clone, Default)]
+    pub struct MockTexture {
+        data: Arc<Mutex<Vec<u8>>>,
+    }
+    pub struct MockProgram;
+    pub struct MockSampler;
+    pub struct MockCounterEvent;
+    pub struct MockImageArray;
+    pub struct MockTextureArray;
+
+    // -- Pipeline --
+
+    impl Pipeline for MockPipeline {
+        type Texture = MockTexture;
+        type Sampler = MockSampler;
+        type Program = MockProgram;
+        type CounterEvent = MockCounterEvent;
+        type ImageArray = MockImageArray;
+        type TextureArray = MockTextureArray;
+
+        fn barrier(&self) {}
+        fn begin_transform_feedback(&self, _topology: PrimitiveTopology) {}
+        fn clear_buffer(&self, _dest: BufferHandle, _offset: i32, _size: i32, _value: u32) {}
+        fn clear_render_target_color(
+            &self,
+            _index: i32,
+            _layer: i32,
+            _layer_count: i32,
+            _component_mask: u32,
+            _color: ColorF,
+        ) {
+        }
+        fn clear_render_target_depth_stencil(
+            &self,
+            _layer: i32,
+            _layer_count: i32,
+            _depth_value: f32,
+            _depth_mask: bool,
+            _stencil_value: i32,
+            _stencil_mask: i32,
+        ) {
+        }
+        fn command_buffer_barrier(&self) {}
+        fn copy_buffer(
+            &self,
+            _src: BufferHandle,
+            _dst: BufferHandle,
+            _src_offset: i32,
+            _dst_offset: i32,
+            _size: i32,
+        ) {
+        }
+        fn dispatch_compute(&self, _groups_x: i32, _groups_y: i32, _groups_z: i32) {}
+        fn draw(
+            &self,
+            _vertex_count: i32,
+            _instance_count: i32,
+            _first_vertex: i32,
+            _first_instance: i32,
+        ) {
+        }
+        fn draw_indexed(
+            &self,
+            _index_count: i32,
+            _instance_count: i32,
+            _first_index: i32,
+            _first_vertex: i32,
+            _first_instance: i32,
+        ) {
+        }
+        fn draw_indexed_indirect(&self, _indirect_buffer: BufferRange) {}
+        fn draw_indexed_indirect_count(
+            &self,
+            _indirect_buffer: BufferRange,
+            _parameter_buffer: BufferRange,
+            _max_draw_count: i32,
+            _stride: i32,
+        ) {
+        }
+        fn draw_indirect(&self, _indirect_buffer: BufferRange) {}
+        fn draw_indirect_count(
+            &self,
+            _indirect_buffer: BufferRange,
+            _parameter_buffer: BufferRange,
+            _max_draw_count: i32,
+            _stride: i32,
+        ) {
+        }
+        fn draw_texture(
+            &self,
+            _texture: &Self::Texture,
+            _sampler: &Self::Sampler,
+            _src_region: Extents2DF,
+            _dst_region: Extents2DF,
+        ) {
+        }
+        fn end_transform_feedback(&self) {}
+        fn set_alpha_test(&self, _enable: bool, _reference: f32, _op: CompareOp) {}
+        fn set_blend_state_advanced(&self, _blend: AdvancedBlendDescriptor) {}
+        fn set_blend_state(&self, _index: i32, _blend: BlendDescriptor) {}
+        fn set_depth_bias(
+            &self,
+            _enables: PolygonModeMask,
+            _factor: f32,
+            _units: f32,
+            _clamp: f32,
+        ) {
+        }
+        fn set_depth_clamp(&self, _clamp: bool) {}
+        fn set_depth_mode(&self, _mode: DepthMode) {}
+        fn set_depth_test(&self, _depth_test: DepthTestDescriptor) {}
+        fn set_face_culling(&self, _enable: bool, _face: Face) {}
+        fn set_front_face(&self, _front_face: FrontFace) {}
+        fn set_index_buffer(&self, _buffer: BufferRange, _index_type: IndexType) {}
+        fn set_image(&self, _stage: ShaderStage, _binding: i32, _texture: &Self::Texture) {}
+        fn set_image_array(&self, _stage: ShaderStage, _binding: i32, _array: &Self::ImageArray) {}
+        fn set_image_array_separate(
+            &self,
+            _stage: ShaderStage,
+            _set_index: i32,
+            _array: &Self::ImageArray,
+        ) {
+        }
+        fn set_line_parameters(&self, _width: f32, _smooth: bool) {}
+        fn set_logic_op_state(&self, _enable: bool, _op: LogicalOp) {}
+        fn set_multisample_state(&self, _multisample: MultisampleDescriptor) {}
+        fn set_patch_parameters(&self, _vertices: i32, _outer_level: &[f32], _inner_level: &[f32]) {
+        }
+        fn set_point_parameters(
+            &self,
+            _size: f32,
+            _is_program_point_size: bool,
+            _enable_point_sprite: bool,
+            _origin: Origin,
+        ) {
+        }
+        fn set_polygon_mode(&self, _front_mode: PolygonMode, _back_mode: PolygonMode) {}
+        fn set_primitive_restart(&self, _enable: bool, _index: i32) {}
+        fn set_primitive_topology(&self, _topology: PrimitiveTopology) {}
+        fn set_program(&self, _program: &Self::Program) {}
+        fn set_rasterizer_discard(&self, _discard: bool) {}
+        fn set_render_target_color_masks(&self, _component_mask: &[u32]) {}
+        fn set_render_targets(
+            &self,
+            _colors: &[&Self::Texture],
+            _depth_stencil: Option<&Self::Texture>,
+        ) {
+        }
+        fn set_scissors(&self, _regions: &[Rectangle<i32>]) {}
+        fn set_stencil_test(&self, _stencil_test: StencilTestDescriptor) {}
+        fn set_storage_buffers(&self, _buffers: &[BufferAssignment]) {}
+        fn set_texture_and_sampler(
+            &self,
+            _stage: ShaderStage,
+            _binding: i32,
+            _texture: &Self::Texture,
+            _sampler: &Self::Sampler,
+        ) {
+        }
+        fn set_texture_array(
+            &self,
+            _stage: ShaderStage,
+            _binding: i32,
+            _array: &Self::TextureArray,
+        ) {
+        }
+        fn set_texture_array_separate(
+            &self,
+            _stage: ShaderStage,
+            _set_index: i32,
+            _array: &Self::TextureArray,
+        ) {
+        }
+        fn set_transform_feedback_buffers(&self, _buffers: &[BufferRange]) {}
+        fn set_uniform_buffers(&self, _buffers: &[BufferAssignment]) {}
+        fn set_user_clip_distance(&self, _index: i32, _enable_clip: bool) {}
+        fn set_vertex_attribs(&self, _vertex_attribs: &[VertexAttribDescriptor]) {}
+        fn set_vertex_buffers(&self, _vertex_buffers: &[VertexBufferDescriptor]) {}
+        fn set_viewports(&self, _viewports: &[Viewport]) {}
+        fn texture_barrier(&self) {}
+        fn texture_barrier_tiled(&self) {}
+        fn try_host_conditional_rendering_value(
+            &self,
+            _value: &Self::CounterEvent,
+            _compare: u64,
+            _is_equal: bool,
+        ) -> bool {
+            false
+        }
+        fn try_host_conditional_rendering_event(
+            &self,
+            _value: &Self::CounterEvent,
+            _compare: &Self::CounterEvent,
+            _is_equal: bool,
+        ) -> bool {
+            false
+        }
+        fn end_host_conditional_rendering(&self) {}
+    }
+
+    // -- Window --
+
+    impl Window for MockWindow {
+        type Texture = MockTexture;
+
+        fn present(
+            &self,
+            _texture: &Self::Texture,
+            _crop: ImageCrop,
+            _swap_buffers: Box<dyn FnOnce() + Send>,
+        ) {
+        }
+        fn set_size(&self, _width: i32, _height: i32) {}
+        fn change_vsync_mode(&self, _mode: VSyncMode) {}
+        fn set_anti_aliasing(&self, _anti_aliasing: AntiAliasing) {}
+        fn set_scaling_filter(&self, _filter_type: ScalingFilter) {}
+        fn set_scaling_filter_level(&self, _level: f32) {}
+        fn set_color_space_passthrough(&self, _enabled: bool) {}
+    }
+
+    // -- Texture --
+
+    impl Texture for MockTexture {
+        fn width(&self) -> i32 {
+            1
+        }
+        fn height(&self) -> i32 {
+            1
+        }
+        fn copy_to(&self, _dest: &Self, _first_layer: i32, _first_level: i32) {}
+        fn copy_to_layer(
+            &self,
+            _dest: &Self,
+            _src_layer: i32,
+            _dst_layer: i32,
+            _src_level: i32,
+            _dst_level: i32,
+        ) {
+        }
+        fn copy_to_region(
+            &self,
+            _dest: &Self,
+            _src_region: Extents2D,
+            _dst_region: Extents2D,
+            _linear_filter: bool,
+        ) {
+        }
+        fn copy_to_buffer(&self, _range: BufferRange, _layer: i32, _level: i32, _stride: i32) {}
+        fn create_view(
+            &self,
+            _info: TextureCreateInfo,
+            _first_layer: i32,
+            _first_level: i32,
+        ) -> Self {
+            Self::default()
+        }
+        fn get_data(&self) -> Vec<u8> {
+            self.data.lock().clone()
+        }
+        fn get_data_layer_level(&self, _layer: i32, _level: i32) -> Vec<u8> {
+            self.data.lock().clone()
+        }
+        fn set_data(&self, data: Vec<u8>) {
+            *self.data.lock() = data;
+        }
+        fn set_data_layer_level(&self, _data: Vec<u8>, _layer: i32, _level: i32) {}
+        fn set_data_region(
+            &self,
+            _data: Vec<u8>,
+            _layer: i32,
+            _level: i32,
+            _region: Rectangle<i32>,
+        ) {
+        }
+        fn set_storage(&self, _buffer: BufferRange) {}
+        fn release(&self) {}
+    }
+
+    // -- Program --
+
+    impl Program for MockProgram {
+        fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
+            ProgramLinkStatus::Success
+        }
+        fn get_binary(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    // -- Sampler --
+
+    impl Sampler for MockSampler {}
+
+    // -- CounterEvent --
+
+    impl CounterEvent for MockCounterEvent {
+        fn invalid(&self) -> bool {
+            false
+        }
+        fn set_invalid(&self, _value: bool) {}
+        fn reserve_for_host_access(&self) -> bool {
+            true
+        }
+        fn flush(&self) {}
+        fn poll_result(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    // -- ImageArray --
+
+    impl ImageArray for MockImageArray {
+        type Texture = MockTexture;
+        fn set_images(&self, _index: i32, _images: &[&Self::Texture]) {}
+    }
+
+    // -- TextureArray --
+
+    impl TextureArray for MockTextureArray {
+        type Texture = MockTexture;
+        type Sampler = MockSampler;
+        fn set_samplers(&self, _index: i32, _samplers: &[&Self::Sampler]) {}
+        fn set_textures(&self, _index: i32, _textures: &[&Self::Texture]) {}
+    }
+
+    // -- Renderer --
+
+    impl BackendRenderer for MockRenderer {
+        type Pipeline = MockPipeline;
+        type Window = MockWindow;
+        type Texture = MockTexture;
+        type Program = MockProgram;
+        type Sampler = MockSampler;
+        type CounterEvent = MockCounterEvent;
+        type ImageArray = MockImageArray;
+        type TextureArray = MockTextureArray;
+        type InterruptAction = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
+
+        fn prefer_threading(&self) -> bool {
+            false
+        }
+        fn pipeline(&self) -> &Self::Pipeline {
+            &MockPipeline
+        }
+        fn window(&self) -> &Self::Window {
+            &MockWindow
+        }
+        fn program_count(&self) -> u32 {
+            0
+        }
+        fn initialize(&mut self, _log_level: GraphicsDebugLevel) {}
+        fn background_context_action(
+            &self,
+            _action: Box<dyn FnOnce() + Send>,
+            _always_background: bool,
+        ) {
+        }
+        fn create_buffer(&self, _size: i32, _access: BufferAccess) -> BufferHandle {
+            BufferHandle::from_raw(0)
+        }
+        fn create_buffer_from_host(&self, _pointer: *const u8, _size: i32) -> BufferHandle {
+            BufferHandle::from_raw(0)
+        }
+        fn create_buffer_sparse(&self, _storage_buffers: &[BufferRange]) -> BufferHandle {
+            BufferHandle::from_raw(0)
+        }
+        fn create_image_array(&self, _size: i32, _is_buffer: bool) -> Self::ImageArray {
+            MockImageArray
+        }
+        fn create_program(&self, _shaders: &[ShaderSource], _info: ShaderInfo) -> Self::Program {
+            MockProgram
+        }
+        fn create_sampler(&self, _info: SamplerCreateInfo) -> Self::Sampler {
+            MockSampler
+        }
+        fn create_texture(&self, _info: TextureCreateInfo) -> Self::Texture {
+            MockTexture::default()
+        }
+        fn create_texture_array(&self, _size: i32, _is_buffer: bool) -> Self::TextureArray {
+            MockTextureArray
+        }
+        fn prepare_host_mapping(&self, _address: usize, _size: u64) -> bool {
+            true
+        }
+        fn create_sync(&self, id: u64, strict: bool) {
+            self.syncs_created.lock().push((id, strict));
+        }
+        fn delete_buffer(&self, _buffer: BufferHandle) {}
+        fn get_buffer_data(&self, _buffer: BufferHandle, _offset: i32, _size: i32) -> Vec<u8> {
+            Vec::new()
+        }
+        fn get_capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn get_current_sync(&self) -> u64 {
+            0
+        }
+        fn get_hardware_info(&self) -> HardwareInfo {
+            HardwareInfo {
+                gpu_vendor: String::new(),
+                gpu_model: String::new(),
+                gpu_driver: String::new(),
+            }
+        }
+        fn load_program_binary(
+            &self,
+            _program_binary: &[u8],
+            _has_fragment_shader: bool,
+            _info: ShaderInfo,
+        ) -> Self::Program {
+            MockProgram
+        }
+        fn set_buffer_data(&self, _buffer: BufferHandle, _offset: i32, _data: &[u8]) {}
+        fn update_counters(&self) {}
+        fn pre_frame(&self) {}
+        fn report_counter(
+            &self,
+            _counter_type: CounterType,
+            _divisor: f32,
+            _host_reserved: bool,
+        ) -> Self::CounterEvent {
+            MockCounterEvent
+        }
+        fn reset_counter(&self, _counter_type: CounterType) {}
+        fn wait_sync(&self, _id: u64) {}
+        fn set_interrupt_action(&self, _action: Box<Self::InterruptAction>) {}
+        fn screenshot(&self) -> Option<ScreenCaptureImageInfo> {
+            None
+        }
+    }
+
+    fn make_ctx() -> GpuContext<MockRenderer> {
+        GpuContext::new(
+            MockRenderer::new(),
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        )
+    }
+
+    /// Public test helper for cross-module tests.
+    pub fn make_test_gpu_context() -> GpuContext<MockRenderer> {
+        make_ctx()
+    }
+
+    // -- Tick conversion --
+
+    #[test]
+    fn ns_to_ticks_zero() {
+        assert_eq!(convert_nanoseconds_to_ticks(0), 0);
+    }
+
+    #[test]
+    fn ns_to_ticks_one_second() {
+        // 1 billion ns = 614400000 ticks.
+        assert_eq!(convert_nanoseconds_to_ticks(1_000_000_000), 614_400_000);
+    }
+
+    #[test]
+    fn ns_to_ticks_small_value() {
+        // 625 ns should give exactly 384 ticks.
+        assert_eq!(convert_nanoseconds_to_ticks(625), 384);
+    }
+
+    // -- Sequence / timing --
+
+    #[test]
+    fn sequence_number_advances() {
+        let ctx = make_ctx();
+        assert_eq!(ctx.sequence_number(), 0);
+        ctx.advance_sequence();
+        assert_eq!(ctx.sequence_number(), 1);
+        ctx.advance_sequence();
+        assert_eq!(ctx.sequence_number(), 2);
+    }
+
+    #[test]
+    fn modified_sequence_increments() {
+        let ctx = make_ctx();
+        assert_eq!(ctx.get_modified_sequence(), 0);
+        assert_eq!(ctx.get_modified_sequence(), 1);
+        assert_eq!(ctx.get_modified_sequence(), 2);
+    }
+
+    #[test]
+    fn timestamp_starts_near_zero() {
+        let ctx = make_ctx();
+        let ts = ctx.get_timestamp();
+        // Allow a small window (within 100ms worth of ticks).
+        assert!(ts < 61_440_000, "timestamp {ts} too large");
+    }
+
+    // -- Process registration --
+
+    #[test]
+    fn register_and_unregister_process() {
+        let ctx = make_ctx();
+
+        assert!(!ctx.is_process_registered(1));
+        ctx.register_process(
+            1,
+            Box::new(crate::memory::physical_memory::tests_helper::DummyCpuMemory),
+        );
+        assert!(ctx.is_process_registered(1));
+
+        ctx.unregister_process(1);
+        assert!(!ctx.is_process_registered(1));
+    }
+
+    #[test]
+    fn create_memory_manager_for_registered_process() {
+        let ctx = make_ctx();
+        ctx.register_process(
+            7,
+            Box::new(crate::memory::physical_memory::tests_helper::DummyCpuMemory),
+        );
+
+        // A memory manager can now be created and used to translate addresses
+        // (an unmapped GPU VA reports as unmapped rather than panicking).
+        let mm = ctx.create_memory_manager(7, 4 * 1024 * 1024 * 1024);
+        assert!(!mm.is_mapped(0x1000));
+
+        // The registry still holds its own reference (the Arc is shared).
+        assert!(ctx.is_process_registered(7));
+    }
+
+    #[test]
+    #[should_panic(expected = "is not registered")]
+    fn create_memory_manager_for_unregistered_process_panics() {
+        let ctx = make_ctx();
+        let _ = ctx.create_memory_manager(99, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "already registered")]
+    fn register_process_duplicate_panics() {
+        let ctx = make_ctx();
+        ctx.register_process(
+            1,
+            Box::new(crate::memory::physical_memory::tests_helper::DummyCpuMemory),
+        );
+        ctx.register_process(
+            1,
+            Box::new(crate::memory::physical_memory::tests_helper::DummyCpuMemory),
+        );
+    }
+
+    // -- Deferred actions --
+
+    #[test]
+    fn deferred_actions_run_in_order() {
+        let ctx = make_ctx();
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+
+        let log1 = log.clone();
+        ctx.enqueue_deferred_action(Box::new(move || {
+            log1.lock().push(1);
+        }));
+        let log2 = log.clone();
+        ctx.enqueue_deferred_action(Box::new(move || {
+            log2.lock().push(2);
+        }));
+
+        ctx.run_deferred_actions();
+        assert_eq!(*log.lock(), [1, 2]);
+    }
+
+    #[test]
+    fn deferred_actions_empty_is_noop() {
+        let ctx = make_ctx();
+        ctx.run_deferred_actions(); // no panic
+    }
+
+    // -- Sync actions --
+
+    struct TestSyncAction {
+        pre_called: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        post_called: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SyncActionHandler for TestSyncAction {
+        fn sync_pre_action(&mut self, _syncpoint: bool) -> bool {
+            self.pre_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            false // keep in list
+        }
+        fn sync_action(&mut self, _syncpoint: bool) -> bool {
+            self.post_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            true // remove from list
+        }
+    }
+
+    #[test]
+    fn create_host_sync_runs_actions() {
+        let ctx = make_ctx();
+
+        let pre = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        ctx.register_sync_action(
+            Box::new(TestSyncAction {
+                pre_called: pre.clone(),
+                post_called: post.clone(),
+            }),
+            false,
+        );
+
+        ctx.create_host_sync_if_needed(HostSyncFlags::FORCE);
+
+        assert!(pre.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(post.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(ctx.sync_number(), 1);
+
+        let syncs = ctx.renderer.syncs_created.lock();
+        assert_eq!(syncs.len(), 1);
+        assert_eq!(syncs[0], (0, false));
+    }
+
+    #[test]
+    fn no_sync_created_when_not_needed() {
+        let ctx = make_ctx();
+        ctx.create_host_sync_if_needed(HostSyncFlags::empty());
+        assert_eq!(ctx.sync_number(), 0);
+        assert!(ctx.renderer.syncs_created.lock().is_empty());
+    }
+
+    // -- Synchronization sharing (Step 0.3) --
+
+    #[test]
+    fn synchronization_arc_shares_counters() {
+        let ctx = make_ctx();
+        let shared = ctx.synchronization_arc();
+
+        // An increment through the context is visible through the shared Arc
+        // (the HLE `GpuBackedSyncpoints` adapter wraps exactly this handle).
+        ctx.synchronization().increment_syncpoint(7);
+        assert_eq!(shared.get_syncpoint_value(7), 1);
+
+        // And vice versa: an increment through the shared handle is visible
+        // through the context accessor.
+        shared.increment_syncpoint(7);
+        assert_eq!(ctx.synchronization().get_syncpoint_value(7), 2);
+    }
+
+    // -- Thread management --
+
+    #[test]
+    fn gpu_thread_detection() {
+        let ctx = make_ctx();
+        assert!(!ctx.is_gpu_thread());
+        ctx.set_gpu_thread();
+        assert!(ctx.is_gpu_thread());
+    }
+
+    #[test]
+    fn capabilities_available_after_set_gpu_thread() {
+        let ctx = make_ctx();
+        ctx.set_gpu_thread();
+        let caps = ctx.capabilities();
+        assert_eq!(caps.api, TargetApi::OpenGl);
+    }
+}

@@ -1,0 +1,4780 @@
+//! The kernel context: processes, threads, events, the scheduler, the address
+//! arbiter, and SVC dispatch. A focused port of C# `KernelContext` +
+//! `Syscall`/`SyscallHandler`.
+//!
+//! SVCs whose subsystems exist here are implemented and capability-checked;
+//! those that depend on the per-process page-table backend (Phase 6) or on
+//! services (Phase 7) are routed to a clear `NotImplemented`. The guest CPU is
+//! abstracted behind [`GuestContext`] (the real JIT binds in Phase 6).
+//!
+//! SVC arguments/handles come from guest registers and are bounded reinterprets,
+//! so the integer casts below cannot lose information in practice.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::memory::{
+    KMemoryManager, KMemoryPermission, KMemoryRegionManager, KPageList, KTransferMemory,
+    MemoryAttribute, MemoryState, PAGE_SIZE, PageTableBackend,
+};
+use crate::process::{
+    KObjectId, KProcess, KProcessCapabilities, ProcessState, SELF_PROCESS_HANDLE,
+    SELF_THREAD_HANDLE,
+};
+use crate::threading::{
+    ArbitrationType, KAddressArbiter, KEvent, KScheduler, KThread, PRIORITIES_COUNT, ThreadId,
+    ThreadSchedState,
+};
+
+/// `svcCreateThread` cpuid sentinel meaning "use the process's default core"
+/// (`nn::svc::IdealCoreUseProcessValue`).
+const IDEAL_CORE_USE_PROCESS_VALUE: i32 = -2;
+
+/// `svcSetThreadCoreMask` cpuid sentinel meaning "no preferred core"
+/// (`nn::svc::IdealCoreDontCare`); the assigned core is derived from the affinity.
+const IDEAL_CORE_DONT_CARE: i32 = -1;
+
+/// `svcSetThreadCoreMask` cpuid sentinel meaning "do not change the preferred
+/// core" (`nn::svc::IdealCoreDontUpdate`); only the affinity mask is applied.
+const IDEAL_CORE_DONT_UPDATE: i32 = -3;
+
+/// SVC numbers (the `[Svc(0x..)]` ids from C# `Syscall`).
+pub mod svc {
+    /// `svcSetHeapSize`.
+    pub const SET_HEAP_SIZE: u32 = 0x01;
+    /// `svcSetMemoryPermission`.
+    pub const SET_MEMORY_PERMISSION: u32 = 0x02;
+    /// `svcSetMemoryAttribute`.
+    pub const SET_MEMORY_ATTRIBUTE: u32 = 0x03;
+    /// `svcMapMemory`.
+    pub const MAP_MEMORY: u32 = 0x04;
+    /// `svcUnmapMemory`.
+    pub const UNMAP_MEMORY: u32 = 0x05;
+    /// `svcCreateTransferMemory`.
+    pub const CREATE_TRANSFER_MEMORY: u32 = 0x15;
+    /// `svcQueryMemory`.
+    pub const QUERY_MEMORY: u32 = 0x06;
+    /// `svcExitProcess`.
+    pub const EXIT_PROCESS: u32 = 0x07;
+    /// `svcCreateThread`.
+    pub const CREATE_THREAD: u32 = 0x08;
+    /// `svcStartThread`.
+    pub const START_THREAD: u32 = 0x09;
+    /// `svcExitThread`.
+    pub const EXIT_THREAD: u32 = 0x0A;
+    /// `svcSleepThread`.
+    pub const SLEEP_THREAD: u32 = 0x0B;
+    /// `svcGetThreadPriority`.
+    pub const GET_THREAD_PRIORITY: u32 = 0x0C;
+    /// `svcSetThreadPriority`.
+    pub const SET_THREAD_PRIORITY: u32 = 0x0D;
+    /// `svcGetThreadCoreMask`.
+    pub const GET_THREAD_CORE_MASK: u32 = 0x0E;
+    /// `svcSetThreadCoreMask`.
+    pub const SET_THREAD_CORE_MASK: u32 = 0x0F;
+    /// `svcGetCurrentProcessorNumber`.
+    pub const GET_CURRENT_PROCESSOR_NUMBER: u32 = 0x10;
+    /// `svcCreateSession`.
+    pub const CREATE_SESSION: u32 = 0x40;
+    /// `svcSignalEvent`.
+    pub const SIGNAL_EVENT: u32 = 0x11;
+    /// `svcClearEvent`.
+    pub const CLEAR_EVENT: u32 = 0x12;
+    /// `svcCloseHandle`.
+    pub const CLOSE_HANDLE: u32 = 0x16;
+    /// `svcResetSignal`.
+    pub const RESET_SIGNAL: u32 = 0x17;
+    /// `svcWaitSynchronization`.
+    pub const WAIT_SYNCHRONIZATION: u32 = 0x18;
+    /// `svcCancelSynchronization`.
+    pub const CANCEL_SYNCHRONIZATION: u32 = 0x19;
+    /// `svcArbitrateLock`.
+    pub const ARBITRATE_LOCK: u32 = 0x1A;
+    /// `svcArbitrateUnlock`.
+    pub const ARBITRATE_UNLOCK: u32 = 0x1B;
+    /// `svcWaitProcessWideKeyAtomic`.
+    pub const WAIT_PROCESS_WIDE_KEY_ATOMIC: u32 = 0x1C;
+    /// `svcSignalProcessWideKey`.
+    pub const SIGNAL_PROCESS_WIDE_KEY: u32 = 0x1D;
+    /// `svcGetSystemTick`.
+    pub const GET_SYSTEM_TICK: u32 = 0x1E;
+    /// `svcGetProcessId`.
+    pub const GET_PROCESS_ID: u32 = 0x24;
+    /// `svcGetThreadId`.
+    pub const GET_THREAD_ID: u32 = 0x25;
+    /// `svcBreak`.
+    pub const BREAK: u32 = 0x26;
+    /// `svcOutputDebugString`.
+    pub const OUTPUT_DEBUG_STRING: u32 = 0x27;
+    /// `svcGetInfo`.
+    pub const GET_INFO: u32 = 0x29;
+    /// `svcSetThreadActivity(handle, paused)` (pause/resume another thread; used by Unity GC).
+    pub const SET_THREAD_ACTIVITY: u32 = 0x32;
+    /// `svcGetThreadContext3(out_ctx, handle)` (snapshot a paused thread's registers).
+    pub const GET_THREAD_CONTEXT3: u32 = 0x33;
+    /// `svcWaitForAddress` (futex-style address arbitration wait).
+    pub const WAIT_FOR_ADDRESS: u32 = 0x34;
+    /// `svcSignalToAddress` (futex-style address arbitration signal).
+    pub const SIGNAL_TO_ADDRESS: u32 = 0x35;
+    /// `svcCreateEvent`.
+    pub const CREATE_EVENT: u32 = 0x45;
+    /// `svcMapPhysicalMemory`.
+    pub const MAP_PHYSICAL_MEMORY: u32 = 0x2C;
+    /// `svcUnmapPhysicalMemory`.
+    pub const UNMAP_PHYSICAL_MEMORY: u32 = 0x2D;
+    /// `svcFlushEntireDataCache`.
+    pub const FLUSH_ENTIRE_DATA_CACHE: u32 = 0x5A;
+    /// `svcFlushDataCache`.
+    pub const FLUSH_DATA_CACHE: u32 = 0x5B;
+    /// `svcFlushProcessDataCache` (used by 32-bit `ARMv7` guests for GPU buffer sync).
+    pub const FLUSH_PROCESS_DATA_CACHE: u32 = 0x5F;
+}
+
+/// `svcGetInfo` info ids (port of C# `InfoType`).
+///
+/// The subset answered from the process address-space layout; ids not listed
+/// report zero (no debugger, no personal mm heap, etc. -- the values a booted
+/// process reads here).
+pub mod info {
+    /// Mask of CPU cores the process may run threads on.
+    pub const CORE_MASK: u64 = 0;
+    /// Mask of thread priorities the process may use.
+    pub const PRIORITY_MASK: u64 = 1;
+    /// Alias (IPC) region base.
+    pub const ALIAS_REGION_ADDRESS: u64 = 2;
+    /// Alias (IPC) region size.
+    pub const ALIAS_REGION_SIZE: u64 = 3;
+    /// Heap region base.
+    pub const HEAP_REGION_ADDRESS: u64 = 4;
+    /// Heap region size.
+    pub const HEAP_REGION_SIZE: u64 = 5;
+    /// Total memory available to the process.
+    pub const TOTAL_MEMORY_SIZE: u64 = 6;
+    /// Memory the process has committed.
+    pub const USED_MEMORY_SIZE: u64 = 7;
+    /// Whether a debugger is attached to the process.
+    pub const DEBUGGER_ATTACHED: u64 = 8;
+    /// Process resource-limit handle.
+    pub const RESOURCE_LIMIT: u64 = 9;
+    /// Core idle tick count (`sub_id = -1` or current core).
+    pub const IDLE_TICK_COUNT: u64 = 10;
+    /// Per-process 256-bit random entropy (`sub_id = 0..=3`).
+    pub const RANDOM_ENTROPY: u64 = 11;
+    /// ASLR region base.
+    pub const ASLR_REGION_ADDRESS: u64 = 12;
+    /// ASLR region size.
+    pub const ASLR_REGION_SIZE: u64 = 13;
+    /// Stack region base.
+    pub const STACK_REGION_ADDRESS: u64 = 14;
+    /// Stack region size.
+    pub const STACK_REGION_SIZE: u64 = 15;
+    /// System-resource (personal mm heap) size declared by the NPDM.
+    pub const SYSTEM_RESOURCE_SIZE_TOTAL: u64 = 16;
+    /// System-resource size currently in use.
+    pub const SYSTEM_RESOURCE_SIZE_USED: u64 = 17;
+    /// The process's title (program) id.
+    pub const PROGRAM_ID: u64 = 18;
+    /// The process's user exception-context page address (a zeroed TLS entry).
+    pub const USER_EXCEPTION_CONTEXT_ADDRESS: u64 = 20;
+    /// Total non-system memory (the personal mm heap is carved out of total).
+    pub const TOTAL_NON_SYSTEM_MEMORY_SIZE: u64 = 21;
+    /// Used non-system memory (== used).
+    pub const USED_NON_SYSTEM_MEMORY_SIZE: u64 = 22;
+    /// `1` if the process was launched as an application (vs an applet or
+    /// sysmodule). C# `KProcess.IsApplication`, set from the
+    /// `ProcessCreationFlags.IsApplication` flag the application loader passes.
+    pub const IS_APPLICATION: u64 = 23;
+    /// Remaining free thread slots under the process resource limit.
+    pub const FREE_THREAD_COUNT: u64 = 24;
+    /// Thread execution tick count (`sub_id = -1` or core id `0..=3`).
+    pub const THREAD_TICK_COUNT: u64 = 25;
+    /// `1` if the queried SVC id (`subId`) is permitted by the process's
+    /// capabilities. C# gates `subId` to `SynchronizePreemptionState` (`0x36`).
+    pub const IS_SVC_PERMITTED: u64 = 26;
+    /// Extra alias-region size.
+    pub const ALIAS_REGION_EXTRA_SIZE: u64 = 28;
+}
+
+/// Errors from servicing an SVC.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SvcError {
+    /// The process's capabilities do not grant this SVC.
+    #[error("svc {0:#x} is not permitted for this process")]
+    NotPermitted(u32),
+    /// The SVC depends on a subsystem from a later phase (page table / services).
+    #[error("svc {0:#x} is not yet implemented")]
+    NotImplemented(u32),
+    /// The SVC number is unknown.
+    #[error("unknown svc {0:#x}")]
+    Unknown(u32),
+    /// An argument (handle/index) was invalid.
+    #[error("invalid svc argument")]
+    InvalidArgument,
+    /// `svcWaitSynchronization` received a handle that does not name a
+    /// waitable object. Carries `{handle:#x} -> <handle-table entry>` so the
+    /// stop report identifies the object kind (or its absence) directly.
+    #[error("unwaitable handle: {0}")]
+    UnwaitableHandle(String),
+    /// There is no current thread/process context.
+    #[error("no current kernel context")]
+    NoContext,
+}
+
+/// The CPU/guest view the kernel needs while servicing an SVC: registers and
+/// guest memory. Backed by the JIT in Phase 6; tests use a mock.
+pub trait GuestContext {
+    /// Reads guest register `index`.
+    fn read_register(&self, index: usize) -> u64;
+    /// Writes guest register `index`.
+    fn write_register(&mut self, index: usize, value: u64);
+    /// Reads `len` bytes of guest memory at `address`.
+    fn read_memory(&self, address: u64, len: usize) -> Vec<u8>;
+    /// Writes `data` to guest memory at `address`.
+    fn write_memory(&mut self, address: u64, data: &[u8]);
+
+    /// Atomically reads a 4-byte-aligned 32-bit little-endian guest word with
+    /// `Acquire` ordering. Default fallback reads 4 bytes (for single-threaded
+    /// test mocks).
+    fn atomic_load_u32(&self, address: u64) -> Option<u32> {
+        let bytes = self.read_memory(address, 4);
+        (bytes.len() >= 4).then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Atomically writes a 4-byte-aligned 32-bit little-endian guest word with
+    /// `Release` ordering.
+    fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
+        self.write_memory(address, &value.to_le_bytes());
+        true
+    }
+
+    /// Atomically compares and exchanges a 4-byte-aligned 32-bit little-endian
+    /// guest word (`AcqRel` / `Acquire`), matching C#
+    /// `Interlocked.CompareExchange` on guest memory.
+    fn atomic_compare_exchange_u32(
+        &mut self,
+        address: u64,
+        current: u32,
+        new: u32,
+    ) -> Option<Result<u32, u32>> {
+        let observed = self.atomic_load_u32(address)?;
+        if observed == current {
+            self.atomic_store_u32(address, new);
+            Some(Ok(observed))
+        } else {
+            Some(Err(observed))
+        }
+    }
+}
+
+/// Read a 32-bit guest mutex lock word at `address` (little-endian, `Acquire`).
+/// An unmapped/short read yields `0`, which the `ArbitrateLock` caller treats
+/// as "owner changed" -- it acquires without blocking rather than parking
+/// forever.
+fn read_lock_word(guest: &impl GuestContext, address: u64) -> u32 {
+    guest.atomic_load_u32(address).unwrap_or(0)
+}
+
+/// Encode a kernel [`Result`](ryujinx_horizon_common::Result) as the raw value an
+/// SVC returns in `X0` (the 32-bit error code, zero-extended).
+fn result_code_x0(result: ryujinx_horizon_common::Result) -> u64 {
+    u64::from(u32::from_ne_bytes(result.error_code().to_ne_bytes()))
+}
+
+/// Owns all kernel objects and dispatches SVCs.
+#[derive(Debug)]
+pub struct KernelContext {
+    /// The CPU scheduler.
+    pub scheduler: KScheduler,
+    /// Physical memory pools (heap/process pages are allocated from here).
+    memory_manager: KMemoryManager,
+    processes: HashMap<u64, KProcess>,
+    threads: HashMap<ThreadId, KThread>,
+    events: HashMap<u64, KEvent>,
+    /// Externally-owned (HLE service) events, shared with the service host via
+    /// `Arc<Mutex<…>>` so a signal on either side is observed by the other. An IPC
+    /// reply that hands the guest a service event ([`register_service_event`])
+    /// registers it here under a process handle, so `svcWaitSynchronization` can
+    /// wait on it exactly like a kernel-created event.
+    ///
+    /// [`register_service_event`]: Self::register_service_event
+    service_events: HashMap<u64, Arc<Mutex<crate::threading::event::KReadableEvent>>>,
+    sessions: HashMap<u64, crate::ipc::KSession>,
+    /// Transfer-memory objects (a process donates a range of its own memory),
+    /// keyed by kernel object id and referenced by a process handle.
+    transfer_memories: HashMap<u64, KTransferMemory>,
+    arbiter: KAddressArbiter,
+    /// Address-keyed mutexes for `svcArbitrateLock`/`svcArbitrateUnlock`.
+    mutex_locks: HashMap<u64, MutexLock>,
+    /// The userspace mutex tag each thread last presented (its thread handle, as
+    /// written into a lock word). Recorded on `svcArbitrateLock` /
+    /// `svcWaitProcessWideKeyAtomic` so the kernel can write the correct owner
+    /// tag into a lock word when handing a mutex to the next waiter.
+    user_mutex_tags: HashMap<ThreadId, u32>,
+    /// Each condition-variable waiter's mutex lock-word address (C#
+    /// `KThread.MutexAddress`), recorded on `svcWaitProcessWideKeyAtomic`. On
+    /// `svcSignalProcessWideKey` the kernel re-acquires this mutex for the woken
+    /// thread (`TryAcquireMutex`): the woken thread must come back owning it, so
+    /// the next userspace lock-word ownership check passes.
+    condvar_mutex_address: HashMap<ThreadId, u64>,
+    /// Threads parked on a condition variable whose pending wait result is
+    /// `TimedOut` -- the default per `KAddressArbiter.WaitProcessWideKeyAtomic`
+    /// (`ObjSyncResult = TimedOut`). A `SignalProcessWideKey` that wakes a thread
+    /// removes it here (its result becomes `Success`); a timeout wake leaves it
+    /// (the result stays `TimedOut`). The CPU runtime reads it via
+    /// [`take_condvar_result`](Self::take_condvar_result) once the thread wakes.
+    condvar_timed_out: HashSet<ThreadId>,
+    /// Threads parked on an address arbiter (`svcWaitForAddress`) whose pending
+    /// wait result is `TimedOut` -- the default per `KAddressArbiter`
+    /// (`ObjSyncResult = TimedOut`). A `svcSignalToAddress` that wakes a thread
+    /// removes it here (its result becomes `Success`); a timeout wake leaves it.
+    /// The CPU runtime reads it via [`take_arbiter_result`](Self::take_arbiter_result).
+    arbiter_timed_out: HashSet<ThreadId>,
+    /// In-flight blocking `svcWaitSynchronization`s: the parked thread mapped to
+    /// its ordered wait-target list and (once a signal completes the wait) the
+    /// index to report. Mirrors C# `KThread.WaitSyncObjects`/`ObjSyncResult`;
+    /// the CPU runtime finalises `X0`/`X1` on wake via
+    /// [`take_sync_result`](Self::take_sync_result).
+    sync_waits: HashMap<ThreadId, SyncWait>,
+    /// Threads blocked in a positive-duration `svcSleepThread(ns)` awaiting
+    /// wakeup from the kernel timer (`KTimeManager`).
+    sleeping_threads: HashSet<ThreadId>,
+    /// Strings emitted via `svcOutputDebugString`.
+    pub debug_output: Vec<String>,
+    next_pid: u64,
+    next_tid: ThreadId,
+    next_object_id: u64,
+    /// Monotonic boot instant for 19.2 MHz `svcGetSystemTick` (`CNTFREQ_EL0`).
+    boot_instant: std::time::Instant,
+    /// Last reported system tick (guarantees strict monotonicity even across
+    /// sub-52ns back-to-back reads).
+    system_tick: u64,
+}
+
+/// Bit 30 of a userspace mutex lock word: set when threads are still queued
+/// behind the owner (the nnSDK reads the owner tag as `word & 0xBFFF_FFFF`).
+const MUTEX_HAS_LISTENERS_MASK: u32 = 0x4000_0000;
+
+/// What one `svcWaitSynchronization` handle resolved to. In C# every
+/// `KSynchronizationObject` is waitable; the kinds a game's handles actually
+/// name are events and threads (a thread is permanently signalled once it
+/// exits -- `KThread.IsSignaled()` reads `_hasExited`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitTarget {
+    /// A kernel-created or HLE service event, by kernel object id.
+    Event(u64),
+    /// A thread, signalled by its termination.
+    Thread(ThreadId),
+}
+
+/// The `KernelResult::TimedOut` code as the `u32` a guest reads from `W0`.
+const fn timed_out_code() -> u32 {
+    u32::from_ne_bytes(
+        ryujinx_horizon_common::kernel_result::TIMED_OUT
+            .error_code()
+            .to_ne_bytes(),
+    )
+}
+
+/// The `KernelResult::InvalidHandle` code as the `u32` a guest reads from `W0`.
+const fn invalid_handle_code() -> u32 {
+    u32::from_ne_bytes(
+        ryujinx_horizon_common::kernel_result::INVALID_HANDLE
+            .error_code()
+            .to_ne_bytes(),
+    )
+}
+
+/// The `KernelResult::Cancelled` code as the `u32` a guest reads from `W0`.
+const fn cancelled_code() -> u32 {
+    u32::from_ne_bytes(
+        ryujinx_horizon_common::kernel_result::CANCELLED
+            .error_code()
+            .to_ne_bytes(),
+    )
+}
+
+/// One thread's in-flight blocking `svcWaitSynchronization`.
+#[derive(Debug)]
+struct SyncWait {
+    /// The wait targets, in the guest handle array's order.
+    targets: Vec<WaitTarget>,
+    /// `None` while parked (a timeout wake leaves it -- the result defaults to
+    /// `TimedOut`); the signalled target's handle index once a signal completed
+    /// the wait (the result becomes `Success`).
+    signaled_index: Option<u64>,
+    /// Set by `svcCancelSynchronization` on a parked wait: the woken thread's
+    /// result becomes `Cancelled` (C# `KThread.CancelSynchronization` setting
+    /// `ObjSyncResult = KernelResult.Cancelled`).
+    cancelled: bool,
+}
+
+/// State of an address-keyed mutex arbitrated by the kernel.
+///
+/// On the faithful executor path (`handle_svc`), the kernel tracks only the
+/// `waiters`: the owner lives in the guest lock word and is taken/released by
+/// the userspace CAS fast path without entering the kernel (so a kernel-held
+/// owner would always be stale) -- this mirrors Horizon, where
+/// `svcArbitrateLock`/`svcArbitrateUnlock` consult and rewrite the guest lock
+/// word. The preemptive engine (`ryujinx-cpu`) instead lets the kernel own the
+/// mutex outright (no userspace CAS), using `owner`.
+#[derive(Debug, Default)]
+struct MutexLock {
+    /// Current owner on the kernel-owned (preemptive) path, or `None` when free.
+    /// Unused by the faithful `handle_svc` path (the owner is the guest word).
+    owner: Option<ThreadId>,
+    /// Threads blocked waiting to acquire, in enqueue order.
+    waiters: VecDeque<ThreadId>,
+}
+
+/// Physical base of the single application memory pool. A `memfd`-backed,
+/// demand-paged offset (see `ryujinx-cpu`'s `HostMappedAddressSpace`); it lies in
+/// the address space's otherwise-unmapped TLS/IO reserve, so its physical page
+/// offsets never collide with the identity-backed code/stack/heap regions.
+const APPLICATION_POOL_BASE: u64 = 0x8400_0000;
+
+/// Application memory pool size, mirroring C#
+/// `KSystemControl.GetApplicationPoolSize(MemoryArrange.MemoryArrange8GiB)` =
+/// `6964 MiB`. Modern retail games map their entire non-system memory
+/// (`TotalNonSystemMemorySize` ~= the 6 GiB heap region minus the personal mm
+/// heap) as a physical-memory heap arena in one `svcMapPhysicalMemory` call, so
+/// the pool must match the 8 GiB arrangement Ryujinx runs such titles under --
+/// a 4/6 GiB-arrangement pool (3285/4916 MiB) cannot back the ~6 GiB request.
+/// The backing object is sparse, so the unused tail costs no host memory.
+const APPLICATION_POOL_SIZE: u64 = 6964 * 1024 * 1024;
+
+impl KernelContext {
+    /// Creates a kernel context for `cores` CPU cores.
+    #[must_use]
+    pub fn new(cores: usize) -> Self {
+        // A single application memory pool (8 GiB arrangement) for heap/process
+        // pages -- large enough to back a game's full physical-memory heap arena.
+        let pool = KMemoryRegionManager::new(APPLICATION_POOL_BASE, APPLICATION_POOL_SIZE);
+        Self {
+            scheduler: KScheduler::new(cores),
+            memory_manager: KMemoryManager::new(vec![pool]),
+            processes: HashMap::new(),
+            threads: HashMap::new(),
+            events: HashMap::new(),
+            service_events: HashMap::new(),
+            sessions: HashMap::new(),
+            transfer_memories: HashMap::new(),
+            arbiter: KAddressArbiter::new(),
+            mutex_locks: HashMap::new(),
+            user_mutex_tags: HashMap::new(),
+            condvar_mutex_address: HashMap::new(),
+            condvar_timed_out: HashSet::new(),
+            arbiter_timed_out: HashSet::new(),
+            sync_waits: HashMap::new(),
+            sleeping_threads: HashSet::new(),
+            debug_output: Vec::new(),
+            next_pid: 1,
+            next_tid: 1,
+            next_object_id: 1,
+            boot_instant: std::time::Instant::now(),
+            system_tick: 0,
+        }
+    }
+
+    /// Current monotonic 19.2 MHz Switch system tick (`CNTFREQ_EL0`).
+    fn current_system_tick(&mut self) -> u64 {
+        const SWITCH_CNTFRQ_HZ: u128 = 19_200_000;
+        const NANOS_PER_SEC: u128 = 1_000_000_000;
+        let elapsed_ns = self.boot_instant.elapsed().as_nanos();
+        let now_ticks =
+            u64::try_from((elapsed_ns.saturating_mul(SWITCH_CNTFRQ_HZ)) / NANOS_PER_SEC)
+                .unwrap_or(u64::MAX);
+        self.system_tick = now_ticks.max(self.system_tick.saturating_add(1));
+        self.system_tick
+    }
+
+    /// Closes a handle in `pid`'s kernel handle table and releases any owned
+    /// kernel object (session, event, transfer memory) associated with it.
+    /// Returns `true` if `handle` existed in the process handle table.
+    pub fn close_handle(&mut self, pid: u64, handle: i32) -> bool {
+        let obj = self
+            .processes
+            .get(&pid)
+            .and_then(|p| p.handle_table.get_object(handle));
+        let closed = self
+            .processes
+            .get_mut(&pid)
+            .is_some_and(|p| p.handle_table.close_handle(handle));
+        if closed {
+            if let Some(obj) = obj {
+                match obj {
+                    KObjectId::Session(id) => {
+                        self.sessions.remove(&id);
+                    }
+                    KObjectId::TransferMemory(id) => {
+                        self.transfer_memories.remove(&id);
+                    }
+                    KObjectId::Event(id) => {
+                        self.service_events.remove(&id);
+                    }
+                    KObjectId::Thread(_) | KObjectId::Process(_) | KObjectId::SharedMemory(_) => {}
+                }
+            }
+        }
+        closed
+    }
+
+    /// Looks up a process.
+    #[must_use]
+    pub fn process(&self, pid: u64) -> Option<&KProcess> {
+        self.processes.get(&pid)
+    }
+
+    /// Looks up a thread.
+    #[must_use]
+    pub fn thread(&self, tid: ThreadId) -> Option<&KThread> {
+        self.threads.get(&tid)
+    }
+
+    /// Kernel validation and state transition for `svcSetThreadActivity` (SVC 0x32),
+    /// mirroring C# `Syscall.SetThreadActivity` + `KThread.SetActivity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns Horizon `INVALID_HANDLE`, `INVALID_THREAD`, or `INVALID_STATE` on
+    /// invalid arguments or redundant pause/resume transitions.
+    pub fn set_thread_activity(
+        &mut self,
+        pid: u64,
+        current_tid: ThreadId,
+        handle: i32,
+        pause: bool,
+    ) -> Result<ThreadId, ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        let Some(target) = self.resolve_thread(pid, handle) else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+        if target == current_tid {
+            return Err(kernel_result::INVALID_THREAD);
+        }
+        let Some(thread) = self.threads.get_mut(&target) else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+        if thread.owner_process_id != pid {
+            return Err(kernel_result::INVALID_HANDLE);
+        }
+        if !thread.terminated {
+            if pause {
+                if thread.activity_paused {
+                    return Err(kernel_result::INVALID_STATE);
+                }
+                thread.activity_paused = true;
+            } else {
+                if !thread.activity_paused {
+                    return Err(kernel_result::INVALID_STATE);
+                }
+                thread.activity_paused = false;
+            }
+        }
+        Ok(target)
+    }
+
+    /// Kernel validation for `svcGetThreadContext3` (SVC 0x33), mirroring C#
+    /// `Syscall.GetThreadContext3` + `KThread.GetThreadContext3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns Horizon `INVALID_HANDLE`, `INVALID_THREAD`, or `INVALID_STATE`
+    /// (if the target thread is not currently paused via `svcSetThreadActivity`).
+    pub fn validate_get_thread_context3(
+        &self,
+        pid: u64,
+        current_tid: ThreadId,
+        handle: i32,
+    ) -> Result<ThreadId, ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        let Some(target) = self.resolve_thread(pid, handle) else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+        if target == current_tid {
+            return Err(kernel_result::INVALID_THREAD);
+        }
+        let Some(thread) = self.threads.get(&target) else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+        if thread.owner_process_id != pid {
+            return Err(kernel_result::INVALID_HANDLE);
+        }
+        if !thread.activity_paused {
+            return Err(kernel_result::INVALID_STATE);
+        }
+        Ok(target)
+    }
+
+    /// Describes why `tid` is currently blocked (which kernel wait primitive and
+    /// on what guest address / event), or `None` if it is on no wait list.
+    /// Bring-up diagnostic only -- classifies a parked thread so a boot stall can
+    /// be read as "wrongly parked (a dropped wake)" versus "waiting on an external
+    /// event the HLE never drives".
+    #[must_use]
+    pub fn describe_thread_wait(&self, tid: ThreadId) -> Option<String> {
+        if let Some(addr) = self.arbiter.condvar_wait_address(tid) {
+            let mutex = self
+                .condvar_mutex_address
+                .get(&tid)
+                .copied()
+                .unwrap_or_default();
+            return Some(format!("condvar-wait cond_var={addr:#x} mutex={mutex:#x}"));
+        }
+        if let Some(addr) = self.arbiter.arbiter_wait_address(tid) {
+            return Some(format!("arbiter-wait address={addr:#x}"));
+        }
+        if let Some((addr, _)) = self
+            .mutex_locks
+            .iter()
+            .find(|(_, m)| m.waiters.contains(&tid))
+        {
+            return Some(format!("mutex-lock waiter on lock_word={addr:#x}"));
+        }
+        if let Some((id, kind)) = self
+            .events
+            .iter()
+            .find(|(_, e)| e.readable.has_waiter(tid))
+            .map(|(id, _)| (*id, "kernel"))
+            .or_else(|| {
+                self.service_events
+                    .iter()
+                    .find(|(_, e)| {
+                        e.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .has_waiter(tid)
+                    })
+                    .map(|(id, _)| (*id, "service"))
+            })
+        {
+            return Some(format!(
+                "sync-wait event id={id} kind={kind} signaled={}",
+                self.event_is_signaled(id)
+            ));
+        }
+        // A blocking `svcWaitSynchronization` with no event registration left
+        // is waiting purely on thread exits (a join).
+        if let Some(wait) = self.sync_waits.get(&tid) {
+            return Some(format!("sync-wait targets={:?}", wait.targets));
+        }
+        None
+    }
+
+    /// Looks up a session by kernel-object id.
+    #[must_use]
+    pub fn session(&self, id: u64) -> Option<&crate::ipc::KSession> {
+        self.sessions.get(&id)
+    }
+
+    /// Creates a started process from its identity and capabilities.
+    ///
+    /// # Errors
+    ///
+    /// Propagates handle-table sizing errors from [`KProcess::new`].
+    pub fn create_process(
+        &mut self,
+        title_id: u64,
+        name: impl Into<String>,
+        capabilities: KProcessCapabilities,
+    ) -> Result<u64, ryujinx_horizon_common::Result> {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let mut process = KProcess::new(pid, title_id, name, capabilities)?;
+        process.state = ProcessState::Started;
+        self.processes.insert(pid, process);
+        Ok(pid)
+    }
+
+    /// Creates a started process whose page table is bound to `backend` -- the
+    /// real host-mapped guest memory (Phase 6). The memory syscalls
+    /// (`svcSetHeapSize`, `svcMapMemory`, ...) then operate on actual pages and
+    /// can alias them, rather than tracking bookkeeping alone.
+    ///
+    /// # Errors
+    ///
+    /// Propagates handle-table sizing errors from [`KProcess::new_with_backend`].
+    pub fn create_process_with_backend(
+        &mut self,
+        title_id: u64,
+        name: impl Into<String>,
+        capabilities: KProcessCapabilities,
+        backend: Box<dyn PageTableBackend>,
+    ) -> Result<u64, ryujinx_horizon_common::Result> {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let mut process = KProcess::new_with_backend(pid, title_id, name, capabilities, backend)?;
+        process.state = ProcessState::Started;
+        self.processes.insert(pid, process);
+        Ok(pid)
+    }
+
+    /// Creates a started process whose page table is bound to `backend` and uses
+    /// the supplied address-space `layout` -- the image-derived layout a loaded
+    /// program needs (its code region sized to the image), shared with the JIT's
+    /// host-mapped address space so both page tables agree on region boundaries.
+    ///
+    /// # Errors
+    ///
+    /// Propagates handle-table sizing errors from
+    /// [`KProcess::new_with_backend_and_layout`].
+    pub fn create_process_with_backend_and_layout(
+        &mut self,
+        title_id: u64,
+        name: impl Into<String>,
+        capabilities: KProcessCapabilities,
+        backend: Box<dyn PageTableBackend>,
+        layout: crate::memory::AddressSpaceLayout,
+    ) -> Result<u64, ryujinx_horizon_common::Result> {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let mut process = KProcess::new_with_backend_and_layout(
+            pid,
+            title_id,
+            name,
+            capabilities,
+            backend,
+            layout,
+        )?;
+        process.state = ProcessState::Started;
+        self.processes.insert(pid, process);
+        Ok(pid)
+    }
+
+    /// Generates a process handle for thread `tid` in process `pid` -- the main
+    /// thread handle the kernel hands a freshly started process in `X1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown or
+    /// its handle table is exhausted.
+    pub fn generate_thread_handle(
+        &mut self,
+        pid: u64,
+        tid: ThreadId,
+    ) -> Result<i32, ryujinx_horizon_common::Result> {
+        self.processes
+            .get_mut(&pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?
+            .handle_table
+            .generate_handle(KObjectId::Thread(tid))
+    }
+
+    /// Maps `pages` identity-backed pages at `va` into process `pid`'s page table
+    /// with the given `state` and `permission` -- the loader places a program's
+    /// code/stack/TLS through this so the memory syscalls (`svcQueryMemory`, ...)
+    /// report the real layout. Identity-backed (physical address == `va`) so the
+    /// mapping is consistent with the shared host reservation the JIT executes
+    /// against: committing the pages here makes them readable by the JIT, and the
+    /// process page table is then the single authority on the region's state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown or the
+    /// range is invalid for `state` or already mapped.
+    pub fn map_process_region(
+        &mut self,
+        pid: u64,
+        va: u64,
+        pages: u64,
+        state: MemoryState,
+        permission: KMemoryPermission,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        let process = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+        let mut list = KPageList::new();
+        list.add_range(va, pages);
+        process.page_table.map_pages(va, &list, state, permission)
+    }
+
+    /// Sets the permission of `[va, va + size)` in `pid`'s address space,
+    /// preserving each block's memory state -- the `svcSetProcessMemoryPermission`
+    /// / C# `KProcess.MemoryManager.SetProcessMemoryPermission` path. Used after a
+    /// loaded image's bytes are written, to apply faithful per-segment
+    /// permissions (text `R-X`, rodata `R--`) without faulting the initial write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pid` is unknown or the range is not fully mapped.
+    pub fn set_process_memory_permission(
+        &mut self,
+        pid: u64,
+        va: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        let process = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+        process
+            .page_table
+            .set_memory_permission(va, size, permission)
+    }
+
+    /// Set a process's system-resource (personal mm heap) size in bytes -- the
+    /// NPDM `system_resource_size`, reported by `svcGetInfo`
+    /// `SystemResourceSizeTotal`. The loader calls this after creating the process
+    /// (a process that declares none keeps the default `0`).
+    pub fn set_process_system_resource_size(&mut self, pid: u64, size: u64) {
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.system_resource_size = size;
+        }
+    }
+
+    /// Set a process's non-heap committed memory (loaded image + main-thread
+    /// stack), reported as part of `svcGetInfo` `UsedMemorySize`. The loader calls
+    /// this after mapping the image and stack.
+    pub fn set_process_image_and_stack_size(&mut self, pid: u64, size: u64) {
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.image_and_stack_size = size;
+        }
+    }
+
+    /// Mark a process as an application (the booted title), so `svcGetInfo`
+    /// `IsApplication` reports `1`. C# sets this from the
+    /// `ProcessCreationFlags.IsApplication` flag the application loader passes; the
+    /// loader calls this after creating the process for a real program image.
+    pub fn set_process_is_application(&mut self, pid: u64, is_application: bool) {
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.is_application = is_application;
+        }
+    }
+
+    /// Record the guest address of the process's user exception-context page (a
+    /// zeroed TLS-region entry the loader allocates + maps), reported by
+    /// `svcGetInfo` `UserExceptionContextAddress`. C# `KProcess.ParseProcessInfo`
+    /// allocates this via `AllocateThreadLocalStorage`; here the executor's TLS
+    /// allocator maps the page and hands its address to this setter.
+    pub fn set_process_user_exception_context_address(&mut self, pid: u64, address: u64) {
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.user_exception_context_address = address;
+        }
+    }
+
+    /// Maps a service-owned shared-memory region into `pid`'s address space at
+    /// `va` as [`MemoryState::SHARED_MEMORY`] (`svcMapSharedMemory`). The region's
+    /// physical pages are identity-backed (like
+    /// [`map_process_region`](Self::map_process_region)) so committing them here
+    /// makes the range accessible to the JIT, and the process page table becomes
+    /// the single authority on the `SharedMemory` state a later `svcQueryMemory`
+    /// reports.
+    ///
+    /// The pages are mapped **read-write** so the owning service can populate the
+    /// region; the caller tightens the protection to the guest's requested
+    /// permission with [`protect_shared_memory`](Self::protect_shared_memory) once
+    /// the bytes are written. `size` must be a non-zero multiple of the page size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown,
+    /// `size` is not a non-zero page multiple, or the target range is not free.
+    pub fn map_shared_memory(
+        &mut self,
+        pid: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(ryujinx_horizon_common::kernel_result::INVALID_SIZE);
+        }
+        self.map_process_region(
+            pid,
+            va,
+            size / PAGE_SIZE,
+            MemoryState::SHARED_MEMORY,
+            KMemoryPermission::READ_AND_WRITE,
+        )
+    }
+
+    /// Sets the protection of a mapped region in `pid` to `permission` -- used to
+    /// tighten a freshly-populated shared-memory region to the guest's requested
+    /// permission (`svcMapSharedMemory`'s final permission argument). `size` must
+    /// be a non-zero multiple of the page size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown,
+    /// `size` is not a non-zero page multiple, or the range is not fully mapped.
+    pub fn protect_shared_memory(
+        &mut self,
+        pid: u64,
+        va: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(ryujinx_horizon_common::kernel_result::INVALID_SIZE);
+        }
+        self.processes
+            .get_mut(&pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?
+            .page_table
+            .set_memory_permission(va, size, permission)
+    }
+
+    /// Unmaps a shared-memory region previously mapped by
+    /// [`map_shared_memory`](Self::map_shared_memory) (`svcUnmapSharedMemory`),
+    /// returning the range to the unmapped state. `size` must be a non-zero
+    /// multiple of the page size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown,
+    /// `size` is not a non-zero page multiple, or the range is not shared memory.
+    pub fn unmap_shared_memory(
+        &mut self,
+        pid: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(ryujinx_horizon_common::kernel_result::INVALID_SIZE);
+        }
+        let process = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+        process
+            .page_table
+            .unmap_pages(va, size / PAGE_SIZE, MemoryState::SHARED_MEMORY)
+            .map(|_| ())
+    }
+
+    /// Creates a thread in `pid` (initially paused) and registers it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread(
+        &mut self,
+        pid: u64,
+        name: impl Into<String>,
+        entrypoint: u64,
+        argument: u64,
+        stack_top: u64,
+        priority: usize,
+        core: usize,
+    ) -> ThreadId {
+        let tid = self.next_tid;
+        self.next_tid += 1;
+        let thread = KThread::new(
+            tid, pid, name, entrypoint, argument, stack_top, priority, core,
+        );
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.add_thread(tid);
+        }
+        self.threads.insert(tid, thread);
+        tid
+    }
+
+    /// Makes a registered thread runnable (schedules it).
+    pub fn start_thread(&mut self, tid: ThreadId) {
+        let Some(thread) = self.threads.get_mut(&tid) else {
+            return;
+        };
+        thread.sched_state = ThreadSchedState::RUNNING;
+        let (prio, core) = (thread.priority, thread.active_core);
+        self.scheduler.make_runnable(tid, prio, core);
+    }
+
+    /// Services SVC `number` issued by thread `current_tid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SvcError`] for missing context, capability denial, unimplemented
+    /// or unknown SVCs, or invalid arguments.
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_svc(
+        &mut self,
+        number: u32,
+        guest: &mut impl GuestContext,
+        current_tid: ThreadId,
+    ) -> Result<(), SvcError> {
+        let pid = self
+            .threads
+            .get(&current_tid)
+            .ok_or(SvcError::NoContext)?
+            .owner_process_id;
+        let permitted = self
+            .processes
+            .get(&pid)
+            .ok_or(SvcError::NoContext)?
+            .capabilities
+            .is_svc_permitted(number as usize);
+        if !permitted {
+            return Err(SvcError::NotPermitted(number));
+        }
+
+        match number {
+            svc::SET_HEAP_SIZE => {
+                let size = guest.read_register(1);
+                let base = self.set_heap_size(pid, size)?;
+                guest.write_register(0, 0);
+                guest.write_register(1, base);
+                Ok(())
+            }
+            svc::SET_MEMORY_PERMISSION => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let permission =
+                    KMemoryPermission::from_bits_truncate(guest.read_register(2) as u32);
+                self.processes
+                    .get_mut(&pid)
+                    .ok_or(SvcError::NoContext)?
+                    .page_table
+                    .set_memory_permission(address, size, permission)
+                    .map_err(|_| SvcError::InvalidArgument)?;
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::SET_MEMORY_ATTRIBUTE => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let mask = MemoryAttribute::from_bits_truncate(guest.read_register(2) as u8);
+                let value = MemoryAttribute::from_bits_truncate(guest.read_register(3) as u8);
+                self.processes
+                    .get_mut(&pid)
+                    .ok_or(SvcError::NoContext)?
+                    .page_table
+                    .set_memory_attribute(address, size, mask, value)
+                    .map_err(|_| SvcError::InvalidArgument)?;
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::MAP_MEMORY => {
+                let dst = guest.read_register(0);
+                let src = guest.read_register(1);
+                let size = guest.read_register(2);
+                self.processes
+                    .get_mut(&pid)
+                    .ok_or(SvcError::NoContext)?
+                    .page_table
+                    .map_memory(dst, src, size)
+                    .map_err(|_| SvcError::InvalidArgument)?;
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::UNMAP_MEMORY => {
+                let dst = guest.read_register(0);
+                let src = guest.read_register(1);
+                let size = guest.read_register(2);
+                self.processes
+                    .get_mut(&pid)
+                    .ok_or(SvcError::NoContext)?
+                    .page_table
+                    .unmap_memory(dst, src, size)
+                    .map_err(|_| SvcError::InvalidArgument)?;
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::QUERY_MEMORY => self.svc_query_memory(guest, pid),
+            svc::OUTPUT_DEBUG_STRING => {
+                self.svc_output_debug_string(guest);
+                Ok(())
+            }
+            svc::EXIT_PROCESS => {
+                self.exit_process(pid);
+                Ok(())
+            }
+            svc::EXIT_THREAD => {
+                self.terminate_thread(current_tid);
+                Ok(())
+            }
+            svc::CREATE_THREAD => self.svc_create_thread(guest, pid),
+            svc::START_THREAD => {
+                let handle = guest.read_register(0) as i32;
+                let target = self
+                    .resolve_thread(pid, handle)
+                    .ok_or(SvcError::InvalidArgument)?;
+                self.start_thread(target);
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::SLEEP_THREAD => {
+                // C# `Syscall.SleepThread(long timeout)`:
+                // - `timeout <= 0`: yield without/with core migration (0, -1, -2).
+                // - `timeout > 0`: block the thread until the `KTimeManager`
+                //   timer wakes it after `timeout` nanoseconds.
+                let timeout = guest.read_register(0) as i64;
+                if timeout > 0 {
+                    self.sleeping_threads.insert(current_tid);
+                    self.block_thread(current_tid);
+                } else {
+                    let (prio, core) = self
+                        .threads
+                        .get(&current_tid)
+                        .map_or((0, 0), |t| (t.priority, t.active_core));
+                    self.scheduler.yield_current(core, prio);
+                }
+                Ok(())
+            }
+            svc::GET_THREAD_PRIORITY => {
+                let handle = guest.read_register(1) as i32;
+                let target = self
+                    .resolve_thread(pid, handle)
+                    .ok_or(SvcError::InvalidArgument)?;
+                let prio = self.threads.get(&target).map_or(0, |t| t.priority);
+                guest.write_register(0, 0);
+                guest.write_register(1, prio as u64);
+                Ok(())
+            }
+            svc::SET_THREAD_PRIORITY => {
+                let handle = guest.read_register(0) as i32;
+                let prio = guest.read_register(1) as usize;
+                let target = self
+                    .resolve_thread(pid, handle)
+                    .ok_or(SvcError::InvalidArgument)?;
+                if let Some(thread) = self.threads.get_mut(&target) {
+                    thread.priority = prio;
+                }
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::GET_CURRENT_PROCESSOR_NUMBER => {
+                let core = self.threads.get(&current_tid).map_or(0, |t| t.active_core);
+                guest.write_register(0, core as u64);
+                Ok(())
+            }
+            svc::GET_THREAD_CORE_MASK => {
+                let handle = guest.read_register(2) as i32;
+                let target = self
+                    .resolve_thread(pid, handle)
+                    .ok_or(SvcError::InvalidArgument)?;
+                let thread = self.threads.get(&target).ok_or(SvcError::InvalidArgument)?;
+                guest.write_register(0, 0);
+                guest.write_register(1, thread.preferred_core as u64);
+                guest.write_register(2, thread.affinity_mask);
+                Ok(())
+            }
+            svc::SET_THREAD_CORE_MASK => {
+                let handle = guest.read_register(0) as i32;
+                // The cpuid is a signed `i32`: `-3` (`IdealCoreDontUpdate`) keeps
+                // the preferred core, `-2` (`IdealCoreUseProcessValue`) selects the
+                // process default; a concrete id must be a valid core. Mirrors C#
+                // `KThread.SetCoreAndAffinityMask`.
+                let raw_core = guest.read_register(1) as u32 as i32;
+                let mut mask = guest.read_register(2);
+                let target = self
+                    .resolve_thread(pid, handle)
+                    .ok_or(SvcError::InvalidArgument)?;
+                let default_core = self.processes.get(&pid).map_or(0, |p| p.default_cpu_core);
+                // The preferred-core argument is signed (C# `SetThreadCoreMask`):
+                // `-2` selects the process default (and forces affinity to that core),
+                // `-3` keeps the current preferred core, `-1` means "no preference"
+                // (the assigned core is derived from the affinity mask), and a
+                // concrete id pins to that core. `Some(core)` updates the preferred
+                // core; `None` (the `-1` case) leaves it unset.
+                if raw_core == IDEAL_CORE_USE_PROCESS_VALUE {
+                    mask = 1u64 << default_core;
+                }
+                if let Some(thread) = self.threads.get_mut(&target) {
+                    let new_core = match raw_core {
+                        IDEAL_CORE_USE_PROCESS_VALUE => Some(default_core),
+                        IDEAL_CORE_DONT_UPDATE => Some(thread.preferred_core),
+                        IDEAL_CORE_DONT_CARE => None,
+                        c if c >= 0 => Some(c as usize),
+                        _ => return Err(SvcError::InvalidArgument),
+                    };
+                    let old_affinity = thread.affinity_mask;
+                    if let Some(core) = new_core {
+                        thread.preferred_core = core;
+                    }
+                    thread.affinity_mask = mask;
+                    // C# `KThread.SetCoreAndAffinityMask`: when the affinity changes
+                    // and the core the thread is currently assigned to is no longer
+                    // permitted, migrate it to the preferred core (or, with no
+                    // preference, the highest permitted core). `active_core` is what
+                    // `svcGetCurrentProcessorNumber` reports, so a thread pinned to a
+                    // new core must report it (this kernel has no preemptive
+                    // scheduler, so `active_core` tracks the assignment).
+                    if old_affinity != mask && mask != 0 && (mask >> thread.active_core) & 1 == 0 {
+                        thread.active_core =
+                            new_core.unwrap_or_else(|| 63 - mask.leading_zeros() as usize);
+                    }
+                }
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::CREATE_SESSION => {
+                let id = self.next_object_id;
+                self.next_object_id += 1;
+                self.sessions.insert(id, crate::ipc::KSession::new());
+                let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
+                let server = process
+                    .handle_table
+                    .generate_handle(KObjectId::Session(id))
+                    .map_err(|_| SvcError::InvalidArgument)?;
+                let client = process
+                    .handle_table
+                    .generate_handle(KObjectId::Session(id))
+                    .map_err(|_| SvcError::InvalidArgument)?;
+                guest.write_register(0, 0);
+                guest.write_register(1, server as u64);
+                guest.write_register(2, client as u64);
+                Ok(())
+            }
+            svc::CREATE_EVENT => self.svc_create_event(guest, pid),
+            svc::SIGNAL_EVENT => {
+                let handle = guest.read_register(0) as i32;
+                self.svc_signal_event(pid, handle)?;
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::CLEAR_EVENT | svc::RESET_SIGNAL => {
+                let handle = guest.read_register(0) as i32;
+                let id = self
+                    .resolve_event(pid, handle)
+                    .ok_or(SvcError::InvalidArgument)?;
+                // Both kernel-created and HLE service events clear: in C# every
+                // event is a `KEvent`, so `nn::os` clearing a service-vended
+                // system event (vsync, style-set updates) really un-latches it.
+                if let Some(event) = self.events.get_mut(&id) {
+                    event.clear();
+                } else if let Some(event) = self.service_events.get(&id) {
+                    event.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                }
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::WAIT_SYNCHRONIZATION => self.svc_wait_synchronization(guest, pid, current_tid),
+            svc::CANCEL_SYNCHRONIZATION => {
+                // C# `Syscall.CancelSynchronization` (Syscall.cs:2921): resolve
+                // the thread handle, then cancel its in-flight (or arm its next)
+                // cancellable wait.
+                let handle = guest.read_register(0) as i32;
+                let target = if handle == SELF_THREAD_HANDLE {
+                    Some(current_tid)
+                } else {
+                    self.resolve_thread(pid, handle)
+                };
+                let Some(target) = target else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    return Ok(());
+                };
+                self.cancel_synchronization(target);
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::ARBITRATE_LOCK => {
+                // C# `KAddressArbiter.ArbitrateLock`. The guest mutex is owned in
+                // userspace (a CAS on the lock word, no SVC); the kernel is only
+                // asked to block when the fast path saw contention. X0 is the
+                // current owner's handle, X1 the lock-word address, X2 the
+                // requester's mutex tag (its thread handle).
+                let owner_handle = guest.read_register(0) as u32;
+                let address = guest.read_register(1);
+                let requester_tag = guest.read_register(2) as u32;
+                let mutex_value = read_lock_word(guest, address);
+                // Only block if the lock word still names `owner_handle` with the
+                // has-listeners bit. If the owner already released it (the word
+                // changed), acquisition succeeds immediately and the guest retries
+                // its userspace CAS -- blocking here would deadlock.
+                if mutex_value == (owner_handle | MUTEX_HAS_LISTENERS_MASK) {
+                    self.user_mutex_tags.insert(current_tid, requester_tag);
+                    self.arbitrate_lock_wait(address, current_tid);
+                }
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::ARBITRATE_UNLOCK => {
+                // C# `KAddressArbiter.ArbitrateUnlock`: hand the mutex to its
+                // highest-priority waiter (waking it) and atomically write the
+                // new owner's tag into the guest lock word (or 0 when no
+                // waiters remain) so the woken thread returns owning the lock.
+                let address = guest.read_register(0);
+                let mutex_value = self.mutex_unlock(address);
+                guest.atomic_store_u32(address, mutex_value);
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::WAIT_PROCESS_WIDE_KEY_ATOMIC => {
+                // Condition-variable wait (Horizon `WaitProcessWideKeyAtomic`):
+                // atomically release the held mutex, publish that the condition
+                // variable now has a waiter, then block on the key.
+                let mutex = guest.read_register(0);
+                let cond_var = guest.read_register(1);
+                let tag = guest.read_register(2) as u32;
+                let timeout = guest.read_register(3) as i64;
+                let mutex_value = self.condvar_wait(mutex, cond_var, tag, current_tid, timeout);
+                guest.atomic_store_u32(cond_var, 1);
+                guest.atomic_store_u32(mutex, mutex_value);
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::SIGNAL_PROCESS_WIDE_KEY => {
+                let address = guest.read_register(0);
+                let count = guest.read_register(1) as i32;
+                self.signal_process_wide_key(guest, address, count);
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::GET_SYSTEM_TICK => {
+                let tick = self.current_system_tick();
+                guest.write_register(0, tick);
+                Ok(())
+            }
+            svc::GET_PROCESS_ID => {
+                // C# `Syscall.GetProcessId` (Syscall.cs:31): the handle in `W1`
+                // names a process (or the current-process pseudo-handle), or a
+                // thread whose owner process is reported; anything else is a
+                // guest-visible `InvalidHandle`. The previous arm ignored the
+                // handle and always reported the caller's pid.
+                let handle = guest.read_register(1) as i32;
+                let target = if handle == SELF_PROCESS_HANDLE {
+                    Some(pid)
+                } else if handle == SELF_THREAD_HANDLE {
+                    // C#: `GetKProcess` misses, `GetKThread` maps the pseudo-handle
+                    // to the current thread, whose owner is the current process.
+                    Some(pid)
+                } else {
+                    match self
+                        .processes
+                        .get(&pid)
+                        .and_then(|p| p.handle_table.get_object(handle))
+                    {
+                        Some(KObjectId::Process(target_pid)) => Some(target_pid),
+                        Some(KObjectId::Thread(tid)) => {
+                            self.threads.get(&tid).map(|t| t.owner_process_id)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(target_pid) = target {
+                    guest.write_register(0, 0);
+                    guest.write_register(1, target_pid);
+                } else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    guest.write_register(1, 0);
+                }
+                Ok(())
+            }
+            svc::GET_THREAD_ID => {
+                // C# `Syscall.GetThreadId` (Syscall.cs:2727): resolve the handle
+                // in `W1` via the process handle table (`GetKThread`, which also
+                // maps the current-thread pseudo-handle) and return THAT thread's
+                // unique id -- not the caller's. Games key per-thread registries
+                // on this id: the nnSdk fills `ThreadType+0x1B8` by calling
+                // `svcGetThreadId(new thread's handle)` from the CREATOR thread
+                // (`ThreadManagerImplByHorizon::CreateThread`), so answering with
+                // the caller's id aliased every created thread to its creator --
+                // Z-A's thread-object registry then handed all four Havok pool
+                // workers one shared object and the startup handshake deadlocked.
+                let handle = guest.read_register(1) as i32;
+                let target = if handle == SELF_THREAD_HANDLE {
+                    Some(current_tid)
+                } else {
+                    self.resolve_thread(pid, handle)
+                };
+                if let Some(tid) = target {
+                    guest.write_register(0, 0);
+                    guest.write_register(1, u64::from(tid));
+                } else {
+                    // C#: `threadUid = 0` + `InvalidHandle`.
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    guest.write_register(1, 0);
+                }
+                Ok(())
+            }
+            svc::CLOSE_HANDLE => {
+                let handle = guest.read_register(0) as i32;
+                let closed = self.close_handle(pid, handle);
+                guest.write_register(
+                    0,
+                    if closed {
+                        0
+                    } else {
+                        u64::from(invalid_handle_code())
+                    },
+                );
+                Ok(())
+            }
+            svc::GET_INFO => {
+                self.svc_get_info(guest, pid, current_tid);
+                Ok(())
+            }
+            svc::SET_THREAD_ACTIVITY => {
+                let handle = guest.read_register(0) as i32;
+                let pause = guest.read_register(1) != 0;
+                let code = match self.set_thread_activity(pid, current_tid, handle, pause) {
+                    Ok(_) => 0u64,
+                    Err(res) => result_code_x0(res),
+                };
+                guest.write_register(0, code);
+                Ok(())
+            }
+            svc::WAIT_FOR_ADDRESS => {
+                // C# `Syscall.WaitForAddress` -> `KAddressArbiter.WaitForAddress*`.
+                // X0 = address, X1 = ArbitrationType, X2 = value (i32), X3 = timeout.
+                let address = guest.read_register(0);
+                let arb_type = guest.read_register(1) as u32;
+                let value = guest.read_register(2) as i32;
+                let timeout = guest.read_register(3) as i64;
+                self.svc_wait_for_address(guest, current_tid, address, arb_type, value, timeout);
+                Ok(())
+            }
+            svc::SIGNAL_TO_ADDRESS => {
+                // C# `Syscall.SignalToAddress` -> `KAddressArbiter.Signal*`.
+                // X0 = address, X1 = SignalType, X2 = value (i32), X3 = count (i32).
+                let address = guest.read_register(0);
+                let sig_type = guest.read_register(1) as u32;
+                let value = guest.read_register(2) as i32;
+                let count = guest.read_register(3) as i32;
+                self.svc_signal_to_address(guest, address, sig_type, value, count);
+                Ok(())
+            }
+            svc::CREATE_TRANSFER_MEMORY => self.svc_create_transfer_memory(guest, pid),
+            svc::MAP_PHYSICAL_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.map_physical_memory(pid, address, size) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                Ok(())
+            }
+            svc::UNMAP_PHYSICAL_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.unmap_physical_memory(pid, address, size) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                Ok(())
+            }
+            svc::FLUSH_ENTIRE_DATA_CACHE
+            | svc::FLUSH_DATA_CACHE
+            | svc::FLUSH_PROCESS_DATA_CACHE => {
+                // Host RAM is coherent across CPU/GPU threads; mirrors C#
+                // `Syscall.FlushProcessDataCache` returning `Result.Success`.
+                guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::BREAK => Ok(()),
+            // The process-local memory-aliasing SVCs (`MapMemory`/`UnmapMemory`)
+            // are serviced above against the page table's real host backend,
+            // `CreateTransferMemory` (0x15) and the physical-memory SVCs
+            // (`Map`/`UnmapPhysicalMemory`, 0x2C/0x2D) just above. The
+            // shared-memory object SVCs (`Map`/`UnmapSharedMemory`, 0x13/0x14)
+            // act on HLE service-host handles and are serviced by the executor
+            // before reaching here; the inter-process / debug / device SVCs
+            // (0x1F, 0x41..) belong to later subsystems. The request/reply IPC
+            // SVCs (0x21 etc.) are serviced by the HLE `ipc_bridge` (Phase 7)
+            // before reaching here.
+            0x13..=0x14 | 0x1F | 0x21 | 0x41..=0x78 => Err(SvcError::NotImplemented(number)),
+            other => Err(SvcError::Unknown(other)),
+        }
+    }
+
+    /// Dispatch a supervisor call using the Switch `AArch32` register ABI
+    /// (mirrors C# `SyscallDispatch.Dispatch32` / `SyscallGenerator.RegisterAllocatorA32`).
+    ///
+    /// Unpacks 32-bit guest registers (`R0..R7`, combining split 64-bit register
+    /// pairs and `out`-param `R0` reuse) into the canonical 64-bit register view,
+    /// delegates to [`handle_svc`](Self::handle_svc), and packs results (splitting
+    /// 64-bit outputs across `(lo, hi)` pairs and zeroing unused `R0..R3`) back
+    /// into the 32-bit guest context.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`SvcError`] returned by [`handle_svc`](Self::handle_svc).
+    pub fn handle_svc_32(
+        &mut self,
+        number: u32,
+        guest: &mut impl GuestContext,
+        current_tid: ThreadId,
+    ) -> Result<(), SvcError> {
+        struct A32SvcAdapter<'a, G: GuestContext> {
+            inner: &'a mut G,
+            regs: [u64; 8],
+        }
+
+        impl<G: GuestContext> GuestContext for A32SvcAdapter<'_, G> {
+            fn read_register(&self, index: usize) -> u64 {
+                self.regs.get(index).copied().unwrap_or(0)
+            }
+            fn write_register(&mut self, index: usize, value: u64) {
+                if let Some(slot) = self.regs.get_mut(index) {
+                    *slot = value;
+                }
+            }
+            fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
+                self.inner.read_memory(address, len)
+            }
+            fn write_memory(&mut self, address: u64, data: &[u8]) {
+                self.inner.write_memory(address, data);
+            }
+            fn atomic_load_u32(&self, address: u64) -> Option<u32> {
+                self.inner.atomic_load_u32(address)
+            }
+            fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
+                self.inner.atomic_store_u32(address, value)
+            }
+            fn atomic_compare_exchange_u32(
+                &mut self,
+                address: u64,
+                current: u32,
+                new: u32,
+            ) -> Option<Result<u32, u32>> {
+                self.inner
+                    .atomic_compare_exchange_u32(address, current, new)
+            }
+        }
+
+        let unpacked = unpack_a32_svc_regs(number, guest);
+        let mut adapter = A32SvcAdapter {
+            inner: guest,
+            regs: unpacked,
+        };
+        let outcome = self.handle_svc(number, &mut adapter, current_tid);
+        if outcome.is_ok() {
+            pack_a32_svc_regs(number, &adapter.regs, adapter.inner);
+        }
+        outcome
+    }
+
+    // --- SVC implementations ---
+
+    /// Grows or shrinks the process heap to `new_size`, allocating/freeing pages
+    /// and (un)mapping them as `Heap`. Returns the heap base address.
+    fn set_heap_size(&mut self, pid: u64, new_size: u64) -> Result<u64, SvcError> {
+        let (heap_base, current) = {
+            let process = self.processes.get(&pid).ok_or(SvcError::NoContext)?;
+            (
+                process.page_table.layout().heap_region_start,
+                process.heap_size,
+            )
+        };
+
+        if new_size > current {
+            let pages = (new_size - current) / PAGE_SIZE;
+            let list = self
+                .memory_manager
+                .region_mut(0)
+                .ok_or(SvcError::NoContext)?
+                .allocate_pages(pages)
+                .map_err(|_| SvcError::InvalidArgument)?;
+            self.processes
+                .get_mut(&pid)
+                .ok_or(SvcError::NoContext)?
+                .page_table
+                .map_pages(
+                    heap_base + current,
+                    &list,
+                    MemoryState::HEAP,
+                    KMemoryPermission::READ_AND_WRITE,
+                )
+                .map_err(|_| SvcError::InvalidArgument)?;
+        } else if new_size < current {
+            let pages = (current - new_size) / PAGE_SIZE;
+            let freed = self
+                .processes
+                .get_mut(&pid)
+                .ok_or(SvcError::NoContext)?
+                .page_table
+                .unmap_pages(heap_base + new_size, pages, MemoryState::HEAP)
+                .map_err(|_| SvcError::InvalidArgument)?;
+            // Return the freed physical pages to the pool (a real backend recovers
+            // them; the bookkeeping-only backend yields an empty list).
+            for node in freed.nodes() {
+                self.memory_manager
+                    .decrement_pages_reference_count(node.address, node.pages_count);
+            }
+        }
+
+        self.processes
+            .get_mut(&pid)
+            .ok_or(SvcError::NoContext)?
+            .heap_size = new_size;
+        Ok(heap_base)
+    }
+
+    /// `svcMapPhysicalMemory` (SVC 0x2c): maps fresh anonymous physical pages
+    /// into the unmapped portions of the process's alias region as `Heap`,
+    /// allocating the pages from the application memory pool. Mirrors C#
+    /// `Syscall.MapPhysicalMemory`: returns exact HOS kernel `Result` codes
+    /// (such as `OutOfMemory` when a game probes available physical memory in
+    /// a loop) in `x0` rather than aborting the process.
+    fn map_physical_memory(
+        &mut self,
+        pid: u64,
+        address: u64,
+        size: u64,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        self.validate_physical_memory_args(pid, address, size)?;
+
+        let unmapped_pages = self
+            .processes
+            .get(&pid)
+            .ok_or(kernel_result::INVALID_STATE)?
+            .page_table
+            .unmapped_pages_in(address, size);
+        // Already fully backed: nothing to allocate or map (C# returns success
+        // when `mappedSize == size`).
+        if unmapped_pages == 0 {
+            return Ok(());
+        }
+
+        let list = self
+            .memory_manager
+            .region_mut(0)
+            .ok_or(kernel_result::OUT_OF_MEMORY)?
+            .allocate_pages(unmapped_pages)
+            .map_err(|_| kernel_result::OUT_OF_MEMORY)?;
+
+        let result = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(kernel_result::INVALID_STATE)?
+            .page_table
+            .map_physical_memory(address, size, &list);
+        if let Err(err) = result {
+            // Mapping failed: return the freshly-allocated pages to the pool.
+            for node in list.nodes() {
+                self.memory_manager
+                    .decrement_pages_reference_count(node.address, node.pages_count);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// `svcUnmapPhysicalMemory` (SVC 0x2d): unmaps the `Heap` pages previously
+    /// placed in the alias region by [`map_physical_memory`](Self::map_physical_memory),
+    /// returning their physical pages to the pool. Mirrors C#
+    /// `Syscall.UnmapPhysicalMemory`.
+    fn unmap_physical_memory(
+        &mut self,
+        pid: u64,
+        address: u64,
+        size: u64,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        self.validate_physical_memory_args(pid, address, size)?;
+
+        let freed = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(kernel_result::INVALID_STATE)?
+            .page_table
+            .unmap_physical_memory(address, size)?;
+        for node in freed.nodes() {
+            self.memory_manager
+                .decrement_pages_reference_count(node.address, node.pages_count);
+        }
+        Ok(())
+    }
+
+    /// Shared argument validation for the physical-memory SVCs (0x2c/0x2d):
+    /// page-aligned non-zero range, no end-address overflow, a non-zero personal
+    /// mm heap, and full containment in the alias region. Mirrors the exact
+    /// HOS `Result` codes in C# `Syscall.MapPhysicalMemory`/`UnmapPhysicalMemory`.
+    fn validate_physical_memory_args(
+        &self,
+        pid: u64,
+        address: u64,
+        size: u64,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        if address % PAGE_SIZE != 0 {
+            return Err(kernel_result::INVALID_ADDRESS);
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(kernel_result::INVALID_SIZE);
+        }
+        // `address + size <= address` (overflow or zero size) is out of range.
+        let Some(end_addr) = address.checked_add(size) else {
+            return Err(kernel_result::INVALID_MEM_RANGE);
+        };
+
+        let process = self
+            .processes
+            .get(&pid)
+            .ok_or(kernel_result::INVALID_STATE)?;
+        // A process with no personal mm heap declared cannot map physical memory.
+        if process.system_resource_size == 0 {
+            return Err(kernel_result::INVALID_STATE);
+        }
+
+        let layout = process.page_table.layout();
+        let inside_addr_space =
+            address >= layout.addr_space_start && end_addr <= layout.addr_space_end;
+        let inside_alias_region =
+            address >= layout.alias_region_start && end_addr <= layout.alias_region_end;
+        if !inside_addr_space || !inside_alias_region {
+            return Err(kernel_result::INVALID_MEM_RANGE);
+        }
+        Ok(())
+    }
+
+    /// Writes the `MemoryInfo` for the queried address into guest memory.
+    fn svc_query_memory(&self, guest: &mut impl GuestContext, pid: u64) -> Result<(), SvcError> {
+        let info_ptr = guest.read_register(0);
+        let address = guest.read_register(2);
+        let info = self
+            .processes
+            .get(&pid)
+            .ok_or(SvcError::NoContext)?
+            .page_table
+            .query_memory(address);
+
+        if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+            eprintln!(
+                "[querymem] addr={:#x} -> base={:#x} size={:#x} state={} perm={:#x}",
+                address,
+                info.address,
+                info.size,
+                info.state.index(),
+                info.permission.bits(),
+            );
+        }
+        let mut buf = [0u8; 0x28];
+        buf[0..8].copy_from_slice(&info.address.to_le_bytes());
+        buf[8..16].copy_from_slice(&info.size.to_le_bytes());
+        buf[16..20].copy_from_slice(&u32::from(info.state.index()).to_le_bytes());
+        buf[20..24].copy_from_slice(&u32::from(info.attribute.bits()).to_le_bytes());
+        buf[24..28].copy_from_slice(&info.permission.bits().to_le_bytes());
+        buf[28..32].copy_from_slice(&(info.ipc_ref_count as u32).to_le_bytes());
+        buf[32..36].copy_from_slice(&(info.device_ref_count as u32).to_le_bytes());
+        guest.write_memory(info_ptr, &buf);
+        guest.write_register(0, 0);
+        guest.write_register(1, 0); // page info
+        Ok(())
+    }
+
+    fn svc_output_debug_string(&mut self, guest: &mut impl GuestContext) {
+        let ptr = guest.read_register(0);
+        let len = guest.read_register(1) as usize;
+        let bytes = guest.read_memory(ptr, len);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // The guest's diagnostic channel; surface it like C# `Logger` does.
+        if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+            eprintln!("[guest] {text}");
+        }
+        self.debug_output.push(text);
+        guest.write_register(0, 0);
+    }
+
+    fn svc_create_thread(
+        &mut self,
+        guest: &mut impl GuestContext,
+        pid: u64,
+    ) -> Result<(), SvcError> {
+        let entry = guest.read_register(1);
+        let arg = guest.read_register(2);
+        let stack = guest.read_register(3);
+        let priority = guest.read_register(4) as usize;
+        // The cpuid is a signed `i32`: `-2` (`IdealCoreUseProcessValue`) means the
+        // process's default core; a concrete id must be a valid core. Mirrors C#
+        // `Syscall.CreateThread`. (Read as the low 32 bits so the sign is kept.)
+        let raw_core = guest.read_register(5) as u32 as i32;
+        let process = self.processes.get(&pid).ok_or(SvcError::NoContext)?;
+        let core = if raw_core == IDEAL_CORE_USE_PROCESS_VALUE {
+            process.default_cpu_core
+        } else if raw_core >= 0 {
+            raw_core as usize
+        } else {
+            return Err(SvcError::InvalidArgument);
+        };
+        if core >= self.scheduler.cores() || priority >= PRIORITIES_COUNT {
+            return Err(SvcError::InvalidArgument);
+        }
+        let tid = self.create_thread(pid, "thread", entry, arg, stack, priority, core);
+        let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
+        let handle = process
+            .handle_table
+            .generate_handle(KObjectId::Thread(tid))
+            .map_err(|_| SvcError::InvalidArgument)?;
+        guest.write_register(0, 0);
+        guest.write_register(1, handle as u64);
+        Ok(())
+    }
+
+    /// `svcCreateTransferMemory(out handle, address, size, permission)`: create a
+    /// transfer-memory object over the calling process's own `[address, size)`
+    /// range, borrowing those pages at `permission`, and return its handle.
+    /// Mirrors C# `Syscall.CreateTransferMemory`.
+    fn svc_create_transfer_memory(
+        &mut self,
+        guest: &mut impl GuestContext,
+        pid: u64,
+    ) -> Result<(), SvcError> {
+        let address = guest.read_register(1);
+        let size = guest.read_register(2);
+        let permission = KMemoryPermission::from_bits_truncate(guest.read_register(3) as u32);
+
+        // Validate like the kernel: page-aligned address/size, non-zero, no
+        // overflow, and a permission of None / R / RW (Write-only is rejected).
+        if address % PAGE_SIZE != 0
+            || size == 0
+            || size % PAGE_SIZE != 0
+            || address.checked_add(size).is_none()
+            || permission.bits() & !KMemoryPermission::READ_AND_WRITE.bits() != 0
+            || permission == KMemoryPermission::WRITE
+        {
+            return Err(SvcError::InvalidArgument);
+        }
+
+        let page_list = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(SvcError::NoContext)?
+            .page_table
+            .borrow_transfer_memory(address, size, permission)
+            .map_err(|_| SvcError::InvalidArgument)?;
+
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        self.transfer_memories
+            .insert(id, KTransferMemory::new(pid, page_list, permission));
+        let handle = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(SvcError::NoContext)?
+            .handle_table
+            .generate_handle(KObjectId::TransferMemory(id))
+            .map_err(|_| SvcError::InvalidArgument)?;
+        guest.write_register(0, 0);
+        guest.write_register(1, handle as u64);
+        Ok(())
+    }
+
+    /// Register an HLE service event (its shared readable half) under a fresh
+    /// process handle, returning that handle. The handle is a genuine kernel event
+    /// handle: the guest waits on it through `svcWaitSynchronization` exactly like
+    /// a kernel-created event, and a host-side signal on the shared event is
+    /// observed here. The CPU<->service bridge calls this for each event an IPC
+    /// reply hands back, so the guest's copy handle is kernel-resolvable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SvcError::NoContext`] if the process is unknown, or
+    /// [`SvcError::InvalidArgument`] if its handle table is exhausted.
+    pub fn register_service_event(
+        &mut self,
+        pid: u64,
+        readable: Arc<Mutex<crate::threading::event::KReadableEvent>>,
+    ) -> Result<i32, SvcError> {
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        self.service_events.insert(id, readable);
+        self.processes
+            .get_mut(&pid)
+            .ok_or(SvcError::NoContext)?
+            .handle_table
+            .generate_handle(KObjectId::Event(id))
+            .map_err(|_| SvcError::InvalidArgument)
+    }
+
+    fn svc_create_event(
+        &mut self,
+        guest: &mut impl GuestContext,
+        pid: u64,
+    ) -> Result<(), SvcError> {
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        self.events.insert(id, KEvent::new());
+        let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
+        let write_handle = process
+            .handle_table
+            .generate_handle(KObjectId::Event(id))
+            .map_err(|_| SvcError::InvalidArgument)?;
+        let read_handle = process
+            .handle_table
+            .generate_handle(KObjectId::Event(id))
+            .map_err(|_| SvcError::InvalidArgument)?;
+        guest.write_register(0, 0);
+        guest.write_register(1, write_handle as u64);
+        guest.write_register(2, read_handle as u64);
+        Ok(())
+    }
+
+    fn svc_signal_event(&mut self, pid: u64, handle: i32) -> Result<(), SvcError> {
+        let id = self
+            .resolve_event(pid, handle)
+            .ok_or(SvcError::InvalidArgument)?;
+        let woken = self
+            .events
+            .get_mut(&id)
+            .map(KEvent::signal)
+            .unwrap_or_default();
+        // Threads parked in `svcWaitSynchronization` learn which handle
+        // signalled (and leave the wait's other targets) before waking.
+        for tid in &woken {
+            self.complete_sync_wait(*tid, WaitTarget::Event(id));
+        }
+        self.wake_threads(&woken);
+        Ok(())
+    }
+
+    fn svc_wait_synchronization(
+        &mut self,
+        guest: &mut impl GuestContext,
+        pid: u64,
+        current_tid: ThreadId,
+    ) -> Result<(), SvcError> {
+        let handles_ptr = guest.read_register(1);
+        let count = guest.read_register(2) as usize;
+
+        // C# `KThread.MaxWaitSyncObjects`: more than 64 handles is rejected
+        // before anything is read.
+        if count > 64 {
+            let code = ryujinx_horizon_common::kernel_result::MAXIMUM_EXCEEDED.error_code();
+            guest.write_register(0, u64::from(u32::from_ne_bytes(code.to_ne_bytes())));
+            return Ok(());
+        }
+        let bytes = guest.read_memory(handles_ptr, count * 4);
+
+        // Resolve each handle to a waitable: an event, or a thread (signalled by
+        // its exit -- the `svcWaitSynchronization` form of a thread join). Any
+        // other kind is a divergence from C# (where the game only waits on
+        // `KSynchronizationObject`s it was really vended), so stop with a report
+        // naming the handle and what the table holds for it.
+        let mut targets = Vec::with_capacity(count);
+        for chunk in bytes.chunks_exact(4) {
+            let handle = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let Some(target) = self.resolve_waitable(pid, handle) else {
+                return Err(SvcError::UnwaitableHandle(format!(
+                    "{handle:#x} -> {}",
+                    self.describe_handle(pid, handle)
+                )));
+            };
+            targets.push(target);
+        }
+
+        if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+            for (chunk, target) in bytes.chunks_exact(4).zip(&targets) {
+                let handle = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let kind = match target {
+                    WaitTarget::Event(id) if self.events.contains_key(id) => "kernel event",
+                    WaitTarget::Event(_) => "service event",
+                    WaitTarget::Thread(_) => "thread",
+                };
+                eprintln!(
+                    "[wait] tid={current_tid} handle={handle:#x} -> {target:?} kind={kind} signaled={}",
+                    self.target_is_signaled(*target)
+                );
+            }
+        }
+
+        // If any is already signalled, return its index immediately.
+        if let Some(index) = targets.iter().position(|t| self.target_is_signaled(*t)) {
+            guest.write_register(0, 0);
+            guest.write_register(1, index as u64);
+            return Ok(());
+        }
+
+        // A zero timeout polls: nothing is signalled, so report `TimedOut`
+        // without parking (C# `KSynchronization.WaitFor`).
+        if guest.read_register(3) == 0 {
+            guest.write_register(0, u64::from(timed_out_code()));
+            return Ok(());
+        }
+
+        // An armed `svcCancelSynchronization` cancels the wait before it parks
+        // (C# `KSynchronization.WaitFor` checking `SyncCancelled` ahead of the
+        // wait registration).
+        if self
+            .threads
+            .get(&current_tid)
+            .is_some_and(|t| t.sync_cancelled)
+        {
+            if let Some(thread) = self.threads.get_mut(&current_tid) {
+                thread.sync_cancelled = false;
+            }
+            guest.write_register(0, u64::from(cancelled_code()));
+            return Ok(());
+        }
+
+        // Otherwise block: register the thread on every event target, record
+        // the wait, and deschedule. The completing signal (or thread exit, or
+        // the CPU runtime's timeout) finalises `X0`/`X1` on wake through
+        // [`take_sync_result`](Self::take_sync_result).
+        for target in &targets {
+            if let WaitTarget::Event(id) = target {
+                self.event_add_waiter(*id, current_tid);
+            }
+        }
+        self.sync_waits.insert(
+            current_tid,
+            SyncWait {
+                targets,
+                signaled_index: None,
+                cancelled: false,
+            },
+        );
+        self.block_thread(current_tid);
+        Ok(())
+    }
+
+    /// C# `KThread.CancelSynchronization` (KThread.cs:744): a thread parked in
+    /// a cancellable `svcWaitSynchronization` wakes with `Cancelled`; a thread
+    /// not currently waiting has the flag armed so its next wait cancels
+    /// immediately.
+    fn cancel_synchronization(&mut self, tid: ThreadId) {
+        if self
+            .sync_waits
+            .get(&tid)
+            .is_some_and(|wait| wait.signaled_index.is_none())
+        {
+            let targets = self
+                .sync_waits
+                .get_mut(&tid)
+                .map(|wait| {
+                    wait.cancelled = true;
+                    wait.targets.clone()
+                })
+                .unwrap_or_default();
+            for target in targets {
+                if let WaitTarget::Event(id) = target {
+                    self.event_remove_waiter(id, tid);
+                }
+            }
+            self.wake_threads(&[tid]);
+        } else if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.sync_cancelled = true;
+        }
+    }
+
+    /// Resolves a `svcWaitSynchronization` handle to its wait target.
+    fn resolve_waitable(&self, pid: u64, handle: i32) -> Option<WaitTarget> {
+        match self.processes.get(&pid)?.handle_table.get_object(handle)? {
+            KObjectId::Event(id) => Some(WaitTarget::Event(id)),
+            KObjectId::Thread(tid) => Some(WaitTarget::Thread(tid)),
+            _ => None,
+        }
+    }
+
+    /// Whether a wait target is currently signalled: an event's latch, or --
+    /// for a thread -- whether it has terminated (a thread absent from the
+    /// table has been reaped after exiting, so it counts as signalled too).
+    fn target_is_signaled(&self, target: WaitTarget) -> bool {
+        match target {
+            WaitTarget::Event(id) => self.event_is_signaled(id),
+            WaitTarget::Thread(tid) => self.threads.get(&tid).is_none_or(|t| t.terminated),
+        }
+    }
+
+    /// Marks `tid`'s parked `svcWaitSynchronization` as completed by `target`:
+    /// records the handle index to report and deregisters the thread from the
+    /// wait's other event targets (their waiter lists must not keep waking a
+    /// thread whose wait already completed).
+    fn complete_sync_wait(&mut self, tid: ThreadId, target: WaitTarget) {
+        let Some(wait) = self.sync_waits.get_mut(&tid) else {
+            return;
+        };
+        let Some(index) = wait.targets.iter().position(|t| *t == target) else {
+            return;
+        };
+        wait.signaled_index = Some(index as u64);
+        let others: Vec<WaitTarget> = wait
+            .targets
+            .iter()
+            .copied()
+            .filter(|t| *t != target)
+            .collect();
+        for other in others {
+            if let WaitTarget::Event(id) = other {
+                self.event_remove_waiter(id, tid);
+            }
+        }
+    }
+
+    /// Completes and wakes any parked `svcWaitSynchronization` whose target
+    /// became signalled outside an SVC -- an HLE service thread signalling a
+    /// service event (vsync, style-set updates) has no scheduler access, so
+    /// the CPU runtime calls this periodically to deliver those signals. (In
+    /// C# every event is a kernel `KEvent` whose `Signal()` runs the
+    /// scheduler directly; this reconciliation is the HLE-host equivalent.)
+    pub fn reconcile_sync_waits(&mut self) {
+        let ready: Vec<(ThreadId, WaitTarget)> = self
+            .sync_waits
+            .iter()
+            .filter(|(_, wait)| wait.signaled_index.is_none())
+            .filter_map(|(tid, wait)| {
+                wait.targets
+                    .iter()
+                    .find(|t| self.target_is_signaled(**t))
+                    .map(|t| (*tid, *t))
+            })
+            .collect();
+        for (tid, target) in &ready {
+            self.complete_sync_wait(*tid, *target);
+        }
+        self.wake_threads(&ready.iter().map(|(tid, _)| *tid).collect::<Vec<_>>());
+    }
+
+    /// Reads-and-clears the completed `svcWaitSynchronization` result for `tid`
+    /// once it wakes: `(Success, index)` if a signal completed the wait, or
+    /// `(TimedOut, 0)` if the timer woke it -- in which case its stale waiter
+    /// registrations are removed. Mirrors C# `KThread.ObjSyncResult` +
+    /// `KSynchronizationObject.RemoveWaitingThread`.
+    pub fn take_sync_result(&mut self, tid: ThreadId) -> (u32, u64) {
+        let Some(wait) = self.sync_waits.remove(&tid) else {
+            return (timed_out_code(), 0);
+        };
+        if wait.cancelled {
+            // `svcCancelSynchronization` woke the wait; its targets were already
+            // deregistered by `cancel_synchronization`.
+            return (cancelled_code(), 0);
+        }
+        if let Some(index) = wait.signaled_index {
+            return (0, index);
+        }
+        for target in &wait.targets {
+            if let WaitTarget::Event(id) = target {
+                self.event_remove_waiter(*id, tid);
+            }
+        }
+        (timed_out_code(), 0)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn svc_get_info(&mut self, guest: &mut impl GuestContext, pid: u64, current_tid: ThreadId) {
+        use ryujinx_horizon_common::kernel_result;
+
+        let info_id = guest.read_register(1);
+        let handle = guest.read_register(2) as u32 as i32;
+        let sub_id = guest.read_register(3);
+
+        // Pre-compute current 19.2 MHz tick if queried.
+        let tick_now = if info_id == info::THREAD_TICK_COUNT {
+            self.current_system_tick()
+        } else {
+            0
+        };
+        let current_core = self
+            .threads
+            .get(&current_tid)
+            .map_or(0usize, |t| t.active_core);
+
+        let outcome: Result<u64, ryujinx_horizon_common::Result> =
+            self.processes
+                .get(&pid)
+                .map_or(Err(kernel_result::INVALID_HANDLE), |process| {
+                    let layout = process.page_table.layout();
+                    let total_memory = layout.heap_region_end - layout.heap_region_start;
+                    let used_memory = process.image_and_stack_size + process.heap_size;
+                    let system_resource = process.system_resource_size;
+                    match info_id {
+                        info::CORE_MASK => Ok(process.capabilities.allowed_cpu_cores_mask),
+                        info::PRIORITY_MASK => Ok(process.capabilities.allowed_thread_prios_mask),
+                        info::ALIAS_REGION_ADDRESS => Ok(layout.alias_region_start),
+                        info::ALIAS_REGION_SIZE => {
+                            Ok(layout.alias_region_end - layout.alias_region_start)
+                        }
+                        info::HEAP_REGION_ADDRESS => Ok(layout.heap_region_start),
+                        info::HEAP_REGION_SIZE => {
+                            Ok(layout.heap_region_end - layout.heap_region_start)
+                        }
+                        info::TOTAL_MEMORY_SIZE => Ok(total_memory),
+                        info::USED_MEMORY_SIZE | info::USED_NON_SYSTEM_MEMORY_SIZE => {
+                            Ok(used_memory)
+                        }
+                        info::TOTAL_NON_SYSTEM_MEMORY_SIZE => {
+                            Ok(total_memory.saturating_sub(system_resource))
+                        }
+                        info::SYSTEM_RESOURCE_SIZE_TOTAL => Ok(system_resource),
+                        info::SYSTEM_RESOURCE_SIZE_USED => Ok(0),
+                        info::ASLR_REGION_ADDRESS => Ok(layout.aslr_region_start),
+                        info::ASLR_REGION_SIZE => {
+                            Ok(layout.aslr_region_end - layout.aslr_region_start)
+                        }
+                        info::STACK_REGION_ADDRESS => Ok(layout.stack_region_start),
+                        info::STACK_REGION_SIZE => {
+                            Ok(layout.stack_region_end - layout.stack_region_start)
+                        }
+                        info::PROGRAM_ID => Ok(process.title_id),
+                        info::USER_EXCEPTION_CONTEXT_ADDRESS => {
+                            Ok(process.user_exception_context_address)
+                        }
+                        info::ALIAS_REGION_EXTRA_SIZE => Ok(layout.alias_region_extra_size),
+                        info::IS_APPLICATION => Ok(u64::from(process.is_application)),
+                        info::FREE_THREAD_COUNT => {
+                            // Switch default application thread resource limit = 608.
+                            const DEFAULT_THREAD_LIMIT: usize = 608;
+                            Ok(
+                                DEFAULT_THREAD_LIMIT.saturating_sub(process.thread_ids.len())
+                                    as u64,
+                            )
+                        }
+                        info::DEBUGGER_ATTACHED | info::RESOURCE_LIMIT => {
+                            if handle != 0 {
+                                Err(kernel_result::INVALID_HANDLE)
+                            } else if sub_id != 0 {
+                                Err(kernel_result::INVALID_COMBINATION)
+                            } else {
+                                Ok(0)
+                            }
+                        }
+                        info::IDLE_TICK_COUNT => {
+                            let sub_i64 = i64::from_ne_bytes(sub_id.to_ne_bytes());
+                            if handle != 0 {
+                                Err(kernel_result::INVALID_HANDLE)
+                            } else if sub_i64 != -1 && sub_id != current_core as u64 {
+                                Err(kernel_result::INVALID_COMBINATION)
+                            } else {
+                                Ok(0)
+                            }
+                        }
+                        info::RANDOM_ENTROPY => {
+                            if handle != 0 {
+                                Err(kernel_result::INVALID_HANDLE)
+                            } else if sub_id > 3 {
+                                Err(kernel_result::INVALID_COMBINATION)
+                            } else {
+                                Ok(process.random_entropy[sub_id as usize])
+                            }
+                        }
+                        info::THREAD_TICK_COUNT => {
+                            let sub_i64 = i64::from_ne_bytes(sub_id.to_ne_bytes());
+                            if !(-1..=3).contains(&sub_i64) {
+                                Err(kernel_result::INVALID_COMBINATION)
+                            } else if handle != SELF_THREAD_HANDLE
+                                && self.resolve_thread(pid, handle).is_none()
+                            {
+                                Err(kernel_result::INVALID_HANDLE)
+                            } else if sub_i64 != -1 && sub_id != current_core as u64 {
+                                Ok(0)
+                            } else {
+                                Ok(tick_now)
+                            }
+                        }
+                        info::IS_SVC_PERMITTED => {
+                            if handle != 0 {
+                                Err(kernel_result::INVALID_HANDLE)
+                            } else {
+                                Ok(u64::from(
+                                    process.capabilities.is_svc_permitted(sub_id as usize),
+                                ))
+                            }
+                        }
+                        _ => Err(kernel_result::INVALID_ENUM_VALUE),
+                    }
+                });
+
+        match outcome {
+            Ok(value) => {
+                if std::env::var_os("RYUJINX_GETINFO_TRACE").is_some() {
+                    eprintln!("[getinfo] info={info_id:#x} subid={sub_id:#x} -> value={value:#x}");
+                }
+                guest.write_register(0, 0);
+                guest.write_register(1, value);
+            }
+            Err(err) => {
+                if std::env::var_os("RYUJINX_GETINFO_TRACE").is_some() {
+                    eprintln!(
+                        "[getinfo] info={info_id:#x} subid={sub_id:#x} -> err={:#x}",
+                        err.error_code()
+                    );
+                }
+                guest.write_register(0, result_code_x0(err));
+                guest.write_register(1, 0);
+            }
+        }
+    }
+
+    // --- helpers ---
+
+    fn resolve_thread(&self, pid: u64, handle: i32) -> Option<ThreadId> {
+        match self.processes.get(&pid)?.handle_table.get_object(handle)? {
+            KObjectId::Thread(tid) => Some(tid),
+            _ => None,
+        }
+    }
+
+    fn resolve_event(&self, pid: u64, handle: i32) -> Option<u64> {
+        match self.processes.get(&pid)?.handle_table.get_object(handle)? {
+            KObjectId::Event(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// A human-readable description of what the process handle table holds for
+    /// `handle`, for diagnostics when an SVC receives a handle of an
+    /// unexpected kind.
+    fn describe_handle(&self, pid: u64, handle: i32) -> String {
+        self.processes.get(&pid).map_or_else(
+            || "unknown process".to_owned(),
+            |process| {
+                process.handle_table.get_object(handle).map_or_else(
+                    || "not in the handle table".to_owned(),
+                    |object| format!("{object:?}"),
+                )
+            },
+        )
+    }
+
+    /// Whether the event `id` (a kernel-created or an HLE service event) is
+    /// currently signalled.
+    fn event_is_signaled(&self, id: u64) -> bool {
+        if let Some(event) = self.events.get(&id) {
+            return event.readable.is_signaled();
+        }
+        self.service_events.get(&id).is_some_and(|e| {
+            e.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_signaled()
+        })
+    }
+
+    /// Register `tid` as waiting on the event `id` (a kernel-created or an HLE
+    /// service event). A host-side signal on a service event drains its waiter
+    /// list but cannot itself reschedule the thread (the service has no
+    /// scheduler); the boot path avoids this by only ever waiting on a service
+    /// event that is *already* signalled (handled above) or one that stays
+    /// unsignalled by design (e.g. the GPU-error event).
+    fn event_add_waiter(&mut self, id: u64, tid: ThreadId) {
+        if let Some(event) = self.events.get_mut(&id) {
+            event.readable.add_waiter(tid);
+        } else if let Some(event) = self.service_events.get(&id) {
+            event
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add_waiter(tid);
+        }
+    }
+
+    /// Deregisters `tid` from the event `id`'s waiter list (a completed or
+    /// timed-out multi-wait leaves the targets that did not signal it).
+    fn event_remove_waiter(&mut self, id: u64, tid: ThreadId) {
+        if let Some(event) = self.events.get_mut(&id) {
+            event.readable.remove_waiter(tid);
+        } else if let Some(event) = self.service_events.get(&id) {
+            event
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_waiter(tid);
+        }
+    }
+
+    fn wake_threads(&mut self, threads: &[ThreadId]) {
+        for &tid in threads {
+            if let Some(thread) = self.threads.get_mut(&tid) {
+                // Only a state change re-queues (C# `SetNewSchedFlags` bails on
+                // an unchanged state): a redundant wake -- e.g. an event signal
+                // racing a wait timeout that already woke the thread -- must
+                // not push a duplicate ready-queue entry. An exited thread
+                // stays down (C# keeps the `TerminationPending` bit high).
+                if thread.sched_state == ThreadSchedState::RUNNING || thread.terminated {
+                    continue;
+                }
+                thread.sched_state = ThreadSchedState::RUNNING;
+                let (prio, core) = (thread.priority, thread.active_core);
+                self.scheduler.make_runnable(tid, prio, core);
+            }
+        }
+    }
+
+    /// Kernel-owned mutex acquire used by the **preemptive** engine
+    /// (`ryujinx-cpu`), whose guest programs do not run a userspace CAS fast
+    /// path. Returns `true` if acquired immediately, or `false` if `tid` was
+    /// enqueued+blocked (the caller parks until [`arbitrate_unlock`] hands it
+    /// over). The faithful `handle_svc` path uses `arbitrate_lock_wait`
+    /// instead (it consults the guest lock word).
+    ///
+    /// [`arbitrate_unlock`]: Self::arbitrate_unlock
+    pub fn arbitrate_lock(&mut self, address: u64, tid: ThreadId) -> bool {
+        let acquired = {
+            let lock = self.mutex_locks.entry(address).or_default();
+            if lock.owner.is_none() {
+                lock.owner = Some(tid);
+                true
+            } else {
+                lock.waiters.push_back(tid);
+                false
+            }
+        };
+        if !acquired {
+            self.block_thread(tid);
+        }
+        acquired
+    }
+
+    /// Kernel-owned mutex release used by the **preemptive** engine.
+    /// Hands the lock to the next FIFO waiter (if any), making it runnable, and
+    /// returns the woken thread id so the caller can unpark its host thread. The
+    /// faithful `handle_svc` path uses `mutex_unlock` instead.
+    pub fn arbitrate_unlock(&mut self, address: u64, _tid: ThreadId) -> Option<ThreadId> {
+        let next = {
+            let lock = self.mutex_locks.entry(address).or_default();
+            if let Some(next) = lock.waiters.pop_front() {
+                lock.owner = Some(next);
+                Some(next)
+            } else {
+                lock.owner = None;
+                None
+            }
+        };
+        if let Some(next) = next {
+            self.wake_threads(&[next]);
+        }
+        next
+    }
+
+    /// Enqueue `tid` as a waiter on the address-keyed mutex and block
+    /// (deschedule) it. The "should I block?" decision -- comparing the guest
+    /// lock word against `ownerHandle | HasListenersMask` -- is made by the SVC
+    /// handler (which owns guest memory), mirroring C# `ArbitrateLock`. The CPU
+    /// runtime then parks the host thread until [`mutex_unlock`] makes `tid`
+    /// runnable again.
+    ///
+    /// [`mutex_unlock`]: Self::mutex_unlock
+    fn arbitrate_lock_wait(&mut self, address: u64, tid: ThreadId) {
+        self.mutex_locks
+            .entry(address)
+            .or_default()
+            .waiters
+            .push_back(tid);
+        self.block_thread(tid);
+    }
+
+    /// C# `KAddressArbiter.MutexUnlock` / `KThread.RelinquishMutex`: hand the
+    /// address-keyed mutex to its highest-priority waiter (if any), making it
+    /// runnable, and return the value to write into the guest lock word -- the
+    /// new owner's mutex tag, with the has-listeners bit when further waiters
+    /// remain, or `0` when the queue is now empty.
+    fn mutex_unlock(&mut self, address: u64) -> u32 {
+        let (next, more_waiters) = self.take_highest_priority_waiter(address);
+        let Some(next) = next else {
+            self.mutex_locks.remove(&address);
+            return 0;
+        };
+        // C# `KAddressArbiter.MutexUnlock` sets `newOwnerThread.ObjSyncResult = Success`:
+        // if `next` was queued by `try_acquire_mutex` after `SignalProcessWideKey`,
+        // handing over the mutex completes its condvar wait with `Success`.
+        self.condvar_timed_out.remove(&next);
+        self.wake_threads(&[next]);
+        let tag = self.user_mutex_tags.get(&next).copied().unwrap_or(0);
+        if more_waiters {
+            tag | MUTEX_HAS_LISTENERS_MASK
+        } else {
+            tag
+        }
+    }
+
+    /// Remove `tid` from whichever address-keyed mutex waiter queue holds it,
+    /// returning whether it was present. Mirrors C# `KThread.RemoveMutexWaiter`.
+    fn remove_mutex_waiter(&mut self, tid: ThreadId) -> bool {
+        let mut removed = false;
+        self.mutex_locks.retain(|_, lock| {
+            let before = lock.waiters.len();
+            lock.waiters.retain(|&t| t != tid);
+            if lock.waiters.len() != before {
+                removed = true;
+            }
+            lock.owner.is_some() || !lock.waiters.is_empty()
+        });
+        removed
+    }
+
+    /// Remove and return the highest-priority thread (lowest priority value;
+    /// ties resolved by enqueue order) waiting on the address-keyed mutex, plus
+    /// whether any waiters remain afterwards. Mirrors `KThread.RelinquishMutex`
+    /// selecting the next owner by dynamic priority.
+    fn take_highest_priority_waiter(&mut self, address: u64) -> (Option<ThreadId>, bool) {
+        let candidates: Vec<ThreadId> = match self.mutex_locks.get(&address) {
+            Some(lock) if !lock.waiters.is_empty() => lock.waiters.iter().copied().collect(),
+            _ => return (None, false),
+        };
+        let best = candidates
+            .iter()
+            .copied()
+            .min_by_key(|tid| self.threads.get(tid).map_or(usize::MAX, |t| t.priority))
+            .expect("candidates is non-empty");
+        let lock = self.mutex_locks.entry(address).or_default();
+        if let Some(pos) = lock.waiters.iter().position(|&t| t == best) {
+            lock.waiters.remove(pos);
+        }
+        (Some(best), !lock.waiters.is_empty())
+    }
+
+    /// Kernel-side of `svcWaitProcessWideKeyAtomic`: record this thread's mutex
+    /// `tag`, release the userspace `mutex` it holds (handing it to the next
+    /// arbitrated waiter), register `tid` as a condition-variable waiter on
+    /// `cond_var`, and block (deschedule) it. Returns the value the caller stores
+    /// into the released mutex's lock word; the caller also writes `1` to the
+    /// condvar word and -- on the CPU runtime -- parks the host thread until a
+    /// signal makes `tid` runnable. Mirrors the kernel actions of
+    /// `KAddressArbiter.WaitProcessWideKeyAtomic` (the guest-memory writes are the
+    /// caller's, since the kernel does not own guest memory here).
+    pub fn condvar_wait(
+        &mut self,
+        mutex: u64,
+        cond_var: u64,
+        tag: u32,
+        tid: ThreadId,
+        timeout: i64,
+    ) -> u32 {
+        self.user_mutex_tags.insert(tid, tag);
+        let mutex_value = self.release_user_mutex(mutex);
+        // Default result is `TimedOut`; a later signal (or mutex handoff) clears it to `Success`.
+        self.condvar_timed_out.insert(tid);
+        // A zero timeout releases the mutex and publishes the condvar word but does
+        // NOT block or leave `tid` registered in `_condVarThreads` (C#
+        // `KAddressArbiter.WaitProcessWideKeyAtomic` skips `Reschedule(Paused)` and
+        // immediately removes `currentThread` before returning `TimedOut`). A
+        // non-zero timeout registers `tid` and parks it until signalled or timed out.
+        if timeout != 0 {
+            // Record the mutex to re-acquire on wake (`TryAcquireMutex`), mirroring
+            // `currentThread.MutexAddress = mutexAddress` in C#.
+            self.condvar_mutex_address.insert(tid, mutex);
+            let prio = self.threads.get(&tid).map_or(0, |t| t.priority);
+            self.arbiter.wait_condvar(cond_var, tid, prio);
+            self.block_thread(tid);
+        }
+        mutex_value
+    }
+
+    /// Kernel-side of `svcSignalProcessWideKey`: wake up to `count` waiters on the
+    /// condition variable `address` (`count < 0` wakes all), making them runnable.
+    /// Returns the woken thread ids -- so the CPU runtime can unpark their host
+    /// threads -- and whether the wait list is now empty (the caller then clears
+    /// the condvar word). Mirrors the kernel actions of
+    /// `KAddressArbiter.SignalProcessWideKey`.
+    pub fn condvar_signal(&mut self, address: u64, count: i32) -> (Vec<ThreadId>, bool) {
+        let woken = self.arbiter.signal_condvar(address, count);
+        // A signalled waiter's result is `Success` -- clear its `TimedOut` default.
+        for &tid in &woken {
+            self.condvar_timed_out.remove(&tid);
+        }
+        self.wake_threads(&woken);
+        let drained = self.arbiter.condvar_waiter_count(address) == 0;
+        (woken, drained)
+    }
+
+    /// Kernel-side of `svcSignalProcessWideKey` on the faithful executor path
+    /// (C# `KAddressArbiter.SignalProcessWideKey`): wake up to `count` threads
+    /// waiting on the condition variable `address` (`count < 0` = all) and, for
+    /// each, **re-acquire its mutex** (`try_acquire_mutex`). A condvar wait
+    /// released the waiter's mutex, so on wake the kernel must hand it back --
+    /// otherwise the woken thread returns NOT owning the lock and the nnSDK's
+    /// next lock-word ownership assert (`lockWord & 0x7fffffff == threadTag`)
+    /// aborts the application. The condvar word is cleared to `0` only when no
+    /// thread is woken (it otherwise stays set until a signal finds it empty),
+    /// matching C#'s `if (validThreads == 0) KernelToUser(address, 0)`.
+    pub fn signal_process_wide_key<G: GuestContext>(
+        &mut self,
+        guest: &mut G,
+        address: u64,
+        count: i32,
+    ) {
+        // `signal_condvar` removes the waiters in priority order but leaves them
+        // descheduled; `try_acquire_mutex` makes each runnable only once it owns
+        // (or is queued to own) its mutex -- never a bare wake.
+        let woken = self.arbiter.signal_condvar(address, count);
+        for &tid in &woken {
+            // C# `KAddressArbiter.TryAcquireMutex` only clears `TimedOut` -> `Success`
+            // once `tid` actually owns the mutex (immediately or on `mutex_unlock`).
+            self.try_acquire_mutex(guest, tid);
+        }
+        if woken.is_empty() {
+            guest.atomic_store_u32(address, 0);
+        }
+    }
+
+    /// C# `KAddressArbiter.TryAcquireMutex`: re-acquire, for a condition-variable
+    /// waiter `tid` the kernel just woke, the mutex it released when it began to
+    /// wait. Uses a hardware compare-and-swap loop (`Interlocked.CompareExchange`)
+    /// so a concurrent userspace fast-path unlock (`LDAXR`/`STLXR` writing `0`)
+    /// can never be clobbered by a stale `owner | MUTEX_HAS_LISTENERS_MASK` write.
+    fn try_acquire_mutex<G: GuestContext>(&mut self, guest: &mut G, tid: ThreadId) {
+        let Some(address) = self.condvar_mutex_address.remove(&tid) else {
+            // No recorded mutex (a wait that did not hold one): just resume.
+            self.condvar_timed_out.remove(&tid);
+            self.wake_threads(&[tid]);
+            return;
+        };
+        let tag = self.user_mutex_tags.get(&tid).copied().unwrap_or(0);
+        loop {
+            let Some(mutex_value) = guest.atomic_load_u32(address) else {
+                // Invalid/unmapped address: match C# InvalidMemState resume.
+                self.condvar_timed_out.remove(&tid);
+                self.wake_threads(&[tid]);
+                return;
+            };
+            let new_value = if mutex_value != 0 {
+                mutex_value | MUTEX_HAS_LISTENERS_MASK
+            } else {
+                tag
+            };
+            match guest.atomic_compare_exchange_u32(address, mutex_value, new_value) {
+                Some(Ok(_)) => {
+                    if mutex_value == 0 {
+                        // Mutex was free: `tid` now owns it and resumes with `Success`.
+                        self.condvar_timed_out.remove(&tid);
+                        self.wake_threads(&[tid]);
+                    } else {
+                        // Mutex is held: `HAS_LISTENERS` is atomically set on the live
+                        // owner tag; keep `tid` parked until `svcArbitrateUnlock`
+                        // hands off ownership (or `TimeUp` cancels the wait).
+                        self.mutex_locks
+                            .entry(address)
+                            .or_default()
+                            .waiters
+                            .push_back(tid);
+                    }
+                    return;
+                }
+                Some(Err(_)) => {}
+                None => {
+                    self.condvar_timed_out.remove(&tid);
+                    self.wake_threads(&[tid]);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Fire a wait timeout for `tid` (the `KTimeManager` worker's `TimeUp`).
+    ///
+    /// Matches C# `KThread.TimeUp` + `KAddressArbiter.WaitProcessWideKeyAtomic`:
+    /// on timeout the kernel does **not** re-acquire the mutex (Horizon returns
+    /// `TimedOut` without holding the mutex so userspace `nn::os` re-locks it
+    /// itself; re-acquiring here would cause `nn::os::TimedWaitConditionVariable`
+    /// to self-deadlock on its own thread tag).
+    pub fn condvar_timeout_with_memory<G: GuestContext>(
+        &mut self,
+        _guest: &mut G,
+        tid: ThreadId,
+    ) -> bool {
+        self.condvar_timeout(tid)
+    }
+
+    /// Fire a wait timeout for `tid` (C# `KThread.TimeUp`). Removes `tid` from
+    /// any sleep, condvar, contended-condvar mutex wait, arbiter wait, or sync
+    /// wait and wakes it with `TimedOut`.
+    pub fn condvar_timeout(&mut self, tid: ThreadId) -> bool {
+        if self.sleeping_threads.remove(&tid) {
+            self.wake_threads(&[tid]);
+            return true;
+        }
+        if self.arbiter.remove_condvar_waiter(tid) {
+            self.condvar_mutex_address.remove(&tid);
+            self.wake_threads(&[tid]);
+            return true;
+        }
+        if self.condvar_timed_out.contains(&tid) && self.remove_mutex_waiter(tid) {
+            self.condvar_mutex_address.remove(&tid);
+            self.wake_threads(&[tid]);
+            return true;
+        }
+        if self.arbiter.remove_arbiter_waiter(tid) {
+            self.wake_threads(&[tid]);
+            return true;
+        }
+        if self
+            .sync_waits
+            .get(&tid)
+            .is_some_and(|wait| wait.signaled_index.is_none())
+        {
+            self.wake_threads(&[tid]);
+            return true;
+        }
+        false
+    }
+
+    /// Take and clear `tid`'s condition-variable wait result for the CPU runtime
+    /// to store in the guest result register: `0` (Success) if a signal woke it,
+    /// or the `TimedOut` error code if its timeout elapsed first. Mirrors returning
+    /// `KThread.ObjSyncResult` from `WaitProcessWideKeyAtomic`.
+    pub fn take_condvar_result(&mut self, tid: ThreadId) -> u32 {
+        if self.condvar_timed_out.remove(&tid) {
+            u32::from_ne_bytes(
+                ryujinx_horizon_common::kernel_result::TIMED_OUT
+                    .error_code()
+                    .to_ne_bytes(),
+            )
+        } else {
+            0
+        }
+    }
+
+    /// Kernel-side of `svcWaitForAddress` (C# `KAddressArbiter.WaitForAddress*`):
+    /// compare the signed guest word at `address` per `arb_type`, and -- if the
+    /// thread must block -- register it as an arbiter waiter (highest-priority
+    /// first), mark its default result `TimedOut`, and deschedule it. The CPU
+    /// runtime then parks the host thread (arming a `KTimeManager` future
+    /// invocation for a finite timeout) until a `svcSignalToAddress` or the
+    /// timeout wakes it, and reads the result via [`take_arbiter_result`]. Writes
+    /// the SVC result into `X0` for every non-blocking outcome (the value did not
+    /// match, `timeout == 0`, or a bad address/type).
+    ///
+    /// [`take_arbiter_result`]: Self::take_arbiter_result
+    fn svc_wait_for_address<G: GuestContext>(
+        &mut self,
+        guest: &mut G,
+        tid: ThreadId,
+        address: u64,
+        arb_type: u32,
+        value: i32,
+        timeout: i64,
+    ) {
+        use ryujinx_horizon_common::kernel_result;
+        if address & 0x3 != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        let kind = match arb_type {
+            0 => ArbitrationType::WaitIfLessThan,
+            1 => ArbitrationType::DecrementAndWaitIfLessThan,
+            2 => ArbitrationType::WaitIfEqual,
+            _ => {
+                guest.write_register(0, result_code_x0(kernel_result::INVALID_ENUM_VALUE));
+                return;
+            }
+        };
+        let current = if kind == ArbitrationType::DecrementAndWaitIfLessThan {
+            // Atomic read-modify-write (`Interlocked.Decrement` in C#): returns
+            // the pre-decrement value used for the comparison.
+            loop {
+                let raw = read_lock_word(guest, address);
+                let cur = i32::from_ne_bytes(raw.to_ne_bytes());
+                let dec = cur.wrapping_sub(1);
+                let next_raw = u32::from_ne_bytes(dec.to_ne_bytes());
+                match guest.atomic_compare_exchange_u32(address, raw, next_raw) {
+                    Some(Ok(_)) | None => break cur,
+                    Some(Err(_)) => {}
+                }
+            }
+        } else {
+            i32::from_ne_bytes(read_lock_word(guest, address).to_ne_bytes())
+        };
+        let condition = match kind {
+            ArbitrationType::WaitIfLessThan | ArbitrationType::DecrementAndWaitIfLessThan => {
+                current < value
+            }
+            ArbitrationType::WaitIfEqual => current == value,
+        };
+        if !condition {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_STATE));
+            return;
+        }
+        if timeout == 0 {
+            guest.write_register(0, result_code_x0(kernel_result::TIMED_OUT));
+            return;
+        }
+        let prio = self.threads.get(&tid).map_or(0, |t| t.priority);
+        self.arbiter.register_arbiter_waiter(address, tid, prio);
+        self.arbiter_timed_out.insert(tid);
+        self.block_thread(tid);
+        // `X0` is finalised by the CPU runtime via `take_arbiter_result` on wake.
+    }
+
+    /// Kernel-side of `svcSignalToAddress` (C# `KAddressArbiter.Signal*`): wake up
+    /// to `count` arbiter waiters on `address` (`count <= 0` per the C# wake rule),
+    /// optionally first compare-and-modifying the guest word. Writes the SVC result
+    /// into `X0`.
+    fn svc_signal_to_address<G: GuestContext>(
+        &mut self,
+        guest: &mut G,
+        address: u64,
+        sig_type: u32,
+        value: i32,
+        count: i32,
+    ) {
+        use ryujinx_horizon_common::kernel_result;
+        if address & 0x3 != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        let result = match sig_type {
+            // Signal: wake unconditionally.
+            0 => {
+                self.wake_arbiter_threads(address, count);
+                ryujinx_horizon_common::Result::SUCCESS
+            }
+            // SignalAndIncrementIfEqual: atomic CAS `if *addr == value { *addr += 1; wake }`.
+            1 => {
+                let expected = u32::from_ne_bytes(value.to_ne_bytes());
+                let next = u32::from_ne_bytes(value.wrapping_add(1).to_ne_bytes());
+                if matches!(
+                    guest.atomic_compare_exchange_u32(address, expected, next),
+                    Some(Ok(_))
+                ) {
+                    self.wake_arbiter_threads(address, count);
+                    ryujinx_horizon_common::Result::SUCCESS
+                } else {
+                    kernel_result::INVALID_STATE
+                }
+            }
+            // SignalAndModifyIfEqual: the addend depends on the waiter count vs the
+            // signal count -- decrement when waiters will be drained, increment when
+            // there are none (C# `SignalAndModifyIfEqual`).
+            2 => {
+                let waiting =
+                    i32::try_from(self.arbiter.arbiter_waiter_count(address)).unwrap_or(i32::MAX);
+                let addend = if waiting > 0 {
+                    if count <= 0 {
+                        -2
+                    } else if waiting < count {
+                        -1
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                };
+                let expected = u32::from_ne_bytes(value.to_ne_bytes());
+                let next = u32::from_ne_bytes(value.wrapping_add(addend).to_ne_bytes());
+                if matches!(
+                    guest.atomic_compare_exchange_u32(address, expected, next),
+                    Some(Ok(_))
+                ) {
+                    self.wake_arbiter_threads(address, count);
+                    ryujinx_horizon_common::Result::SUCCESS
+                } else {
+                    kernel_result::INVALID_STATE
+                }
+            }
+            _ => kernel_result::INVALID_ENUM_VALUE,
+        };
+        guest.write_register(0, result_code_x0(result));
+    }
+
+    /// Wake up to `count` address-arbiter waiters on `address` (`count < 0` = all),
+    /// clearing each woken thread's `TimedOut` default (its result becomes
+    /// `Success`) and making it runnable.
+    fn wake_arbiter_threads(&mut self, address: u64, count: i32) {
+        let woken = self.arbiter.signal(address, count);
+        for &tid in &woken {
+            self.arbiter_timed_out.remove(&tid);
+        }
+        self.wake_threads(&woken);
+    }
+
+    /// Take and clear `tid`'s `svcWaitForAddress` result for the CPU runtime to
+    /// store in `X0`: `0` (Success) if a `svcSignalToAddress` woke it, or the
+    /// `TimedOut` error code if its timeout elapsed first.
+    pub fn take_arbiter_result(&mut self, tid: ThreadId) -> u32 {
+        if self.arbiter_timed_out.remove(&tid) {
+            u32::from_ne_bytes(
+                ryujinx_horizon_common::kernel_result::TIMED_OUT
+                    .error_code()
+                    .to_ne_bytes(),
+            )
+        } else {
+            0
+        }
+    }
+
+    /// Release the userspace mutex held by the thread parking on a condition
+    /// variable and return the value to store into its lock word -- the
+    /// condition-variable wait's mutex handoff, identical to an
+    /// `svcArbitrateUnlock` ([`mutex_unlock`]). Mirrors the `MutexUnlock` call in
+    /// `KAddressArbiter.WaitProcessWideKeyAtomic`.
+    ///
+    /// [`mutex_unlock`]: Self::mutex_unlock
+    fn release_user_mutex(&mut self, address: u64) -> u32 {
+        self.mutex_unlock(address)
+    }
+
+    fn block_thread(&mut self, tid: ThreadId) {
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.sched_state = ThreadSchedState::PAUSED;
+            let (prio, core) = (thread.priority, thread.active_core);
+            self.scheduler.make_unrunnable(tid, prio, core);
+        }
+    }
+
+    fn terminate_thread(&mut self, tid: ThreadId) {
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.terminated = true;
+            thread.sched_state = ThreadSchedState::TERMINATION_PENDING;
+            let (prio, core) = (thread.priority, thread.active_core);
+            self.scheduler.make_unrunnable(tid, prio, core);
+        }
+        // A thread is a waitable object signalled by its termination (C#
+        // `KThread.ExitImpl` sets `_hasExited` and calls `Signal()`): complete
+        // any `svcWaitSynchronization` joins parked on it and wake the joiners.
+        let joiners: Vec<ThreadId> = self
+            .sync_waits
+            .iter()
+            .filter(|(_, wait)| wait.targets.contains(&WaitTarget::Thread(tid)))
+            .map(|(joiner, _)| *joiner)
+            .collect();
+        for joiner in &joiners {
+            self.complete_sync_wait(*joiner, WaitTarget::Thread(tid));
+        }
+        self.wake_threads(&joiners);
+    }
+
+    fn exit_process(&mut self, pid: u64) {
+        let thread_ids = self
+            .processes
+            .get(&pid)
+            .map(|p| p.thread_ids.clone())
+            .unwrap_or_default();
+        for tid in thread_ids {
+            self.terminate_thread(tid);
+        }
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.state = ProcessState::Exited;
+        }
+    }
+}
+
+/// Unpack `AArch32` SVC input registers (`R0..R7`, combining split 64-bit pairs
+/// and `out`-param `R0` reuse) into the canonical 64-bit register view expected
+/// by [`KernelContext::handle_svc`]. Mirrors C# `SyscallGenerator.RegisterAllocatorA32`.
+fn unpack_a32_svc_regs(number: u32, guest: &impl GuestContext) -> [u64; 8] {
+    let r = |idx: usize| guest.read_register(idx) & 0xFFFF_FFFF;
+    let pair = |lo: usize, hi: usize| r(lo) | (r(hi) << 32);
+
+    let mut regs = [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)];
+    match number {
+        // CreateThread(out handle, entry, arg, stack, priority, coreId):
+        // out skips R0; entry=R1, arg=R2, stack=R3, priority=R0 (reused), core=R4.
+        svc::CREATE_THREAD => {
+            regs[1] = r(1);
+            regs[2] = r(2);
+            regs[3] = r(3);
+            regs[4] = r(0);
+            regs[5] = r(4);
+        }
+        svc::SLEEP_THREAD => {
+            regs[0] = pair(0, 1);
+        }
+        svc::SET_THREAD_CORE_MASK => {
+            regs[0] = r(0);
+            regs[1] = r(1);
+            regs[2] = pair(2, 3);
+        }
+        // WaitSynchronization(out index, ptr, count, i64 timeout) and
+        // GetInfo(out u64 value, u32 id, i32 handle, u64 subId):
+        // out skips R0; arg1=R1, arg2=R2, arg3=(R0, R3).
+        svc::WAIT_SYNCHRONIZATION | svc::GET_INFO => {
+            regs[1] = r(1);
+            regs[2] = r(2);
+            regs[3] = pair(0, 3);
+        }
+        // WaitProcessWideKeyAtomic / WaitForAddress: timeout=(R3, R4).
+        svc::WAIT_PROCESS_WIDE_KEY_ATOMIC | svc::WAIT_FOR_ADDRESS => {
+            regs[0] = r(0);
+            regs[1] = r(1);
+            regs[2] = r(2);
+            regs[3] = pair(3, 4);
+        }
+        _ => {}
+    }
+    regs
+}
+
+/// Pack canonical 64-bit SVC output registers back into `AArch32` (`R0..R3`),
+/// splitting 64-bit outputs across `(lo, hi)` pairs and zeroing unused `R0..R3`.
+fn pack_a32_svc_regs(number: u32, out: &[u64; 8], guest: &mut impl GuestContext) {
+    match number {
+        svc::GET_SYSTEM_TICK => {
+            guest.write_register(0, out[0] & 0xFFFF_FFFF);
+            guest.write_register(1, out[0] >> 32);
+            guest.write_register(2, 0);
+            guest.write_register(3, 0);
+        }
+        svc::GET_PROCESS_ID | svc::GET_THREAD_ID | svc::GET_INFO => {
+            guest.write_register(0, out[0] & 0xFFFF_FFFF);
+            guest.write_register(1, out[1] & 0xFFFF_FFFF);
+            guest.write_register(2, out[1] >> 32);
+            guest.write_register(3, 0);
+        }
+        svc::GET_THREAD_CORE_MASK => {
+            guest.write_register(0, out[0] & 0xFFFF_FFFF);
+            guest.write_register(1, out[1] & 0xFFFF_FFFF);
+            guest.write_register(2, out[2] & 0xFFFF_FFFF);
+            guest.write_register(3, out[2] >> 32);
+        }
+        svc::CREATE_SESSION | svc::CREATE_EVENT => {
+            guest.write_register(0, out[0] & 0xFFFF_FFFF);
+            guest.write_register(1, out[1] & 0xFFFF_FFFF);
+            guest.write_register(2, out[2] & 0xFFFF_FFFF);
+            guest.write_register(3, 0);
+        }
+        svc::SET_HEAP_SIZE
+        | svc::QUERY_MEMORY
+        | svc::CREATE_THREAD
+        | svc::GET_THREAD_PRIORITY
+        | svc::WAIT_SYNCHRONIZATION
+        | svc::CREATE_TRANSFER_MEMORY => {
+            guest.write_register(0, out[0] & 0xFFFF_FFFF);
+            guest.write_register(1, out[1] & 0xFFFF_FFFF);
+            guest.write_register(2, 0);
+            guest.write_register(3, 0);
+        }
+        svc::EXIT_PROCESS | svc::EXIT_THREAD | svc::SLEEP_THREAD | svc::BREAK => {}
+        _ => {
+            guest.write_register(0, out[0] & 0xFFFF_FFFF);
+            guest.write_register(1, 0);
+            guest.write_register(2, 0);
+            guest.write_register(3, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GuestContext, KernelContext, MUTEX_HAS_LISTENERS_MASK, SELF_PROCESS_HANDLE,
+        SELF_THREAD_HANDLE, SvcError, cancelled_code, info, invalid_handle_code, read_lock_word,
+        result_code_x0, svc, timed_out_code,
+    };
+    use crate::memory::{KMemoryPermission, MemoryState};
+    use crate::process::{KObjectId, KProcessCapabilities, ProcessState};
+
+    struct MockGuest {
+        registers: [u64; 8],
+        memory: Vec<u8>,
+        memory_base: u64,
+    }
+
+    impl MockGuest {
+        fn new() -> Self {
+            Self {
+                registers: [0; 8],
+                memory: vec![0; 0x1000],
+                memory_base: 0x1000,
+            }
+        }
+    }
+
+    impl GuestContext for MockGuest {
+        fn read_register(&self, index: usize) -> u64 {
+            self.registers[index]
+        }
+        fn write_register(&mut self, index: usize, value: u64) {
+            self.registers[index] = value;
+        }
+        fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
+            let start = (address - self.memory_base) as usize;
+            self.memory[start..start + len].to_vec()
+        }
+        fn write_memory(&mut self, address: u64, data: &[u8]) {
+            let start = (address - self.memory_base) as usize;
+            self.memory[start..start + data.len()].copy_from_slice(data);
+        }
+    }
+
+    fn all_svcs() -> KProcessCapabilities {
+        KProcessCapabilities {
+            svc_access_mask: [0xff; super::super::constants::SUPERVISOR_CALL_COUNT / 8],
+            ..KProcessCapabilities::default()
+        }
+    }
+
+    fn kernel_with_thread() -> (KernelContext, u64, u32) {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process(0x0100_0000_0000_8000, "App", all_svcs())
+            .unwrap();
+        let tid = kernel.create_thread(pid, "main", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(tid);
+        (kernel, pid, tid)
+    }
+
+    #[test]
+    fn get_thread_id_reports_the_handles_thread_not_the_caller() {
+        // C# `Syscall.GetThreadId` resolves the HANDLE argument; a creator asking
+        // for a new thread's id must get THAT thread's unique id. (Z-A keys its
+        // per-thread object registry on this: the old caller-id stub aliased all
+        // Havok pool workers to one object and deadlocked the pool handshake.)
+        let (mut kernel, pid, main_tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        let worker = kernel.create_thread(pid, "worker", 0x8000_1000, 0, 0x9100_0000, 44, 0);
+        let handle = kernel
+            .generate_thread_handle(pid, worker)
+            .expect("worker handle");
+
+        // Asked from MAIN with the worker's handle: the worker's id, not main's.
+        guest.write_register(1, handle as u64);
+        kernel
+            .handle_svc(svc::GET_THREAD_ID, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(guest.read_register(1), u64::from(worker));
+        assert_ne!(guest.read_register(1), u64::from(main_tid));
+
+        // The pseudo-handle names the calling thread.
+        guest.write_register(1, SELF_THREAD_HANDLE as u64);
+        kernel
+            .handle_svc(svc::GET_THREAD_ID, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(1), u64::from(main_tid));
+
+        // An unknown handle is a guest-visible InvalidHandle with uid 0 (C#:
+        // `threadUid = 0; return KernelResult.InvalidHandle`).
+        guest.write_register(1, 0xBAD0_0001);
+        kernel
+            .handle_svc(svc::GET_THREAD_ID, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), u64::from(invalid_handle_code()));
+        assert_eq!(guest.read_register(1), 0);
+    }
+
+    #[test]
+    fn get_process_id_resolves_process_and_thread_handles() {
+        // C# `Syscall.GetProcessId`: a thread handle reports its owner process;
+        // an unknown handle is InvalidHandle.
+        let (mut kernel, pid, main_tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        let worker = kernel.create_thread(pid, "worker", 0x8000_1000, 0, 0x9100_0000, 44, 0);
+        let handle = kernel
+            .generate_thread_handle(pid, worker)
+            .expect("worker handle");
+
+        guest.write_register(1, handle as u64);
+        kernel
+            .handle_svc(svc::GET_PROCESS_ID, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(guest.read_register(1), pid);
+
+        guest.write_register(1, 0xBAD0_0001);
+        kernel
+            .handle_svc(svc::GET_PROCESS_ID, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), u64::from(invalid_handle_code()));
+        assert_eq!(guest.read_register(1), 0);
+    }
+
+    #[test]
+    fn cancel_synchronization_wakes_a_parked_wait_with_cancelled() {
+        // C# `KThread.CancelSynchronization`: a parked `svcWaitSynchronization`
+        // wakes with `Cancelled` and its result reports no signalled handle.
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_1000, 0, 0x9100_0000, 44, 0);
+        kernel.start_thread(waiter);
+        let waiter_handle = kernel
+            .generate_thread_handle(pid, waiter)
+            .expect("waiter handle");
+
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, tid)
+            .unwrap();
+        let read_handle = guest.read_register(2) as i32;
+        guest.memory[..4].copy_from_slice(&read_handle.to_le_bytes());
+        guest.write_register(1, 0x1000); // handles ptr
+        guest.write_register(2, 1); // count
+        guest.write_register(3, u64::MAX); // infinite timeout
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, waiter)
+            .unwrap();
+        assert!(
+            !kernel.threads.get(&waiter).unwrap().is_runnable(),
+            "waiter parked"
+        );
+
+        guest.write_register(0, waiter_handle as u64);
+        kernel
+            .handle_svc(svc::CANCEL_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert!(
+            kernel.threads.get(&waiter).unwrap().is_runnable(),
+            "waiter woken"
+        );
+        assert_eq!(kernel.take_sync_result(waiter), (cancelled_code(), 0));
+    }
+
+    #[test]
+    fn cancel_synchronization_arms_the_next_wait() {
+        // C#: cancelling a thread that is not waiting sets `SyncCancelled`; its
+        // next cancellable wait returns `Cancelled` without parking, and the
+        // flag is consumed.
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        guest.write_register(0, SELF_THREAD_HANDLE as u64);
+        kernel
+            .handle_svc(svc::CANCEL_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, tid)
+            .unwrap();
+        let read_handle = guest.read_register(2) as i32;
+        guest.memory[..4].copy_from_slice(&read_handle.to_le_bytes());
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 1);
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), u64::from(cancelled_code()));
+        assert!(
+            kernel.threads.get(&tid).unwrap().is_runnable(),
+            "cancelled without parking"
+        );
+
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 1);
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert!(
+            !kernel.threads.get(&tid).unwrap().is_runnable(),
+            "flag consumed; parks now"
+        );
+    }
+
+    #[test]
+    fn get_info_reports_the_process_address_space_layout() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        // Snapshot the expected layout values before the mutable SVC call.
+        let (alias_start, alias_size, heap_start, stack_start) = {
+            let l = kernel.process(pid).unwrap().page_table.layout();
+            (
+                l.alias_region_start,
+                l.alias_region_end - l.alias_region_start,
+                l.heap_region_start,
+                l.stack_region_start,
+            )
+        };
+        assert!(
+            alias_start != 0 && alias_size != 0,
+            "default layout has a real alias region"
+        );
+
+        let mut guest = MockGuest::new();
+        let query = |kernel: &mut KernelContext, guest: &mut MockGuest, id: u64| -> u64 {
+            guest.write_register(1, id);
+            kernel.handle_svc(svc::GET_INFO, guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0, "GetInfo {id} succeeds");
+            guest.read_register(1)
+        };
+
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::ALIAS_REGION_ADDRESS),
+            alias_start
+        );
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::ALIAS_REGION_SIZE),
+            alias_size
+        );
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::HEAP_REGION_ADDRESS),
+            heap_start
+        );
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::STACK_REGION_ADDRESS),
+            stack_start
+        );
+        // ProgramId still reports the title id; an unmodelled id reports zero.
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::PROGRAM_ID),
+            0x0100_0000_0000_8000
+        );
+        assert_eq!(query(&mut kernel, &mut guest, 9 /* ResourceLimit */), 0);
+    }
+
+    /// `svcGetInfo(UserExceptionContextAddress)` reports the address the loader
+    /// recorded (C# `KProcess.UserExceptionContextAddress`). The guest crt0 reads
+    /// it and writes its exception context there; a fall-through `0` made a real
+    /// retail game (Pokémon Let's Go) SIGSEGV writing to a near-null page during
+    /// init, before it opened a single service.
+    #[test]
+    fn get_info_reports_the_user_exception_context_address() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        let query = |kernel: &mut KernelContext, guest: &mut MockGuest, id: u64| -> u64 {
+            guest.write_register(1, id);
+            kernel.handle_svc(svc::GET_INFO, guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0, "GetInfo {id} succeeds");
+            guest.read_register(1)
+        };
+
+        // Unset: reports 0 (a bare process the loader never wired one for).
+        assert_eq!(
+            query(
+                &mut kernel,
+                &mut guest,
+                super::info::USER_EXCEPTION_CONTEXT_ADDRESS
+            ),
+            0
+        );
+
+        // Once the loader records the mapped TLS-region page, GetInfo returns it.
+        kernel.set_process_user_exception_context_address(pid, 0x8000_2000);
+        assert_eq!(
+            query(
+                &mut kernel,
+                &mut guest,
+                super::info::USER_EXCEPTION_CONTEXT_ADDRESS
+            ),
+            0x8000_2000
+        );
+    }
+
+    /// `svcGetInfo` reports the process's system-resource (personal-mm-heap) size,
+    /// and carves it out of `TotalNonSystemMemorySize` -- a retail game's memory
+    /// init reads `SystemResourceSizeTotal` and aborts if it is wrong.
+    #[test]
+    fn get_info_reports_the_system_resource_size() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        let query = |kernel: &mut KernelContext, guest: &mut MockGuest, id: u64| -> u64 {
+            guest.write_register(1, id);
+            kernel.handle_svc(svc::GET_INFO, guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0);
+            guest.read_register(1)
+        };
+
+        // Defaults to zero (a process that declares no system resource).
+        assert_eq!(
+            query(
+                &mut kernel,
+                &mut guest,
+                super::info::SYSTEM_RESOURCE_SIZE_TOTAL
+            ),
+            0
+        );
+        let total = query(
+            &mut kernel,
+            &mut guest,
+            super::info::TOTAL_NON_SYSTEM_MEMORY_SIZE,
+        );
+
+        // After the loader sets it, GetInfo reports it and the non-system total
+        // shrinks by exactly that amount.
+        kernel.set_process_system_resource_size(pid, 0x20_0000);
+        assert_eq!(
+            query(
+                &mut kernel,
+                &mut guest,
+                super::info::SYSTEM_RESOURCE_SIZE_TOTAL
+            ),
+            0x20_0000,
+        );
+        assert_eq!(
+            query(
+                &mut kernel,
+                &mut guest,
+                super::info::TOTAL_NON_SYSTEM_MEMORY_SIZE
+            ),
+            total - 0x20_0000,
+        );
+        // SystemResourceSizeUsed (17) is not modelled -> zero.
+        assert_eq!(
+            query(
+                &mut kernel,
+                &mut guest,
+                super::info::SYSTEM_RESOURCE_SIZE_USED
+            ),
+            0
+        );
+
+        // UsedMemorySize is image + main-thread stack + heap (C# GetMemoryUsage).
+        // Before the loader records the image/stack it is just the heap (0 here);
+        // after, it includes them -- a game queries it during memory init.
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::USED_MEMORY_SIZE),
+            0
+        );
+        kernel.set_process_image_and_stack_size(pid, 0x0100_0000);
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::USED_MEMORY_SIZE),
+            0x0100_0000
+        );
+        assert_eq!(
+            query(
+                &mut kernel,
+                &mut guest,
+                super::info::USED_NON_SYSTEM_MEMORY_SIZE
+            ),
+            0x0100_0000,
+        );
+    }
+
+    #[test]
+    fn get_info_reports_application_flag_and_svc_permission() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        let query = |kernel: &mut KernelContext, guest: &mut MockGuest, id: u64, sub: u64| -> u64 {
+            guest.write_register(1, id);
+            guest.write_register(3, sub);
+            kernel.handle_svc(svc::GET_INFO, guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0);
+            guest.read_register(1)
+        };
+
+        // IsApplication defaults to 0 and reads back 1 once the loader marks the
+        // process as the application (C# KProcess.IsApplication).
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::IS_APPLICATION, 0),
+            0
+        );
+        kernel.set_process_is_application(pid, true);
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::IS_APPLICATION, 1),
+            1
+        );
+
+        // IsSvcPermitted consults the process SVC capability bitmap for `subId`
+        // (SynchronizePreemptionState, 0x36); this process grants every SVC.
+        assert_eq!(
+            query(&mut kernel, &mut guest, super::info::IS_SVC_PERMITTED, 0x36),
+            1
+        );
+    }
+
+    #[test]
+    fn boot_thread_outputs_and_exits() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        assert_eq!(kernel.scheduler.current(0), None);
+        assert_eq!(kernel.scheduler.select(0), Some(tid));
+
+        let mut guest = MockGuest::new();
+        let msg = b"Hello from guest";
+        guest.memory[..msg.len()].copy_from_slice(msg);
+        guest.write_register(0, 0x1000);
+        guest.write_register(1, msg.len() as u64);
+        kernel
+            .handle_svc(svc::OUTPUT_DEBUG_STRING, &mut guest, tid)
+            .unwrap();
+        kernel
+            .handle_svc(svc::EXIT_PROCESS, &mut guest, tid)
+            .unwrap();
+
+        assert_eq!(kernel.debug_output, vec!["Hello from guest".to_owned()]);
+        assert_eq!(kernel.process(pid).unwrap().state, ProcessState::Exited);
+        assert_eq!(kernel.scheduler.select(0), None);
+    }
+
+    #[test]
+    fn create_and_start_thread_via_svc() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        guest.write_register(1, 0x8010_0000); // entry
+        guest.write_register(4, 40); // priority
+        guest.write_register(5, 1); // core
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, tid)
+            .unwrap();
+        let handle = guest.read_register(1) as i32;
+        assert_ne!(handle, 0);
+
+        // The new thread isn't runnable until started.
+        assert_eq!(kernel.scheduler.select(1), None);
+        guest.write_register(0, handle as u64);
+        kernel
+            .handle_svc(svc::START_THREAD, &mut guest, tid)
+            .unwrap();
+        assert!(kernel.scheduler.select(1).is_some());
+    }
+
+    #[test]
+    fn event_wait_then_signal_wakes_thread() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        // Create an event; X1 = write handle, X2 = read handle.
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, tid)
+            .unwrap();
+        let write_handle = guest.read_register(1) as i32;
+        let read_handle = guest.read_register(2) as i32;
+
+        // Wait on the (unsignalled) read handle: the thread blocks.
+        guest.memory[..4].copy_from_slice(&read_handle.to_le_bytes());
+        guest.write_register(1, 0x1000); // handles ptr
+        guest.write_register(2, 1); // count
+        guest.write_register(3, u64::MAX); // infinite timeout (0 would poll)
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        // The waiting thread was descheduled.
+        assert_eq!(kernel.scheduler.select(0), None);
+
+        // Signalling the event wakes it.
+        guest.write_register(0, write_handle as u64);
+        kernel
+            .handle_svc(svc::SIGNAL_EVENT, &mut guest, tid)
+            .unwrap();
+        assert_eq!(kernel.scheduler.select(0), Some(tid));
+
+        // The completed wait reports `Success` and the signalled handle's index.
+        assert_eq!(kernel.take_sync_result(tid), (0, 0));
+    }
+
+    /// `svcWaitSynchronization` on a thread handle is a join: the wait parks
+    /// until the target exits (C# `KThread.IsSignaled()` = `_hasExited`), then
+    /// completes with `Success` and the handle's index.
+    #[test]
+    fn wait_synchronization_on_a_thread_handle_joins_its_exit() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let worker = kernel.create_thread(pid, "worker", 0x8000_0000, 0, 0x9800_0000, 44, 0);
+        kernel.start_thread(worker);
+        let worker_handle = kernel.generate_thread_handle(pid, worker).unwrap();
+
+        let mut guest = MockGuest::new();
+        guest.memory[..4].copy_from_slice(&worker_handle.to_le_bytes());
+        guest.write_register(1, 0x1000); // handles ptr
+        guest.write_register(2, 1); // count
+        guest.write_register(3, u64::MAX); // infinite timeout
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert!(!kernel.thread(tid).unwrap().is_runnable(), "joiner parked");
+
+        // The worker exits: the joiner wakes with `Success` at index 0.
+        kernel
+            .handle_svc(svc::EXIT_THREAD, &mut guest, worker)
+            .unwrap();
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "joiner woken by the exit"
+        );
+        assert_eq!(kernel.take_sync_result(tid), (0, 0));
+    }
+
+    /// A wait on an already-exited thread returns immediately (a terminated
+    /// thread stays signalled, like C#'s permanent `_hasExited`).
+    #[test]
+    fn wait_synchronization_on_an_exited_thread_returns_immediately() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let worker = kernel.create_thread(pid, "worker", 0x8000_0000, 0, 0x9800_0000, 44, 0);
+        kernel.start_thread(worker);
+        let worker_handle = kernel.generate_thread_handle(pid, worker).unwrap();
+
+        let mut guest = MockGuest::new();
+        kernel
+            .handle_svc(svc::EXIT_THREAD, &mut guest, worker)
+            .unwrap();
+
+        guest.memory[..4].copy_from_slice(&worker_handle.to_le_bytes());
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 1);
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0, "Success without parking");
+        assert_eq!(guest.read_register(1), 0, "signalled handle index");
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "the waiter never parked"
+        );
+    }
+
+    /// A zero timeout polls: nothing signalled reports `TimedOut` without
+    /// parking (C# `KSynchronization.WaitFor`).
+    #[test]
+    fn wait_synchronization_zero_timeout_polls() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, tid)
+            .unwrap();
+        let read_handle = guest.read_register(2) as i32;
+
+        guest.memory[..4].copy_from_slice(&read_handle.to_le_bytes());
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 1);
+        guest.write_register(3, 0); // poll
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0xEA01, "TimedOut");
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "a poll never parks"
+        );
+    }
+
+    /// More handles than C# `KThread.MaxWaitSyncObjects` (64) is rejected with
+    /// `MaximumExceeded` before any handle is read.
+    #[test]
+    fn wait_synchronization_rejects_too_many_handles() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 65);
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0xEE01, "MaximumExceeded");
+    }
+
+    /// A multi-object wait completed by one event reports that handle's index
+    /// and deregisters the thread from the wait's other targets, so their later
+    /// signals cannot wake a thread that is no longer waiting.
+    #[test]
+    fn wait_synchronization_completion_reports_index_and_deregisters_the_rest() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, tid)
+            .unwrap();
+        let a_read = guest.read_register(2) as i32;
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, tid)
+            .unwrap();
+        let (b_write, b_read) = (guest.read_register(1) as i32, guest.read_register(2) as i32);
+
+        guest.memory[..4].copy_from_slice(&a_read.to_le_bytes());
+        guest.memory[4..8].copy_from_slice(&b_read.to_le_bytes());
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 2);
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert!(!kernel.thread(tid).unwrap().is_runnable(), "waiter parked");
+
+        // Signal the second event: the wait completes at index 1 and leaves
+        // event A's waiter list.
+        guest.write_register(0, b_write as u64);
+        kernel
+            .handle_svc(svc::SIGNAL_EVENT, &mut guest, tid)
+            .unwrap();
+        assert!(kernel.thread(tid).unwrap().is_runnable(), "waiter woken");
+        assert_eq!(kernel.take_sync_result(tid), (0, 1));
+        let a_id = kernel.resolve_event(pid, a_read).unwrap();
+        assert!(
+            !kernel.events.get(&a_id).unwrap().readable.has_waiter(tid),
+            "the wait deregistered from the event that did not signal"
+        );
+    }
+
+    /// A `svcWaitSynchronization` timeout (the `KTimeManager` fire) wakes the
+    /// waiter with `TimedOut` and removes its stale waiter registrations.
+    #[test]
+    fn wait_synchronization_timeout_reports_timed_out_and_deregisters() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, tid)
+            .unwrap();
+        let read_handle = guest.read_register(2) as i32;
+
+        guest.memory[..4].copy_from_slice(&read_handle.to_le_bytes());
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 1);
+        guest.write_register(3, 1_000_000); // 1ms -- parks with a timer armed
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, tid)
+            .unwrap();
+        assert!(!kernel.thread(tid).unwrap().is_runnable(), "waiter parked");
+
+        assert!(kernel.condvar_timeout(tid), "still waiting -> timed out");
+        assert!(kernel.thread(tid).unwrap().is_runnable(), "timeout woke it");
+        assert_eq!(kernel.take_sync_result(tid), (0xEA01, 0));
+        let id = kernel.resolve_event(pid, read_handle).unwrap();
+        assert!(
+            !kernel.events.get(&id).unwrap().readable.has_waiter(tid),
+            "the timed-out wait deregistered its waiter entry"
+        );
+        assert!(
+            !kernel.condvar_timeout(tid),
+            "a redundant timer fire is a no-op"
+        );
+    }
+
+    /// `svcWaitProcessWideKeyAtomic` must atomically release the held mutex and
+    /// publish a waiter on the condition variable; without both, a producer's
+    /// userspace fast path can neither acquire the lock nor learn it must signal.
+    #[test]
+    fn condition_variable_wait_releases_mutex_and_flags_waiters() {
+        let (mut kernel, pid, producer) = kernel_with_thread();
+        let consumer = kernel.create_thread(pid, "consumer", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(consumer);
+
+        let mut guest = MockGuest::new();
+        let (mutex, cond_var) = (0x1000u64, 0x1004u64);
+        let tag = 0x2000_0001u32;
+        // The consumer holds the userspace mutex (its tag fills the lock word).
+        guest.memory[0..4].copy_from_slice(&tag.to_le_bytes());
+
+        // Consumer parks on the condition variable (infinite timeout).
+        guest.write_register(0, mutex);
+        guest.write_register(1, cond_var);
+        guest.write_register(2, u64::from(tag));
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_PROCESS_WIDE_KEY_ATOMIC, &mut guest, consumer)
+            .unwrap();
+
+        assert!(
+            !kernel.thread(consumer).unwrap().is_runnable(),
+            "consumer parked"
+        );
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[0..4].try_into().unwrap()),
+            0,
+            "the mutex lock word is released so a producer can acquire it"
+        );
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[4..8].try_into().unwrap()),
+            1,
+            "the condvar word flags that there is a waiter to signal"
+        );
+
+        // Producer signals one waiter: the consumer wakes AND the kernel
+        // re-acquires its mutex (writes its tag back into the now-free lock
+        // word), so it returns owning the lock -- the nnSDK ownership assert on
+        // the next condvar op then passes.
+        guest.write_register(0, cond_var);
+        guest.write_register(1, 1);
+        kernel
+            .handle_svc(svc::SIGNAL_PROCESS_WIDE_KEY, &mut guest, producer)
+            .unwrap();
+
+        assert!(
+            kernel.thread(consumer).unwrap().is_runnable(),
+            "consumer woken"
+        );
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[0..4].try_into().unwrap()),
+            tag,
+            "the woken thread re-acquires the mutex (its tag is restored to the lock word)"
+        );
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[4..8].try_into().unwrap()),
+            1,
+            "the condvar word stays set after a wake (C# clears only when nothing is woken)"
+        );
+
+        // A second signal finds no waiters: now the condvar word is cleared.
+        guest.write_register(0, cond_var);
+        guest.write_register(1, 1);
+        kernel
+            .handle_svc(svc::SIGNAL_PROCESS_WIDE_KEY, &mut guest, producer)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[4..8].try_into().unwrap()),
+            0,
+            "the condvar word clears on a signal that wakes nobody"
+        );
+    }
+
+    /// When a condvar-woken thread's mutex is still held by another thread, the
+    /// kernel does not let it run: it flags the lock word with the has-listeners
+    /// bit and parks the woken thread as a mutex waiter until the owner's
+    /// `svcArbitrateUnlock` hands it the lock (C# `TryAcquireMutex` contended
+    /// path).
+    #[test]
+    fn condvar_signal_reacquires_contended_mutex_keeps_thread_parked() {
+        const HAS_LISTENERS: u32 = 0x4000_0000;
+
+        let (mut kernel, pid, owner) = kernel_with_thread();
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(waiter);
+
+        let mut guest = MockGuest::new();
+        let (mutex, cond_var) = (0x1000u64, 0x1004u64);
+        let owner_tag = 0x2000_0001u32;
+        let waiter_tag = 0x2000_0002u32;
+
+        // The waiter parks on the condition variable, releasing the mutex.
+        guest.memory[0..4].copy_from_slice(&waiter_tag.to_le_bytes());
+        guest.write_register(0, mutex);
+        guest.write_register(1, cond_var);
+        guest.write_register(2, u64::from(waiter_tag));
+        guest.write_register(3, u64::MAX);
+        kernel
+            .handle_svc(svc::WAIT_PROCESS_WIDE_KEY_ATOMIC, &mut guest, waiter)
+            .unwrap();
+
+        // Meanwhile another thread takes the mutex (its tag fills the lock word).
+        guest.memory[0..4].copy_from_slice(&owner_tag.to_le_bytes());
+
+        // Signal: the waiter cannot run -- the mutex is owned. The kernel sets the
+        // has-listeners bit and keeps the waiter parked.
+        guest.write_register(0, cond_var);
+        guest.write_register(1, 1);
+        kernel
+            .handle_svc(svc::SIGNAL_PROCESS_WIDE_KEY, &mut guest, owner)
+            .unwrap();
+        assert!(
+            !kernel.thread(waiter).unwrap().is_runnable(),
+            "the woken thread stays parked while the mutex is contended"
+        );
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[0..4].try_into().unwrap()),
+            owner_tag | HAS_LISTENERS,
+            "the lock word gains the has-listeners bit"
+        );
+
+        // The owner unlocks: the mutex is handed to the parked waiter (its tag
+        // fills the lock word) and it is woken.
+        guest.write_register(0, mutex);
+        kernel
+            .handle_svc(svc::ARBITRATE_UNLOCK, &mut guest, owner)
+            .unwrap();
+        assert!(
+            kernel.thread(waiter).unwrap().is_runnable(),
+            "the unlock hands the mutex to the parked waiter and wakes it"
+        );
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[0..4].try_into().unwrap()),
+            waiter_tag,
+            "the unlock writes the woken thread's tag into the lock word"
+        );
+    }
+
+    /// The faithful `svcArbitrateLock`/`svcArbitrateUnlock` protocol: the kernel
+    /// blocks a contender only while the guest lock word still names the owner
+    /// with the has-listeners bit, and a release hands the mutex to the waiter by
+    /// writing its tag into the word and waking it.
+    #[test]
+    fn arbitrate_lock_consults_lock_word_and_unlock_hands_off() {
+        const HAS_LISTENERS: u32 = 0x4000_0000;
+
+        let (mut kernel, pid, owner) = kernel_with_thread();
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(waiter);
+
+        let mutex = 0x1000u64;
+        let owner_tag = 0x2000_0001u32;
+        let waiter_tag = 0x2000_0002u32;
+        let mut guest = MockGuest::new();
+
+        // The owner already released the mutex (lock word no longer names it):
+        // the contender must NOT block -- it returns to retry its userspace CAS.
+        // (The pre-fix kernel-owned model blocked here, deadlocking the boot.)
+        guest.memory[0..4].copy_from_slice(&0u32.to_le_bytes());
+        guest.write_register(0, u64::from(owner_tag));
+        guest.write_register(1, mutex);
+        guest.write_register(2, u64::from(waiter_tag));
+        kernel
+            .handle_svc(svc::ARBITRATE_LOCK, &mut guest, waiter)
+            .unwrap();
+        assert!(
+            kernel.thread(waiter).unwrap().is_runnable(),
+            "no block when the lock word no longer names the owner"
+        );
+
+        // Contended: the lock word is `owner_tag | HasListeners`, so the
+        // contender blocks.
+        guest.memory[0..4].copy_from_slice(&(owner_tag | HAS_LISTENERS).to_le_bytes());
+        guest.write_register(0, u64::from(owner_tag));
+        guest.write_register(1, mutex);
+        guest.write_register(2, u64::from(waiter_tag));
+        kernel
+            .handle_svc(svc::ARBITRATE_LOCK, &mut guest, waiter)
+            .unwrap();
+        assert!(
+            !kernel.thread(waiter).unwrap().is_runnable(),
+            "blocks while the lock word names the owner with the has-listeners bit"
+        );
+
+        // The owner unlocks: the mutex is handed to the waiter (its tag fills the
+        // lock word, has-listeners clear) and it is woken.
+        guest.write_register(0, mutex);
+        kernel
+            .handle_svc(svc::ARBITRATE_UNLOCK, &mut guest, owner)
+            .unwrap();
+        assert!(
+            kernel.thread(waiter).unwrap().is_runnable(),
+            "the waiter is woken by the unlock"
+        );
+        assert_eq!(
+            u32::from_le_bytes(guest.memory[0..4].try_into().unwrap()),
+            waiter_tag,
+            "the unlock writes the new owner's tag into the guest lock word"
+        );
+    }
+
+    /// A condition-variable wait that times out (no signal beat the timer) wakes
+    /// with the `TimedOut` result.
+    #[test]
+    fn condvar_timeout_wakes_with_timed_out_result() {
+        let (mut kernel, pid, _other) = kernel_with_thread();
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(waiter);
+
+        // A finite (non-zero) timeout parks the thread.
+        kernel.condvar_wait(0x1000, 0x1004, 0x2000_0001, waiter, 1_000_000);
+        assert!(
+            !kernel.thread(waiter).unwrap().is_runnable(),
+            "waiter parked"
+        );
+
+        // The timer fires: the waiter wakes, its result is TimedOut.
+        assert!(kernel.condvar_timeout(waiter), "still waiting -> timed out");
+        assert!(
+            kernel.thread(waiter).unwrap().is_runnable(),
+            "waiter woken by timeout"
+        );
+        assert_ne!(kernel.take_condvar_result(waiter), 0, "result is TimedOut");
+        assert!(
+            !kernel.condvar_timeout(waiter),
+            "a redundant timer fire is a no-op"
+        );
+    }
+
+    /// A signal that beats the timer wakes the waiter with `Success` (0); the late
+    /// timer fire is then a no-op.
+    #[test]
+    fn condvar_signal_beats_timeout_returns_success() {
+        let (mut kernel, pid, _other) = kernel_with_thread();
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(waiter);
+
+        kernel.condvar_wait(0x1000, 0x1004, 0x2000_0001, waiter, 1_000_000);
+        let (woken, _) = kernel.condvar_signal(0x1004, 1);
+        assert_eq!(woken, vec![waiter], "signal woke the waiter");
+        assert_eq!(kernel.take_condvar_result(waiter), 0, "result is Success");
+        assert!(
+            !kernel.condvar_timeout(waiter),
+            "the timer after a signal is a no-op"
+        );
+    }
+
+    /// A zero timeout publishes the condvar state but does not park the thread
+    /// (`if (timeout != 0) Reschedule(Paused)`); its result is `TimedOut`.
+    #[test]
+    fn condvar_zero_timeout_does_not_park() {
+        let (mut kernel, pid, _other) = kernel_with_thread();
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(waiter);
+
+        kernel.condvar_wait(0x1000, 0x1004, 0x2000_0001, waiter, 0);
+        assert!(
+            kernel.thread(waiter).unwrap().is_runnable(),
+            "zero timeout does not park"
+        );
+        assert_ne!(
+            kernel.take_condvar_result(waiter),
+            0,
+            "zero timeout returns TimedOut"
+        );
+    }
+
+    // --- svcWaitForAddress / svcSignalToAddress (KAddressArbiter) -------------
+
+    fn read_i32(guest: &MockGuest, address: u64) -> i32 {
+        let b = guest.read_memory(address, 4);
+        i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    fn invalid_state_x0() -> u64 {
+        super::result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_STATE)
+    }
+
+    /// `WaitIfEqual` parks the thread when the guest word matches; a `Signal`
+    /// (`svcSignalToAddress` type 0) wakes it with `Success`.
+    #[test]
+    fn wait_for_address_if_equal_blocks_then_signal_wakes() {
+        let (mut kernel, pid, signaller) = kernel_with_thread();
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_0000, 0, 0x9100_0000, 44, 0);
+        kernel.start_thread(waiter);
+        let addr = 0x1000u64; // guest word is 0
+        let mut guest = MockGuest::new();
+        guest.write_register(0, addr);
+        guest.write_register(1, 2); // WaitIfEqual
+        guest.write_register(2, 0); // value (matches)
+        guest.write_register(3, 1_000_000); // finite timeout -> parks
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, waiter)
+            .unwrap();
+        assert!(
+            !kernel.thread(waiter).unwrap().is_runnable(),
+            "matching value parks the waiter"
+        );
+
+        let mut sig = MockGuest::new();
+        sig.write_register(0, addr);
+        sig.write_register(1, 0); // Signal
+        sig.write_register(3, 1); // count
+        kernel
+            .handle_svc(svc::SIGNAL_TO_ADDRESS, &mut sig, signaller)
+            .unwrap();
+        assert_eq!(sig.read_register(0), 0, "signal succeeds");
+        assert!(
+            kernel.thread(waiter).unwrap().is_runnable(),
+            "signal woke the waiter"
+        );
+        assert_eq!(
+            kernel.take_arbiter_result(waiter),
+            0,
+            "woken by signal -> Success"
+        );
+    }
+
+    /// `WaitIfEqual` with a non-matching word returns `InvalidState` and does not
+    /// park.
+    #[test]
+    fn wait_for_address_value_mismatch_returns_invalid_state() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let addr = 0x1000u64;
+        let mut guest = MockGuest::new();
+        guest.write_memory(addr, &7i32.to_le_bytes());
+        guest.write_register(0, addr);
+        guest.write_register(1, 2); // WaitIfEqual
+        guest.write_register(2, 0); // compare to 0 (mismatch)
+        guest.write_register(3, 1_000_000);
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, tid)
+            .unwrap();
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "no park on mismatch"
+        );
+        assert_eq!(guest.read_register(0), invalid_state_x0());
+    }
+
+    /// A matching `WaitIfEqual` with `timeout == 0` returns `TimedOut` without
+    /// parking (C# `if (timeout == 0) return TimedOut;`).
+    #[test]
+    fn wait_for_address_zero_timeout_times_out() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let addr = 0x1000u64;
+        let mut guest = MockGuest::new();
+        guest.write_register(0, addr);
+        guest.write_register(1, 2); // WaitIfEqual
+        guest.write_register(2, 0); // matches
+        guest.write_register(3, 0); // timeout 0
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, tid)
+            .unwrap();
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "zero timeout does not park"
+        );
+        assert_ne!(guest.read_register(0), 0, "zero timeout returns TimedOut");
+    }
+
+    /// `DecrementAndWaitIfLessThan` decrements the guest word unconditionally
+    /// (before the comparison), then parks when the pre-decrement value was `<`.
+    #[test]
+    fn wait_for_address_decrement_modifies_memory_and_blocks() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let addr = 0x1000u64;
+        let mut guest = MockGuest::new(); // word = 0
+        guest.write_register(0, addr);
+        guest.write_register(1, 1); // DecrementAndWaitIfLessThan
+        guest.write_register(2, 1); // value: 0 < 1 -> blocks
+        guest.write_register(3, 1_000_000);
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, tid)
+            .unwrap();
+        assert_eq!(read_i32(&guest, addr), -1, "guest word decremented");
+        assert!(
+            !kernel.thread(tid).unwrap().is_runnable(),
+            "0 < 1 parks the waiter"
+        );
+    }
+
+    /// `SignalAndIncrementIfEqual` increments the guest word when it matches and
+    /// returns `Success`; a mismatch leaves memory and returns `InvalidState`.
+    #[test]
+    fn signal_and_increment_if_equal() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let addr = 0x1000u64;
+        let mut guest = MockGuest::new();
+        guest.write_memory(addr, &5i32.to_le_bytes());
+        guest.write_register(0, addr);
+        guest.write_register(1, 1); // SignalAndIncrementIfEqual
+        guest.write_register(2, 5); // matches
+        guest.write_register(3, 1); // count
+        kernel
+            .handle_svc(svc::SIGNAL_TO_ADDRESS, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0, "increment-if-equal succeeds");
+        assert_eq!(read_i32(&guest, addr), 6, "matching word incremented");
+
+        guest.write_register(0, addr); // X0 was overwritten by the result above
+        guest.write_register(2, 99); // now a mismatch
+        kernel
+            .handle_svc(svc::SIGNAL_TO_ADDRESS, &mut guest, tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            invalid_state_x0(),
+            "mismatch -> InvalidState"
+        );
+        assert_eq!(
+            read_i32(&guest, addr),
+            6,
+            "mismatch leaves memory unchanged"
+        );
+    }
+
+    /// A finite-timeout `svcWaitForAddress` whose timer fires (no signal) wakes
+    /// with `TimedOut`, routed through the shared `condvar_timeout` timer path.
+    #[test]
+    fn wait_for_address_timeout_wakes_timed_out() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let addr = 0x1000u64;
+        let mut guest = MockGuest::new();
+        guest.write_register(0, addr);
+        guest.write_register(1, 2); // WaitIfEqual
+        guest.write_register(2, 0); // matches -> parks
+        guest.write_register(3, 1_000_000);
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, tid)
+            .unwrap();
+        assert!(!kernel.thread(tid).unwrap().is_runnable(), "parked");
+        assert!(kernel.condvar_timeout(tid), "still waiting -> timed out");
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "woken by timeout"
+        );
+        assert_ne!(kernel.take_arbiter_result(tid), 0, "result is TimedOut");
+        assert!(
+            !kernel.condvar_timeout(tid),
+            "a redundant timer fire is a no-op"
+        );
+    }
+
+    #[test]
+    fn ids_and_tick_and_unimplemented() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        guest.write_register(1, SELF_PROCESS_HANDLE as u64);
+        kernel
+            .handle_svc(svc::GET_PROCESS_ID, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(guest.read_register(1), pid);
+        guest.write_register(1, SELF_THREAD_HANDLE as u64);
+        kernel
+            .handle_svc(svc::GET_THREAD_ID, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(guest.read_register(1), u64::from(tid));
+
+        let t1 = {
+            kernel
+                .handle_svc(svc::GET_SYSTEM_TICK, &mut guest, tid)
+                .unwrap();
+            guest.read_register(0)
+        };
+        kernel
+            .handle_svc(svc::GET_SYSTEM_TICK, &mut guest, tid)
+            .unwrap();
+        assert!(guest.read_register(0) > t1);
+
+        // A device/debug SVC from a later subsystem is still NotImplemented.
+        assert_eq!(
+            kernel.handle_svc(0x41, &mut guest, tid),
+            Err(SvcError::NotImplemented(0x41))
+        );
+        // MapMemory (0x04) is wired now: against the bookkeeping-only NullBackend
+        // process used here, aliasing an unmapped source is rejected as an
+        // invalid argument (not "unimplemented").
+        guest.write_register(
+            0,
+            kernel
+                .process(pid)
+                .unwrap()
+                .page_table
+                .layout()
+                .stack_region_start,
+        );
+        guest.write_register(
+            1,
+            kernel
+                .process(pid)
+                .unwrap()
+                .page_table
+                .layout()
+                .heap_region_start,
+        );
+        guest.write_register(2, 0x1000);
+        assert_eq!(
+            kernel.handle_svc(svc::MAP_MEMORY, &mut guest, tid),
+            Err(SvcError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn memory_svcs_heap_query_permission() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        // Grow the heap to 16 pages.
+        guest.write_register(1, 0x1_0000);
+        kernel
+            .handle_svc(svc::SET_HEAP_SIZE, &mut guest, tid)
+            .unwrap();
+        let heap_base = guest.read_register(1);
+        assert_ne!(heap_base, 0);
+
+        // QueryMemory at the heap base reports Heap state (index 0x5).
+        guest.write_register(0, 0x1000); // info struct pointer
+        guest.write_register(2, heap_base); // queried address
+        kernel
+            .handle_svc(svc::QUERY_MEMORY, &mut guest, tid)
+            .unwrap();
+        let info = guest.read_memory(0x1000, 0x28);
+        let queried_addr = u64::from_le_bytes(info[0..8].try_into().unwrap());
+        let state = u32::from_le_bytes(info[16..20].try_into().unwrap());
+        assert_eq!(queried_addr, heap_base);
+        assert_eq!(state, 0x5);
+
+        // Change the heap permission to read-only.
+        guest.write_register(0, heap_base);
+        guest.write_register(1, 0x1_0000);
+        guest.write_register(2, u64::from(KMemoryPermission::READ.bits()));
+        kernel
+            .handle_svc(svc::SET_MEMORY_PERMISSION, &mut guest, tid)
+            .unwrap();
+
+        guest.write_register(0, 0x1000);
+        guest.write_register(2, heap_base);
+        kernel
+            .handle_svc(svc::QUERY_MEMORY, &mut guest, tid)
+            .unwrap();
+        let info = guest.read_memory(0x1000, 0x28);
+        let perm = u32::from_le_bytes(info[24..28].try_into().unwrap());
+        assert_eq!(perm, KMemoryPermission::READ.bits());
+
+        // Shrink the heap back to 0.
+        guest.write_register(1, 0);
+        kernel
+            .handle_svc(svc::SET_HEAP_SIZE, &mut guest, tid)
+            .unwrap();
+        guest.write_register(0, 0x1000);
+        guest.write_register(2, heap_base);
+        kernel
+            .handle_svc(svc::QUERY_MEMORY, &mut guest, tid)
+            .unwrap();
+        let info = guest.read_memory(0x1000, 0x28);
+        let state = u32::from_le_bytes(info[16..20].try_into().unwrap());
+        assert_eq!(state, 0x0); // Unmapped again
+    }
+
+    #[test]
+    fn map_physical_memory_backs_then_unmaps_the_alias_region() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        // Physical mapping requires a non-zero personal mm heap.
+        kernel.set_process_system_resource_size(pid, 0x10_0000);
+        let mut guest = MockGuest::new();
+
+        let alias_start = kernel
+            .process(pid)
+            .unwrap()
+            .page_table
+            .layout()
+            .alias_region_start;
+        let size = 0x4000u64; // 4 pages
+
+        let state_at =
+            |k: &KernelContext, addr: u64| k.process(pid).unwrap().page_table.query_memory(addr);
+        assert_eq!(state_at(&kernel, alias_start).state, MemoryState::UNMAPPED);
+
+        // The guest reloads the address/size arguments before each SVC (the
+        // result code is returned in x0, clobbering the address there).
+        let load_args = |guest: &mut MockGuest| {
+            guest.write_register(0, alias_start);
+            guest.write_register(1, size);
+        };
+
+        // Map physical memory into the alias region.
+        load_args(&mut guest);
+        kernel
+            .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        let info = state_at(&kernel, alias_start);
+        assert_eq!(info.state, MemoryState::HEAP);
+        assert_eq!(info.permission, KMemoryPermission::READ_AND_WRITE);
+        assert_eq!(info.size, size);
+
+        // Mapping the same, already-backed range again is a success no-op.
+        load_args(&mut guest);
+        kernel
+            .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(state_at(&kernel, alias_start).state, MemoryState::HEAP);
+
+        // Unmap restores the range to unmapped.
+        load_args(&mut guest);
+        kernel
+            .handle_svc(svc::UNMAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(state_at(&kernel, alias_start).state, MemoryState::UNMAPPED);
+    }
+
+    #[test]
+    fn map_physical_memory_validates_arguments() {
+        use ryujinx_horizon_common::kernel_result;
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        let layout = *kernel.process(pid).unwrap().page_table.layout();
+        let alias_start = layout.alias_region_start;
+        let rc_u64 = |r: ryujinx_horizon_common::Result| u64::from(r.error_code() as u32);
+
+        // With no personal mm heap declared, returns KernelResult::InvalidState in x0.
+        guest.write_register(0, alias_start);
+        guest.write_register(1, 0x1000);
+        kernel
+            .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), rc_u64(kernel_result::INVALID_STATE));
+
+        kernel.set_process_system_resource_size(pid, 0x10_0000);
+
+        // A misaligned address returns InvalidAddress in x0.
+        guest.write_register(0, alias_start + 1);
+        guest.write_register(1, 0x1000);
+        kernel
+            .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            rc_u64(kernel_result::INVALID_ADDRESS)
+        );
+
+        // A zero size returns InvalidSize in x0.
+        guest.write_register(0, alias_start);
+        guest.write_register(1, 0);
+        kernel
+            .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), rc_u64(kernel_result::INVALID_SIZE));
+
+        // A range outside the alias region (the heap region) returns InvalidMemRange in x0.
+        guest.write_register(0, layout.heap_region_start);
+        guest.write_register(1, 0x1000);
+        kernel
+            .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            rc_u64(kernel_result::INVALID_MEM_RANGE)
+        );
+
+        // Requesting more than the entire physical pool returns OutOfMemory in x0.
+        guest.write_register(0, alias_start);
+        guest.write_register(1, 8 * 1024 * 1024 * 1024);
+        kernel
+            .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), rc_u64(kernel_result::OUT_OF_MEMORY));
+    }
+
+    #[test]
+    fn create_transfer_memory_validates_arguments() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        let aligned = 0x8000_0000u64;
+
+        // Write-only permission is rejected (only None / R / RW are valid).
+        guest.write_register(1, aligned);
+        guest.write_register(2, 0x1000);
+        guest.write_register(3, u64::from(KMemoryPermission::WRITE.bits()));
+        assert_eq!(
+            kernel.handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid),
+            Err(SvcError::InvalidArgument)
+        );
+
+        // Unaligned address and zero/!page size are rejected.
+        guest.write_register(3, u64::from(KMemoryPermission::READ.bits()));
+        guest.write_register(1, aligned + 1);
+        assert_eq!(
+            kernel.handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid),
+            Err(SvcError::InvalidArgument)
+        );
+        guest.write_register(1, aligned);
+        guest.write_register(2, 0);
+        assert_eq!(
+            kernel.handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid),
+            Err(SvcError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn create_thread_resolves_ideal_core_and_validates() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        guest.write_register(1, 0x8010_0000); // entry
+        guest.write_register(4, 40); // priority
+
+        // cpuid = -2 (IdealCoreUseProcessValue) resolves to the process default
+        // core (0) and succeeds.
+        guest.write_register(5, 0xFFFF_FFFE); // -2
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, tid)
+            .unwrap();
+        assert_ne!(guest.read_register(1) as i32, 0, "got a thread handle");
+
+        // A concrete in-range core succeeds.
+        guest.write_register(5, 1);
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, tid)
+            .unwrap();
+        assert_ne!(guest.read_register(1) as i32, 0);
+
+        // An out-of-range core and any other negative cpuid are rejected (rather
+        // than panicking the scheduler with an out-of-bounds core index).
+        guest.write_register(5, 99);
+        assert_eq!(
+            kernel.handle_svc(svc::CREATE_THREAD, &mut guest, tid),
+            Err(SvcError::InvalidArgument)
+        );
+        guest.write_register(5, 0xFFFF_FFFF); // -1 (not a CreateThread sentinel)
+        assert_eq!(
+            kernel.handle_svc(svc::CREATE_THREAD, &mut guest, tid),
+            Err(SvcError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn map_and_unmap_shared_memory_region() {
+        let (mut kernel, pid, _tid) = kernel_with_thread();
+        // Shared memory must be placed outside the heap and alias regions (the
+        // guest's VA allocator picks such free space); the stack region qualifies.
+        let va = kernel
+            .process(pid)
+            .unwrap()
+            .page_table
+            .layout()
+            .stack_region_start;
+
+        // Mapped read-write for population, then tightened to the guest's request.
+        kernel
+            .map_shared_memory(pid, va, 0x2000)
+            .expect("map shared memory");
+        {
+            let info = kernel.process(pid).unwrap().page_table.query_memory(va);
+            assert_eq!(info.state, MemoryState::SHARED_MEMORY);
+            assert_eq!(info.permission, KMemoryPermission::READ_AND_WRITE);
+        }
+        kernel
+            .protect_shared_memory(pid, va, 0x2000, KMemoryPermission::READ)
+            .expect("protect shared memory");
+        assert_eq!(
+            kernel
+                .process(pid)
+                .unwrap()
+                .page_table
+                .query_memory(va)
+                .permission,
+            KMemoryPermission::READ
+        );
+
+        kernel
+            .unmap_shared_memory(pid, va, 0x2000)
+            .expect("unmap shared memory");
+        assert_eq!(
+            kernel
+                .process(pid)
+                .unwrap()
+                .page_table
+                .query_memory(va)
+                .state,
+            MemoryState::UNMAPPED
+        );
+
+        // A non-page-aligned (or zero) size is rejected before touching the table.
+        assert!(kernel.map_shared_memory(pid, va, 0x800).is_err());
+        assert!(kernel.map_shared_memory(pid, va, 0).is_err());
+    }
+
+    #[test]
+    fn create_session_and_core_mask_via_svc() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        // CreateSession returns server + client handles to one live session.
+        kernel
+            .handle_svc(svc::CREATE_SESSION, &mut guest, tid)
+            .unwrap();
+        let server = guest.read_register(1) as i32;
+        let client = guest.read_register(2) as i32;
+        assert_ne!(server, 0);
+        assert_ne!(client, 0);
+        for handle in [server, client] {
+            match kernel.process(pid).unwrap().handle_table.get_object(handle) {
+                Some(KObjectId::Session(id)) => assert!(kernel.session(id).is_some()),
+                other => panic!("expected a session handle, got {other:?}"),
+            }
+        }
+
+        // Create a thread (to get a handle), then round-trip its core mask.
+        guest.write_register(1, 0x8010_0000);
+        guest.write_register(4, 40);
+        guest.write_register(5, 0);
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, tid)
+            .unwrap();
+        let thread_handle = guest.read_register(1) as i32;
+
+        guest.write_register(0, thread_handle as u64);
+        guest.write_register(1, 2); // preferred core
+        guest.write_register(2, 0b1010); // affinity mask
+        kernel
+            .handle_svc(svc::SET_THREAD_CORE_MASK, &mut guest, tid)
+            .unwrap();
+        guest.write_register(2, thread_handle as u64);
+        kernel
+            .handle_svc(svc::GET_THREAD_CORE_MASK, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(1), 2);
+        assert_eq!(guest.read_register(2), 0b1010);
+    }
+
+    #[test]
+    fn set_thread_core_mask_updates_active_core_and_handles_sentinels() {
+        // `svcGetCurrentProcessorNumber` reports the thread's assigned core
+        // (`active_core`); pinning a thread to a new core via `SetThreadCoreMask`
+        // must move it, so the guest sees its real core. Mirrors C#
+        // `KThread.SetCoreAndAffinityMask` (which has no preemptive scheduler here,
+        // so `active_core` tracks the assignment).
+        let (mut kernel, pid, main) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        guest.write_register(1, 0x8010_0000); // entry
+        guest.write_register(4, 40); // priority
+        guest.write_register(5, 0); // created on core 0
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, main)
+            .unwrap();
+        let handle = guest.read_register(1) as i32;
+        let target = kernel.resolve_thread(pid, handle).unwrap();
+        assert_eq!(kernel.threads.get(&target).unwrap().active_core, 0);
+
+        // Pin to core 1 (affinity = bit 1): the active core (0) is no longer in
+        // the affinity, so it migrates to the new preferred core.
+        let pin = |k: &mut KernelContext, g: &mut MockGuest, core: u64, mask: u64| {
+            g.write_register(0, handle as u64);
+            g.write_register(1, core);
+            g.write_register(2, mask);
+            k.handle_svc(svc::SET_THREAD_CORE_MASK, g, main).unwrap();
+        };
+        pin(&mut kernel, &mut guest, 1, 0b10);
+        assert_eq!(kernel.threads.get(&target).unwrap().active_core, 1);
+        guest.write_register(0, 0); // current thread = the target via tid
+        kernel
+            .handle_svc(svc::GET_CURRENT_PROCESSOR_NUMBER, &mut guest, target)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            1,
+            "GetCurrentProcessorNumber reports the new core"
+        );
+
+        // `-3` (IdealCoreDontUpdate) keeps the preferred core; widening the
+        // affinity to include core 1 leaves the (still-permitted) active core put.
+        pin(&mut kernel, &mut guest, 0xFFFF_FFFD, 0b111);
+        assert_eq!(kernel.threads.get(&target).unwrap().active_core, 1);
+        assert_eq!(kernel.threads.get(&target).unwrap().preferred_core, 1);
+
+        // `-1` (IdealCoreDontCare) with an affinity excluding the active core
+        // moves it to the highest permitted core.
+        pin(&mut kernel, &mut guest, 0xFFFF_FFFF, 0b1100);
+        assert_eq!(kernel.threads.get(&target).unwrap().active_core, 3);
+    }
+
+    #[test]
+    fn unpermitted_svc_is_rejected() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process(
+                0x0100_0000_0000_8000,
+                "App",
+                KProcessCapabilities::default(),
+            )
+            .unwrap();
+        let tid = kernel.create_thread(pid, "main", 0, 0, 0, 44, 0);
+        let mut guest = MockGuest::new();
+        assert_eq!(
+            kernel.handle_svc(svc::EXIT_PROCESS, &mut guest, tid),
+            Err(SvcError::NotPermitted(svc::EXIT_PROCESS))
+        );
+    }
+
+    #[test]
+    fn sleep_thread_positive_timeout_blocks_until_timer_wakes() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "App", all_svcs()).unwrap();
+        let tid = kernel.create_thread(pid, "main", 0, 0, 0, 44, 0);
+        kernel.start_thread(tid);
+        let mut guest = MockGuest::new();
+
+        // Zero / negative timeout is a cooperative yield (thread stays runnable).
+        guest.write_register(0, 0);
+        kernel
+            .handle_svc(svc::SLEEP_THREAD, &mut guest, tid)
+            .unwrap();
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "timeout=0 yields without blocking"
+        );
+
+        // Positive timeout blocks the thread until the timer fires.
+        guest.write_register(0, 10_000_000); // 10 ms
+        kernel
+            .handle_svc(svc::SLEEP_THREAD, &mut guest, tid)
+            .unwrap();
+        assert!(
+            !kernel.thread(tid).unwrap().is_runnable(),
+            "positive timeout blocks thread"
+        );
+        assert!(kernel.condvar_timeout(tid), "timer wakes sleeping thread");
+        assert!(
+            kernel.thread(tid).unwrap().is_runnable(),
+            "woken thread is runnable again"
+        );
+    }
+
+    #[test]
+    fn get_system_tick_tracks_19_2mhz_clock_monotonically() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "App", all_svcs()).unwrap();
+        let tid = kernel.create_thread(pid, "main", 0, 0, 0, 44, 0);
+        let mut guest = MockGuest::new();
+
+        kernel
+            .handle_svc(svc::GET_SYSTEM_TICK, &mut guest, tid)
+            .unwrap();
+        let t0 = guest.read_register(0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        kernel
+            .handle_svc(svc::GET_SYSTEM_TICK, &mut guest, tid)
+            .unwrap();
+        let t1 = guest.read_register(0);
+        // 10ms at 19.2 MHz is 192,000 ticks; assert at least 50,000 (plenty of margin).
+        assert!(
+            t1.saturating_sub(t0) >= 50_000,
+            "expected ~192k ticks in 10ms at 19.2MHz, got {}",
+            t1.saturating_sub(t0)
+        );
+    }
+
+    #[test]
+    fn get_info_random_entropy_and_unknown_enum_error() {
+        use ryujinx_horizon_common::kernel_result;
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "App", all_svcs()).unwrap();
+        let tid = kernel.create_thread(pid, "main", 0, 0, 0, 44, 0);
+        let mut guest = MockGuest::new();
+
+        let mut any_nonzero = false;
+        for sub in 0..4u64 {
+            guest.write_register(1, info::RANDOM_ENTROPY);
+            guest.write_register(2, 0);
+            guest.write_register(3, sub);
+            kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0, "RandomEntropy[{sub}] succeeds");
+            any_nonzero |= guest.read_register(1) != 0;
+        }
+        assert!(any_nonzero, "process random entropy must not be all zeros");
+
+        // sub_id = 4 -> InvalidCombination
+        guest.write_register(1, info::RANDOM_ENTROPY);
+        guest.write_register(2, 0);
+        guest.write_register(3, 4);
+        kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(kernel_result::INVALID_COMBINATION)
+        );
+
+        // Unknown info_id -> InvalidEnumValue (not silent 0!)
+        guest.write_register(1, 999);
+        guest.write_register(2, 0);
+        guest.write_register(3, 0);
+        kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(kernel_result::INVALID_ENUM_VALUE)
+        );
+    }
+
+    #[test]
+    fn condvar_timeout_does_not_reacquire_mutex_matching_horizon_abi() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "App", all_svcs()).unwrap();
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        let holder = kernel.create_thread(pid, "holder", 0, 0, 0, 44, 0);
+        kernel.start_thread(waiter);
+        kernel.start_thread(holder);
+        let mut guest = MockGuest::new();
+
+        let mutex_addr = 0x1000u64;
+        let condvar_addr = 0x1004u64;
+        let waiter_tag = 0x0008_0001u32;
+        let holder_tag = 0x0008_0002u32;
+
+        // Waiter holds mutex and enters WaitProcessWideKeyAtomic (releases mutex -> 0).
+        guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());
+        guest.write_register(0, mutex_addr);
+        guest.write_register(1, condvar_addr);
+        guest.write_register(2, u64::from(waiter_tag));
+        guest.write_register(3, 1_000_000);
+        kernel
+            .handle_svc(svc::WAIT_PROCESS_WIDE_KEY_ATOMIC, &mut guest, waiter)
+            .unwrap();
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(read_lock_word(&guest, mutex_addr), 0);
+
+        // Timeout fires while mutex is free: Horizon / C# KThread.TimeUp wakes the
+        // waiter immediately with `TimedOut` WITHOUT writing `waiter_tag` into the
+        // mutex (userspace `nn::os::TimedWaitConditionVariable` re-locks it itself).
+        assert!(kernel.condvar_timeout_with_memory(&mut guest, waiter));
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(
+            read_lock_word(&guest, mutex_addr),
+            0,
+            "mutex stays unlocked on timeout"
+        );
+        assert_eq!(kernel.take_condvar_result(waiter), timed_out_code());
+
+        // Second scenario: signalled while contended, then timer fires before unlock
+        // (C# KAddressArbiter.cs:179): removes waiter from mutex queue and wakes
+        // with TimedOut without taking ownership.
+        guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());
+        guest.write_register(0, mutex_addr);
+        guest.write_register(1, condvar_addr);
+        guest.write_register(2, u64::from(waiter_tag));
+        guest.write_register(3, 1_000_000);
+        kernel
+            .handle_svc(svc::WAIT_PROCESS_WIDE_KEY_ATOMIC, &mut guest, waiter)
+            .unwrap();
+        guest.write_memory(mutex_addr, &holder_tag.to_le_bytes());
+        guest.write_register(0, condvar_addr);
+        guest.write_register(1, 1);
+        kernel
+            .handle_svc(svc::SIGNAL_PROCESS_WIDE_KEY, &mut guest, holder)
+            .unwrap();
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(
+            read_lock_word(&guest, mutex_addr),
+            holder_tag | MUTEX_HAS_LISTENERS_MASK
+        );
+        assert!(kernel.condvar_timeout_with_memory(&mut guest, waiter));
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(kernel.take_condvar_result(waiter), timed_out_code());
+    }
+
+    #[test]
+    fn condvar_zero_timeout_does_not_leak_condvar_waiter() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "App", all_svcs()).unwrap();
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        kernel.start_thread(waiter);
+        let mut guest = MockGuest::new();
+
+        let mutex_addr = 0x1000u64;
+        let condvar_addr = 0x1004u64;
+        let tag = 0x0008_0001u32;
+        guest.write_memory(mutex_addr, &tag.to_le_bytes());
+        guest.write_register(0, mutex_addr);
+        guest.write_register(1, condvar_addr);
+        guest.write_register(2, u64::from(tag));
+        guest.write_register(3, 0); // zero timeout
+        kernel
+            .handle_svc(svc::WAIT_PROCESS_WIDE_KEY_ATOMIC, &mut guest, waiter)
+            .unwrap();
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(kernel.take_condvar_result(waiter), timed_out_code());
+        assert_eq!(kernel.arbiter.condvar_waiter_count(condvar_addr), 0);
+    }
+}

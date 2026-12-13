@@ -1,0 +1,322 @@
+//! `aoc:u` -- the add-on-content (DLC) manager (`nn::aoc`, `IAddOnContentManager`).
+//!
+//! The application runtime's `nn::aoc` singleton connects to `aoc:u` during boot
+//! and immediately calls `CountAddOnContent` (cmd 2) to learn how much DLC it has.
+//! When the service is absent, the SDK proceeds with an invalid session handle and
+//! later aborts with `sf::ResultSessionClosed` -- so the service must be present
+//! even with no DLC installed. We have no DLC content, so the count is `0` and the
+//! list is empty (the faithful "no add-on content" answer); the
+//! add-on-content-list-changed event is vended but never signalled (it only fires
+//! when DLC is mounted/unmounted at runtime, which never happens host-side).
+//! Mirrors C# `Ryujinx.HLE.HOS.Services.Ns.Aoc.IAddOnContentManager`.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use crate::services::UNKNOWN_COMMAND;
+use crate::services::fs_proxy::ProgramIdSlot;
+use crate::sf::event::ServiceEvent;
+use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+/// Shared registry of installed Add-On Content (DLC) title IDs for the active
+/// session (each entry is a 64-bit AOC title ID like `base_id + index`).
+pub type SharedAocRegistry = Arc<Mutex<Vec<u64>>>;
+
+/// `aoc:u` (`IAddOnContentManager`) command ids.
+pub mod command {
+    /// `CountAddOnContentByApplicationId(u64 title_id) -> u32`.
+    pub const COUNT_BY_APPLICATION_ID: u32 = 0;
+    /// `ListAddOnContentByApplicationId(u64, u32, u32) -> (u32, buffer<u32>)`.
+    pub const LIST_BY_APPLICATION_ID: u32 = 1;
+    /// `CountAddOnContent(pid) -> u32`.
+    pub const COUNT: u32 = 2;
+    /// `ListAddOnContent(u32 start, u32 count, pid) -> (u32, buffer<u32>)`.
+    pub const LIST: u32 = 3;
+    /// `GetAddOnContentBaseIdByApplicationId(u64 title_id) -> u64`.
+    pub const BASE_ID_BY_APPLICATION_ID: u32 = 4;
+    /// `GetAddOnContentBaseId(pid) -> u64`.
+    pub const BASE_ID: u32 = 5;
+    /// `PrepareAddOnContentByApplicationId(u64 title_id, u32 index)`.
+    pub const PREPARE_BY_APPLICATION_ID: u32 = 6;
+    /// `PrepareAddOnContent(u32 index, pid)`.
+    pub const PREPARE: u32 = 7;
+    /// `GetAddOnContentListChangedEvent() -> handle<copy>`.
+    pub const GET_LIST_CHANGED_EVENT: u32 = 8;
+    /// `GetAddOnContentLostErrorCode() -> u64`.
+    pub const GET_LOST_ERROR_CODE: u32 = 9;
+    /// `GetAddOnContentListChangedEventWithProcessId(pid) -> handle<copy>`.
+    pub const GET_LIST_CHANGED_EVENT_WITH_PID: u32 = 10;
+    /// `NotifyMountAddOnContent(pid, u64 title_id)`.
+    pub const NOTIFY_MOUNT: u32 = 11;
+    /// `NotifyUnmountAddOnContent(pid, u64 title_id)`.
+    pub const NOTIFY_UNMOUNT: u32 = 12;
+    /// `CheckAddOnContentMountStatus(pid)`.
+    pub const CHECK_MOUNT_STATUS: u32 = 50;
+}
+
+/// `aoc:u` (`IAddOnContentManager`): reports installed add-on content (DLC)
+/// title IDs for the active application.
+pub struct AddOnContentManager {
+    /// Fixed title id override (used by unit tests), or `0` to read from `program_id`.
+    application_title_id: u64,
+    /// Shared slot holding the running application's program id (updated on `bind_application`).
+    program_id: ProgramIdSlot,
+    /// Shared registry of installed DLC title IDs.
+    aoc_titles: SharedAocRegistry,
+    /// The add-on-content-list-changed event, re-vended on each `GetAddOnContentListChangedEvent`.
+    list_changed_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl Default for AddOnContentManager {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl AddOnContentManager {
+    /// A manager for the application identified by `application_title_id` (`0` if
+    /// unknown) with no installed DLCs.
+    #[must_use]
+    pub fn new(application_title_id: u64) -> Self {
+        Self {
+            application_title_id,
+            program_id: Arc::new(Mutex::new(application_title_id)),
+            aoc_titles: Arc::new(Mutex::new(Vec::new())),
+            list_changed_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    /// A manager backed by the host's shared `program_id` slot and `aoc_titles`
+    /// DLC registry (bound by the loader before guest execution).
+    #[must_use]
+    pub fn with_shared(program_id: ProgramIdSlot, aoc_titles: SharedAocRegistry) -> Self {
+        Self {
+            application_title_id: 0,
+            program_id,
+            aoc_titles,
+            list_changed_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    fn current_app_id(&self) -> u64 {
+        if self.application_title_id != 0 {
+            self.application_title_id
+        } else {
+            *self.program_id.lock()
+        }
+    }
+
+    /// Returns sorted 0-based AOC indices (`dlc_tid - base_id`) belonging to `app_id`.
+    fn indices_for(&self, app_id: u64) -> Vec<u32> {
+        let base = base_id(app_id);
+        let mut indices: Vec<u32> = self
+            .aoc_titles
+            .lock()
+            .iter()
+            .filter_map(|&tid| {
+                if base == 0 {
+                    Some((tid & 0xFFF) as u32)
+                } else if tid >= base && tid < base.saturating_add(0x1000) {
+                    u32::try_from(tid - base).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Vend the list-changed event as a copy handle.
+    fn list_changed_event_reply(&mut self) -> ServiceReply {
+        self.pending_events.push(self.list_changed_event.clone());
+        ServiceReply::ok(vec![])
+    }
+}
+
+/// C# `GetAddOnContentBaseIdFromTitleId`: the application's control-property
+/// add-on-content base id, falling back to `title_id + 0x1000` when unset (`0`
+/// when the title id is unknown).
+const fn base_id(title_id: u64) -> u64 {
+    if title_id == 0 { 0 } else { title_id + 0x1000 }
+}
+
+impl IpcService for AddOnContentManager {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            command::COUNT => {
+                let count =
+                    u32::try_from(self.indices_for(self.current_app_id()).len()).unwrap_or(0);
+                ServiceReply::ok(count.to_le_bytes().to_vec())
+            }
+            command::COUNT_BY_APPLICATION_ID => {
+                let app_id = read_u64(ctx.input);
+                let count = u32::try_from(self.indices_for(app_id).len()).unwrap_or(0);
+                ServiceReply::ok(count.to_le_bytes().to_vec())
+            }
+            command::LIST => {
+                let start = read_u32(ctx.input, 0) as usize;
+                let max_count = read_u32(ctx.input, 4) as usize;
+                let indices = self.indices_for(self.current_app_id());
+                list_reply(&indices, start, max_count)
+            }
+            command::LIST_BY_APPLICATION_ID => {
+                let app_id = read_u64(ctx.input);
+                let start = read_u32(ctx.input, 8) as usize;
+                let max_count = read_u32(ctx.input, 12) as usize;
+                let indices = self.indices_for(app_id);
+                list_reply(&indices, start, max_count)
+            }
+            command::BASE_ID => {
+                ServiceReply::ok(base_id(self.current_app_id()).to_le_bytes().to_vec())
+            }
+            command::BASE_ID_BY_APPLICATION_ID => {
+                ServiceReply::ok(base_id(read_u64(ctx.input)).to_le_bytes().to_vec())
+            }
+            // Prepare / notify / mount-status: nothing to do host-side (no DLC).
+            command::PREPARE
+            | command::PREPARE_BY_APPLICATION_ID
+            | command::NOTIFY_MOUNT
+            | command::NOTIFY_UNMOUNT
+            | command::CHECK_MOUNT_STATUS => ServiceReply::ok(vec![]),
+            command::GET_LIST_CHANGED_EVENT | command::GET_LIST_CHANGED_EVENT_WITH_PID => {
+                self.list_changed_event_reply()
+            }
+            // `GetAddOnContentLostErrorCode`: C# `GetAddOnContentLostErrorCodeImpl(0x7D0A4)`.
+            command::GET_LOST_ERROR_CODE => ServiceReply::ok(
+                add_on_content_lost_error_code(0x7_D0A4)
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// Read a little-endian `u64` from the start of `input` (`0` if too short).
+fn read_u64(input: &[u8]) -> u64 {
+    input
+        .get(..8)
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Read a little-endian `u32` at byte `offset` in `input` (`0` if too short).
+fn read_u32(input: &[u8], offset: usize) -> u32 {
+    input
+        .get(offset..offset + 4)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Build the `ListAddOnContent` reply `(u32 count, buffer<u32>)`.
+fn list_reply(indices: &[u32], start: usize, max_count: usize) -> ServiceReply {
+    let slice = indices.get(start..).unwrap_or(&[]);
+    let take = slice.len().min(max_count);
+    let mut recv_data = Vec::with_capacity(take * 4);
+    for &idx in &slice[..take] {
+        recv_data.extend_from_slice(&idx.to_le_bytes());
+    }
+    let count = u32::try_from(take).unwrap_or(0);
+    ServiceReply {
+        output: count.to_le_bytes().to_vec(),
+        recv_data,
+        ..ServiceReply::ok(vec![])
+    }
+}
+
+/// C# `GetAddOnContentLostErrorCodeImpl`: re-pack an `nn::Result` (module/desc)
+/// into the runtime's 64-bit "content lost" error code and offset by 2000.
+const fn add_on_content_lost_error_code(error_code: u64) -> u64 {
+    ((error_code & 0x1FF) | (((error_code >> 9) & 0x1FFF) << 32)) + 2000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AddOnContentManager, command};
+    use crate::sf::hipc::HipcMessage;
+    use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+    fn call(svc: &mut dyn IpcService, command_id: u32, input: &[u8]) -> ServiceReply {
+        let request = HipcMessage::default();
+        svc.dispatch(&ServiceContext {
+            command_id,
+            input,
+            request: &request,
+        })
+    }
+
+    /// With no DLC, `CountAddOnContent` reports zero.
+    #[test]
+    fn count_add_on_content_is_zero() {
+        let mut aoc = AddOnContentManager::default();
+        let reply = call(&mut aoc, command::COUNT, &[]);
+        assert_eq!(reply.result, 0);
+        assert_eq!(u32::from_le_bytes(reply.output[..4].try_into().unwrap()), 0);
+    }
+
+    /// `ListAddOnContent` returns a zero count (and writes no entries).
+    #[test]
+    fn list_add_on_content_is_empty() {
+        let mut aoc = AddOnContentManager::default();
+        let reply = call(&mut aoc, command::LIST, &0u64.to_le_bytes());
+        assert_eq!(reply.result, 0);
+        assert_eq!(u32::from_le_bytes(reply.output[..4].try_into().unwrap()), 0);
+    }
+
+    /// `GetAddOnContentBaseId` derives `title_id + 0x1000` (C# fallback).
+    #[test]
+    fn base_id_derives_from_title_id() {
+        let mut aoc = AddOnContentManager::new(0x0100_A3D0_08C5_C000);
+        let reply = call(&mut aoc, command::BASE_ID, &[]);
+        assert_eq!(reply.result, 0);
+        assert_eq!(
+            u64::from_le_bytes(reply.output[..8].try_into().unwrap()),
+            0x0100_A3D0_08C5_C000 + 0x1000
+        );
+    }
+
+    /// The base id by explicit application id reads the title from the input.
+    #[test]
+    fn base_id_by_application_id_reads_input() {
+        let mut aoc = AddOnContentManager::default();
+        let reply = call(
+            &mut aoc,
+            command::BASE_ID_BY_APPLICATION_ID,
+            &0x0100_0000_0000_8000u64.to_le_bytes(),
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply.output[..8].try_into().unwrap()),
+            0x0100_0000_0000_9000
+        );
+    }
+
+    /// `GetAddOnContentListChangedEvent` vends an unsignalled event handle.
+    #[test]
+    fn list_changed_event_is_vended_unsignalled() {
+        let mut aoc = AddOnContentManager::default();
+        let reply = call(&mut aoc, command::GET_LIST_CHANGED_EVENT, &[]);
+        assert_eq!(reply.result, 0);
+        let events = aoc.take_pending_events();
+        assert_eq!(events.len(), 1, "one event vended");
+        assert!(
+            !events[0].is_signaled(),
+            "the list-changed event never fires with no DLC"
+        );
+    }
+
+    /// The "content lost" error code matches C# `GetAddOnContentLostErrorCodeImpl`.
+    #[test]
+    fn lost_error_code_matches_reference() {
+        // 0x7D0A4 -> module 0xA4 (164), desc 0x3E8 (1000) -> 2164-1000 form + 2000.
+        let code = super::add_on_content_lost_error_code(0x7_D0A4);
+        assert_eq!(code, (0xA4 | (1000u64 << 32)) + 2000);
+    }
+}

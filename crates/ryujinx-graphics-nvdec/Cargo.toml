@@ -1,0 +1,20 @@
+[package]
+name = "ryujinx-graphics-nvdec"
+description = "NVDEC video decoder (H.264, H.265, VP9) using FFmpeg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-graphics-device = { workspace = true }
+ryujinx-graphics-texture = { workspace = true }
+ryujinx-graphics-video = { workspace = true }
+ffmpeg-next = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+byteorder = { workspace = true }
+
+[dev-dependencies]
+mockall = { workspace = true }

@@ -1,0 +1,52 @@
+[package]
+name = "ryujinx-hle"
+description = "High-Level Emulation -- Switch OS services, applets, process/thread management"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-memory = { workspace = true }
+ryujinx-cpu = { workspace = true }
+ryujinx-kernel = { workspace = true }
+ryujinx-horizon-common = { workspace = true }
+ryujinx-horizon = { workspace = true }
+ryujinx-graphics-device = { workspace = true }
+ryujinx-graphics-gal = { workspace = true }
+ryujinx-graphics-gpu = { workspace = true }
+ryujinx-graphics-host1x = { workspace = true }
+ryujinx-graphics-nvdec = { workspace = true }
+ryujinx-graphics-vic = { workspace = true }
+ryujinx-graphics-vulkan = { workspace = true }
+ryujinx-graphics-opengl = { workspace = true }
+ryujinx-audio = { workspace = true }
+ryujinx-input = { workspace = true }
+ryujinx-libhac = { workspace = true }
+ryujinx-hle-macros = { workspace = true }
+armeilleure = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+parking_lot = { workspace = true }
+crossbeam = { workspace = true }
+tokio = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+memmap2 = { workspace = true }
+unicorn-engine = { workspace = true, optional = true }
+
+[features]
+# Diagnostic-only: a per-dispatch-unit Unicorn differential ("CPU shadow") that
+# localises a JIT miscompile to a single guest block (see `cpu_shadow`). Pulls in
+# the Unicorn engine, so it is opt-in and never compiled into a production build.
+cpu-shadow = ["dep:unicorn-engine"]
+
+[dev-dependencies]
+mockall = { workspace = true }
+proptest = { workspace = true }

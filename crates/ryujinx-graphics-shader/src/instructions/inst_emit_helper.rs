@@ -1,0 +1,345 @@
+//! Common helpers for instruction emitters.
+//!
+//! Provides register accessors, source operand helpers, half-precision
+//! packing/unpacking, predicate handling, sign/zero extension, and
+//! immediate conversions.
+
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+
+use crate::decoders::operand_enums::{HalfSwizzle, OFmt};
+use crate::ir::{Operand, RegisterType};
+use crate::translation::emitter_context::{self, EmitterContext};
+
+// ---------------------------------------------------------------------------
+// Flag registers (CC flags)
+// ---------------------------------------------------------------------------
+
+/// Zero flag register (index 0).
+#[must_use]
+pub fn get_zf() -> Operand {
+    emitter_context::register(0, RegisterType::Flag)
+}
+
+/// Negative flag register (index 1).
+#[must_use]
+pub fn get_nf() -> Operand {
+    emitter_context::register(1, RegisterType::Flag)
+}
+
+/// Carry flag register (index 2).
+#[must_use]
+pub fn get_cf() -> Operand {
+    emitter_context::register(2, RegisterType::Flag)
+}
+
+/// Overflow flag register (index 3).
+#[must_use]
+pub fn get_vf() -> Operand {
+    emitter_context::register(3, RegisterType::Flag)
+}
+
+// ---------------------------------------------------------------------------
+// Destination helpers
+// ---------------------------------------------------------------------------
+
+/// GPR destination operand.
+#[must_use]
+pub fn get_dest(rd: i32) -> Operand {
+    emitter_context::register(rd, RegisterType::Gpr)
+}
+
+/// GPR destination for the second register of a pair (FP64).
+#[must_use]
+pub fn get_dest2(rd: i32) -> Operand {
+    emitter_context::register(rd | 1, RegisterType::Gpr)
+}
+
+// ---------------------------------------------------------------------------
+// Source operand helpers
+// ---------------------------------------------------------------------------
+
+/// Constant-buffer source operand (optionally packed as FP64).
+#[must_use]
+pub fn get_src_cbuf(
+    context: &mut EmitterContext,
+    cbuf_slot: i32,
+    cbuf_offset: i32,
+    is_fp64: bool,
+) -> Operand {
+    if is_fp64 {
+        context.pack_double_2x32(
+            emitter_context::cbuf(cbuf_slot, cbuf_offset),
+            emitter_context::cbuf(cbuf_slot, cbuf_offset + 1),
+        )
+    } else {
+        emitter_context::cbuf(cbuf_slot, cbuf_offset)
+    }
+}
+
+/// Immediate source operand (optionally as FP64 -- high word only).
+#[must_use]
+pub fn get_src_imm(context: &mut EmitterContext, imm: i32, is_fp64: bool) -> Operand {
+    if is_fp64 {
+        context.pack_double_2x32(
+            emitter_context::const_val(0),
+            emitter_context::const_val(imm),
+        )
+    } else {
+        emitter_context::const_val(imm)
+    }
+}
+
+/// Register source operand (optionally packed as FP64 pair).
+#[must_use]
+pub fn get_src_reg(context: &mut EmitterContext, reg: i32, is_fp64: bool) -> Operand {
+    if is_fp64 {
+        context.pack_double_2x32(
+            emitter_context::register(reg, RegisterType::Gpr),
+            emitter_context::register(reg | 1, RegisterType::Gpr),
+        )
+    } else {
+        emitter_context::register(reg, RegisterType::Gpr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Half-precision helpers
+// ---------------------------------------------------------------------------
+
+/// Unpack a register into two FP16 halves according to `swizzle`.
+#[must_use]
+pub fn get_half_src_reg(
+    context: &mut EmitterContext,
+    swizzle: HalfSwizzle,
+    ra: i32,
+    negate: bool,
+    absolute: bool,
+) -> [Operand; 2] {
+    let src = get_src_reg(context, ra, false);
+    let operands = get_half_unpacked(context, src, swizzle);
+    fp_abs_neg_pair(context, operands, absolute, negate)
+}
+
+/// Unpack a constant buffer into two FP16 halves.
+#[must_use]
+pub fn get_half_src_cbuf(
+    context: &mut EmitterContext,
+    swizzle: HalfSwizzle,
+    cbuf_slot: i32,
+    cbuf_offset: i32,
+    negate: bool,
+    absolute: bool,
+) -> [Operand; 2] {
+    let src = get_src_cbuf(context, cbuf_slot, cbuf_offset, false);
+    let operands = get_half_unpacked(context, src, swizzle);
+    fp_abs_neg_pair(context, operands, absolute, negate)
+}
+
+/// Create two FP16 constant operands from 10-bit encoded halves.
+#[must_use]
+pub fn get_half_src_imm10(imm_h0: i32, imm_h1: i32) -> [Operand; 2] {
+    let low = ((imm_h0 << 6) & 0xFFFF) as u16;
+    let high = ((imm_h1 << 6) & 0xFFFF) as u16;
+    [
+        emitter_context::const_f(f16_to_f32(low)),
+        emitter_context::const_f(f16_to_f32(high)),
+    ]
+}
+
+/// Create two FP16 constant operands from a 32-bit packed pair.
+#[must_use]
+pub fn get_half_src_imm32(imm32: i32) -> [Operand; 2] {
+    let low = (imm32 & 0xFFFF) as u16;
+    let high = ((imm32 >> 16) & 0xFFFF) as u16;
+    [
+        emitter_context::const_f(f16_to_f32(low)),
+        emitter_context::const_f(f16_to_f32(high)),
+    ]
+}
+
+/// Apply FP absolute/negate to a pair of operands.
+pub fn fp_abs_neg_pair(
+    context: &mut EmitterContext,
+    mut operands: [Operand; 2],
+    abs: bool,
+    neg: bool,
+) -> [Operand; 2] {
+    use crate::ir::Instruction;
+    operands[0] = context.fp_abs_neg(operands[0], abs, neg, Instruction::FP32);
+    operands[1] = context.fp_abs_neg(operands[1], abs, neg, Instruction::FP32);
+    operands
+}
+
+/// Unpack a source operand into two FP16 values according to swizzle.
+#[must_use]
+pub fn get_half_unpacked(
+    context: &mut EmitterContext,
+    src: Operand,
+    swizzle: HalfSwizzle,
+) -> [Operand; 2] {
+    match swizzle {
+        HalfSwizzle::F16 => [
+            context.unpack_half_2x16_low(src),
+            context.unpack_half_2x16_high(src),
+        ],
+        HalfSwizzle::F32 => [src, src],
+        HalfSwizzle::H0H0 => {
+            let low = context.unpack_half_2x16_low(src);
+            [low, low]
+        }
+        HalfSwizzle::H1H1 => {
+            let high = context.unpack_half_2x16_high(src);
+            [high, high]
+        }
+    }
+}
+
+/// Pack two FP16 results back into a single register value.
+#[must_use]
+pub fn get_half_packed(
+    context: &mut EmitterContext,
+    swizzle: OFmt,
+    results: &[Operand; 2],
+    rd: i32,
+) -> Operand {
+    match swizzle {
+        OFmt::F16 => context.pack_half_2x16(results[0], results[1]),
+        OFmt::F32 => results[0],
+        OFmt::MrgH0 => {
+            let h1 = get_half_dest(context, rd, true);
+            context.pack_half_2x16(results[0], h1)
+        }
+        OFmt::MrgH1 => {
+            let h0 = get_half_dest(context, rd, false);
+            context.pack_half_2x16(h0, results[1])
+        }
+    }
+}
+
+/// Get the high or low FP16 half of a destination register.
+#[must_use]
+pub fn get_half_dest(context: &mut EmitterContext, rd: i32, is_high: bool) -> Operand {
+    let dest = get_dest(rd);
+    if is_high {
+        context.unpack_half_2x16_high(dest)
+    } else {
+        context.unpack_half_2x16_low(dest)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Predicate helpers
+// ---------------------------------------------------------------------------
+
+/// Get a predicate register, optionally inverted.
+#[must_use]
+pub fn get_predicate(context: &mut EmitterContext, pred: i32, not: bool) -> Operand {
+    let local = emitter_context::register(pred, RegisterType::Predicate);
+    if not {
+        context.bitwise_not(local)
+    } else {
+        local
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Destination write
+// ---------------------------------------------------------------------------
+
+/// Write a value to a GPR destination (FP64 splits across two registers).
+pub fn set_dest(context: &mut EmitterContext, value: Operand, rd: i32, is_fp64: bool) {
+    if is_fp64 {
+        let low = context.unpack_double_2x32_low(value);
+        context.copy_to(get_dest(rd), low);
+        let high = context.unpack_double_2x32_high(value);
+        context.copy_to(get_dest2(rd), high);
+    } else {
+        context.copy_to(get_dest(rd), value);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immediate conversions
+// ---------------------------------------------------------------------------
+
+/// Sign-extend a 16-bit immediate.
+#[must_use]
+pub const fn imm16_to_sint(imm16: i32) -> i32 {
+    (imm16 << 16) >> 16
+}
+
+/// Convert a 20-bit immediate to float (shift left 12 bits).
+#[must_use]
+pub const fn imm20_to_float(imm20: i32) -> i32 {
+    imm20 << 12
+}
+
+/// Sign-extend a 20-bit immediate.
+#[must_use]
+pub const fn imm20_to_sint(imm20: i32) -> i32 {
+    (imm20 << 12) >> 12
+}
+
+/// Sign-extend a 24-bit immediate.
+#[must_use]
+pub const fn imm24_to_sint(imm24: i32) -> i32 {
+    (imm24 << 8) >> 8
+}
+
+// ---------------------------------------------------------------------------
+// Bit extension helpers
+// ---------------------------------------------------------------------------
+
+/// Sign-extend `src` from `src_bits` to 32 bits.
+#[must_use]
+pub fn sign_extend_to_32(context: &mut EmitterContext, src: Operand, src_bits: i32) -> Operand {
+    context.bitfield_extract_s32(
+        src,
+        emitter_context::const_val(0),
+        emitter_context::const_val(src_bits),
+    )
+}
+
+/// Zero-extend `src` from `src_bits` to 32 bits.
+#[must_use]
+pub fn zero_extend_to_32(context: &mut EmitterContext, src: Operand, src_bits: i32) -> Operand {
+    let mask = (u32::MAX >> (32 - src_bits)) as i32;
+    context.bitwise_and(src, emitter_context::const_val(mask))
+}
+
+// ---------------------------------------------------------------------------
+// FP16 conversion utility
+// ---------------------------------------------------------------------------
+
+/// Convert a half-precision (FP16) bit pattern to f32.
+#[must_use]
+#[allow(clippy::cast_lossless)]
+const fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x3FF) as u32;
+
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        // Denormalized
+        let mut e = 0i32;
+        let mut f = frac;
+        while (f & 0x400) == 0 {
+            f <<= 1;
+            e += 1;
+        }
+        let f = f & 0x3FF;
+        let exp32 = (127 - 15 - e) as u32;
+        return f32::from_bits((sign << 31) | (exp32 << 23) | (f << 13));
+    }
+    if exp == 31 {
+        if frac == 0 {
+            return f32::from_bits((sign << 31) | (0xFF << 23));
+        }
+        return f32::from_bits((sign << 31) | (0xFF << 23) | (frac << 13));
+    }
+    let exp32 = exp + 127 - 15;
+    f32::from_bits((sign << 31) | (exp32 << 23) | (frac << 13))
+}

@@ -1,0 +1,1177 @@
+//! `fsp-srv` -- `IFileSystemProxy`, the file-system service the runtime's `fs`
+//! library talks to.
+//!
+//! Every process's `fs` client library opens `fsp-srv`, calls
+//! `SetCurrentProcess`, and queries the global access-log mode before doing any
+//! file I/O; it then opens file systems / data storage as sub-interface
+//! (`IFileSystem` / `IStorage` / `IFile`) objects. This is the faithful boot
+//! handshake; the storage-opening commands are added as a booting guest reaches
+//! them.
+//!
+//! Mirrors C# `Ryujinx.HLE.HOS.Services.Fs.IFileSystemProxy`.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use crate::services::save_data::{
+    HostFileSystem, MultiCommitManager, SaveDataAttribute, SaveDataCreationInfo, SaveDataExtraData,
+    SaveDataFilter, SaveDataInfoReader, SharedSaveData, rc as fs_rc,
+};
+use crate::services::{UNKNOWN_COMMAND, result};
+use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+/// A read-only data storage (an `IStorage` backing): the running program's `RomFS`.
+///
+/// Implemented either by an in-memory byte image (small system titles) or by an
+/// on-demand reader that decrypts ranges of a multi-GB NCA `RomFS` section
+/// straight from the memory-mapped package (so it is never read whole).
+pub trait DataStorage: Send + Sync {
+    /// Total size of the storage in bytes (the `IStorage::GetSize` value).
+    fn size(&self) -> u64;
+    /// Read `buf.len()` bytes starting at `offset` into `buf`. Returns `false`
+    /// if the range is out of bounds or cannot be read.
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool;
+}
+
+/// In-memory data storage over a fixed byte image (a small system title's
+/// `RomFS`, or a test fixture).
+pub struct InMemoryStorage {
+    bytes: Arc<[u8]>,
+}
+
+impl InMemoryStorage {
+    /// Wrap `bytes` as a read-only in-memory storage.
+    #[must_use]
+    pub const fn new(bytes: Arc<[u8]>) -> Self {
+        Self { bytes }
+    }
+}
+
+impl DataStorage for InMemoryStorage {
+    fn size(&self) -> u64 {
+        u64::try_from(self.bytes.len()).unwrap_or(u64::MAX)
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let Ok(start) = usize::try_from(offset) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(buf.len()) else {
+            return false;
+        };
+        let Some(slice) = self.bytes.get(start..end) else {
+            return false;
+        };
+        buf.copy_from_slice(slice);
+        true
+    }
+}
+
+/// Shared slot holding the running program's data-storage (`RomFS`).
+///
+/// Set by the loader once the program is known. `fsp-srv` is registered at boot
+/// -- before any program is loaded -- so the storage arrives through this slot
+/// rather than the constructor. `None` until a program with a `RomFS` is bound.
+pub type DataStorageSlot = Arc<Mutex<Option<Arc<dyn DataStorage>>>>;
+
+/// Dynamic resolver for `OpenDataStorageByDataId(storage_id, data_id)` (cmd 202),
+/// opening firmware system-data archives (e.g. `0100000000000809`) or AOC data
+/// storages on demand.
+pub type SystemDataStorageLoader =
+    Arc<dyn Fn(u8, u64) -> Option<Arc<dyn DataStorage>> + Send + Sync>;
+
+/// Shared slot holding the optional [`SystemDataStorageLoader`].
+pub type SystemDataStorageSlot = Arc<Mutex<Option<SystemDataStorageLoader>>>;
+
+/// `fsp-srv` (`IFileSystemProxy`) command ids (port of the C# `CommandCmif`
+/// attributes).
+mod command {
+    /// `SetCurrentProcess(u64, pid)` -- the `fs` client registers its process.
+    pub const SET_CURRENT_PROCESS: u32 = 1;
+    /// `OpenBisFileSystem(u32 partitionId, path) -> object<IFileSystem>`.
+    pub const OPEN_BIS_FILE_SYSTEM: u32 = 11;
+    /// `OpenSdCardFileSystem() -> object<IFileSystem>`.
+    pub const OPEN_SD_CARD_FILE_SYSTEM: u32 = 18;
+    /// `DeleteSaveDataFileSystem(u64 saveDataId)`.
+    pub const DELETE_SAVE_DATA: u32 = 21;
+    /// `CreateSaveDataFileSystem(SaveDataAttribute, SaveDataCreationInfo, SaveDataMetaInfo)`.
+    pub const CREATE_SAVE_DATA: u32 = 22;
+    /// `CreateSaveDataFileSystemBySystemSaveDataId(SaveDataAttribute, SaveDataCreationInfo)`.
+    pub const CREATE_SYSTEM_SAVE_DATA: u32 = 23;
+    /// `DeleteSaveDataFileSystemBySaveDataSpaceId(u8 spaceId, u64 saveDataId)`.
+    pub const DELETE_SAVE_DATA_BY_SPACE_ID: u32 = 25;
+    /// `IsExFatSupported() -> u8`.
+    pub const IS_EX_FAT_SUPPORTED: u32 = 27;
+    /// `OpenSaveDataFileSystem(u8 spaceId, SaveDataAttribute) -> object<IFileSystem>`.
+    pub const OPEN_SAVE_DATA: u32 = 51;
+    /// `OpenSaveDataFileSystemBySystemSaveDataId(u8 spaceId, SaveDataAttribute) -> object<IFileSystem>`.
+    pub const OPEN_SYSTEM_SAVE_DATA: u32 = 52;
+    /// `OpenReadOnlySaveDataFileSystem(u8 spaceId, SaveDataAttribute) -> object<IFileSystem>`.
+    pub const OPEN_READ_ONLY_SAVE_DATA: u32 = 53;
+    /// `ReadSaveDataFileSystemExtraDataBySaveDataSpaceId(u8, u64) -> buffer<0x200, 6>`.
+    pub const READ_EXTRA_DATA_BY_SPACE_ID: u32 = 57;
+    /// `ReadSaveDataFileSystemExtraData(u64) -> buffer<0x200, 6>`.
+    pub const READ_EXTRA_DATA: u32 = 58;
+    /// `WriteSaveDataFileSystemExtraData(u8, u64, buffer<0x200, 5>)` (flags only).
+    pub const WRITE_EXTRA_DATA: u32 = 59;
+    /// `OpenSaveDataInfoReader() -> object<ISaveDataInfoReader>`.
+    pub const OPEN_SAVE_DATA_INFO_READER: u32 = 60;
+    /// `OpenSaveDataInfoReaderBySaveDataSpaceId(u8) -> object<ISaveDataInfoReader>`.
+    pub const OPEN_SAVE_DATA_INFO_READER_BY_SPACE_ID: u32 = 61;
+    /// `WriteSaveDataFileSystemExtraDataWithMask(u64, u8, buffer data, buffer mask)`.
+    pub const WRITE_EXTRA_DATA_WITH_MASK: u32 = 66;
+    /// `FindSaveDataWithFilter(u8 spaceId, SaveDataFilter) -> (s64, buffer<0x60, 6>)`.
+    pub const FIND_SAVE_DATA_WITH_FILTER: u32 = 67;
+    /// `ReadSaveDataFileSystemExtraDataBySaveDataAttribute(u8, SaveDataAttribute) -> buffer`.
+    pub const READ_EXTRA_DATA_BY_ATTRIBUTE: u32 = 69;
+    /// `WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute(u8, attr, data, mask)`.
+    pub const WRITE_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE: u32 = 70;
+    /// `ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute(u8, attr, mask) -> buffer`.
+    pub const READ_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE: u32 = 71;
+    /// `OpenDataStorageByCurrentProcess() -> object<IStorage>` -- the running
+    /// program's own `RomFS` as a raw storage stream.
+    pub const OPEN_DATA_STORAGE_BY_CURRENT_PROCESS: u32 = 200;
+    /// `OpenDataStorageByDataId(u8 storage_id, u64 data_id) -> object<IStorage>`
+    /// -- opens a firmware system-data archive or AOC data storage.
+    pub const OPEN_DATA_STORAGE_BY_DATA_ID: u32 = 202;
+    /// `OpenPatchDataStorageByCurrentProcess() -> object<IStorage>` -- the
+    /// running program's patched `RomFS` storage (mirrors C# `IFileSystemProxy`
+    /// cmd 203, which returns the process's `RomFS`).
+    pub const OPEN_PATCH_DATA_STORAGE_BY_CURRENT_PROCESS: u32 = 203;
+    /// `OpenDataStorageWithProgramIndex(u8 program_index) -> object<IStorage>`.
+    pub const OPEN_DATA_STORAGE_WITH_PROGRAM_INDEX: u32 = 205;
+    /// `SetGlobalAccessLogMode(u32 mode)`.
+    pub const SET_GLOBAL_ACCESS_LOG_MODE: u32 = 1004;
+    /// `GetGlobalAccessLogMode() -> u32 mode`.
+    pub const GET_GLOBAL_ACCESS_LOG_MODE: u32 = 1005;
+    /// `OutputAccessLogToSdCard(buffer<bytes, 5> log_text)`.
+    pub const OUTPUT_ACCESS_LOG_TO_SD_CARD: u32 = 1006;
+    /// `OpenMultiCommitManager() -> object<IMultiCommitManager>` (6.0.0+).
+    pub const OPEN_MULTI_COMMIT_MANAGER: u32 = 1200;
+}
+
+/// `IStorage` command ids (the raw storage interface a data-storage object
+/// exposes; port of C# `StorageInterfaceAdapter`).
+mod storage_command {
+    /// `Read(s64 offset, s64 size) -> buffer<bytes, 0x46>`.
+    pub const READ: u32 = 0;
+    /// `GetSize() -> s64 size`.
+    pub const GET_SIZE: u32 = 4;
+}
+
+/// An `IStorage` over a [`DataStorage`] (the program's `RomFS`). Serves `Read`
+/// and `GetSize`; the storage is read-only.
+pub struct StorageObject {
+    data: Arc<dyn DataStorage>,
+}
+
+impl StorageObject {
+    /// Wrap `data` as a read-only `IStorage`.
+    #[must_use]
+    pub fn new(data: Arc<dyn DataStorage>) -> Self {
+        Self { data }
+    }
+
+    /// `Read(s64 offset, s64 size)`: return `[offset, offset + size)` of the
+    /// storage into the caller's receive buffer. The whole range must be in
+    /// bounds (matching nnSDK `IStorage::Read`); an out-of-range request is the
+    /// `fs` "out of range" result. Bounds the host allocation against both the
+    /// backing storage size and the caller's declared output buffer so a
+    /// malformed guest request cannot trigger an OOM abort.
+    fn read(&self, ctx: &ServiceContext) -> ServiceReply {
+        const MAX_UNBOUNDED_READ: u64 = 64 * 1024 * 1024;
+        let Some(bytes) = ctx.input.get(0..16) else {
+            return ServiceReply::err(result(2, 4));
+        };
+        let offset = u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes"));
+        let size = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+        if let Some((_, buf_size)) = ctx.request.out_buffer(0) {
+            if size > buf_size {
+                return ServiceReply::err(fs_rc::OUT_OF_RANGE);
+            }
+        } else if size > MAX_UNBOUNDED_READ {
+            return ServiceReply::err(fs_rc::OUT_OF_RANGE);
+        }
+        let Some(end) = offset.checked_add(size) else {
+            return ServiceReply::err(result(2, 4));
+        };
+        if end > self.data.size() {
+            return ServiceReply::err(result(2, 4));
+        }
+        let Ok(len) = usize::try_from(size) else {
+            return ServiceReply::err(result(2, 4));
+        };
+        let mut buf = vec![0u8; len];
+        if self.data.read(offset, &mut buf) {
+            if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+                use std::fmt::Write as _;
+                let mut head = String::new();
+                for b in buf.iter().take(16) {
+                    let _ = write!(head, "{b:02x}");
+                }
+                eprintln!(
+                    "[fs] IStorage::Read(offset={offset:#x}, size={size:#x}) of {} -> [{head}]",
+                    self.data.size()
+                );
+            }
+            // A richer, dedicated read trace for the Oodle/archive frontier:
+            // sequence number + head and tail bytes, so a compressed chunk fed to
+            // the guest's Oodle decoder can be recognized (a valid OodleLZ stream
+            // has a structured header) and correlated against the failing decode.
+            if std::env::var_os("RYUJINX_FS_TRACE").is_some() {
+                use std::fmt::Write as _;
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let mut head = String::new();
+                for b in buf.iter().take(48) {
+                    let _ = write!(head, "{b:02x}");
+                }
+                let mut tail = String::new();
+                for b in buf.iter().rev().take(16).rev() {
+                    let _ = write!(tail, "{b:02x}");
+                }
+                eprintln!(
+                    "[fs-read] #{seq} offset={offset:#x} size={size:#x} head=[{head}] tail=[{tail}]"
+                );
+                // Optionally dump the whole buffer for offline analysis (locating
+                // an embedded Oodle block / a FlatBuffer index entry) -- the Oodle
+                // archive frontier needs the exact bytes, which are too large for a
+                // log line.
+                if let Some(dir) = std::env::var_os("RYUJINX_FS_DUMP_DIR") {
+                    let path = std::path::Path::new(&dir)
+                        .join(format!("read_{seq:03}_off_{offset:x}_sz_{size:x}.bin"));
+                    let _ = std::fs::write(&path, &buf);
+                }
+            }
+            ServiceReply {
+                recv_data: buf,
+                ..ServiceReply::ok(vec![])
+            }
+        } else {
+            ServiceReply::err(result(2, 4))
+        }
+    }
+}
+
+impl IpcService for StorageObject {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            storage_command::GET_SIZE => ServiceReply::ok(self.data.size().to_le_bytes().to_vec()),
+            storage_command::READ => self.read(ctx),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// Shared slot for the running application's program id (`fsp-srv` and `am`
+/// resolve a save attribute's `ProgramId == 0` to it; set by the loader).
+pub type ProgramIdSlot = Arc<Mutex<u64>>;
+
+/// `IFileSystemProxy` -- the `fsp-srv` service.
+pub struct FileSystemProxy {
+    /// The system-wide access-log mode (`Set`/`GetGlobalAccessLogMode`). The
+    /// `fs` library reads this back during init to decide whether to emit access
+    /// logs; we persist whatever it sets (default 0 = logging disabled).
+    global_access_log_mode: u32,
+    /// The running program's data-storage (`RomFS`) bytes, bound by the loader.
+    data_storage: DataStorageSlot,
+    /// Optional resolver for firmware system-data / AOC archives (`cmd 202`).
+    system_data_loader: SystemDataStorageSlot,
+    /// The save-data store (shared with `am`'s `EnsureSaveData`).
+    save_data: SharedSaveData,
+    /// The running application's program id (save-attribute auto-resolution).
+    program_id: ProgramIdSlot,
+    /// Sub-objects (`IStorage`) staged by the most recent command for the server
+    /// to register and hand back as move handles.
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl FileSystemProxy {
+    /// Create the file-system proxy over the shared data-storage `slot` (set by
+    /// the loader once a program with a `RomFS` is bound), the boot's save-data
+    /// store, and the running application's program-id slot.
+    #[must_use]
+    pub fn new(
+        data_storage: DataStorageSlot,
+        save_data: SharedSaveData,
+        program_id: ProgramIdSlot,
+    ) -> Self {
+        Self {
+            global_access_log_mode: 0,
+            data_storage,
+            system_data_loader: SystemDataStorageSlot::default(),
+            save_data,
+            program_id,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Attach the shared [`SystemDataStorageSlot`] used by
+    /// `OpenDataStorageByDataId` (cmd 202).
+    #[must_use]
+    pub fn with_system_data_loader(mut self, slot: SystemDataStorageSlot) -> Self {
+        self.system_data_loader = slot;
+        self
+    }
+
+    /// C# `ResolveDefaultSaveDataReferenceProgramId`: a zero `ProgramId` in a
+    /// save attribute names the calling application.
+    fn resolve_attribute(&self, mut attribute: SaveDataAttribute) -> SaveDataAttribute {
+        if attribute.program_id == 0 {
+            attribute.program_id = *self.program_id.lock();
+        }
+        attribute
+    }
+
+    /// Parse the `(s64 spaceId, SaveDataAttribute)` layout of the save-data
+    /// open/read commands.
+    fn space_and_attribute(input: &[u8]) -> Result<(u8, SaveDataAttribute), u32> {
+        let space = *input.first().ok_or(fs_rc::INVALID_ARGUMENT)?;
+        let attribute = SaveDataAttribute::parse(input.get(8..).unwrap_or(&[]))
+            .ok_or(fs_rc::INVALID_ARGUMENT)?;
+        Ok((space, attribute))
+    }
+
+    /// `OpenSaveDataFileSystem` family (cmds 51/52/53): resolve the attribute,
+    /// open the save through the store and stage the `IFileSystem` object.
+    fn open_save_data(
+        &mut self,
+        ctx: &ServiceContext,
+        system: bool,
+        read_only: bool,
+    ) -> ServiceReply {
+        let (space, attribute) = match Self::space_and_attribute(ctx.input) {
+            Ok(v) => v,
+            Err(e) => return ServiceReply::err(e),
+        };
+        let attribute = if system {
+            // System saves are keyed by static id (bit 63 must be set); no
+            // program-id resolution.
+            if attribute.static_save_data_id & (1 << 63) == 0 {
+                return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+            }
+            attribute
+        } else {
+            self.resolve_attribute(attribute)
+        };
+        let opened = self.save_data.open(space, &attribute);
+        if std::env::var_os("RYUJINX_FS_TRACE").is_some() {
+            // The save-data frontier needs the exact identity of each open: which
+            // attribute the game asked for and how the store answered, so a failing
+            // open (e.g. TargetNotFound on a save no one created) names the save.
+            eprintln!(
+                "[fs-save] open space={space:?} type={} program={:#x} uid={:016x}{:016x} \
+                 static_id={:#x} index={} -> {}",
+                attribute.ty,
+                attribute.program_id,
+                attribute.user_id.0,
+                attribute.user_id.1,
+                attribute.static_save_data_id,
+                attribute.index,
+                match &opened {
+                    Ok(_) => "ok".to_owned(),
+                    Err(e) => format!("err={e:#x}"),
+                }
+            );
+        }
+        match opened {
+            Ok((_, journal)) => {
+                self.pending
+                    .push(Box::new(HostFileSystem::new(journal, read_only)));
+                ServiceReply::ok(vec![])
+            }
+            Err(e) => ServiceReply::err(e),
+        }
+    }
+
+    /// `CreateSaveDataFileSystem` (cmd 22) / `...BySystemSaveDataId` (cmd 23).
+    fn create_save_data(&self, ctx: &ServiceContext, system: bool) -> ServiceReply {
+        let Some(attribute) = SaveDataAttribute::parse(ctx.input) else {
+            return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+        };
+        let Some(info) = SaveDataCreationInfo::parse(ctx.input.get(0x40..).unwrap_or(&[])) else {
+            return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+        };
+        let attribute = if system {
+            if attribute.static_save_data_id & (1 << 63) == 0 {
+                return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+            }
+            attribute
+        } else {
+            self.resolve_attribute(attribute)
+        };
+        let mut info = info;
+        if info.owner_id == 0 {
+            // C#: a zero OwnerId is substituted with the caller's program id.
+            info.owner_id = *self.program_id.lock();
+        }
+        let created = match self.save_data.create(info.space_id, &attribute, &info) {
+            Ok(id) => id,
+            Err(e) => return ServiceReply::err(e),
+        };
+        if !system {
+            // SaveDataMetaInfo at +0x80: s32 size, u8 type (0 = None).
+            let meta_size = ctx
+                .input
+                .get(0x80..0x84)
+                .map_or(0, |b| i32::from_le_bytes(b.try_into().expect("4 bytes")));
+            let meta_type = ctx.input.get(0x84).copied().unwrap_or(0);
+            if meta_type != 0 {
+                if let Err(e) = self.save_data.create_meta(
+                    info.space_id,
+                    attribute.ty,
+                    created,
+                    meta_type,
+                    meta_size,
+                ) {
+                    return ServiceReply::err(e);
+                }
+            }
+        }
+        ServiceReply::ok(vec![])
+    }
+
+    /// The `(space, save id)`-keyed extra-data read (cmds 57/58): the receive
+    /// buffer must be exactly one 0x200 `SaveDataExtraData` (C# checks null ->
+    /// `NullptrArgument`, size -> `InvalidArgument`).
+    fn read_extra_data(&self, ctx: &ServiceContext, space: Option<u8>, id: u64) -> ServiceReply {
+        match Self::check_extra_buffer(ctx) {
+            Ok(()) => {}
+            Err(e) => return ServiceReply::err(e),
+        }
+        match self.save_data.read_extra_data(space, id) {
+            Ok(extra) => ServiceReply {
+                recv_data: extra.encode().to_vec(),
+                ..ServiceReply::ok(vec![])
+            },
+            Err(e) => ServiceReply::err(e),
+        }
+    }
+
+    /// The receive buffer of an extra-data read must hold exactly 0x200 bytes.
+    fn check_extra_buffer(ctx: &ServiceContext) -> Result<(), u32> {
+        let (address, size) = ctx.request.out_buffer(0).unwrap_or((0, 0));
+        if address == 0 && size == 0 {
+            return Err(fs_rc::NULLPTR_ARGUMENT);
+        }
+        if size != SaveDataExtraData::SIZE as u64 {
+            return Err(fs_rc::INVALID_ARGUMENT);
+        }
+        Ok(())
+    }
+
+    /// Attribute-keyed extra-data commands (69/70/71): C# resolves the special
+    /// `AutoResolveCallerProgramId` (`0xFFFF_FFFF_FFFF_FFFE`) then looks the save
+    /// up via `GetSaveDataInfo`.
+    fn attribute_save_id(&self, space: u8, mut attribute: SaveDataAttribute) -> Result<u64, u32> {
+        if attribute.program_id == 0xFFFF_FFFF_FFFF_FFFE {
+            attribute.program_id = *self.program_id.lock();
+        }
+        self.save_data.find_id(space, &attribute)
+    }
+
+    /// The save-data create/open/delete commands (fsp-srv 21/22/23/25/51/52/53).
+    fn save_data_management(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // DeleteSaveDataFileSystem(u64 saveDataId).
+            command::DELETE_SAVE_DATA => {
+                let Some(id) = ctx.input.get(0..8) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+                match self.save_data.delete(None, id) {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // DeleteSaveDataFileSystemBySaveDataSpaceId(s64 spaceId, u64 saveDataId).
+            command::DELETE_SAVE_DATA_BY_SPACE_ID => {
+                let (Some(&space), Some(id)) = (ctx.input.first(), ctx.input.get(8..16)) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+                match self.save_data.delete(Some(space), id) {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            command::CREATE_SAVE_DATA => self.create_save_data(ctx, false),
+            command::CREATE_SYSTEM_SAVE_DATA => self.create_save_data(ctx, true),
+            command::OPEN_SAVE_DATA => self.open_save_data(ctx, false, false),
+            command::OPEN_SYSTEM_SAVE_DATA => self.open_save_data(ctx, true, false),
+            command::OPEN_READ_ONLY_SAVE_DATA => self.open_save_data(ctx, false, true),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// The save-data extra-data commands (fsp-srv 57/58/59/66/69/70/71).
+    fn save_data_extra(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // ReadSaveDataFileSystemExtraDataBySaveDataSpaceId(s64 space, u64 id).
+            command::READ_EXTRA_DATA_BY_SPACE_ID => {
+                let (Some(&space), Some(id)) = (ctx.input.first(), ctx.input.get(8..16)) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+                self.read_extra_data(ctx, Some(space), id)
+            }
+            // ReadSaveDataFileSystemExtraData(u64 id) -- the space is inferred.
+            command::READ_EXTRA_DATA => {
+                let Some(id) = ctx.input.get(0..8) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+                self.read_extra_data(ctx, None, id)
+            }
+            // WriteSaveDataFileSystemExtraData(s64 space, u64 id, buffer<0x200, 5>):
+            // C# masks the write down to the Flags field only.
+            command::WRITE_EXTRA_DATA => {
+                let (Some(&space), Some(id)) = (ctx.input.first(), ctx.input.get(8..16)) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+                let Some(data) = ctx.request.send_data.first() else {
+                    return ServiceReply::err(fs_rc::NULLPTR_ARGUMENT);
+                };
+                if data.len() != SaveDataExtraData::SIZE {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                }
+                let mut mask = [0u8; SaveDataExtraData::SIZE];
+                mask[0x50..0x54].fill(0xFF); // Flags only
+                match self
+                    .save_data
+                    .write_extra_data(Some(space), id, data, &mask)
+                {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // WriteSaveDataFileSystemExtraDataWithMask(s64 space, u64 id, data, mask).
+            command::WRITE_EXTRA_DATA_WITH_MASK => {
+                let (Some(&space), Some(id)) = (ctx.input.first(), ctx.input.get(8..16)) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+                let (Some(data), Some(mask)) =
+                    (ctx.request.send_data.first(), ctx.request.send_data.get(1))
+                else {
+                    return ServiceReply::err(fs_rc::NULLPTR_ARGUMENT);
+                };
+                if data.len() != SaveDataExtraData::SIZE || mask.len() != SaveDataExtraData::SIZE {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                }
+                match self.save_data.write_extra_data(Some(space), id, data, mask) {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            command::READ_EXTRA_DATA_BY_ATTRIBUTE
+            | command::WRITE_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE
+            | command::READ_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE => {
+                self.save_data_extra_by_attribute(ctx)
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// The attribute-keyed extra-data commands (fsp-srv 69/70/71): resolve the
+    /// attribute to its save id, then read/write as the id-keyed forms.
+    fn save_data_extra_by_attribute(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // ReadSaveDataFileSystemExtraDataBySaveDataAttribute(s64 space, attr).
+            command::READ_EXTRA_DATA_BY_ATTRIBUTE => {
+                let (space, attribute) = match Self::space_and_attribute(ctx.input) {
+                    Ok(v) => v,
+                    Err(e) => return ServiceReply::err(e),
+                };
+                match self.attribute_save_id(space, attribute) {
+                    Ok(id) => self.read_extra_data(ctx, Some(space), id),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // ...WithMaskBySaveDataAttribute: write(70) takes (data, mask) send
+            // buffers; read(71) takes a mask send buffer and masks the reply.
+            command::WRITE_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE => {
+                let (space, attribute) = match Self::space_and_attribute(ctx.input) {
+                    Ok(v) => v,
+                    Err(e) => return ServiceReply::err(e),
+                };
+                let (Some(data), Some(mask)) =
+                    (ctx.request.send_data.first(), ctx.request.send_data.get(1))
+                else {
+                    return ServiceReply::err(fs_rc::NULLPTR_ARGUMENT);
+                };
+                if data.len() != SaveDataExtraData::SIZE || mask.len() != SaveDataExtraData::SIZE {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                }
+                match self
+                    .attribute_save_id(space, attribute)
+                    .and_then(|id| self.save_data.write_extra_data(Some(space), id, data, mask))
+                {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            command::READ_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE => {
+                let (space, attribute) = match Self::space_and_attribute(ctx.input) {
+                    Ok(v) => v,
+                    Err(e) => return ServiceReply::err(e),
+                };
+                match Self::check_extra_buffer(ctx) {
+                    Ok(()) => {}
+                    Err(e) => return ServiceReply::err(e),
+                }
+                let Some(mask) = ctx.request.send_data.first() else {
+                    return ServiceReply::err(fs_rc::NULLPTR_ARGUMENT);
+                };
+                let extra = self
+                    .attribute_save_id(space, attribute)
+                    .and_then(|id| self.save_data.read_extra_data(Some(space), id));
+                match extra {
+                    Ok(extra) => {
+                        let mut out = extra.encode();
+                        for (i, byte) in out.iter_mut().enumerate() {
+                            *byte &= mask.get(i).copied().unwrap_or(0);
+                        }
+                        ServiceReply {
+                            recv_data: out.to_vec(),
+                            ..ServiceReply::ok(vec![])
+                        }
+                    }
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // OpenMultiCommitManager() -> object<IMultiCommitManager>.
+            command::OPEN_MULTI_COMMIT_MANAGER => {
+                self.pending.push(Box::new(MultiCommitManager::new()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// The save-data enumeration commands + the multi-commit manager
+    /// (fsp-srv 60/61/67/1200).
+    fn save_data_discovery(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // OpenSaveDataInfoReader() -- the unfiltered System-space reader.
+            command::OPEN_SAVE_DATA_INFO_READER => {
+                let infos = self
+                    .save_data
+                    .list(Some(crate::services::save_data::space_id::SYSTEM));
+                self.pending.push(Box::new(SaveDataInfoReader::new(infos)));
+                ServiceReply::ok(vec![])
+            }
+            // OpenSaveDataInfoReaderBySaveDataSpaceId(u8 spaceId).
+            command::OPEN_SAVE_DATA_INFO_READER_BY_SPACE_ID => {
+                let Some(&space) = ctx.input.first() else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let infos = self.save_data.list(Some(space));
+                self.pending.push(Box::new(SaveDataInfoReader::new(infos)));
+                ServiceReply::ok(vec![])
+            }
+            // FindSaveDataWithFilter(s64 space, SaveDataFilter) -> (s64 count,
+            // buffer<SaveDataInfo, 6>): the first match; Success with count 0
+            // when nothing matches.
+            command::FIND_SAVE_DATA_WITH_FILTER => {
+                let Some(&space) = ctx.input.first() else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let Some(mut filter) = SaveDataFilter::parse(ctx.input.get(8..).unwrap_or(&[]))
+                else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let (address, size) = ctx.request.out_buffer(0).unwrap_or((0, 0));
+                if address == 0 && size == 0 {
+                    return ServiceReply::err(fs_rc::NULLPTR_ARGUMENT);
+                }
+                if size < 0x60 {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                }
+                if filter.by_program_id && filter.attribute.program_id == 0 {
+                    filter.attribute.program_id = *self.program_id.lock();
+                }
+                let found = self
+                    .save_data
+                    .list(Some(space))
+                    .into_iter()
+                    .find(|info| filter.matches(info));
+                found.map_or_else(
+                    || ServiceReply::ok(0u64.to_le_bytes().to_vec()),
+                    |info| ServiceReply {
+                        recv_data: info.encode().to_vec(),
+                        ..ServiceReply::ok(1u64.to_le_bytes().to_vec())
+                    },
+                )
+            }
+            // OpenMultiCommitManager() -> object<IMultiCommitManager>.
+            command::OPEN_MULTI_COMMIT_MANAGER => {
+                self.pending.push(Box::new(MultiCommitManager::new()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+impl IpcService for FileSystemProxy {
+    #[allow(clippy::too_many_lines)]
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // SetCurrentProcess(u64, pid): the pid arrives in the request's
+            // special header; we model a single guest process. OutputAccessLogToSd
+            // Card: the log text is a send buffer with no SD-card sink here. Both
+            // are acknowledged with no output (a disabled access log).
+            command::SET_CURRENT_PROCESS | command::OUTPUT_ACCESS_LOG_TO_SD_CARD => {
+                ServiceReply::ok(vec![])
+            }
+            // IsExFatSupported() -> u8: exFAT is part of every modern firmware (and
+            // the standard Ryujinx setup reports it), so report supported. A
+            // non-boot-critical SD-card query -- flip to `0` if a config ever needs
+            // FAT32-only.
+            command::IS_EX_FAT_SUPPORTED => ServiceReply::ok(vec![1]),
+            // OpenBisFileSystem(u32 partition_id, path) -> object<IFileSystem>.
+            command::OPEN_BIS_FILE_SYSTEM => {
+                let Some(bytes) = ctx.input.get(0..4) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let partition_id = u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+                let sub = match partition_id {
+                    28 => "bis/cal",
+                    29 => "bis/safe",
+                    30 => "bis/user",
+                    31 => "bis/system",
+                    _ => return ServiceReply::err(fs_rc::INVALID_ARGUMENT),
+                };
+                let dir = self.save_data.root().join(sub);
+                match HostFileSystem::open_direct_directory(dir, false) {
+                    Ok(fs) => {
+                        self.pending.push(Box::new(fs));
+                        ServiceReply::ok(vec![])
+                    }
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // OpenSdCardFileSystem() -> object<IFileSystem>.
+            command::OPEN_SD_CARD_FILE_SYSTEM => {
+                let dir = self.save_data.root().join("sdcard");
+                match HostFileSystem::open_direct_directory(dir, false) {
+                    Ok(fs) => {
+                        self.pending.push(Box::new(fs));
+                        ServiceReply::ok(vec![])
+                    }
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // OpenDataStorageByCurrentProcess (200) /
+            // OpenPatchDataStorageByCurrentProcess (203) -> object<IStorage>:
+            // the running program's own RomFS (with any applied patch layered
+            // into the storage) as a raw storage stream.
+            command::OPEN_DATA_STORAGE_BY_CURRENT_PROCESS
+            | command::OPEN_PATCH_DATA_STORAGE_BY_CURRENT_PROCESS => {
+                let Some(data) = self.data_storage.lock().clone() else {
+                    // No data storage bound: report the fs "not found" result.
+                    return ServiceReply::err(result(2, 1));
+                };
+                self.pending.push(Box::new(StorageObject::new(data)));
+                ServiceReply::ok(vec![])
+            }
+            // OpenDataStorageByDataId(u8 storage_id, u64 data_id) -> object<IStorage>:
+            // opens a firmware system-data archive (e.g. ErrorMessage, MiiModel,
+            // Font, TimeZone) or AOC data storage. Mirrors C# cmd 202.
+            command::OPEN_DATA_STORAGE_BY_DATA_ID => {
+                let Some(bytes) = ctx.input.get(0..16) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let storage_id = bytes[0];
+                let data_id = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+                let loader = self.system_data_loader.lock().clone();
+                let Some(storage) = loader.and_then(|f| f(storage_id, data_id)) else {
+                    return ServiceReply::err(fs_rc::TARGET_NOT_FOUND);
+                };
+                self.pending.push(Box::new(StorageObject::new(storage)));
+                ServiceReply::ok(vec![])
+            }
+            // OpenDataStorageWithProgramIndex(u8 program_index) -> object<IStorage>:
+            // matches C# IFileSystemProxy cmd 205 (validates low nibble of the
+            // active program id and vends the process's RomFS).
+            command::OPEN_DATA_STORAGE_WITH_PROGRAM_INDEX => {
+                let Some(&program_index) = ctx.input.first() else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let active_index = (*self.program_id.lock() & 0xF) as u8;
+                if active_index != program_index {
+                    return ServiceReply::err(fs_rc::TARGET_NOT_FOUND);
+                }
+                let Some(data) = self.data_storage.lock().clone() else {
+                    return ServiceReply::err(result(2, 1));
+                };
+                self.pending.push(Box::new(StorageObject::new(data)));
+                ServiceReply::ok(vec![])
+            }
+            command::SET_GLOBAL_ACCESS_LOG_MODE => {
+                if let Some(bytes) = ctx.input.get(0..4) {
+                    self.global_access_log_mode =
+                        u32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+                }
+                ServiceReply::ok(vec![])
+            }
+            command::GET_GLOBAL_ACCESS_LOG_MODE => {
+                ServiceReply::ok(self.global_access_log_mode.to_le_bytes().to_vec())
+            }
+
+            // -- Save data (delegated; see `save_data_management` /
+            // `save_data_extra` / `save_data_discovery`) ----------------------
+            command::DELETE_SAVE_DATA
+            | command::DELETE_SAVE_DATA_BY_SPACE_ID
+            | command::CREATE_SAVE_DATA
+            | command::CREATE_SYSTEM_SAVE_DATA
+            | command::OPEN_SAVE_DATA
+            | command::OPEN_SYSTEM_SAVE_DATA
+            | command::OPEN_READ_ONLY_SAVE_DATA => self.save_data_management(ctx),
+            command::READ_EXTRA_DATA_BY_SPACE_ID
+            | command::READ_EXTRA_DATA
+            | command::WRITE_EXTRA_DATA
+            | command::WRITE_EXTRA_DATA_WITH_MASK
+            | command::READ_EXTRA_DATA_BY_ATTRIBUTE
+            | command::WRITE_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE
+            | command::READ_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE => self.save_data_extra(ctx),
+            command::OPEN_SAVE_DATA_INFO_READER
+            | command::OPEN_SAVE_DATA_INFO_READER_BY_SPACE_ID
+            | command::FIND_SAVE_DATA_WITH_FILTER
+            | command::OPEN_MULTI_COMMIT_MANAGER => self.save_data_discovery(ctx),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+
+    use super::{
+        DataStorageSlot, FileSystemProxy, InMemoryStorage, StorageObject, command, storage_command,
+    };
+    use crate::sf::cmif;
+    use crate::sf::hipc::HipcMessage;
+    use crate::sf::service::{IpcService, dispatch_request, process_request};
+
+    fn call(svc: &mut dyn IpcService, command_id: u32, args: &[u8]) -> (u32, Vec<u8>) {
+        let request = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command_id, args),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let reply = process_request(svc, &request).expect("dispatch");
+        let msg = HipcMessage::parse(&reply).expect("parse reply");
+        let out = cmif::CmifOutHeader::parse(&msg.raw_data).expect("out header");
+        (out.result, msg.raw_data[16..].to_vec())
+    }
+
+    /// A `FileSystemProxy` over `slot` and a temp-dir save store (nothing is
+    /// created unless a test touches save data).
+    fn proxy(slot: DataStorageSlot) -> FileSystemProxy {
+        let store = Arc::new(crate::services::save_data::SaveDataStore::new(
+            std::env::temp_dir().join(format!("ryujinx-fsp-test-{}", std::process::id())),
+        ));
+        FileSystemProxy::new(slot, store, Arc::new(Mutex::new(0)))
+    }
+
+    #[test]
+    fn access_log_mode_round_trips() {
+        let mut svc = proxy(DataStorageSlot::default());
+        // SetCurrentProcess acks.
+        assert_eq!(call(&mut svc, command::SET_CURRENT_PROCESS, &[]).0, 0);
+        // Default mode is 0.
+        let (result, out) = call(&mut svc, command::GET_GLOBAL_ACCESS_LOG_MODE, &[]);
+        assert_eq!(result, 0);
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0);
+        // Set, then read back.
+        assert_eq!(
+            call(
+                &mut svc,
+                command::SET_GLOBAL_ACCESS_LOG_MODE,
+                &2u32.to_le_bytes()
+            )
+            .0,
+            0
+        );
+        let (_, out) = call(&mut svc, command::GET_GLOBAL_ACCESS_LOG_MODE, &[]);
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 2);
+
+        // IsExFatSupported -> true (the bool byte; the reply data is 4-byte padded).
+        let (result, out) = call(&mut svc, command::IS_EX_FAT_SUPPORTED, &[]);
+        assert_eq!(result, 0);
+        assert_eq!(out[0], 1);
+    }
+
+    #[test]
+    fn open_data_storage_vends_a_sized_istorage() {
+        let bytes: Arc<[u8]> = Arc::from(vec![7u8; 0x40]);
+        let slot: DataStorageSlot =
+            Arc::new(Mutex::new(Some(Arc::new(InMemoryStorage::new(bytes)))));
+        let mut svc = proxy(slot);
+
+        // With no storage bound, cmd 200 reports fs "not found".
+        let mut empty = proxy(DataStorageSlot::default());
+        assert_ne!(
+            call(
+                &mut empty,
+                command::OPEN_DATA_STORAGE_BY_CURRENT_PROCESS,
+                &[]
+            )
+            .0,
+            0
+        );
+
+        // With storage bound, cmd 200 succeeds and stages an IStorage sub-object.
+        let request = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command::OPEN_DATA_STORAGE_BY_CURRENT_PROCESS, &[]),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let (_, reply) = dispatch_request(&mut svc, &request).expect("dispatch");
+        assert_eq!(reply.result, 0);
+        let mut objects = svc.take_pending_objects();
+        assert_eq!(objects.len(), 1);
+
+        // The vended IStorage reports the storage size.
+        let storage = objects.first_mut().expect("storage");
+        let (result, out) = call(storage.as_mut(), storage_command::GET_SIZE, &[]);
+        assert_eq!(result, 0);
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x40);
+    }
+
+    #[test]
+    fn storage_object_serves_reads_and_rejects_out_of_range() {
+        let bytes: Arc<[u8]> = Arc::from((0..64u8).collect::<Vec<u8>>());
+        let mut storage = StorageObject::new(Arc::new(InMemoryStorage::new(bytes)));
+
+        // GetSize -> 64.
+        let (result, out) = call(&mut storage, storage_command::GET_SIZE, &[]);
+        assert_eq!(result, 0);
+        assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 64);
+
+        // Read(offset = 16, size = 8) -> the receive-buffer holds bytes 16..24.
+        let mut read = |offset: u64, size: u64| {
+            let mut args = offset.to_le_bytes().to_vec();
+            args.extend_from_slice(&size.to_le_bytes());
+            let request = HipcMessage {
+                kind: 4,
+                raw_data: cmif::build_request(storage_command::READ, &args),
+                ..HipcMessage::default()
+            }
+            .encode();
+            dispatch_request(&mut storage, &request)
+                .expect("dispatch")
+                .1
+        };
+        let reply = read(16, 8);
+        assert_eq!(reply.result, 0);
+        assert_eq!(reply.recv_data, (16..24u8).collect::<Vec<u8>>());
+
+        // A range past the end is the fs "out of range" result.
+        assert_ne!(read(60, 10).result, 0);
+    }
+
+    #[test]
+    fn unknown_command_is_rejected() {
+        let mut svc = proxy(DataStorageSlot::default());
+        assert_eq!(call(&mut svc, 9999, &[]).0, super::UNKNOWN_COMMAND);
+    }
+
+    /// The exact `nn::fs::IsSaveDataExisting` -> `EnsureSaveData` -> mount flow
+    /// Let's Go drives: `OpenSaveDataFileSystem` (51) with a zero `ProgramId`
+    /// (resolved to the running application) is `TargetNotFound` before
+    /// creation, then `CreateSaveDataFileSystem` (22) + a re-open vends the
+    /// `IFileSystem`.
+    #[test]
+    fn open_create_open_save_data_over_the_wire() {
+        use crate::services::save_data::{rc as fs_rc, save_data_type, space_id};
+        use crate::sf::service::dispatch_request;
+
+        let store = Arc::new(crate::services::save_data::SaveDataStore::new(
+            std::env::temp_dir().join(format!("ryujinx-fsp-wire-test-{}", std::process::id())),
+        ));
+        let program_id = Arc::new(Mutex::new(0x0100_0000_0000_2000u64));
+        let mut svc =
+            FileSystemProxy::new(DataStorageSlot::default(), store, Arc::clone(&program_id));
+
+        // OpenSaveDataFileSystem(space=User, attr{ProgramId=0, Account, uid}).
+        let mut open_args = vec![0u8; 8];
+        open_args[0] = space_id::USER;
+        let mut attribute = [0u8; 0x40];
+        attribute[0x08..0x10].copy_from_slice(&0x1111u64.to_le_bytes()); // uid hi
+        attribute[0x10..0x18].copy_from_slice(&0x2222u64.to_le_bytes()); // uid lo
+        attribute[0x20] = save_data_type::ACCOUNT;
+        open_args.extend_from_slice(&attribute);
+        let (result, _) = call(&mut svc, command::OPEN_SAVE_DATA, &open_args);
+        assert_eq!(result, fs_rc::TARGET_NOT_FOUND, "no save yet");
+
+        // CreateSaveDataFileSystem(attr, creationInfo, metaInfo).
+        let mut create_args = attribute.to_vec();
+        let mut info = [0u8; 0x40];
+        info[0x00..0x08].copy_from_slice(&0x4000u64.to_le_bytes()); // size
+        info[0x08..0x10].copy_from_slice(&0x4000u64.to_le_bytes()); // journal
+        info[0x10..0x18].copy_from_slice(&0x4000u64.to_le_bytes()); // block
+        info[0x24] = space_id::USER;
+        create_args.extend_from_slice(&info);
+        create_args.extend_from_slice(&[0u8; 0x10]); // meta: none
+        let (result, _) = call(&mut svc, command::CREATE_SAVE_DATA, &create_args);
+        assert_eq!(result, 0, "create");
+
+        // Re-open now vends an IFileSystem sub-object.
+        let request = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command::OPEN_SAVE_DATA, &open_args),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let (_, reply) = dispatch_request(&mut svc, &request).expect("dispatch");
+        assert_eq!(reply.result, 0, "open after create");
+        assert_eq!(svc.take_pending_objects().len(), 1, "IFileSystem staged");
+    }
+
+    #[test]
+    fn patch_storage_program_index_sdcard_bis_and_oom_guard() {
+        use crate::sf::hipc::HipcBufferDescriptor;
+        use crate::sf::service::ServiceContext;
+
+        let bytes: Arc<[u8]> = Arc::from(vec![0x5Au8; 0x80]);
+        let slot: DataStorageSlot =
+            Arc::new(Mutex::new(Some(Arc::new(InMemoryStorage::new(bytes)))));
+        let root = std::env::temp_dir().join(format!("ryujinx-fsp-ext-{}", std::process::id()));
+        let store = Arc::new(crate::services::save_data::SaveDataStore::new(root.clone()));
+        let pid = Arc::new(Mutex::new(0x0100_1520_0002_2000u64));
+        let mut svc = FileSystemProxy::new(slot, store, pid);
+
+        // Cmd 203 (OpenPatchDataStorageByCurrentProcess) vends the process RomFS.
+        let req203 = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command::OPEN_PATCH_DATA_STORAGE_BY_CURRENT_PROCESS, &[]),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let (_, r203) = dispatch_request(&mut svc, &req203).expect("dispatch 203");
+        assert_eq!(r203.result, 0);
+        let mut storage = svc.take_pending_objects().pop().expect("patch IStorage");
+        let (r_sz, out_sz) = call(storage.as_mut(), storage_command::GET_SIZE, &[]);
+        assert_eq!(r_sz, 0);
+        assert_eq!(u64::from_le_bytes(out_sz[0..8].try_into().unwrap()), 0x80);
+
+        // OOM guard: requesting more than declared recv buffer returns error without allocating.
+        let mut read_args = 0u64.to_le_bytes().to_vec();
+        read_args.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        let bad_req = HipcMessage {
+            recv_buffers: vec![HipcBufferDescriptor {
+                address: 0x1000,
+                size: 16,
+                mode: 0,
+            }],
+            ..HipcMessage::default()
+        };
+        let bad_reply = storage.dispatch(&ServiceContext {
+            command_id: storage_command::READ,
+            input: &read_args,
+            request: &bad_req,
+        });
+        assert_ne!(
+            bad_reply.result, 0,
+            "read larger than output buffer rejected"
+        );
+
+        // Cmd 205 (OpenDataStorageWithProgramIndex) checks low nibble (0 matches, 1 fails).
+        let req205_ok = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command::OPEN_DATA_STORAGE_WITH_PROGRAM_INDEX, &[0]),
+            ..HipcMessage::default()
+        }
+        .encode();
+        assert_eq!(dispatch_request(&mut svc, &req205_ok).unwrap().1.result, 0);
+        assert_eq!(svc.take_pending_objects().len(), 1);
+        assert_ne!(
+            call(
+                &mut svc,
+                command::OPEN_DATA_STORAGE_WITH_PROGRAM_INDEX,
+                &[1]
+            )
+            .0,
+            0
+        );
+
+        // Cmd 18 (OpenSdCardFileSystem) and Cmd 11 (OpenBisFileSystem) vend IFileSystems.
+        let req18 = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command::OPEN_SD_CARD_FILE_SYSTEM, &[]),
+            ..HipcMessage::default()
+        }
+        .encode();
+        assert_eq!(dispatch_request(&mut svc, &req18).unwrap().1.result, 0);
+        assert_eq!(svc.take_pending_objects().len(), 1);
+
+        let req11 = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command::OPEN_BIS_FILE_SYSTEM, &30u32.to_le_bytes()),
+            ..HipcMessage::default()
+        }
+        .encode();
+        assert_eq!(dispatch_request(&mut svc, &req11).unwrap().1.result, 0);
+        assert_eq!(svc.take_pending_objects().len(), 1);
+        assert_ne!(
+            call(
+                &mut svc,
+                command::OPEN_BIS_FILE_SYSTEM,
+                &99u32.to_le_bytes()
+            )
+            .0,
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_data_storage_by_data_id_dispatches_to_loader_and_returns_not_found() {
+        let loader: super::SystemDataStorageLoader = Arc::new(|_storage_id, data_id| {
+            (data_id == 0x0100_0000_0000_0809).then(|| {
+                Arc::new(InMemoryStorage::new(Arc::from(&b"SYSVER"[..])))
+                    as Arc<dyn super::DataStorage>
+            })
+        });
+        let slot = super::SystemDataStorageSlot::default();
+        *slot.lock() = Some(loader);
+        let root = std::env::temp_dir().join(format!(
+            "ryujinx_fs_proxy_data_id_test_{}",
+            std::process::id()
+        ));
+        let mut svc = FileSystemProxy::new(
+            DataStorageSlot::default(),
+            Arc::new(crate::services::save_data::SaveDataStore::new(root.clone())),
+            super::ProgramIdSlot::default(),
+        )
+        .with_system_data_loader(slot);
+
+        let mut args = [0u8; 16];
+        args[0] = 3; // BuiltInSystem
+        args[8..16].copy_from_slice(&0x0100_0000_0000_0809u64.to_le_bytes());
+        let (rc, _) = call(&mut svc, command::OPEN_DATA_STORAGE_BY_DATA_ID, &args);
+        assert_eq!(rc, 0);
+        assert_eq!(svc.take_pending_objects().len(), 1);
+
+        args[8..16].copy_from_slice(&0x0100_DEAD_BEEF_0000u64.to_le_bytes());
+        let (rc_miss, _) = call(&mut svc, command::OPEN_DATA_STORAGE_BY_DATA_ID, &args);
+        assert_eq!(rc_miss, super::fs_rc::TARGET_NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

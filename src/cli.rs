@@ -1,0 +1,154 @@
+//! Command-line argument parsing for Ryujinx (desktop GUI, windowed game
+//! launch, headless execution, and content management utilities).
+
+#![deny(unsafe_code)]
+
+use std::path::PathBuf;
+
+use clap::{Parser, ValueEnum};
+
+/// Graphics backend selection flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliBackend {
+    /// Vulkan hardware renderer (default).
+    Vulkan,
+    /// OpenGL backend.
+    Opengl,
+    /// Record-only null renderer (diagnostics / headless CI).
+    Null,
+}
+
+impl CliBackend {
+    /// Returns the string identifier consumed by [`ryujinx_hle::gpu_executor::start_with_backend`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::Opengl => "opengl",
+            Self::Null => "null",
+        }
+    }
+}
+
+/// Audio backend selection flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliAudioBackend {
+    /// Host audio output via `cpal` (default).
+    Cpal,
+    /// Silent dummy audio backend.
+    Dummy,
+}
+
+/// Ryujinx -- Nintendo Switch emulator written in Rust.
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "ryujinx",
+    version,
+    about = "Ryujinx Nintendo Switch emulator (Rust port)"
+)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CliArgs {
+    /// Optional path to a Switch game/homebrew file (.nsp, .xci, .nsz, .nro, .nso).
+    /// When omitted, launches the desktop GUI.
+    pub rom: Option<PathBuf>,
+
+    /// Run without creating an OS display window (headless execution).
+    #[arg(long)]
+    pub headless: bool,
+
+    /// Start the game window in fullscreen mode.
+    #[arg(short = 'f', long)]
+    pub fullscreen: bool,
+
+    /// Force docked console mode (1920x1080).
+    #[arg(long, conflicts_with = "handheld")]
+    pub docked: bool,
+
+    /// Force handheld console mode (1280x720).
+    #[arg(long, conflicts_with = "docked")]
+    pub handheld: bool,
+
+    /// Graphics backend override (`vulkan`, `opengl`, `null`).
+    #[arg(long, value_enum)]
+    pub backend: Option<CliBackend>,
+
+    /// Audio backend override (`cpal`, `dummy`).
+    #[arg(long, value_enum)]
+    pub audio_backend: Option<CliAudioBackend>,
+
+    /// Optional title update package (.nsp) to layer via BKTR over the base ROM.
+    #[arg(long)]
+    pub update: Option<PathBuf>,
+
+    /// Directory containing unpacked Switch firmware NCAs (`registered`).
+    #[arg(long)]
+    pub firmware: Option<PathBuf>,
+
+    /// Directory containing `prod.keys` (and optional `title.keys`).
+    #[arg(long)]
+    pub keys: Option<PathBuf>,
+
+    /// Override or add a game library directory to scan.
+    #[arg(long = "rom-dir")]
+    pub rom_dirs: Vec<PathBuf>,
+
+    /// Custom root data directory (replaces default user profile directory).
+    #[arg(short = 'r', long = "root-data-dir")]
+    pub root_data_dir: Option<PathBuf>,
+
+    /// Store configuration and data alongside the executable (portable mode).
+    #[arg(long)]
+    pub portable: bool,
+
+    /// User profile name to select on boot.
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Optional execution time cap in milliseconds (for headless smoke tests).
+    #[arg(long)]
+    pub exec_cap_ms: Option<u64>,
+
+    /// Scan configured game directories and print discovered titles, then exit.
+    #[arg(long)]
+    pub list_games: bool,
+
+    /// Install firmware from a directory or `.zip` archive into the data dir, then exit.
+    #[arg(long)]
+    pub install_firmware: Option<PathBuf>,
+
+    /// Install `prod.keys` (file or directory) into the data dir, then exit.
+    #[arg(long)]
+    pub install_keys: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliArgs, CliBackend};
+    use clap::Parser;
+
+    #[test]
+    fn parses_cli_flags_and_rom_path() {
+        let args = CliArgs::try_parse_from([
+            "ryujinx",
+            "/games/mario.nsp",
+            "--headless",
+            "--docked",
+            "--backend",
+            "vulkan",
+            "--exec-cap-ms",
+            "5000",
+        ])
+        .expect("parse args");
+        assert_eq!(args.rom.unwrap().to_str(), Some("/games/mario.nsp"));
+        assert!(args.headless);
+        assert!(args.docked);
+        assert_eq!(args.backend, Some(CliBackend::Vulkan));
+        assert_eq!(args.exec_cap_ms, Some(5000));
+    }
+
+    #[test]
+    fn rejects_conflicting_docked_and_handheld() {
+        let res = CliArgs::try_parse_from(["ryujinx", "--docked", "--handheld"]);
+        assert!(res.is_err());
+    }
+}

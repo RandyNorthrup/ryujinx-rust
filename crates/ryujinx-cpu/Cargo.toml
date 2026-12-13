@@ -1,0 +1,21 @@
+[package]
+name = "ryujinx-cpu"
+description = "CPU execution context, address spaces, and signal handling for Ryujinx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+armeilleure = { workspace = true }
+ryujinx-kernel = { workspace = true }
+ryujinx-horizon-common = { workspace = true }
+ryujinx-memory = { workspace = true }
+ryujinx-common = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

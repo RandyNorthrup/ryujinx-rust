@@ -1,0 +1,42 @@
+# Generated / build artifacts
+/target/
+*.so
+*.dylib
+*.dll
+*.profraw
+*.profdata
+lcov.info
+
+# Local reference trees, emulator runtime data, and test assets (NEVER commit)
+/temp/
+/ryujinx_original/
+/Ryujinx/
+/.claude/
+
+# Console keys, firmware, and game packages (NEVER commit)
+*.keys
+*.nsp
+*.xci
+*.nsz
+*.ncz
+*.nro
+*.nca
+*.tik
+*.cert
+*.kip
+
+# Python / scripts
+__pycache__/
+*.pyc
+
+# Logs
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

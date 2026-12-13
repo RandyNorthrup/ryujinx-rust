@@ -1,0 +1,1841 @@
+//! GPU cached texture.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Image.Texture`.
+//!
+//! A `Texture` wraps a host GPU texture and manages guest-to-host memory
+//! synchronization, scaling, view management, and reference counting.
+//!
+//! # Ownership model
+//!
+//! In Rust, `Texture` is held behind `Arc` since multiple systems
+//! reference it (TexturePool, TextureCache, views, TextureGroup).
+//! Interior mutability is provided through `RwLock` on mutable state.
+//!
+//! # Incomplete
+//!
+//! Methods that depend on `TextureGroup`, `TextureCache`, and `TexturePool`
+//! are documented but not yet implemented. Those types have a circular
+//! dependency with `Texture` that must be resolved together.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
+use ryujinx_graphics_gal::Texture as _;
+use ryujinx_graphics_gal::{Capabilities, Format, Renderer, Target, TextureCreateInfo};
+use ryujinx_graphics_texture::decoders::{astc, bc6, bc7, bcn, etc2};
+use ryujinx_graphics_texture::layout_converter::{
+    convert_block_linear_to_linear_multilevel, convert_linear_strided_to_linear,
+    convert_linear_to_block_linear_multilevel, convert_linear_to_linear_strided,
+};
+use ryujinx_graphics_texture::pixel_converter::{
+    convert_a1b5g5r5_to_r8g8b8a8, convert_r4g4_to_r4g4b4a4, convert_r4g4b4a4_to_r8g8b8a8,
+    convert_r5g5b5_to_r8g8b8a8, convert_r5g6b5_to_r8g8b8a8,
+};
+use ryujinx_graphics_texture::size_info::SizeInfo;
+use ryujinx_memory::range::MultiRange;
+
+use crate::gpu_context::GpuContext;
+use crate::image::lru_list::NodeId;
+use crate::image::texture_compatibility;
+use crate::image::texture_create_info_factory::get_create_info;
+use crate::image::texture_group::TextureGroup;
+use crate::image::{
+    TextureInfo, TextureMatchQuality, TextureScaleMode, TextureSearchFlags,
+    TextureViewCompatibility,
+};
+use crate::memory::PhysicalMemory;
+
+// -- Constants --
+
+/// Number of memory updates before switching to byte-by-byte comparison.
+#[allow(dead_code)]
+const BYTE_COMPARISON_SWITCH_THRESHOLD: i32 = 4;
+
+/// Weight added per scaled `SetData` call.
+#[allow(dead_code)]
+const SCALED_SET_WEIGHT: i32 = 10;
+
+/// Threshold above which texture gets blacklisted from scaling.
+#[allow(dead_code)]
+const SCALED_SET_THRESHOLD: i32 = 30;
+
+/// Minimum mip levels to enable forced anisotropy.
+const MIN_LEVELS_FOR_FORCE_ANISOTROPY: i32 = 5;
+
+// -- Host-incompatible format conversion --
+
+/// Parameters describing a deswizzled mip level for host-format conversion.
+///
+/// All dimensions are for the single mip `level` already selected by
+/// [`Texture::convert_to_host_compatible_format`]; `slice_depth` is the depth of
+/// the region being converted (1 for a single slice).
+struct HostFormatConversion {
+    format: Format,
+    target: Target,
+    block_width: i32,
+    block_height: i32,
+    width: i32,
+    height: i32,
+    slice_depth: i32,
+    levels: i32,
+    layers: i32,
+}
+
+/// Decodes/converts deswizzled `linear` texel data whose `format` the host GPU
+/// cannot sample natively, into the uncompressed format that
+/// [`texture_compatibility::to_host_compatible_format`] selects for the host
+/// texture. Formats the host supports pass through unchanged.
+///
+/// Faithful port of the format-conversion tail of C#
+/// `Texture.ConvertToHostCompatibleFormat`: ASTC / ETC2 / `BCn` are CPU-decoded,
+/// and the narrow packed formats (R4G4, R5G6B5, …) are expanded via the pixel
+/// converters. Branch order and conditions mirror the C# `else if` chain (the
+/// format sets are disjoint, so each branch's early return is equivalent).
+fn convert_host_incompatible_format(
+    linear: Vec<u8>,
+    params: &HostFormatConversion,
+    caps: &Capabilities,
+) -> Vec<u8> {
+    let HostFormatConversion {
+        format,
+        target,
+        block_width,
+        block_height,
+        width,
+        height,
+        slice_depth,
+        levels,
+        layers,
+    } = *params;
+
+    // Decoder dimensions (all positive, >= 1).
+    let w = width as usize;
+    let h = height as usize;
+    let d = slice_depth as usize;
+    let lv = levels as usize;
+    let ly = layers as usize;
+
+    // ASTC is unsupported on essentially all desktop GPUs.
+    if !caps.supports_astc_compression && format.is_astc() {
+        let decoded = astc::decode_to_rgba8(
+            &linear,
+            astc::BlockSize {
+                width: block_width as usize,
+                height: block_height as usize,
+            },
+            w,
+            h,
+            d,
+            lv,
+            ly,
+        );
+
+        // C# additionally re-encodes the decoded texels to BC7 when
+        // `enable_texture_recompression` is set (an off-by-default VRAM
+        // optimization needing the BC7 encoder, which is not yet ported). The
+        // remap only selects BC7 in that same case, so decoding to RGBA8 here
+        // stays consistent with the host format for every supported config.
+        return decoded.data;
+    }
+
+    // ETC2 is likewise unsupported on desktop GPUs.
+    if !caps.supports_etc2_compression && format.is_etc2() {
+        return match format {
+            Format::Etc2RgbaSrgb | Format::Etc2RgbaUnorm => {
+                etc2::decode_rgba(&linear, w, h, d, lv, ly)
+            }
+            Format::Etc2RgbPtaSrgb | Format::Etc2RgbPtaUnorm => {
+                etc2::decode_pta(&linear, w, h, d, lv, ly)
+            }
+            // Etc2RgbSrgb | Etc2RgbUnorm
+            _ => etc2::decode_rgb(&linear, w, h, d, lv, ly),
+        };
+    }
+
+    // BC1..BC7 — e.g. BC4/BC5/BC6/BC7 are unsupported on 3D textures.
+    if !texture_compatibility::host_supports_bc_format(format, target, caps) {
+        match format {
+            Format::Bc1RgbaSrgb | Format::Bc1RgbaUnorm => {
+                return bcn::decode_bc1(&linear, w, h, d, lv, ly);
+            }
+            Format::Bc2Srgb | Format::Bc2Unorm => return bcn::decode_bc2(&linear, w, h, d, lv, ly),
+            Format::Bc3Srgb | Format::Bc3Unorm => return bcn::decode_bc3(&linear, w, h, d, lv, ly),
+            Format::Bc4Snorm | Format::Bc4Unorm => {
+                return bcn::decode_bc4(&linear, w, h, d, lv, ly, format == Format::Bc4Snorm);
+            }
+            Format::Bc5Snorm | Format::Bc5Unorm => {
+                return bcn::decode_bc5(&linear, w, h, d, lv, ly, format == Format::Bc5Snorm);
+            }
+            Format::Bc6HSfloat | Format::Bc6HUfloat => {
+                return bc6::decode_bc6(&linear, w, h, d, lv, ly, format == Format::Bc6HSfloat);
+            }
+            Format::Bc7Srgb | Format::Bc7Unorm => return bc7::decode_bc7(&linear, w, h, d, lv, ly),
+            _ => {}
+        }
+    }
+
+    // R4G4 -> R4G4B4A4 (or R8G8B8A8 when even that is unsupported).
+    if !caps.supports_r4g4_format && format == Format::R4G4Unorm {
+        let converted = convert_r4g4_to_r4g4b4a4(&linear, width);
+        return if caps.supports_r4g4b4a4_format {
+            converted
+        } else {
+            convert_r4g4b4a4_to_r8g8b8a8(&converted, width)
+        };
+    }
+
+    if format == Format::R4G4B4A4Unorm && !caps.supports_r4g4b4a4_format {
+        return convert_r4g4b4a4_to_r8g8b8a8(&linear, width);
+    }
+
+    // Other 16-bit packed formats when the host lacks 5-bit component support.
+    if format != Format::R4G4B4A4Unorm
+        && !caps.supports_5bit_component_format
+        && format.is_16_bit_packed()
+    {
+        match format {
+            Format::B5G6R5Unorm | Format::R5G6B5Unorm => {
+                return convert_r5g6b5_to_r8g8b8a8(&linear, width);
+            }
+            Format::B5G5R5A1Unorm | Format::R5G5B5X1Unorm | Format::R5G5B5A1Unorm => {
+                return convert_r5g5b5_to_r8g8b8a8(&linear, width, format == Format::R5G5B5X1Unorm);
+            }
+            Format::A1B5G5R5Unorm => return convert_a1b5g5r5_to_r8g8b8a8(&linear, width),
+            Format::R4G4B4A4Unorm => return convert_r4g4b4a4_to_r8g8b8a8(&linear, width),
+            _ => {}
+        }
+    }
+
+    linear
+}
+
+// -- Texture struct --
+
+/// Mutable state of a texture (behind `RwLock`).
+#[allow(dead_code)]
+struct TextureState<R: Renderer> {
+    /// Texture information.
+    info: TextureInfo,
+    /// Host texture handle.
+    host_texture: Option<R::Texture>,
+    /// Texture target.
+    target: Target,
+    /// Texture width.
+    width: i32,
+    /// Texture height.
+    height: i32,
+    /// Real texture depth.
+    depth: i32,
+    /// Layer count.
+    layers: i32,
+    /// Whether the texture can have anisotropic filtering forced.
+    can_force_anisotropy: bool,
+    /// Scale factor for resolution scaling.
+    scale_factor: f32,
+    /// Scale mode (Undesired, Scaled, Blacklisted).
+    scale_mode: TextureScaleMode,
+    /// Whether texture has been loaded with data.
+    has_data: bool,
+    /// Whether the texture data is potentially stale.
+    dirty: bool,
+    /// Count of synchronizations for ASTC byte comparison threshold.
+    update_count: i32,
+    /// Cached current data bytes (for ASTC byte comparison).
+    current_data: Option<Vec<u8>>,
+    /// Whether the modified flag is stale.
+    modified_stale: bool,
+    /// Score for scaled set-data blacklisting.
+    scaled_set_score: i32,
+    /// Host texture used for array-view target conversion.
+    array_view_texture: Option<R::Texture>,
+    /// Target of the array-view texture.
+    array_view_target: Target,
+    /// Host texture used for flushing at 1x scale.
+    flush_host_texture: Option<R::Texture>,
+    /// Host texture used for set-data at 1x scale.
+    set_host_texture: Option<R::Texture>,
+    /// Whether the range has been partly/fully unmapped.
+    changed_mapping: bool,
+    /// Whether data must be flushed on any overlap.
+    always_flush_on_overlap: bool,
+    /// Increments when the host texture is swapped or removed from pools.
+    invalidated_sequence: i32,
+}
+
+/// A cached GPU texture.
+///
+/// Shared ownership via `Arc<Texture<R>>`. Call [`Texture::new`] or
+/// `Texture::new_with_scale` to create instances.
+#[allow(dead_code)]
+pub struct Texture<R: Renderer> {
+    // -- Immutable identity --
+    /// GPU context.
+    context: Arc<GpuContext<R>>,
+    /// Physical memory manager.
+    physical_memory: Arc<PhysicalMemory>,
+    /// Size information (mip offsets, layer sizes).
+    size_info: SizeInfo,
+    /// Physical memory ranges.
+    range: RwLock<MultiRange>,
+    /// First layer (for views).
+    first_layer: i32,
+    /// First mip level (for views).
+    first_level: i32,
+
+    // -- Mutable state --
+    state: RwLock<TextureState<R>>,
+
+    // -- Reference counting --
+    reference_count: AtomicI32,
+
+    // -- View hierarchy --
+    /// The storage (root) texture for this view. Points to self if not a view.
+    view_storage: RwLock<*const Self>,
+    /// Strong reference to the root storage texture when this texture is a view,
+    /// guaranteeing the storage outlives its views and allowing group delegation.
+    parent_storage: RwLock<Option<Arc<Self>>>,
+    /// Child views of this texture.
+    views: RwLock<Vec<Arc<Self>>>,
+
+    // -- Pool ownership --
+    /// Pool owners referencing this texture.
+    pool_owners: RwLock<Vec<TexturePoolOwner>>,
+    /// Whether a pool has ever owned this texture.
+    had_pool_owner: RwLock<bool>,
+    // -- TextureGroup --
+    /// The texture group that tracks this storage's guest memory. Set by the
+    /// texture cache after creation; remains `None` for view textures, which
+    /// defer to their storage's group.
+    group: RwLock<Option<Box<TextureGroup<R>>>>,
+    /// This texture's node in the `AutoDeleteCache` LRU list, if currently
+    /// cached there (used for O(1) lift/removal).
+    cache_node: RwLock<Option<NodeId>>,
+}
+
+// SAFETY: The raw pointer in view_storage always points to a live Arc<Texture>
+// and is only dereferenced while the view hierarchy is intact.
+unsafe impl<R: Renderer> Send for Texture<R> {}
+unsafe impl<R: Renderer> Sync for Texture<R> {}
+
+/// Tracks which pool references this texture.
+#[allow(dead_code)]
+struct TexturePoolOwner {
+    /// Pool address (used for identification since `TexturePool` isn't ported yet).
+    pool_address: u64,
+    /// Pool entry ID.
+    id: i32,
+    /// GPU virtual address of the pool reference.
+    gpu_address: u64,
+}
+
+impl<R: Renderer> Texture<R> {
+    /// Creates a new texture (public constructor, scale = 1.0).
+    pub fn new(
+        context: Arc<GpuContext<R>>,
+        physical_memory: Arc<PhysicalMemory>,
+        info: TextureInfo,
+        size_info: SizeInfo,
+        range: MultiRange,
+        scale_mode: TextureScaleMode,
+    ) -> Arc<Self> {
+        let depth = info.get_depth();
+        let layers = info.get_layers();
+        let can_force_aniso = can_texture_force_anisotropy(&info);
+
+        let tex = Arc::new(Self {
+            context,
+            physical_memory,
+            size_info,
+            range: RwLock::new(range),
+            first_layer: 0,
+            first_level: 0,
+            state: RwLock::new(TextureState {
+                info,
+                host_texture: None,
+                target: info.target,
+                width: info.width,
+                height: info.height,
+                depth,
+                layers,
+                can_force_anisotropy: can_force_aniso,
+                scale_factor: 1.0,
+                scale_mode,
+                has_data: false,
+                dirty: true,
+                update_count: 0,
+                current_data: None,
+                modified_stale: true,
+                scaled_set_score: 0,
+                array_view_texture: None,
+                array_view_target: Target::Texture2D,
+                flush_host_texture: None,
+                set_host_texture: None,
+                changed_mapping: false,
+                always_flush_on_overlap: false,
+                invalidated_sequence: 0,
+            }),
+            reference_count: AtomicI32::new(0),
+            view_storage: RwLock::new(std::ptr::null()),
+            parent_storage: RwLock::new(None),
+            views: RwLock::new(Vec::new()),
+            pool_owners: RwLock::new(Vec::new()),
+            had_pool_owner: RwLock::new(false),
+            group: RwLock::new(None),
+            cache_node: RwLock::new(None),
+        });
+
+        // Self-referential: storage points to self.
+        *tex.view_storage.write() = Arc::as_ptr(&tex);
+
+        tex
+    }
+
+    /// Creates a view texture (private, used by `CreateView`).
+    #[allow(dead_code)]
+    fn new_view(
+        context: Arc<GpuContext<R>>,
+        physical_memory: Arc<PhysicalMemory>,
+        info: TextureInfo,
+        size_info: SizeInfo,
+        range: MultiRange,
+        first_layer: i32,
+        first_level: i32,
+        scale_factor: f32,
+        scale_mode: TextureScaleMode,
+    ) -> Arc<Self> {
+        let depth = info.get_depth();
+        let layers = info.get_layers();
+        let can_force_aniso = can_texture_force_anisotropy(&info);
+
+        let tex = Arc::new(Self {
+            context,
+            physical_memory,
+            size_info,
+            range: RwLock::new(range),
+            first_layer,
+            first_level,
+            state: RwLock::new(TextureState {
+                info,
+                host_texture: None,
+                target: info.target,
+                width: info.width,
+                height: info.height,
+                depth,
+                layers,
+                can_force_anisotropy: can_force_aniso,
+                scale_factor,
+                scale_mode,
+                has_data: false,
+                dirty: true,
+                update_count: 0,
+                current_data: None,
+                modified_stale: true,
+                scaled_set_score: 0,
+                array_view_texture: None,
+                array_view_target: Target::Texture2D,
+                flush_host_texture: None,
+                set_host_texture: None,
+                changed_mapping: false,
+                always_flush_on_overlap: false,
+                invalidated_sequence: 0,
+            }),
+            reference_count: AtomicI32::new(0),
+            view_storage: RwLock::new(std::ptr::null()),
+            parent_storage: RwLock::new(None),
+            views: RwLock::new(Vec::new()),
+            pool_owners: RwLock::new(Vec::new()),
+            had_pool_owner: RwLock::new(false),
+            group: RwLock::new(None),
+            cache_node: RwLock::new(None),
+        });
+
+        *tex.view_storage.write() = Arc::as_ptr(&tex);
+
+        tex
+    }
+
+    // -- Accessors --
+
+    /// Returns the texture format.
+    pub fn format(&self) -> Format {
+        self.state.read().info.format_info.format
+    }
+
+    /// Returns the texture target.
+    pub fn target(&self) -> Target {
+        self.state.read().target
+    }
+
+    /// Returns the texture width.
+    pub fn width(&self) -> i32 {
+        self.state.read().width
+    }
+
+    /// Returns the texture height.
+    pub fn height(&self) -> i32 {
+        self.state.read().height
+    }
+
+    /// Returns the texture info.
+    pub fn info(&self) -> TextureInfo {
+        self.state.read().info
+    }
+
+    /// Whether anisotropic filtering can be forced.
+    pub fn can_force_anisotropy(&self) -> bool {
+        self.state.read().can_force_anisotropy
+    }
+
+    /// Host scale factor.
+    pub fn scale_factor(&self) -> f32 {
+        self.state.read().scale_factor
+    }
+
+    /// Scale mode.
+    pub fn scale_mode(&self) -> TextureScaleMode {
+        self.state.read().scale_mode
+    }
+
+    /// Whether the texture range has been modified by unmapping.
+    pub fn changed_mapping(&self) -> bool {
+        self.state.read().changed_mapping
+    }
+
+    /// Whether data must always be flushed on overlap.
+    pub fn always_flush_on_overlap(&self) -> bool {
+        self.state.read().always_flush_on_overlap
+    }
+
+    /// Invalidated sequence number.
+    pub fn invalidated_sequence(&self) -> i32 {
+        self.state.read().invalidated_sequence
+    }
+
+    /// Physical memory ranges.
+    pub fn range(&self) -> MultiRange {
+        self.range.read().clone()
+    }
+
+    /// Layer size in bytes.
+    pub const fn layer_size(&self) -> i32 {
+        self.size_info.layer_size
+    }
+
+    /// Total texture size in bytes.
+    pub const fn size(&self) -> u64 {
+        self.size_info.total_size as u64
+    }
+
+    /// Whether this is a view (has a different storage texture).
+    pub fn is_view(&self) -> bool {
+        let storage = *self.view_storage.read();
+        !std::ptr::eq(storage, std::ptr::from_ref(self))
+    }
+
+    /// Whether this texture has child views.
+    pub fn has_views(&self) -> bool {
+        !self.views.read().is_empty()
+    }
+
+    /// First layer offset for view textures.
+    pub const fn first_layer(&self) -> i32 {
+        self.first_layer
+    }
+
+    /// First mip level offset for view textures.
+    pub const fn first_level(&self) -> i32 {
+        self.first_level
+    }
+
+    /// Whether a pool has ever owned this texture.
+    pub fn had_pool_owner(&self) -> bool {
+        *self.had_pool_owner.read()
+    }
+
+    /// Reference to the GPU context.
+    pub const fn context(&self) -> &Arc<GpuContext<R>> {
+        &self.context
+    }
+
+    /// Reference to the host texture.
+    pub fn host_texture(&self) -> Option<R::Texture>
+    where
+        R::Texture: Clone,
+    {
+        self.state.read().host_texture.clone()
+    }
+
+    /// Whether a host (backend) texture has been allocated. Does not require
+    /// `R::Texture: Clone` (unlike [`host_texture`](Self::host_texture)).
+    pub fn host_texture_present(&self) -> bool {
+        self.state.read().host_texture.is_some()
+    }
+
+    /// Run `f` with a reference to the host texture (or `None` if not yet
+    /// allocated), holding the state read-lock for the call. This is how the
+    /// binding layer passes the host texture to the backend pipeline without
+    /// requiring `R::Texture: Clone` (the host texture is owned by the cache).
+    pub fn with_host_texture<T>(&self, f: impl FnOnce(Option<&R::Texture>) -> T) -> T {
+        let state = self.state.read();
+        f(state.host_texture.as_ref())
+    }
+
+    /// Run `f` with a host texture view matching `target`, creating and caching
+    /// an array/non-array view when `target` differs from this texture's target
+    /// but has compatible dimensionality (e.g. `Texture2D` <-> `Texture2DArray`,
+    /// `Cubemap` <-> `CubemapArray`). Mirrors C# `Texture.GetTargetTexture`.
+    pub fn with_target_host_texture<T>(
+        &self,
+        target: Target,
+        f: impl FnOnce(Option<&R::Texture>) -> T,
+    ) -> T {
+        {
+            let state = self.state.read();
+            if state.target == target {
+                return f(state.host_texture.as_ref());
+            }
+            if state.array_view_texture.is_some() && state.array_view_target == target {
+                return f(state.array_view_texture.as_ref());
+            }
+            if state.host_texture.is_none()
+                || !Self::is_same_dimensions_target(state.info.target, target)
+            {
+                return f(None);
+            }
+        }
+
+        let mut state = self.state.write();
+        if state.target == target {
+            return f(state.host_texture.as_ref());
+        }
+        if state.array_view_texture.is_some() && state.array_view_target == target {
+            return f(state.array_view_texture.as_ref());
+        }
+        if state.array_view_texture.is_none()
+            && Self::is_same_dimensions_target(state.info.target, target)
+        {
+            if let Some(host) = state.host_texture.as_ref() {
+                let caps = self.context.capabilities();
+                let mut create_info = get_create_info(&state.info, &caps, state.scale_factor);
+                create_info.target = target;
+                create_info.depth = if target == Target::CubemapArray { 6 } else { 1 };
+                let view = ryujinx_graphics_gal::Texture::create_view(host, create_info, 0, 0);
+                state.array_view_texture = Some(view);
+                state.array_view_target = target;
+                return f(state.array_view_texture.as_ref());
+            }
+        }
+        f(None)
+    }
+
+    /// A read guard mapped to the host texture, or `None` if no host texture
+    /// has been allocated. Unlike [`with_host_texture`](Self::with_host_texture)
+    /// this lets a caller collect host-texture references from *several*
+    /// textures at once (e.g. all bound render targets) and pass them to the
+    /// backend pipeline in a single call, without requiring `R::Texture: Clone`.
+    pub fn host_texture_guard(&self) -> Option<MappedRwLockReadGuard<'_, R::Texture>> {
+        RwLockReadGuard::try_map(self.state.read(), |s| s.host_texture.as_ref()).ok()
+    }
+
+    // -- Reference counting --
+
+    /// Increments the reference count.
+    pub fn increment_reference_count(&self) {
+        self.reference_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns true if exactly one reference remains.
+    pub fn has_one_reference(&self) -> bool {
+        self.reference_count.load(Ordering::Relaxed) == 1
+    }
+
+    /// Returns the current reference count.
+    pub fn reference_count(&self) -> i32 {
+        self.reference_count.load(Ordering::Relaxed)
+    }
+
+    /// Releases all owned host texture handles (main, array-view, flush, set).
+    fn release_host_textures(&self) {
+        let (host, array_view, flush_tex, set_tex) = {
+            let mut state = self.state.write();
+            state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
+            (
+                state.host_texture.take(),
+                state.array_view_texture.take(),
+                state.flush_host_texture.take(),
+                state.set_host_texture.take(),
+            )
+        };
+        if let Some(tex) = host {
+            ryujinx_graphics_gal::Texture::release(&tex);
+        }
+        if let Some(tex) = array_view {
+            ryujinx_graphics_gal::Texture::release(&tex);
+        }
+        if let Some(tex) = flush_tex {
+            ryujinx_graphics_gal::Texture::release(&tex);
+        }
+        if let Some(tex) = set_tex {
+            ryujinx_graphics_gal::Texture::release(&tex);
+        }
+    }
+
+    /// Decrements the reference count, disposing host textures and detaching
+    /// from any parent view storage when it reaches zero. Returns `true` if
+    /// disposed (so the cache can also drop the texture from its range index).
+    /// Mirrors C# `Texture.DecrementReferenceCount`.
+    pub fn decrement_reference_count(&self) -> bool {
+        let new_count = self.reference_count.fetch_sub(1, Ordering::AcqRel) - 1;
+        debug_assert!(new_count >= 0, "texture reference count underflow");
+        if new_count <= 0 {
+            self.release_host_textures();
+            *self.group.write() = None;
+            if let Some(parent) = self.parent_storage.write().take() {
+                parent
+                    .views
+                    .write()
+                    .retain(|v| !std::ptr::eq(Arc::as_ptr(v), std::ptr::from_ref(self)));
+                let _ = parent.decrement_reference_count();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Creates a view texture sharing this storage texture's host backing and
+    /// tracking group. Mirrors C# `Texture.CreateView`.
+    #[must_use]
+    pub fn create_view(
+        self: &Arc<Self>,
+        info: TextureInfo,
+        size_info: SizeInfo,
+        range: MultiRange,
+        first_layer: i32,
+        first_level: i32,
+    ) -> Option<Arc<Self>> {
+        let storage = self
+            .parent_storage
+            .read()
+            .clone()
+            .unwrap_or_else(|| Arc::clone(self));
+        let scale_factor = storage.scale_factor();
+        let scale_mode = storage.scale_mode();
+        let view = Self::new_view(
+            Arc::clone(&self.context),
+            Arc::clone(&self.physical_memory),
+            info,
+            size_info,
+            range,
+            first_layer,
+            first_level,
+            scale_factor,
+            scale_mode,
+        );
+        let create_info = view.make_create_info();
+        let host_view = storage.with_host_texture(|host| {
+            host.map(|h| {
+                ryujinx_graphics_gal::Texture::create_view(h, create_info, first_layer, first_level)
+            })
+        })?;
+        view.state.write().host_texture = Some(host_view);
+        *view.view_storage.write() = Arc::as_ptr(&storage);
+        *view.parent_storage.write() = Some(Arc::clone(&storage));
+        storage.increment_reference_count();
+        storage.views.write().push(Arc::clone(&view));
+        Some(view)
+    }
+
+    // -- TextureGroup connection --
+
+    /// Attach the texture group that tracks this storage's guest memory. Called
+    /// by the texture cache once the storage texture and its group are created.
+    pub fn set_group(&self, group: Box<TextureGroup<R>>) {
+        *self.group.write() = Some(group);
+    }
+
+    /// Whether a texture group has been attached (directly or via view storage).
+    pub fn has_group(&self) -> bool {
+        if self.group.read().is_some() {
+            return true;
+        }
+        self.parent_storage
+            .read()
+            .as_ref()
+            .is_some_and(|p| p.group.read().is_some())
+    }
+
+    /// Run `f` with this texture's group (or its parent storage's group for
+    /// view textures). Returns `None` when no group is attached.
+    pub fn with_group<T>(&self, f: impl FnOnce(&TextureGroup<R>) -> T) -> Option<T> {
+        if let Some(group) = self.group.read().as_deref() {
+            return Some(f(group));
+        }
+        let parent = self.parent_storage.read().clone()?;
+        let guard = parent.group.read();
+        guard.as_deref().map(f)
+    }
+
+    /// Discards pending guest-memory dirty state on this texture's slices (used
+    /// when a render target is about to be completely overwritten/cleared,
+    /// avoiding a pointless guest -> host upload). Mirrors C# `Texture.DiscardData`.
+    pub fn discard_data(&self) {
+        let info = self.info();
+        let _ = self.with_group(|g| {
+            g.check_dirty_range(
+                self.first_layer,
+                self.first_level,
+                info.get_slices(),
+                info.levels,
+                true,
+            )
+        });
+    }
+
+    /// Flushes this texture back to guest memory if its tracking group records
+    /// GPU modifications (mirrors C# `Texture.FlushModified` before eviction or
+    /// incompatible overlap).
+    pub fn flush_if_modified(&self) {
+        let is_modified = self
+            .with_group(|g| g.modified_sequence() > 0)
+            .unwrap_or(false);
+        if is_modified && !self.check_modified(false) {
+            self.flush();
+        }
+    }
+
+    /// Whether the storage has been modified (the group's dirty state). When
+    /// `consume` is set, observed dirty handles are reprotected. Returns `false`
+    /// if no group is attached (e.g. a view, which defers to its storage).
+    /// Mirrors C# `Texture.CheckModified`.
+    pub fn check_modified(&self, consume: bool) -> bool {
+        self.with_group(|g| g.check_dirty_all(consume))
+            .unwrap_or(false)
+    }
+
+    /// Reload any dirty regions of this texture from guest memory (the CPU half
+    /// of C# `Texture.SynchronizeMemory`): the group flags which slices need
+    /// loading. The actual host upload is renderer-coupled and TODO. No-op if no
+    /// group is attached.
+    pub fn synchronize_memory(&self) {
+        if let Some(storage) = self.parent_storage.read().clone() {
+            storage.synchronize_memory();
+            return;
+        }
+        let info = self.info();
+        let needs_load = self.with_group(|g| {
+            g.synchronize_memory_range(
+                self.first_layer,
+                self.first_level,
+                info.get_slices(),
+                info.levels,
+            )
+        });
+        if needs_load.unwrap_or(false) {
+            // The C# per-handle `SynchronizePartial` optimization is not yet
+            // implemented: this port always performs the full (correct) upload
+            // when any tracking handle is dirty.
+            self.synchronize_full();
+        }
+    }
+
+    /// Fully synchronizes guest -> host memory: reads the texture's guest data,
+    /// deswizzles it into the host layout, and uploads it to the host texture.
+    /// Mirrors C# `Texture.SynchronizeFull`; the ASTC byte-comparison upload skip
+    /// and the resolution-scaled upload path are C# optimizations not yet
+    /// implemented here (it always uploads the full converted data).
+    pub fn synchronize_full(&self) {
+        let data = self.physical_memory.get_span_multi(&self.range(), false);
+        let host_data = self.convert_to_host_compatible_format(&data, 0, false);
+        self.with_host_texture(|host_texture| {
+            if let Some(host_texture) = host_texture {
+                host_texture.set_data(host_data);
+            }
+        });
+        self.state.write().has_data = true;
+    }
+
+    /// Whether the texture has had its data loaded from guest memory.
+    #[must_use]
+    pub fn has_data(&self) -> bool {
+        self.state.read().has_data
+    }
+
+    /// Deswizzles guest texel `data` into the host-compatible linear layout for
+    /// mip `level` (`single` = only that one level/layer), then CPU-decodes or
+    /// -converts any format the host GPU cannot sample natively. Mirrors C#
+    /// `Texture.ConvertToHostCompatibleFormat` in full.
+    ///
+    /// Linear textures are de-strided; block-linear textures are converted
+    /// through the multi-level GOB layout converter. The deswizzled data is then
+    /// passed through `convert_host_incompatible_format`, which decodes ASTC /
+    /// ETC2 / `BCn` and converts the narrow packed formats (R4G4, R5G6B5, …) to the
+    /// uncompressed format that [`texture_compatibility::to_host_compatible_format`]
+    /// selects for the host texture, keeping the data and host format consistent.
+    #[must_use]
+    pub fn convert_to_host_compatible_format(
+        &self,
+        data: &[u8],
+        level: i32,
+        single: bool,
+    ) -> Vec<u8> {
+        let info = self.info();
+
+        let width = (info.width >> level).max(1);
+        let height = (info.height >> level).max(1);
+        let depth = (info.get_depth() >> level).max(1);
+        let layers = if single { 1 } else { info.get_layers() };
+        let levels = if single { 1 } else { info.levels - level };
+        let slice_depth = if single { 1 } else { depth };
+
+        let fmt = info.format_info;
+        let block_width = i32::from(fmt.block_width);
+        let block_height = i32::from(fmt.block_height);
+        let bytes_per_pixel = i32::from(fmt.bytes_per_pixel);
+
+        let linear = if info.is_linear {
+            convert_linear_strided_to_linear(
+                width,
+                height,
+                block_width,
+                block_height,
+                info.stride,
+                info.stride,
+                bytes_per_pixel,
+                data,
+            )
+        } else {
+            convert_block_linear_to_linear_multilevel(
+                width,
+                height,
+                depth,
+                slice_depth,
+                levels,
+                layers,
+                block_width,
+                block_height,
+                bytes_per_pixel,
+                info.gob_blocks_in_y,
+                info.gob_blocks_in_z,
+                info.gob_blocks_in_tile_x,
+                &self.size_info,
+                data,
+            )
+        };
+
+        convert_host_incompatible_format(
+            linear,
+            &HostFormatConversion {
+                format: fmt.format,
+                target: info.target,
+                block_width,
+                block_height,
+                width,
+                height,
+                slice_depth,
+                levels,
+                layers,
+            },
+            &self.context.capabilities(),
+        )
+    }
+
+    /// Re-swizzles host-linear `data` back into the texture's guest memory
+    /// layout, writing the result into `output`, for mip `level` (`single` =
+    /// only that one level/layer). Mirrors C#
+    /// `Texture.ConvertFromHostCompatibleFormat` — the inverse of
+    /// [`Self::convert_to_host_compatible_format`].
+    ///
+    /// Linear textures are re-strided; block-linear textures are re-tiled
+    /// through the multi-level GOB layout converter. Texture-buffer targets are
+    /// not swizzled (their host and guest layouts are identical), so `output` is
+    /// left untouched for them, matching C#.
+    ///
+    /// `output` must be pre-sized to the texture's guest range; the converter
+    /// writes into it at the computed swizzled offsets. Padding regions not
+    /// covered by pixel data keep their prior `output` contents.
+    pub fn convert_from_host_compatible_format(
+        &self,
+        output: &mut Vec<u8>,
+        data: &[u8],
+        level: i32,
+        single: bool,
+    ) {
+        let info = self.info();
+
+        if info.target == Target::TextureBuffer {
+            return;
+        }
+
+        let fmt = info.format_info;
+        let block_width = i32::from(fmt.block_width);
+        let block_height = i32::from(fmt.block_height);
+        let bytes_per_pixel = i32::from(fmt.bytes_per_pixel);
+
+        if info.is_linear {
+            // The linear branch re-strides against the full (unshifted)
+            // dimensions, matching C# (linear textures carry no mip chain here).
+            convert_linear_to_linear_strided(
+                output,
+                info.width,
+                info.height,
+                block_width,
+                block_height,
+                info.stride,
+                bytes_per_pixel,
+                data,
+            );
+        } else {
+            let width = (info.width >> level).max(1);
+            let height = (info.height >> level).max(1);
+            let depth = (info.get_depth() >> level).max(1);
+            let layers = if single { 1 } else { info.get_layers() };
+            let levels = if single { 1 } else { info.levels - level };
+            let slice_depth = if single { 1 } else { depth };
+
+            convert_linear_to_block_linear_multilevel(
+                output,
+                width,
+                height,
+                depth,
+                slice_depth,
+                levels,
+                layers,
+                block_width,
+                block_height,
+                bytes_per_pixel,
+                info.gob_blocks_in_y,
+                info.gob_blocks_in_z,
+                info.gob_blocks_in_tile_x,
+                &self.size_info,
+                data,
+            );
+        }
+    }
+
+    /// Reads the host texture's pixels and re-swizzles them into the texture's
+    /// guest memory layout, returning the guest-layout bytes. Mirrors C#
+    /// `Texture.GetTextureDataFromGpu` at 1x resolution.
+    ///
+    /// The resolution-scaled and blacklist (un-scale-for-readback) paths are
+    /// not yet implemented: they require the upscaling subsystem, which this
+    /// port has not built. Readback always runs at the texture's stored (1x)
+    /// host data. If no host texture is allocated, the zero-filled guest buffer
+    /// is returned unchanged.
+    #[must_use]
+    pub fn get_texture_data_from_gpu(&self) -> Vec<u8> {
+        let mut output = vec![0u8; self.range().total_size() as usize];
+        let data = self.with_host_texture(|host_texture| {
+            host_texture.map_or_else(Vec::new, ryujinx_graphics_gal::Texture::get_data)
+        });
+        if !data.is_empty() {
+            self.convert_from_host_compatible_format(&mut output, &data, 0, false);
+        }
+        output
+    }
+
+    /// Writes the texture's GPU-side data back to guest memory. Mirrors C#
+    /// `Texture.FlushTextureDataToGuest` — the host pixels are read, re-swizzled
+    /// into the guest layout, and written across the texture's guest range.
+    pub fn flush_texture_data_to_guest(&self) {
+        let output = self.get_texture_data_from_gpu();
+        self.physical_memory.write_multi(&self.range(), &output);
+    }
+
+    /// Flushes the texture's data back to guest memory if the format permits it.
+    /// Mirrors C# `Texture.Flush`: gated on
+    /// [`can_texture_flush`](crate::image::texture_compatibility::can_texture_flush)
+    /// (host-incompatible and multisample textures cannot be flushed).
+    pub fn flush(&self) {
+        let info = self.info();
+        let enable_recompression = self.context.config().enable_texture_recompression;
+        if crate::image::texture_compatibility::can_texture_flush(
+            &info,
+            &self.context.capabilities(),
+            enable_recompression,
+        ) {
+            self.flush_texture_data_to_guest();
+        }
+    }
+
+    /// Signal that the GPU modified this texture's region. Mirrors C#
+    /// `Texture.SignalModified`. No-op if no group is attached.
+    pub fn signal_modified(&self) {
+        let info = self.info();
+        self.with_group(|g| {
+            g.signal_modified_range(
+                self.first_layer,
+                self.first_level,
+                info.get_slices(),
+                info.levels,
+            );
+        });
+    }
+
+    /// Signal that this texture is being bound (or unbound) as a GPU write
+    /// target. Mirrors C# `Texture.SignalModifying`. No-op if no group.
+    pub fn signal_modifying(&self, bound: bool) {
+        let info = self.info();
+        self.with_group(|g| {
+            g.signal_modifying_range(
+                self.first_layer,
+                self.first_level,
+                info.get_slices(),
+                info.levels,
+                bound,
+            );
+        });
+    }
+
+    /// This texture's node in the `AutoDeleteCache` LRU list, if cached.
+    pub fn cache_node(&self) -> Option<NodeId> {
+        *self.cache_node.read()
+    }
+
+    /// Set (or clear) this texture's `AutoDeleteCache` LRU node.
+    pub fn set_cache_node(&self, node: Option<NodeId>) {
+        *self.cache_node.write() = node;
+    }
+
+    // -- Texture matching --
+
+    /// Strict comparison: checks if this texture matches the given info.
+    pub fn is_exact_match(
+        &self,
+        info: &TextureInfo,
+        flags: TextureSearchFlags,
+    ) -> TextureMatchQuality {
+        let state = self.state.read();
+        let for_sampler = flags.contains(TextureSearchFlags::FOR_SAMPLER);
+
+        let match_quality = texture_compatibility::format_matches(
+            &state.info,
+            info,
+            for_sampler,
+            flags.contains(TextureSearchFlags::DEPTH_ALIAS),
+        );
+
+        if match_quality == TextureMatchQuality::NoMatch {
+            return match_quality;
+        }
+
+        if !texture_compatibility::layout_matches(&state.info, info) {
+            return TextureMatchQuality::NoMatch;
+        }
+
+        if !texture_compatibility::size_matches(&state.info, info, for_sampler) {
+            return TextureMatchQuality::NoMatch;
+        }
+
+        if flags.contains(TextureSearchFlags::FOR_SAMPLER)
+            && !texture_compatibility::sampler_params_matches(&state.info, info)
+        {
+            return TextureMatchQuality::NoMatch;
+        }
+
+        if flags.contains(TextureSearchFlags::FOR_COPY) {
+            let ms_target_compatible = state.info.target == Target::Texture2DMultisample
+                && info.target == Target::Texture2D;
+
+            if !ms_target_compatible
+                && !texture_compatibility::target_and_samples_compatible(&state.info, info)
+            {
+                return TextureMatchQuality::NoMatch;
+            }
+        } else if !texture_compatibility::target_and_samples_compatible(&state.info, info) {
+            return TextureMatchQuality::NoMatch;
+        }
+
+        if state.info.levels == info.levels {
+            match_quality
+        } else {
+            TextureMatchQuality::NoMatch
+        }
+    }
+
+    /// Checks if a view can be created from this texture with the given parameters.
+    pub fn is_view_compatible(
+        &self,
+        info: &TextureInfo,
+        range: &MultiRange,
+        exact_size: bool,
+        layer_size: i32,
+        caps: &Capabilities,
+        flags: TextureSearchFlags,
+    ) -> (TextureViewCompatibility, i32, i32) {
+        let state = self.state.read();
+        let mut result = TextureViewCompatibility::Full;
+
+        let enable_recompression = self.context.config().enable_texture_recompression;
+        result = texture_compatibility::propagate_view_compatibility(
+            result,
+            texture_compatibility::view_format_compatible(
+                &state.info,
+                info,
+                caps,
+                flags,
+                enable_recompression,
+            ),
+        );
+
+        if result != TextureViewCompatibility::Incompatible {
+            result = texture_compatibility::propagate_view_compatibility(
+                result,
+                texture_compatibility::view_target_compatible(&state.info, info, caps),
+            );
+
+            let both_ms = state.info.target.is_multisample() && info.target.is_multisample();
+            if both_ms
+                && (state.info.samples_in_x != info.samples_in_x
+                    || state.info.samples_in_y != info.samples_in_y)
+            {
+                result = TextureViewCompatibility::Incompatible;
+            }
+
+            if result == TextureViewCompatibility::Full
+                && state.info.format_info.format != info.format_info.format
+                && !self.context.capabilities().supports_mismatching_view_format
+            {
+                result = TextureViewCompatibility::CopyOnly;
+            }
+        }
+
+        if result == TextureViewCompatibility::Incompatible {
+            return (TextureViewCompatibility::Incompatible, 0, 0);
+        }
+
+        let self_range = self.range.read();
+        let offset = self_range.find_offset(range);
+
+        if offset < 0 {
+            return (TextureViewCompatibility::LayoutIncompatible, 0, 0);
+        }
+
+        let (first_layer, first_level) = match self.size_info.find_view(offset) {
+            Some((layer, level)) => (layer, level),
+            None => return (TextureViewCompatibility::LayoutIncompatible, 0, 0),
+        };
+
+        if !texture_compatibility::view_layout_compatible(&state.info, info, first_level) {
+            return (TextureViewCompatibility::LayoutIncompatible, 0, 0);
+        }
+
+        if info.get_slices() > 1 && self.size_info.layer_size != layer_size {
+            return (TextureViewCompatibility::LayoutIncompatible, 0, 0);
+        }
+
+        result = texture_compatibility::propagate_view_compatibility(
+            result,
+            texture_compatibility::view_size_matches(&state.info, info, exact_size, first_level),
+        );
+        result = texture_compatibility::propagate_view_compatibility(
+            result,
+            texture_compatibility::view_sub_images_in_bounds(
+                &state.info,
+                info,
+                first_layer,
+                first_level,
+            ),
+        );
+
+        (result, first_layer, first_level)
+    }
+
+    /// Checks if two targets have the same dimensionality.
+    fn is_same_dimensions_target(info_target: Target, target: Target) -> bool {
+        match info_target {
+            Target::Texture1D | Target::Texture1DArray => {
+                matches!(target, Target::Texture1D | Target::Texture1DArray)
+            }
+            Target::Texture2D | Target::Texture2DArray => {
+                matches!(target, Target::Texture2D | Target::Texture2DArray)
+            }
+            Target::Cubemap | Target::CubemapArray => {
+                matches!(target, Target::Cubemap | Target::CubemapArray)
+            }
+            Target::Texture2DMultisample | Target::Texture2DMultisampleArray => {
+                matches!(
+                    target,
+                    Target::Texture2DMultisample | Target::Texture2DMultisampleArray
+                )
+            }
+            Target::Texture3D => target == Target::Texture3D,
+            _ => false,
+        }
+    }
+
+    /// Checks if any data from this texture overlaps with another texture.
+    pub fn data_overlaps(&self, other: &Self, compatibility: TextureViewCompatibility) -> bool {
+        let state = self.state.read();
+        let other_state = other.state.read();
+
+        if compatibility == TextureViewCompatibility::LayoutIncompatible
+            && state.info.gob_blocks_in_z > 1
+            && state.info.gob_blocks_in_z == other_state.info.gob_blocks_in_z
+        {
+            return false;
+        }
+
+        let self_range = self.range.read();
+        let other_range = other.range.read();
+
+        if self.size_info.all_offsets.len() == 1 && other.size_info.all_offsets.len() == 1 {
+            return self_range.overlaps_with(&other_range);
+        }
+
+        let self_regions = self.size_info.all_regions();
+        let other_regions = other.size_info.all_regions();
+
+        for region in &self_regions {
+            let r = self_range.slice(region.offset as u64, region.size as u64);
+            for other_region in &other_regions {
+                let or = other_range.slice(other_region.offset as u64, other_region.size as u64);
+                if r.overlaps_with(&or) {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Sets internal texture information.
+    #[allow(dead_code)]
+    fn set_info(state: &mut TextureState<R>, info: TextureInfo) {
+        state.target = info.target;
+        state.width = info.width;
+        state.height = info.height;
+        state.can_force_anisotropy = can_texture_force_anisotropy(&info);
+        state.depth = info.get_depth();
+        state.layers = info.get_layers();
+        state.info = info;
+    }
+
+    /// Blacklists this texture from scaling and resets scale to 1. Mirrors C#
+    /// `Texture.BlacklistScale`.
+    pub fn blacklist_scale(&self) {
+        self.state.write().scale_mode = TextureScaleMode::Blacklisted;
+        self.set_scale(1.0);
+    }
+
+    /// Sets the resolution scale of this texture and its views. Mirrors the
+    /// state half of C# `Texture.SetScale`: the scale-mode transition
+    /// (`Blacklisted`/`Undesired` stay unscaled, everything else becomes
+    /// `Scaled`) and the scale-factor update, propagated to the child views.
+    ///
+    /// The C# method additionally re-creates the host texture at the new scale
+    /// (`GetScaledHostTexture` + `ReplaceStorage`, copying the current
+    /// contents) and forwards view calls to the storage texture; both depend on
+    /// the resolution-upscaling subsystem, which this port has not built (see
+    /// [`get_texture_data_from_gpu`](Self::get_texture_data_from_gpu)). At the
+    /// default 1x resolution scale the host texture never changes size, so the
+    /// state transition here is the complete behavior.
+    pub fn set_scale(&self, scale: f32) {
+        let new_scale_mode = {
+            let mut state = self.state.write();
+            let unscaled = state.scale_mode == TextureScaleMode::Blacklisted
+                || (state.scale_mode == TextureScaleMode::Undesired && scale == 1.0);
+            let new_scale_mode = if unscaled {
+                state.scale_mode
+            } else {
+                TextureScaleMode::Scaled
+            };
+            state.scale_mode = new_scale_mode;
+            state.scale_factor = scale;
+            new_scale_mode
+        };
+
+        // C#: views follow the storage's new scale factor and scale mode.
+        for view in self.views.read().iter() {
+            let mut view_state = view.state.write();
+            view_state.scale_factor = scale;
+            view_state.scale_mode = new_scale_mode;
+        }
+    }
+
+    /// Marks the texture data as potentially stale.
+    pub fn signal_group_dirty(&self) {
+        self.state.write().dirty = true;
+    }
+
+    /// Marks the modified state as stale.
+    pub fn signal_modified_dirty(&self) {
+        self.state.write().modified_stale = true;
+    }
+
+    /// Creates a `TextureCreateInfo` for the host GPU from this texture's info.
+    pub fn make_create_info(&self) -> TextureCreateInfo {
+        let state = self.state.read();
+        let caps = self.context.capabilities();
+        get_create_info(&state.info, &caps, state.scale_factor)
+    }
+
+    /// Create the backing host texture from this texture's create info, storing
+    /// it for use by binding/flush paths. The analogue of C# `Texture` host
+    /// allocation (`CreateDefaultTexture`); call once after construction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if GPU capabilities are unavailable (see [`Self::make_create_info`]).
+    pub fn create_default_host_texture(&self) {
+        let create_info = self.make_create_info();
+        let host = self.context.renderer().create_texture(create_info);
+        self.state.write().host_texture = Some(host);
+    }
+
+    /// Create and attach this texture's [`TextureGroup`], generating its memory
+    /// tracking handles from the size info. Mirrors C# `Texture.InitializeGroup`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if GPU capabilities are unavailable (see [`Self::make_create_info`]).
+    pub fn initialize_group(&self, has_layer_views: bool, has_mip_views: bool) {
+        let mut group = TextureGroup::new(
+            Arc::clone(&self.context),
+            Arc::clone(&self.physical_memory),
+            self.info(),
+            self.target(),
+            self.range(),
+            self.size(),
+            &self.context.capabilities(),
+            Vec::new(),
+        );
+        group.initialize(
+            self.size_info.all_offsets.clone(),
+            self.size_info.slice_sizes.clone(),
+            has_layer_views,
+            has_mip_views,
+        );
+        self.set_group(Box::new(group));
+    }
+}
+
+/// Returns whether forced anisotropic filtering is appropriate for the given info.
+fn can_texture_force_anisotropy(info: &TextureInfo) -> bool {
+    if !matches!(info.target, Target::Texture2D | Target::Texture2DArray) {
+        return false;
+    }
+
+    let max_size = info.width.max(info.height);
+    let max_levels = (max_size as u32).checked_ilog2().unwrap_or(0) as i32 + 1;
+
+    info.levels >= MIN_LEVELS_FOR_FORCE_ANISOTROPY.min(max_levels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu_context::tests as gpu_tests;
+    use crate::image::FormatInfo;
+    use crate::memory::physical_memory::tests::make_test_physical_memory;
+    use ryujinx_graphics_gal::{DepthStencilMode, SwizzleComponent};
+    use ryujinx_graphics_texture::size_calculator::get_block_linear_texture_size;
+
+    fn make_info(width: i32, height: i32, target: Target) -> TextureInfo {
+        TextureInfo {
+            gpu_address: 0x1000,
+            width,
+            height,
+            depth_or_layers: 1,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 0,
+            is_linear: false,
+            gob_blocks_in_y: 1,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            target,
+            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
+            depth_stencil_mode: DepthStencilMode::Depth,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        }
+    }
+
+    /// A linear texture's deswizzle removes the per-line stride padding,
+    /// packing each row's pixel bytes contiguously (mirrors the linear branch of
+    /// C# `Texture.ConvertToHostCompatibleFormat`).
+    #[test]
+    fn convert_to_host_compatible_format_destrides_a_linear_texture() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread(); // populate host capabilities (queried during conversion)
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        // 2x2 RGBA8 (8 bytes of pixels per row) with a 16-byte stride: 8 bytes
+        // of padding per row.
+        let mut info = make_info(2, 2, Target::Texture2D);
+        info.is_linear = true;
+        info.stride = 16;
+        let size_info = SizeInfo::new_linear(16 * 2);
+        let range = MultiRange::single(0x1000, 16 * 2);
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        // Two 16-byte rows: 8 data bytes + 8 padding bytes each.
+        let mut data = vec![0u8; 32];
+        for (i, b) in data.iter_mut().enumerate().take(8) {
+            *b = i as u8 + 1; // row 0 pixels
+        }
+        for (i, b) in data.iter_mut().enumerate().skip(16).take(8) {
+            *b = (i - 16) as u8 + 100; // row 1 pixels
+        }
+
+        let linear = tex.convert_to_host_compatible_format(&data, 0, false);
+
+        // The padding is dropped: 2 rows x 8 pixel-bytes = 16 bytes, contiguous.
+        assert_eq!(linear.len(), 16);
+        assert_eq!(&linear[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&linear[8..16], &[100, 101, 102, 103, 104, 105, 106, 107]);
+    }
+
+    /// A host-incompatible compressed format is CPU-decoded during the
+    /// conversion (mirrors the decoder tail of C#
+    /// `Texture.ConvertToHostCompatibleFormat`). The mock host reports no BC
+    /// support, so a `BC1` texture is decoded to `RGBA8`.
+    #[test]
+    fn convert_to_host_compatible_format_decodes_bc1() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread(); // default caps report no BC support -> CPU decode
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        // 4x4 BC1 = one 8-byte block, laid out linear and tightly strided so the
+        // deswizzle passes the block through unchanged and the BC1 decode runs.
+        let mut info = make_info(4, 4, Target::Texture2D);
+        info.is_linear = true;
+        info.stride = 8;
+        info.format_info = FormatInfo::new(Format::Bc1RgbaUnorm, 4, 4, 8, 4);
+        let size_info = SizeInfo::new_linear(8);
+        let range = MultiRange::single(0x1000, 8);
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        // Solid-red BC1 block: color0 = color1 = RGB565 0xF800 (R = 31), and all
+        // 16 texel indices are 0, so every texel decodes to opaque red.
+        let data = [0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00, 0x00, 0x00];
+        let decoded = tex.convert_to_host_compatible_format(&data, 0, false);
+
+        // The 8-byte block expanded to 4x4 RGBA8 (64 bytes) of opaque red.
+        assert_eq!(decoded.len(), 4 * 4 * 4);
+        for texel in decoded.chunks_exact(4) {
+            assert_eq!(texel, [255, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn texture_basic_properties() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let info = make_info(256, 128, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(256 * 128 * 4);
+        let range = MultiRange::single(0x1000, 256 * 128 * 4);
+
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        assert_eq!(tex.width(), 256);
+        assert_eq!(tex.height(), 128);
+        assert_eq!(tex.target(), Target::Texture2D);
+        assert_eq!(tex.format(), Format::R8G8B8A8Unorm);
+        assert!(!tex.is_view());
+        assert!(!tex.has_views());
+        assert_eq!(tex.reference_count(), 0);
+    }
+
+    #[test]
+    fn texture_reference_counting() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let info = make_info(64, 64, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(64 * 64 * 4);
+        let range = MultiRange::single(0x1000, 64 * 64 * 4);
+
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        tex.increment_reference_count();
+        assert_eq!(tex.reference_count(), 1);
+        assert!(tex.has_one_reference());
+
+        tex.increment_reference_count();
+        assert_eq!(tex.reference_count(), 2);
+        assert!(!tex.has_one_reference());
+
+        // Decrement reports `true` only when the count reaches zero.
+        assert!(
+            !tex.decrement_reference_count(),
+            "still referenced (count 1)"
+        );
+        assert_eq!(tex.reference_count(), 1);
+        assert!(tex.decrement_reference_count(), "last reference released");
+        assert_eq!(tex.reference_count(), 0);
+    }
+
+    #[test]
+    fn texture_group_connection_and_cache_node() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let info = make_info(64, 64, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(64 * 64 * 4);
+        let range = MultiRange::single(0x1000, 64 * 64 * 4);
+        let tex = Texture::new(
+            ctx.clone(),
+            pm.clone(),
+            info,
+            size_info,
+            range.clone(),
+            TextureScaleMode::Undesired,
+        );
+
+        // A fresh texture has no group and no LRU cache node.
+        assert!(!tex.has_group());
+        assert_eq!(tex.cache_node(), None);
+
+        // Attaching a group makes it observable through `with_group`.
+        let group = crate::image::texture_group::TextureGroup::new(
+            ctx,
+            pm,
+            info,
+            Target::Texture2D,
+            range,
+            64 * 64 * 4,
+            &Capabilities::default(),
+            Vec::new(),
+        );
+        tex.set_group(Box::new(group));
+        assert!(tex.has_group());
+        assert_eq!(
+            tex.with_group(super::TextureGroup::has_incompatible_overlaps),
+            Some(false)
+        );
+
+        // The AutoDeleteCache LRU node round-trips.
+        let mut lru = crate::image::lru_list::LruList::<u32>::default();
+        let node = lru.push_back(7);
+        tex.set_cache_node(Some(node));
+        assert_eq!(tex.cache_node(), Some(node));
+        tex.set_cache_node(None);
+        assert_eq!(tex.cache_node(), None);
+    }
+
+    #[test]
+    fn create_default_host_texture_allocates_backing() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread(); // populate capabilities for make_create_info
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let info = make_info(64, 64, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(64 * 64 * 4);
+        let range = MultiRange::single(0x1000, 64 * 64 * 4);
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        assert!(tex.host_texture().is_none(), "no backing before allocation");
+        tex.create_default_host_texture();
+        assert!(tex.host_texture().is_some(), "host texture allocated");
+    }
+
+    /// `synchronize_full` reads the texture's guest memory, deswizzles it, and
+    /// uploads it to the host texture, marking the texture loaded.
+    #[test]
+    fn synchronize_full_uploads_guest_data_and_marks_loaded() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread(); // capabilities for the host-texture allocation
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        // A 16x16 linear RGBA8 texture (stride = width*bpp, no padding).
+        let size = 16 * 16 * 4;
+        let mut info = make_info(16, 16, Target::Texture2D);
+        info.is_linear = true;
+        info.stride = 16 * 4;
+        let size_info = SizeInfo::new_linear(size);
+        let range = MultiRange::single(0x1000, size as u64);
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+        tex.create_default_host_texture();
+
+        assert!(!tex.has_data(), "not loaded before synchronize");
+        tex.synchronize_full();
+        assert!(tex.has_data(), "synchronize_full marks the texture loaded");
+    }
+
+    /// `convert_from_host_compatible_format` is the exact inverse of
+    /// `convert_to_host_compatible_format` for a block-linear texture: a
+    /// host-linear buffer re-swizzled to the guest layout and deswizzled back
+    /// reproduces the original bytes.
+    #[test]
+    fn convert_from_host_compatible_format_round_trips_a_block_linear_texture() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread(); // capabilities queried during the deswizzle-back conversion
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        // 64x8 block-linear RGBA8, single level/layer, gobBlocksInY = 1.
+        let (width, height, bpp) = (64, 8, 4);
+        let mut info = make_info(width, height, Target::Texture2D);
+        info.gob_blocks_in_y = 1;
+        let size_info =
+            get_block_linear_texture_size(width, height, 1, 1, 1, 1, 1, bpp, 1, 1, 1, 0);
+        let total = size_info.total_size as usize;
+        let range = MultiRange::single(0x1000, total as u64);
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        // Host-linear input: stride = align_up(64*4, 16) = 256, height 8 -> 2048.
+        let host_linear: Vec<u8> = (0..2048).map(|i| (i & 0xFF) as u8).collect();
+
+        let mut guest = vec![0u8; total];
+        tex.convert_from_host_compatible_format(&mut guest, &host_linear, 0, false);
+        let host_out = tex.convert_to_host_compatible_format(&guest, 0, false);
+
+        assert_eq!(
+            host_linear, host_out,
+            "block-linear re-swizzle is not the exact inverse of deswizzle"
+        );
+    }
+
+    /// The linear branch of `convert_from_host_compatible_format` re-strides a
+    /// packed host-linear texture back into the guest stride, placing each row
+    /// at its stride offset and leaving the padding gaps untouched.
+    #[test]
+    fn convert_from_host_compatible_format_restrides_a_linear_texture() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        // 2x2 RGBA8: 8 packed pixel-bytes/row -> guest with a 16-byte stride.
+        let mut info = make_info(2, 2, Target::Texture2D);
+        info.is_linear = true;
+        info.stride = 16;
+        let size_info = SizeInfo::new_linear(16 * 2);
+        let range = MultiRange::single(0x1000, 16 * 2);
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        let host_linear = vec![
+            1u8, 2, 3, 4, 5, 6, 7, 8, 100, 101, 102, 103, 104, 105, 106, 107,
+        ];
+        let mut guest = vec![0u8; 32];
+        tex.convert_from_host_compatible_format(&mut guest, &host_linear, 0, false);
+
+        // Each 8-byte row sits at the start of its 16-byte stride; padding is 0.
+        assert_eq!(&guest[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&guest[8..16], &[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&guest[16..24], &[100, 101, 102, 103, 104, 105, 106, 107]);
+        assert_eq!(&guest[24..32], &[0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// End-to-end texture data round-trip: guest memory is uploaded to the host
+    /// texture (`synchronize_full`), then flushed back to guest memory
+    /// (`flush`). For a host-native format with an identity layout the bytes
+    /// must survive the full guest -> host -> guest journey unchanged. This
+    /// exercises both directions of the upload/flush pipeline together.
+    #[test]
+    fn flush_round_trips_guest_data_through_the_host_texture() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread(); // capabilities for allocation + flush gating
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        // 8x8 linear RGBA8 with no stride padding: deswizzle/reswizzle are
+        // identity, so the round-trip is byte-exact.
+        let size = 8 * 8 * 4;
+        let mut info = make_info(8, 8, Target::Texture2D);
+        info.is_linear = true;
+        info.stride = 8 * 4;
+        let size_info = SizeInfo::new_linear(size);
+        let range = MultiRange::single(0x1000, size as u64);
+        let tex = Texture::new(
+            ctx,
+            pm.clone(),
+            info,
+            size_info,
+            range.clone(),
+            TextureScaleMode::Undesired,
+        );
+        tex.create_default_host_texture();
+
+        // Seed guest memory and upload it to the host texture.
+        let original: Vec<u8> = (0..size).map(|i| (i & 0xFF) as u8).collect();
+        pm.write(0x1000, &original);
+        tex.synchronize_full();
+
+        // Wipe guest memory, then flush the host data back over it.
+        pm.write(0x1000, &vec![0u8; size as usize]);
+        tex.flush();
+
+        let read_back = pm.get_span_multi(&range, false);
+        assert_eq!(
+            read_back, original,
+            "flush did not restore the guest data round-trip"
+        );
+    }
+
+    #[test]
+    fn texture_sync_and_signal_wrappers() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let info = make_info(64, 64, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(64 * 64 * 4);
+        let range = MultiRange::single(0x1000, 64 * 64 * 4);
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Undesired);
+
+        // Without a group, the wrappers are no-ops (no panic).
+        tex.synchronize_memory();
+        tex.signal_modified();
+        tex.signal_modifying(true);
+
+        // With a group attached, they delegate to it without panicking.
+        tex.initialize_group(false, false);
+        tex.signal_modifying(true);
+        tex.signal_modified();
+        tex.synchronize_memory();
+        assert!(tex.has_group());
+    }
+
+    #[test]
+    fn texture_force_anisotropy() {
+        // 256x256 with 9 levels (log2(256) + 1) should allow forced anisotropy.
+        let mut info = make_info(256, 256, Target::Texture2D);
+        info.levels = 9;
+        assert!(can_texture_force_anisotropy(&info));
+
+        // 1 level should not.
+        info.levels = 1;
+        assert!(!can_texture_force_anisotropy(&info));
+
+        // 3D textures never force anisotropy.
+        let mut info_3d = make_info(256, 256, Target::Texture3D);
+        info_3d.levels = 9;
+        assert!(!can_texture_force_anisotropy(&info_3d));
+    }
+
+    #[test]
+    fn texture_same_dimensions_target() {
+        assert!(
+            Texture::<gpu_tests::MockRenderer>::is_same_dimensions_target(
+                Target::Texture2D,
+                Target::Texture2DArray,
+            )
+        );
+        assert!(
+            !Texture::<gpu_tests::MockRenderer>::is_same_dimensions_target(
+                Target::Texture2D,
+                Target::Texture3D,
+            )
+        );
+        assert!(
+            Texture::<gpu_tests::MockRenderer>::is_same_dimensions_target(
+                Target::Cubemap,
+                Target::CubemapArray,
+            )
+        );
+    }
+
+    #[test]
+    fn texture_blacklist_scale() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let info = make_info(64, 64, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(64 * 64 * 4);
+        let range = MultiRange::single(0x1000, 64 * 64 * 4);
+
+        let tex = Texture::new(ctx, pm, info, size_info, range, TextureScaleMode::Scaled);
+        assert_eq!(tex.scale_mode(), TextureScaleMode::Scaled);
+
+        tex.blacklist_scale();
+        assert_eq!(tex.scale_mode(), TextureScaleMode::Blacklisted);
+    }
+}

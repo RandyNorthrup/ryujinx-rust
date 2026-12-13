@@ -1,0 +1,146 @@
+//! Events and their waitable readable half. Mirrors C# `KEvent`/
+//! `KReadableEvent`/`KWritableEvent`.
+//!
+//! A `KReadableEvent` is a manual-reset waitable: signalling latches it and
+//! wakes every waiting thread; clearing un-latches it. Threads that wait on an
+//! already-signalled event return immediately. Signalling returns the ids of the
+//! threads to wake so the caller (the kernel) can make them runnable -- in C#
+//! this goes through `KSynchronization.SignalObject`/the scheduler.
+
+use super::ThreadId;
+
+/// The readable (waitable) half of an event.
+#[derive(Debug, Clone, Default)]
+pub struct KReadableEvent {
+    signaled: bool,
+    waiters: Vec<ThreadId>,
+}
+
+impl KReadableEvent {
+    /// Creates an unsignalled event.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            signaled: false,
+            waiters: Vec::new(),
+        }
+    }
+
+    /// `true` if the event is currently signalled.
+    #[must_use]
+    pub const fn is_signaled(&self) -> bool {
+        self.signaled
+    }
+
+    /// Signals the event, returning the threads to wake (empty if it was already
+    /// signalled).
+    pub fn signal(&mut self) -> Vec<ThreadId> {
+        if self.signaled {
+            return Vec::new();
+        }
+        self.signaled = true;
+        std::mem::take(&mut self.waiters)
+    }
+
+    /// Clears (un-signals) the event.
+    pub const fn clear(&mut self) {
+        self.signaled = false;
+    }
+
+    /// Clears the event if it was signalled, returning whether it was.
+    pub const fn clear_if_signaled(&mut self) -> bool {
+        let was = self.signaled;
+        self.signaled = false;
+        was
+    }
+
+    /// Registers `thread` as waiting on this event.
+    pub fn add_waiter(&mut self, thread: ThreadId) {
+        self.waiters.push(thread);
+    }
+
+    /// Removes `thread` from the waiter list. A completed multi-object wait
+    /// deregisters from the objects that did not signal (and a timed-out wait
+    /// from all of them), so a later signal does not wake a thread that is no
+    /// longer waiting.
+    pub fn remove_waiter(&mut self, thread: ThreadId) {
+        self.waiters.retain(|&t| t != thread);
+    }
+
+    /// Number of threads currently waiting.
+    #[must_use]
+    pub fn waiter_count(&self) -> usize {
+        self.waiters.len()
+    }
+
+    /// Whether `thread` is currently registered as a waiter on this event.
+    #[must_use]
+    pub fn has_waiter(&self, thread: ThreadId) -> bool {
+        self.waiters.contains(&thread)
+    }
+}
+
+/// An event: a readable (waitable) half signalled through its writable half.
+#[derive(Debug, Clone, Default)]
+pub struct KEvent {
+    /// The readable/waitable half.
+    pub readable: KReadableEvent,
+}
+
+impl KEvent {
+    /// Creates an unsignalled event.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            readable: KReadableEvent::new(),
+        }
+    }
+
+    /// Signals the event (the writable-half operation), returning threads to
+    /// wake.
+    pub fn signal(&mut self) -> Vec<ThreadId> {
+        self.readable.signal()
+    }
+
+    /// Clears the event.
+    pub const fn clear(&mut self) {
+        self.readable.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KEvent, KReadableEvent};
+
+    #[test]
+    fn signal_wakes_registered_waiters() {
+        let mut event = KReadableEvent::new();
+        assert!(!event.is_signaled());
+        event.add_waiter(10);
+        event.add_waiter(11);
+        assert_eq!(event.waiter_count(), 2);
+
+        let woken = event.signal();
+        assert!(event.is_signaled());
+        assert_eq!(woken, vec![10, 11]);
+        assert_eq!(event.waiter_count(), 0);
+    }
+
+    #[test]
+    fn signal_when_already_signaled_wakes_nobody() {
+        let mut event = KReadableEvent::new();
+        assert_eq!(event.signal(), Vec::<u32>::new());
+        assert_eq!(event.signal(), Vec::<u32>::new());
+        assert!(event.is_signaled());
+    }
+
+    #[test]
+    fn clear_resets_signal() {
+        let mut event = KEvent::new();
+        event.signal();
+        assert!(event.readable.is_signaled());
+        event.clear();
+        assert!(!event.readable.is_signaled());
+        assert!(!event.readable.clear_if_signaled());
+    }
+}

@@ -1,0 +1,588 @@
+//! The 2D-engine class (`TwodClass`).
+//!
+//! Performs texture-to-texture blits (with optional resizing/filtering),
+//! triggered by the guest writing the `PixelsFromMemorySrcY0Int` register. The
+//! blit resolves the source/destination [`TwodTexture`] copy descriptors from
+//! the register file, finds-or-creates the host textures through the
+//! [`TextureCache`], and issues the host region copy; when the copy is a
+//! data-compatible full-texture copy and the source texture is not cached, it
+//! falls back to a direct guest-memory copy (`TwodClass::unscaled_full_copy`).
+//!
+//! Following the engine-host design used elsewhere in this port, the managers
+//! the blit needs (`MemoryManager`, `TextureCache`) are passed as method
+//! parameters rather than stored, so the host owns them.
+//!
+//! Ported from `Ryujinx.Graphics.Gpu/Engine/Twod/TwodClass.cs`.
+
+use std::sync::Arc;
+
+use ryujinx_common::utilities::bit_utils::{align_down_i32, align_up_i32};
+use ryujinx_graphics_device::DeviceState;
+use ryujinx_graphics_gal::{Extents2D, Renderer, Texture as _};
+use ryujinx_graphics_texture::offset_calculator::OffsetCalculator;
+
+use super::TwodTexture;
+use super::twod_class_state::TwodClassState;
+use super::twod_class_state_enums::{
+    SetPixelsFromMemorySampleModeFilter, SetPixelsFromMemorySampleModeOrigin,
+};
+use crate::constants::GOB_ALIGNMENT;
+use crate::gpu_context::GpuContext;
+use crate::image::FormatInfo;
+use crate::image::texture_cache::{CopyTextureParams, TextureCache};
+use crate::memory::MemoryManager;
+
+/// The 2D engine, performing texture blits driven by register writes.
+pub struct TwodClass<R: Renderer + 'static> {
+    /// Shared GPU context (provides the graphics configuration).
+    context: Arc<GpuContext<R>>,
+    /// The 2D engine register file as the guest writes it.
+    state: DeviceState<TwodClassState>,
+}
+
+impl<R: Renderer + 'static> TwodClass<R> {
+    /// Create a 2D engine bound to `context`.
+    #[must_use]
+    pub fn new(context: Arc<GpuContext<R>>) -> Self {
+        Self {
+            context,
+            state: DeviceState::new(),
+        }
+    }
+
+    /// Reads a 2D-class register at byte `offset`.
+    #[must_use]
+    pub fn read(&self, offset: i32) -> i32 {
+        self.state.read(offset)
+    }
+
+    /// Writes a non-triggering channel-initialization register directly into
+    /// the 2D state block (used by
+    /// [`crate::engine::channel_initialization::initialize_state`]).
+    pub fn write_initial_register(&mut self, offset: i32, data: i32) {
+        self.state.write(offset, data);
+    }
+
+    /// Writes a 2D-class register and runs its side effect.
+    ///
+    /// Mirrors C# `TwodClass.Write`: the value is stored, then the
+    /// `PixelsFromMemorySrcY0Int` register triggers the blit
+    /// (`pixels_from_memory`). Every other register
+    /// is a pure store. The host passes the managers the blit needs.
+    pub fn write(
+        &mut self,
+        offset: i32,
+        data: i32,
+        memory: &MemoryManager,
+        texture_cache: &mut TextureCache<R>,
+    ) {
+        self.state.write(offset, data);
+
+        if usize::try_from(offset)
+            == Ok(core::mem::offset_of!(
+                TwodClassState,
+                pixels_from_memory_src_y0_int
+            ))
+        {
+            self.pixels_from_memory(memory, texture_cache);
+        }
+    }
+
+    /// Performs the blit, the side effect of a `PixelsFromMemorySrcY0Int` write
+    /// (mirrors C# `TwodClass.PixelsFromMemorySrcY0Int`).
+    fn pixels_from_memory(&self, memory: &MemoryManager, texture_cache: &mut TextureCache<R>) {
+        let state = self.state.state();
+
+        let Some(dst_copy_texture) = state.dst_texture() else {
+            return;
+        };
+        let Some(mut src_copy_texture) = state.src_texture() else {
+            return;
+        };
+
+        // Fixed-point source origin and per-pixel steps (16.16 split across two
+        // registers each: an `int` high word, an unsigned `frac` low word).
+        let mut src_x = (i64::from(state.set_pixels_from_memory_src_x0_int as i32) << 32)
+            | i64::from(state.set_pixels_from_memory_src_x0_frac);
+        let mut src_y = (i64::from(state.pixels_from_memory_src_y0_int as i32) << 32)
+            | i64::from(state.set_pixels_from_memory_src_y0_frac);
+        let du_dx = (i64::from(state.set_pixels_from_memory_du_dx_int as i32) << 32)
+            | i64::from(state.set_pixels_from_memory_du_dx_frac);
+        let dv_dy = (i64::from(state.set_pixels_from_memory_dv_dy_int as i32) << 32)
+            | i64::from(state.set_pixels_from_memory_dv_dy_frac);
+
+        if state.set_pixels_from_memory_sample_mode_origin()
+            == SetPixelsFromMemorySampleModeOrigin::Corner
+        {
+            // The guest centred the origin by adding Factor/2; remove it (divide
+            // the fixed-point step by 2, dropping the fractional part).
+            src_x -= (du_dx >> 33) << 32;
+            src_y -= (dv_dy >> 33) << 32;
+        }
+
+        let mut src_x1 = (src_x >> 32) as i32;
+        let src_y1 = (src_y >> 32) as i32;
+
+        let dst_width = i64::from(state.set_pixels_from_memory_dst_width);
+        let dst_height = i64::from(state.set_pixels_from_memory_dst_height);
+        let mut src_x2 = src_x1 + ((du_dx * dst_width + i64::from(u32::MAX)) >> 32) as i32;
+        let src_y2 = src_y1 + ((dv_dy * dst_height + i64::from(u32::MAX)) >> 32) as i32;
+
+        let dst_x1 = state.set_pixels_from_memory_dst_x0 as i32;
+        let dst_y1 = state.set_pixels_from_memory_dst_y0 as i32;
+        let dst_x2 = dst_x1 + state.set_pixels_from_memory_dst_width as i32;
+        let dst_y2 = dst_y1 + state.set_pixels_from_memory_dst_height as i32;
+
+        let src_format = src_copy_texture.format.convert();
+        let src_bpp = i32::from(src_format.bytes_per_pixel);
+        let src_width_aligned = src_copy_texture.stride / src_bpp;
+
+        // For an out-of-bounds linear copy, wrap to the next line by skipping the
+        // initial gap with a texture-address offset (matches the proprietary
+        // guest OpenGL driver's behaviour).
+        let mut offset = 0u64;
+        if bool::from(src_copy_texture.linear_layout)
+            && src_copy_texture.width == src_x2
+            && src_x2 > src_width_aligned
+            && src_x1 > 0
+        {
+            offset = (src_x1 * src_bpp) as u64;
+            src_copy_texture.width -= src_x1;
+            src_x2 -= src_x1;
+            src_x1 = 0;
+        }
+
+        let dst_format = dst_copy_texture.format.convert();
+
+        let can_direct_copy = self.context.config().fast_2d_copy
+            && src_x2 == dst_x2
+            && src_y2 == dst_y2
+            && is_data_compatible(&src_copy_texture, &dst_copy_texture, src_format, dst_format)
+            && is_copy_region_complete(
+                &src_copy_texture,
+                src_format,
+                src_x1,
+                src_y1,
+                src_x2,
+                src_y2,
+            )
+            && is_copy_region_complete(
+                &dst_copy_texture,
+                dst_format,
+                dst_x1,
+                dst_y1,
+                dst_x2,
+                dst_y2,
+            );
+
+        // Colour-as-depth aliasing is only allowed when the formats are identical
+        // (depth formats cannot be blit between).
+        let src_depth_alias = src_copy_texture.format == dst_copy_texture.format;
+
+        let src_texture = texture_cache.find_or_create_texture_for_copy(
+            memory,
+            &src_copy_texture,
+            CopyTextureParams {
+                offset,
+                format_info: src_format,
+                depth_alias: src_depth_alias,
+                should_create: !can_direct_copy,
+                prefer_scaling: false,
+                size_hint_width: src_x2,
+            },
+        );
+
+        let Some(src_texture) = src_texture else {
+            if can_direct_copy {
+                self.unscaled_full_copy(
+                    memory,
+                    &src_copy_texture,
+                    &dst_copy_texture,
+                    src_x2,
+                    src_y2,
+                    src_bpp,
+                );
+            }
+            return;
+        };
+
+        texture_cache.lift(&src_texture);
+
+        // A depth/stencil source forces the destination to the exact same format
+        // (depth<->colour copies are not allowed).
+        let dst_format = if src_texture.format().is_depth_or_stencil() {
+            src_texture.info().format_info
+        } else {
+            dst_copy_texture.format.convert()
+        };
+
+        let prefer_scaling = src_texture.scale_mode() == crate::image::TextureScaleMode::Scaled;
+        let Some(dst_texture) = texture_cache.find_or_create_texture_for_copy(
+            memory,
+            &dst_copy_texture,
+            CopyTextureParams {
+                offset: 0,
+                format_info: dst_format,
+                depth_alias: false,
+                should_create: true,
+                prefer_scaling,
+                size_hint_width: dst_x2,
+            },
+        ) else {
+            return;
+        };
+
+        // NOTE: when either texture is multisampled, C# calls
+        // `srcTexture.PropagateScale(dstTexture)` to reconcile resolution scaling.
+        // Resolution upscaling is not yet implemented in this port (the `Texture`
+        // model has no scaled storage), so every texture's scale factor is 1.0
+        // and `PropagateScale` would be a no-op; the regions below use scale 1.0.
+        let scale = src_texture.scale_factor();
+        let dst_scale = dst_texture.scale_factor();
+
+        let src_info = src_texture.info();
+        let dst_info = dst_texture.info();
+
+        let src_region = Extents2D::new(
+            scaled(scale, src_x1, src_info.samples_in_x),
+            scaled(scale, src_y1, src_info.samples_in_y),
+            scaled(scale, src_x2, src_info.samples_in_x),
+            scaled(scale, src_y2, src_info.samples_in_y),
+        );
+        let dst_region = Extents2D::new(
+            scaled(dst_scale, dst_x1, dst_info.samples_in_x),
+            scaled(dst_scale, dst_y1, dst_info.samples_in_y),
+            scaled(dst_scale, dst_x2, dst_info.samples_in_x),
+            scaled(dst_scale, dst_y2, dst_info.samples_in_y),
+        );
+
+        let linear_filter = state.set_pixels_from_memory_sample_mode_filter()
+            == SetPixelsFromMemorySampleModeFilter::Bilinear;
+
+        // Issue the host region copy, passing both host textures by reference
+        // (avoids requiring `R::Texture: Clone`).
+        src_texture.with_host_texture(|src_host| {
+            if let Some(src_host) = src_host {
+                dst_texture.with_host_texture(|dst_host| {
+                    if let Some(dst_host) = dst_host {
+                        src_host.copy_to_region(dst_host, src_region, dst_region, linear_filter);
+                    }
+                });
+            }
+        });
+
+        dst_texture.signal_modified();
+    }
+
+    /// Performs a full data copy between two textures by reading and writing
+    /// guest memory directly (mirrors C# `TwodClass.UnscaledFullCopy`). The
+    /// textures must have a matching layout, size and bytes-per-pixel.
+    fn unscaled_full_copy(
+        &self,
+        memory: &MemoryManager,
+        src: &TwodTexture,
+        dst: &TwodTexture,
+        w: i32,
+        h: i32,
+        bpp: i32,
+    ) {
+        let src_linear = bool::from(src.linear_layout);
+        let gob_y = src.memory_layout.unpack_gob_blocks_in_y() as i32;
+        let gob_z = src.memory_layout.unpack_gob_blocks_in_z() as i32;
+
+        let src_calculator = OffsetCalculator::new(w, h, src.stride, src_linear, gob_y, gob_z, bpp);
+        let (_, src_size) = src_calculator.get_rectangle_range(0, 0, w, h);
+        let src_size = src_size as usize;
+
+        let src_gpu_va = src.address.pack();
+        let dst_gpu_va = dst.address.pack();
+
+        let src_span = memory.get_span(src_gpu_va, src_size, true);
+
+        let height = src.height;
+        let width = if src_linear {
+            src.stride / bpp
+        } else {
+            src.width
+        };
+
+        if w == width && h == height {
+            // Full copy: write the source span straight to the destination.
+            memory.write(dst_gpu_va, &src_span);
+            return;
+        }
+
+        // Partial copy: read-modify-write the destination region (the C#
+        // `GetWritableRegion`), copying only the covered bytes.
+        let mut dst_buf = memory.get_span(dst_gpu_va, src_size, true);
+
+        if src_linear {
+            let stride = src.stride as usize;
+            let line_size = (width * bpp) as usize;
+            let mut offset = 0usize;
+            for _ in 0..height {
+                let end = offset + line_size;
+                if end <= src_span.len() && end <= dst_buf.len() {
+                    dst_buf[offset..end].copy_from_slice(&src_span[offset..end]);
+                }
+                offset += stride;
+            }
+        } else {
+            // Block-linear: recreate the calculator with bpp 1 (byte addressing).
+            let stride = w * bpp;
+            let mut calc = OffsetCalculator::new(stride, h, 0, false, gob_y, gob_z, 1);
+            let stride_trunc = align_down_i32(stride, 16);
+
+            for y in 0..h {
+                calc.set_y(y);
+                let mut x = 0;
+                while x < stride_trunc {
+                    let byte_off = ((calc.get_offset(x) >> 4) * 16) as usize;
+                    if byte_off + 16 <= src_span.len() && byte_off + 16 <= dst_buf.len() {
+                        dst_buf[byte_off..byte_off + 16]
+                            .copy_from_slice(&src_span[byte_off..byte_off + 16]);
+                    }
+                    x += 16;
+                }
+                while x < stride {
+                    let byte_off = calc.get_offset(x) as usize;
+                    if byte_off < src_span.len() && byte_off < dst_buf.len() {
+                        dst_buf[byte_off] = src_span[byte_off];
+                    }
+                    x += 1;
+                }
+            }
+        }
+
+        memory.write(dst_gpu_va, &dst_buf);
+    }
+}
+
+/// Applies the host resolution scale to a region coordinate, dividing out the
+/// texture's per-axis multisample count first (mirrors the C# region math:
+/// `ceil(scale * (coord / samples))`).
+fn scaled(scale: f32, coord: i32, samples: i32) -> i32 {
+    let samples = samples.max(1);
+    (scale * (coord / samples) as f32).ceil() as i32
+}
+
+/// Determines if data is bit-compatible between the two copy textures: same
+/// bytes-per-pixel, height, depth, layout, and (per layout) stride or width.
+/// Mirrors C# `TwodClass.IsDataCompatible`.
+fn is_data_compatible(
+    lhs: &TwodTexture,
+    rhs: &TwodTexture,
+    lhs_format: FormatInfo,
+    rhs_format: FormatInfo,
+) -> bool {
+    if lhs_format.bytes_per_pixel != rhs_format.bytes_per_pixel
+        || lhs.height != rhs.height
+        || lhs.depth != rhs.depth
+        || bool::from(lhs.linear_layout) != bool::from(rhs.linear_layout)
+        || lhs.memory_layout.packed != rhs.memory_layout.packed
+    {
+        return false;
+    }
+
+    if bool::from(lhs.linear_layout) {
+        lhs.stride == rhs.stride
+    } else {
+        lhs.width == rhs.width
+    }
+}
+
+/// Determines if the region `[x1, y1] -> [x2, y2]` covers the full texture
+/// (accounting for width alignment). Mirrors C# `TwodClass.IsCopyRegionComplete`.
+fn is_copy_region_complete(
+    texture: &TwodTexture,
+    format_info: FormatInfo,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> bool {
+    if x1 != 0 || y1 != 0 || y2 != texture.height {
+        return false;
+    }
+
+    let bpp = i32::from(format_info.bytes_per_pixel);
+    let (width, width_alignment) = if bool::from(texture.linear_layout) {
+        (texture.stride / bpp, 1)
+    } else {
+        (texture.width, GOB_ALIGNMENT as i32 / bpp)
+    };
+
+    width == align_up_i32(x2, width_alignment)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ryujinx_common::configuration::DirtyHacks;
+
+    use super::{TwodClass, is_copy_region_complete, is_data_compatible};
+    use crate::engine::test_utils::MockRenderer;
+    use crate::engine::twod::TwodTexture;
+    use crate::engine::twod::twod_class_state::TwodClassState;
+    use crate::engine::types::{Boolean32, ColorFormat, GpuVa, MemoryLayout};
+    use crate::gpu_context::GpuContext;
+    use crate::graphics_config::GraphicsConfig;
+    use crate::image::texture_cache::TextureCache;
+    use crate::memory::MemoryManager;
+    use crate::memory::PteKind;
+    use crate::memory::physical_memory::tests::make_test_physical_memory;
+
+    fn off(field_offset: usize) -> i32 {
+        i32::try_from(field_offset).expect("register offset fits i32")
+    }
+
+    /// A 4x2 RGBA8 linear `TwodTexture` (stride 16, bpp 4) at `address`.
+    fn linear_rgba8(address: u64) -> TwodTexture {
+        TwodTexture {
+            format: ColorFormat::R8G8B8A8Unorm,
+            linear_layout: Boolean32::new(1),
+            memory_layout: MemoryLayout { packed: 0 },
+            depth: 1,
+            layer: 0,
+            stride: 16,
+            width: 4,
+            height: 2,
+            address: GpuVa {
+                high: (address >> 32) as u32,
+                low: address as u32,
+            },
+        }
+    }
+
+    #[test]
+    fn is_data_compatible_matches_layout_size_and_format() {
+        let a = linear_rgba8(0x1000);
+        let b = linear_rgba8(0x2000);
+        let fmt = a.format.convert();
+        assert!(is_data_compatible(&a, &b, fmt, fmt));
+
+        // Different stride -> incompatible (linear path compares stride).
+        let mut c = b;
+        c.stride = 32;
+        assert!(!is_data_compatible(&a, &c, fmt, fmt));
+    }
+
+    #[test]
+    fn is_copy_region_complete_requires_full_coverage() {
+        let t = linear_rgba8(0x1000);
+        let fmt = t.format.convert();
+        // Full region: x1=y1=0, y2=height, width(stride/bpp=4)==alignUp(x2=4,1).
+        assert!(is_copy_region_complete(&t, fmt, 0, 0, 4, 2));
+        // Partial height -> incomplete.
+        assert!(!is_copy_region_complete(&t, fmt, 0, 0, 4, 1));
+        // Non-zero origin -> incomplete.
+        assert!(!is_copy_region_complete(&t, fmt, 1, 0, 4, 2));
+    }
+
+    /// End-to-end: a `PixelsFromMemorySrcY0Int` write whose copy is data-
+    /// compatible and full-texture, with an empty texture cache, takes the
+    /// `UnscaledFullCopy` direct guest-memory path and copies the source bytes
+    /// to the destination address.
+    #[test]
+    fn pixels_from_memory_unscaled_full_copy_moves_guest_memory() {
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        let mut twod = TwodClass::new(Arc::clone(&ctx));
+
+        // Empty texture cache (the source lookup will miss -> direct copy).
+        let cache_phys = Arc::new(make_test_physical_memory(0x10000));
+        let mut texture_cache = TextureCache::new(Arc::clone(&ctx), cache_phys);
+
+        // Guest memory: map src VA 0x1000 -> PA 0x1000, dst VA 0x2000 -> PA 0x2000.
+        let phys = Arc::new(make_test_physical_memory(0x10000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(0x1000, 0x1000, 0x1000, PteKind::Pitch);
+        mm.map(0x2000, 0x2000, 0x1000, PteKind::Pitch);
+
+        // Fill the source (4x2 RGBA8 = 32 bytes) with a recognizable pattern.
+        let pattern: Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(1))
+            .collect();
+        mm.write(0x1000, &pattern);
+
+        // Program the 2D registers for a full, data-compatible 4x2 copy from
+        // GPU VA 0x1000 to GPU VA 0x2000 (linear RGBA8, du/dv = 1.0).
+        let regs: &[(usize, u32)] = &[
+            (
+                core::mem::offset_of!(TwodClassState, set_dst_format),
+                ColorFormat::R8G8B8A8Unorm as u32,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_dst_memory_layout),
+                1,
+            ),
+            (core::mem::offset_of!(TwodClassState, set_dst_depth), 1),
+            (core::mem::offset_of!(TwodClassState, set_dst_pitch), 16),
+            (core::mem::offset_of!(TwodClassState, set_dst_width), 4),
+            (core::mem::offset_of!(TwodClassState, set_dst_height), 2),
+            (
+                core::mem::offset_of!(TwodClassState, set_dst_offset_lower),
+                0x2000,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_src_format),
+                ColorFormat::R8G8B8A8Unorm as u32,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_src_memory_layout),
+                1,
+            ),
+            (core::mem::offset_of!(TwodClassState, set_src_depth), 1),
+            (core::mem::offset_of!(TwodClassState, set_src_pitch), 16),
+            (core::mem::offset_of!(TwodClassState, set_src_width), 4),
+            (core::mem::offset_of!(TwodClassState, set_src_height), 2),
+            (
+                core::mem::offset_of!(TwodClassState, set_src_offset_lower),
+                0x1000,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_du_dx_int),
+                1,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_dv_dy_int),
+                1,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_dst_width),
+                4,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_dst_height),
+                2,
+            ),
+        ];
+        for &(field_offset, value) in regs {
+            twod.write(off(field_offset), value as i32, &mm, &mut texture_cache);
+        }
+
+        // Before the trigger, the destination is untouched.
+        assert_eq!(mm.get_span(0x2000, 32, false), vec![0u8; 32]);
+
+        // The trigger register write runs the blit.
+        twod.write(
+            off(core::mem::offset_of!(
+                TwodClassState,
+                pixels_from_memory_src_y0_int
+            )),
+            0,
+            &mm,
+            &mut texture_cache,
+        );
+
+        assert_eq!(
+            mm.get_span(0x2000, 32, false),
+            pattern,
+            "the unscaled full copy moved the source bytes to the destination",
+        );
+    }
+}

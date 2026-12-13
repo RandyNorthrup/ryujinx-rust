@@ -1,0 +1,2545 @@
+//! SPIR-V instruction generation.
+//!
+//! Translates AST operations into SPIR-V instructions via the code gen context.
+//!
+//! Each instruction opcode maps to a handler function. Generic helpers
+//! (`gen_unary`, `gen_binary`, etc.) cover the common FP64/FP32/S32 dispatch
+//! pattern used by most arithmetic and comparison instructions.
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::cognitive_complexity,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::items_after_statements
+)]
+
+use spv_generator::{Module, Operand, Word, spirv};
+
+use crate::descriptors::SetBindingPair;
+use crate::ir::{Instruction, IoVariable, OperandType, StorageKind, TextureFlags};
+use crate::structured_ir::ast_node::{AstBlockType, AstNodeData, AstTextureOperationData, NodeId};
+use crate::structured_ir::definitions::IoDefinition;
+use crate::translation::aggregate_type::AggregateType;
+
+use super::context::CodeGenContext;
+use super::io_map;
+use super::operation_result::OperationResult;
+use super::types::SamplerDeclaration;
+
+// ---------------------------------------------------------------------------
+// Default memory semantics for barriers/atomics
+// ---------------------------------------------------------------------------
+
+const DEFAULT_MEMORY_SEMANTICS: u32 = spirv::MemorySemantics::IMAGE_MEMORY.bits()
+    | spirv::MemorySemantics::ATOMIC_COUNTER_MEMORY.bits()
+    | spirv::MemorySemantics::WORKGROUP_MEMORY.bits()
+    | spirv::MemorySemantics::UNIFORM_MEMORY.bits()
+    | spirv::MemorySemantics::ACQUIRE_RELEASE.bits();
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Generate the SPIR-V instruction(s) for an AST operation node.
+///
+/// # Panics
+///
+/// Panics on unhandled opcodes (indicates a missing instruction handler).
+pub fn generate(context: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
+    let data = context.arena.get(node).clone();
+    match &data {
+        AstNodeData::Operation {
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            force_precise,
+            index,
+        } => dispatch(
+            context,
+            *inst,
+            sources,
+            *sources_count,
+            *storage_kind,
+            *force_precise,
+            *index,
+            None,
+        ),
+        AstNodeData::TextureOperation {
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            force_precise,
+            index,
+            tex_data,
+        } => dispatch(
+            context,
+            *inst,
+            sources,
+            *sources_count,
+            *storage_kind,
+            *force_precise,
+            *index,
+            Some(tex_data),
+        ),
+        _ => OperationResult::INVALID,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function pointer type aliases
+// ---------------------------------------------------------------------------
+
+type UnaryFn = fn(&mut Module, Word, Word) -> Result<Word, spv_generator::dr::Error>;
+type BinaryFn = fn(&mut Module, Word, Word, Word) -> Result<Word, spv_generator::dr::Error>;
+type TernaryFn = fn(&mut Module, Word, Word, Word, Word) -> Result<Word, spv_generator::dr::Error>;
+type AtomicFn =
+    fn(&mut Module, Word, Word, Word, Word, Word) -> Result<Word, spv_generator::dr::Error>;
+
+// ---------------------------------------------------------------------------
+// Main dispatch table
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    sources_count: usize,
+    storage_kind: StorageKind,
+    force_precise: bool,
+    index: i32,
+    tex_data: Option<&AstTextureOperationData>,
+) -> OperationResult {
+    let op = inst.opcode();
+
+    if op == Instruction::ABSOLUTE.opcode() {
+        gen_unary(ctx, inst, sources, Module::glsl_f_abs, Module::glsl_s_abs)
+    } else if op == Instruction::ADD.opcode() {
+        gen_binary(
+            ctx,
+            inst,
+            sources,
+            force_precise,
+            Module::f_add,
+            Module::i_add,
+        )
+    } else if op == Instruction::ATOMIC_ADD.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_i_add,
+        )
+    } else if op == Instruction::ATOMIC_AND.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_and,
+        )
+    } else if op == Instruction::ATOMIC_COMPARE_AND_SWAP.opcode() {
+        gen_atomic_mem_cas(ctx, inst, sources, sources_count, storage_kind, index)
+    } else if op == Instruction::ATOMIC_MIN_S32.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_s_min,
+        )
+    } else if op == Instruction::ATOMIC_MIN_U32.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_u_min,
+        )
+    } else if op == Instruction::ATOMIC_MAX_S32.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_s_max,
+        )
+    } else if op == Instruction::ATOMIC_MAX_U32.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_u_max,
+        )
+    } else if op == Instruction::ATOMIC_OR.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_or,
+        )
+    } else if op == Instruction::ATOMIC_SWAP.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_exchange,
+        )
+    } else if op == Instruction::ATOMIC_XOR.opcode() {
+        gen_atomic_mem(
+            ctx,
+            inst,
+            sources,
+            sources_count,
+            storage_kind,
+            index,
+            Module::atomic_xor,
+        )
+    } else if op == Instruction::BALLOT.opcode() {
+        gen_ballot(ctx, sources, index)
+    } else if op == Instruction::BARRIER.opcode() {
+        gen_barrier(ctx)
+    } else if op == Instruction::BIT_COUNT.opcode() {
+        gen_unary_s32(ctx, sources, Module::bit_count)
+    } else if op == Instruction::BITFIELD_EXTRACT_S32.opcode() {
+        gen_bitfield_extract_s32(ctx, sources)
+    } else if op == Instruction::BITFIELD_EXTRACT_U32.opcode() {
+        gen_ternary_u32(ctx, sources, Module::bit_field_u_extract)
+    } else if op == Instruction::BITFIELD_INSERT.opcode() {
+        gen_bitfield_insert(ctx, sources)
+    } else if op == Instruction::BITFIELD_REVERSE.opcode() {
+        gen_unary_s32(ctx, sources, Module::bit_reverse)
+    } else if op == Instruction::BITWISE_AND.opcode() {
+        gen_binary_s32(ctx, sources, Module::bitwise_and)
+    } else if op == Instruction::BITWISE_EXCLUSIVE_OR.opcode() {
+        gen_binary_s32(ctx, sources, Module::bitwise_xor)
+    } else if op == Instruction::BITWISE_NOT.opcode() {
+        gen_unary_s32(ctx, sources, Module::not)
+    } else if op == Instruction::BITWISE_OR.opcode() {
+        gen_binary_s32(ctx, sources, Module::bitwise_or)
+    } else if op == Instruction::CALL.opcode() {
+        gen_call(ctx, sources, sources_count)
+    } else if op == Instruction::CEILING.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_ceil)
+    } else if op == Instruction::CLAMP.opcode() {
+        gen_ternary(
+            ctx,
+            inst,
+            sources,
+            force_precise,
+            Module::glsl_f_clamp,
+            Module::glsl_s_clamp,
+        )
+    } else if op == Instruction::CLAMP_U32.opcode() {
+        gen_ternary_u32(ctx, sources, Module::glsl_u_clamp)
+    } else if op == Instruction::COMMENT.opcode() {
+        OperationResult::INVALID
+    } else if op == Instruction::COMPARE_EQUAL.opcode() {
+        gen_compare(ctx, inst, sources, Module::f_ord_equal, Module::i_equal)
+    } else if op == Instruction::COMPARE_GREATER.opcode() {
+        gen_compare(
+            ctx,
+            inst,
+            sources,
+            Module::f_ord_greater_than,
+            Module::s_greater_than,
+        )
+    } else if op == Instruction::COMPARE_GREATER_OR_EQUAL.opcode() {
+        gen_compare(
+            ctx,
+            inst,
+            sources,
+            Module::f_ord_greater_than_equal,
+            Module::s_greater_than_equal,
+        )
+    } else if op == Instruction::COMPARE_GREATER_OR_EQUAL_U32.opcode() {
+        gen_compare_u32(ctx, sources, Module::u_greater_than_equal)
+    } else if op == Instruction::COMPARE_GREATER_U32.opcode() {
+        gen_compare_u32(ctx, sources, Module::u_greater_than)
+    } else if op == Instruction::COMPARE_LESS.opcode() {
+        gen_compare(
+            ctx,
+            inst,
+            sources,
+            Module::f_ord_less_than,
+            Module::s_less_than,
+        )
+    } else if op == Instruction::COMPARE_LESS_OR_EQUAL.opcode() {
+        gen_compare(
+            ctx,
+            inst,
+            sources,
+            Module::f_ord_less_than_equal,
+            Module::s_less_than_equal,
+        )
+    } else if op == Instruction::COMPARE_LESS_OR_EQUAL_U32.opcode() {
+        gen_compare_u32(ctx, sources, Module::u_less_than_equal)
+    } else if op == Instruction::COMPARE_LESS_U32.opcode() {
+        gen_compare_u32(ctx, sources, Module::u_less_than)
+    } else if op == Instruction::COMPARE_NOT_EQUAL.opcode() {
+        gen_compare(
+            ctx,
+            inst,
+            sources,
+            Module::f_ord_not_equal,
+            Module::i_not_equal,
+        )
+    } else if op == Instruction::CONDITIONAL_SELECT.opcode() {
+        gen_conditional_select(ctx, inst, sources)
+    } else if op == Instruction::CONVERT_FP32_TO_FP64.opcode() {
+        let s = ctx.get_fp32(sources[0]);
+        let rt = ctx.type_fp64();
+        OperationResult::new(
+            AggregateType::FP64,
+            ctx.module.f_convert(rt, s).expect("f_convert"),
+        )
+    } else if op == Instruction::CONVERT_FP32_TO_S32.opcode() {
+        let s = ctx.get_fp32(sources[0]);
+        let rt = ctx.type_s32();
+        OperationResult::new(
+            AggregateType::S32,
+            ctx.module.convert_f_to_s(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::CONVERT_FP32_TO_U32.opcode() {
+        let s = ctx.get_fp32(sources[0]);
+        let rt = ctx.type_u32();
+        OperationResult::new(
+            AggregateType::U32,
+            ctx.module.convert_f_to_u(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::CONVERT_FP64_TO_FP32.opcode() {
+        let s = ctx.get_fp64(sources[0]);
+        let rt = ctx.type_fp32();
+        OperationResult::new(
+            AggregateType::FP32,
+            ctx.module.f_convert(rt, s).expect("f_convert"),
+        )
+    } else if op == Instruction::CONVERT_FP64_TO_S32.opcode() {
+        let s = ctx.get_fp64(sources[0]);
+        let rt = ctx.type_s32();
+        OperationResult::new(
+            AggregateType::S32,
+            ctx.module.convert_f_to_s(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::CONVERT_FP64_TO_U32.opcode() {
+        let s = ctx.get_fp64(sources[0]);
+        let rt = ctx.type_u32();
+        OperationResult::new(
+            AggregateType::U32,
+            ctx.module.convert_f_to_u(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::CONVERT_S32_TO_FP32.opcode() {
+        let s = ctx.get_s32(sources[0]);
+        let rt = ctx.type_fp32();
+        OperationResult::new(
+            AggregateType::FP32,
+            ctx.module.convert_s_to_f(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::CONVERT_S32_TO_FP64.opcode() {
+        let s = ctx.get_s32(sources[0]);
+        let rt = ctx.type_fp64();
+        OperationResult::new(
+            AggregateType::FP64,
+            ctx.module.convert_s_to_f(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::CONVERT_U32_TO_FP32.opcode() {
+        let s = ctx.get_u32(sources[0]);
+        let rt = ctx.type_fp32();
+        OperationResult::new(
+            AggregateType::FP32,
+            ctx.module.convert_u_to_f(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::CONVERT_U32_TO_FP64.opcode() {
+        let s = ctx.get_u32(sources[0]);
+        let rt = ctx.type_fp64();
+        OperationResult::new(
+            AggregateType::FP64,
+            ctx.module.convert_u_to_f(rt, s).expect("convert"),
+        )
+    } else if op == Instruction::COSINE.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_cos)
+    } else if op == Instruction::DDX.opcode() {
+        gen_unary_fp32(ctx, sources, Module::d_pdx)
+    } else if op == Instruction::DDY.opcode() {
+        gen_unary_fp32(ctx, sources, Module::d_pdy)
+    } else if op == Instruction::DISCARD.opcode() {
+        ctx.module.kill().expect("kill");
+        OperationResult::INVALID
+    } else if op == Instruction::DIVIDE.opcode() {
+        gen_binary(
+            ctx,
+            inst,
+            sources,
+            force_precise,
+            Module::f_div,
+            Module::s_div,
+        )
+    } else if op == Instruction::EMIT_VERTEX.opcode() {
+        ctx.module.emit_vertex().expect("emit_vertex");
+        OperationResult::INVALID
+    } else if op == Instruction::END_PRIMITIVE.opcode() {
+        ctx.module.end_primitive().expect("end_primitive");
+        OperationResult::INVALID
+    } else if op == Instruction::EXPONENT_B2.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_exp2)
+    } else if op == Instruction::FSI_BEGIN.opcode() {
+        if ctx.host_capabilities.supports_fragment_shader_interlock {
+            ctx.module
+                .begin_invocation_interlock_ext()
+                .expect("fsi_begin");
+        }
+        OperationResult::INVALID
+    } else if op == Instruction::FSI_END.opcode() {
+        if ctx.host_capabilities.supports_fragment_shader_interlock {
+            ctx.module.end_invocation_interlock_ext().expect("fsi_end");
+        }
+        OperationResult::INVALID
+    } else if op == Instruction::FIND_LSB.opcode() {
+        let s = ctx.get_u32(sources[0]);
+        let rt = ctx.type_u32();
+        OperationResult::new(
+            AggregateType::U32,
+            ctx.module.glsl_find_i_lsb(rt, s).expect("lsb"),
+        )
+    } else if op == Instruction::FIND_MSB_S32.opcode() {
+        let s = ctx.get_s32(sources[0]);
+        let rt = ctx.type_u32();
+        OperationResult::new(
+            AggregateType::U32,
+            ctx.module.glsl_find_s_msb(rt, s).expect("msb"),
+        )
+    } else if op == Instruction::FIND_MSB_U32.opcode() {
+        let s = ctx.get_u32(sources[0]);
+        let rt = ctx.type_u32();
+        OperationResult::new(
+            AggregateType::U32,
+            ctx.module.glsl_find_u_msb(rt, s).expect("msb"),
+        )
+    } else if op == Instruction::FLOOR.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_floor)
+    } else if op == Instruction::FUSED_MULTIPLY_ADD.opcode() {
+        gen_ternary_fp(ctx, inst, sources, force_precise, Module::glsl_fma)
+    } else if op == Instruction::GROUP_MEMORY_BARRIER.opcode() {
+        let u32_ty = ctx.type_u32();
+        let scope = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+        let sem = ctx.module.constant_bit32(u32_ty, DEFAULT_MEMORY_SEMANTICS);
+        ctx.module
+            .memory_barrier(scope, sem)
+            .expect("memory_barrier");
+        OperationResult::INVALID
+    } else if op == Instruction::IMAGE_ATOMIC.opcode() {
+        gen_image_atomic(ctx, sources, sources_count, tex_data.expect("tex_data"))
+    } else if op == Instruction::IMAGE_LOAD.opcode() {
+        gen_image_load(ctx, sources, index, tex_data.expect("tex_data"))
+    } else if op == Instruction::IMAGE_STORE.opcode() {
+        gen_image_store(ctx, sources, sources_count, tex_data.expect("tex_data"))
+    } else if op == Instruction::IS_NAN.opcode() {
+        gen_is_nan(ctx, inst, sources)
+    } else if op == Instruction::LOAD.opcode() {
+        gen_load_or_store(ctx, inst, sources, sources_count, storage_kind, false)
+    } else if op == Instruction::LOD.opcode() {
+        gen_lod(ctx, sources, index, tex_data.expect("tex_data"))
+    } else if op == Instruction::LOGARITHM_B2.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_log2)
+    } else if op == Instruction::LOGICAL_AND.opcode() {
+        gen_binary_bool(ctx, sources, Module::logical_and)
+    } else if op == Instruction::LOGICAL_EXCLUSIVE_OR.opcode() {
+        gen_binary_bool(ctx, sources, Module::logical_not_equal)
+    } else if op == Instruction::LOGICAL_NOT.opcode() {
+        gen_unary_bool(ctx, sources, Module::logical_not)
+    } else if op == Instruction::LOGICAL_OR.opcode() {
+        gen_binary_bool(ctx, sources, Module::logical_or)
+    } else if op == Instruction::LOOP_BREAK.opcode() {
+        gen_loop_break(ctx)
+    } else if op == Instruction::LOOP_CONTINUE.opcode() {
+        gen_loop_continue(ctx)
+    } else if op == Instruction::MAXIMUM.opcode() {
+        gen_binary(
+            ctx,
+            inst,
+            sources,
+            force_precise,
+            Module::glsl_f_max,
+            Module::glsl_s_max,
+        )
+    } else if op == Instruction::MAXIMUM_U32.opcode() {
+        gen_binary_u32(ctx, sources, Module::glsl_u_max)
+    } else if op == Instruction::MEMORY_BARRIER.opcode() {
+        let u32_ty = ctx.type_u32();
+        let scope = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+        let sem = ctx.module.constant_bit32(u32_ty, DEFAULT_MEMORY_SEMANTICS);
+        ctx.module
+            .memory_barrier(scope, sem)
+            .expect("memory_barrier");
+        OperationResult::INVALID
+    } else if op == Instruction::MINIMUM.opcode() {
+        gen_binary(
+            ctx,
+            inst,
+            sources,
+            force_precise,
+            Module::glsl_f_min,
+            Module::glsl_s_min,
+        )
+    } else if op == Instruction::MINIMUM_U32.opcode() {
+        gen_binary_u32(ctx, sources, Module::glsl_u_min)
+    } else if op == Instruction::MODULO.opcode() {
+        gen_binary_fp(ctx, inst, sources, force_precise, Module::f_mod)
+    } else if op == Instruction::MULTIPLY.opcode() {
+        gen_binary(
+            ctx,
+            inst,
+            sources,
+            force_precise,
+            Module::f_mul,
+            Module::i_mul,
+        )
+    } else if op == Instruction::MULTIPLY_HIGH_S32.opcode() {
+        gen_multiply_high_s32(ctx, sources)
+    } else if op == Instruction::MULTIPLY_HIGH_U32.opcode() {
+        gen_multiply_high_u32(ctx, sources)
+    } else if op == Instruction::NEGATE.opcode() {
+        gen_unary(ctx, inst, sources, Module::f_negate, Module::s_negate)
+    } else if op == Instruction::PACK_DOUBLE_2X32.opcode() {
+        gen_pack_double2x32(ctx, sources)
+    } else if op == Instruction::PACK_HALF_2X16.opcode() {
+        gen_pack_half2x16(ctx, sources)
+    } else if op == Instruction::RECIPROCAL_SQUARE_ROOT.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_inverse_sqrt)
+    } else if op == Instruction::RETURN.opcode() {
+        gen_return(ctx, sources, sources_count)
+    } else if op == Instruction::ROUND.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_round_even)
+    } else if op == Instruction::SHIFT_LEFT.opcode() {
+        gen_binary_s32(ctx, sources, Module::shift_left_logical)
+    } else if op == Instruction::SHIFT_RIGHT_S32.opcode() {
+        gen_binary_s32(ctx, sources, Module::shift_right_arithmetic)
+    } else if op == Instruction::SHIFT_RIGHT_U32.opcode() {
+        gen_binary_s32(ctx, sources, Module::shift_right_logical)
+    } else if op == Instruction::SHUFFLE.opcode() {
+        gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle)
+    } else if op == Instruction::SHUFFLE_DOWN.opcode() {
+        gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle_down)
+    } else if op == Instruction::SHUFFLE_UP.opcode() {
+        gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle_up)
+    } else if op == Instruction::SHUFFLE_XOR.opcode() {
+        gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle_xor)
+    } else if op == Instruction::SINE.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_sin)
+    } else if op == Instruction::SQUARE_ROOT.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_sqrt)
+    } else if op == Instruction::STORE.opcode() {
+        gen_load_or_store(ctx, inst, sources, sources_count, storage_kind, true)
+    } else if op == Instruction::SUBTRACT.opcode() {
+        gen_binary(
+            ctx,
+            inst,
+            sources,
+            force_precise,
+            Module::f_sub,
+            Module::i_sub,
+        )
+    } else if op == Instruction::SWIZZLE_ADD.opcode() {
+        gen_swizzle_add(ctx, sources)
+    } else if op == Instruction::TEXTURE_SAMPLE.opcode() {
+        gen_texture_sample(
+            ctx,
+            sources,
+            sources_count,
+            index,
+            tex_data.expect("tex_data"),
+        )
+    } else if op == Instruction::TEXTURE_QUERY_SAMPLES.opcode() {
+        gen_texture_query_samples(ctx, sources, tex_data.expect("tex_data"))
+    } else if op == Instruction::TEXTURE_QUERY_SIZE.opcode() {
+        gen_texture_query_size(
+            ctx,
+            sources,
+            sources_count,
+            index,
+            tex_data.expect("tex_data"),
+        )
+    } else if op == Instruction::TRUNCATE.opcode() {
+        gen_unary_fp(ctx, inst, sources, Module::glsl_trunc)
+    } else if op == Instruction::UNPACK_DOUBLE_2X32.opcode() {
+        gen_unpack_double2x32(ctx, sources, index)
+    } else if op == Instruction::UNPACK_HALF_2X16.opcode() {
+        gen_unpack_half2x16(ctx, sources, index)
+    } else if op == Instruction::VECTOR_EXTRACT.opcode() {
+        gen_vector_extract(ctx, sources)
+    } else if op == Instruction::VOTE_ALL.opcode() {
+        gen_vote(ctx, sources, Module::group_non_uniform_all)
+    } else if op == Instruction::VOTE_ALL_EQUAL.opcode() {
+        gen_vote(ctx, sources, Module::group_non_uniform_all_equal)
+    } else if op == Instruction::VOTE_ANY.opcode() {
+        gen_vote(ctx, sources, Module::group_non_uniform_any)
+    } else {
+        panic!("unhandled SPIR-V opcode: {op}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic helpers: unary / binary / ternary with FP64/FP32/S32 dispatch
+// ---------------------------------------------------------------------------
+
+fn gen_unary(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    emit_f: UnaryFn,
+    emit_i: UnaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let s = ctx.get_fp64(sources[0]);
+        let rt = ctx.type_fp64();
+        OperationResult::new(
+            AggregateType::FP64,
+            emit_f(&mut ctx.module, rt, s).expect("unary"),
+        )
+    } else if inst.contains(Instruction::FP32) {
+        let s = ctx.get_fp32(sources[0]);
+        let rt = ctx.type_fp32();
+        OperationResult::new(
+            AggregateType::FP32,
+            emit_f(&mut ctx.module, rt, s).expect("unary"),
+        )
+    } else {
+        let s = ctx.get_s32(sources[0]);
+        let rt = ctx.type_s32();
+        OperationResult::new(
+            AggregateType::S32,
+            emit_i(&mut ctx.module, rt, s).expect("unary"),
+        )
+    }
+}
+
+fn gen_unary_fp(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    emit: UnaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let s = ctx.get_fp64(sources[0]);
+        let rt = ctx.type_fp64();
+        OperationResult::new(
+            AggregateType::FP64,
+            emit(&mut ctx.module, rt, s).expect("unary_fp"),
+        )
+    } else {
+        let s = ctx.get_fp32(sources[0]);
+        let rt = ctx.type_fp32();
+        OperationResult::new(
+            AggregateType::FP32,
+            emit(&mut ctx.module, rt, s).expect("unary_fp"),
+        )
+    }
+}
+
+fn gen_unary_fp32(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: UnaryFn,
+) -> OperationResult {
+    let s = ctx.get_fp32(sources[0]);
+    let rt = ctx.type_fp32();
+    OperationResult::new(
+        AggregateType::FP32,
+        emit(&mut ctx.module, rt, s).expect("unary_fp32"),
+    )
+}
+
+fn gen_unary_s32(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: UnaryFn,
+) -> OperationResult {
+    let s = ctx.get_s32(sources[0]);
+    let rt = ctx.type_s32();
+    OperationResult::new(
+        AggregateType::S32,
+        emit(&mut ctx.module, rt, s).expect("unary_s32"),
+    )
+}
+
+fn gen_unary_bool(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: UnaryFn,
+) -> OperationResult {
+    let s = ctx.get(AggregateType::BOOL, sources[0]);
+    let rt = ctx.module.type_bool();
+    OperationResult::new(
+        AggregateType::BOOL,
+        emit(&mut ctx.module, rt, s).expect("unary_bool"),
+    )
+}
+
+fn gen_binary(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    force_precise: bool,
+    emit_f: BinaryFn,
+    emit_i: BinaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let b = ctx.get_fp64(sources[1]);
+        let rt = ctx.type_fp64();
+        let r = emit_f(&mut ctx.module, rt, a, b).expect("binary");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP64, r)
+    } else if inst.contains(Instruction::FP32) {
+        let a = ctx.get_fp32(sources[0]);
+        let b = ctx.get_fp32(sources[1]);
+        let rt = ctx.type_fp32();
+        let r = emit_f(&mut ctx.module, rt, a, b).expect("binary");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP32, r)
+    } else {
+        let a = ctx.get_s32(sources[0]);
+        let b = ctx.get_s32(sources[1]);
+        let rt = ctx.type_s32();
+        OperationResult::new(
+            AggregateType::S32,
+            emit_i(&mut ctx.module, rt, a, b).expect("binary"),
+        )
+    }
+}
+
+fn gen_binary_fp(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    force_precise: bool,
+    emit_f: BinaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let b = ctx.get_fp64(sources[1]);
+        let rt = ctx.type_fp64();
+        let r = emit_f(&mut ctx.module, rt, a, b).expect("binary_fp");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP64, r)
+    } else {
+        let a = ctx.get_fp32(sources[0]);
+        let b = ctx.get_fp32(sources[1]);
+        let rt = ctx.type_fp32();
+        let r = emit_f(&mut ctx.module, rt, a, b).expect("binary_fp");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP32, r)
+    }
+}
+
+fn gen_binary_s32(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: BinaryFn,
+) -> OperationResult {
+    let a = ctx.get_s32(sources[0]);
+    let b = ctx.get_s32(sources[1]);
+    let rt = ctx.type_s32();
+    OperationResult::new(
+        AggregateType::S32,
+        emit(&mut ctx.module, rt, a, b).expect("binary_s32"),
+    )
+}
+
+fn gen_binary_u32(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: BinaryFn,
+) -> OperationResult {
+    let a = ctx.get_u32(sources[0]);
+    let b = ctx.get_u32(sources[1]);
+    let rt = ctx.type_u32();
+    OperationResult::new(
+        AggregateType::U32,
+        emit(&mut ctx.module, rt, a, b).expect("binary_u32"),
+    )
+}
+
+fn gen_binary_bool(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: BinaryFn,
+) -> OperationResult {
+    let a = ctx.get(AggregateType::BOOL, sources[0]);
+    let b = ctx.get(AggregateType::BOOL, sources[1]);
+    let rt = ctx.module.type_bool();
+    OperationResult::new(
+        AggregateType::BOOL,
+        emit(&mut ctx.module, rt, a, b).expect("binary_bool"),
+    )
+}
+
+fn gen_ternary(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    force_precise: bool,
+    emit_f: TernaryFn,
+    emit_i: TernaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let b = ctx.get_fp64(sources[1]);
+        let c = ctx.get_fp64(sources[2]);
+        let rt = ctx.type_fp64();
+        let r = emit_f(&mut ctx.module, rt, a, b, c).expect("ternary");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP64, r)
+    } else if inst.contains(Instruction::FP32) {
+        let a = ctx.get_fp32(sources[0]);
+        let b = ctx.get_fp32(sources[1]);
+        let c = ctx.get_fp32(sources[2]);
+        let rt = ctx.type_fp32();
+        let r = emit_f(&mut ctx.module, rt, a, b, c).expect("ternary");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP32, r)
+    } else {
+        let a = ctx.get_s32(sources[0]);
+        let b = ctx.get_s32(sources[1]);
+        let c = ctx.get_s32(sources[2]);
+        let rt = ctx.type_s32();
+        OperationResult::new(
+            AggregateType::S32,
+            emit_i(&mut ctx.module, rt, a, b, c).expect("ternary"),
+        )
+    }
+}
+
+fn gen_ternary_fp(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    force_precise: bool,
+    emit_f: TernaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let b = ctx.get_fp64(sources[1]);
+        let c = ctx.get_fp64(sources[2]);
+        let rt = ctx.type_fp64();
+        let r = emit_f(&mut ctx.module, rt, a, b, c).expect("ternary_fp");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP64, r)
+    } else {
+        let a = ctx.get_fp32(sources[0]);
+        let b = ctx.get_fp32(sources[1]);
+        let c = ctx.get_fp32(sources[2]);
+        let rt = ctx.type_fp32();
+        let r = emit_f(&mut ctx.module, rt, a, b, c).expect("ternary_fp");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP32, r)
+    }
+}
+
+fn gen_ternary_u32(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: TernaryFn,
+) -> OperationResult {
+    let a = ctx.get_u32(sources[0]);
+    let b = ctx.get_u32(sources[1]);
+    let c = ctx.get_u32(sources[2]);
+    let rt = ctx.type_u32();
+    OperationResult::new(
+        AggregateType::U32,
+        emit(&mut ctx.module, rt, a, b, c).expect("ternary_u32"),
+    )
+}
+
+fn gen_compare(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    emit_f: BinaryFn,
+    emit_i: BinaryFn,
+) -> OperationResult {
+    let bool_ty = ctx.module.type_bool();
+    let r = if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let b = ctx.get_fp64(sources[1]);
+        emit_f(&mut ctx.module, bool_ty, a, b).expect("compare")
+    } else if inst.contains(Instruction::FP32) {
+        let a = ctx.get_fp32(sources[0]);
+        let b = ctx.get_fp32(sources[1]);
+        emit_f(&mut ctx.module, bool_ty, a, b).expect("compare")
+    } else {
+        let a = ctx.get_s32(sources[0]);
+        let b = ctx.get_s32(sources[1]);
+        emit_i(&mut ctx.module, bool_ty, a, b).expect("compare")
+    };
+    OperationResult::new(AggregateType::BOOL, r)
+}
+
+fn gen_compare_u32(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: BinaryFn,
+) -> OperationResult {
+    let bool_ty = ctx.module.type_bool();
+    let a = ctx.get_u32(sources[0]);
+    let b = ctx.get_u32(sources[1]);
+    OperationResult::new(
+        AggregateType::BOOL,
+        emit(&mut ctx.module, bool_ty, a, b).expect("cmp_u32"),
+    )
+}
+
+fn maybe_no_contraction(ctx: &mut CodeGenContext<'_>, result: Word, force_precise: bool) {
+    if !ctx.host_capabilities.reduced_precision || force_precise {
+        ctx.module
+            .decorate(result, spirv::Decoration::NoContraction, [] as [Operand; 0]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Specific instruction handlers
+// ---------------------------------------------------------------------------
+
+fn gen_ballot(ctx: &mut CodeGenContext<'_>, sources: &[NodeId], index: i32) -> OperationResult {
+    let u32_ty = ctx.type_u32();
+    let uvec4_ty = ctx.module.type_vector(u32_ty, 4);
+    let execution = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
+    let pred = ctx.get(AggregateType::BOOL, sources[0]);
+    let mask_vec = ctx
+        .module
+        .group_non_uniform_ballot(uvec4_ty, execution, pred)
+        .expect("ballot");
+    let result = ctx
+        .module
+        .composite_extract(u32_ty, mask_vec, [index as u32])
+        .expect("extract");
+    OperationResult::new(AggregateType::U32, result)
+}
+
+fn gen_barrier(ctx: &mut CodeGenContext<'_>) -> OperationResult {
+    if !ctx.host_capabilities.supports_shader_barrier_divergence {
+        if let Some(block) = ctx.current_block {
+            let block_type = ctx.arena.block_type(block);
+            if block_type != AstBlockType::Main || ctx.may_have_returned || !ctx.is_main_function {
+                return OperationResult::INVALID;
+            }
+        }
+    }
+
+    let u32_ty = ctx.type_u32();
+    let wg = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+    let sem = ctx.module.constant_bit32(
+        u32_ty,
+        (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE).bits(),
+    );
+    ctx.module
+        .control_barrier(wg, wg, sem)
+        .expect("control_barrier");
+    OperationResult::INVALID
+}
+
+fn gen_bitfield_extract_s32(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let base = ctx.get_s32(sources[0]);
+    let offset = ctx.get_u32(sources[1]);
+    let count = ctx.get_u32(sources[2]);
+    let rt = ctx.type_s32();
+    OperationResult::new(
+        AggregateType::S32,
+        ctx.module
+            .bit_field_s_extract(rt, base, offset, count)
+            .expect("bfe_s32"),
+    )
+}
+
+fn gen_bitfield_insert(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let base = ctx.get_u32(sources[0]);
+    let insert = ctx.get_u32(sources[1]);
+    let offset = ctx.get_u32(sources[2]);
+    let count = ctx.get_u32(sources[3]);
+    let rt = ctx.type_u32();
+    OperationResult::new(
+        AggregateType::U32,
+        ctx.module
+            .bit_field_insert(rt, base, insert, offset, count)
+            .expect("bfi"),
+    )
+}
+
+fn gen_call(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    sources_count: usize,
+) -> OperationResult {
+    let func_id_data = ctx.arena.operand(sources[0]);
+    let func_index = func_id_data.value as usize;
+    let (function, spv_func) = ctx.get_function(func_index).clone();
+
+    // Every call argument is a local operand: the structured-program builder
+    // copies in-arguments to temps and out-arguments are locals by
+    // construction (the C# code casts to `AstOperand` unconditionally).
+    let mut args: Vec<Word> = Vec::with_capacity(sources_count - 1);
+    for source in &sources[1..sources_count] {
+        args.push(ctx.get_local_pointer(*source));
+    }
+
+    let ret_type = function.return_type;
+    let rt = ctx.get_type(ret_type, 1);
+    let result = ctx
+        .module
+        .function_call(rt, spv_func, &args)
+        .expect("function_call");
+    OperationResult::new(ret_type, result)
+}
+
+fn gen_conditional_select(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+) -> OperationResult {
+    let cond = ctx.get(AggregateType::BOOL, sources[0]);
+    if inst.contains(Instruction::FP64) {
+        let t = ctx.get_fp64(sources[1]);
+        let f = ctx.get_fp64(sources[2]);
+        let rt = ctx.type_fp64();
+        OperationResult::new(
+            AggregateType::FP64,
+            ctx.module.select(rt, cond, t, f).expect("sel"),
+        )
+    } else if inst.contains(Instruction::FP32) {
+        let t = ctx.get_fp32(sources[1]);
+        let f = ctx.get_fp32(sources[2]);
+        let rt = ctx.type_fp32();
+        OperationResult::new(
+            AggregateType::FP32,
+            ctx.module.select(rt, cond, t, f).expect("sel"),
+        )
+    } else {
+        let t = ctx.get_s32(sources[1]);
+        let f = ctx.get_s32(sources[2]);
+        let rt = ctx.type_s32();
+        OperationResult::new(
+            AggregateType::S32,
+            ctx.module.select(rt, cond, t, f).expect("sel"),
+        )
+    }
+}
+
+fn gen_is_nan(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+) -> OperationResult {
+    let bool_ty = ctx.module.type_bool();
+    let r = if inst.contains(Instruction::FP64) {
+        let s = ctx.get_fp64(sources[0]);
+        ctx.module.is_nan(bool_ty, s).expect("is_nan")
+    } else {
+        let s = ctx.get_fp32(sources[0]);
+        ctx.module.is_nan(bool_ty, s).expect("is_nan")
+    };
+    OperationResult::new(AggregateType::BOOL, r)
+}
+
+fn gen_loop_break(ctx: &mut CodeGenContext<'_>) -> OperationResult {
+    let mut block = ctx.current_block.expect("current_block");
+    loop {
+        if ctx.arena.block_type(block) == AstBlockType::DoWhile {
+            break;
+        }
+        block = ctx.arena.parent(block).expect("parent");
+    }
+    let parent = ctx.arena.parent(block).expect("parent");
+    let label = ctx.get_next_label(parent);
+    ctx.module.branch(label).expect("branch");
+    OperationResult::INVALID
+}
+
+fn gen_loop_continue(ctx: &mut CodeGenContext<'_>) -> OperationResult {
+    let mut block = ctx.current_block.expect("current_block");
+    loop {
+        if ctx.arena.block_type(block) == AstBlockType::DoWhile {
+            break;
+        }
+        block = ctx.arena.parent(block).expect("parent");
+    }
+    let (_, continue_target) = ctx.loop_targets[&block];
+    ctx.module.branch(continue_target).expect("branch");
+    OperationResult::INVALID
+}
+
+fn gen_multiply_high_s32(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let a = ctx.get_s32(sources[0]);
+    let b = ctx.get_s32(sources[1]);
+    let s32_ty = ctx.type_s32();
+    let struct_ty = ctx.module.type_struct([s32_ty, s32_ty]);
+    let r = ctx
+        .module
+        .s_mul_extended(struct_ty, a, b)
+        .expect("s_mul_extended");
+    let high = ctx
+        .module
+        .composite_extract(s32_ty, r, [1_u32])
+        .expect("extract");
+    OperationResult::new(AggregateType::S32, high)
+}
+
+fn gen_multiply_high_u32(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let a = ctx.get_u32(sources[0]);
+    let b = ctx.get_u32(sources[1]);
+    let u32_ty = ctx.type_u32();
+    let struct_ty = ctx.module.type_struct([u32_ty, u32_ty]);
+    let r = ctx
+        .module
+        .u_mul_extended(struct_ty, a, b)
+        .expect("u_mul_extended");
+    let high = ctx
+        .module
+        .composite_extract(u32_ty, r, [1_u32])
+        .expect("extract");
+    OperationResult::new(AggregateType::U32, high)
+}
+
+fn gen_pack_double2x32(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let v0 = ctx.get_u32(sources[0]);
+    let v1 = ctx.get_u32(sources[1]);
+    let u32_ty = ctx.type_u32();
+    let vec2_ty = ctx.module.type_vector(u32_ty, 2);
+    let vector = ctx
+        .module
+        .composite_construct(vec2_ty, [v0, v1])
+        .expect("cc");
+    let fp64_ty = ctx.type_fp64();
+    OperationResult::new(
+        AggregateType::FP64,
+        ctx.module
+            .glsl_pack_double2x32(fp64_ty, vector)
+            .expect("pack_double2x32"),
+    )
+}
+
+fn gen_pack_half2x16(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let v0 = ctx.get_fp32(sources[0]);
+    let v1 = ctx.get_fp32(sources[1]);
+    let fp32_ty = ctx.type_fp32();
+    let vec2_ty = ctx.module.type_vector(fp32_ty, 2);
+    let vector = ctx
+        .module
+        .composite_construct(vec2_ty, [v0, v1])
+        .expect("cc");
+    let u32_ty = ctx.type_u32();
+    OperationResult::new(
+        AggregateType::U32,
+        ctx.module
+            .glsl_pack_half2x16(u32_ty, vector)
+            .expect("pack_half2x16"),
+    )
+}
+
+fn gen_return(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    sources_count: usize,
+) -> OperationResult {
+    ctx.may_have_returned = true;
+    if sources_count != 0 {
+        let ret_type = ctx
+            .current_function
+            .as_ref()
+            .expect("current function")
+            .return_type;
+        let val = ctx.get(ret_type, sources[0]);
+        ctx.module.ret_value(val).expect("ret_value");
+    } else {
+        ctx.module.ret().expect("ret");
+    }
+    OperationResult::INVALID
+}
+
+fn gen_shuffle(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: fn(&mut Module, Word, Word, Word, Word) -> Result<Word, spv_generator::dr::Error>,
+) -> OperationResult {
+    let value = ctx.get_fp32(sources[0]);
+    let index = ctx.get_u32(sources[1]);
+    let fp32_ty = ctx.type_fp32();
+    let u32_ty = ctx.type_u32();
+    let execution = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
+    let r = emit(&mut ctx.module, fp32_ty, execution, value, index).expect("shuffle");
+    OperationResult::new(AggregateType::FP32, r)
+}
+
+fn gen_swizzle_add(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let x = ctx.get(AggregateType::FP32, sources[0]);
+    let y = ctx.get(AggregateType::FP32, sources[1]);
+    let mask = ctx.get(AggregateType::U32, sources[2]);
+
+    let fp32_ty = ctx.type_fp32();
+    let u32_ty = ctx.type_u32();
+    let v4f = ctx.module.type_vector(fp32_ty, 4);
+
+    let one = ctx.module.constant_bit32(fp32_ty, 1_f32.to_bits());
+    let m_one = ctx.module.constant_bit32(fp32_ty, (-1_f32).to_bits());
+    let zero_f = ctx.module.constant_bit32(fp32_ty, 0_f32.to_bits());
+
+    let x_lut = ctx
+        .module
+        .constant_composite(v4f, [one, m_one, one, zero_f]);
+    let y_lut = ctx.module.constant_composite(v4f, [one, one, m_one, one]);
+
+    let three = ctx.module.constant_bit32(u32_ty, 3);
+    let one_u = ctx.module.constant_bit32(u32_ty, 1);
+
+    let thread_id = get_scalar_input(ctx, IoVariable::SubgroupLaneId);
+    let shift = ctx
+        .module
+        .bitwise_and(u32_ty, thread_id, three)
+        .expect("and");
+    let shift = ctx
+        .module
+        .shift_left_logical(u32_ty, shift, one_u)
+        .expect("shl");
+    let lut_idx = ctx
+        .module
+        .shift_right_logical(u32_ty, mask, shift)
+        .expect("shr");
+    let lut_idx = ctx.module.bitwise_and(u32_ty, lut_idx, three).expect("and");
+
+    let x_val = ctx
+        .module
+        .vector_extract_dynamic(fp32_ty, x_lut, lut_idx)
+        .expect("ved");
+    let y_val = ctx
+        .module
+        .vector_extract_dynamic(fp32_ty, y_lut, lut_idx)
+        .expect("ved");
+
+    let xr = ctx.module.f_mul(fp32_ty, x, x_val).expect("fmul");
+    let yr = ctx.module.f_mul(fp32_ty, y, y_val).expect("fmul");
+    let r = ctx.module.f_add(fp32_ty, xr, yr).expect("fadd");
+
+    OperationResult::new(AggregateType::FP32, r)
+}
+
+fn gen_unpack_double2x32(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    index: i32,
+) -> OperationResult {
+    let value = ctx.get_fp64(sources[0]);
+    let u32_ty = ctx.type_u32();
+    let vec2_ty = ctx.module.type_vector(u32_ty, 2);
+    let vector = ctx
+        .module
+        .glsl_unpack_double2x32(vec2_ty, value)
+        .expect("unpack");
+    let r = ctx
+        .module
+        .composite_extract(u32_ty, vector, [index as u32])
+        .expect("extract");
+    OperationResult::new(AggregateType::U32, r)
+}
+
+fn gen_unpack_half2x16(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    index: i32,
+) -> OperationResult {
+    let value = ctx.get_u32(sources[0]);
+    let fp32_ty = ctx.type_fp32();
+    let vec2_ty = ctx.module.type_vector(fp32_ty, 2);
+    let vector = ctx
+        .module
+        .glsl_unpack_half2x16(vec2_ty, value)
+        .expect("unpack");
+    let r = ctx
+        .module
+        .composite_extract(fp32_ty, vector, [index as u32])
+        .expect("extract");
+    OperationResult::new(AggregateType::FP32, r)
+}
+
+fn gen_vector_extract(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let (vector, vector_type) = ctx.get_with_type(sources[0]);
+    let scalar_type = vector_type & !AggregateType::ELEMENT_COUNT_MASK;
+    let result_type = ctx.get_type(scalar_type, 1);
+
+    let index_data = ctx.arena.operand(sources[1]);
+    let r = if index_data.op_type == OperandType::Constant {
+        ctx.module
+            .composite_extract(result_type, vector, [index_data.value as u32])
+            .expect("ext")
+    } else {
+        let idx = ctx.get(AggregateType::S32, sources[1]);
+        ctx.module
+            .vector_extract_dynamic(result_type, vector, idx)
+            .expect("ved")
+    };
+    OperationResult::new(scalar_type, r)
+}
+
+fn gen_vote(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    emit: fn(&mut Module, Word, Word, Word) -> Result<Word, spv_generator::dr::Error>,
+) -> OperationResult {
+    let u32_ty = ctx.type_u32();
+    let execution = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
+    let bool_ty = ctx.module.type_bool();
+    let pred = ctx.get(AggregateType::BOOL, sources[0]);
+    let r = emit(&mut ctx.module, bool_ty, execution, pred).expect("vote");
+    OperationResult::new(AggregateType::BOOL, r)
+}
+
+// ---------------------------------------------------------------------------
+// Load / Store
+// ---------------------------------------------------------------------------
+
+fn gen_load_or_store(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    sources_count: usize,
+    storage_kind: StorageKind,
+    is_store: bool,
+) -> OperationResult {
+    let (pointer, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
+    if is_store {
+        let val = ctx.get(var_type, sources[sources_count - 1]);
+        ctx.module.store(pointer, val, None).expect("store");
+        OperationResult::INVALID
+    } else {
+        let rt = ctx.get_type(var_type, 1);
+        let r = ctx.module.load(rt, pointer, None).expect("load");
+        OperationResult::new(var_type, r)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atomic memory operations
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn gen_atomic_mem(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    sources_count: usize,
+    storage_kind: StorageKind,
+    index: i32,
+    emit: AtomicFn,
+) -> OperationResult {
+    let _ = index;
+    let (ptr, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
+    let value = ctx.get(var_type, sources[sources_count - 1]);
+    let u32_ty = ctx.type_u32();
+    let one = ctx.module.constant_bit32(u32_ty, 1);
+    let zero = ctx.module.constant_bit32(u32_ty, 0);
+    let rt = ctx.get_type(var_type, 1);
+    OperationResult::new(
+        var_type,
+        emit(&mut ctx.module, rt, ptr, one, zero, value).expect("atomic"),
+    )
+}
+
+fn gen_atomic_mem_cas(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    sources_count: usize,
+    storage_kind: StorageKind,
+    index: i32,
+) -> OperationResult {
+    let _ = index;
+    let (ptr, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
+    let value0 = ctx.get(var_type, sources[sources_count - 2]);
+    let value1 = ctx.get(var_type, sources[sources_count - 1]);
+    let u32_ty = ctx.type_u32();
+    let one = ctx.module.constant_bit32(u32_ty, 1);
+    let zero = ctx.module.constant_bit32(u32_ty, 0);
+    let rt = ctx.get_type(var_type, 1);
+    let r = ctx
+        .module
+        .atomic_compare_exchange(rt, ptr, one, zero, zero, value1, value0)
+        .expect("cas");
+    OperationResult::new(var_type, r)
+}
+
+// ---------------------------------------------------------------------------
+// Storage pointer resolution
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn get_storage_pointer(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    sources_count: usize,
+    storage_kind: StorageKind,
+) -> (Word, AggregateType) {
+    let mut si: usize = 0;
+    let mut per_vertex_built_in: Option<IoVariable> = None;
+    let base_obj: Word;
+    let var_type: AggregateType;
+    let storage_class: spirv::StorageClass;
+
+    match storage_kind {
+        StorageKind::ConstantBuffer | StorageKind::StorageBuffer => {
+            let binding_data = ctx.arena.operand(sources[si]);
+            si += 1;
+            let field_data = ctx.arena.operand(sources[si]);
+
+            let buffer = if storage_kind == StorageKind::ConstantBuffer {
+                &ctx.properties.constant_buffers()[&binding_data.value]
+            } else {
+                &ctx.properties.storage_buffers()[&binding_data.value]
+            };
+            let field = buffer
+                .buffer_type
+                .fields
+                .get(field_data.value as usize)
+                .unwrap_or_else(|| {
+                    let srcs: Vec<_> = sources
+                        .iter()
+                        .take(sources_count)
+                        .map(|&s| {
+                            let d = ctx.arena.operand(s);
+                            (d.op_type, d.value)
+                        })
+                        .collect();
+                    panic!(
+                        "{storage_kind:?} binding {} field {} out of range ({} fields declared); \
+                         {inst:?} sources: {srcs:?}",
+                        binding_data.value,
+                        field_data.value,
+                        buffer.buffer_type.fields.len()
+                    )
+                });
+
+            storage_class = spirv::StorageClass::Uniform;
+            var_type = field.field_type & AggregateType::ELEMENT_TYPE_MASK;
+            base_obj = if storage_kind == StorageKind::ConstantBuffer {
+                ctx.constant_buffers[&binding_data.value]
+            } else {
+                ctx.storage_buffers[&binding_data.value]
+            };
+        }
+        StorageKind::LocalMemory | StorageKind::SharedMemory => {
+            let binding_data = ctx.arena.operand(sources[si]);
+            si += 1;
+
+            if storage_kind == StorageKind::LocalMemory {
+                storage_class = spirv::StorageClass::Private;
+                var_type = ctx.properties.local_memories()[&binding_data.value].mem_type
+                    & AggregateType::ELEMENT_TYPE_MASK;
+                base_obj = ctx.local_memories[&binding_data.value];
+            } else {
+                storage_class = spirv::StorageClass::Workgroup;
+                var_type = ctx.properties.shared_memories()[&binding_data.value].mem_type
+                    & AggregateType::ELEMENT_TYPE_MASK;
+                base_obj = ctx.shared_memories[&binding_data.value];
+            }
+        }
+        StorageKind::Input
+        | StorageKind::InputPerPatch
+        | StorageKind::Output
+        | StorageKind::OutputPerPatch => {
+            let var_id_data = ctx.arena.operand(sources[si]);
+            si += 1;
+            let io_variable = IoVariable::from_i32(var_id_data.value).expect("valid IoVariable");
+            let is_output = storage_kind.is_output();
+            let is_per_patch = storage_kind.is_per_patch();
+            let mut location: i32 = 0;
+            let mut component: i32 = 0;
+
+            if ctx
+                .definitions
+                .has_per_location_input_or_output(io_variable, is_output)
+            {
+                let vec_data = ctx.arena.operand(sources[si]);
+                si += 1;
+                location = vec_data.value;
+
+                if si < sources_count {
+                    let elem_data = ctx.arena.operand(sources[si]);
+                    if elem_data.op_type == OperandType::Constant
+                        && ctx.definitions.has_per_location_input_or_output_component(
+                            io_variable,
+                            location,
+                            elem_data.value,
+                            is_output,
+                        )
+                    {
+                        component = elem_data.value;
+                        si += 1;
+                    }
+                }
+            }
+
+            let actual_io_variable;
+            let vt;
+            let mut is_legacy_private = false;
+
+            if io_variable == IoVariable::UserDefined {
+                vt = ctx
+                    .definitions
+                    .get_user_defined_type(location as usize, is_output);
+                actual_io_variable = io_variable;
+            } else if io_variable == IoVariable::FragmentOutputColor {
+                vt = ctx
+                    .definitions
+                    .get_fragment_output_color_type(location as usize);
+                actual_io_variable = io_variable;
+            } else if let Some((_, built_in_type)) = io_map::get_spirv_built_in(io_variable) {
+                if io_map::is_per_vertex_built_in(io_variable) {
+                    per_vertex_built_in = Some(io_variable);
+                    actual_io_variable = IoVariable::Position;
+                } else {
+                    actual_io_variable = io_variable;
+                }
+                vt = built_in_type;
+            } else {
+                // Legacy OpenGL compatibility I/O variable emitted as Private in declarations.rs.
+                is_legacy_private = true;
+                actual_io_variable = io_variable;
+                vt = match io_variable {
+                    IoVariable::FogCoord => AggregateType::FP32,
+                    _ => AggregateType::VECTOR4 | AggregateType::FP32,
+                };
+            }
+
+            var_type = vt & AggregateType::ELEMENT_TYPE_MASK;
+            storage_class = if is_legacy_private {
+                spirv::StorageClass::Private
+            } else if is_output {
+                spirv::StorageClass::Output
+            } else {
+                spirv::StorageClass::Input
+            };
+
+            let io_def = IoDefinition::new(storage_kind, actual_io_variable, location, component);
+            let dict = if is_per_patch {
+                if is_output {
+                    &ctx.outputs_per_patch
+                } else {
+                    &ctx.inputs_per_patch
+                }
+            } else if is_output {
+                &ctx.outputs
+            } else {
+                &ctx.inputs
+            };
+            base_obj = dict[&io_def];
+        }
+        _ => panic!(
+            "unsupported storage kind {storage_kind:?} on {inst:?} (sources_count={sources_count})"
+        ),
+    }
+
+    let is_store_or_atomic = inst.opcode() == Instruction::STORE.opcode() || inst.is_atomic();
+    let inputs_count = if is_store_or_atomic {
+        sources_count - 1
+    } else {
+        sources_count
+    } - si;
+
+    // Handle per-vertex built-in access (gl_PerVertex struct)
+    if let Some(pv_built_in) = per_vertex_built_in {
+        let field_index = io_map::get_per_vertex_struct_field_index(pv_built_in);
+        // The struct field index is an EXTRA index on top of the operand
+        // indices (C# allocates `inputsCount + 1` and fills the rest from
+        // the remaining sources).
+        let mut indexes: Vec<Word> = Vec::with_capacity(inputs_count + 1);
+
+        if io_map::is_per_vertex_array_built_in(storage_kind, ctx.definitions.stage) {
+            indexes.push(ctx.get(AggregateType::S32, sources[si]));
+            si += 1;
+        }
+
+        let s32_ty = ctx.type_s32();
+        indexes.push(ctx.module.constant_bit32(s32_ty, field_index));
+
+        while indexes.len() < inputs_count + 1 {
+            indexes.push(ctx.get(AggregateType::S32, sources[si]));
+            si += 1;
+        }
+
+        let vt = ctx.get_type(var_type, 1);
+        let ptr_type = ctx.module.type_pointer(None, storage_class, vt);
+        let pointer = ctx
+            .module
+            .access_chain(ptr_type, base_obj, &indexes)
+            .expect("access_chain");
+        return (pointer, var_type);
+    }
+
+    // Subtract CAS extra source
+    let inputs_count = if inst.opcode() == Instruction::ATOMIC_COMPARE_AND_SWAP.opcode() {
+        inputs_count - 1
+    } else {
+        inputs_count
+    };
+
+    let vt = ctx.get_type(var_type, 1);
+    let ptr_type = ctx.module.type_pointer(None, storage_class, vt);
+
+    let pointer = if inputs_count == 0 {
+        base_obj
+    } else {
+        let mut indexes = Vec::with_capacity(inputs_count);
+        for i in 0..inputs_count {
+            indexes.push(ctx.get(AggregateType::S32, sources[si + i]));
+        }
+        ctx.module
+            .access_chain(ptr_type, base_obj, &indexes)
+            .expect("access_chain")
+    };
+
+    (pointer, var_type)
+}
+
+fn get_scalar_input(ctx: &mut CodeGenContext<'_>, io_variable: IoVariable) -> Word {
+    let (_, var_type) = io_map::get_spirv_built_in(io_variable).expect("built-in");
+    let vt = var_type & AggregateType::ELEMENT_TYPE_MASK;
+    let io_def = IoDefinition::simple(StorageKind::Input, io_variable);
+    let rt = ctx.get_type(vt, 1);
+    ctx.module
+        .load(rt, ctx.inputs[&io_def], None)
+        .expect("load")
+}
+
+// ---------------------------------------------------------------------------
+// Image / Texture operations
+// ---------------------------------------------------------------------------
+
+/// Decorates a descriptor-array access or load with `NonUniform` when the host
+/// supports `SPV_EXT_descriptor_indexing` (mirrors Ryubing 1.4.8
+/// `Instructions.MarkNonUniform`).
+fn mark_non_uniform(ctx: &mut CodeGenContext<'_>, inst: Word) {
+    if ctx.host_capabilities.supports_shader_non_uniform_indexing {
+        if !ctx.was_non_uniform_access_declared {
+            ctx.module.add_extension("SPV_EXT_descriptor_indexing");
+            ctx.module
+                .add_capability(spirv::Capability::ShaderNonUniform);
+            ctx.module
+                .add_capability(spirv::Capability::SampledImageArrayNonUniformIndexing);
+            ctx.module
+                .add_capability(spirv::Capability::StorageImageArrayNonUniformIndexing);
+            ctx.was_non_uniform_access_declared = true;
+        }
+        ctx.module.decorate(inst, spirv::Decoration::NonUniform, []);
+    }
+}
+
+fn gen_image_atomic(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    sources_count: usize,
+    tex_data: &AstTextureOperationData,
+) -> OperationResult {
+    let component_type: AggregateType = tex_data.format.component_type().into();
+    let is_array = tex_data.sampler_type.is_array();
+    let mut si: usize = 0;
+
+    let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let declaration = ctx.images[&pair];
+    let mut image = declaration.image;
+    let result_type_word = ctx.get_type(component_type, 1);
+    let image_ptr_type =
+        ctx.module
+            .type_pointer(None, spirv::StorageClass::Image, result_type_word);
+
+    if declaration.is_indexed {
+        let tex_index = ctx.get(AggregateType::S32, sources[si]);
+        si += 1;
+        image = ctx
+            .module
+            .access_chain(image_ptr_type, image, [tex_index])
+            .expect("ac");
+        mark_non_uniform(ctx, image);
+    }
+
+    let coords_count = tex_data.sampler_type.dimensions() as usize;
+    let p_count = coords_count + usize::from(is_array);
+
+    let p_coords = assemble_int_coords(ctx, sources, &mut si, p_count);
+
+    let value = ctx.get(component_type, sources[si]);
+    si += 1;
+
+    let u32_ty = ctx.type_u32();
+    let zero_const = ctx.module.constant_bit32(u32_ty, 0);
+    let pointer = ctx
+        .module
+        .image_texel_pointer(image_ptr_type, image, p_coords, zero_const)
+        .expect("itp");
+    let one = ctx.module.constant_bit32(u32_ty, 1);
+    let zero = ctx.module.constant_bit32(u32_ty, 0);
+
+    let atomic_flags = tex_data.flags & TextureFlags::ATOMIC_MASK;
+    let result = if atomic_flags == TextureFlags::ADD {
+        ctx.module
+            .atomic_i_add(result_type_word, pointer, one, zero, value)
+            .expect("atomic")
+    } else if atomic_flags == TextureFlags::MINIMUM {
+        if component_type == AggregateType::S32 {
+            ctx.module
+                .atomic_s_min(result_type_word, pointer, one, zero, value)
+                .expect("atomic")
+        } else {
+            ctx.module
+                .atomic_u_min(result_type_word, pointer, one, zero, value)
+                .expect("atomic")
+        }
+    } else if atomic_flags == TextureFlags::MAXIMUM {
+        if component_type == AggregateType::S32 {
+            ctx.module
+                .atomic_s_max(result_type_word, pointer, one, zero, value)
+                .expect("atomic")
+        } else {
+            ctx.module
+                .atomic_u_max(result_type_word, pointer, one, zero, value)
+                .expect("atomic")
+        }
+    } else if atomic_flags == TextureFlags::INCREMENT {
+        ctx.module
+            .atomic_i_increment(result_type_word, pointer, one, zero)
+            .expect("atomic")
+    } else if atomic_flags == TextureFlags::DECREMENT {
+        ctx.module
+            .atomic_i_decrement(result_type_word, pointer, one, zero)
+            .expect("atomic")
+    } else if atomic_flags == TextureFlags::BITWISE_AND {
+        ctx.module
+            .atomic_and(result_type_word, pointer, one, zero, value)
+            .expect("atomic")
+    } else if atomic_flags == TextureFlags::BITWISE_OR {
+        ctx.module
+            .atomic_or(result_type_word, pointer, one, zero, value)
+            .expect("atomic")
+    } else if atomic_flags == TextureFlags::BITWISE_XOR {
+        ctx.module
+            .atomic_xor(result_type_word, pointer, one, zero, value)
+            .expect("atomic")
+    } else if atomic_flags == TextureFlags::SWAP {
+        ctx.module
+            .atomic_exchange(result_type_word, pointer, one, zero, value)
+            .expect("atomic")
+    } else if atomic_flags == TextureFlags::CAS {
+        let comparator = ctx.get(component_type, sources[si]);
+        let _ = sources_count;
+        ctx.module
+            .atomic_compare_exchange(
+                result_type_word,
+                pointer,
+                one,
+                zero,
+                zero,
+                comparator,
+                value,
+            )
+            .expect("cas")
+    } else {
+        ctx.module
+            .atomic_i_add(result_type_word, pointer, one, zero, value)
+            .expect("atomic")
+    };
+
+    OperationResult::new(component_type, result)
+}
+
+fn gen_image_load(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    index: i32,
+    tex_data: &AstTextureOperationData,
+) -> OperationResult {
+    let component_type: AggregateType = tex_data.format.component_type().into();
+    let is_array = tex_data.sampler_type.is_array();
+    let mut si: usize = 0;
+
+    let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let declaration = ctx.images[&pair];
+    let mut image = declaration.image;
+
+    let is_indexed = declaration.is_indexed;
+    if is_indexed {
+        let tex_index = ctx.get(AggregateType::S32, sources[si]);
+        si += 1;
+        image = ctx
+            .module
+            .access_chain(declaration.image_pointer_type, image, [tex_index])
+            .expect("ac");
+        mark_non_uniform(ctx, image);
+    }
+
+    image = ctx
+        .module
+        .load(declaration.image_type, image, None)
+        .expect("load");
+    if is_indexed {
+        mark_non_uniform(ctx, image);
+    }
+
+    let coords_count = tex_data.sampler_type.dimensions() as usize;
+    let p_count = coords_count + usize::from(is_array);
+    let p_coords = assemble_int_coords(ctx, sources, &mut si, p_count);
+
+    let img_comp_ty = ctx.get_type(component_type, 1);
+    let vec4_ty = ctx.module.type_vector(img_comp_ty, 4);
+
+    let texel = ctx
+        .module
+        .image_read(
+            vec4_ty,
+            image,
+            p_coords,
+            Some(spirv::ImageOperands::NONE),
+            [] as [Operand; 0],
+        )
+        .expect("image_read");
+    let swizzled_type = component_type.with_vector_count(index as u32);
+    let result = get_swizzled_result(ctx, texel, swizzled_type, index);
+
+    OperationResult::new(component_type, result)
+}
+
+fn gen_image_store(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    sources_count: usize,
+    tex_data: &AstTextureOperationData,
+) -> OperationResult {
+    let is_array = tex_data.sampler_type.is_array();
+    let mut si: usize = 0;
+
+    let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let declaration = ctx.images[&pair];
+    let mut image = declaration.image;
+
+    let is_indexed = declaration.is_indexed;
+    if is_indexed {
+        let tex_index = ctx.get(AggregateType::S32, sources[si]);
+        si += 1;
+        image = ctx
+            .module
+            .access_chain(declaration.image_pointer_type, image, [tex_index])
+            .expect("ac");
+        mark_non_uniform(ctx, image);
+    }
+
+    image = ctx
+        .module
+        .load(declaration.image_type, image, None)
+        .expect("load");
+    if is_indexed {
+        mark_non_uniform(ctx, image);
+    }
+
+    let coords_count = tex_data.sampler_type.dimensions() as usize;
+    let p_count = coords_count + usize::from(is_array);
+    let p_coords = assemble_int_coords(ctx, sources, &mut si, p_count);
+
+    let component_type: AggregateType = tex_data.format.component_type().into();
+    const COMPONENTS_COUNT: usize = 4;
+
+    let zero_value = {
+        let ty = ctx.get_type(component_type, 1);
+        let bits = if component_type == AggregateType::FP32 {
+            0_f32.to_bits()
+        } else {
+            0
+        };
+        ctx.module.constant_bit32(ty, bits)
+    };
+
+    let mut c_elems = Vec::with_capacity(COMPONENTS_COUNT);
+    for _ in 0..COMPONENTS_COUNT {
+        if si < sources_count {
+            c_elems.push(ctx.get(component_type, sources[si]));
+            si += 1;
+        } else {
+            c_elems.push(zero_value);
+        }
+    }
+
+    let comp_ty = ctx.get_type(component_type, 1);
+    let vec4_ty = ctx.module.type_vector(comp_ty, COMPONENTS_COUNT as u32);
+    let texel = ctx
+        .module
+        .composite_construct(vec4_ty, &c_elems)
+        .expect("cc");
+
+    ctx.module
+        .image_write(
+            image,
+            p_coords,
+            texel,
+            Some(spirv::ImageOperands::NONE),
+            [] as [Operand; 0],
+        )
+        .expect("image_write");
+    OperationResult::INVALID
+}
+
+fn gen_lod(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    index: i32,
+    tex_data: &AstTextureOperationData,
+) -> OperationResult {
+    let mut si: usize = 0;
+    let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let declaration = ctx.samplers[&pair];
+    let image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+
+    let p_count = tex_data.sampler_type.dimensions() as usize;
+    let fp32_ty = ctx.type_fp32();
+
+    let p_coords = assemble_fp_coords(ctx, sources, &mut si, p_count);
+
+    let result_type = ctx.module.type_vector(fp32_ty, 2);
+    let packed = ctx
+        .module
+        .image_query_lod(result_type, image, p_coords)
+        .expect("lod");
+    let r = ctx
+        .module
+        .composite_extract(fp32_ty, packed, [index as u32])
+        .expect("extract");
+    OperationResult::new(AggregateType::FP32, r)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn gen_texture_sample(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    _sources_count: usize,
+    index: i32,
+    tex_data: &AstTextureOperationData,
+) -> OperationResult {
+    let is_gather = tex_data.flags.contains(TextureFlags::GATHER);
+    let has_derivatives = tex_data.flags.contains(TextureFlags::DERIVATIVES);
+    let int_coords = tex_data.flags.contains(TextureFlags::INT_COORDS);
+    let has_lod_bias = tex_data.flags.contains(TextureFlags::LOD_BIAS);
+    let mut has_lod_level = tex_data.flags.contains(TextureFlags::LOD_LEVEL);
+    let has_offset = tex_data.flags.contains(TextureFlags::OFFSET);
+    let has_offsets = tex_data.flags.contains(TextureFlags::OFFSETS);
+    let is_array = tex_data.sampler_type.is_array();
+    let is_multisample = tex_data.sampler_type.is_multisample();
+    let is_shadow = tex_data.sampler_type.is_shadow();
+
+    let mut si: usize = 0;
+    let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let declaration = ctx.samplers[&pair];
+    let mut image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+
+    let coords_count = tex_data.sampler_type.dimensions() as usize;
+    let mut p_count = coords_count;
+    let array_index_elem = if is_array {
+        let idx = p_count;
+        p_count += 1;
+        Some(idx)
+    } else {
+        None
+    };
+
+    let fp32_ty = ctx.type_fp32();
+    let s32_ty = ctx.type_s32();
+
+    // Assemble coordinate vector
+    let mut p_coords = if p_count > 1 {
+        let mut elems = Vec::with_capacity(p_count);
+        for i in 0..p_count {
+            if Some(i) == array_index_elem {
+                let arr_idx = ctx.get(AggregateType::S32, sources[si]);
+                si += 1;
+                if int_coords {
+                    elems.push(arr_idx);
+                } else {
+                    elems.push(ctx.module.convert_s_to_f(fp32_ty, arr_idx).expect("conv"));
+                }
+            } else if int_coords {
+                elems.push(ctx.get(AggregateType::S32, sources[si]));
+                si += 1;
+            } else {
+                elems.push(ctx.get(AggregateType::FP32, sources[si]));
+                si += 1;
+            }
+        }
+        let coord_elem_ty = if int_coords { s32_ty } else { fp32_ty };
+        let vec_type = ctx.module.type_vector(coord_elem_ty, p_count as u32);
+        ctx.module
+            .composite_construct(vec_type, &elems)
+            .expect("cc")
+    } else if int_coords {
+        let v = ctx.get(AggregateType::S32, sources[si]);
+        si += 1;
+        v
+    } else {
+        let v = ctx.get(AggregateType::FP32, sources[si]);
+        si += 1;
+        v
+    };
+
+    // Sanitize NaN floating-point texture coordinates to 0.0 (mirrors Ryubing
+    // 1.4.8 `Instructions.cs:1244-1259`, preventing undefined sampler NaN behavior).
+    if !int_coords {
+        let nf_type = if p_count > 1 {
+            ctx.module.type_vector(fp32_ty, p_count as u32)
+        } else {
+            fp32_ty
+        };
+        let zero_scalar = ctx.module.constant_bit32(fp32_ty, 0_f32.to_bits());
+        let nf_zero = if p_count > 1 {
+            let elems = vec![zero_scalar; p_count];
+            ctx.module.constant_composite(nf_type, elems)
+        } else {
+            zero_scalar
+        };
+        let bool_ty = ctx.module.type_bool();
+        let nf_bool = if p_count > 1 {
+            ctx.module.type_vector(bool_ty, p_count as u32)
+        } else {
+            bool_ty
+        };
+        let nan_mask = ctx.module.is_nan(nf_bool, p_coords).expect("is_nan");
+        p_coords = ctx
+            .module
+            .select(nf_type, nan_mask, nf_zero, p_coords)
+            .expect("select");
+    }
+
+    // Shadow depth reference
+    let d_ref = if is_shadow {
+        let v = ctx.get(AggregateType::FP32, sources[si]);
+        si += 1;
+        Some(v)
+    } else {
+        None
+    };
+
+    // Derivatives
+    let derivatives: Option<(Word, Word)> = if has_derivatives {
+        let dpdx = assemble_fp_coords(ctx, sources, &mut si, coords_count);
+        let dpdy = assemble_fp_coords(ctx, sources, &mut si, coords_count);
+        Some((dpdx, dpdy))
+    } else {
+        None
+    };
+
+    // Sample / LOD
+    let mut sample: Option<Word> = None;
+    let mut lod: Option<Word> = None;
+    let mut lod_bias: Option<Word> = None;
+
+    if is_multisample {
+        sample = Some(ctx.get(AggregateType::S32, sources[si]));
+        si += 1;
+    } else if has_lod_level {
+        let coord_type = if int_coords {
+            AggregateType::S32
+        } else {
+            AggregateType::FP32
+        };
+        lod = Some(ctx.get(coord_type, sources[si]));
+        si += 1;
+    }
+
+    // Offsets
+    let offsets: Option<Vec<Word>> = if has_offset {
+        let v = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
+        Some(vec![v])
+    } else if has_offsets {
+        let o0 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
+        let o1 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
+        let o2 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
+        let o3 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
+        Some(vec![o0, o1, o2, o3])
+    } else {
+        None
+    };
+
+    // LOD bias
+    if has_lod_bias {
+        lod_bias = Some(ctx.get(AggregateType::FP32, sources[si]));
+        si += 1;
+    }
+
+    // Implicit LOD fixup: only valid on fragment stage
+    if !is_gather
+        && !int_coords
+        && !is_multisample
+        && !has_lod_level
+        && !has_derivatives
+        && ctx.definitions.stage != crate::enums::ShaderStage::Fragment
+    {
+        lod = Some(lod_bias.unwrap_or_else(|| ctx.module.constant_bit32(fp32_ty, 0_f32.to_bits())));
+        lod_bias = None;
+        has_lod_level = true;
+    }
+
+    // Gather component index
+    let comp_idx = if is_gather && !is_shadow {
+        let v = ctx.get(AggregateType::S32, sources[si]);
+        si += 1;
+        let _ = si;
+        Some(v)
+    } else {
+        None
+    };
+
+    // Build image operands
+    let mut operands_mask = spirv::ImageOperands::NONE;
+    let mut operands_list: Vec<Operand> = Vec::new();
+
+    if let Some(bias) = lod_bias {
+        operands_mask |= spirv::ImageOperands::BIAS;
+        operands_list.push(Operand::IdRef(bias));
+    }
+
+    if !is_multisample && has_lod_level {
+        if let Some(l) = lod {
+            operands_mask |= spirv::ImageOperands::LOD;
+            operands_list.push(Operand::IdRef(l));
+        }
+    }
+
+    if let Some((dpdx, dpdy)) = derivatives {
+        operands_mask |= spirv::ImageOperands::GRAD;
+        operands_list.push(Operand::IdRef(dpdx));
+        operands_list.push(Operand::IdRef(dpdy));
+    }
+
+    if has_offset {
+        if let Some(ref off) = offsets {
+            operands_mask |= spirv::ImageOperands::CONST_OFFSET;
+            operands_list.push(Operand::IdRef(off[0]));
+        }
+    } else if has_offsets {
+        if let Some(ref off) = offsets {
+            operands_mask |= spirv::ImageOperands::CONST_OFFSETS;
+            let u32_ty = ctx.type_u32();
+            let iv2 = ctx.module.type_vector(s32_ty, 2);
+            let four = ctx.module.constant_bit32(u32_ty, 4);
+            let arr_type = ctx.module.type_array(iv2, four);
+            let composite = ctx
+                .module
+                .constant_composite(arr_type, [off[0], off[1], off[2], off[3]]);
+            operands_list.push(Operand::IdRef(composite));
+        }
+    }
+
+    if is_multisample {
+        if let Some(s) = sample {
+            operands_mask |= spirv::ImageOperands::SAMPLE;
+            operands_list.push(Operand::IdRef(s));
+        }
+    }
+
+    let color_is_vector = is_gather || !is_shadow;
+    let result_type = if color_is_vector {
+        ctx.module.type_vector(fp32_ty, 4)
+    } else {
+        fp32_ty
+    };
+
+    if int_coords {
+        image = ctx
+            .module
+            .image(declaration.image_type, image)
+            .expect("image");
+    }
+
+    // Emit the actual sampling instruction
+    let result = if int_coords {
+        let mask_opt = if operands_mask == spirv::ImageOperands::NONE {
+            None
+        } else {
+            Some(operands_mask)
+        };
+        ctx.module
+            .image_fetch(result_type, image, p_coords, mask_opt, &operands_list)
+            .expect("fetch")
+    } else if is_gather {
+        if is_shadow {
+            let d = d_ref.expect("dref for gather shadow");
+            let mask_opt = if operands_mask == spirv::ImageOperands::NONE {
+                None
+            } else {
+                Some(operands_mask)
+            };
+            ctx.module
+                .image_dref_gather(result_type, image, p_coords, d, mask_opt, &operands_list)
+                .expect("dref_gather")
+        } else {
+            let comp = comp_idx.expect("component for gather");
+            let mask_opt = if operands_mask == spirv::ImageOperands::NONE {
+                None
+            } else {
+                Some(operands_mask)
+            };
+            ctx.module
+                .image_gather(result_type, image, p_coords, comp, mask_opt, &operands_list)
+                .expect("gather")
+        }
+    } else if is_shadow {
+        let d = d_ref.expect("dref for shadow sample");
+        if has_lod_level || has_derivatives {
+            ctx.module
+                .image_sample_dref_explicit_lod(
+                    result_type,
+                    image,
+                    p_coords,
+                    d,
+                    operands_mask,
+                    &operands_list,
+                )
+                .expect("dref_explicit")
+        } else {
+            let mask_opt = if operands_mask == spirv::ImageOperands::NONE {
+                None
+            } else {
+                Some(operands_mask)
+            };
+            ctx.module
+                .image_sample_dref_implicit_lod(
+                    result_type,
+                    image,
+                    p_coords,
+                    d,
+                    mask_opt,
+                    &operands_list,
+                )
+                .expect("dref_implicit")
+        }
+    } else if has_derivatives || has_lod_level {
+        ctx.module
+            .image_sample_explicit_lod(result_type, image, p_coords, operands_mask, &operands_list)
+            .expect("explicit")
+    } else {
+        let mask_opt = if operands_mask == spirv::ImageOperands::NONE {
+            None
+        } else {
+            Some(operands_mask)
+        };
+        ctx.module
+            .image_sample_implicit_lod(result_type, image, p_coords, mask_opt, &operands_list)
+            .expect("implicit")
+    };
+
+    if color_is_vector {
+        let swizzled_type = AggregateType::FP32.with_vector_count((index as u32).count_ones());
+        let final_result = get_swizzled_result(ctx, result, swizzled_type, index);
+        OperationResult::new(swizzled_type, final_result)
+    } else {
+        OperationResult::new(AggregateType::FP32, result)
+    }
+}
+
+fn gen_texture_query_samples(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    tex_data: &AstTextureOperationData,
+) -> OperationResult {
+    let mut si: usize = 0;
+    let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let declaration = ctx.samplers[&pair];
+    let image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    let image = ctx
+        .module
+        .image(declaration.image_type, image)
+        .expect("image");
+    let s32_ty = ctx.type_s32();
+    let r = ctx
+        .module
+        .image_query_samples(s32_ty, image)
+        .expect("query_samples");
+    OperationResult::new(AggregateType::S32, r)
+}
+
+#[allow(clippy::too_many_lines)]
+fn gen_texture_query_size(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    _sources_count: usize,
+    index: i32,
+    tex_data: &AstTextureOperationData,
+) -> OperationResult {
+    let mut si: usize = 0;
+    let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let declaration = ctx.samplers[&pair];
+    let image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    let image = ctx
+        .module
+        .image(declaration.image_type, image)
+        .expect("image");
+
+    // index == 3 => query levels count
+    if index == 3 {
+        let s32_ty = ctx.type_s32();
+        let r = ctx
+            .module
+            .image_query_levels(s32_ty, image)
+            .expect("levels");
+        return OperationResult::new(AggregateType::S32, r);
+    }
+
+    let sampler_pair = SetBindingPair::new(tex_data.set, tex_data.binding);
+    let sampler_type = ctx.samplers_types[&sampler_pair];
+    let has_lod = !sampler_type.is_multisample()
+        && sampler_type.base_type() != crate::enums::SamplerType::TEXTURE_BUFFER.bits();
+
+    let base = crate::enums::SamplerType::from_bits(sampler_type.base_type());
+    let dimensions = if base.bits() == crate::enums::SamplerType::TEXTURE_CUBE.bits() {
+        2
+    } else {
+        sampler_type.dimensions() as i32
+    };
+    let dim_count = dimensions + i32::from(sampler_type.is_array());
+
+    let s32_ty = ctx.type_s32();
+    let result_type = if dim_count == 1 {
+        s32_ty
+    } else {
+        ctx.module.type_vector(s32_ty, dim_count as u32)
+    };
+
+    let result = if has_lod {
+        let lod = ctx.get_s32(sources[si]);
+        ctx.module
+            .image_query_size_lod(result_type, image, lod)
+            .expect("size_lod")
+    } else {
+        ctx.module
+            .image_query_size(result_type, image)
+            .expect("size")
+    };
+
+    let final_result = if dim_count == 1 {
+        result
+    } else {
+        ctx.module
+            .composite_extract(s32_ty, result, [index as u32])
+            .expect("extract")
+    };
+
+    OperationResult::new(AggregateType::S32, final_result)
+}
+
+// ---------------------------------------------------------------------------
+// Texture helpers
+// ---------------------------------------------------------------------------
+
+fn load_sampled_image(
+    ctx: &mut CodeGenContext<'_>,
+    tex_data: &AstTextureOperationData,
+    declaration: SamplerDeclaration,
+    sources: &[NodeId],
+    si: &mut usize,
+) -> Word {
+    let mut image = declaration.image;
+    let image_indexed = declaration.is_indexed;
+
+    if image_indexed {
+        let tex_index = ctx.get(AggregateType::S32, sources[*si]);
+        *si += 1;
+        image = ctx
+            .module
+            .access_chain(declaration.sampled_image_pointer_type, image, [tex_index])
+            .expect("ac");
+        mark_non_uniform(ctx, image);
+    }
+
+    let is_separate = tex_data.sampler_binding >= 0;
+
+    if is_separate {
+        image = ctx
+            .module
+            .load(declaration.image_type, image, None)
+            .expect("load");
+        if image_indexed {
+            mark_non_uniform(ctx, image);
+        }
+
+        let sampler_pair = SetBindingPair::new(tex_data.sampler_set, tex_data.sampler_binding);
+        let sampler_decl = ctx.samplers[&sampler_pair];
+        let mut sampler = sampler_decl.image;
+        let sampler_indexed = sampler_decl.is_indexed;
+
+        if sampler_indexed {
+            let sampler_index = ctx.get(AggregateType::S32, sources[*si]);
+            *si += 1;
+            sampler = ctx
+                .module
+                .access_chain(
+                    sampler_decl.sampled_image_pointer_type,
+                    sampler,
+                    [sampler_index],
+                )
+                .expect("ac");
+            mark_non_uniform(ctx, sampler);
+        }
+
+        sampler = ctx
+            .module
+            .load(sampler_decl.image_type, sampler, None)
+            .expect("load");
+        if sampler_indexed {
+            mark_non_uniform(ctx, sampler);
+        }
+        image = ctx
+            .module
+            .sampled_image(declaration.sampled_image_type, image, sampler)
+            .expect("sampled_image");
+        if image_indexed || sampler_indexed {
+            mark_non_uniform(ctx, image);
+        }
+    } else {
+        image = ctx
+            .module
+            .load(declaration.sampled_image_type, image, None)
+            .expect("load");
+        if image_indexed {
+            mark_non_uniform(ctx, image);
+        }
+    }
+
+    image
+}
+
+fn assemble_int_coords(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    si: &mut usize,
+    p_count: usize,
+) -> Word {
+    if p_count > 1 {
+        let mut elems = Vec::with_capacity(p_count);
+        for _ in 0..p_count {
+            elems.push(ctx.get(AggregateType::S32, sources[*si]));
+            *si += 1;
+        }
+        let s32_ty = ctx.type_s32();
+        let vec_type = ctx.module.type_vector(s32_ty, p_count as u32);
+        ctx.module
+            .composite_construct(vec_type, &elems)
+            .expect("cc")
+    } else {
+        let v = ctx.get(AggregateType::S32, sources[*si]);
+        *si += 1;
+        v
+    }
+}
+
+fn assemble_fp_coords(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    si: &mut usize,
+    p_count: usize,
+) -> Word {
+    if p_count > 1 {
+        let mut elems = Vec::with_capacity(p_count);
+        for _ in 0..p_count {
+            elems.push(ctx.get(AggregateType::FP32, sources[*si]));
+            *si += 1;
+        }
+        let fp32_ty = ctx.type_fp32();
+        let vec_type = ctx.module.type_vector(fp32_ty, p_count as u32);
+        ctx.module
+            .composite_construct(vec_type, &elems)
+            .expect("cc")
+    } else {
+        let v = ctx.get(AggregateType::FP32, sources[*si]);
+        *si += 1;
+        v
+    }
+}
+
+fn assemble_const_int_vector(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    si: &mut usize,
+    count: usize,
+) -> Word {
+    if count > 1 {
+        let mut elems = Vec::with_capacity(count);
+        for _ in 0..count {
+            elems.push(ctx.get(AggregateType::S32, sources[*si]));
+            *si += 1;
+        }
+        let s32_ty = ctx.type_s32();
+        let vec_type = ctx.module.type_vector(s32_ty, count as u32);
+        ctx.module.constant_composite(vec_type, &elems)
+    } else {
+        let v = ctx.get(AggregateType::S32, sources[*si]);
+        *si += 1;
+        v
+    }
+}
+
+fn get_swizzled_result(
+    ctx: &mut CodeGenContext<'_>,
+    vector: Word,
+    swizzled_type: AggregateType,
+    mask: i32,
+) -> Word {
+    if swizzled_type & AggregateType::ELEMENT_COUNT_MASK == AggregateType::empty() {
+        // Single component extraction
+        let component_index = (mask as u32).trailing_zeros();
+        let rt = ctx.get_type(swizzled_type, 1);
+        ctx.module
+            .composite_extract(rt, vector, [component_index])
+            .expect("extract")
+    } else {
+        // Multi-component extraction via shuffle
+        let count = (mask as u32).count_ones() as usize;
+        let mut components = Vec::with_capacity(count);
+        for i in 0..4_u32 {
+            if mask & (1 << i) != 0 {
+                components.push(i);
+            }
+        }
+        let rt = ctx.get_type(swizzled_type, 1);
+        ctx.module
+            .vector_shuffle(rt, vector, vector, &components)
+            .expect("shuffle")
+    }
+}

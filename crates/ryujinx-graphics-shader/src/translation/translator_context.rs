@@ -1,0 +1,1005 @@
+//! Translation context: orchestrates the full shader translation pipeline.
+//!
+//! Owns a decoded program and drives CFG construction, SSA conversion,
+//! optimization passes, and code generation (GLSL / SPIR-V).
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::missing_const_for_fn,
+    clippy::too_many_lines
+)]
+
+use std::sync::Arc;
+
+use crate::enums::ShaderStage;
+use crate::gpu_accessor::GpuAccessor;
+use crate::ir::IrFunction;
+use crate::program::{ShaderProgram, ShaderProgramInfo};
+use crate::structured_ir::structured_program;
+use crate::translation::attribute_usage::AttributeUsage;
+use crate::translation::control_flow_graph::ControlFlowGraph;
+use crate::translation::dominance;
+use crate::translation::feature_flags::FeatureFlags;
+use crate::translation::helper_function_manager::HelperFunctionManager;
+use crate::translation::host_capabilities::HostCapabilities;
+use crate::translation::io_usage::IoUsage;
+use crate::translation::optimizations::optimizer;
+use crate::translation::register_usage;
+use crate::translation::resource_manager::ResourceManager;
+use crate::translation::resource_reservations::ResourceReservations;
+use crate::translation::shader_definitions::ShaderDefinitions;
+use crate::translation::ssa;
+use crate::translation::target::{TargetLanguage, TranslationFlags};
+use crate::translation::transform_context::TransformContext;
+use crate::translation::transform_passes;
+use crate::translation::translation_options::TranslationOptions;
+
+use crate::codegen::CodeGenParameters;
+use crate::codegen::glsl;
+use crate::codegen::spirv;
+
+use crate::decoders::decoded_program::DecodedProgram;
+
+use super::translator::{self, FunctionCode};
+
+/// Shader translation context.
+///
+/// Owns the decoded program and pipeline configuration. Call [`translate`] to
+/// produce a compiled [`ShaderProgram`].
+///
+/// [`translate`]: TranslatorContext::translate
+pub struct TranslatorContext {
+    program: DecodedProgram,
+    local_memory_size: i32,
+    vertex_output: IoUsage,
+
+    address: u64,
+    size: i32,
+
+    definitions: ShaderDefinitions,
+    gpu_accessor: Arc<dyn GpuAccessor>,
+    options: TranslationOptions,
+
+    /// Whether a layer output was written.
+    pub layer_output_written: bool,
+    /// Layer output attribute offset.
+    pub layer_output_attribute: i32,
+}
+
+impl TranslatorContext {
+    /// Creates a new translation context.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        address: u64,
+        size: i32,
+        local_memory_size: i32,
+        definitions: ShaderDefinitions,
+        gpu_accessor: Box<dyn GpuAccessor>,
+        options: TranslationOptions,
+        program: DecodedProgram,
+    ) -> Self {
+        Self {
+            program,
+            local_memory_size,
+            vertex_output: IoUsage::new(FeatureFlags::NONE, 0, -1),
+            address,
+            size,
+            definitions,
+            gpu_accessor: Arc::from(gpu_accessor),
+            options,
+            layer_output_written: false,
+            layer_output_attribute: 0,
+        }
+    }
+
+    // -- Accessors --------------------------------------------------------
+
+    /// Shader binary address.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// Binary size in bytes.
+    #[must_use]
+    pub const fn size(&self) -> i32 {
+        self.size
+    }
+
+    /// Constant buffer 1 data size.
+    #[must_use]
+    pub const fn cb1_data_size(&self) -> i32 {
+        self.program.cb1_data_size
+    }
+
+    /// Attribute usage from the decoded program.
+    #[must_use]
+    pub fn attribute_usage(&self) -> &AttributeUsage {
+        &self.program.attribute_usage
+    }
+
+    /// Pipeline definitions.
+    #[must_use]
+    pub fn definitions(&self) -> &ShaderDefinitions {
+        &self.definitions
+    }
+
+    /// Mutable pipeline definitions.
+    pub fn definitions_mut(&mut self) -> &mut ShaderDefinitions {
+        &mut self.definitions
+    }
+
+    /// Shader stage.
+    #[must_use]
+    pub fn stage(&self) -> ShaderStage {
+        self.definitions.stage
+    }
+
+    /// GPU accessor trait object.
+    #[must_use]
+    pub fn gpu_accessor(&self) -> &dyn GpuAccessor {
+        self.gpu_accessor.as_ref()
+    }
+
+    /// Translation options.
+    #[must_use]
+    pub const fn options(&self) -> &TranslationOptions {
+        &self.options
+    }
+
+    /// Mutable reference to the decoded program.
+    pub fn program_mut(&mut self) -> &mut DecodedProgram {
+        &mut self.program
+    }
+
+    /// Whether transform feedback is emulated (host lacks native TFB).
+    #[must_use]
+    fn is_transform_feedback_emulated(&self) -> bool {
+        !self.gpu_accessor.query_host_supports_transform_feedback()
+            && self.gpu_accessor.query_transform_feedback_enabled()
+    }
+
+    /// Whether the shader has any store operations (or TFB requires stores).
+    #[must_use]
+    pub fn has_store(&self) -> bool {
+        self.program.used_features.contains(FeatureFlags::STORE)
+            || (self.is_transform_feedback_emulated() && self.definitions.last_in_vertex_pipeline)
+    }
+
+    // -- Depth register ---------------------------------------------------
+
+    /// Register index at which the depth output lives (two past the last
+    /// color target).
+    #[must_use]
+    pub fn get_depth_register(&self) -> i32 {
+        (self.definitions.omap_targets as u32).count_ones() as i32 + 1
+    }
+
+    // -- Layer output -----------------------------------------------------
+
+    /// Records that the layer output attribute was written.
+    pub fn set_layer_output_attribute(&mut self, attr: i32) {
+        self.layer_output_written = true;
+        self.layer_output_attribute = attr;
+    }
+
+    /// Marks this context as the last stage before fragment.
+    pub fn set_last_in_vertex_pipeline(&mut self) {
+        self.definitions.last_in_vertex_pipeline = true;
+    }
+
+    /// Merges attribute usage from the next pipeline stage.
+    pub fn set_next_stage(&mut self, next: &Self) {
+        let mut next_usage = next.program.attribute_usage.clone();
+        self.program.attribute_usage.merge_from_next_stage(
+            self.definitions.gp_passthrough,
+            next.program
+                .used_features
+                .contains(FeatureFlags::FIXED_FUNC_ATTR),
+            &mut next_usage,
+        );
+
+        if next.definitions.stage != ShaderStage::Fragment
+            && (next.definitions.stage != ShaderStage::Geometry || !next.definitions.gp_passthrough)
+        {
+            self.definitions.last_in_vertex_pipeline = false;
+        }
+    }
+
+    // -- Translate (single shader) ----------------------------------------
+
+    /// Translates this shader into a compiled program.
+    pub fn translate(&mut self, as_compute: bool) -> ShaderProgram {
+        let mut resource_manager = self.create_resource_manager(as_compute);
+
+        let uses_local = self
+            .program
+            .used_features
+            .contains(FeatureFlags::LOCAL_MEMORY);
+        resource_manager.set_current_local_memory(self.local_memory_size, uses_local);
+
+        if self.stage() == ShaderStage::Compute {
+            let uses_shared = self
+                .program
+                .used_features
+                .contains(FeatureFlags::SHARED_MEMORY);
+            let shared_size = self.gpu_accessor.query_compute_shared_memory_size();
+            resource_manager.set_current_shared_memory(shared_size, uses_shared);
+        }
+
+        let attr_usage = self.program.attribute_usage.clone();
+        let params = translator::EmitShaderParams {
+            definitions: &self.definitions,
+            attribute_usage: &attr_usage,
+            gpu_accessor: Arc::clone(&self.gpu_accessor),
+            stage: self.definitions.stage,
+            options: &self.options,
+        };
+        let (code, _init_ops, mut resource_manager) = translator::emit_shader(
+            &params,
+            resource_manager,
+            &mut self.program,
+            as_compute,
+            true,
+        );
+
+        self.translate_inner(
+            code,
+            &mut resource_manager,
+            self.program.used_features,
+            self.program.clip_distances_written,
+            as_compute,
+        )
+    }
+
+    /// Translates two shaders (dual-vertex) into a single program.
+    pub fn translate_dual(&mut self, other: &mut Self, as_compute: bool) -> ShaderProgram {
+        let mut resource_manager = self.create_resource_manager(as_compute);
+
+        let uses_local = self
+            .program
+            .used_features
+            .contains(FeatureFlags::LOCAL_MEMORY);
+        resource_manager.set_current_local_memory(self.local_memory_size, uses_local);
+
+        let attr_usage = self.program.attribute_usage.clone();
+        let params = translator::EmitShaderParams {
+            definitions: &self.definitions,
+            attribute_usage: &attr_usage,
+            gpu_accessor: Arc::clone(&self.gpu_accessor),
+            stage: self.definitions.stage,
+            options: &self.options,
+        };
+        let (code, _, mut resource_manager) = translator::emit_shader(
+            &params,
+            resource_manager,
+            &mut self.program,
+            as_compute,
+            false,
+        );
+
+        let other_uses_local = other
+            .program
+            .used_features
+            .contains(FeatureFlags::LOCAL_MEMORY);
+        resource_manager.set_current_local_memory(other.local_memory_size, other_uses_local);
+
+        let other_attr_usage = other.program.attribute_usage.clone();
+        let other_params = translator::EmitShaderParams {
+            definitions: &other.definitions,
+            attribute_usage: &other_attr_usage,
+            gpu_accessor: Arc::clone(&other.gpu_accessor),
+            stage: other.definitions.stage,
+            options: &other.options,
+        };
+        let (other_code, a_start, mut resource_manager) = translator::emit_shader(
+            &other_params,
+            resource_manager,
+            &mut other.program,
+            as_compute,
+            true,
+        );
+
+        let combined = translator::combine(&other_code, &code, a_start as usize);
+
+        let merged_features = self.program.used_features | other.program.used_features;
+        let merged_clip =
+            self.program.clip_distances_written | other.program.clip_distances_written;
+
+        self.translate_inner(
+            combined,
+            &mut resource_manager,
+            merged_features,
+            merged_clip,
+            as_compute,
+        )
+    }
+
+    // -- Internal translate pipeline --------------------------------------
+
+    fn translate_inner(
+        &self,
+        functions: Vec<FunctionCode>,
+        resource_manager: &mut ResourceManager,
+        mut used_features: FeatureFlags,
+        clip_distances_written: u8,
+        as_compute: bool,
+    ) -> ShaderProgram {
+        if as_compute {
+            used_features |= FeatureFlags::VTG_AS_COMPUTE;
+        }
+
+        let func_count = functions.len();
+        let mut cfgs: Vec<ControlFlowGraph> = Vec::with_capacity(func_count);
+        let mut frus: Vec<Option<register_usage::FunctionRegisterUsage>> =
+            Vec::with_capacity(func_count);
+
+        for (i, fc) in functions.into_iter().enumerate() {
+            let mut cfg = ControlFlowGraph::create(fc.code);
+            let fru = if i != 0 {
+                Some(register_usage::run_pass(&mut cfg))
+            } else {
+                None
+            };
+            cfgs.push(cfg);
+            frus.push(fru);
+        }
+
+        // Build the FRU slice for fixup (needs non-Option version).
+        let fru_vec: Vec<register_usage::FunctionRegisterUsage> = frus
+            .iter()
+            .map(|f| {
+                f.clone().unwrap_or(register_usage::FunctionRegisterUsage {
+                    in_arguments: vec![],
+                    out_arguments: vec![],
+                })
+            })
+            .collect();
+
+        // The helper-function manager owns the function list, mirroring the C#
+        // `Translator.Translate` where `funcs` is shared with the
+        // `HelperFunctionManager`: helper functions generated during the
+        // optimization passes are appended AFTER the `func_count` placeholders,
+        // so their ids continue past the real functions and they flow into the
+        // structured program (and codegen) alongside them.
+        let mut placeholder_funcs: Vec<IrFunction> = Vec::with_capacity(func_count);
+        for _ in 0..func_count {
+            placeholder_funcs.push(IrFunction::new(vec![], String::new(), false, 0, 0));
+        }
+        let mut hfm = HelperFunctionManager::new(placeholder_funcs, self.definitions.stage);
+
+        for i in 0..func_count {
+            let cfg = &mut cfgs[i];
+
+            let mut in_args = 0;
+            let mut out_args = 0;
+
+            if i != 0 {
+                if let Some(ref fru) = frus[i] {
+                    in_args = fru.in_arguments.len() as i32;
+                    out_args = fru.out_arguments.len() as i32;
+                }
+            }
+
+            if !cfg.blocks.is_empty() {
+                register_usage::fixup_calls(&mut cfg.blocks, &fru_vec);
+
+                dominance::find_dominators(cfg);
+                dominance::find_dominance_frontiers(&mut cfg.blocks);
+
+                ssa::rename(&mut cfg.blocks);
+
+                let mut ctx = TransformContext {
+                    hfm: &mut hfm,
+                    blocks: &mut cfg.blocks,
+                    definitions: &self.definitions,
+                    resource_manager,
+                    gpu_accessor: self.gpu_accessor.as_ref(),
+                    target_api: self.options.target_api,
+                    target_language: self.options.target_language,
+                    stage: self.definitions.stage,
+                    used_features: &mut used_features,
+                };
+
+                optimizer::run_pass(&mut ctx);
+                transform_passes::run_pass(&mut ctx);
+            }
+
+            hfm.function_list_mut()[i] = IrFunction::new(
+                std::mem::take(&mut cfg.blocks),
+                format!("fun{i}"),
+                false,
+                in_args,
+                out_args,
+            );
+        }
+
+        // Real functions + the helper functions appended during optimization.
+        let mut funcs = hfm.into_function_list();
+
+        self.generate(
+            &mut funcs,
+            &self.program.attribute_usage,
+            &self.get_definitions(as_compute),
+            &self.definitions,
+            resource_manager,
+            used_features,
+            clip_distances_written,
+        )
+    }
+
+    // -- Code generation --------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate(
+        &self,
+        funcs: &mut [IrFunction],
+        attribute_usage: &AttributeUsage,
+        definitions: &ShaderDefinitions,
+        original_definitions: &ShaderDefinitions,
+        resource_manager: &mut ResourceManager,
+        used_features: FeatureFlags,
+        clip_distances_written: u8,
+    ) -> ShaderProgram {
+        use crate::enums::OutputTopology;
+
+        let (s_info, arena) = structured_program::make_structured_program(
+            funcs,
+            attribute_usage,
+            definitions.clone(),
+            resource_manager,
+            self.options.target_language,
+            self.options.flags.contains(TranslationFlags::DEBUG_MODE),
+        );
+
+        let geom_verts = match original_definitions.output_topology {
+            OutputTopology::LineStrip => 2,
+            OutputTopology::TriangleStrip => 3,
+            OutputTopology::PointList => 1,
+        };
+
+        let info = ShaderProgramInfo {
+            c_buffers: resource_manager.get_constant_buffer_descriptors(),
+            s_buffers: resource_manager.get_storage_buffer_descriptors(),
+            textures: resource_manager.get_texture_descriptors(false),
+            images: resource_manager.get_image_descriptors(false),
+            stage: original_definitions.stage,
+            geometry_vertices_per_primitive: geom_verts,
+            geometry_max_output_vertices: original_definitions.max_output_vertices,
+            threads_per_input_primitive: original_definitions.threads_per_input_primitive,
+            uses_frag_coord: used_features.contains(FeatureFlags::FRAG_COORD_XY),
+            uses_instance_id: used_features.contains(FeatureFlags::INSTANCE_ID),
+            uses_draw_parameters: used_features.contains(FeatureFlags::DRAW_PARAMETERS),
+            uses_rt_layer: used_features.contains(FeatureFlags::RT_LAYER),
+            clip_distances_written,
+            fragment_output_map: original_definitions.omap_targets,
+        };
+
+        let host_caps = HostCapabilities {
+            reduced_precision: self.gpu_accessor.query_host_reduced_precision(),
+            supports_fragment_shader_interlock: self
+                .gpu_accessor
+                .query_host_supports_fragment_shader_interlock(),
+            supports_fragment_shader_ordering_intel: self
+                .gpu_accessor
+                .query_host_supports_fragment_shader_ordering_intel(),
+            supports_geometry_shader_passthrough: self
+                .gpu_accessor
+                .query_host_supports_geometry_shader_passthrough(),
+            supports_shader_ballot: self.gpu_accessor.query_host_supports_shader_ballot(),
+            supports_shader_barrier_divergence: self
+                .gpu_accessor
+                .query_host_supports_shader_barrier_divergence(),
+            supports_shader_float64: self.gpu_accessor.query_host_supports_shader_float64(),
+            supports_shader_non_uniform_indexing: self
+                .gpu_accessor
+                .query_host_supports_shader_non_uniform_indexing(),
+            supports_texture_shadow_lod: self.gpu_accessor.query_host_supports_texture_shadow_lod(),
+            supports_viewport_mask: self.gpu_accessor.query_host_supports_viewport_mask(),
+        };
+
+        let parameters = CodeGenParameters {
+            attribute_usage,
+            definitions,
+            properties: &resource_manager.properties,
+            host_capabilities: &host_caps,
+            target_api: self.options.target_api,
+        };
+
+        match self.options.target_language {
+            TargetLanguage::Glsl => {
+                let code = glsl::generate(&s_info, &arena, &parameters);
+                ShaderProgram::from_glsl(info, code)
+            }
+            TargetLanguage::Spirv => {
+                let mut s_info_mut = s_info;
+                let binary = spirv::generate(&mut s_info_mut, &arena, &parameters);
+                ShaderProgram::from_spirv(info, binary)
+            }
+            TargetLanguage::Arb => panic!(
+                "unsupported target language: {:?}",
+                self.options.target_language
+            ),
+        }
+    }
+
+    // -- Resource manager creation ----------------------------------------
+
+    fn create_resource_manager(&self, vertex_as_compute: bool) -> ResourceManager {
+        let reservations = self.get_resource_reservations_internal();
+        let mut rm = ResourceManager::new(
+            self.definitions.stage,
+            Arc::clone(&self.gpu_accessor),
+            Some(reservations),
+        );
+
+        if self.is_transform_feedback_emulated() {
+            use crate::structured_ir::definitions::{
+                BufferDefinition, BufferLayout, StructureField, StructureType,
+            };
+            use crate::translation::aggregate_type::AggregateType;
+            use crate::translation::resource_reservations::TFE_BUFFERS_COUNT;
+
+            let tfe_struct = StructureType::new(vec![StructureField::new(
+                AggregateType::ARRAY | AggregateType::U32,
+                "data".to_owned(),
+                0,
+            )]);
+
+            for i in 0..TFE_BUFFERS_COUNT {
+                if let Some(ref res) = rm.reservations {
+                    let binding = res.get_tfe_buffer_storage_buffer_binding(i);
+                    let buf = BufferDefinition::new(
+                        BufferLayout::Std430,
+                        1,
+                        binding,
+                        format!("tfe_data{i}"),
+                        tfe_struct.clone(),
+                    );
+                    rm.properties.add_or_update_storage_buffer(buf);
+                }
+            }
+        }
+
+        if vertex_as_compute {
+            use crate::constants::VertexInfoBuffer;
+            use crate::enums::SamplerType;
+            use crate::structured_ir::definitions::{
+                BufferDefinition, BufferLayout, StructureField, StructureType, TextureDefinition,
+            };
+            use crate::translation::aggregate_type::AggregateType;
+
+            if let Some(ref res) = rm.reservations {
+                // Constant buffer for vertex info.
+                let vertex_info_cb_binding = res.vertex_info_constant_buffer_binding;
+                let vertex_info_buf = BufferDefinition::new(
+                    BufferLayout::Std140,
+                    0,
+                    vertex_info_cb_binding,
+                    "vb_info".to_owned(),
+                    VertexInfoBuffer::get_structure_type(),
+                );
+                rm.properties.add_or_update_constant_buffer(vertex_info_buf);
+
+                // Storage buffer for vertex output.
+                let vertex_output_struct = StructureType::new(vec![StructureField::new(
+                    AggregateType::ARRAY | AggregateType::FP32,
+                    "data".to_owned(),
+                    0,
+                )]);
+
+                let vertex_output_sb_binding = res.vertex_output_storage_buffer_binding;
+                let vertex_output_buf = BufferDefinition::new(
+                    BufferLayout::Std430,
+                    1,
+                    vertex_output_sb_binding,
+                    "vertex_output".to_owned(),
+                    vertex_output_struct.clone(),
+                );
+                rm.properties
+                    .add_or_update_storage_buffer(vertex_output_buf);
+
+                if self.definitions.stage == ShaderStage::Vertex {
+                    // Index buffer texture.
+                    let ib_sb = res.get_index_buffer_texture_set_and_binding();
+                    let index_buf = TextureDefinition::simple(
+                        ib_sb.set_index,
+                        ib_sb.binding,
+                        "ib_data".to_owned(),
+                        SamplerType::TEXTURE_BUFFER,
+                    );
+                    rm.properties.add_or_update_texture(index_buf);
+
+                    // Vertex buffer textures for each used input attribute.
+                    let mut input_map = self.program.attribute_usage.used_input_attributes;
+                    while input_map != 0 {
+                        let location = input_map.trailing_zeros() as i32;
+                        let sb = res.get_vertex_buffer_texture_set_and_binding(location);
+                        let va_buf = TextureDefinition::simple(
+                            sb.set_index,
+                            sb.binding,
+                            format!("vb_data{location}"),
+                            SamplerType::TEXTURE_BUFFER,
+                        );
+                        rm.properties.add_or_update_texture(va_buf);
+                        input_map &= !(1 << location);
+                    }
+                } else if self.definitions.stage == ShaderStage::Geometry {
+                    // Topology remap buffer texture.
+                    let trb_sb = res.get_topology_remap_buffer_texture_set_and_binding();
+                    let remap_buf = TextureDefinition::simple(
+                        trb_sb.set_index,
+                        trb_sb.binding,
+                        "trb_data".to_owned(),
+                        SamplerType::TEXTURE_BUFFER,
+                    );
+                    rm.properties.add_or_update_texture(remap_buf);
+
+                    // Geometry vertex output storage buffer.
+                    let geo_vertex_binding = res.geometry_vertex_output_storage_buffer_binding;
+                    let geo_vertex_buf = BufferDefinition::new(
+                        BufferLayout::Std430,
+                        1,
+                        geo_vertex_binding,
+                        "geometry_vb_output".to_owned(),
+                        vertex_output_struct,
+                    );
+                    rm.properties.add_or_update_storage_buffer(geo_vertex_buf);
+
+                    // Geometry index output storage buffer.
+                    let gib_struct = StructureType::new(vec![StructureField::new(
+                        AggregateType::ARRAY | AggregateType::U32,
+                        "data".to_owned(),
+                        0,
+                    )]);
+                    let geo_index_binding = res.geometry_index_output_storage_buffer_binding;
+                    let geo_index_buf = BufferDefinition::new(
+                        BufferLayout::Std430,
+                        1,
+                        geo_index_binding,
+                        "geometry_ib_output".to_owned(),
+                        gib_struct,
+                    );
+                    rm.properties.add_or_update_storage_buffer(geo_index_buf);
+                }
+            }
+
+            rm.set_vertex_as_compute_local_memories(
+                self.definitions.stage,
+                self.definitions.input_topology(),
+            );
+        }
+
+        rm
+    }
+
+    fn get_definitions(&self, vertex_as_compute: bool) -> ShaderDefinitions {
+        if vertex_as_compute {
+            ShaderDefinitions::compute(ShaderStage::Compute, 32, 32, 1)
+        } else {
+            self.definitions.clone()
+        }
+    }
+
+    /// Returns resource reservations for vertex-as-compute.
+    #[must_use]
+    pub fn get_resource_reservations(&self) -> ResourceReservations {
+        let io_usage = self.get_io_usage();
+        let combined = if self.definitions.gp_passthrough {
+            io_usage.combine(self.vertex_output)
+        } else {
+            io_usage
+        };
+
+        ResourceReservations::with_io(
+            self.gpu_accessor.as_ref(),
+            self.is_transform_feedback_emulated(),
+            true,
+            Some(self.vertex_output),
+            combined,
+        )
+    }
+
+    fn get_resource_reservations_internal(&self) -> ResourceReservations {
+        ResourceReservations::new(self.is_transform_feedback_emulated(), false)
+    }
+
+    /// Sets the vertex output map from a vertex context (for geometry-as-compute).
+    pub fn set_vertex_output_map_for_geometry_as_compute(&mut self, vertex_ctx: &Self) {
+        self.vertex_output = vertex_ctx.get_io_usage();
+    }
+
+    fn get_io_usage(&self) -> IoUsage {
+        IoUsage::new(
+            self.program.used_features,
+            self.program.clip_distances_written,
+            self.program.attribute_usage.used_output_attributes as i32,
+        )
+    }
+
+    /// Generates a passthrough vertex shader that reads the outputs emitted by
+    /// a vertex-as-compute or geometry-as-compute shader from its output
+    /// storage buffer and forwards them to the rasterizer.
+    ///
+    /// Corresponds to C# `TranslatorContext.GenerateVertexPassthroughForCompute`.
+    #[must_use]
+    pub fn generate_vertex_passthrough_for_compute(&self) -> ShaderProgram {
+        use crate::constants::VertexInfoBuffer;
+        use crate::ir::{IoVariable, StorageKind};
+        use crate::structured_ir::definitions::{
+            BufferDefinition, BufferLayout, StructureField, StructureType,
+        };
+        use crate::translation::aggregate_type::AggregateType;
+        use crate::translation::emitter_context::{EmitterContext, const_val};
+        use crate::translation::target::TargetApi;
+
+        let mut attribute_usage = AttributeUsage::new();
+        let mut resource_manager =
+            ResourceManager::new(ShaderStage::Vertex, Arc::clone(&self.gpu_accessor), None);
+
+        let reservations = self.get_resource_reservations();
+        let vertex_info_cb_binding = reservations.vertex_info_constant_buffer_binding;
+
+        if self.stage() == ShaderStage::Vertex {
+            let vertex_info_buf = BufferDefinition::new(
+                BufferLayout::Std140,
+                0,
+                vertex_info_cb_binding,
+                "vb_info".to_owned(),
+                VertexInfoBuffer::get_structure_type(),
+            );
+            resource_manager
+                .properties
+                .add_or_update_constant_buffer(vertex_info_buf);
+        }
+
+        let vertex_input_struct = StructureType::new(vec![StructureField::new(
+            AggregateType::ARRAY | AggregateType::FP32,
+            "data".to_owned(),
+            0,
+        )]);
+
+        let vertex_data_sb_binding = reservations.vertex_output_storage_buffer_binding;
+        let vertex_output_buf = BufferDefinition::new(
+            BufferLayout::Std430,
+            1,
+            vertex_data_sb_binding,
+            "vb_input".to_owned(),
+            vertex_input_struct,
+        );
+        resource_manager
+            .properties
+            .add_or_update_storage_buffer(vertex_output_buf);
+
+        let mut ctx = EmitterContext::new();
+
+        let mut vertex_index = if self.options.target_api == TargetApi::OpenGl {
+            ctx.load_io(StorageKind::Input, IoVariable::VertexId as i32, None)
+        } else {
+            ctx.load_io(StorageKind::Input, IoVariable::VertexIndex as i32, None)
+        };
+
+        if self.stage() == ShaderStage::Vertex {
+            // `VertexInfoBufferField::VertexCounts == 0`.
+            let vertex_count = ctx.load_binding_2(
+                StorageKind::ConstantBuffer,
+                vertex_info_cb_binding,
+                const_val(0),
+                const_val(0),
+            );
+
+            let instance_id = if self.options.target_api == TargetApi::OpenGl {
+                ctx.load_io(StorageKind::Input, IoVariable::InstanceId as i32, None)
+            } else {
+                ctx.load_io(StorageKind::Input, IoVariable::InstanceIndex as i32, None)
+            };
+
+            let inst_offset = ctx.i_multiply(instance_id, vertex_count);
+            vertex_index = ctx.i_add(inst_offset, vertex_index);
+        }
+
+        let base_offset = ctx.i_multiply(
+            vertex_index,
+            const_val(reservations.output_size_per_invocation),
+        );
+
+        // Sort deterministically by offset so generated shaders are reproducible.
+        let mut sorted_offsets: Vec<_> = reservations
+            .offsets()
+            .iter()
+            .filter(|(io_def, _)| io_def.storage_kind == StorageKind::Output)
+            .collect();
+        sorted_offsets.sort_by_key(|(io_def, off)| {
+            (
+                **off,
+                io_def.io_variable as u32,
+                io_def.location,
+                io_def.component,
+            )
+        });
+
+        for (io_def, &input_offset) in sorted_offsets {
+            let vertex_offset = if input_offset != 0 {
+                ctx.i_add(base_offset, const_val(input_offset))
+            } else {
+                base_offset
+            };
+            let value = ctx.load_binding_2(
+                StorageKind::StorageBuffer,
+                vertex_data_sb_binding,
+                const_val(0),
+                vertex_offset,
+            );
+
+            if io_def.io_variable == IoVariable::UserDefined {
+                ctx.store_io_indexed(
+                    StorageKind::Output,
+                    &[
+                        const_val(io_def.io_variable as i32),
+                        const_val(io_def.location),
+                        const_val(io_def.component),
+                        value,
+                    ],
+                );
+                attribute_usage.set_output_user_attribute(io_def.location as u32);
+            } else if ResourceReservations::is_vector_or_array_variable(io_def.io_variable) {
+                ctx.store_io_indexed(
+                    StorageKind::Output,
+                    &[
+                        const_val(io_def.io_variable as i32),
+                        const_val(io_def.component),
+                        value,
+                    ],
+                );
+            } else {
+                ctx.store_io(StorageKind::Output, io_def.io_variable as i32, None, value);
+            }
+        }
+
+        let operations = ctx.get_operations();
+        let cfg = ControlFlowGraph::create(operations);
+        let mut funcs = vec![IrFunction::new(cfg.blocks, "main".to_owned(), false, 0, 0)];
+
+        let (tf_outputs, tf_vec_map) =
+            translator::get_transform_feedback_outputs(self.gpu_accessor.as_ref());
+
+        let mut definitions = ShaderDefinitions::graphics(
+            ShaderStage::Vertex,
+            self.gpu_accessor.query_graphics_state(),
+            false,
+            1,
+            crate::enums::OutputTopology::PointList,
+            0,
+        );
+        definitions.last_in_vertex_pipeline = true;
+        if let Some(tf_outputs) = tf_outputs {
+            definitions.set_transform_feedback(tf_vec_map, tf_outputs);
+        }
+
+        self.generate(
+            &mut funcs,
+            &attribute_usage,
+            &definitions,
+            &definitions,
+            &mut resource_manager,
+            FeatureFlags::NONE,
+            0,
+        )
+    }
+
+    /// Generates a passthrough geometry shader that forwards every vertex
+    /// attribute and remaps the layer output attribute into `gl_Layer` when
+    /// the host does not support `VK_EXT_shader_viewport_index_layer` /
+    /// `GL_ARB_shader_viewport_layer_array` on vertex/tessellation stages.
+    ///
+    /// Corresponds to C# `TranslatorContext.GenerateGeometryPassthrough`.
+    #[must_use]
+    pub fn generate_geometry_passthrough(&self) -> ShaderProgram {
+        use crate::enums::{InputTopology, OutputTopology};
+        use crate::ir::{IoVariable, StorageKind};
+        use crate::translation::attribute_consts::USER_ATTRIBUTE_BASE;
+        use crate::translation::emitter_context::{EmitterContext, const_val};
+
+        let mut output_attributes_mask = self.program.attribute_usage.used_output_attributes;
+        let layer_output_attr = self.layer_output_attribute;
+
+        if self.layer_output_written && layer_output_attr >= USER_ATTRIBUTE_BASE as i32 {
+            let bit = (layer_output_attr - USER_ATTRIBUTE_BASE as i32) / 16;
+            if (0..32).contains(&bit) {
+                output_attributes_mask |= 1u32 << bit;
+            }
+        }
+
+        let (output_topology, max_output_vertices) = match self.definitions.input_topology() {
+            InputTopology::Points => (OutputTopology::PointList, 1),
+            InputTopology::Lines | InputTopology::LinesAdjacency => (OutputTopology::LineStrip, 2),
+            _ => (OutputTopology::TriangleStrip, 3),
+        };
+
+        let attribute_usage = AttributeUsage::new();
+        let mut resource_manager =
+            ResourceManager::new(ShaderStage::Geometry, Arc::clone(&self.gpu_accessor), None);
+
+        let mut ctx = EmitterContext::new();
+
+        for v in 0..max_output_vertices {
+            let mut out_attrs_mask = output_attributes_mask;
+            while out_attrs_mask != 0 {
+                let attr_index = out_attrs_mask.trailing_zeros() as i32;
+                out_attrs_mask &= !(1u32 << attr_index);
+
+                for c in 0..4i32 {
+                    let attr = USER_ATTRIBUTE_BASE as i32 + attr_index * 16 + c * 4;
+                    let value = ctx.load_io_indexed(
+                        StorageKind::Input,
+                        &[
+                            const_val(IoVariable::UserDefined as i32),
+                            const_val(attr_index),
+                            const_val(v),
+                            const_val(c),
+                        ],
+                    );
+
+                    if self.layer_output_written && attr == layer_output_attr {
+                        ctx.store_io(StorageKind::Output, IoVariable::Layer as i32, None, value);
+                    } else {
+                        ctx.store_io_indexed(
+                            StorageKind::Output,
+                            &[
+                                const_val(IoVariable::UserDefined as i32),
+                                const_val(attr_index),
+                                const_val(c),
+                                value,
+                            ],
+                        );
+                    }
+                }
+            }
+
+            for c in 0..4i32 {
+                let value = ctx.load_io_indexed(
+                    StorageKind::Input,
+                    &[
+                        const_val(IoVariable::Position as i32),
+                        const_val(v),
+                        const_val(c),
+                    ],
+                );
+                ctx.store_io_indexed(
+                    StorageKind::Output,
+                    &[const_val(IoVariable::Position as i32), const_val(c), value],
+                );
+            }
+
+            ctx.emit_vertex();
+        }
+
+        ctx.end_primitive();
+
+        let operations = ctx.get_operations();
+        let cfg = ControlFlowGraph::create(operations);
+        let mut funcs = vec![IrFunction::new(cfg.blocks, "main".to_owned(), false, 0, 0)];
+
+        let definitions = ShaderDefinitions::graphics(
+            ShaderStage::Geometry,
+            self.gpu_accessor.query_graphics_state(),
+            false,
+            1,
+            output_topology,
+            max_output_vertices,
+        );
+
+        self.generate(
+            &mut funcs,
+            &attribute_usage,
+            &definitions,
+            &definitions,
+            &mut resource_manager,
+            FeatureFlags::RT_LAYER,
+            0,
+        )
+    }
+}

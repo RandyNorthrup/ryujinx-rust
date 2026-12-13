@@ -1,0 +1,901 @@
+//! Physical memory bridge between CPU and GPU.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.PhysicalMemory`.
+//!
+//! This struct wraps a CPU memory backend (object-safe [`CpuMemoryBackend`]
+//! trait) and provides the [`PhysicalMemoryOps`] trait needed by
+//! [`MemoryManager`] for GPU VA -> CPU PA translation.
+//!
+//! It also provides multi-range read/write helpers, memory tracking
+//! delegation, and reference counting for the underlying CPU memory.
+
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use ryujinx_memory::range::{AddressRange, HostMemoryRange, MultiRange};
+use ryujinx_memory::tracking::{
+    MultiRegionHandle, RegionFlags, RegionHandle, SmartMultiRegionHandle,
+};
+use ryujinx_memory::writable_region::WritableRegion;
+
+use super::memory_manager::PTE_UNMAPPED;
+use super::resource_kind::ResourceKind;
+
+// ---------------------------------------------------------------------------
+// Object-safe CPU memory backend trait
+// ---------------------------------------------------------------------------
+
+/// Object-safe trait encapsulating CPU memory operations needed by [`PhysicalMemory`].
+///
+/// This trait is the Rust equivalent of C#'s `IVirtualMemoryManagerTracked`
+/// interface, but flattened to byte-level operations so it can be used as
+/// `dyn CpuMemoryBackend`. Generic value reads/writes are provided as
+/// convenience methods on [`PhysicalMemory`] itself.
+pub trait CpuMemoryBackend: Send + Sync {
+    /// Read bytes from virtual address.
+    fn read(&self, va: u64, data: &mut [u8]);
+    /// Write bytes with write tracking.
+    fn write(&self, va: u64, data: &[u8]);
+    /// Write bytes without triggering write tracking.
+    fn write_untracked(&self, va: u64, data: &[u8]);
+    /// Get a copy of data at virtual address.
+    fn get_span(&self, va: u64, size: usize, tracked: bool) -> Vec<u8>;
+    /// Get host memory regions backing the given virtual range.
+    fn get_host_regions(&self, va: u64, size: u64) -> Vec<HostMemoryRange>;
+    /// Check if a single address is mapped.
+    fn is_mapped(&self, va: u64) -> bool;
+    /// Signal memory tracking (dirty-page notification).
+    fn signal_memory_tracking(
+        &self,
+        va: u64,
+        size: u64,
+        write: bool,
+        precise: bool,
+        exempt_id: Option<i32>,
+    );
+    /// Get a writable region for in-place modification with write-back on drop.
+    fn get_writable_region(&self, va: u64, size: usize, tracked: bool) -> WritableRegion;
+    /// Write data only if it differs from current content.
+    fn write_with_redundancy_check(&self, va: u64, data: &[u8]) -> bool;
+    /// Begin tracking a single region.
+    fn begin_tracking(&self, address: u64, size: u64, id: i32, flags: RegionFlags) -> RegionHandle;
+    /// Begin granular tracking over a large region.
+    fn begin_granular_tracking(
+        &self,
+        address: u64,
+        size: u64,
+        handles: Option<Vec<RegionHandle>>,
+        granularity: u64,
+        id: i32,
+        flags: RegionFlags,
+    ) -> MultiRegionHandle;
+    /// Begin smart granular tracking.
+    fn begin_smart_granular_tracking(
+        &self,
+        address: u64,
+        size: u64,
+        granularity: u64,
+        id: i32,
+    ) -> SmartMultiRegionHandle;
+}
+
+/// Blanket implementation of [`CpuMemoryBackend`] for any
+/// `VirtualMemoryManagerTracked` implementor.
+///
+/// This allows construction of `PhysicalMemory` from any concrete CPU
+/// memory manager without generic propagation.
+impl<M> CpuMemoryBackend for M
+where
+    M: ryujinx_cpu::VirtualMemoryManagerTracked,
+{
+    fn read(&self, va: u64, data: &mut [u8]) {
+        ryujinx_memory::VirtualMemoryManager::read(self, va, data);
+    }
+    fn write(&self, va: u64, data: &[u8]) {
+        ryujinx_memory::WritableBlock::write(self, va, data);
+    }
+    fn write_untracked(&self, va: u64, data: &[u8]) {
+        ryujinx_cpu::VirtualMemoryManagerTracked::write_untracked(self, va, data);
+    }
+    fn get_span(&self, va: u64, size: usize, tracked: bool) -> Vec<u8> {
+        ryujinx_memory::VirtualMemoryManager::get_span(self, va, size, tracked)
+    }
+    fn get_host_regions(&self, va: u64, size: u64) -> Vec<HostMemoryRange> {
+        ryujinx_memory::VirtualMemoryManager::get_host_regions(self, va, size)
+    }
+    fn is_mapped(&self, va: u64) -> bool {
+        ryujinx_memory::VirtualMemoryManager::is_mapped(self, va)
+    }
+    fn signal_memory_tracking(
+        &self,
+        va: u64,
+        size: u64,
+        write: bool,
+        precise: bool,
+        exempt_id: Option<i32>,
+    ) {
+        ryujinx_memory::VirtualMemoryManager::signal_memory_tracking(
+            self, va, size, write, precise, exempt_id,
+        );
+    }
+    fn get_writable_region(&self, va: u64, size: usize, tracked: bool) -> WritableRegion {
+        ryujinx_memory::VirtualMemoryManager::get_writable_region(self, va, size, tracked)
+    }
+    fn write_with_redundancy_check(&self, va: u64, data: &[u8]) -> bool {
+        ryujinx_memory::VirtualMemoryManager::write_with_redundancy_check(self, va, data)
+    }
+    fn begin_tracking(&self, address: u64, size: u64, id: i32, flags: RegionFlags) -> RegionHandle {
+        ryujinx_cpu::VirtualMemoryManagerTracked::begin_tracking(self, address, size, id, flags)
+    }
+    fn begin_granular_tracking(
+        &self,
+        address: u64,
+        size: u64,
+        handles: Option<Vec<RegionHandle>>,
+        granularity: u64,
+        id: i32,
+        flags: RegionFlags,
+    ) -> MultiRegionHandle {
+        ryujinx_cpu::VirtualMemoryManagerTracked::begin_granular_tracking(
+            self,
+            address,
+            size,
+            handles,
+            granularity,
+            id,
+            flags,
+        )
+    }
+    fn begin_smart_granular_tracking(
+        &self,
+        address: u64,
+        size: u64,
+        granularity: u64,
+        id: i32,
+    ) -> SmartMultiRegionHandle {
+        ryujinx_cpu::VirtualMemoryManagerTracked::begin_smart_granular_tracking(
+            self,
+            address,
+            size,
+            granularity,
+            id,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PhysicalMemory (non-generic)
+// ---------------------------------------------------------------------------
+
+/// Physical memory accessible from the GPU.
+///
+/// Backed by CPU virtual addresses via a [`CpuMemoryBackend`] trait object.
+/// This is non-generic to avoid propagating type parameters through the
+/// entire GPU subsystem (matching C# where `PhysicalMemory` holds an
+/// `IVirtualMemoryManagerTracked` interface reference).
+pub struct PhysicalMemory {
+    /// CPU memory backend (type-erased).
+    cpu_memory: Box<dyn CpuMemoryBackend>,
+    /// Reference count for this physical memory instance.
+    reference_count: AtomicI32,
+}
+
+impl PhysicalMemory {
+    /// Creates a new physical memory instance backed by the given CPU memory.
+    #[must_use]
+    pub fn new(cpu_memory: Box<dyn CpuMemoryBackend>) -> Self {
+        Self {
+            cpu_memory,
+            reference_count: AtomicI32::new(1),
+        }
+    }
+
+    /// Returns a reference to the underlying CPU memory backend.
+    pub fn cpu_memory(&self) -> &dyn CpuMemoryBackend {
+        &*self.cpu_memory
+    }
+
+    /// Increments the reference count.
+    pub fn increment_reference_count(&self) {
+        self.reference_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Decrements the reference count.
+    /// Returns `true` if the count reached zero (caller should clean up).
+    pub fn decrement_reference_count(&self) -> bool {
+        self.reference_count.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+
+    // -----------------------------------------------------------------------
+    // Host pointer
+    // -----------------------------------------------------------------------
+
+    /// Gets a host pointer for a single-range physical memory region.
+    ///
+    /// Returns `0` if the range is not a single contiguous region or is unmapped.
+    pub fn get_host_pointer(&self, range: &MultiRange) -> usize {
+        if range.count() == 1 {
+            let sub = range.get_sub_range(0);
+            if sub.address() != PTE_UNMAPPED {
+                let regions = self.cpu_memory.get_host_regions(sub.address(), sub.size());
+                if regions.len() == 1 {
+                    return regions[0].address;
+                }
+            }
+        }
+        0
+    }
+
+    // -----------------------------------------------------------------------
+    // Read operations
+    // -----------------------------------------------------------------------
+
+    /// Reads a `Copy` struct from physical memory at the given address.
+    ///
+    /// # Safety
+    /// `T` must be `#[repr(C)]` and the byte pattern at `address` must be valid
+    /// for `T`. This is always safe for plain-old-data descriptor structs.
+    pub fn read_struct<T: Copy>(&self, address: u64) -> T {
+        let bytes = self
+            .cpu_memory
+            .get_span(address, std::mem::size_of::<T>(), true);
+        assert!(bytes.len() >= std::mem::size_of::<T>());
+        unsafe { std::ptr::read(bytes.as_ptr().cast::<T>()) }
+    }
+
+    /// Gets a span of data from physical memory.
+    pub fn get_span(&self, address: u64, size: usize, tracked: bool) -> Vec<u8> {
+        self.cpu_memory.get_span(address, size, tracked)
+    }
+
+    /// Gets a span of data from a multi-range region.
+    pub fn get_span_multi(&self, range: &MultiRange, tracked: bool) -> Vec<u8> {
+        if range.count() == 1 {
+            let sub = range.get_sub_range(0);
+            if sub.address() != PTE_UNMAPPED {
+                return self
+                    .cpu_memory
+                    .get_span(sub.address(), sub.size() as usize, tracked);
+            }
+        }
+
+        let mut data = vec![0u8; range.total_size() as usize];
+        let mut offset = 0usize;
+
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            let size = sub.size() as usize;
+            if sub.address() != PTE_UNMAPPED {
+                let span = self.cpu_memory.get_span(sub.address(), size, tracked);
+                data[offset..offset + size].copy_from_slice(&span);
+            }
+            offset += size;
+        }
+
+        data
+    }
+
+    /// Reads a value of type `T` from physical memory.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the memory contains a valid `T`.
+    pub unsafe fn read_val<T: Copy>(&self, address: u64) -> T {
+        let size = size_of::<T>();
+        let mut result = MaybeUninit::<T>::uninit();
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(result.as_mut_ptr().cast::<u8>(), size) };
+        self.cpu_memory.read(address, bytes);
+        unsafe { result.assume_init() }
+    }
+
+    /// Reads a value of type `T` from physical memory with read tracking.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the memory contains a valid `T`.
+    pub unsafe fn read_tracked_val<T: Copy>(&self, address: u64) -> T {
+        let size = size_of::<T>();
+        // Signal read tracking, then read bytes.
+        self.cpu_memory
+            .signal_memory_tracking(address, size as u64, false, false, None);
+        unsafe { self.read_val(address) }
+    }
+
+    // -----------------------------------------------------------------------
+    // Write operations
+    // -----------------------------------------------------------------------
+
+    /// Writes data to physical memory with write tracking.
+    pub fn write(&self, address: u64, data: &[u8]) {
+        self.cpu_memory.write(address, data);
+    }
+
+    /// Writes data to a multi-range region with write tracking.
+    pub fn write_multi(&self, range: &MultiRange, data: &[u8]) {
+        Self::write_impl(&*self.cpu_memory, range, data, |m, a, d| m.write(a, d));
+    }
+
+    /// Writes data to physical memory for a tracked resource.
+    ///
+    /// Signals precise memory tracking before writing without tracking.
+    pub fn write_tracked_resource(&self, address: u64, data: &[u8]) {
+        self.cpu_memory
+            .signal_memory_tracking(address, data.len() as u64, true, true, None);
+        self.cpu_memory.write_untracked(address, data);
+    }
+
+    /// Writes data to physical memory for a tracked resource with an exempt kind.
+    pub fn write_tracked_resource_with_kind(&self, address: u64, data: &[u8], kind: ResourceKind) {
+        self.cpu_memory.signal_memory_tracking(
+            address,
+            data.len() as u64,
+            true,
+            true,
+            Some(kind as i32),
+        );
+        self.cpu_memory.write_untracked(address, data);
+    }
+
+    /// Writes data to physical memory without write tracking.
+    pub fn write_untracked(&self, address: u64, data: &[u8]) {
+        self.cpu_memory.write_untracked(address, data);
+    }
+
+    /// Writes data to a multi-range region without write tracking.
+    pub fn write_untracked_multi(&self, range: &MultiRange, data: &[u8]) {
+        Self::write_impl(&*self.cpu_memory, range, data, |m, a, d| {
+            m.write_untracked(a, d);
+        });
+    }
+
+    /// Writes data, returning false if unchanged (redundancy check).
+    pub fn write_with_redundancy_check(&self, address: u64, data: &[u8]) -> bool {
+        self.cpu_memory.write_with_redundancy_check(address, data)
+    }
+
+    /// Internal multi-range write using a callback for the write strategy.
+    fn write_impl<F>(cpu: &dyn CpuMemoryBackend, range: &MultiRange, data: &[u8], write_fn: F)
+    where
+        F: Fn(&dyn CpuMemoryBackend, u64, &[u8]),
+    {
+        if range.count() == 1 {
+            let sub = range.get_sub_range(0);
+            if sub.address() != PTE_UNMAPPED {
+                write_fn(cpu, sub.address(), data);
+            }
+        } else {
+            let mut offset = 0usize;
+            for i in 0..range.count() {
+                let sub = range.get_sub_range(i);
+                let size = sub.size() as usize;
+                if sub.address() != PTE_UNMAPPED {
+                    write_fn(cpu, sub.address(), &data[offset..offset + size]);
+                }
+                offset += size;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fill
+    // -----------------------------------------------------------------------
+
+    /// Fills a tracked resource region with a 32-bit value.
+    pub fn fill_tracked_resource(&self, address: u64, size: u64, value: u32, kind: ResourceKind) {
+        self.cpu_memory
+            .signal_memory_tracking(address, size, true, true, Some(kind as i32));
+
+        let mut region = self
+            .cpu_memory
+            .get_writable_region(address, size as usize, false);
+        let data = region.data_mut();
+        // Fill as u32 values.
+        let chunks = data.chunks_exact_mut(4);
+        let bytes = value.to_le_bytes();
+        for chunk in chunks {
+            chunk.copy_from_slice(&bytes);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tracking
+    // -----------------------------------------------------------------------
+
+    /// Begins tracking a single region.
+    pub fn begin_tracking(
+        &self,
+        address: u64,
+        size: u64,
+        kind: ResourceKind,
+        flags: RegionFlags,
+    ) -> RegionHandle {
+        self.cpu_memory
+            .begin_tracking(address, size, kind as i32, flags)
+    }
+
+    /// Begins tracking a multi-range region.
+    ///
+    /// Returns a list of [`RegionHandle`]s, one per mapped sub-range.
+    pub fn begin_tracking_multi(
+        &self,
+        range: &MultiRange,
+        kind: ResourceKind,
+    ) -> Vec<RegionHandle> {
+        let mut handles = Vec::with_capacity(range.count());
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            if sub.address() != PTE_UNMAPPED {
+                handles.push(self.cpu_memory.begin_tracking(
+                    sub.address(),
+                    sub.size(),
+                    kind as i32,
+                    RegionFlags::NONE,
+                ));
+            }
+        }
+        handles
+    }
+
+    /// Begins granular tracking with the given granularity.
+    pub fn begin_granular_tracking(
+        &self,
+        address: u64,
+        size: u64,
+        kind: ResourceKind,
+        flags: RegionFlags,
+        handles: Option<Vec<RegionHandle>>,
+        granularity: u64,
+    ) -> MultiRegionHandle {
+        self.cpu_memory.begin_granular_tracking(
+            address,
+            size,
+            handles,
+            granularity,
+            kind as i32,
+            flags,
+        )
+    }
+
+    /// Begins smart granular tracking.
+    pub fn begin_smart_granular_tracking(
+        &self,
+        address: u64,
+        size: u64,
+        kind: ResourceKind,
+        granularity: u64,
+    ) -> SmartMultiRegionHandle {
+        self.cpu_memory
+            .begin_smart_granular_tracking(address, size, granularity, kind as i32)
+    }
+
+    // -----------------------------------------------------------------------
+    // Queries
+    // -----------------------------------------------------------------------
+
+    /// Checks if a physical address is mapped.
+    pub fn is_mapped(&self, address: u64) -> bool {
+        self.cpu_memory.is_mapped(address)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PhysicalMemoryOps implementation
+// ---------------------------------------------------------------------------
+
+impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
+    fn read(&self, pa: u64, data: &mut [u8]) {
+        self.cpu_memory.read(pa, data);
+    }
+
+    fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+        // Trigger read tracking via signal, then read bytes.
+        self.cpu_memory
+            .signal_memory_tracking(pa, data.len() as u64, false, false, None);
+        self.cpu_memory.read(pa, data);
+    }
+
+    fn get_span(&self, pa: u64, size: usize, tracked: bool) -> Vec<u8> {
+        self.cpu_memory.get_span(pa, size, tracked)
+    }
+
+    fn write(&self, pa: u64, data: &[u8]) {
+        self.cpu_memory.write(pa, data);
+    }
+
+    fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+        self.write_tracked_resource(pa, data);
+    }
+
+    fn write_untracked(&self, pa: u64, data: &[u8]) {
+        self.cpu_memory.write_untracked(pa, data);
+    }
+
+    fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+        self.cpu_memory.write_with_redundancy_check(pa, data)
+    }
+
+    fn is_mapped(&self, pa: u64) -> bool {
+        self.cpu_memory.is_mapped(pa)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test helper (visible to other test modules in this crate)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[doc(hidden)]
+pub mod tests_helper {
+    use super::*;
+
+    /// Minimal `CpuMemoryBackend` stub for tests that only need a `PhysicalMemory`
+    /// instance but don't exercise its memory operations.
+    pub struct DummyCpuMemory;
+
+    impl CpuMemoryBackend for DummyCpuMemory {
+        fn read(&self, _va: u64, _data: &mut [u8]) {}
+        fn write(&self, _va: u64, _data: &[u8]) {}
+        fn write_untracked(&self, _va: u64, _data: &[u8]) {}
+        fn get_span(&self, _va: u64, size: usize, _tracked: bool) -> Vec<u8> {
+            vec![0; size]
+        }
+        fn get_host_regions(&self, _va: u64, _size: u64) -> Vec<HostMemoryRange> {
+            Vec::new()
+        }
+        fn is_mapped(&self, _va: u64) -> bool {
+            false
+        }
+        fn signal_memory_tracking(
+            &self,
+            _va: u64,
+            _size: u64,
+            _write: bool,
+            _precise: bool,
+            _exempt_id: Option<i32>,
+        ) {
+        }
+        fn get_writable_region(&self, _va: u64, size: usize, _tracked: bool) -> WritableRegion {
+            WritableRegion::unmanaged(vec![0; size])
+        }
+        fn write_with_redundancy_check(&self, _va: u64, _data: &[u8]) -> bool {
+            false
+        }
+        fn begin_tracking(
+            &self,
+            _address: u64,
+            _size: u64,
+            _id: i32,
+            _flags: RegionFlags,
+        ) -> RegionHandle {
+            unimplemented!("dummy")
+        }
+        fn begin_granular_tracking(
+            &self,
+            _address: u64,
+            _size: u64,
+            _handles: Option<Vec<RegionHandle>>,
+            _granularity: u64,
+            _id: i32,
+            _flags: RegionFlags,
+        ) -> MultiRegionHandle {
+            unimplemented!("dummy")
+        }
+        fn begin_smart_granular_tracking(
+            &self,
+            _address: u64,
+            _size: u64,
+            _granularity: u64,
+            _id: i32,
+        ) -> SmartMultiRegionHandle {
+            unimplemented!("dummy")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ryujinx_memory::range::MemoryRange;
+    use std::sync::Mutex;
+
+    /// Mock CPU memory backend for testing.
+    struct MockCpuMemory {
+        data: Mutex<Vec<u8>>,
+        tracking_signals: Mutex<Vec<(u64, u64, bool, bool)>>,
+        tracking: ryujinx_memory::tracking::MemoryTracking,
+    }
+
+    /// Noop memory for `MemoryTracking` construction.
+    struct NoopTrackableMemory;
+    impl ryujinx_memory::tracking::TrackableMemory for NoopTrackableMemory {
+        fn is_range_mapped(&self, _va: u64, _size: u64) -> bool {
+            true
+        }
+        fn tracking_reprotect(
+            &self,
+            _va: u64,
+            _size: u64,
+            _perm: ryujinx_memory::MemoryPermission,
+            _guest: bool,
+        ) {
+        }
+    }
+
+    impl MockCpuMemory {
+        fn new(size: usize) -> Self {
+            Self {
+                data: Mutex::new(vec![0u8; size]),
+                tracking_signals: Mutex::new(Vec::new()),
+                tracking: ryujinx_memory::tracking::MemoryTracking::new(
+                    Box::new(NoopTrackableMemory),
+                    4096,
+                    false,
+                ),
+            }
+        }
+    }
+
+    impl CpuMemoryBackend for MockCpuMemory {
+        fn read(&self, va: u64, data: &mut [u8]) {
+            let mem = self.data.lock().unwrap();
+            let s = va as usize;
+            data.copy_from_slice(&mem[s..s + data.len()]);
+        }
+        fn write(&self, va: u64, data: &[u8]) {
+            let mut mem = self.data.lock().unwrap();
+            let s = va as usize;
+            mem[s..s + data.len()].copy_from_slice(data);
+        }
+        fn write_untracked(&self, va: u64, data: &[u8]) {
+            self.write(va, data);
+        }
+        fn get_span(&self, va: u64, size: usize, _tracked: bool) -> Vec<u8> {
+            let mem = self.data.lock().unwrap();
+            let s = va as usize;
+            mem[s..s + size].to_vec()
+        }
+        fn get_host_regions(&self, _va: u64, _size: u64) -> Vec<HostMemoryRange> {
+            Vec::new()
+        }
+        fn is_mapped(&self, va: u64) -> bool {
+            (va as usize) < self.data.lock().unwrap().len()
+        }
+        fn signal_memory_tracking(
+            &self,
+            va: u64,
+            size: u64,
+            write: bool,
+            precise: bool,
+            _exempt_id: Option<i32>,
+        ) {
+            self.tracking_signals
+                .lock()
+                .unwrap()
+                .push((va, size, write, precise));
+        }
+        fn get_writable_region(&self, _va: u64, _size: usize, _tracked: bool) -> WritableRegion {
+            unimplemented!("mock")
+        }
+        fn write_with_redundancy_check(&self, va: u64, data: &[u8]) -> bool {
+            let mut mem = self.data.lock().unwrap();
+            let s = va as usize;
+            if mem[s..s + data.len()] == *data {
+                return false;
+            }
+            mem[s..s + data.len()].copy_from_slice(data);
+            true
+        }
+        fn begin_tracking(
+            &self,
+            address: u64,
+            size: u64,
+            id: i32,
+            flags: RegionFlags,
+        ) -> RegionHandle {
+            self.tracking.begin_tracking(address, size, id, flags)
+        }
+        fn begin_granular_tracking(
+            &self,
+            address: u64,
+            size: u64,
+            handles: Option<Vec<RegionHandle>>,
+            granularity: u64,
+            id: i32,
+            flags: RegionFlags,
+        ) -> MultiRegionHandle {
+            self.tracking
+                .begin_granular_tracking(address, size, handles, granularity, id, flags)
+        }
+        fn begin_smart_granular_tracking(
+            &self,
+            address: u64,
+            size: u64,
+            granularity: u64,
+            id: i32,
+        ) -> SmartMultiRegionHandle {
+            self.tracking
+                .begin_smart_granular_tracking(address, size, granularity, id)
+        }
+    }
+
+    fn make_pm(size: usize) -> PhysicalMemory {
+        PhysicalMemory::new(Box::new(MockCpuMemory::new(size)))
+    }
+
+    /// Public helper for cross-module tests that need a `PhysicalMemory` with
+    /// working tracking. Uses a simple byte-array backend.
+    pub fn make_test_physical_memory(size: usize) -> PhysicalMemory {
+        make_pm(size)
+    }
+
+    // Helper to access mock tracking signals through downcast.
+    // PhysicalMemory is non-generic, so we verify tracking via data side-effects.
+
+    // -- Basic read / write --
+
+    #[test]
+    fn write_and_read_span() {
+        let pm = make_pm(0x1000);
+        pm.write(0x100, &[1, 2, 3, 4]);
+        let result = pm.get_span(0x100, 4, false);
+        assert_eq!(result, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn write_and_read_val() {
+        let pm = make_pm(0x1000);
+        pm.write(0x200, &42u32.to_le_bytes());
+        let val: u32 = unsafe { pm.read_val(0x200) };
+        assert_eq!(val, 42);
+    }
+
+    #[test]
+    fn read_tracked_val_reads_data() {
+        let pm = make_pm(0x1000);
+        pm.write(0x300, &0xDEADu16.to_le_bytes());
+        let val: u16 = unsafe { pm.read_tracked_val(0x300) };
+        assert_eq!(val, 0xDEAD);
+    }
+
+    // -- Write modes --
+
+    #[test]
+    fn write_untracked() {
+        let pm = make_pm(0x1000);
+        pm.write_untracked(0x50, &[0xAA, 0xBB]);
+        let result = pm.get_span(0x50, 2, false);
+        assert_eq!(result, [0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn write_tracked_resource_writes_data() {
+        let pm = make_pm(0x1000);
+        pm.write_tracked_resource(0x100, &[1, 2, 3, 4]);
+
+        // Verify data was written.
+        let result = pm.get_span(0x100, 4, false);
+        assert_eq!(result, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn write_tracked_resource_with_kind_writes_data() {
+        let pm = make_pm(0x1000);
+        pm.write_tracked_resource_with_kind(0x200, &[5, 6], ResourceKind::Buffer);
+
+        let result = pm.get_span(0x200, 2, false);
+        assert_eq!(result, [5, 6]);
+    }
+
+    #[test]
+    fn write_with_redundancy_check_detects_change() {
+        let pm = make_pm(0x1000);
+        pm.write(0x400, &[0, 0, 0, 0]);
+
+        // First write changes data.
+        assert!(pm.write_with_redundancy_check(0x400, &[1, 2, 3, 4]));
+        // Second write with same data does not change.
+        assert!(!pm.write_with_redundancy_check(0x400, &[1, 2, 3, 4]));
+    }
+
+    // -- Multi-range operations --
+
+    #[test]
+    fn get_span_multi_single_range() {
+        let pm = make_pm(0x1000);
+        pm.write(0x100, &[10, 20, 30]);
+
+        let range = MultiRange::single(0x100, 3);
+        let result = pm.get_span_multi(&range, false);
+        assert_eq!(result, [10, 20, 30]);
+    }
+
+    #[test]
+    fn get_span_multi_multiple_ranges() {
+        let pm = make_pm(0x1000);
+        pm.write(0x100, &[1, 2]);
+        pm.write(0x200, &[3, 4, 5]);
+
+        let range = MultiRange::new(vec![MemoryRange::new(0x100, 2), MemoryRange::new(0x200, 3)]);
+        let result = pm.get_span_multi(&range, false);
+        assert_eq!(result, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn write_multi_single_range() {
+        let pm = make_pm(0x1000);
+        let range = MultiRange::single(0x300, 4);
+        pm.write_multi(&range, &[10, 20, 30, 40]);
+
+        let result = pm.get_span(0x300, 4, false);
+        assert_eq!(result, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn write_multi_multiple_ranges() {
+        let pm = make_pm(0x1000);
+        let range = MultiRange::new(vec![MemoryRange::new(0x100, 2), MemoryRange::new(0x200, 3)]);
+        pm.write_multi(&range, &[1, 2, 3, 4, 5]);
+
+        assert_eq!(pm.get_span(0x100, 2, false), [1, 2]);
+        assert_eq!(pm.get_span(0x200, 3, false), [3, 4, 5]);
+    }
+
+    // -- Host pointer --
+
+    #[test]
+    fn get_host_pointer_returns_zero_for_no_regions() {
+        let pm = make_pm(0x1000);
+        let range = MultiRange::single(0x100, 32);
+        // Mock returns empty host regions.
+        assert_eq!(pm.get_host_pointer(&range), 0);
+    }
+
+    // -- Reference counting --
+
+    #[test]
+    fn reference_counting() {
+        let pm = make_pm(0x1000);
+        pm.increment_reference_count();
+        assert!(!pm.decrement_reference_count()); // count was 2, now 1
+        assert!(pm.decrement_reference_count()); // count was 1, now 0
+    }
+
+    // -- Is mapped --
+
+    #[test]
+    fn is_mapped_delegates_to_cpu() {
+        let pm = make_pm(0x1000);
+        assert!(pm.is_mapped(0x100));
+        assert!(!pm.is_mapped(0x2000));
+    }
+
+    // -- PhysicalMemoryOps implementation --
+
+    #[test]
+    fn physical_memory_ops_read() {
+        use super::super::memory_manager::PhysicalMemoryOps;
+
+        let pm = make_pm(0x1000);
+        pm.write(0x10, &[0xEE, 0xFF]);
+
+        let mut buf = [0u8; 2];
+        PhysicalMemoryOps::read(&pm, 0x10, &mut buf);
+        assert_eq!(buf, [0xEE, 0xFF]);
+    }
+
+    #[test]
+    fn physical_memory_ops_write_and_get_span() {
+        use super::super::memory_manager::PhysicalMemoryOps;
+
+        let pm = make_pm(0x1000);
+        PhysicalMemoryOps::write(&pm, 0x20, &[0x11, 0x22]);
+
+        let result = PhysicalMemoryOps::get_span(&pm, 0x20, 2, false);
+        assert_eq!(result, [0x11, 0x22]);
+    }
+}

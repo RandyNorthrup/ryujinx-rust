@@ -1,0 +1,32 @@
+[package]
+name = "ryujinx-memory"
+description = "Memory management, page tables, tracking, and platform-specific allocation for Ryujinx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+parking_lot = { workspace = true }
+memmap2 = { workspace = true }
+region = { workspace = true }
+static_assertions = { workspace = true }
+
+[features]
+## Expose test helpers for downstream crate integration tests.
+test-helpers = []
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,455 @@
+//! `pl:u`/`pl:s` -- the shared-font service (`ISharedFontManager`).
+//!
+//! The Switch ships its UI fonts as encrypted BFTTF archives inside six system
+//! data titles. The OS decrypts them into one read-only "font shared memory"
+//! block -- each font prefixed by an 8-byte `[magic | size]` header -- and hands
+//! games a handle to that block; a game maps it and reads glyph data directly.
+//! `pl:u` reports each font's size and in-block offset and vends the
+//! shared-memory handle. Port of C#
+//! `Ryujinx.HLE/HOS/Services/Sdb/Pl/ISharedFontManager` + `SharedFontManager`.
+//!
+//! Boot-critical for Pokemon Scarlet: it requests `pl:u` during early init, and
+//! if the service is absent it proceeds with a null session handle and aborts
+//! (`nn::sf` result module 11 / description 301).
+//!
+//! Accommodation (matching `hid`/`audren`): the block is built from the real
+//! firmware fonts and exposed as a `KSharedMemory` the guest receives a handle
+//! to, but actually mapping it into a running process needs the kernel
+//! shared-memory <-> service bridge (the P14 stack-integration work); the IPC
+//! surface + font data are fully handled. With no fonts injected (headless), the
+//! block is empty.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use crate::services::UNKNOWN_COMMAND;
+use crate::sf::memory::{MemorySource, ServiceMemory};
+use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+/// Number of shared font types (C# `SharedFontType.Count`). The build order is
+/// `JapanUsEurope, SimplifiedChinese, SimplifiedChineseEx, TraditionalChinese,
+/// Korean, NintendoEx`.
+pub const SHARED_FONT_COUNT: usize = 6;
+
+/// The font shared-memory region size (C# `Horizon.FontSize`).
+pub const FONT_SHARED_MEM_SIZE: usize = 0x0110_0000;
+
+/// BFTTF container magic, recovered after key-decrypting the archive header.
+const BFTTF_MAGIC: u32 = 0x1802_9a7f;
+/// XOR key applied per-`u32` to decrypt a BFTTF payload (C# `FontKey`).
+const FONT_KEY: u32 = 0x0618_6249;
+/// XOR key for the per-font in-block size header (C# `WriteMagicAndSize.Key`).
+const SIZE_KEY: u32 = 0x4962_1806;
+
+/// `ISharedFontManager` command ids.
+mod cmd {
+    pub const REQUEST_LOAD: u32 = 0;
+    pub const GET_LOAD_STATE: u32 = 1;
+    pub const GET_FONT_SIZE: u32 = 2;
+    pub const GET_SHARED_MEMORY_ADDRESS_OFFSET: u32 = 3;
+    pub const GET_SHARED_MEMORY_NATIVE_HANDLE: u32 = 4;
+    pub const GET_SHARED_FONT_IN_ORDER_OF_PRIORITY: u32 = 5;
+    pub const GET_SHARED_FONT_IN_ORDER_OF_PRIORITY_FOR_SYSTEM: u32 = 6;
+}
+
+/// A font's location within the shared-memory block: the byte `offset` of its
+/// 8-byte header, and the decrypted `size` of the font data in bytes.
+#[derive(Debug, Clone, Copy, Default)]
+struct FontInfo {
+    offset: u32,
+    size: u32,
+}
+
+/// The shared-font block plus per-type metadata, shared (behind a `Mutex`)
+/// between the `pl:u`/`pl:s` services and the firmware loader that fills it.
+#[derive(Debug, Default)]
+pub struct SharedFont {
+    block: Vec<u8>,
+    fonts: [FontInfo; SHARED_FONT_COUNT],
+}
+
+impl SharedFont {
+    /// An empty block (no fonts) -- the headless default before firmware fonts
+    /// are injected via [`ServiceHost::set_shared_font`].
+    ///
+    /// [`ServiceHost::set_shared_font`]: crate::boot::ServiceHost::set_shared_font
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Build the block from the six raw BFTTF font archives, in `SharedFontType`
+    /// order. Each archive is key-decrypted, then laid out `[magic | size][data]`
+    /// exactly as C# `SharedFontManager.EnsureInitialized`: `magic` is the BFTTF
+    /// magic and `size` is the byte-swapped `data.len() ^ SIZE_KEY`. Fonts that
+    /// would overflow the [`FONT_SHARED_MEM_SIZE`] block are skipped.
+    #[must_use]
+    pub fn from_bfttf(raw_fonts: [&[u8]; SHARED_FONT_COUNT]) -> Self {
+        let mut block = vec![0u8; FONT_SHARED_MEM_SIZE];
+        let mut fonts = [FontInfo::default(); SHARED_FONT_COUNT];
+        let mut offset: usize = 0;
+        for (slot, raw) in fonts.iter_mut().zip(raw_fonts) {
+            let data = decrypt_bfttf(raw);
+            // The 8-byte header plus the data must fit the remaining block.
+            if offset + 8 + data.len() > block.len() {
+                break;
+            }
+            let size = u32::try_from(data.len()).unwrap_or(0);
+            write_u32(&mut block, offset, BFTTF_MAGIC);
+            write_u32(&mut block, offset + 4, (size ^ SIZE_KEY).swap_bytes());
+            *slot = FontInfo {
+                offset: u32::try_from(offset).unwrap_or(0),
+                size,
+            };
+            offset += 8;
+            block[offset..offset + data.len()].copy_from_slice(&data);
+            offset += data.len();
+        }
+        Self { block, fonts }
+    }
+
+    /// The decrypted size in bytes of font `index` (C# `GetFontSize`), or `0` for
+    /// an absent font / out-of-range index.
+    fn font_size(&self, index: usize) -> u32 {
+        self.fonts.get(index).map_or(0, |f| f.size)
+    }
+
+    /// The in-block offset of font `index`'s data (C#
+    /// `GetSharedMemoryAddressOffset` = header offset + 8), or `0` for an absent
+    /// font / out-of-range index.
+    fn font_data_offset(&self, index: usize) -> u32 {
+        self.fonts
+            .get(index)
+            .map_or(0, |f| f.offset.wrapping_add(8))
+    }
+}
+
+/// The font shared memory is a fixed block read by handle; its bytes are the
+/// laid-out `SharedFont::block`.
+impl MemorySource for Mutex<SharedFont> {
+    fn read(&self) -> Vec<u8> {
+        self.lock().block.clone()
+    }
+
+    fn is_static(&self) -> bool {
+        true
+    }
+
+    fn copy_into(&self, dst: &mut [u8]) {
+        let guard = self.lock();
+        let n = guard.block.len().min(dst.len());
+        dst[..n].copy_from_slice(&guard.block[..n]);
+    }
+}
+
+/// Decrypt a raw BFTTF archive: each `u32` after the 8-byte header is combined by
+/// XOR with [`FONT_KEY`]. The header (`magic ^ key`, then a size field) is dropped
+/// -- the result is the plain TTF payload. A short/invalid archive yields no data.
+fn decrypt_bfttf(raw: &[u8]) -> Vec<u8> {
+    if raw.len() < 8 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(raw.len() - 8);
+    for chunk in raw[8..].chunks_exact(4) {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ FONT_KEY;
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Write `value` little-endian at `offset` in `block`, ignoring an out-of-range
+/// offset (callers bounds-check the font layout up front).
+fn write_u32(block: &mut [u8], offset: usize, value: u32) {
+    if let Some(slot) = block.get_mut(offset..offset + 4) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Read the `SharedFontType` argument (a `u32` at offset 0) from a request,
+/// clamped to a usable index.
+fn read_font_type(ctx: &ServiceContext) -> usize {
+    let raw = ctx
+        .input
+        .get(0..4)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
+    usize::try_from(raw).unwrap_or(usize::MAX)
+}
+
+/// The `pl:u`/`pl:s` shared-font service (`ISharedFontManager`).
+pub struct SharedFontManager {
+    state: Arc<Mutex<SharedFont>>,
+    pending: Vec<ServiceMemory>,
+}
+
+impl SharedFontManager {
+    /// Create the service over the shared font block.
+    #[must_use]
+    pub const fn new(state: Arc<Mutex<SharedFont>>) -> Self {
+        Self {
+            state,
+            pending: Vec::new(),
+        }
+    }
+
+    /// `GetSharedFontInOrderOfPriority` (cmd 5/6): fill the three receive buffers
+    /// (font types, data offsets, sizes -- each a `u32` array) and reply with the
+    /// loaded count and the total count. Mirrors C#
+    /// `AddFontToOrderOfPriorityList`: stop at the first font that no longer fits
+    /// every buffer.
+    fn shared_font_in_order_of_priority(&self, ctx: &ServiceContext) -> ServiceReply {
+        let buffer = |i| ctx.request.out_buffer(i).unwrap_or((0, 0));
+        let (types_addr, types_size) = buffer(0);
+        let (offsets_addr, offsets_size) = buffer(1);
+        let (sizes_addr, sizes_size) = buffer(2);
+
+        // Snapshot each font's (data offset, size), releasing the lock before the
+        // guest-memory writes.
+        let metadata: [(u32, u32); SHARED_FONT_COUNT] = {
+            let state = self.state.lock();
+            std::array::from_fn(|ty| (state.font_data_offset(ty), state.font_size(ty)))
+        };
+
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut loaded: u32 = 0;
+        for (ty, &(offset, size)) in metadata.iter().enumerate() {
+            let off = u64::try_from(ty).unwrap_or(0) * 4;
+            if off + 4 > types_size || off + 4 > offsets_size || off + 4 > sizes_size {
+                break;
+            }
+            let ty_u32 = u32::try_from(ty).unwrap_or(0);
+            writes.push((types_addr + off, ty_u32.to_le_bytes().to_vec()));
+            writes.push((offsets_addr + off, offset.to_le_bytes().to_vec()));
+            writes.push((sizes_addr + off, size.to_le_bytes().to_vec()));
+            loaded += 1;
+        }
+
+        // First return value is `bool fonts_are_loaded` (`u8` padded to `u32` = 1),
+        // followed by `u32 font_count` (`loaded`). Writing `loaded` in the bool slot
+        // breaks SDK builds that strictly validate `fonts_are_loaded == 1`
+        // (mirrors Ryubing 1.4.8 `PlatformSharedResourceManager.cs:96-99`).
+        let mut output = 1u32.to_le_bytes().to_vec();
+        output.extend_from_slice(&loaded.to_le_bytes());
+        ServiceReply {
+            guest_writes: writes,
+            ..ServiceReply::ok(output)
+        }
+    }
+}
+
+impl IpcService for SharedFontManager {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // RequestLoad(u32): the fonts are already resident; nothing to do.
+            cmd::REQUEST_LOAD => ServiceReply::ok(vec![]),
+            // GetLoadState(u32) -> u32: 1 (loaded) for every font, as in C#.
+            cmd::GET_LOAD_STATE => ServiceReply::ok(1u32.to_le_bytes().to_vec()),
+            // GetFontSize(u32) -> u32.
+            cmd::GET_FONT_SIZE => {
+                let size = self.state.lock().font_size(read_font_type(ctx));
+                ServiceReply::ok(size.to_le_bytes().to_vec())
+            }
+            // GetSharedMemoryAddressOffset(u32) -> u32.
+            cmd::GET_SHARED_MEMORY_ADDRESS_OFFSET => {
+                let offset = self.state.lock().font_data_offset(read_font_type(ctx));
+                ServiceReply::ok(offset.to_le_bytes().to_vec())
+            }
+            // GetSharedMemoryNativeHandle() -> handle<copy> to the font block.
+            cmd::GET_SHARED_MEMORY_NATIVE_HANDLE => {
+                let mem = ServiceMemory::shared(Arc::clone(&self.state) as Arc<dyn MemorySource>);
+                self.pending.push(mem);
+                ServiceReply::ok(vec![])
+            }
+            // GetSharedFontInOrderOfPriority[ForSystem](bytes<8>) -> (u32, u32, 3x buffer<6>).
+            cmd::GET_SHARED_FONT_IN_ORDER_OF_PRIORITY
+            | cmd::GET_SHARED_FONT_IN_ORDER_OF_PRIORITY_FOR_SYSTEM => {
+                self.shared_font_in_order_of_priority(ctx)
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_memories(&mut self) -> Vec<ServiceMemory> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BFTTF_MAGIC, FONT_KEY, SHARED_FONT_COUNT, SIZE_KEY, SharedFont, SharedFontManager,
+        decrypt_bfttf,
+    };
+    use crate::sf::cmif::{self, CmifOutHeader};
+    use crate::sf::hipc::HipcMessage;
+    use crate::sf::server::{SM_HANDLE, ServerManager, service_name};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    /// Encrypt `data` into a raw BFTTF archive (the inverse of [`decrypt_bfttf`]):
+    /// `magic ^ key`, a size field, then each `u32` combined by XOR with the key.
+    fn encrypt_bfttf(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(BFTTF_MAGIC ^ FONT_KEY).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // size field (ignored on decrypt)
+        for chunk in data.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            let enc = u32::from_le_bytes(word) ^ FONT_KEY;
+            out.extend_from_slice(&enc.to_le_bytes());
+        }
+        out
+    }
+
+    fn req(command_id: u32, args: &[u8]) -> Vec<u8> {
+        HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command_id, args),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    fn out_u32(reply: &[u8]) -> u32 {
+        u32::from_le_bytes(
+            HipcMessage::parse(reply).unwrap().raw_data[16..20]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn decrypt_round_trips_bfttf() {
+        let payload: Vec<u8> = (0u32..64).flat_map(u32::to_le_bytes).collect();
+        let archive = encrypt_bfttf(&payload);
+        assert_eq!(decrypt_bfttf(&archive), payload);
+        // A short archive yields nothing rather than panicking.
+        assert!(decrypt_bfttf(&[0u8; 4]).is_empty());
+    }
+
+    #[test]
+    fn lays_out_fonts_with_headers() {
+        // Two non-empty fonts; the rest empty.
+        let f0: Vec<u8> = (0u32..16).flat_map(u32::to_le_bytes).collect(); // 64 bytes
+        let f1: Vec<u8> = (100u32..108).flat_map(u32::to_le_bytes).collect(); // 32 bytes
+        let a0 = encrypt_bfttf(&f0);
+        let a1 = encrypt_bfttf(&f1);
+        let empty = encrypt_bfttf(&[]);
+        let font = SharedFont::from_bfttf([&a0, &a1, &empty, &empty, &empty, &empty]);
+
+        // Font 0: header at offset 0, data at offset 8.
+        assert_eq!(font.font_size(0), 64);
+        assert_eq!(font.font_data_offset(0), 8);
+        // Font 1: header right after font 0's data (8 + 64 = 72), data at 80.
+        assert_eq!(font.font_size(1), 32);
+        assert_eq!(font.font_data_offset(1), 80);
+
+        // The block carries the BFTTF magic + byte-swapped (size ^ key) header,
+        // then the decrypted data, for each font.
+        assert_eq!(&font.block[0..4], &BFTTF_MAGIC.to_le_bytes());
+        assert_eq!(
+            &font.block[4..8],
+            &(64u32 ^ SIZE_KEY).swap_bytes().to_le_bytes()
+        );
+        assert_eq!(&font.block[8..72], &f0[..]);
+        assert_eq!(&font.block[72..76], &BFTTF_MAGIC.to_le_bytes());
+        assert_eq!(&font.block[80..112], &f1[..]);
+
+        // Out-of-range indices are zero, not a panic.
+        assert_eq!(font.font_size(SHARED_FONT_COUNT), 0);
+        assert_eq!(font.font_data_offset(SHARED_FONT_COUNT + 5), 0);
+    }
+
+    /// E2E: a guest opens `pl:u`, requests load, reads each font's size/offset,
+    /// and fetches the shared-memory handle backing the real font block.
+    #[test]
+    fn guest_drives_shared_font_over_ipc() {
+        let f0: Vec<u8> = (0u32..16).flat_map(u32::to_le_bytes).collect();
+        let a0 = encrypt_bfttf(&f0);
+        let empty = encrypt_bfttf(&[]);
+        let state = Arc::new(Mutex::new(SharedFont::from_bfttf([
+            &a0, &empty, &empty, &empty, &empty, &empty,
+        ])));
+        let mut server = ServerManager::new();
+        server.register_service("pl:u", Box::new(SharedFontManager::new(Arc::clone(&state))));
+
+        let get = req(1, &service_name("pl:u").to_le_bytes());
+        let pl = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        // RequestLoad + GetLoadState: ack and "loaded".
+        assert_eq!(
+            CmifOutHeader::parse(
+                &HipcMessage::parse(&server.process(pl, &req(0, &0u32.to_le_bytes())).unwrap())
+                    .unwrap()
+                    .raw_data
+            )
+            .unwrap()
+            .result,
+            0
+        );
+        let reply = server.process(pl, &req(1, &0u32.to_le_bytes())).unwrap();
+        assert_eq!(out_u32(&reply), 1);
+
+        // GetFontSize / GetSharedMemoryAddressOffset for font 0.
+        let reply = server.process(pl, &req(2, &0u32.to_le_bytes())).unwrap();
+        assert_eq!(out_u32(&reply), 64);
+        let reply = server.process(pl, &req(3, &0u32.to_le_bytes())).unwrap();
+        assert_eq!(out_u32(&reply), 8);
+
+        // GetSharedMemoryNativeHandle -> a real handle backing the font block; the
+        // bytes at the reported offset are the decrypted font 0 data.
+        let reply = server.process(pl, &req(4, &[])).unwrap();
+        let shm_handle = HipcMessage::parse(&reply).unwrap().copy_handles[0];
+        let block = server
+            .read_memory(shm_handle)
+            .expect("real font shared memory");
+        assert_eq!(&block[8..72], &f0[..]);
+    }
+
+    #[test]
+    fn get_shared_font_in_order_of_priority_reports_loaded_flag() {
+        use crate::sf::hipc::HipcBufferDescriptor;
+        use crate::sf::service::{IpcService, ServiceContext};
+
+        let f0 = encrypt_bfttf(&[0xABu8; 64]);
+        let font = SharedFont::from_bfttf([&f0, &[], &[], &[], &[], &[]]);
+        let mut mgr = SharedFontManager::new(Arc::new(Mutex::new(font)));
+
+        let lang_code = 1u64.to_le_bytes(); // en-US
+        let mut msg = HipcMessage::default();
+        msg.recv_buffers.push(HipcBufferDescriptor {
+            address: 0x1000,
+            size: 24,
+            mode: 0,
+        });
+        msg.recv_buffers.push(HipcBufferDescriptor {
+            address: 0x2000,
+            size: 24,
+            mode: 0,
+        });
+        msg.recv_buffers.push(HipcBufferDescriptor {
+            address: 0x3000,
+            size: 24,
+            mode: 0,
+        });
+        let ctx = ServiceContext {
+            command_id: 5,
+            input: &lang_code,
+            request: &msg,
+        };
+
+        let reply = mgr.dispatch(&ctx);
+        assert_eq!(reply.result, 0);
+        // Raw reply layout: [fonts_are_loaded: u32 (0/1), font_count: u32].
+        let loaded = u32::from_le_bytes(reply.output[0..4].try_into().unwrap());
+        let count = u32::from_le_bytes(reply.output[4..8].try_into().unwrap());
+        assert_eq!(
+            loaded, 1,
+            "GetSharedFontInOrderOfPriority must report fonts_are_loaded == 1"
+        );
+        assert_eq!(count, 6);
+        assert_eq!(reply.guest_writes.len(), 18);
+    }
+}

@@ -1,0 +1,689 @@
+//! The NVDEC host1x engine: its register file and the `Execute`-triggered codec
+//! dispatch and decode. Port of C# `Ryujinx.Graphics.Nvdec.NvdecDevice` +
+//! `NvdecRegisters` + `H264Decoder`.
+//!
+//! The guest programs NVDEC by writing registers (the codec, the guest addresses
+//! of the picture-setup struct / bitstream / output surfaces), then writes the
+//! `Execute` register to start a decode. Address registers hold the guest address
+//! shifted right by 8 (256-byte units).
+//!
+//! On `Execute` for H.264 the engine reads the [`PictureInfo`] picture-setup
+//! struct and the slice bitstream from guest memory, decodes the frame with the
+//! libavcodec decoder, and writes the result back to the selected output surface
+//! in block-linear layout (via [`crate::surface_writer`]).
+
+use crate::application_id::ApplicationId;
+use crate::h264::FfmpegH264Decoder;
+use crate::memory::DeviceMemory;
+use crate::picture_info::{PICTURE_INFO_SIZE, PictureInfo};
+use crate::surface_writer;
+use crate::vp8::FfmpegVp8Decoder;
+use crate::vp8_picture_info::{self, PictureInfo as Vp8PictureSetup};
+use crate::vp9::FfmpegVp9Decoder;
+use crate::vp9_picture_info::{self, Vp9PictureSetup};
+use ryujinx_graphics_device::IDeviceState;
+use ryujinx_graphics_video::h264::H264Decoder;
+use ryujinx_graphics_video::surface::{FrameBuffer, FrameField, Surface};
+use ryujinx_graphics_video::vp8::Vp8Decoder;
+
+/// The output-surface slot VP8 and VP9 decode into (`SetPictureLumaOffset[3]`).
+const VP8_SURFACE_SLOT: usize = 3;
+/// The output-surface slot VP9 decodes into (`SetPictureLumaOffset[3]`).
+const VP9_SURFACE_SLOT: usize = 3;
+
+/// Number of 32-bit registers the NVDEC register file holds.
+pub const REGISTER_WORDS: usize = 0x500;
+
+/// Byte offsets of the NVDEC registers used here (port of `NvdecRegisters`).
+mod offset {
+    /// `SetApplicationId` -- the codec selector.
+    pub const SET_APPLICATION_ID: usize = 0x200;
+    /// `Execute` -- writing it starts a decode.
+    pub const EXECUTE: usize = 0x300;
+    /// `SetDrvPicSetupOffset` -- guest address (>>8) of the picture-setup struct.
+    pub const SET_DRV_PIC_SETUP_OFFSET: usize = 0x404;
+    /// `SetInBufBaseOffset` -- guest address (>>8) of the bitstream.
+    pub const SET_IN_BUF_BASE_OFFSET: usize = 0x408;
+    /// `SetPictureLumaOffset[0]` -- the output-surface luma offsets (17 entries).
+    pub const SET_PICTURE_LUMA_OFFSET: usize = 0x430;
+    /// `SetPictureChromaOffset[0]` -- the output-surface chroma offsets (17).
+    pub const SET_PICTURE_CHROMA_OFFSET: usize = 0x474;
+}
+
+/// The number of output-surface offset slots (`Array17`).
+pub const SURFACE_SLOTS: usize = 17;
+
+/// Shifts a 256-byte-unit register value into a guest byte address.
+const fn extend_offset(value: u32) -> u64 {
+    (value as u64) << 8
+}
+
+/// The NVDEC register file: a flat word array addressed by byte offset, with
+/// typed accessors for the registers the engine reads.
+pub struct NvdecRegisters {
+    words: Box<[u32; REGISTER_WORDS]>,
+}
+
+impl Default for NvdecRegisters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NvdecRegisters {
+    /// Creates a zeroed register file.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            words: Box::new([0; REGISTER_WORDS]),
+        }
+    }
+
+    /// Reads the register at `byte_offset` (out-of-range reads as 0).
+    #[must_use]
+    pub fn read(&self, byte_offset: usize) -> u32 {
+        self.words.get(byte_offset / 4).copied().unwrap_or(0)
+    }
+
+    /// Writes the register at `byte_offset` (out-of-range is ignored).
+    pub fn write(&mut self, byte_offset: usize, value: u32) {
+        if let Some(word) = self.words.get_mut(byte_offset / 4) {
+            *word = value;
+        }
+    }
+
+    /// The selected codec, if recognised.
+    #[must_use]
+    pub fn application_id(&self) -> Option<ApplicationId> {
+        ApplicationId::from_u32(self.read(offset::SET_APPLICATION_ID))
+    }
+
+    /// Guest address of the picture-setup struct.
+    #[must_use]
+    pub fn picture_setup_address(&self) -> u64 {
+        extend_offset(self.read(offset::SET_DRV_PIC_SETUP_OFFSET))
+    }
+
+    /// Guest address of the input bitstream.
+    #[must_use]
+    pub fn bitstream_address(&self) -> u64 {
+        extend_offset(self.read(offset::SET_IN_BUF_BASE_OFFSET))
+    }
+
+    /// The raw (256-byte-unit) luma offset register for output slot `index`.
+    #[must_use]
+    pub fn picture_luma_offset_raw(&self, index: usize) -> u32 {
+        if index >= SURFACE_SLOTS {
+            return 0;
+        }
+        self.read(offset::SET_PICTURE_LUMA_OFFSET + index * 4)
+    }
+
+    /// The raw (256-byte-unit) chroma offset register for output slot `index`.
+    #[must_use]
+    pub fn picture_chroma_offset_raw(&self, index: usize) -> u32 {
+        if index >= SURFACE_SLOTS {
+            return 0;
+        }
+        self.read(offset::SET_PICTURE_CHROMA_OFFSET + index * 4)
+    }
+
+    /// Guest address of output-surface slot `index`'s luma plane.
+    #[must_use]
+    pub fn picture_luma_address(&self, index: usize) -> u64 {
+        extend_offset(self.picture_luma_offset_raw(index))
+    }
+
+    /// Guest address of output-surface slot `index`'s chroma plane.
+    #[must_use]
+    pub fn picture_chroma_address(&self, index: usize) -> u64 {
+        extend_offset(self.picture_chroma_offset_raw(index))
+    }
+}
+
+/// The NVDEC engine. Holds the register file, the guest-memory accessor, and the
+/// lazily-opened per-codec decoders; decodes when the guest writes `Execute`.
+pub struct NvdecDevice<M: DeviceMemory> {
+    registers: NvdecRegisters,
+    memory: M,
+    h264: Option<FfmpegH264Decoder>,
+    vp8: Option<FfmpegVp8Decoder>,
+    vp9: Option<FfmpegVp9Decoder>,
+}
+
+impl<M: DeviceMemory> NvdecDevice<M> {
+    /// Creates an idle NVDEC engine over `memory`.
+    pub fn new(memory: M) -> Self {
+        Self {
+            registers: NvdecRegisters::new(),
+            memory,
+            h264: None,
+            vp8: None,
+            vp9: None,
+        }
+    }
+
+    /// The register file.
+    #[must_use]
+    pub const fn registers(&self) -> &NvdecRegisters {
+        &self.registers
+    }
+
+    /// The guest-memory accessor.
+    #[must_use]
+    pub const fn memory(&self) -> &M {
+        &self.memory
+    }
+
+    /// Reads the register at `byte_offset`.
+    #[must_use]
+    pub fn read(&self, byte_offset: usize) -> u32 {
+        self.registers.read(byte_offset)
+    }
+
+    /// Writes the register at `byte_offset`. Writing `Execute` dispatches a decode
+    /// and returns the codec it dispatched to (if recognised).
+    pub fn write(&mut self, byte_offset: usize, value: u32) -> Option<ApplicationId> {
+        self.registers.write(byte_offset, value);
+        if byte_offset == offset::EXECUTE {
+            self.execute()
+        } else {
+            None
+        }
+    }
+
+    /// Dispatches a decode to the selected codec, returning which codec it
+    /// dispatched to (if recognised). H.264 decodes end-to-end; the other codecs
+    /// are not yet wired (see [`crate`] docs).
+    fn execute(&mut self) -> Option<ApplicationId> {
+        let application_id = self.registers.application_id()?;
+        match application_id {
+            ApplicationId::H264 => {
+                self.decode_h264();
+            }
+            ApplicationId::Vp8 => {
+                self.decode_vp8();
+            }
+            ApplicationId::Vp9 => {
+                self.decode_vp9();
+            }
+            other => {
+                tracing::warn!(codec = ?other, "NVDEC: unsupported codec, decode skipped");
+            }
+        }
+        Some(application_id)
+    }
+
+    /// Reads the picture-setup and slice bitstream from guest memory, decodes the
+    /// H.264 frame, and writes it back to the output surface in block-linear
+    /// layout. Returns whether a frame was decoded and written. Port of
+    /// `H264Decoder.Decode`.
+    fn decode_h264(&mut self) -> bool {
+        let mut setup = [0u8; PICTURE_INFO_SIZE];
+        self.memory
+            .read(self.registers.picture_setup_address(), &mut setup);
+        let Some(pic) = PictureInfo::parse(&setup) else {
+            return false;
+        };
+
+        let bitstream_size = pic.bitstream_size() as usize;
+        let width = pic.coded_width() as usize;
+        let height = pic.coded_height() as usize;
+        if bitstream_size == 0 || width == 0 || height == 0 {
+            return false;
+        }
+
+        let mut bitstream = vec![0u8; bitstream_size];
+        self.memory
+            .read(self.registers.bitstream_address(), &mut bitstream);
+
+        // Lazily open the libavcodec decoder; bail if it is unavailable.
+        if self.h264.is_none() {
+            match FfmpegH264Decoder::new() {
+                Ok(decoder) => self.h264 = Some(decoder),
+                Err(_) => return false,
+            }
+        }
+
+        let info = pic.convert();
+        let mut frame = FrameBuffer::new(width, height);
+        let produced = {
+            let decoder = self.h264.as_mut().expect("decoder opened above");
+            // Low-delay synchronous decode yields frames immediately without
+            // calling `send_eof()`, preserving reference frames for multi-frame streams.
+            decoder.decode(&info, &mut frame, &bitstream)
+        };
+        if !produced {
+            return false;
+        }
+
+        // NVDEC writeback is block-linear. Only progressive frames are produced
+        // by the libavcodec path; interlaced field writeback is a follow-up.
+        if frame.field() != FrameField::Progressive {
+            return false;
+        }
+
+        let surface_index = pic.output_surface_index() as usize;
+        if surface_index >= SURFACE_SLOTS {
+            return false;
+        }
+        let luma_address = extend_offset(
+            self.registers
+                .picture_luma_offset_raw(surface_index)
+                .wrapping_add(pic.luma_frame_offset()),
+        );
+        let chroma_address = extend_offset(
+            self.registers
+                .picture_chroma_offset_raw(surface_index)
+                .wrapping_add(pic.chroma_frame_offset()),
+        );
+        surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+        true
+    }
+
+    /// Reads the picture-setup and frame bitstream from guest memory, decodes the
+    /// VP8 frame, and writes it back to output surface slot 3 in block-linear
+    /// layout. Returns whether a frame was decoded and written. Port of
+    /// `Vp8Decoder.Decode`.
+    fn decode_vp8(&mut self) -> bool {
+        let mut setup = [0u8; vp8_picture_info::PICTURE_INFO_SIZE];
+        self.memory
+            .read(self.registers.picture_setup_address(), &mut setup);
+        let Some(pic) = Vp8PictureSetup::parse(&setup) else {
+            return false;
+        };
+
+        let bitstream_size = pic.bitstream_size() as usize;
+        let width = usize::from(pic.frame_width());
+        let height = usize::from(pic.frame_height());
+        if bitstream_size == 0 || width == 0 || height == 0 {
+            return false;
+        }
+
+        let mut bitstream = vec![0u8; bitstream_size];
+        self.memory
+            .read(self.registers.bitstream_address(), &mut bitstream);
+
+        if self.vp8.is_none() {
+            match FfmpegVp8Decoder::new() {
+                Ok(decoder) => self.vp8 = Some(decoder),
+                Err(_) => return false,
+            }
+        }
+
+        let info = pic.convert();
+        let mut frame = FrameBuffer::new(width, height);
+        let produced = {
+            let decoder = self.vp8.as_mut().expect("decoder opened above");
+            decoder.decode(&info, &mut frame, &bitstream)
+        };
+        if !produced || frame.field() != FrameField::Progressive {
+            return false;
+        }
+
+        // VP8 always targets output-surface slot 3 (no per-frame plane offset).
+        let luma_address = self.registers.picture_luma_address(VP8_SURFACE_SLOT);
+        let chroma_address = self.registers.picture_chroma_address(VP8_SURFACE_SLOT);
+        surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+        true
+    }
+
+    /// Reads the VP9 picture-setup and tile bitstream from guest memory,
+    /// reconstructs the VP9 headers, decodes via `libavcodec` VP9, and writes
+    /// the frame back to output surface slot 3 in block-linear layout.
+    fn decode_vp9(&mut self) -> bool {
+        let mut setup = [0u8; vp9_picture_info::PICTURE_INFO_SIZE];
+        self.memory
+            .read(self.registers.picture_setup_address(), &mut setup);
+        let Some(pic) = Vp9PictureSetup::parse(&setup) else {
+            return false;
+        };
+
+        let bitstream_size = pic.bitstream_size as usize;
+        let width = usize::from(pic.width);
+        let height = usize::from(pic.height);
+        if bitstream_size == 0 || width == 0 || height == 0 {
+            return false;
+        }
+
+        let mut bitstream = vec![0u8; bitstream_size];
+        self.memory
+            .read(self.registers.bitstream_address(), &mut bitstream);
+
+        if self.vp9.is_none() {
+            match FfmpegVp9Decoder::new() {
+                Ok(decoder) => self.vp9 = Some(decoder),
+                Err(_) => return false,
+            }
+        }
+
+        let mut frame = FrameBuffer::new(width, height);
+        let produced = self
+            .vp9
+            .as_mut()
+            .expect("decoder opened above")
+            .decode(&pic, &mut frame, &bitstream);
+        if !produced || frame.field() != FrameField::Progressive {
+            return false;
+        }
+
+        let luma_address = self.registers.picture_luma_address(VP9_SURFACE_SLOT);
+        let chroma_address = self.registers.picture_chroma_address(VP9_SURFACE_SLOT);
+        surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+        true
+    }
+}
+
+/// Allows `Host1xDevice` to drive `NvdecDevice` through THI register forwarding.
+impl<M: DeviceMemory + Send + Sync> IDeviceState for NvdecDevice<M> {
+    fn read(&self, offset: i32) -> i32 {
+        let value = self.read(usize::try_from(offset).unwrap_or(0));
+        i32::from_ne_bytes(value.to_ne_bytes())
+    }
+
+    fn write(&mut self, offset: i32, data: i32) {
+        let value = u32::from_ne_bytes(data.to_ne_bytes());
+        let _dispatched = self.write(usize::try_from(offset).unwrap_or(0), value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NvdecDevice, extend_offset, offset};
+    use crate::application_id::ApplicationId;
+    use crate::memory::DeviceMemory;
+    use crate::picture_info::PICTURE_INFO_SIZE;
+    use crate::surface_writer::block_linear_size;
+    use crate::vp8_picture_info;
+    use ryujinx_graphics_texture::layout_converter::convert_block_linear_to_linear;
+    use std::cell::RefCell;
+
+    /// A memory that reads as all-zero and discards writes (no decode triggered).
+    struct NullMemory;
+    impl DeviceMemory for NullMemory {
+        fn read(&self, _address: u64, buffer: &mut [u8]) {
+            buffer.fill(0);
+        }
+        fn write(&self, _address: u64, _data: &[u8]) {}
+    }
+
+    fn device() -> NvdecDevice<NullMemory> {
+        NvdecDevice::new(NullMemory)
+    }
+
+    /// A flat guest-memory fake: address == byte index, reads/writes clipped.
+    struct FlatMemory {
+        bytes: RefCell<Vec<u8>>,
+    }
+    impl FlatMemory {
+        fn new(size: usize) -> Self {
+            Self {
+                bytes: RefCell::new(vec![0; size]),
+            }
+        }
+    }
+    impl DeviceMemory for FlatMemory {
+        fn read(&self, address: u64, buffer: &mut [u8]) {
+            let bytes = self.bytes.borrow();
+            let base = usize::try_from(address).expect("test address fits usize");
+            for (i, out) in buffer.iter_mut().enumerate() {
+                *out = bytes.get(base + i).copied().unwrap_or(0);
+            }
+        }
+        fn write(&self, address: u64, data: &[u8]) {
+            let mut bytes = self.bytes.borrow_mut();
+            let base = usize::try_from(address).expect("test address fits usize");
+            for (i, &b) in data.iter().enumerate() {
+                if let Some(slot) = bytes.get_mut(base + i) {
+                    *slot = b;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registers_round_trip_and_extend_offsets() {
+        let mut device = device();
+        // Picture-setup at guest 0x8_0000 -> register holds 0x800 (>>8).
+        device.write(offset::SET_DRV_PIC_SETUP_OFFSET, 0x800);
+        assert_eq!(device.registers().picture_setup_address(), 0x8_0000);
+
+        device.write(offset::SET_PICTURE_LUMA_OFFSET + 2 * 4, 0x1234);
+        assert_eq!(device.registers().picture_luma_address(2), 0x1234 << 8);
+        assert_eq!(device.read(offset::SET_PICTURE_LUMA_OFFSET + 2 * 4), 0x1234);
+    }
+
+    #[test]
+    fn execute_dispatches_to_the_selected_codec() {
+        let mut device = device();
+        // Non-Execute writes don't dispatch.
+        assert_eq!(
+            device.write(offset::SET_APPLICATION_ID, ApplicationId::H264 as u32),
+            None
+        );
+        // Writing Execute dispatches to the codec in SetApplicationId. With all-zero
+        // picture-setup the H.264 decode is a no-op, but the dispatch is reported.
+        assert_eq!(device.write(offset::EXECUTE, 0), Some(ApplicationId::H264));
+
+        device.write(offset::SET_APPLICATION_ID, ApplicationId::Vp9 as u32);
+        assert_eq!(device.write(offset::EXECUTE, 0), Some(ApplicationId::Vp9));
+    }
+
+    /// A 64x64 red H.264 Annex-B keyframe (SPS + PPS + IDR), the same fixture the
+    /// libavcodec decoder test uses.
+    const RED_64X64: &[u8] = include_bytes!("../tests/fixtures/red_64x64.264");
+
+    /// A 64x64 red VP8 key frame (raw, including its 10-byte uncompressed header),
+    /// extracted from a libvpx-encoded IVF.
+    const RED_VP8: &[u8] = include_bytes!("../tests/fixtures/red_64x64.vp8");
+
+    /// A 64x64 red VP9 key frame (18B uncompressed + 3B compressed + 22B tiles).
+    const RED_VP9: &[u8] = include_bytes!("../tests/fixtures/red_64x64.vp9");
+
+    fn extract_h264_nal(data: &[u8], wanted: u8) -> Vec<u8> {
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 3 <= data.len() {
+            if data[i..i + 3] == [0, 0, 1] {
+                starts.push(i + 3);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        for (idx, &payload) in starts.iter().enumerate() {
+            if data[payload] & 0x1f == wanted {
+                let end = starts.get(idx + 1).map_or(data.len(), |&next| next - 3);
+                let mut nal = vec![0, 0, 0, 1];
+                nal.extend_from_slice(&data[payload..end]);
+                return nal;
+            }
+        }
+        panic!("no H.264 NAL of type {wanted} found");
+    }
+
+    fn write_u16(buf: &mut [u8], off: usize, value: u16) {
+        buf[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    fn write_u32(buf: &mut [u8], off: usize, value: u32) {
+        buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn write_u64(buf: &mut [u8], off: usize, value: u64) {
+        buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// End-to-end (M13.2): program the engine's registers, lay a picture-setup
+    /// struct and headerless IDR slice out in guest memory, execute 3 frames
+    /// consecutively on the same device (verifying no `send_eof()` poisoning),
+    /// and verify the decoded block-linear surface in guest RAM.
+    #[test]
+    fn execute_decodes_h264_and_writes_block_linear_frame() {
+        const SETUP_UNIT: u32 = 0x10; // -> 0x1000
+        const BITSTREAM_UNIT: u32 = 0x20; // -> 0x2000
+        const LUMA_UNIT: u32 = 0x100; // -> 0x10000
+        const CHROMA_UNIT: u32 = 0x200; // -> 0x20000
+        const SURFACE_INDEX: usize = 0;
+
+        // Real Tegra NVDEC delivers headerless IDR slices + PictureInfo.
+        let idr_slice = extract_h264_nal(RED_64X64, 5);
+        let mut setup = vec![0u8; PICTURE_INFO_SIZE];
+        let bitstream_size = u32::try_from(idr_slice.len()).expect("fixture fits u32");
+        write_u32(&mut setup, 0x48, bitstream_size); // BitstreamSize
+        write_u32(&mut setup, 0x58, 2); // Log2MaxPicOrderCntLsbMinus4
+        write_u32(&mut setup, 0x60, 1); // FrameMbsOnlyFlag
+        write_u32(&mut setup, 0x64, 4); // PicWidthInMbs  -> 64px
+        write_u32(&mut setup, 0x68, 4); // PicHeightInMbs -> 64px
+        write_u32(&mut setup, 0x70, 1); // EntropyCodingModeFlag (CABAC)
+        write_u32(&mut setup, 0x78, 2); // NumRefIdxL0ActiveMinus1
+        write_u32(&mut setup, 0x80, 1); // DeblockingFilterControlPresentFlag
+        write_u32(&mut setup, 0x88, 1); // Transform8x8ModeFlag
+        let flags: u64 = (1 << 1) // direct_8x8_inference
+            | (1 << 2) // weighted_pred
+            | (1 << 12) // chroma_format_idc = 1
+            | (0x3D << 16) // pic_init_qp_minus26 = -3
+            | (0x1E << 22) // chroma_qp_index_offset = -2
+            | (0x1E << 27) // second_chroma_qp_index_offset = -2
+            | (2 << 32); // weighted_bipred_idc = 2
+        write_u64(&mut setup, 0xB0, flags);
+        // Flat default 4x4 & 8x8 scaling matrices (16).
+        setup[0x1C0..0x2A0].fill(16);
+
+        let mem = FlatMemory::new(0x40000);
+        mem.write(extend_offset(SETUP_UNIT), &setup);
+        mem.write(extend_offset(BITSTREAM_UNIT), &idr_slice);
+
+        let mut device = NvdecDevice::new(mem);
+        device.write(offset::SET_APPLICATION_ID, ApplicationId::H264 as u32);
+        device.write(offset::SET_DRV_PIC_SETUP_OFFSET, SETUP_UNIT);
+        device.write(offset::SET_IN_BUF_BASE_OFFSET, BITSTREAM_UNIT);
+        device.write(
+            offset::SET_PICTURE_LUMA_OFFSET + SURFACE_INDEX * 4,
+            LUMA_UNIT,
+        );
+        device.write(
+            offset::SET_PICTURE_CHROMA_OFFSET + SURFACE_INDEX * 4,
+            CHROMA_UNIT,
+        );
+
+        let luma_addr = device.registers().picture_luma_address(SURFACE_INDEX);
+        let bl_size = block_linear_size(64, 64, 1);
+        for frame_idx in 0..3 {
+            // Clear output surface before each frame to prove every frame writes fresh pixels.
+            device.memory().write(luma_addr, &vec![0u8; bl_size]);
+            assert_eq!(device.write(offset::EXECUTE, 0), Some(ApplicationId::H264));
+
+            let mut block_linear = vec![0u8; bl_size];
+            device.memory().read(luma_addr, &mut block_linear);
+            let mut luma = vec![0u8; 64 * 64];
+            convert_block_linear_to_linear(&mut luma, 64, 64, 64, 1, 2, &block_linear);
+
+            assert_ne!(
+                luma[0], 0,
+                "frame {frame_idx}: decoded luma should be non-zero"
+            );
+            assert!(
+                luma.iter().all(|&p| p.abs_diff(luma[0]) <= 2),
+                "frame {frame_idx}: uniform luma"
+            );
+        }
+    }
+
+    /// End-to-end VP8: program the registers, lay a VP8 picture-setup struct and a
+    /// header-less VP8 frame (the fixture with its 10-byte uncompressed header
+    /// stripped) in guest memory, write `Execute`, and verify the decoded frame is
+    /// written back to output-surface slot 3 in block-linear layout.
+    #[test]
+    fn execute_decodes_vp8_and_writes_block_linear_frame() {
+        const SETUP_UNIT: u32 = 0x10;
+        const BITSTREAM_UNIT: u32 = 0x20;
+        const LUMA_UNIT: u32 = 0x100;
+        const CHROMA_UNIT: u32 = 0x200;
+
+        // NVDEC delivers the frame without its 10-byte key-frame header.
+        let headerless = &RED_VP8[10..];
+        let mut setup = vec![0u8; vp8_picture_info::PICTURE_INFO_SIZE];
+        write_u16(&mut setup, 0x38, 64); // FrameWidth
+        write_u16(&mut setup, 0x3A, 64); // FrameHeight
+        setup[0x3C] = 1; // KeyFrame
+        setup[0x3D] = 0; // Version
+        write_u32(&mut setup, 0x40, 30); // FirstPartSize
+        write_u32(&mut setup, 0x48, u32::try_from(headerless.len()).unwrap()); // VLDBufferSize
+
+        let mem = FlatMemory::new(0x40000);
+        mem.write(extend_offset(SETUP_UNIT), &setup);
+        mem.write(extend_offset(BITSTREAM_UNIT), headerless);
+
+        let mut device = NvdecDevice::new(mem);
+        device.write(offset::SET_APPLICATION_ID, ApplicationId::Vp8 as u32);
+        device.write(offset::SET_DRV_PIC_SETUP_OFFSET, SETUP_UNIT);
+        device.write(offset::SET_IN_BUF_BASE_OFFSET, BITSTREAM_UNIT);
+        // VP8 decodes into surface slot 3.
+        device.write(offset::SET_PICTURE_LUMA_OFFSET + 3 * 4, LUMA_UNIT);
+        device.write(offset::SET_PICTURE_CHROMA_OFFSET + 3 * 4, CHROMA_UNIT);
+
+        assert_eq!(device.write(offset::EXECUTE, 0), Some(ApplicationId::Vp8));
+
+        let luma_addr = device.registers().picture_luma_address(3);
+        let mut block_linear = vec![0u8; block_linear_size(64, 64, 1)];
+        device.memory().read(luma_addr, &mut block_linear);
+
+        let mut luma = vec![0u8; 64 * 64];
+        convert_block_linear_to_linear(&mut luma, 64, 64, 64, 1, 2, &block_linear);
+
+        assert_ne!(
+            luma[0], 0,
+            "decoded luma should be non-zero for a red frame"
+        );
+        assert!(
+            luma.iter().all(|&p| p.abs_diff(luma[0]) <= 2),
+            "decoded luma should be uniform"
+        );
+    }
+
+    #[test]
+    fn execute_decodes_vp9_and_writes_block_linear_frame() {
+        use crate::vp9_picture_info::{self, frame_flags};
+        const SETUP_UNIT: u32 = 0x10;
+        const BITSTREAM_UNIT: u32 = 0x20;
+        const LUMA_UNIT: u32 = 0x100;
+        const CHROMA_UNIT: u32 = 0x200;
+
+        let tiles = &RED_VP9[21..];
+        let mut setup = vec![0u8; vp9_picture_info::PICTURE_INFO_SIZE];
+        write_u32(&mut setup, 0x30, u32::try_from(tiles.len()).unwrap());
+        write_u16(&mut setup, 0x60, 64); // width
+        write_u16(&mut setup, 0x62, 64); // height
+        write_u32(&mut setup, 0x68, frame_flags::IS_KEY_FRAME);
+        setup[0x72] = 33; // base_q_index
+        setup[0x77] = 3; // tx_mode = ALLOW_32X32
+        setup[0xE4] = 1; // mode_ref_delta_enabled
+        setup[0xE5] = 1; // ref_deltas = [1, 0, -1, -1]
+        setup[0xE7] = 0xFF;
+        setup[0xE8] = 0xFF;
+
+        let mem = FlatMemory::new(0x40000);
+        mem.write(extend_offset(SETUP_UNIT), &setup);
+        mem.write(extend_offset(BITSTREAM_UNIT), tiles);
+
+        let mut device = NvdecDevice::new(mem);
+        device.write(offset::SET_APPLICATION_ID, ApplicationId::Vp9 as u32);
+        device.write(offset::SET_DRV_PIC_SETUP_OFFSET, SETUP_UNIT);
+        device.write(offset::SET_IN_BUF_BASE_OFFSET, BITSTREAM_UNIT);
+        device.write(offset::SET_PICTURE_LUMA_OFFSET + 3 * 4, LUMA_UNIT);
+        device.write(offset::SET_PICTURE_CHROMA_OFFSET + 3 * 4, CHROMA_UNIT);
+
+        assert_eq!(device.write(offset::EXECUTE, 0), Some(ApplicationId::Vp9));
+
+        let luma_addr = device.registers().picture_luma_address(3);
+        let mut block_linear = vec![0u8; block_linear_size(64, 64, 1)];
+        device.memory().read(luma_addr, &mut block_linear);
+        let mut luma = vec![0u8; 64 * 64];
+        convert_block_linear_to_linear(&mut luma, 64, 64, 64, 1, 2, &block_linear);
+
+        assert_ne!(luma[0], 0, "decoded VP9 luma should be non-zero");
+        assert!(
+            luma.iter().all(|&p| p.abs_diff(luma[0]) <= 2),
+            "decoded VP9 luma should be uniform"
+        );
+    }
+}

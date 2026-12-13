@@ -1,0 +1,586 @@
+//! Bitmap-backed multi-region tracking handle.
+//!
+//! Mirrors C# `MultiRegionHandle` and `IMultiRegionHandle`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::Mutex;
+
+use super::MemoryTracking;
+use super::bitmap::BitMap;
+use super::concurrent_bitmap::ConcurrentBitmap;
+use super::flags::RegionFlags;
+use super::region_handle::RegionHandle;
+
+/// Sequenced-query bookkeeping.
+///
+/// Mirrors the C# `_sequenceNumber` / `_sequenceNumberBitmap` /
+/// `_dirtyCheckedBitmap` / `_uncheckedHandles` fields (grouped under one lock
+/// because the Rust query methods take `&self`).
+struct SequenceState {
+    /// Mirrors C# `_sequenceNumber`.
+    sequence_number: i32,
+    /// Handles already checked during the current sequence number.
+    /// Mirrors C# `_sequenceNumberBitmap`.
+    sequence_bitmap: BitMap,
+    /// Handles whose last sequenced check found them clean.
+    /// Mirrors C# `_dirtyCheckedBitmap`.
+    dirty_checked_bitmap: BitMap,
+    /// Mirrors C# `_uncheckedHandles`.
+    unchecked_handles: usize,
+}
+
+/// A region handle that tracks a large region using many smaller handles.
+///
+/// Provides granular tracking that can be used to track partial updates,
+/// backed by a bitmap to improve performance when scanning large regions.
+///
+/// Mirrors C# `MultiRegionHandle`. The C# query paths parse the dirty bitmap
+/// 64 bits at a time; the Rust port iterates the handles directly (each
+/// handle's dirty bit lives in the same shared bitmap, so the observable
+/// behavior is identical — the mask parsing is purely a scanning
+/// optimization).
+pub struct MultiRegionHandle {
+    /// A list of region handles for each granularity sized chunk of the
+    /// whole region.
+    handles: Vec<Arc<RegionHandle>>,
+    address: u64,
+    granularity: u64,
+    size: u64,
+    /// The shared bitmap holding every child handle's dirty bit.
+    dirty_bitmap: Arc<ConcurrentBitmap>,
+    /// Mirrors C# `Dirty`; shared (`Arc`) with the child handles' parent
+    /// write signal (C# `Parent?.SignalWrite()`).
+    dirty: Arc<AtomicBool>,
+    seq: Mutex<SequenceState>,
+}
+
+impl MultiRegionHandle {
+    /// Wire a child handle's parent write notification to the shared dirty
+    /// flag. Mirrors C# `handle.Parent = this` (the parent's `SignalWrite`
+    /// sets `Dirty`).
+    fn wire_parent(handle: &RegionHandle, dirty: &Arc<AtomicBool>) {
+        let dirty = Arc::clone(dirty);
+        handle.set_parent_dirty_signal(Box::new(move || dirty.store(true, Ordering::Release)));
+    }
+
+    /// Create a new multi-region handle.
+    ///
+    /// Mirrors the C# `MultiRegionHandle` constructor, including inheriting
+    /// state from existing handles: gaps are filled with new handles, and
+    /// old handles larger than the granularity copy their state onto new
+    /// granular handles and are disposed (dropped).
+    pub(crate) fn new(
+        tracking: &MemoryTracking,
+        address: u64,
+        size: u64,
+        existing_handles: Option<Vec<RegionHandle>>,
+        granularity: u64,
+        id: i32,
+        flags: RegionFlags,
+    ) -> Self {
+        #[allow(clippy::cast_possible_truncation)]
+        let handle_count = size.div_ceil(granularity) as usize;
+        let dirty_bitmap = Arc::new(ConcurrentBitmap::new(handle_count, true));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let mut handles: Vec<Arc<RegionHandle>> = Vec::with_capacity(handle_count);
+
+        let mut i = 0_usize;
+
+        if let Some(existing) = existing_handles {
+            // Inherit from the handles we were given. Any gaps must be
+            // filled with new handles, and old handles larger than our
+            // granularity must copy their state onto new granular handles
+            // and be disposed. It is assumed that the provided handles do
+            // not overlap, are in order, are on page boundaries, and don't
+            // extend past the requested range.
+            for old_handle in existing {
+                #[allow(clippy::cast_possible_truncation)]
+                let start_index = ((old_handle.real_address() - address) / granularity) as usize;
+
+                // Fill any gap left before this handle.
+                while i < start_index {
+                    let fill = tracking.begin_tracking_bitmap(
+                        address + i as u64 * granularity,
+                        granularity,
+                        Arc::clone(&dirty_bitmap),
+                        i,
+                        id,
+                        flags,
+                    );
+                    Self::wire_parent(&fill, &dirty);
+                    handles.push(Arc::new(fill));
+                    i += 1;
+                }
+
+                // Mirrors C# `lock (tracking.TrackingLock)` around the
+                // state transfer.
+                let _guard = tracking.inner().tracking_lock.lock();
+
+                if old_handle.size() == granularity {
+                    Self::wire_parent(&old_handle, &dirty);
+                    old_handle.replace_bitmap(&dirty_bitmap, i);
+                    handles.push(Arc::new(old_handle));
+                    i += 1;
+                } else {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let end_index =
+                        ((old_handle.real_end_address() - address) / granularity) as usize;
+
+                    while i < end_index {
+                        let split = tracking.begin_tracking_bitmap(
+                            address + i as u64 * granularity,
+                            granularity,
+                            Arc::clone(&dirty_bitmap),
+                            i,
+                            id,
+                            flags,
+                        );
+                        Self::wire_parent(&split, &dirty);
+                        split.reprotect(old_handle.dirty());
+
+                        if let Some(signal) = old_handle.pre_action_shared() {
+                            split.register_action_shared(signal);
+                        }
+
+                        handles.push(Arc::new(split));
+                        i += 1;
+                    }
+
+                    // Mirrors C# `handle.Dispose()`: unlink the old handle.
+                    drop(old_handle);
+                }
+            }
+        }
+
+        // Fill any remaining space with new handles.
+        while i < handle_count {
+            let handle = tracking.begin_tracking_bitmap(
+                address + i as u64 * granularity,
+                granularity,
+                Arc::clone(&dirty_bitmap),
+                i,
+                id,
+                flags,
+            );
+            Self::wire_parent(&handle, &dirty);
+            handles.push(Arc::new(handle));
+            i += 1;
+        }
+
+        Self {
+            handles,
+            address,
+            granularity,
+            size,
+            dirty_bitmap,
+            dirty,
+            seq: Mutex::new(SequenceState {
+                sequence_number: 0,
+                sequence_bitmap: BitMap::new(handle_count),
+                dirty_checked_bitmap: BitMap::new(handle_count),
+                unchecked_handles: handle_count,
+            }),
+        }
+    }
+
+    /// Whether any sub-region has been written to since the last full query.
+    /// Mirrors C# `Dirty`.
+    #[must_use]
+    pub fn dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Signal that a write occurred (called from child handles).
+    /// Mirrors C# `SignalWrite`.
+    pub fn signal_write(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Handle index range covered by `[address, address + size)`.
+    #[allow(clippy::cast_possible_truncation)]
+    const fn handle_range(&self, address: u64, size: u64) -> (usize, usize) {
+        let start = ((address - self.address) / self.granularity) as usize;
+        let last = ((address + size - 1 - self.address) / self.granularity) as usize;
+        (start, last)
+    }
+
+    /// Force a range of handles dirty.
+    ///
+    /// Mirrors C# `ForceDirty(ulong, ulong)`: forced handles also have their
+    /// sequence-checked state cleared so the next sequenced query reports
+    /// them.
+    pub fn force_dirty(&self, address: u64, size: u64) {
+        self.dirty.store(true, Ordering::Release);
+
+        let (start, last) = self.handle_range(address, size);
+
+        {
+            let mut seq = self.seq.lock();
+            for i in start..=last {
+                if seq.sequence_bitmap.clear_bit(i) {
+                    seq.unchecked_handles += 1;
+                }
+            }
+        }
+
+        for i in start..=last {
+            self.handles[i].force_dirty();
+        }
+    }
+
+    /// Query all modified sub-regions, calling `action` with `(address, size)`
+    /// for each contiguous dirty region.
+    ///
+    /// Mirrors C# `QueryModified(Action)`.
+    pub fn query_modified(&self, action: &dyn Fn(u64, u64)) {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+
+        self.query_modified_range(self.address, self.size, action);
+    }
+
+    /// Query modified sub-regions within a specific range.
+    ///
+    /// Mirrors C# `QueryModified(ulong, ulong, Action)`.
+    pub fn query_modified_range(&self, address: u64, size: u64, action: &dyn Fn(u64, u64)) {
+        let (start, last) = self.handle_range(address, size);
+
+        let mut rg_start = self.address + start as u64 * self.granularity;
+
+        if start == last {
+            let handle = &self.handles[start];
+
+            if handle.dirty() {
+                handle.reprotect(false);
+                action(rg_start, handle.real_size());
+            }
+
+            return;
+        }
+
+        let mut rg_size = 0_u64;
+        // Mirrors the C# `prevHandle` gap logic in `ParseDirtyBits`: a clean
+        // handle between dirty ones flushes the accumulated range and the
+        // next dirty handle restarts it at its real address.
+        let mut next_expected = start;
+
+        for i in start..=last {
+            // Mirrors C# `ParseDirtyBits` visiting only set bits of the
+            // shared dirty bitmap.
+            if !self.dirty_bitmap.is_set(i) {
+                continue;
+            }
+
+            let handle = &self.handles[i];
+
+            if i != next_expected {
+                // Submit handles scanned until the gap as dirty.
+                if rg_size != 0 {
+                    action(rg_start, rg_size);
+                    rg_size = 0;
+                }
+
+                rg_start = handle.real_address();
+            }
+
+            // Mirrors the C# re-check of `handle.Dirty` after reading the
+            // bitmap word.
+            if handle.dirty() {
+                rg_size += handle.real_size();
+                handle.reprotect(false);
+            }
+
+            next_expected = i + 1;
+        }
+
+        if rg_size != 0 {
+            action(rg_start, rg_size);
+        }
+    }
+
+    /// Query with sequence number deduplication: each handle is only checked
+    /// once per sequence number, so repeated queries within one "frame" are
+    /// cheap.
+    ///
+    /// Mirrors C# `QueryModified(ulong, ulong, Action, int)`.
+    #[allow(clippy::significant_drop_tightening)]
+    pub fn query_modified_seq(
+        &self,
+        address: u64,
+        size: u64,
+        action: &dyn Fn(u64, u64),
+        sequence_number: i32,
+    ) {
+        let (start, last) = self.handle_range(address, size);
+
+        let mut rg_start = self.address + start as u64 * self.granularity;
+
+        let mut seq = self.seq.lock();
+
+        if sequence_number != seq.sequence_number {
+            if seq.unchecked_handles != self.handles.len() {
+                seq.sequence_bitmap.clear();
+                seq.unchecked_handles = self.handles.len();
+            }
+
+            seq.sequence_number = sequence_number;
+        }
+
+        if start == last {
+            let handle = &self.handles[start];
+
+            if seq.sequence_bitmap.set(start) {
+                seq.unchecked_handles -= 1;
+
+                if handle.dirty_or_volatile() {
+                    handle.reprotect(false);
+                    action(rg_start, handle.real_size());
+                }
+            }
+
+            return;
+        }
+
+        if seq.unchecked_handles == 0 {
+            return;
+        }
+
+        let mut rg_size = 0_u64;
+        let mut next_expected = start;
+
+        for i in start..=last {
+            // Skip handles already checked during this sequence number
+            // (mirrors masking with `~seqMasks` in C# `ParseDirtyBits`).
+            if !seq.sequence_bitmap.set(i) {
+                continue;
+            }
+
+            seq.unchecked_handles -= 1;
+
+            let handle = &self.handles[i];
+
+            if self.dirty_bitmap.is_set(i) {
+                if i != next_expected {
+                    // Submit handles scanned until the gap as dirty.
+                    if rg_size != 0 {
+                        action(rg_start, rg_size);
+                        rg_size = 0;
+                    }
+
+                    rg_start = handle.real_address();
+                }
+
+                rg_size += handle.real_size();
+
+                // Mirrors C# `handle.Reprotect(false, (checkMasks[index] &
+                // bitValue) == 0)`: the check is "consecutive" when the last
+                // sequenced check did not find the handle clean.
+                let consecutive_check = !seq.dirty_checked_bitmap.is_set(i);
+                handle.reprotect_with_check(false, consecutive_check);
+                seq.dirty_checked_bitmap.clear_bit(i);
+
+                next_expected = i + 1;
+            } else {
+                // Mirrors C# `checkMasks[index] |= checkMask` (clean,
+                // newly-checked handles are marked checked-clean).
+                seq.dirty_checked_bitmap.set(i);
+            }
+        }
+
+        if rg_size != 0 {
+            action(rg_start, rg_size);
+        }
+    }
+
+    /// Access the underlying handles (for testing / advanced usage).
+    /// Mirrors C# `Handles`.
+    #[must_use]
+    pub fn handles(&self) -> &[Arc<RegionHandle>] {
+        &self.handles
+    }
+
+    /// Register an action on all handles within the given address range.
+    /// The action is automatically removed from a handle after it runs.
+    ///
+    /// Mirrors C# `RegisterAction(ulong, ulong, RegionSignal)`; the shared
+    /// callback is distributed to every covered sub-handle, exactly like the
+    /// single C# delegate instance.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn register_action(
+        &self,
+        address: u64,
+        size: u64,
+        action: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) {
+        let (start, last) = self.handle_range(address, size);
+
+        for i in start..=last {
+            self.handles[i].register_action_shared(Arc::clone(&action));
+        }
+    }
+
+    /// Register a precise action on all handles within the given address range.
+    ///
+    /// Mirrors C# `RegisterPreciseAction(ulong, ulong, PreciseRegionSignal)`.
+    /// The shared callback is cloned (via `Arc`) for each sub-handle, then
+    /// wrapped in a `Box` to satisfy `RegionHandle::register_precise_action`.
+    // Takes the `Arc` by value: callers transfer one shared reference that is
+    // then distributed (cloned) across the covered sub-handles.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn register_precise_action(
+        &self,
+        address: u64,
+        size: u64,
+        action: Arc<dyn Fn(u64, u64, bool) -> bool + Send + Sync>,
+    ) {
+        let (start, last) = self.handle_range(address, size);
+
+        for i in start..=last {
+            let cloned = Arc::clone(&action);
+            self.handles[i].register_precise_action(Box::new(move |a, s, w| cloned(a, s, w)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enums::MemoryPermission;
+    use crate::tracking::{MemoryTracking, TrackableMemory};
+    use std::sync::atomic::AtomicU64;
+
+    struct MockMem;
+    impl TrackableMemory for MockMem {
+        fn is_range_mapped(&self, _va: u64, _size: u64) -> bool {
+            true
+        }
+        fn tracking_reprotect(&self, _va: u64, _size: u64, _perm: MemoryPermission, _guest: bool) {}
+    }
+
+    fn make_tracking() -> MemoryTracking {
+        MemoryTracking::new(Box::new(MockMem), 4096, false)
+    }
+
+    #[test]
+    fn granular_tracking() {
+        let tracking = make_tracking();
+        let multi =
+            tracking.begin_granular_tracking(0x0, 0x4000, None, 0x1000, 0, RegionFlags::NONE);
+        assert_eq!(multi.handles().len(), 4);
+        assert!(multi.dirty());
+    }
+
+    #[test]
+    fn query_modified_reports_dirty() {
+        let tracking = make_tracking();
+        let multi =
+            tracking.begin_granular_tracking(0x0, 0x4000, None, 0x1000, 0, RegionFlags::NONE);
+
+        let total = Arc::new(AtomicU64::new(0));
+        let t = total.clone();
+        multi.query_modified(&move |_addr, size| {
+            t.fetch_add(size, Ordering::Relaxed);
+        });
+        // All 4 pages should be dirty initially
+        assert_eq!(total.load(Ordering::Relaxed), 0x4000);
+    }
+
+    #[test]
+    fn force_dirty_range() {
+        let tracking = make_tracking();
+        let multi =
+            tracking.begin_granular_tracking(0x0, 0x4000, None, 0x1000, 0, RegionFlags::NONE);
+
+        // Consume all dirty flags
+        multi.query_modified(&|_a, _s| {});
+        assert!(!multi.dirty());
+
+        // Force only page 1 dirty
+        multi.force_dirty(0x1000, 0x1000);
+        assert!(multi.dirty(), "force_dirty sets the aggregate flag");
+
+        let dirty_addr = Arc::new(AtomicU64::new(0));
+        let d = dirty_addr.clone();
+        multi.query_modified(&move |addr, _size| {
+            d.store(addr, Ordering::Relaxed);
+        });
+        assert_eq!(dirty_addr.load(Ordering::Relaxed), 0x1000);
+    }
+
+    #[test]
+    fn write_event_signals_parent_dirty_flag() {
+        let tracking = make_tracking();
+        let multi =
+            tracking.begin_granular_tracking(0x0, 0x4000, None, 0x1000, 0, RegionFlags::NONE);
+
+        multi.query_modified(&|_a, _s| {});
+        assert!(!multi.dirty());
+
+        // A guest write to one sub-region raises the aggregate dirty flag
+        // through the parent signal (C# `Parent?.SignalWrite()`).
+        assert!(tracking.virtual_memory_event(0x2000, 4, true, false, None, false));
+        assert!(multi.dirty());
+    }
+
+    #[test]
+    fn inherits_state_from_larger_handle() {
+        let tracking = make_tracking();
+
+        // A dirty two-page handle...
+        let old = tracking.begin_tracking(0x0, 0x2000, 0, RegionFlags::NONE);
+        old.force_dirty();
+
+        // ...inherited by a granular handle over four pages.
+        let multi = tracking.begin_granular_tracking(
+            0x0,
+            0x4000,
+            Some(vec![old]),
+            0x1000,
+            0,
+            RegionFlags::NONE,
+        );
+
+        // The two inherited pages are dirty; the two fresh ones are dirty
+        // too (new handles are born dirty).
+        assert!(multi.handles()[0].dirty());
+        assert!(multi.handles()[1].dirty());
+        assert!(multi.handles()[2].dirty());
+        assert!(multi.handles()[3].dirty());
+
+        // The old handle was disposed: only the four granular regions
+        // remain.
+        assert_eq!(tracking.get_region_count(), 4);
+    }
+
+    #[test]
+    fn inherits_granularity_matched_handle() {
+        let tracking = make_tracking();
+
+        let old = tracking.begin_tracking(0x1000, 0x1000, 0, RegionFlags::NONE);
+        old.reprotect(false);
+        assert!(!old.dirty());
+
+        let multi = tracking.begin_granular_tracking(
+            0x0,
+            0x3000,
+            Some(vec![old]),
+            0x1000,
+            0,
+            RegionFlags::NONE,
+        );
+
+        // The matching handle was adopted as-is: it keeps its clean state
+        // while the fill handles are born dirty.
+        assert!(multi.handles()[0].dirty());
+        assert!(!multi.handles()[1].dirty());
+        assert!(multi.handles()[2].dirty());
+
+        // Its dirty bit now lives in the shared bitmap: a write event both
+        // dirties the handle and shows up in a range query.
+        assert!(tracking.virtual_memory_event(0x1000, 4, true, false, None, false));
+        assert!(multi.handles()[1].dirty());
+    }
+}

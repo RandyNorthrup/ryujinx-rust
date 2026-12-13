@@ -1,0 +1,20 @@
+[package]
+name = "ryujinx-graphics-shader"
+description = "Maxwell GPU shader decompiler and translator (GLSL/SPIR-V output)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-graphics-gal = { workspace = true }
+spv-generator = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+num_enum = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

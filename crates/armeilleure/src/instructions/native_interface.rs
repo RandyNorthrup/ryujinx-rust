@@ -1,0 +1,407 @@
+//! Runtime bridge between JIT-generated code and the managed runtime.
+//!
+//! Mirrors the C# `NativeInterface` static class. Uses thread-local storage
+//! to hold the per-thread `ExecutionContext`, `MemoryManager`, and
+//! `TranslatorRef` so that JIT callbacks can reach them without global state.
+//!
+//! # Architecture
+//!
+//! The emitters generate IR that calls function pointers to
+//! `NativeInterface` entry points. At JIT link time these pointers are
+//! resolved to the functions below. Each function retrieves the current
+//! thread's context from TLS and delegates to the appropriate service.
+//!
+//! The `TranslatorRef` trait abstracts the two Translator operations that
+//! `NativeInterface` needs (function lookup and cache invalidation) so that
+//! the translation layer can supply its concrete implementation later.
+
+#![allow(dead_code)]
+
+use crate::memory::MemoryManager;
+use crate::state::{ExecutionContext, NativeContext, V128};
+use std::cell::RefCell;
+
+// =========================================================================
+// Translator trait (subset needed by NativeInterface)
+// =========================================================================
+
+/// Minimal trait for the translator operations `NativeInterface` requires.
+///
+/// The full `Translator` type will implement this when the translation
+/// pipeline is ported (M2.7).
+pub trait TranslatorRef {
+    /// Look up or compile the function at `address` and return its native
+    /// function pointer.
+    fn get_or_translate(&self, address: u64, is_aarch32: bool) -> usize;
+
+    /// Invalidate JIT cache for the given region.
+    fn invalidate_jit_cache_region(&self, address: u64, size: usize);
+
+    /// Enqueue an address for re-translation.
+    fn enqueue_for_rejit(&self, address: u64, is_aarch32: bool);
+}
+
+// =========================================================================
+// Thread context (TLS)
+// =========================================================================
+
+/// Per-thread context bundle stored in thread-local storage.
+struct ThreadContext<M: MemoryManager, T: TranslatorRef> {
+    context: *mut ExecutionContext,
+    memory: *mut M,
+    translator: *const T,
+}
+
+// SAFETY: ThreadContext is only accessed from the thread that registered it.
+// The raw pointers are valid for the lifetime of the JIT execution on that
+// thread. Registration and unregistration are balanced.
+unsafe impl<M: MemoryManager, T: TranslatorRef> Send for ThreadContext<M, T> {}
+
+// We use type-erased raw pointers in the actual TLS cell because Rust's
+// thread_local! doesn't support generic statics. The typed API below
+// ensures safety at the call boundary.
+
+struct RawThreadContext {
+    context: *mut ExecutionContext,
+    memory: *mut dyn MemoryManagerVTable,
+    translator: *const dyn TranslatorRefVTable,
+}
+
+// Trait-object-safe subsets for type erasure in TLS.
+trait MemoryManagerVTable: MemoryManager {}
+impl<T: MemoryManager> MemoryManagerVTable for T {}
+
+trait TranslatorRefVTable: TranslatorRef {}
+impl<T: TranslatorRef> TranslatorRefVTable for T {}
+
+thread_local! {
+    static THREAD_CTX: RefCell<Option<RawThreadContext>> = const { RefCell::new(None) };
+}
+
+/// Handler invoked when guest code executes `SVC`.
+///
+/// Receives the address of the `SVC` instruction and its 16-bit immediate. The
+/// handler reaches guest register state through whatever it captured (typically
+/// a pointer to the running [`crate::state::NativeContext`]).
+pub type SupervisorCallHandler = Box<dyn FnMut(u64, i32)>;
+
+thread_local! {
+    static SVC_HANDLER: RefCell<Option<SupervisorCallHandler>> = const { RefCell::new(None) };
+}
+
+/// Register the current thread's supervisor-call handler.
+///
+/// This is the hook the kernel uses to service `SVC`s: the handler reads the
+/// SVC arguments from the guest registers, dispatches to the kernel, and writes
+/// results back. Replaces any previously-registered handler.
+pub fn set_supervisor_call_handler(handler: SupervisorCallHandler) {
+    SVC_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+/// Remove the current thread's supervisor-call handler.
+pub fn clear_supervisor_call_handler() {
+    SVC_HANDLER.with(|cell| *cell.borrow_mut() = None);
+}
+
+// =========================================================================
+// Registration
+// =========================================================================
+
+/// Register the current thread's execution context, memory manager, and
+/// translator. Must be called before any JIT code executes on this thread.
+///
+/// # Safety
+///
+/// The caller must ensure that `context`, `memory`, and `translator` remain
+/// valid for the entire duration of JIT execution on this thread, and that
+/// `unregister_thread` is called before they are dropped.
+pub unsafe fn register_thread<M: MemoryManager + 'static, T: TranslatorRef + 'static>(
+    context: &mut ExecutionContext,
+    memory: &mut M,
+    translator: &T,
+) {
+    THREAD_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(RawThreadContext {
+            context: std::ptr::from_mut::<ExecutionContext>(context),
+            memory: std::ptr::from_mut::<M>(memory) as *mut dyn MemoryManagerVTable,
+            translator: std::ptr::from_ref::<T>(translator) as *const dyn TranslatorRefVTable,
+        });
+    });
+}
+
+/// Unregister the current thread's context. Should be called when JIT
+/// execution on this thread is complete.
+pub fn unregister_thread() {
+    THREAD_CTX.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+// =========================================================================
+// Internal accessors
+// =========================================================================
+
+fn with_context<R>(f: impl FnOnce(&mut ExecutionContext) -> R) -> R {
+    THREAD_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let ctx = borrow
+            .as_ref()
+            .expect("NativeInterface: thread not registered");
+        // SAFETY: pointer is valid for the lifetime of JIT execution on this
+        // thread, which is guaranteed by the register/unregister contract.
+        f(unsafe { &mut *ctx.context })
+    })
+}
+
+fn with_memory<R>(f: impl FnOnce(&mut dyn MemoryManager) -> R) -> R {
+    THREAD_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let ctx = borrow
+            .as_ref()
+            .expect("NativeInterface: thread not registered");
+        // SAFETY: same lifetime guarantee as with_context.
+        f(unsafe { &mut *ctx.memory })
+    })
+}
+
+fn with_translator<R>(f: impl FnOnce(&dyn TranslatorRef) -> R) -> R {
+    THREAD_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let ctx = borrow
+            .as_ref()
+            .expect("NativeInterface: thread not registered");
+        // SAFETY: same lifetime guarantee as with_context.
+        f(unsafe { &*ctx.translator })
+    })
+}
+
+// =========================================================================
+// Exception / callback entry points
+// =========================================================================
+
+/// Called by JIT code when a `BRK` instruction is executed.
+///
+/// Uses the same handler slot as `SVC` (a breakpoint is delivered to the
+/// supervisor); the immediate distinguishes them at the kernel level.
+pub extern "C" fn on_break(address: u64, imm: i32) {
+    dispatch_supervisor_call(address, imm);
+}
+
+/// Called by JIT code when an `SVC` instruction is executed.
+///
+/// Dispatches to the thread's registered [`SupervisorCallHandler`], if any.
+/// `extern "C"` so its ABI matches the indirect call the JIT emits.
+pub extern "C" fn on_supervisor_call(address: u64, imm: i32) {
+    dispatch_supervisor_call(address, imm);
+}
+
+/// Called by JIT code when an undefined instruction is executed.
+pub const extern "C" fn on_undefined(_address: u64, _op_code: i32) {
+    // NOTE: context.OnUndefined(address, opCode) -- delivered as a fault once
+    // the kernel exception path is wired (M6.2).
+}
+
+/// Synchronization-point host call: refill the context's counter and report
+/// whether it should keep running.
+///
+/// Called by JIT code when the synchronization counter reaches zero (see
+/// `emit_synchronization`). A `0` return makes the translated function return
+/// `0` to the dispatcher -- how a stopped thread (its own `svcExitThread`, or
+/// a host-requested stop) leaves guest code that would otherwise spin forever
+/// inside a self-looping block.
+///
+/// Mirrors C# `NativeInterface.CheckSynchronization` (`NativeInterface.cs:198-209`).
+/// C# reaches the context through a thread-static and runs the pending
+/// interrupt callback in `ExecutionContext.CheckInterrupt`; here the JIT passes
+/// its context argument directly and interrupts are delivered by the executor
+/// clearing the context's `running` flag ([`NativeContext::stop_running`]) --
+/// the same observable contract (counter refilled, `Running` reported) without
+/// a thread-local.
+///
+/// # Safety
+///
+/// `ctx_base` must be the base pointer of a live [`NativeContext`] (the
+/// translated function's sole argument), whose storage outlives the call.
+pub unsafe extern "C" fn check_synchronization(ctx_base: *mut u8) -> u32 {
+    // The context storage is `repr(C)` with naturally-aligned `i32` fields, so
+    // the offset pointers are correctly aligned for the casts below.
+    #[allow(clippy::cast_ptr_alignment)]
+    // SAFETY: per the contract above, `ctx_base` is the live context base.
+    unsafe {
+        let counter = ctx_base.add(NativeContext::counter_offset()).cast::<i32>();
+        counter.write(NativeContext::MIN_COUNT_FOR_CHECK);
+        let running = ctx_base
+            .add(NativeContext::running_offset())
+            .cast::<i32>()
+            .read();
+        u32::from(running != 0)
+    }
+}
+
+/// Single unique `.text` anchor target referenced through [`HOST_FN_ANCHOR`].
+#[inline(never)]
+const extern "C" fn host_fn_anchor_fn() {}
+
+/// Single process-wide anchor address in `.text` (stored in a `static` so all
+/// codegen units observe the exact same pointer even when built with multiple
+/// CGUs and LTO disabled).
+static HOST_FN_ANCHOR: extern "C" fn() = host_fn_anchor_fn;
+
+/// Return the process-wide host `.text` anchor address used by JIT code to
+/// compute ASLR-independent helper call targets (`host_fn_base + delta`).
+#[must_use]
+#[inline(never)]
+pub fn host_fn_anchor() -> u64 {
+    std::hint::black_box(HOST_FN_ANCHOR) as *const () as usize as u64
+}
+
+/// Invoke the thread's supervisor-call handler, if one is registered.
+fn dispatch_supervisor_call(address: u64, imm: i32) {
+    SVC_HANDLER.with(|cell| {
+        if let Some(handler) = cell.borrow_mut().as_mut() {
+            handler(address, imm);
+        }
+    });
+}
+
+// =========================================================================
+// System register reads
+// =========================================================================
+
+/// `CTR_EL0` -- Cache Type Register.
+pub const CTR_EL0: u64 = 0x8444_c004;
+
+/// `DCZID_EL0` -- Data Cache Zero ID Register.
+pub const DCZID_EL0: u64 = 0x0000_0004;
+
+/// The Switch system counter frequency: 19.2 MHz.
+pub const CNTFRQ_HZ: u64 = 19_200_000;
+
+/// Read `CNTFRQ_EL0` (counter frequency) -- the fixed 19.2 MHz system rate.
+pub const extern "C" fn get_cntfrq_el0() -> u64 {
+    CNTFRQ_HZ
+}
+
+/// Read `CNTPCT_EL0` (physical counter): a monotonically-increasing count at
+/// [`CNTFRQ_HZ`], derived from a process-start baseline. This is the system
+/// tick source the guest sees through `MRS CNTPCT_EL0`.
+pub extern "C" fn get_cntpct_el0() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    // ticks = elapsed_ns * 19_200_000 / 1_000_000_000 = elapsed_ns * 192 / 10_000.
+    #[allow(clippy::cast_possible_truncation)]
+    let ns = start.elapsed().as_nanos() as u64;
+    ns.wrapping_mul(192) / 10_000
+}
+
+/// Read `CNTVCT_EL0` (virtual counter). Same as CNTPCT since EL2 is not
+/// implemented (`CNTVOFF_EL2` = 0).
+pub extern "C" fn get_cntvct_el0() -> u64 {
+    get_cntpct_el0()
+}
+
+// =========================================================================
+// Memory read entry points
+// =========================================================================
+
+/// Read a byte from guest memory.
+pub fn read_byte(address: u64) -> u8 {
+    with_memory(|m| m.read_u8(address))
+}
+
+/// Read a 16-bit value from guest memory.
+pub fn read_u16(address: u64) -> u16 {
+    with_memory(|m| m.read_u16(address))
+}
+
+/// Read a 32-bit value from guest memory.
+pub fn read_u32(address: u64) -> u32 {
+    with_memory(|m| m.read_u32(address))
+}
+
+/// Read a 64-bit value from guest memory.
+pub fn read_u64(address: u64) -> u64 {
+    with_memory(|m| m.read_u64(address))
+}
+
+/// Read a 128-bit vector from guest memory.
+pub fn read_v128(address: u64) -> V128 {
+    with_memory(|m| m.read_v128(address))
+}
+
+// =========================================================================
+// Memory write entry points
+// =========================================================================
+
+/// Write a byte to guest memory.
+pub fn write_byte(address: u64, value: u8) {
+    with_memory(|m| m.write_u8(address, value));
+}
+
+/// Write a 16-bit value to guest memory.
+pub fn write_u16(address: u64, value: u16) {
+    with_memory(|m| m.write_u16(address, value));
+}
+
+/// Write a 32-bit value to guest memory.
+pub fn write_u32(address: u64, value: u32) {
+    with_memory(|m| m.write_u32(address, value));
+}
+
+/// Write a 64-bit value to guest memory.
+pub fn write_u64(address: u64, value: u64) {
+    with_memory(|m| m.write_u64(address, value));
+}
+
+/// Write a 128-bit vector to guest memory.
+pub fn write_v128(address: u64, value: V128) {
+    with_memory(|m| m.write_v128(address, value));
+}
+
+// =========================================================================
+// Translation / JIT entry points
+// =========================================================================
+
+/// Look up (or compile) the function at the given guest address and return
+/// its native function pointer.
+pub fn get_function_address(address: u64) -> u64 {
+    with_translator(|t| {
+        let is_aarch32 = with_context(|ctx| ctx.is_aarch32);
+        t.get_or_translate(address, is_aarch32) as u64
+    })
+}
+
+/// Enqueue an address for re-translation (rejit).
+pub fn enqueue_for_rejit(address: u64) {
+    with_translator(|t| {
+        let is_aarch32 = with_context(|ctx| ctx.is_aarch32);
+        t.enqueue_for_rejit(address, is_aarch32);
+    });
+}
+
+/// Invalidate JIT cache for one cache line at the given address.
+pub fn invalidate_cache_line(address: u64) {
+    /// Data Cache Zero size in bytes (from `InstEmit` -- 1 << (`DczidEl0` & 0xF) * 4).
+    const DCZ_SIZE_IN_BYTES: usize = 64;
+
+    with_translator(|t| {
+        t.invalidate_jit_cache_region(address, DCZ_SIZE_IN_BYTES);
+    });
+}
+
+/// Signal memory tracking for a region.
+pub fn signal_memory_tracking(address: u64, size: u64, write: u8) {
+    with_memory(|m| m.signal_memory_tracking(address, size, write == 1));
+}
+
+/// Throw an invalid memory access error.
+///
+/// # Panics
+///
+/// Always panics -- this is the Rust equivalent of throwing
+/// `InvalidAccessException` in C#.
+pub fn throw_invalid_memory_access(address: u64) -> ! {
+    panic!("Invalid memory access at virtual address 0x{address:016X}.");
+}

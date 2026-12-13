@@ -1,0 +1,15 @@
+[package]
+name = "ryujinx-sdl3-common"
+description = "Shared SDL3 initialization and helpers for audio/input backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+sdl3 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]

@@ -1,0 +1,759 @@
+//! Emulation session lifecycle and game library scanning.
+//!
+//! Bridges the desktop/CLI frontend (`src/`) to `ryujinx-hle` (`Firmware`,
+//! multi-format ROM loaders, `GpuExecutor`, `SysmoduleExecutor`) and
+//! `ryujinx-horizon` (`ServiceHost`, `HidState`, `VsyncCompositor`).
+
+#![deny(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use ryujinx_audio::integration::HardwareDeviceDriver;
+use ryujinx_graphics_gal::Window as GalWindow;
+use ryujinx_graphics_vulkan::VulkanWindow;
+use ryujinx_hle::application::{
+    ApplicationImage, BktrRomFsStorage, NcaRomFsStorage, NczRomFsStorage, SliceRomFsStorage,
+    TitleMetadata, apply_ips_mod_patches, load_application_from_nro, load_application_from_nso,
+    load_application_from_nsp, load_application_from_nsz, load_application_from_xci,
+    load_application_with_update, load_dlc_from_nsp, scan_package_metadata,
+};
+use ryujinx_hle::audio::{GuestAudioMemory, default_audio_driver};
+use ryujinx_hle::exec::{ExitReason, SysmoduleExecutor};
+use ryujinx_hle::firmware::{
+    Firmware, build_system_data_loader, load_key_set, load_shared_font, load_time_zone_database,
+};
+use ryujinx_hle::gpu_executor::{GpuExecutorHandle, GraphicsConfig, start_with_backend_and_config};
+use ryujinx_horizon::boot::{ApplicationSaveSizes, BootConfig, ServiceHost};
+use ryujinx_horizon::services::am::SharedApplet;
+use ryujinx_horizon::services::display::{SharedDisplay, VsyncCompositor};
+use ryujinx_horizon::services::fs_proxy::{DataStorage, SystemDataStorageLoader};
+use ryujinx_horizon::services::gpu_backend::GpuChannelBackend;
+use ryujinx_horizon::services::hid::service::HidState;
+use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
+use ryujinx_libhac::keys::KeySet;
+
+use crate::config::EmulatorConfig;
+
+/// Supported Switch ROM/homebrew file extensions.
+pub const ROM_EXTENSIONS: &[&str] = &["nsp", "xci", "nsz", "nro", "nso"];
+
+/// One discovered game entry in the library.
+#[derive(Debug, Clone)]
+pub struct LibraryEntry {
+    /// Absolute or resolved filesystem path of the ROM.
+    pub path: PathBuf,
+    /// File size in bytes.
+    pub file_size: u64,
+    /// Parsed title metadata (name, publisher, version, title ID, icon).
+    pub meta: TitleMetadata,
+}
+
+/// Memory-mapped or heap-owned read-only ROM backing buffer.
+#[allow(unsafe_code)]
+fn map_rom_file(path: &Path) -> Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+    let file = std::fs::File::open(path).with_context(|| format!("open ROM {}", path.display()))?;
+    let meta = file.metadata()?;
+    if meta.len() == 0 {
+        return Ok(Arc::new(Vec::<u8>::new()));
+    }
+    // SAFETY: The ROM file is opened read-only and never mutated while mapped.
+    let mmap = unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("mmap ROM {}", path.display()))?;
+    Ok(Arc::new(mmap))
+}
+
+/// Scans `dirs` (non-recursively + one level deep) for Switch ROMs and extracts
+/// lightweight metadata (CNMT + Control NACP + JPEG icon) without decrypting
+/// multi-GB `ExeFS`/`RomFS` sections.
+#[must_use]
+pub fn scan_game_library(dirs: &[PathBuf], keys_dir: Option<&Path>) -> Vec<LibraryEntry> {
+    let mut keys = keys_dir
+        .and_then(|d| load_key_set(d).ok())
+        .unwrap_or_default();
+
+    let mut candidates = Vec::new();
+    for dir in dirs {
+        collect_rom_files(dir, 2, &mut candidates);
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    let mut entries = Vec::new();
+    for path in candidates {
+        let Ok(file_meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(mapped) = map_rom_file(&path) else {
+            continue;
+        };
+        let bytes: &[u8] = (*mapped).as_ref();
+        if let Some(meta) = scan_package_metadata(&path, bytes, &mut keys) {
+            entries.push(LibraryEntry {
+                path,
+                file_size: file_meta.len(),
+                meta,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.meta.name.to_lowercase().cmp(&b.meta.name.to_lowercase()));
+    entries
+}
+
+fn collect_rom_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth > 0 {
+                collect_rom_files(&path, depth - 1, out);
+            }
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ROM_EXTENSIONS.iter().any(|&r| ext.eq_ignore_ascii_case(r)))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Options controlling a single emulation launch.
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    /// Target ROM file path.
+    pub rom_path: PathBuf,
+    /// Optional update NSP to layer via BKTR.
+    pub update_path: Option<PathBuf>,
+    /// Graphics backend identifier (`"vulkan"`, `"opengl"`, `"null"`).
+    pub backend: String,
+    /// Audio backend identifier (`"cpal"`, `"dummy"`).
+    pub audio_backend: String,
+    /// Docked vs handheld console mode.
+    pub docked: bool,
+    /// Start fullscreen (windowed mode only).
+    pub fullscreen: bool,
+    /// Optional execution time cap in milliseconds (headless runs).
+    pub exec_cap_ms: Option<u64>,
+    /// Optional firmware directory override.
+    pub firmware_dir: Option<PathBuf>,
+    /// Optional keys directory override.
+    pub keys_dir: Option<PathBuf>,
+}
+
+/// Outcome of a finished emulation run.
+#[derive(Debug)]
+pub struct RunReport {
+    /// Booted application title ID.
+    pub title_id: u64,
+    /// Display name (from NACP or filename).
+    pub title_name: String,
+    /// Stop reason reported by the CPU executor.
+    pub exit_reason: ExitReason,
+    /// Total frames presented to the GPU window.
+    pub presented_frames: u64,
+}
+
+/// A live booted emulation session ready to run on a background thread while
+/// a `winit` window drives presentation and input (or run synchronously headless).
+pub struct PreparedSession {
+    /// Booted application title ID.
+    pub title_id: u64,
+    /// Human-readable title name.
+    pub title_name: String,
+    /// Active graphics backend label (`"Vulkan"`, `"OpenGL"`, `"Null"`).
+    pub backend_name: String,
+    /// Initial docked vs handheld console mode.
+    pub docked: bool,
+    /// Initial master audio volume (`0.0..=1.0`).
+    pub audio_volume: f32,
+    /// Shared HID state handle for live keyboard/mouse/touch input forwarding.
+    pub hid_state: Arc<Mutex<HidState>>,
+    /// Shared display manager for live docked/handheld mode toggling.
+    pub displays: SharedDisplay,
+    /// Shared applet state machine for live `OperationModeChanged` notifications.
+    pub applet: SharedApplet,
+    /// Live host audio driver for runtime volume/mute control.
+    pub audio_driver: Arc<dyn HardwareDeviceDriver>,
+    /// Live GPU executor handle (for frame stats + shutdown).
+    pub gpu: Arc<dyn GpuExecutorHandle>,
+    /// Shared Vulkan presentation window handle (if running on Vulkan).
+    pub vulkan_window: Option<Arc<VulkanWindow>>,
+    /// Cooperative stop flag shared with the CPU executor (`SysmoduleExecutor::stop_handle`).
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
+    exec: SysmoduleExecutor,
+    host: ServiceHost,
+    _vsync: VsyncCompositor,
+    _rom_backing: Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>,
+}
+
+impl PreparedSession {
+    /// Prepares keys, firmware, ROM (with optional BKTR update), GPU executor,
+    /// Horizon `ServiceHost`, audio, input, and `RomFS` storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if keys/firmware/ROM loading fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn prepare(opts: &LaunchOptions, config: &EmulatorConfig, data_dir: &Path) -> Result<Self> {
+        let keys_dir = config.resolve_keys_dir(data_dir, opts.keys_dir.as_deref());
+        let mut keys = match &keys_dir {
+            Some(dir) => {
+                load_key_set(dir).with_context(|| format!("load keys from {}", dir.display()))?
+            }
+            None => KeySet::new(),
+        };
+
+        let fw_dir = config.resolve_firmware_dir(data_dir, opts.firmware_dir.as_deref());
+        let fw = match &fw_dir {
+            Some(dir) if keys_dir.is_some() => Some(
+                Firmware::load(dir, &keys)
+                    .with_context(|| format!("load firmware from {}", dir.display()))?,
+            ),
+            _ => None,
+        };
+
+        let (mut app, mut rom_backing, romfs_storage) = load_rom_and_storage(
+            &opts.rom_path,
+            opts.update_path.as_deref(),
+            config,
+            &mut keys,
+        )?;
+
+        let title_id = app.title_id;
+        let tid_hex = format!("{title_id:016x}");
+
+        // Apply enabled Atmosphere/Ryujinx ExeFS IPS/IPS32 mod patches.
+        if let Some(mod_names) = config.enabled_mods.get(&tid_hex) {
+            let mods_root = EmulatorConfig::title_mods_dir(data_dir, title_id);
+            let mod_dirs: Vec<PathBuf> = mod_names
+                .iter()
+                .map(|name| mods_root.join(name))
+                .filter(|p| p.is_dir())
+                .collect();
+            let patched = apply_ips_mod_patches(&mut app.program, &mod_dirs);
+            if patched > 0 {
+                tracing::info!(title_id = %tid_hex, records = patched, "applied ExeFS IPS mod patches");
+            }
+        }
+
+        let title_name = app
+            .control
+            .as_ref()
+            .and_then(|n| n.first_named_title())
+            .map_or_else(
+                || {
+                    opts.rom_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Ryujinx")
+                        .to_owned()
+                },
+                |t| t.name.clone(),
+            );
+
+        tracing::info!(
+            title_id = format_args!("{title_id:016x}"),
+            title = %title_name,
+            docked = opts.docked,
+            exec_cap_ms = ?opts.exec_cap_ms,
+            "preparing emulation session"
+        );
+
+        let mut exec = SysmoduleExecutor::load(&app.program);
+        let stop = exec.stop_handle();
+        if config.enable_ptc && title_id != 0 {
+            let pptc_path = data_dir
+                .join("games")
+                .join(format!("{title_id:016x}"))
+                .join("cache")
+                .join("cpu")
+                .join("pptc.bin");
+            exec.set_pptc_cache_path(Some(pptc_path));
+        }
+        let view = exec.space().memory_view();
+        let res_scale = f32::from(u16::try_from(config.res_scale.clamp(1, 4)).unwrap_or(1));
+        let gfx_config = GraphicsConfig {
+            res_scale,
+            max_anisotropy: config.max_anisotropy,
+            enable_macro_hle: config.enable_macro_hle,
+            title_id: (title_id != 0).then(|| format!("{title_id:016x}")),
+            cache_dir: Some(data_dir.to_path_buf()),
+            enable_shader_cache: config.enable_shader_cache,
+            enable_spirv_compilation_on_vulkan: !opts.backend.eq_ignore_ascii_case("opengl"),
+            ..GraphicsConfig::default()
+        };
+        let (gpu, vulkan_window) =
+            start_with_backend_and_config(&opts.backend, view.clone(), gfx_config);
+
+        if let Some(ref vw) = vulkan_window {
+            apply_vulkan_window_settings(vw, config);
+        }
+
+        let audio_driver: Arc<dyn HardwareDeviceDriver> =
+            if opts.audio_backend.eq_ignore_ascii_case("dummy") {
+                Arc::new(ryujinx_audio::backends::DummyHardwareDeviceDriver::new())
+            } else {
+                default_audio_driver()
+            };
+        let audio_volume = config.audio_volume.clamp(0.0, 1.0);
+        audio_driver.set_volume(audio_volume);
+
+        let mut boot_config = fw
+            .as_ref()
+            .map_or_else(BootConfig::default, Firmware::boot_config);
+        boot_config.use_host_clock = true;
+        boot_config.data_root = data_dir.to_path_buf();
+        boot_config.app_control = app.application_control();
+        boot_config.audio_driver = Arc::clone(&audio_driver);
+        boot_config.audio_memory = Arc::new(GuestAudioMemory::new(view));
+        if let Ok(driver) = GilrsGamepadDriver::new() {
+            boot_config.gamepad_driver = Some(Arc::new(driver));
+        }
+        boot_config.gpu_syncpoints = Some(gpu.syncpoints());
+        boot_config.gpu_backend = Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+
+        let host = ServiceHost::boot(boot_config);
+        host.set_docked(opts.docked);
+
+        let hid_state = host.hid_state();
+        {
+            let mut hid = hid_state.lock();
+            hid.keyboard_as_player1 = config.keyboard_as_player1;
+            for (btn, key_name) in &config.keyboard_bindings {
+                let _ = hid.keymap.apply_binding(btn, key_name);
+            }
+        }
+
+        // Load per-title Add-On Content (DLC) NSPs for `aoc:u` and `fsp-srv` cmd 202.
+        let mut dlc_ids: Vec<u64> = Vec::new();
+        let mut dlc_storages: std::collections::HashMap<u64, Arc<dyn DataStorage>> =
+            std::collections::HashMap::new();
+        if let Some(dlc_paths) = config.title_dlc.get(&tid_hex) {
+            for dlc_path in dlc_paths {
+                if !dlc_path.is_file() {
+                    continue;
+                }
+                match map_rom_file(dlc_path).and_then(|mapped| {
+                    let res = load_dlc_from_nsp((*mapped).as_ref(), &mut keys)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Ok((mapped, res))
+                }) {
+                    Ok((mapped, (dlc_tid, romfs_loc))) => {
+                        dlc_ids.push(dlc_tid);
+                        if let Some(loc) = romfs_loc {
+                            dlc_storages.insert(
+                                dlc_tid,
+                                Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&mapped))),
+                            );
+                        }
+                        rom_backing.push(mapped);
+                        tracing::info!(
+                            dlc_title_id = format_args!("{dlc_tid:016x}"),
+                            path = %dlc_path.display(),
+                            "mounted DLC package"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %dlc_path.display(), error = %err, "failed to mount DLC NSP");
+                    }
+                }
+            }
+        }
+        if !dlc_ids.is_empty() {
+            host.set_add_on_contents(dlc_ids);
+        }
+
+        let fw_loader: Option<SystemDataStorageLoader> = fw_dir.as_ref().map(|dir| {
+            match load_shared_font(dir, &keys) {
+                Ok(Some(font)) => {
+                    tracing::info!("loaded firmware shared fonts from {}", dir.display());
+                    host.set_shared_font(font);
+                }
+                Ok(None) => {
+                    tracing::warn!("firmware shared fonts not found in {}", dir.display());
+                }
+                Err(err) => {
+                    tracing::warn!("failed to load firmware shared fonts: {err}");
+                }
+            }
+            if let Ok(Some(db)) = load_time_zone_database(dir, &keys) {
+                let _ = host.set_time_zone_database(
+                    db.location_names,
+                    db.blobs,
+                    &config.system_time_zone,
+                );
+            }
+            build_system_data_loader(dir, &keys)
+        });
+
+        if !dlc_storages.is_empty() || fw_loader.is_some() {
+            let dlc_map = Arc::new(dlc_storages);
+            let combined: SystemDataStorageLoader = Arc::new(move |storage_id, data_id| {
+                if let Some(st) = dlc_map.get(&data_id) {
+                    return Some(Arc::clone(st));
+                }
+                fw_loader
+                    .as_ref()
+                    .and_then(|loader| loader(storage_id, data_id))
+            });
+            host.set_system_data_loader(combined);
+        }
+
+        if let Some(storage) = romfs_storage {
+            host.set_program_data_storage(storage);
+        }
+
+        let save_sizes = build_save_sizes(app.control.as_ref());
+        let _ = host.bind_application(title_id, &save_sizes);
+        let displays = host.displays();
+        let applet = host.applet();
+        let vsync = VsyncCompositor::start(host.display_vsync_event());
+
+        let backend_name = if opts.backend.eq_ignore_ascii_case("null") {
+            "Null".to_owned()
+        } else if opts.backend.eq_ignore_ascii_case("opengl") && vulkan_window.is_none() {
+            "OpenGL".to_owned()
+        } else if vulkan_window.is_some() {
+            "Vulkan".to_owned()
+        } else {
+            "Null".to_owned()
+        };
+
+        Ok(Self {
+            title_id,
+            title_name,
+            backend_name,
+            docked: opts.docked,
+            audio_volume,
+            hid_state,
+            displays,
+            applet,
+            audio_driver,
+            gpu,
+            vulkan_window,
+            stop,
+            exec,
+            host,
+            _vsync: vsync,
+            _rom_backing: rom_backing,
+        })
+    }
+
+    /// Runs the prepared session to completion (blocking until guest exits or
+    /// execution cap expires).
+    #[must_use]
+    pub fn run_blocking(self) -> RunReport {
+        let title_id = self.title_id;
+        let title_name = self.title_name;
+        let gpu = Arc::clone(&self.gpu);
+        let shot_spec = parse_screenshot_env();
+        let shot_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shot_thread = shot_spec.as_ref().and_then(|(target_frame, path)| {
+            let vw = self.vulkan_window.as_ref().map(Arc::clone)?;
+            let gpu = Arc::clone(&gpu);
+            let done = Arc::clone(&shot_done);
+            let target = *target_frame;
+            let path = path.clone();
+            Some(std::thread::spawn(move || {
+                let mut requested = false;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let count = gpu.presented_frames();
+                    if !requested && (target <= 1 || count + 1 >= target) {
+                        vw.request_screenshot();
+                        requested = true;
+                    }
+                    if requested {
+                        if let Some(shot) = vw.take_screenshot() {
+                            if let Err(err) = save_screenshot_png(&shot, &path) {
+                                eprintln!(
+                                    "[screenshot] failed to save {}: {err:#}",
+                                    path.display()
+                                );
+                            } else {
+                                eprintln!(
+                                    "[screenshot] saved {}x{} frame #{} -> {}",
+                                    shot.width,
+                                    shot.height,
+                                    gpu.presented_frames(),
+                                    path.display()
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }))
+        });
+
+        let (reason, _space) = self.exec.run_threaded(self.host.into_server());
+        shot_done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = shot_thread {
+            let _ = handle.join();
+        }
+        let presented = gpu.presented_frames();
+        gpu.stop();
+        RunReport {
+            title_id,
+            title_name,
+            exit_reason: reason,
+            presented_frames: presented,
+        }
+    }
+
+    /// Spawns the CPU execution loop on a background worker thread, returning
+    /// the join handle so a native window event loop can run on the main thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS refuses to spawn the emulation thread.
+    pub fn spawn(self) -> Result<std::thread::JoinHandle<RunReport>> {
+        std::thread::Builder::new()
+            .name("Ryujinx.Emulation".to_owned())
+            .spawn(move || self.run_blocking())
+            .context("spawn emulation thread")
+    }
+}
+
+/// Runs a ROM headlessly (with optional wall-clock timeout via `exec_cap_ms`).
+///
+/// # Errors
+///
+/// Returns an error if preparing or running the ROM fails.
+pub fn run_headless(
+    opts: &LaunchOptions,
+    config: &EmulatorConfig,
+    data_dir: &Path,
+) -> Result<RunReport> {
+    let session = PreparedSession::prepare(opts, config, data_dir)?;
+    let title_id = session.title_id;
+    let title_name = session.title_name.clone();
+    let gpu = Arc::clone(&session.gpu);
+    let cap = opts.exec_cap_ms;
+
+    if let Some(ms) = cap {
+        let stop = Arc::clone(&session.stop);
+        let handle = session.spawn()?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+        while !handle.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !handle.is_finished() {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let grace = std::time::Instant::now() + Duration::from_secs(3);
+            while !handle.is_finished() && std::time::Instant::now() < grace {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                if let Ok(mut report) = handle.join() {
+                    if matches!(report.exit_reason, ExitReason::Returned) {
+                        report.exit_reason = ExitReason::BudgetExhausted;
+                    }
+                    return Ok(report);
+                }
+            }
+            let presented = gpu.presented_frames();
+            gpu.stop();
+            return Ok(RunReport {
+                title_id,
+                title_name,
+                exit_reason: ExitReason::BudgetExhausted,
+                presented_frames: presented,
+            });
+        }
+        return handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("emulation thread panicked"));
+    }
+
+    Ok(session.run_blocking())
+}
+
+fn apply_vulkan_window_settings(vw: &VulkanWindow, config: &EmulatorConfig) {
+    let gal_vsync = match config.vsync_mode {
+        ryujinx_common::configuration::VSyncMode::Switch
+        | ryujinx_common::configuration::VSyncMode::Custom => {
+            ryujinx_graphics_gal::VSyncMode::Switch
+        }
+        ryujinx_common::configuration::VSyncMode::Unbounded => {
+            ryujinx_graphics_gal::VSyncMode::Unbounded
+        }
+    };
+    vw.change_vsync_mode(gal_vsync);
+    vw.set_anti_aliasing(config.anti_aliasing);
+    vw.set_scaling_filter(config.scaling_filter);
+    let sharpness =
+        f32::from(i16::try_from(config.scaling_filter_level.clamp(0, 100)).unwrap_or(80));
+    vw.set_scaling_filter_level(sharpness);
+}
+
+fn build_save_sizes(nacp: Option<&ryujinx_libhac::nacp::Nacp>) -> ApplicationSaveSizes {
+    let to_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    nacp.map_or_else(ApplicationSaveSizes::default, |n| ApplicationSaveSizes {
+        save_data_owner_id: n.save_data_owner_id(),
+        user_account_save_data_size: to_i64(n.user_account_save_data_size()),
+        user_account_save_data_journal_size: to_i64(n.user_account_save_data_journal_size()),
+        device_save_data_size: to_i64(n.device_save_data_size()),
+        device_save_data_journal_size: to_i64(n.device_save_data_journal_size()),
+        cache_storage_size: to_i64(n.cache_storage_size()),
+        cache_storage_journal_size: to_i64(n.cache_storage_journal_size()),
+    })
+}
+
+type LoadedRomBundle = (
+    ApplicationImage,
+    Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>,
+    Option<Arc<dyn DataStorage>>,
+);
+
+/// Auto-detects ROM format (`.nsp`, `.xci`, `.nsz`, `.nro`, `.nso`), applies
+/// any configured or explicit update `.nsp` via BKTR, and constructs the right
+/// on-demand [`DataStorage`] for `RomFS`.
+fn load_rom_and_storage(
+    rom_path: &Path,
+    explicit_update: Option<&Path>,
+    config: &EmulatorConfig,
+    keys: &mut KeySet,
+) -> Result<LoadedRomBundle> {
+    let ext = rom_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let base_map = map_rom_file(rom_path)?;
+    let base_bytes: &[u8] = (*base_map).as_ref();
+
+    // Check configured per-title update if no explicit `--update` was passed.
+    let resolved_update: Option<PathBuf> = explicit_update.map(Path::to_path_buf).or_else(|| {
+        let meta = scan_package_metadata(rom_path, base_bytes, keys)?;
+        let key = format!("{:016x}", meta.title_id);
+        config.title_updates.get(&key).cloned()
+    });
+
+    if let Some(ref upd_path) = resolved_update {
+        if matches!(ext.as_str(), "nsp" | "xci") && upd_path.is_file() {
+            let upd_map = map_rom_file(upd_path)?;
+            let upd_bytes: &[u8] = (*upd_map).as_ref();
+            let app = load_application_with_update(base_bytes, ext == "xci", upd_bytes, keys, 0)
+                .with_context(|| {
+                    format!(
+                        "load {} with update {}",
+                        rom_path.display(),
+                        upd_path.display()
+                    )
+                })?;
+            let storage: Option<Arc<dyn DataStorage>> = if let Some(bktr) = app.bktr_romfs.clone() {
+                Some(Arc::new(BktrRomFsStorage::new(
+                    bktr,
+                    Arc::clone(&base_map),
+                    Arc::clone(&upd_map),
+                )))
+            } else {
+                app.romfs.clone().map(|loc| {
+                    Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&base_map)))
+                        as Arc<dyn DataStorage>
+                })
+            };
+            return Ok((app, vec![base_map, upd_map], storage));
+        }
+    }
+
+    let app = match ext.as_str() {
+        "nsp" => load_application_from_nsp(base_bytes, keys, 0)?,
+        "xci" => load_application_from_xci(base_bytes, keys, 0)?,
+        "nsz" => load_application_from_nsz(base_bytes, keys, 0)?,
+        "nro" => load_application_from_nro(base_bytes, 0)?,
+        "nso" => load_application_from_nso(base_bytes, 0)?,
+        other => anyhow::bail!("unsupported ROM format '.{other}'"),
+    };
+
+    let storage: Option<Arc<dyn DataStorage>> = if let Some(loc) = app.romfs.clone() {
+        Some(Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&base_map))))
+    } else if let Some(loc) = app.ncz_romfs.clone() {
+        Some(Arc::new(NczRomFsStorage::new(loc, Arc::clone(&base_map))))
+    } else {
+        app.slice_romfs.map(|(off, len)| {
+            Arc::new(SliceRomFsStorage::new(off, len, Arc::clone(&base_map)))
+                as Arc<dyn DataStorage>
+        })
+    };
+
+    Ok((app, vec![base_map], storage))
+}
+
+/// Parses `RYUJINX_SCREENSHOT` as either `<path>` (captures frame 1) or
+/// `<frame>:<path>` (captures the requested 1-indexed presented frame).
+fn parse_screenshot_env() -> Option<(u64, PathBuf)> {
+    let raw = std::env::var("RYUJINX_SCREENSHOT").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        if let Ok(frame) = prefix.parse::<u64>() {
+            return Some((frame.max(1), PathBuf::from(rest)));
+        }
+    }
+    Some((1, PathBuf::from(trimmed)))
+}
+
+/// Writes a captured Vulkan/GAL screenshot frame to `path` as an RGBA8 PNG,
+/// applying BGRA->RGBA channel swizzle and `flip_x`/`flip_y` orientation.
+///
+/// # Errors
+///
+/// Returns an error if the image dimensions are invalid or PNG encoding fails.
+pub fn save_screenshot_png(
+    shot: &ryujinx_graphics_gal::ScreenCaptureImageInfo,
+    path: &Path,
+) -> Result<()> {
+    let width = u32::try_from(shot.width).context("screenshot width must be non-negative")?;
+    let height = u32::try_from(shot.height).context("screenshot height must be non-negative")?;
+    if width == 0 || height == 0 {
+        anyhow::bail!("screenshot has empty dimensions {width}x{height}");
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .context("screenshot buffer size overflow")?;
+    anyhow::ensure!(
+        shot.data.len() >= expected,
+        "screenshot buffer truncated: {} < {expected}",
+        shot.data.len()
+    );
+    let mut rgba = shot.data[..expected].to_vec();
+    for px in rgba.chunks_exact_mut(4) {
+        if shot.is_bgra {
+            px.swap(0, 2);
+        }
+        // Switch NvFlinger display scanout composites onto an opaque screen;
+        // force alpha to 255 so alpha-0 cleared backgrounds save as solid black.
+        px[3] = 255;
+    }
+    let mut img = image::RgbaImage::from_raw(width, height, rgba)
+        .context("construct RGBA image from screenshot buffer")?;
+    if shot.flip_x {
+        image::imageops::flip_horizontal_in_place(&mut img);
+    }
+    if shot.flip_y {
+        image::imageops::flip_vertical_in_place(&mut img);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create screenshot dir {}", parent.display()))?;
+        }
+    }
+    img.save(path)
+        .with_context(|| format!("write screenshot {}", path.display()))?;
+    Ok(())
+}

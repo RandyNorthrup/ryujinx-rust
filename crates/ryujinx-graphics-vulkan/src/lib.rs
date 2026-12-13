@@ -1,0 +1,52 @@
+//! The Vulkan backend for the GAL (graphics abstraction layer).
+//!
+//! Built on [`ash`] + [`gpu_allocator`]. [`VulkanDevice`] brings up the
+//! instance/device/queue/allocator; the GAL `Renderer` implementation and the
+//! resource/pipeline/render-pass machinery are layered on top.
+//!
+//! This crate contains `unsafe` FFI to the Vulkan API; every `unsafe` block
+//! carries a SAFETY comment explaining the invariants it relies on.
+
+#![deny(warnings)]
+#![deny(clippy::all)]
+#![deny(clippy::pedantic)]
+#![deny(clippy::nursery)]
+#![deny(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
+
+pub mod buffer;
+pub mod cb_pool;
+pub mod device;
+pub mod effects;
+pub mod format_table;
+pub mod pipeline;
+pub mod pipeline_cache;
+pub mod program;
+pub mod queries;
+pub mod render_pass;
+pub mod renderer;
+pub mod resources;
+pub mod sampler;
+mod shaders;
+pub mod swapchain;
+pub mod texture;
+
+pub use buffer::VulkanBuffer;
+pub use device::{VulkanDevice, VulkanError};
+pub use pipeline::VulkanPipeline;
+pub use program::VulkanProgram;
+pub use queries::{DrawQuery, VulkanCounters, VulkanQueryPool};
+pub use renderer::VulkanRenderer;
+pub use resources::{VulkanCounterEvent, VulkanImageArray, VulkanTextureArray, VulkanWindow};
+pub use sampler::VulkanSampler;
+pub use swapchain::VulkanSwapchain;
+pub use texture::VulkanTexture;
+
+// Embedded triangle SPIR-V (fullscreen-triangle vertex + solid-green fragment),
+// re-exported for cross-crate GPU integration tests (e.g. the gpu crate's
+// `ThreeDClass` draw test) that need a ready-made backend program.
+#[doc(hidden)]
+pub use shaders::{
+    IMAGE_STORE_FRAG_SPV, TEXEL_BUFFER_FRAG_SPV, TEXTURED_FRAG_SPV, TEXTURED_VERT_SPV, TF_VERT_SPV,
+    TRIANGLE_FRAG_SPV, TRIANGLE_VERT_SPV, UBO_FRAG_SPV,
+};

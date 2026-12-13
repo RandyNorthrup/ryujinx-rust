@@ -1,0 +1,1385 @@
+//! Buffer cache -- manages GPU buffer creation, merging, and lookup.
+//!
+//! Ensures non-overlapping physical buffers and handles overlap resolution
+//! by merging small buffers into larger ones.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferCache`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use ryujinx_graphics_gal::types::{BufferHandle, BufferRange};
+use ryujinx_memory::range::{
+    AddressRange, MemoryRange, MultiRange, MultiRangeItem, MultiRangeList, NonOverlappingRange,
+    NonOverlappingRangeList,
+};
+
+use super::buffer::{Buffer, BufferContextOps, BufferRendererOps};
+use super::memory_manager::MemoryManager;
+use super::multi_range_buffer::MultiRangeBuffer;
+use super::physical_memory::PhysicalMemory;
+use super::{BufferStage, PTE_UNMAPPED};
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const BUFFER_ALIGNMENT_SIZE: u64 = 0x1000;
+const BUFFER_ALIGNMENT_MASK: u64 = BUFFER_ALIGNMENT_SIZE - 1;
+
+/// Alignment required for sparse buffer mappings.
+pub const SPARSE_BUFFER_ALIGNMENT_SIZE: u64 = 0x10000;
+
+/// Max growth when extending a buffer (1 MB).
+const MAX_DYNAMIC_GROWTH_SIZE: u64 = 0x100000;
+
+// ---------------------------------------------------------------------------
+// BufferRef -- newtype wrapper for orphan-rule compliance
+// ---------------------------------------------------------------------------
+
+/// Newtype around `Arc<Buffer>` so we can implement external traits
+/// (`AddressRange`, `NonOverlappingRange`) without violating orphan rules.
+#[derive(Clone)]
+struct BufferRef(Arc<Buffer>);
+
+impl BufferRef {
+    const fn inner(&self) -> &Arc<Buffer> {
+        &self.0
+    }
+
+    fn into_inner(self) -> Arc<Buffer> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for BufferRef {
+    type Target = Buffer;
+    fn deref(&self) -> &Buffer {
+        &self.0
+    }
+}
+
+impl AddressRange for BufferRef {
+    fn address(&self) -> u64 {
+        Buffer::address(&self.0)
+    }
+    fn size(&self) -> u64 {
+        Buffer::size(&self.0)
+    }
+}
+
+impl NonOverlappingRange for BufferRef {
+    fn split(&self, _split_address: u64) -> Self {
+        // Buffers are never split by the list -- BufferCache removes overlaps
+        // before adding, so this is unreachable in practice.
+        panic!("Buffer cannot be split");
+    }
+
+    fn with_address_size(&self, _address: u64, _size: u64) -> Self {
+        panic!("Buffer cannot be resized in place");
+    }
+}
+
+/// Newtype around `Arc<MultiRangeBuffer>` for storage in [`MultiRangeList`].
+#[derive(Clone)]
+struct MultiRangeBufferRef(Arc<MultiRangeBuffer>);
+
+impl MultiRangeBufferRef {
+    fn into_inner(self) -> Arc<MultiRangeBuffer> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for MultiRangeBufferRef {
+    type Target = MultiRangeBuffer;
+    fn deref(&self) -> &MultiRangeBuffer {
+        &self.0
+    }
+}
+
+impl PartialEq for MultiRangeBufferRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl MultiRangeItem for MultiRangeBufferRef {
+    fn range(&self) -> &MultiRange {
+        self.0.range()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BufferCacheEntry -- cached lookup for dirty/modified fast paths
+// ---------------------------------------------------------------------------
+
+struct BufferCacheEntry {
+    /// Physical address of the buffer region.
+    address: u64,
+    /// End GPU virtual address (for overlap check).
+    end_gpu_address: u64,
+    /// Unmapped sequence at time of caching.
+    unmapped_sequence: i32,
+    /// Cached buffer reference.
+    buffer: Arc<Buffer>,
+}
+
+impl BufferCacheEntry {
+    fn new(address: u64, gpu_va: u64, buffer: Arc<Buffer>) -> Self {
+        Self {
+            address,
+            end_gpu_address: gpu_va + buffer.size(),
+            unmapped_sequence: buffer.unmapped_sequence(),
+            buffer,
+        }
+    }
+
+    fn is_valid(&self, end_gpu_va: u64) -> bool {
+        self.end_gpu_address >= end_gpu_va
+            && self.unmapped_sequence == self.buffer.unmapped_sequence()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BufferCache
+// ---------------------------------------------------------------------------
+
+/// Buffer cache -- manages creation, lookup, and merging of GPU buffers.
+///
+/// Buffers are stored in a non-overlapping range list sorted by physical
+/// address. When new buffer creation would overlap existing buffers, the
+/// existing buffers are removed and a single larger buffer is created that
+/// covers the entire range. Data is copied from old buffers to the new one.
+/// Non-contiguous GPU VA mappings are backed by [`MultiRangeBuffer`] instances
+/// (native sparse buffers when supported, or stitched virtual buffers with
+/// two-way physical dependencies otherwise).
+pub struct BufferCache {
+    /// Non-overlapping list of physical buffers.
+    buffers: NonOverlappingRangeList<BufferRef>,
+    /// Virtual / sparse buffers spanning multiple non-contiguous physical ranges.
+    multi_range_buffers: MultiRangeList<MultiRangeBufferRef>,
+    /// Monotonic sequence counter for virtual buffer write-back ordering.
+    virtual_modified_sequence: AtomicI32,
+
+    /// Renderer ops (shared across all buffers).
+    renderer: Arc<dyn BufferRendererOps>,
+    /// Physical memory.
+    physical_memory: Arc<PhysicalMemory>,
+    /// GPU context ops.
+    context: Arc<dyn BufferContextOps>,
+
+    /// Fast-path cache for `ForceDirty` lookups.
+    dirty_cache: HashMap<u64, BufferCacheEntry>,
+    /// Fast-path cache for `CheckModified` lookups.
+    modified_cache: HashMap<u64, BufferCacheEntry>,
+    /// Whether caches need pruning.
+    prune_caches: bool,
+
+    /// Callback invoked when buffers are modified (rebind needed).
+    buffers_modified_callback: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl BufferCache {
+    /// Create a new buffer cache.
+    pub fn new(
+        renderer: Arc<dyn BufferRendererOps>,
+        physical_memory: Arc<PhysicalMemory>,
+        context: Arc<dyn BufferContextOps>,
+    ) -> Self {
+        Self {
+            buffers: NonOverlappingRangeList::new(),
+            multi_range_buffers: MultiRangeList::new(),
+            virtual_modified_sequence: AtomicI32::new(0),
+            renderer,
+            physical_memory,
+            context,
+            dirty_cache: HashMap::new(),
+            modified_cache: HashMap::new(),
+            prune_caches: false,
+            buffers_modified_callback: None,
+        }
+    }
+
+    /// Set callback for when buffers are modified and rebind is needed.
+    pub fn set_buffers_modified_callback(&mut self, cb: Box<dyn Fn() + Send + Sync>) {
+        self.buffers_modified_callback = Some(cb);
+    }
+
+    // -----------------------------------------------------------------------
+    // Unmap handler
+    // -----------------------------------------------------------------------
+
+    /// Handle memory unmap events -- notify overlapping buffers.
+    pub fn memory_unmapped_handler(&self, address: u64, size: u64) {
+        let overlaps = self.buffers.find_overlaps(address, size);
+        for buf_ref in &overlaps {
+            buf_ref.unmapped(address, size);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Buffer creation
+    // -----------------------------------------------------------------------
+
+    /// Create a buffer for the given physical address range if it doesn't exist.
+    pub fn create_buffer(&mut self, address: u64, size: u64, stage: BufferStage) {
+        let end_address = address + size;
+        let aligned_address = address & !BUFFER_ALIGNMENT_MASK;
+        let mut aligned_end = (end_address + BUFFER_ALIGNMENT_MASK) & !BUFFER_ALIGNMENT_MASK;
+
+        if aligned_end == aligned_address {
+            aligned_end += BUFFER_ALIGNMENT_SIZE;
+        }
+
+        self.create_buffer_aligned(aligned_address, aligned_end - aligned_address, stage);
+    }
+
+    /// Create a buffer with custom alignment (for sparse buffers).
+    pub fn create_buffer_with_alignment(
+        &mut self,
+        address: u64,
+        size: u64,
+        stage: BufferStage,
+        alignment: u64,
+    ) {
+        let alignment_mask = alignment - 1;
+        let page_alignment_mask = BUFFER_ALIGNMENT_MASK;
+        let end_address = address + size;
+
+        let aligned_address = address & !alignment_mask;
+        let mut aligned_end = (end_address + page_alignment_mask) & !page_alignment_mask;
+
+        if aligned_end == aligned_address {
+            aligned_end += page_alignment_mask;
+        }
+
+        self.create_buffer_aligned_with_sparse(
+            aligned_address,
+            aligned_end - aligned_address,
+            stage,
+            alignment,
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // GPU-VA translation + buffer creation helpers
+    // -----------------------------------------------------------------------
+
+    /// Translate a GPU virtual address to a physical address and create a
+    /// single buffer covering the range.
+    pub fn translate_and_create_buffer(
+        &mut self,
+        memory_manager: &MemoryManager,
+        gpu_va: u64,
+        size: u64,
+        stage: BufferStage,
+    ) -> MultiRange {
+        if gpu_va == 0 {
+            return MultiRange::single(PTE_UNMAPPED, size);
+        }
+
+        let address = memory_manager.translate(gpu_va);
+
+        if address != PTE_UNMAPPED {
+            self.create_buffer(address, size, stage);
+        }
+
+        MultiRange::single(address, size)
+    }
+
+    /// Translate a GPU virtual address to physical ranges and create buffers
+    /// for each sub-range.
+    pub fn translate_and_create_multi_buffers(
+        &mut self,
+        memory_manager: &MemoryManager,
+        gpu_va: u64,
+        size: u64,
+        stage: BufferStage,
+    ) -> MultiRange {
+        if gpu_va == 0 || size == 0 {
+            return MultiRange::single(PTE_UNMAPPED, size);
+        }
+
+        // TODO: use VirtualRangeCache when wired into MemoryManager.
+        let range = memory_manager.get_physical_regions(gpu_va, size);
+
+        self.create_buffer_from_range(&range, stage);
+
+        range
+    }
+
+    /// Translate a GPU virtual address to physical ranges and create physical
+    /// buffers only (without creating a virtual `MultiRangeBuffer`).
+    ///
+    /// Mirrors C# `BufferCache.TranslateAndCreateMultiBuffersPhysicalOnly`.
+    pub fn translate_and_create_multi_buffers_physical_only(
+        &mut self,
+        memory_manager: &MemoryManager,
+        gpu_va: u64,
+        size: u64,
+        stage: BufferStage,
+    ) -> MultiRange {
+        if gpu_va == 0 || size == 0 {
+            return MultiRange::single(PTE_UNMAPPED, size);
+        }
+
+        let range = memory_manager.get_physical_regions(gpu_va, size);
+        let is_multi = range.count() > 1;
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            if sub.address() != PTE_UNMAPPED {
+                if is_multi {
+                    self.create_buffer_with_alignment(
+                        sub.address(),
+                        sub.size(),
+                        stage,
+                        SPARSE_BUFFER_ALIGNMENT_SIZE,
+                    );
+                } else {
+                    self.create_buffer(sub.address(), sub.size(), stage);
+                }
+            }
+        }
+        range
+    }
+
+    /// Create physical (and for non-contiguous ranges, virtual/sparse) buffers
+    /// for all mapped sub-ranges within a [`MultiRange`].
+    ///
+    /// Mirrors C# `BufferCache.CreateBuffer(MultiRange, BufferStage)`.
+    pub fn create_buffer_from_range(&mut self, range: &MultiRange, stage: BufferStage) {
+        if range.count() > 1 {
+            self.create_multi_range_buffer(range, stage);
+        } else if range.count() == 1 {
+            let sub = range.get_sub_range(0);
+            if sub.address() != PTE_UNMAPPED {
+                self.create_buffer(sub.address(), sub.size(), stage);
+            }
+        }
+    }
+
+    /// Create a sparse or stitched virtual [`MultiRangeBuffer`] spanning a
+    /// non-contiguous [`MultiRange`]. Mirrors C# `CreateMultiRangeBuffer`.
+    fn create_multi_range_buffer(&mut self, range: &MultiRange, stage: BufferStage) {
+        let alignment_mask = SPARSE_BUFFER_ALIGNMENT_SIZE - 1;
+        let can_use_sparse = self.context.supports_sparse_buffer()
+            && (0..range.count()).all(|i| {
+                let sub = range.get_sub_range(i);
+                let start_ok = i == 0 || (sub.address() & alignment_mask) == 0;
+                let end_ok = i + 1 == range.count()
+                    || ((sub.address().wrapping_add(sub.size())) & alignment_mask) == 0;
+                sub.address() == PTE_UNMAPPED || (start_ok && end_ok)
+            });
+
+        // Ensure physical backing buffers exist for every mapped sub-range.
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            if sub.address() != PTE_UNMAPPED {
+                if can_use_sparse {
+                    let aligned_addr = sub.address() & !alignment_mask;
+                    let aligned_end =
+                        (sub.address() + sub.size() + alignment_mask) & !alignment_mask;
+                    self.create_buffer_with_alignment(
+                        aligned_addr,
+                        aligned_end - aligned_addr,
+                        stage,
+                        SPARSE_BUFFER_ALIGNMENT_SIZE,
+                    );
+                } else {
+                    self.create_buffer(sub.address(), sub.size(), stage);
+                }
+            }
+        }
+
+        let overlaps = self.multi_range_buffers.find_overlaps_multi(range);
+        for overlap in &overlaps {
+            if overlap.range().contains(range) {
+                return;
+            }
+        }
+
+        for overlap in &overlaps {
+            if range.contains(overlap.range()) {
+                self.multi_range_buffers.remove(overlap);
+                overlap.0.dispose();
+            }
+        }
+
+        let multi_range_buffer = if can_use_sparse {
+            let mut aligned_sub_ranges = Vec::with_capacity(range.count());
+            let mut storages = Vec::with_capacity(range.count());
+
+            for i in 0..range.count() {
+                let sub = range.get_sub_range(i);
+                if sub.address() == PTE_UNMAPPED {
+                    let aligned_size = (sub.size() + alignment_mask) & !alignment_mask;
+                    aligned_sub_ranges.push(MemoryRange::unmapped(aligned_size));
+                    storages.push(BufferRange::new(BufferHandle::NULL, 0, aligned_size as i32));
+                } else {
+                    let aligned_addr = sub.address() & !alignment_mask;
+                    let aligned_end =
+                        (sub.address() + sub.size() + alignment_mask) & !alignment_mask;
+                    let aligned_size = aligned_end - aligned_addr;
+
+                    let buffer = self
+                        .buffers
+                        .find_overlap(aligned_addr, aligned_size)
+                        .expect("physical buffer created above");
+                    let buffer_range = buffer.get_range(aligned_addr, aligned_size, false);
+                    aligned_sub_ranges.push(MemoryRange::new(aligned_addr, aligned_size));
+                    storages.push(buffer_range);
+                }
+            }
+
+            MultiRangeBuffer::new_sparse(
+                self.renderer.clone(),
+                MultiRange::new(aligned_sub_ranges),
+                &storages,
+            )
+        } else {
+            // Non-sparse stitched virtual buffer: preserve exact interior sub-range
+            // boundaries so `MultiRange::contains`/`find_offset` work for both 4 KB
+            // and 64 KB non-contiguous GPU mappings.
+            let vbuf = MultiRangeBuffer::new(self.renderer.clone(), range.clone());
+            self.update_virtual_buffer_dependencies(&vbuf);
+            vbuf
+        };
+
+        self.multi_range_buffers
+            .add(MultiRangeBufferRef(multi_range_buffer));
+    }
+
+    /// Wire two-way dependencies between a virtual [`MultiRangeBuffer`] and all
+    /// physical buffers backing its mapped sub-ranges, then stitch initial data.
+    ///
+    /// Mirrors C# `BufferCache.UpdateVirtualBufferDependencies`.
+    fn update_virtual_buffer_dependencies(&self, virtual_buffer: &Arc<MultiRangeBuffer>) {
+        virtual_buffer.clear_physical_dependencies();
+
+        let mut dst_offset = 0u64;
+        let mut physical_buffers: Vec<Arc<Buffer>> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+
+        for i in 0..virtual_buffer.range().count() {
+            let sub = virtual_buffer.range().get_sub_range(i);
+            if sub.address() != PTE_UNMAPPED {
+                if let Some(buf_ref) = self.buffers.find_overlap(sub.address(), sub.size()) {
+                    let buf = buf_ref.into_inner();
+                    buf.synchronize_memory(sub.address(), sub.size());
+                    virtual_buffer.add_physical_dependency(
+                        Arc::clone(&buf),
+                        sub.address(),
+                        dst_offset,
+                        sub.size(),
+                    );
+                    let key = Arc::as_ptr(&buf) as usize;
+                    if seen.insert(key) {
+                        physical_buffers.push(buf);
+                    }
+                }
+            }
+            dst_offset += sub.size();
+        }
+
+        for buf in &physical_buffers {
+            buf.copy_to_dependant_virtual_buffer(virtual_buffer.as_ref());
+        }
+    }
+
+    /// Recreate any [`MultiRangeBuffer`] overlapping `[address, address + size)`
+    /// after physical backing buffers were merged or reallocated.
+    ///
+    /// Mirrors C# `BufferCache.RecreateMultiRangeBuffers`.
+    fn recreate_multi_range_buffers(&mut self, address: u64, size: u64) {
+        let overlaps = self.multi_range_buffers.find_overlaps_range(address, size);
+        if overlaps.is_empty() {
+            return;
+        }
+        let ranges: Vec<MultiRange> = overlaps.iter().map(|o| o.range().clone()).collect();
+        for overlap in &overlaps {
+            self.multi_range_buffers.remove(overlap);
+            overlap.0.dispose();
+        }
+        for range in ranges {
+            self.create_multi_range_buffer(&range, BufferStage::None);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // MultiRange convenience accessors
+    // -----------------------------------------------------------------------
+
+    /// Get a buffer sub-range from a [`MultiRange`], supporting both contiguous
+    /// single-range physical buffers and non-contiguous [`MultiRangeBuffer`]s.
+    pub fn get_buffer_range_from_multi(
+        &self,
+        range: &MultiRange,
+        stage: BufferStage,
+        write: bool,
+    ) -> BufferRange {
+        if range.count() == 0 {
+            return BufferRange::EMPTY;
+        }
+        if range.count() > 1 {
+            return self
+                .get_multi_range_buffer(range, stage, write)
+                .map_or(BufferRange::EMPTY, |vbuf| vbuf.get_range(range));
+        }
+        let sub = range.get_sub_range(0);
+        if sub.address() == PTE_UNMAPPED {
+            return BufferRange::EMPTY;
+        }
+        self.get_buffer_range(sub.address(), sub.size(), stage, write)
+    }
+
+    /// Get a buffer sub-range (aligned) from a [`MultiRange`].
+    pub fn get_buffer_range_aligned_from_multi(
+        &self,
+        range: &MultiRange,
+        stage: BufferStage,
+        write: bool,
+    ) -> BufferRange {
+        if range.count() == 0 {
+            return BufferRange::EMPTY;
+        }
+        if range.count() > 1 {
+            return self
+                .get_multi_range_buffer(range, stage, write)
+                .map_or(BufferRange::EMPTY, |vbuf| vbuf.get_range(range));
+        }
+        let sub = range.get_sub_range(0);
+        if sub.address() == PTE_UNMAPPED {
+            return BufferRange::EMPTY;
+        }
+        self.get_buffer_range_aligned(sub.address(), sub.size(), stage, write)
+    }
+
+    /// Look up the [`MultiRangeBuffer`] covering `range`, synchronizing all
+    /// mapped physical sub-ranges and tracking virtual writes on non-sparse hosts.
+    ///
+    /// Mirrors C# `BufferCache.GetBuffer(MultiRange, BufferStage, bool)`.
+    fn get_multi_range_buffer(
+        &self,
+        range: &MultiRange,
+        stage: BufferStage,
+        write: bool,
+    ) -> Option<Arc<MultiRangeBuffer>> {
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            if sub.address() == PTE_UNMAPPED {
+                continue;
+            }
+            if let Some(sub_buf) = self.buffers.find_overlap(sub.address(), sub.size()) {
+                sub_buf.synchronize_memory(sub.address(), sub.size());
+                if write {
+                    sub_buf.signal_modified(sub.address(), sub.size(), stage);
+                }
+            }
+        }
+
+        let overlaps = self.multi_range_buffers.find_overlaps_multi(range);
+        let found = overlaps
+            .into_iter()
+            .find(|o| o.range().contains(range))
+            .map(MultiRangeBufferRef::into_inner)?;
+
+        if write && !self.context.supports_sparse_buffer() {
+            let seq = self
+                .virtual_modified_sequence
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            let ctx = Arc::clone(&self.context);
+            found.add_modified_region(
+                range,
+                seq,
+                Box::new(|_, _, _| {}),
+                Box::new(move || ctx.sync_number()),
+            );
+        }
+
+        Some(found)
+    }
+
+    /// Synchronize guest-to-host memory for all sub-ranges of a [`MultiRange`].
+    pub fn synchronize_buffer_range_from_multi(&self, range: &MultiRange) {
+        if range.count() == 1 {
+            let sub = range.get_sub_range(0);
+            if sub.address() != PTE_UNMAPPED {
+                self.synchronize_buffer_range_inner(sub.address(), sub.size(), true);
+            }
+        } else {
+            for i in 0..range.count() {
+                let sub = range.get_sub_range(i);
+                if sub.address() != PTE_UNMAPPED {
+                    self.synchronize_buffer_range_inner(sub.address(), sub.size(), false);
+                }
+            }
+        }
+    }
+
+    /// Create aligned buffer, merging with overlaps.
+    fn create_buffer_aligned(&mut self, address: u64, size: u64, stage: BufferStage) {
+        let overlaps = self.buffers.find_overlaps(address, size);
+
+        if overlaps.is_empty() {
+            // No overlap, create fresh buffer.
+            let buf = Buffer::new(
+                self.renderer.clone(),
+                self.physical_memory.clone(),
+                self.context.clone(),
+                address,
+                size,
+                stage,
+                false,
+                &[],
+            );
+            self.buffers.add(BufferRef(buf));
+        } else {
+            let end_address = address + size;
+
+            if overlaps[0].address() > address || overlaps[0].end_address() < end_address {
+                let mut address = address;
+                let mut end_address = end_address;
+                let mut any_sparse_compatible = false;
+
+                // Growth heuristic: if single overlap at start, grow 1.5x.
+                let overlaps = if overlaps.len() == 1
+                    && address >= overlaps[0].address()
+                    && end_address - overlaps[0].end_address() <= BUFFER_ALIGNMENT_SIZE * 2
+                {
+                    let existing_size = overlaps[0].size();
+                    let growth = (existing_size
+                        + existing_size.wrapping_shr(1).min(MAX_DYNAMIC_GROWTH_SIZE))
+                        & !BUFFER_ALIGNMENT_MASK;
+                    let new_size = size.max(growth);
+                    let new_end = address + new_size;
+
+                    self.buffers.find_overlaps(address, new_end - address)
+                } else {
+                    overlaps
+                };
+
+                address = address.min(overlaps[0].address());
+                end_address = end_address.max(overlaps.last().unwrap().end_address());
+
+                for o in &overlaps {
+                    any_sparse_compatible |= o.sparse_compatible();
+                }
+
+                // Remove overlaps from list.
+                let first_addr = overlaps[0].address();
+                let last_end = overlaps.last().unwrap().end_address();
+                self.buffers.remove_range(first_addr, last_end - first_addr);
+
+                let new_size = end_address - address;
+                let new_buffer = self.create_buffer_merged(
+                    address,
+                    new_size,
+                    stage,
+                    any_sparse_compatible,
+                    &overlaps,
+                );
+                self.buffers.add(BufferRef(new_buffer));
+            }
+            // else: existing buffer fully contains the range, nothing to do.
+        }
+    }
+
+    /// Create aligned buffer with sparse alignment constraints.
+    fn create_buffer_aligned_with_sparse(
+        &mut self,
+        address: u64,
+        size: u64,
+        stage: BufferStage,
+        alignment: u64,
+    ) {
+        let sparse_aligned = alignment >= SPARSE_BUFFER_ALIGNMENT_SIZE;
+        let overlaps = self.buffers.find_overlaps(address, size);
+
+        if overlaps.is_empty() {
+            let buf = Buffer::new(
+                self.renderer.clone(),
+                self.physical_memory.clone(),
+                self.context.clone(),
+                address,
+                size,
+                stage,
+                sparse_aligned,
+                &[],
+            );
+            self.buffers.add(BufferRef(buf));
+        } else {
+            let end_address = address + size;
+
+            if overlaps[0].address() > address
+                || overlaps[0].end_address() < end_address
+                || (overlaps[0].address() & (alignment - 1)) != 0
+                || (!overlaps[0].sparse_compatible() && sparse_aligned)
+            {
+                // Extend the range to cover all overlapping buffers, aligned
+                // down to the required alignment, iterating until convergence.
+                let mut address = address;
+                let mut end_address = end_address.max(overlaps.last().unwrap().end_address());
+                let mut overlaps = overlaps;
+                loop {
+                    address = address.min(overlaps[0].address());
+                    end_address = end_address.max(overlaps.last().unwrap().end_address());
+                    address &= !(alignment - 1);
+
+                    let old_count = overlaps.len();
+                    overlaps = self.buffers.find_overlaps(address, end_address - address);
+                    if overlaps.len() == old_count {
+                        break;
+                    }
+                }
+
+                let first_addr = overlaps[0].address();
+                let last_end = overlaps.last().unwrap().end_address();
+                self.buffers.remove_range(first_addr, last_end - first_addr);
+
+                let new_size = end_address - address;
+                let new_buffer =
+                    self.create_buffer_merged(address, new_size, stage, sparse_aligned, &overlaps);
+                self.buffers.add(BufferRef(new_buffer));
+            }
+        }
+    }
+
+    /// Create a new merged buffer from overlapping buffers.
+    ///
+    /// Copies data from old buffers, inherits modified ranges, decrements
+    /// their reference counts.
+    fn create_buffer_merged(
+        &mut self,
+        address: u64,
+        size: u64,
+        stage: BufferStage,
+        sparse_compatible: bool,
+        overlaps: &[BufferRef],
+    ) -> Arc<Buffer> {
+        let base_refs: Vec<&Buffer> = overlaps.iter().map(|b| &*b.0).collect();
+        let new_buffer = Buffer::new(
+            self.renderer.clone(),
+            self.physical_memory.clone(),
+            self.context.clone(),
+            address,
+            size,
+            stage,
+            sparse_compatible,
+            &base_refs,
+        );
+
+        for old_buf in overlaps {
+            let dst_offset = (old_buf.address() - new_buffer.address()) as i32;
+            old_buf.copy_to(&new_buffer, dst_offset);
+            new_buffer.inherit_modified_ranges(old_buf);
+            old_buf.decrement_reference_count();
+        }
+
+        new_buffer.synchronize_memory(address, size);
+
+        // Notify rebind needed.
+        if let Some(ref cb) = self.buffers_modified_callback {
+            cb();
+        }
+
+        self.prune_caches = true;
+        self.recreate_multi_range_buffers(address, size);
+
+        new_buffer
+    }
+
+    // -----------------------------------------------------------------------
+    // Buffer lookup
+    // -----------------------------------------------------------------------
+
+    /// Get the buffer containing a given physical address range.
+    ///
+    /// Assumes the buffer already exists (call `create_buffer` first).
+    /// Synchronizes guest-to-host memory and optionally marks modified.
+    pub fn get_buffer(
+        &self,
+        address: u64,
+        size: u64,
+        stage: BufferStage,
+        write: bool,
+    ) -> Arc<Buffer> {
+        let buf_ref = if size != 0 {
+            let br = self
+                .buffers
+                .find_overlap(address, size)
+                .expect("Buffer not found for address range");
+
+            br.copy_from_dependant_virtual_buffers();
+            br.synchronize_memory(address, size);
+
+            if write {
+                br.signal_modified(address, size, stage);
+            }
+
+            br
+        } else {
+            self.buffers
+                .find_overlap(address, 1)
+                .expect("Buffer not found for address")
+        };
+
+        buf_ref.into_inner()
+    }
+
+    /// Get a buffer sub-range aligned to page boundaries.
+    pub fn get_buffer_range_aligned(
+        &self,
+        address: u64,
+        size: u64,
+        stage: BufferStage,
+        write: bool,
+    ) -> BufferRange {
+        let buffer = self.get_buffer(address, size, stage, write);
+        buffer.get_range_aligned(address, size, write)
+    }
+
+    /// Get a buffer sub-range for a given physical range.
+    pub fn get_buffer_range(
+        &self,
+        address: u64,
+        size: u64,
+        stage: BufferStage,
+        write: bool,
+    ) -> BufferRange {
+        let buffer = self.get_buffer(address, size, stage, write);
+        buffer.get_range(address, size, write)
+    }
+
+    // -----------------------------------------------------------------------
+    // Synchronization
+    // -----------------------------------------------------------------------
+
+    /// Synchronize guest-to-host memory for a given physical range.
+    pub fn synchronize_buffer_range(&self, address: u64, size: u64) {
+        self.synchronize_buffer_range_inner(address, size, true);
+    }
+
+    fn synchronize_buffer_range_inner(&self, address: u64, size: u64, copy_back_virtual: bool) {
+        if size != 0 {
+            if let Some(buf_ref) = self.buffers.find_overlap(address, size) {
+                if copy_back_virtual {
+                    buf_ref.copy_from_dependant_virtual_buffers();
+                }
+                buf_ref.synchronize_memory(address, size);
+            }
+        }
+    }
+
+    /// Synchronously flush any GPU-modified cached buffers overlapping
+    /// `[address, address + size)` back to guest physical memory.
+    pub fn flush_range(&self, address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        for buf in self.buffers.find_overlaps(address, size) {
+            buf.flush_modified_range(address, size);
+        }
+    }
+
+    /// Mark any existing cached buffers overlapping `[address, address + size)`
+    /// dirty so their next GPU use uploads the updated guest memory bytes.
+    pub fn force_dirty_range(&self, address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let end = address.saturating_add(size);
+        for buf in self.buffers.find_overlaps(address, size) {
+            let start = address.max(buf.address());
+            let clamped_end = end.min(buf.end_address());
+            if start < clamped_end {
+                buf.force_dirty(start, clamped_end - start);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Force dirty / check modified (cached fast paths)
+    // -----------------------------------------------------------------------
+
+    /// Force a buffer region dirty (cached lookup).
+    pub fn force_dirty(&mut self, address: u64, size: u64) {
+        if self.prune_caches {
+            self.prune();
+        }
+
+        // Use physical address directly (no GPU VA translation needed here).
+        if let Some(entry) = self.dirty_cache.get(&address) {
+            if entry.is_valid(address + size) {
+                entry.buffer.force_dirty(entry.address, size);
+                return;
+            }
+        }
+
+        // Cache miss -- look up buffer.
+        if let Some(buf_ref) = self.buffers.find_overlap(address, size) {
+            let entry = BufferCacheEntry::new(address, address, buf_ref.inner().clone());
+            entry.buffer.force_dirty(address, size);
+            self.dirty_cache.insert(address, entry);
+        }
+    }
+
+    /// Check if a buffer region has been GPU-modified (cached lookup).
+    pub fn check_modified(&mut self, address: u64, size: u64) -> (bool, u64) {
+        if self.prune_caches {
+            self.prune();
+        }
+
+        let mask = BUFFER_ALIGNMENT_MASK;
+        let aligned_addr = address & !mask;
+        let aligned_end = (address + size + mask) & !mask;
+        let aligned_size = aligned_end - aligned_addr;
+
+        if let Some(entry) = self.modified_cache.get(&aligned_addr) {
+            if entry.is_valid(aligned_end) {
+                let out_addr = entry.address | (address & mask);
+                return (
+                    entry.buffer.is_modified(entry.address, aligned_size),
+                    out_addr,
+                );
+            }
+        }
+
+        // Cache miss.
+        if let Some(buf_ref) = self.buffers.find_overlap(aligned_addr, aligned_size) {
+            let entry = BufferCacheEntry::new(aligned_addr, aligned_addr, buf_ref.inner().clone());
+            let out_addr = entry.address | (address & mask);
+            let modified = entry.buffer.is_modified(entry.address, aligned_size);
+            self.modified_cache.insert(aligned_addr, entry);
+            return (modified, out_addr);
+        }
+
+        (false, address)
+    }
+
+    /// Translate a GPU virtual address range and check if it has been GPU-modified
+    /// (creating a tracked buffer if needed).
+    ///
+    /// Mirrors C# `BufferCache.CheckModified(MemoryManager, ulong, ulong, out ulong)`.
+    pub fn check_modified_gpu_va(
+        &mut self,
+        memory_manager: &MemoryManager,
+        gpu_va: u64,
+        size: u64,
+    ) -> (bool, u64) {
+        if gpu_va == 0 {
+            return (false, PTE_UNMAPPED);
+        }
+        let phys = memory_manager.translate(gpu_va);
+        if phys == PTE_UNMAPPED {
+            return (false, PTE_UNMAPPED);
+        }
+        self.create_buffer(phys, size, BufferStage::None);
+        self.check_modified(phys, size)
+    }
+
+    // -----------------------------------------------------------------------
+    // Copy / clear
+    // -----------------------------------------------------------------------
+
+    /// GPU-side copy between two GPU virtual address ranges (handles both
+    /// contiguous and multi-range physical mappings).
+    ///
+    /// Mirrors C# `BufferCache.CopyBuffer(MemoryManager, ulong, ulong, ulong)`.
+    pub fn copy_buffer_gpu_va(
+        &mut self,
+        memory_manager: &MemoryManager,
+        src_va: u64,
+        dst_va: u64,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let src_range = self.translate_and_create_multi_buffers_physical_only(
+            memory_manager,
+            src_va,
+            size,
+            BufferStage::Copy,
+        );
+        let dst_range = self.translate_and_create_multi_buffers_physical_only(
+            memory_manager,
+            dst_va,
+            size,
+            BufferStage::Copy,
+        );
+
+        if src_range.count() == 1 && dst_range.count() == 1 {
+            let src_addr = src_range.get_sub_range(0).address();
+            let dst_addr = dst_range.get_sub_range(0).address();
+            if src_addr != PTE_UNMAPPED && dst_addr != PTE_UNMAPPED {
+                self.copy_buffer(src_addr, dst_addr, size);
+            }
+            return;
+        }
+
+        let mut copied_size = 0u64;
+        let mut src_offset = 0u64;
+        let mut dst_offset = 0u64;
+        let mut src_idx = 0usize;
+        let mut dst_idx = 0usize;
+
+        while copied_size < size && src_idx < src_range.count() && dst_idx < dst_range.count() {
+            if src_range.get_sub_range(src_idx).size() == src_offset {
+                src_idx += 1;
+                src_offset = 0;
+                if src_idx >= src_range.count() {
+                    break;
+                }
+            }
+            if dst_range.get_sub_range(dst_idx).size() == dst_offset {
+                dst_idx += 1;
+                dst_offset = 0;
+                if dst_idx >= dst_range.count() {
+                    break;
+                }
+            }
+
+            let src_sub = src_range.get_sub_range(src_idx);
+            let dst_sub = dst_range.get_sub_range(dst_idx);
+            let copy_size = (src_sub.size() - src_offset).min(dst_sub.size() - dst_offset);
+
+            if src_sub.address() != PTE_UNMAPPED && dst_sub.address() != PTE_UNMAPPED {
+                self.copy_buffer(
+                    src_sub.address() + src_offset,
+                    dst_sub.address() + dst_offset,
+                    copy_size,
+                );
+            }
+
+            src_offset += copy_size;
+            dst_offset += copy_size;
+            copied_size += copy_size;
+        }
+    }
+
+    /// GPU-side copy between two physical buffer ranges.
+    pub fn copy_buffer(&self, src_address: u64, dst_address: u64, size: u64) {
+        let src_buffer = self.get_buffer(src_address, size, BufferStage::Copy, false);
+        let dst_buffer = self.get_buffer(dst_address, size, BufferStage::Copy, false);
+
+        let src_offset = (src_address - src_buffer.address()) as i32;
+        let dst_offset = (dst_address - dst_buffer.address()) as i32;
+
+        self.renderer.copy_buffer(
+            src_buffer.handle(),
+            dst_buffer.handle(),
+            src_offset,
+            dst_offset,
+            size as i32,
+        );
+
+        if src_buffer.is_modified(src_address, size) {
+            dst_buffer.signal_modified(dst_address, size, BufferStage::Copy);
+        } else {
+            dst_buffer.clear_modified(dst_address, size);
+            // Write source data directly to guest memory for the destination.
+            let src_data = self
+                .physical_memory
+                .get_span(src_address, size as usize, false);
+            self.physical_memory.write_untracked(dst_address, &src_data);
+        }
+
+        dst_buffer.copy_to_dependant_virtual_buffers(dst_address, size);
+    }
+
+    /// GPU-side clear of a GPU virtual address range with a 32-bit pattern.
+    ///
+    /// Mirrors C# `BufferCache.ClearBuffer(MemoryManager, ulong, ulong, uint)`.
+    pub fn clear_buffer_gpu_va(
+        &mut self,
+        memory_manager: &MemoryManager,
+        dst_va: u64,
+        size: u64,
+        value: u32,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let range = self.translate_and_create_multi_buffers_physical_only(
+            memory_manager,
+            dst_va,
+            size,
+            BufferStage::Copy,
+        );
+        let fill_bytes = value.to_ne_bytes();
+
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+            if sub.address() == PTE_UNMAPPED || sub.size() == 0 {
+                continue;
+            }
+            let buf = self.get_buffer(sub.address(), sub.size(), BufferStage::Copy, false);
+            let offset = (sub.address() - buf.address()) as i32;
+            self.renderer
+                .clear_buffer(buf.handle(), offset, sub.size() as i32, value);
+            buf.clear_modified(sub.address(), sub.size());
+
+            // Mirror C# `FillTrackedResource(..., ResourceKind.Buffer)` by filling guest RAM.
+            let mut filled = vec![0u8; sub.size() as usize];
+            for chunk in filled.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&fill_bytes);
+            }
+            self.physical_memory.write_untracked(sub.address(), &filled);
+            buf.copy_to_dependant_virtual_buffers(sub.address(), sub.size());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Backing change notification
+    // -----------------------------------------------------------------------
+
+    /// Notify that a buffer's backing handle changed (rebind required) and
+    /// recreate any overlapping multi-range virtual buffers.
+    pub fn buffer_backing_changed(&mut self, buffer: &Buffer) {
+        if let Some(ref cb) = self.buffers_modified_callback {
+            cb();
+        }
+        self.recreate_multi_range_buffers(buffer.address(), buffer.size());
+    }
+
+    /// Number of multi-range virtual buffers currently cached.
+    #[must_use]
+    pub fn multi_range_buffer_count(&self) -> usize {
+        self.multi_range_buffers.count()
+    }
+
+    // -----------------------------------------------------------------------
+    // Cache pruning
+    // -----------------------------------------------------------------------
+
+    /// Queue cache pruning on next access.
+    pub const fn queue_prune(&mut self) {
+        self.prune_caches = true;
+    }
+
+    /// Prune invalid entries from lookup caches.
+    fn prune(&mut self) {
+        self.dirty_cache
+            .retain(|_, entry| entry.unmapped_sequence == entry.buffer.unmapped_sequence());
+        self.modified_cache
+            .retain(|_, entry| entry.unmapped_sequence == entry.buffer.unmapped_sequence());
+        self.prune_caches = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Stats
+    // -----------------------------------------------------------------------
+
+    /// Number of buffers in the cache.
+    pub fn buffer_count(&self) -> usize {
+        self.buffers.count()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::buffer::tests_support::make_test_deps;
+
+    #[test]
+    fn create_single_buffer() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        assert_eq!(cache.buffer_count(), 1);
+    }
+
+    #[test]
+    fn multi_range_buffer_stitches_non_contiguous_physical_ranges() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        phys.write_untracked(0x1000, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        phys.write_untracked(0x5000, &[0x11, 0x22, 0x33, 0x44]);
+
+        let mut cache = BufferCache::new(renderer.clone(), phys, ctx);
+        let multi = MultiRange::new(vec![
+            MemoryRange::new(0x1000, 0x1000),
+            MemoryRange::new(0x5000, 0x1000),
+        ]);
+
+        cache.create_buffer_from_range(&multi, BufferStage::VertexBuffer);
+        assert_eq!(cache.multi_range_buffer_count(), 1);
+
+        let stitched = cache.get_buffer_range_from_multi(&multi, BufferStage::VertexBuffer, false);
+        assert_ne!(stitched.handle, BufferHandle::NULL);
+        assert_eq!(stitched.offset, 0);
+        assert_eq!(stitched.size, 0x2000);
+
+        assert_eq!(
+            renderer.get_buffer_data(stitched.handle, 0, 4),
+            vec![0xAA, 0xBB, 0xCC, 0xDD]
+        );
+        assert_eq!(
+            renderer.get_buffer_data(stitched.handle, 0x1000, 4),
+            vec![0x11, 0x22, 0x33, 0x44]
+        );
+    }
+
+    #[test]
+    fn create_non_overlapping_buffers() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x3000, 0x1000, BufferStage::None);
+        assert_eq!(cache.buffer_count(), 2);
+    }
+
+    #[test]
+    fn overlapping_buffers_merge() {
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x1800, 0x1000, BufferStage::None);
+
+        // Should merge into one buffer covering both ranges.
+        assert_eq!(cache.buffer_count(), 1);
+    }
+
+    #[test]
+    fn contained_buffer_no_merge() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x2000, BufferStage::None);
+        // This range is fully contained.
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+
+        assert_eq!(cache.buffer_count(), 1);
+    }
+
+    #[test]
+    fn get_buffer_after_create() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        let buf = cache.get_buffer(0x1000, 0x1000, BufferStage::None, false);
+        assert_eq!(buf.address(), 0x1000);
+    }
+
+    #[test]
+    fn force_dirty_caches() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.force_dirty(0x1000, 0x100);
+
+        // Second call should use cache.
+        cache.force_dirty(0x1000, 0x100);
+    }
+
+    #[test]
+    fn check_modified_returns_false_initially() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        let (modified, _addr) = cache.check_modified(0x1000, 0x100);
+        assert!(!modified);
+    }
+
+    #[test]
+    fn check_modified_after_signal() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+
+        // Signal modified via get_buffer with write=true.
+        let _buf = cache.get_buffer(0x1000, 0x100, BufferStage::Compute, true);
+
+        let (modified, _addr) = cache.check_modified(0x1000, 0x100);
+        assert!(modified);
+    }
+
+    #[test]
+    fn copy_buffer_gpu_side() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x3000, 0x1000, BufferStage::None);
+
+        cache.copy_buffer(0x1000, 0x3000, 0x100);
+    }
+
+    #[test]
+    fn memory_unmapped_handler() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.memory_unmapped_handler(0x1000, 0x1000);
+    }
+
+    #[test]
+    fn prune_caches() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.force_dirty(0x1000, 0x100);
+
+        cache.queue_prune();
+        // Next force_dirty triggers prune.
+        cache.force_dirty(0x1000, 0x100);
+    }
+
+    #[test]
+    fn buffer_backing_changed_callback() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = called.clone();
+        cache.set_buffers_modified_callback(Box::new(move || {
+            called_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+        }));
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        let buf = cache.get_buffer(0x1000, 0x1000, BufferStage::None, false);
+        cache.buffer_backing_changed(&buf);
+
+        assert!(called.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn multiple_overlaps_merge_into_one() {
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x3000, 0x1000, BufferStage::None);
+        cache.create_buffer(0x5000, 0x1000, BufferStage::None);
+
+        assert_eq!(cache.buffer_count(), 3);
+
+        // Create a buffer spanning all three.
+        cache.create_buffer(0x1000, 0x5000, BufferStage::None);
+
+        assert_eq!(cache.buffer_count(), 1);
+    }
+
+    #[test]
+    fn synchronize_buffer_range_no_crash() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x1000, BufferStage::None);
+        cache.synchronize_buffer_range(0x1000, 0x100);
+    }
+}

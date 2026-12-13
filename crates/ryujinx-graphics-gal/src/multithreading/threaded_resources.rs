@@ -1,0 +1,827 @@
+//! `Send + Sync` resource proxies over the [`RenderThread`].
+//!
+//! Each wrapper holds the backend resource (`R::Texture`, `R::Program`, ... --
+//! already `Send + Sync` per the GAL trait bounds) inside an [`Arc`] plus a
+//! handle to the [`RenderThread`], and implements the corresponding GAL trait by
+//! shipping every operation to the render thread (so the backend's thread-affine
+//! GPU calls always run on the thread that owns its context). Mirrors the
+//! `Threaded*` resource classes in C# `Ryujinx.Graphics.GAL.Multithreading`.
+
+use std::sync::Arc;
+
+use super::render_thread::RenderThread;
+use crate::traits::{
+    BackendRenderer, CounterEvent, ImageArray, Program, Sampler, Texture, TextureArray,
+};
+use crate::types::{Extents2D, Rectangle};
+use crate::{BufferRange, ProgramLinkStatus, TextureCreateInfo};
+
+/// A render-thread-backed texture proxy.
+pub struct ThreadedTexture<R: BackendRenderer + 'static> {
+    inner: Option<Arc<R::Texture>>,
+    thread: Arc<RenderThread<R>>,
+    width: i32,
+    height: i32,
+}
+
+impl<R: BackendRenderer + 'static> ThreadedTexture<R> {
+    /// Wrap a backend texture (with its cached dimensions) + the render thread.
+    #[must_use]
+    pub const fn new(
+        inner: Arc<R::Texture>,
+        thread: Arc<RenderThread<R>>,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            thread,
+            width,
+            height,
+        }
+    }
+
+    /// The underlying backend texture (for binding it inside render-thread
+    /// commands).
+    ///
+    /// # Panics
+    ///
+    /// Never panics before `Drop` runs.
+    #[must_use]
+    pub const fn inner(&self) -> &Arc<R::Texture> {
+        self.inner
+            .as_ref()
+            .expect("ThreadedTexture used after drop")
+    }
+}
+
+impl<R: BackendRenderer + 'static> Drop for ThreadedTexture<R> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.thread.run(move |_| drop(inner));
+        }
+    }
+}
+
+impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
+    fn width(&self) -> i32 {
+        self.width
+    }
+
+    fn height(&self) -> i32 {
+        self.height
+    }
+
+    fn set_data(&self, data: Vec<u8>) {
+        let inner = Arc::clone(self.inner());
+        self.thread.run(move |_| inner.set_data(data));
+    }
+
+    fn set_data_layer_level(&self, data: Vec<u8>, layer: i32, level: i32) {
+        let inner = Arc::clone(self.inner());
+        self.thread
+            .run(move |_| inner.set_data_layer_level(data, layer, level));
+    }
+
+    fn set_data_region(&self, data: Vec<u8>, layer: i32, level: i32, region: Rectangle<i32>) {
+        let inner = Arc::clone(self.inner());
+        self.thread
+            .run(move |_| inner.set_data_region(data, layer, level, region));
+    }
+
+    fn get_data(&self) -> Vec<u8> {
+        let inner = Arc::clone(self.inner());
+        self.thread.invoke(move |_| inner.get_data())
+    }
+
+    fn get_data_layer_level(&self, layer: i32, level: i32) -> Vec<u8> {
+        let inner = Arc::clone(self.inner());
+        self.thread
+            .invoke(move |_| inner.get_data_layer_level(layer, level))
+    }
+
+    fn copy_to(&self, dest: &Self, first_layer: i32, first_level: i32) {
+        let inner = Arc::clone(self.inner());
+        let target = Arc::clone(dest.inner());
+        self.thread
+            .run(move |_| inner.copy_to(&target, first_layer, first_level));
+    }
+
+    fn copy_to_layer(
+        &self,
+        dest: &Self,
+        src_layer: i32,
+        dst_layer: i32,
+        src_level: i32,
+        dst_level: i32,
+    ) {
+        let inner = Arc::clone(self.inner());
+        let target = Arc::clone(dest.inner());
+        self.thread
+            .run(move |_| inner.copy_to_layer(&target, src_layer, dst_layer, src_level, dst_level));
+    }
+
+    fn copy_to_region(
+        &self,
+        dest: &Self,
+        src_region: Extents2D,
+        dst_region: Extents2D,
+        linear_filter: bool,
+    ) {
+        let inner = Arc::clone(self.inner());
+        let target = Arc::clone(dest.inner());
+        self.thread
+            .run(move |_| inner.copy_to_region(&target, src_region, dst_region, linear_filter));
+    }
+
+    fn copy_to_buffer(&self, range: BufferRange, layer: i32, level: i32, stride: i32) {
+        let inner = Arc::clone(self.inner());
+        self.thread
+            .run(move |_| inner.copy_to_buffer(range, layer, level, stride));
+    }
+
+    fn create_view(&self, info: TextureCreateInfo, first_layer: i32, first_level: i32) -> Self {
+        let (width, height) = (info.width, info.height);
+        let inner = Arc::clone(self.inner());
+        let view = self
+            .thread
+            .invoke(move |_| inner.create_view(info, first_layer, first_level));
+        Self::new(Arc::new(view), Arc::clone(&self.thread), width, height)
+    }
+
+    fn set_storage(&self, buffer: BufferRange) {
+        let inner = Arc::clone(self.inner());
+        self.thread.run(move |_| inner.set_storage(buffer));
+    }
+
+    fn release(&self) {
+        let inner = Arc::clone(self.inner());
+        self.thread.run(move |_| inner.release());
+    }
+}
+
+/// A render-thread-backed sampler proxy.
+pub struct ThreadedSampler<R: BackendRenderer + 'static> {
+    inner: Option<Arc<R::Sampler>>,
+    thread: Arc<RenderThread<R>>,
+}
+
+impl<R: BackendRenderer + 'static> ThreadedSampler<R> {
+    /// Wrap a backend sampler + the render thread.
+    #[must_use]
+    pub const fn new(inner: Arc<R::Sampler>, thread: Arc<RenderThread<R>>) -> Self {
+        Self {
+            inner: Some(inner),
+            thread,
+        }
+    }
+
+    /// The underlying backend sampler.
+    ///
+    /// # Panics
+    ///
+    /// Never panics before `Drop` runs.
+    #[must_use]
+    pub const fn inner(&self) -> &Arc<R::Sampler> {
+        self.inner
+            .as_ref()
+            .expect("ThreadedSampler used after drop")
+    }
+}
+
+impl<R: BackendRenderer + 'static> Drop for ThreadedSampler<R> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.thread.run(move |_| drop(inner));
+        }
+    }
+}
+
+impl<R: BackendRenderer + 'static> Sampler for ThreadedSampler<R> {}
+
+/// A render-thread-backed program proxy.
+pub struct ThreadedProgram<R: BackendRenderer + 'static> {
+    inner: Option<Arc<R::Program>>,
+    thread: Arc<RenderThread<R>>,
+}
+
+impl<R: BackendRenderer + 'static> ThreadedProgram<R> {
+    /// Wrap a backend program + the render thread.
+    #[must_use]
+    pub const fn new(inner: Arc<R::Program>, thread: Arc<RenderThread<R>>) -> Self {
+        Self {
+            inner: Some(inner),
+            thread,
+        }
+    }
+
+    /// The underlying backend program.
+    ///
+    /// # Panics
+    ///
+    /// Never panics before `Drop` runs.
+    #[must_use]
+    pub const fn inner(&self) -> &Arc<R::Program> {
+        self.inner
+            .as_ref()
+            .expect("ThreadedProgram used after drop")
+    }
+}
+
+impl<R: BackendRenderer + 'static> Drop for ThreadedProgram<R> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.thread.run(move |_| drop(inner));
+        }
+    }
+}
+
+impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
+    fn check_program_link(&self, blocking: bool) -> ProgramLinkStatus {
+        let inner = Arc::clone(self.inner());
+        self.thread
+            .invoke(move |_| inner.check_program_link(blocking))
+    }
+
+    fn get_binary(&self) -> Vec<u8> {
+        let inner = Arc::clone(self.inner());
+        self.thread.invoke(move |_| inner.get_binary())
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// A render-thread-backed counter-event proxy.
+pub struct ThreadedCounterEvent<R: BackendRenderer + 'static> {
+    inner: Option<Arc<R::CounterEvent>>,
+    thread: Arc<RenderThread<R>>,
+}
+
+impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
+    /// Wrap a backend counter event + the render thread.
+    #[must_use]
+    pub const fn new(inner: Arc<R::CounterEvent>, thread: Arc<RenderThread<R>>) -> Self {
+        Self {
+            inner: Some(inner),
+            thread,
+        }
+    }
+
+    /// The underlying backend counter event.
+    ///
+    /// # Panics
+    ///
+    /// Never panics before `Drop` runs.
+    #[must_use]
+    pub const fn inner(&self) -> &Arc<R::CounterEvent> {
+        self.inner
+            .as_ref()
+            .expect("ThreadedCounterEvent used after drop")
+    }
+}
+
+impl<R: BackendRenderer + 'static> Drop for ThreadedCounterEvent<R> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.thread.run(move |_| drop(inner));
+        }
+    }
+}
+
+impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
+    fn invalid(&self) -> bool {
+        let inner = Arc::clone(self.inner());
+        self.thread.invoke(move |_| inner.invalid())
+    }
+
+    fn set_invalid(&self, value: bool) {
+        let inner = Arc::clone(self.inner());
+        self.thread.run(move |_| inner.set_invalid(value));
+    }
+
+    fn reserve_for_host_access(&self) -> bool {
+        let inner = Arc::clone(self.inner());
+        self.thread.invoke(move |_| inner.reserve_for_host_access())
+    }
+
+    fn flush(&self) {
+        // Block until the backend flush completes (C# `CounterQueueEvent.Flush`
+        // blocks via `FlushTo`). `invoke` runs the flush on the render thread and
+        // waits, so a caller that reads the result afterwards sees it resolved --
+        // without relying on later commands being FIFO-ordered behind this one.
+        let inner = Arc::clone(self.inner());
+        self.thread.invoke(move |_| inner.flush());
+    }
+
+    fn poll_result(&self) -> Option<u64> {
+        let inner = Arc::clone(self.inner());
+        self.thread.invoke(move |_| inner.poll_result())
+    }
+}
+
+/// A render-thread-backed image-array proxy.
+pub struct ThreadedImageArray<R: BackendRenderer + 'static> {
+    inner: Option<Arc<R::ImageArray>>,
+    thread: Arc<RenderThread<R>>,
+}
+
+impl<R: BackendRenderer + 'static> ThreadedImageArray<R> {
+    /// Wrap a backend image array + the render thread.
+    #[must_use]
+    pub const fn new(inner: Arc<R::ImageArray>, thread: Arc<RenderThread<R>>) -> Self {
+        Self {
+            inner: Some(inner),
+            thread,
+        }
+    }
+
+    /// The underlying backend image array.
+    ///
+    /// # Panics
+    ///
+    /// Never panics before `Drop` runs.
+    #[must_use]
+    pub const fn inner(&self) -> &Arc<R::ImageArray> {
+        self.inner
+            .as_ref()
+            .expect("ThreadedImageArray used after drop")
+    }
+}
+
+impl<R: BackendRenderer + 'static> Drop for ThreadedImageArray<R> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.thread.run(move |_| drop(inner));
+        }
+    }
+}
+
+impl<R: BackendRenderer + 'static> ImageArray for ThreadedImageArray<R> {
+    type Texture = ThreadedTexture<R>;
+
+    fn set_images(&self, index: i32, images: &[&Self::Texture]) {
+        let inner = Arc::clone(self.inner());
+        let textures: Vec<Arc<R::Texture>> = images.iter().map(|t| Arc::clone(t.inner())).collect();
+        self.thread.run(move |_| {
+            let refs: Vec<&R::Texture> = textures.iter().map(AsRef::as_ref).collect();
+            inner.set_images(index, &refs);
+        });
+    }
+}
+
+/// A render-thread-backed texture+sampler-array proxy.
+pub struct ThreadedTextureArray<R: BackendRenderer + 'static> {
+    inner: Option<Arc<R::TextureArray>>,
+    thread: Arc<RenderThread<R>>,
+}
+
+impl<R: BackendRenderer + 'static> ThreadedTextureArray<R> {
+    /// Wrap a backend texture array + the render thread.
+    #[must_use]
+    pub const fn new(inner: Arc<R::TextureArray>, thread: Arc<RenderThread<R>>) -> Self {
+        Self {
+            inner: Some(inner),
+            thread,
+        }
+    }
+
+    /// The underlying backend texture array.
+    ///
+    /// # Panics
+    ///
+    /// Never panics before `Drop` runs.
+    #[must_use]
+    pub const fn inner(&self) -> &Arc<R::TextureArray> {
+        self.inner
+            .as_ref()
+            .expect("ThreadedTextureArray used after drop")
+    }
+}
+
+impl<R: BackendRenderer + 'static> Drop for ThreadedTextureArray<R> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            self.thread.run(move |_| drop(inner));
+        }
+    }
+}
+
+impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
+    type Texture = ThreadedTexture<R>;
+    type Sampler = ThreadedSampler<R>;
+
+    fn set_samplers(&self, index: i32, samplers: &[&Self::Sampler]) {
+        let inner = Arc::clone(self.inner());
+        let owned: Vec<Arc<R::Sampler>> = samplers.iter().map(|s| Arc::clone(s.inner())).collect();
+        self.thread.run(move |_| {
+            let refs: Vec<&R::Sampler> = owned.iter().map(AsRef::as_ref).collect();
+            inner.set_samplers(index, &refs);
+        });
+    }
+
+    fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
+        let inner = Arc::clone(self.inner());
+        let owned: Vec<Arc<R::Texture>> = textures.iter().map(|t| Arc::clone(t.inner())).collect();
+        self.thread.run(move |_| {
+            let refs: Vec<&R::Texture> = owned.iter().map(AsRef::as_ref).collect();
+            inner.set_textures(index, &refs);
+        });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::wildcard_imports)]
+mod tests {
+    use super::*;
+    use crate::traits::{Pipeline, Window};
+    use crate::*;
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
+
+    struct DropTracker {
+        log: Arc<Mutex<Vec<(&'static str, ThreadId)>>>,
+        kind: &'static str,
+    }
+
+    impl Drop for DropTracker {
+        fn drop(&mut self) {
+            self.log
+                .lock()
+                .expect("drop log")
+                .push((self.kind, std::thread::current().id()));
+        }
+    }
+
+    impl Texture for DropTracker {
+        fn width(&self) -> i32 {
+            1
+        }
+        fn height(&self) -> i32 {
+            1
+        }
+        fn set_data(&self, _: Vec<u8>) {}
+        fn set_data_layer_level(&self, _: Vec<u8>, _: i32, _: i32) {}
+        fn set_data_region(&self, _: Vec<u8>, _: i32, _: i32, _: Rectangle<i32>) {}
+        fn get_data(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn get_data_layer_level(&self, _: i32, _: i32) -> Vec<u8> {
+            Vec::new()
+        }
+        fn copy_to(&self, _: &Self, _: i32, _: i32) {}
+        fn copy_to_layer(&self, _: &Self, _: i32, _: i32, _: i32, _: i32) {}
+        fn copy_to_region(&self, _: &Self, _: Extents2D, _: Extents2D, _: bool) {}
+        fn copy_to_buffer(&self, _: BufferRange, _: i32, _: i32, _: i32) {}
+        fn create_view(&self, _: TextureCreateInfo, _: i32, _: i32) -> Self {
+            Self {
+                log: Arc::clone(&self.log),
+                kind: "texture_view",
+            }
+        }
+        fn set_storage(&self, _: BufferRange) {}
+        fn release(&self) {}
+    }
+
+    impl Sampler for DropTracker {}
+
+    impl Program for DropTracker {
+        fn check_program_link(&self, _: bool) -> ProgramLinkStatus {
+            ProgramLinkStatus::Success
+        }
+        fn get_binary(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    impl CounterEvent for DropTracker {
+        fn invalid(&self) -> bool {
+            false
+        }
+        fn set_invalid(&self, _: bool) {}
+        fn reserve_for_host_access(&self) -> bool {
+            false
+        }
+        fn flush(&self) {}
+        fn poll_result(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    impl ImageArray for DropTracker {
+        type Texture = Self;
+        fn set_images(&self, _: i32, _: &[&Self::Texture]) {}
+    }
+
+    impl TextureArray for DropTracker {
+        type Texture = Self;
+        type Sampler = Self;
+        fn set_samplers(&self, _: i32, _: &[&Self::Sampler]) {}
+        fn set_textures(&self, _: i32, _: &[&Self::Texture]) {}
+    }
+
+    struct DummyWindow;
+    impl Window for DummyWindow {
+        type Texture = DropTracker;
+        fn present(&self, _: &Self::Texture, _: ImageCrop, _: Box<dyn FnOnce() + Send>) {}
+        fn set_size(&self, _: i32, _: i32) {}
+        fn change_vsync_mode(&self, _: VSyncMode) {}
+        fn set_anti_aliasing(&self, _: AntiAliasing) {}
+        fn set_scaling_filter(&self, _: ScalingFilter) {}
+        fn set_scaling_filter_level(&self, _: f32) {}
+        fn set_color_space_passthrough(&self, _: bool) {}
+    }
+
+    struct DummyPipeline;
+    impl Pipeline for DummyPipeline {
+        type Texture = DropTracker;
+        type Sampler = DropTracker;
+        type Program = DropTracker;
+        type CounterEvent = DropTracker;
+        type ImageArray = DropTracker;
+        type TextureArray = DropTracker;
+        fn barrier(&self) {}
+        fn begin_transform_feedback(&self, _: PrimitiveTopology) {}
+        fn clear_buffer(&self, _: BufferHandle, _: i32, _: i32, _: u32) {}
+        fn clear_render_target_color(&self, _: i32, _: i32, _: i32, _: u32, _: ColorF) {}
+        fn clear_render_target_depth_stencil(
+            &self,
+            _: i32,
+            _: i32,
+            _: f32,
+            _: bool,
+            _: i32,
+            _: i32,
+        ) {
+        }
+        fn command_buffer_barrier(&self) {}
+        fn copy_buffer(&self, _: BufferHandle, _: BufferHandle, _: i32, _: i32, _: i32) {}
+        fn dispatch_compute(&self, _: i32, _: i32, _: i32) {}
+        fn draw(&self, _: i32, _: i32, _: i32, _: i32) {}
+        fn draw_indexed(&self, _: i32, _: i32, _: i32, _: i32, _: i32) {}
+        fn draw_indexed_indirect(&self, _: BufferRange) {}
+        fn draw_indexed_indirect_count(&self, _: BufferRange, _: BufferRange, _: i32, _: i32) {}
+        fn draw_indirect(&self, _: BufferRange) {}
+        fn draw_indirect_count(&self, _: BufferRange, _: BufferRange, _: i32, _: i32) {}
+        fn draw_texture(&self, _: &Self::Texture, _: &Self::Sampler, _: Extents2DF, _: Extents2DF) {
+        }
+        fn end_host_conditional_rendering(&self) {}
+        fn end_transform_feedback(&self) {}
+        fn set_alpha_test(&self, _: bool, _: f32, _: CompareOp) {}
+        fn set_blend_state(&self, _: i32, _: BlendDescriptor) {}
+        fn set_blend_state_advanced(&self, _: AdvancedBlendDescriptor) {}
+        fn set_depth_bias(&self, _: PolygonModeMask, _: f32, _: f32, _: f32) {}
+        fn set_depth_clamp(&self, _: bool) {}
+        fn set_depth_mode(&self, _: DepthMode) {}
+        fn set_depth_test(&self, _: DepthTestDescriptor) {}
+        fn set_face_culling(&self, _: bool, _: Face) {}
+        fn set_front_face(&self, _: FrontFace) {}
+        fn set_image(&self, _: ShaderStage, _: i32, _: &Self::Texture) {}
+        fn set_image_array(&self, _: ShaderStage, _: i32, _: &Self::ImageArray) {}
+        fn set_image_array_separate(&self, _: ShaderStage, _: i32, _: &Self::ImageArray) {}
+        fn set_index_buffer(&self, _: BufferRange, _: IndexType) {}
+        fn set_line_parameters(&self, _: f32, _: bool) {}
+        fn set_logic_op_state(&self, _: bool, _: LogicalOp) {}
+        fn set_multisample_state(&self, _: MultisampleDescriptor) {}
+        fn set_patch_parameters(&self, _: i32, _: &[f32], _: &[f32]) {}
+        fn set_point_parameters(&self, _: f32, _: bool, _: bool, _: Origin) {}
+        fn set_polygon_mode(&self, _: PolygonMode, _: PolygonMode) {}
+        fn set_primitive_restart(&self, _: bool, _: i32) {}
+        fn set_primitive_topology(&self, _: PrimitiveTopology) {}
+        fn set_program(&self, _: &Self::Program) {}
+        fn set_rasterizer_discard(&self, _: bool) {}
+        fn set_render_target_color_masks(&self, _: &[u32]) {}
+        fn set_render_targets(&self, _: &[&Self::Texture], _: Option<&Self::Texture>) {}
+        fn set_scissors(&self, _: &[Rectangle<i32>]) {}
+        fn set_stencil_test(&self, _: StencilTestDescriptor) {}
+        fn set_storage_buffers(&self, _: &[BufferAssignment]) {}
+        fn set_texture_and_sampler(
+            &self,
+            _: ShaderStage,
+            _: i32,
+            _: &Self::Texture,
+            _: &Self::Sampler,
+        ) {
+        }
+        fn set_texture_array(&self, _: ShaderStage, _: i32, _: &Self::TextureArray) {}
+        fn set_texture_array_separate(&self, _: ShaderStage, _: i32, _: &Self::TextureArray) {}
+        fn set_transform_feedback_buffers(&self, _: &[BufferRange]) {}
+        fn set_uniform_buffers(&self, _: &[BufferAssignment]) {}
+        fn set_user_clip_distance(&self, _: i32, _: bool) {}
+        fn set_vertex_attribs(&self, _: &[VertexAttribDescriptor]) {}
+        fn set_vertex_buffers(&self, _: &[VertexBufferDescriptor]) {}
+        fn set_viewports(&self, _: &[Viewport]) {}
+        fn texture_barrier(&self) {}
+        fn texture_barrier_tiled(&self) {}
+        fn try_host_conditional_rendering_event(
+            &self,
+            _: &Self::CounterEvent,
+            _: &Self::CounterEvent,
+            _: bool,
+        ) -> bool {
+            false
+        }
+        fn try_host_conditional_rendering_value(
+            &self,
+            _: &Self::CounterEvent,
+            _: u64,
+            _: bool,
+        ) -> bool {
+            false
+        }
+    }
+
+    struct TrackingRenderer {
+        log: Arc<Mutex<Vec<(&'static str, ThreadId)>>>,
+        pipeline: DummyPipeline,
+        window: DummyWindow,
+    }
+
+    impl BackendRenderer for TrackingRenderer {
+        type Texture = DropTracker;
+        type Sampler = DropTracker;
+        type Program = DropTracker;
+        type CounterEvent = DropTracker;
+        type ImageArray = DropTracker;
+        type TextureArray = DropTracker;
+        type Window = DummyWindow;
+        type Pipeline = DummyPipeline;
+        type InterruptAction = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
+
+        fn pipeline(&self) -> &Self::Pipeline {
+            &self.pipeline
+        }
+        fn window(&self) -> &Self::Window {
+            &self.window
+        }
+        fn create_texture(&self, _: TextureCreateInfo) -> Self::Texture {
+            DropTracker {
+                log: Arc::clone(&self.log),
+                kind: "texture",
+            }
+        }
+        fn create_sampler(&self, _: SamplerCreateInfo) -> Self::Sampler {
+            DropTracker {
+                log: Arc::clone(&self.log),
+                kind: "sampler",
+            }
+        }
+        fn create_program(&self, _: &[ShaderSource], _: ShaderInfo) -> Self::Program {
+            DropTracker {
+                log: Arc::clone(&self.log),
+                kind: "program",
+            }
+        }
+        fn create_image_array(&self, _: i32, _: bool) -> Self::ImageArray {
+            DropTracker {
+                log: Arc::clone(&self.log),
+                kind: "image_array",
+            }
+        }
+        fn create_texture_array(&self, _: i32, _: bool) -> Self::TextureArray {
+            DropTracker {
+                log: Arc::clone(&self.log),
+                kind: "texture_array",
+            }
+        }
+        fn report_counter(&self, _: CounterType, _: f32, _: bool) -> Self::CounterEvent {
+            DropTracker {
+                log: Arc::clone(&self.log),
+                kind: "counter",
+            }
+        }
+        fn load_program_binary(&self, _: &[u8], _: bool, _: ShaderInfo) -> Self::Program {
+            DropTracker {
+                log: Arc::clone(&self.log),
+                kind: "program",
+            }
+        }
+        fn create_buffer(&self, _: i32, _: BufferAccess) -> BufferHandle {
+            BufferHandle::NULL
+        }
+        fn create_buffer_from_host(&self, _: *const u8, _: i32) -> BufferHandle {
+            BufferHandle::NULL
+        }
+        fn create_buffer_sparse(&self, _: &[BufferRange]) -> BufferHandle {
+            BufferHandle::NULL
+        }
+        fn delete_buffer(&self, _: BufferHandle) {}
+        fn get_buffer_data(&self, _: BufferHandle, _: i32, _: i32) -> Vec<u8> {
+            Vec::new()
+        }
+        fn set_buffer_data(&self, _: BufferHandle, _: i32, _: &[u8]) {}
+        fn get_capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn get_hardware_info(&self) -> HardwareInfo {
+            HardwareInfo {
+                gpu_vendor: String::new(),
+                gpu_model: String::new(),
+                gpu_driver: String::new(),
+            }
+        }
+        fn prepare_host_mapping(&self, _: usize, _: u64) -> bool {
+            false
+        }
+        fn prefer_threading(&self) -> bool {
+            false
+        }
+        fn get_current_sync(&self) -> u64 {
+            0
+        }
+        fn create_sync(&self, _: u64, _: bool) {}
+        fn wait_sync(&self, _: u64) {}
+        fn update_counters(&self) {}
+        fn pre_frame(&self) {}
+        fn reset_counter(&self, _: CounterType) {}
+        fn initialize(&mut self, _: GraphicsDebugLevel) {}
+        fn background_context_action(&self, action: Box<dyn FnOnce() + Send>, _: bool) {
+            action();
+        }
+        fn set_interrupt_action(&self, _: Box<Self::InterruptAction>) {}
+        fn screenshot(&self) -> Option<ScreenCaptureImageInfo> {
+            None
+        }
+        fn program_count(&self) -> u32 {
+            0
+        }
+    }
+
+    #[test]
+    fn all_threaded_proxies_drop_backend_resources_on_render_thread() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_for_rt = Arc::clone(&log);
+        let rt = Arc::new(RenderThread::new(move || TrackingRenderer {
+            log: log_for_rt,
+            pipeline: DummyPipeline,
+            window: DummyWindow,
+        }));
+        let render_tid = rt.invoke(|_| std::thread::current().id());
+        let caller_tid = std::thread::current().id();
+        assert_ne!(render_tid, caller_tid);
+
+        {
+            let tex = ThreadedTexture::new(
+                Arc::new(DropTracker {
+                    log: Arc::clone(&log),
+                    kind: "texture",
+                }),
+                Arc::clone(&rt),
+                1,
+                1,
+            );
+            let smp = ThreadedSampler::new(
+                Arc::new(DropTracker {
+                    log: Arc::clone(&log),
+                    kind: "sampler",
+                }),
+                Arc::clone(&rt),
+            );
+            let prg = ThreadedProgram::new(
+                Arc::new(DropTracker {
+                    log: Arc::clone(&log),
+                    kind: "program",
+                }),
+                Arc::clone(&rt),
+            );
+            let cnt = ThreadedCounterEvent::new(
+                Arc::new(DropTracker {
+                    log: Arc::clone(&log),
+                    kind: "counter",
+                }),
+                Arc::clone(&rt),
+            );
+            let ia = ThreadedImageArray::new(
+                Arc::new(DropTracker {
+                    log: Arc::clone(&log),
+                    kind: "image_array",
+                }),
+                Arc::clone(&rt),
+            );
+            let ta = ThreadedTextureArray::new(
+                Arc::new(DropTracker {
+                    log: Arc::clone(&log),
+                    kind: "texture_array",
+                }),
+                Arc::clone(&rt),
+            );
+            drop((tex, smp, prg, cnt, ia, ta));
+        }
+
+        // Flush render thread queue.
+        rt.invoke(|_| ());
+
+        let entries = log.lock().expect("drop log");
+        assert_eq!(entries.len(), 6);
+        for &(kind, tid) in entries.iter() {
+            assert_eq!(
+                tid, render_tid,
+                "Threaded proxy `{kind}` dropped inner resource on caller thread instead of render thread"
+            );
+        }
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "ryujinx-input"
+description = "Input abstraction, HID types, gamepad/keyboard/mouse backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["backend-gilrs"]
+backend-gilrs = ["gilrs"]
+backend-sdl3 = ["sdl3"]
+
+[dependencies]
+ryujinx-common = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bitflags = { workspace = true }
+serde = { workspace = true }
+parking_lot = { workspace = true }
+
+# Optional backends
+gilrs = { workspace = true, optional = true }
+sdl3 = { workspace = true, optional = true }
+
+[dev-dependencies]
+mockall = { workspace = true }
+proptest = { workspace = true }

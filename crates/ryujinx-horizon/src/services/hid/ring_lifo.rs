@@ -1,0 +1,199 @@
+//! The `RingLifo<T>` sample ring the HID shared memory uses for every input
+//! state (npad, touchscreen, mouse, keyboard, ...). Port of C#
+//! `Hid/Types/SharedMemory/Common/RingLifo<T>` + `AtomicStorage<T>`.
+//!
+//! A ring is a 32-byte header (`unused`, `buffer_count`, `index`, `count`)
+//! followed by [`RING_LIFO_ENTRIES`] entries, each an 8-byte sampling number
+//! plus the serialized object. The guest reads `index`/`count` to find the most
+//! recent sample. The host writes new samples with [`RingLifo::write`].
+
+/// The number of entries in a ring (`RingLifo<T>.MaxEntries`).
+pub const RING_LIFO_ENTRIES: usize = 17;
+/// Byte size of a ring's header (`unused` + `buffer_count` + `index` + `count`).
+pub const RING_LIFO_HEADER_SIZE: usize = 32;
+/// Byte size of an entry's sampling-number prefix (`AtomicStorage.SamplingNumber`).
+pub const SAMPLING_NUMBER_SIZE: usize = 8;
+
+/// A fixed-size, sampling-numbered state written into a [`RingLifo`]. Port of the
+/// `ISampledDataStruct` contract.
+///
+/// In `AtomicStorage<T>` the entry is the atomic `SamplingNumber` (8 bytes)
+/// followed by the *whole* object `T`, which itself begins with its own
+/// `SamplingNumber` field -- so the sampling number appears twice. Accordingly
+/// [`Self::write_object`] serializes the **full** object (its leading sampling
+/// number included), and [`Self::OBJECT_SIZE`] is the full object size.
+pub trait SampledState: Copy + Default {
+    /// Byte size of the full serialized object (its leading sampling number
+    /// included).
+    const OBJECT_SIZE: usize;
+
+    /// This sample's monotonic sampling number (the atomic copy).
+    fn sampling_number(&self) -> u64;
+
+    /// Serializes the full object -- its own leading sampling number and all
+    /// fields -- into `out`, which is exactly [`Self::OBJECT_SIZE`] bytes.
+    fn write_object(&self, out: &mut [u8]);
+}
+
+/// A LIFO ring of sampled states, byte-exact with C# `RingLifo<T>`.
+#[derive(Debug, Clone)]
+pub struct RingLifo<T: SampledState> {
+    index: usize,
+    count: usize,
+    entries: [T; RING_LIFO_ENTRIES],
+}
+
+impl<T: SampledState> Default for RingLifo<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: SampledState> RingLifo<T> {
+    /// Creates an empty ring (`buffer_count = MaxEntries`, as `RingLifo.Create`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            index: 0,
+            count: 0,
+            entries: [T::default(); RING_LIFO_ENTRIES],
+        }
+    }
+
+    /// Writes a new sample: advances `index` (mod `MaxEntries`) and increments
+    /// `count` (capped at `MaxEntries - 1`). Mirrors `RingLifo<T>.Write`.
+    pub const fn write(&mut self, sample: T) {
+        let target = (self.index + 1) % RING_LIFO_ENTRIES;
+        self.entries[target] = sample;
+        self.index = target;
+        if self.count < RING_LIFO_ENTRIES - 1 {
+            self.count += 1;
+        }
+    }
+
+    /// The most recently written sample.
+    #[must_use]
+    pub const fn latest(&self) -> T {
+        self.entries[self.index]
+    }
+
+    /// The number of valid samples written (capped at `MaxEntries - 1`).
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Byte size of the serialized ring.
+    #[must_use]
+    pub const fn byte_size() -> usize {
+        RING_LIFO_HEADER_SIZE + RING_LIFO_ENTRIES * (SAMPLING_NUMBER_SIZE + T::OBJECT_SIZE)
+    }
+
+    /// Serializes the ring (header + entries) into the start of `out`, which must
+    /// be at least [`Self::byte_size`] bytes.
+    pub fn write_into(&self, out: &mut [u8]) {
+        let buffer_count = u64::try_from(RING_LIFO_ENTRIES).unwrap_or(0);
+        out[0..8].copy_from_slice(&0u64.to_le_bytes()); // unused
+        out[8..16].copy_from_slice(&buffer_count.to_le_bytes());
+        out[16..24].copy_from_slice(&u64::try_from(self.index).unwrap_or(0).to_le_bytes());
+        out[24..32].copy_from_slice(&u64::try_from(self.count).unwrap_or(0).to_le_bytes());
+
+        let entry_size = SAMPLING_NUMBER_SIZE + T::OBJECT_SIZE;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let base = RING_LIFO_HEADER_SIZE + i * entry_size;
+            // The atomic header sampling number is the object's sampling number
+            // SHIFTED LEFT BY ONE (C# `ISampledDataStruct.GetSamplingNumber`
+            // returns `value << 1` since the SDK20/REV15 support commit); the
+            // object then carries its own raw sampling number.
+            out[base..base + 8].copy_from_slice(&(entry.sampling_number() << 1).to_le_bytes());
+            entry.write_object(&mut out[base + 8..base + entry_size]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RING_LIFO_ENTRIES, RingLifo, SampledState};
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    struct Sample {
+        sampling_number: u64,
+        value: u32,
+    }
+
+    impl SampledState for Sample {
+        // The full object: its own sampling number (8) + the value (4).
+        const OBJECT_SIZE: usize = 12;
+        fn sampling_number(&self) -> u64 {
+            self.sampling_number
+        }
+        fn write_object(&self, out: &mut [u8]) {
+            out[0..8].copy_from_slice(&self.sampling_number.to_le_bytes());
+            out[8..12].copy_from_slice(&self.value.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn write_advances_index_and_caps_count() {
+        let mut ring = RingLifo::<Sample>::new();
+        assert_eq!(ring.count(), 0);
+        for i in 1..=3u64 {
+            ring.write(Sample {
+                sampling_number: i,
+                value: u32::try_from(i).unwrap() * 10,
+            });
+        }
+        assert_eq!(ring.count(), 3);
+        assert_eq!(
+            ring.latest(),
+            Sample {
+                sampling_number: 3,
+                value: 30
+            }
+        );
+
+        // Writing past capacity wraps the index and caps count at MaxEntries-1.
+        for i in 4..=40u64 {
+            ring.write(Sample {
+                sampling_number: i,
+                value: u32::try_from(i).unwrap(),
+            });
+        }
+        assert_eq!(ring.count(), RING_LIFO_ENTRIES - 1);
+        assert_eq!(ring.latest().sampling_number, 40);
+    }
+
+    #[test]
+    fn serializes_header_and_entries() {
+        let mut ring = RingLifo::<Sample>::new();
+        ring.write(Sample {
+            sampling_number: 7,
+            value: 0xABCD,
+        });
+
+        let mut bytes = vec![0u8; RingLifo::<Sample>::byte_size()];
+        ring.write_into(&mut bytes);
+
+        // Header: unused=0, buffer_count=17, index=1, count=1.
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 17);
+        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 1);
+        // Entry 1 (the write target): the atomic sampling number (the object's
+        // sampling number << 1, per C# `ISampledDataStruct.GetSamplingNumber`),
+        // then the object (its own raw sampling number, then the value). Entry
+        // stride = 8 + 12 = 20.
+        let base = 32 + 20;
+        assert_eq!(
+            u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()),
+            14
+        ); // atomic = 7 << 1
+        assert_eq!(
+            u64::from_le_bytes(bytes[base + 8..base + 16].try_into().unwrap()),
+            7
+        ); // object's
+        assert_eq!(
+            u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()),
+            0xABCD
+        );
+    }
+}

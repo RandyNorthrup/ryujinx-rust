@@ -1,0 +1,4546 @@
+//! The sysmodule executor: map a [`ProgramImage`] into a guest address space and
+//! run its guest code on the JIT, servicing supervisor calls against the HLE
+//! [`ServerManager`].
+//!
+//! This closes the boot/exec chain begun in Phase 6 (JIT + host-mapped memory) and
+//! Phase 7 (IPC services): given a loaded program, [`SysmoduleExecutor::run_threaded`]
+//! runs the guest on the **faithful host-thread model** -- each guest thread on its
+//! own OS thread, driven by the real kernel. Per thread it drives a dispatch loop:
+//! translate the block at the current guest PC, execute it, handle any supervisor
+//! call, then continue at the returned PC. `svcCreateThread` + `svcStartThread` spawn
+//! a new host thread; a thread that blocks (mutex / condition variable / wait) parks
+//! its host thread until the kernel makes it runnable again -- so concurrent
+//! producer/consumer relationships make real progress instead of deadlocking. This is
+//! how a real firmware sysmodule's guest code is brought to life on the kernel and
+//! service layer.
+//!
+//! Supervisor calls are serviced by the **real kernel**: the executor owns a
+//! [`KernelContext`] with a process bound to the JIT's backing store (so memory
+//! syscalls operate on the actual guest pages), and routes every SVC through
+//! [`KernelContext::handle_svc`] via the [`NativeGuestContext`] bridge -- except
+//! `svcSendSyncRequest`, which the kernel does not model and which is dispatched
+//! to the HLE [`ServerManager`], and `svcExitProcess`, which stops the run. An
+//! SVC the kernel cannot service stops the run with [`ExitReason::SvcError`]
+//! rather than being silently faked.
+//!
+//! Guest code is *recompiled* (the JIT reads instruction words through a fetch
+//! closure and emits host code); guest pages therefore need only be readable,
+//! not host-executable.
+
+#![allow(unsafe_code)] // JIT execution + the synchronous supervisor-call handler.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+use armeilleure::instructions::{clear_supervisor_call_handler, set_supervisor_call_handler};
+use armeilleure::memory::MemoryManager;
+use armeilleure::state::{NativeContext, PState};
+use armeilleure::translation::{GuestFunction, TranslatedFunction, Translator};
+use ryujinx_cpu::{HostMappedAddressSpace, HostSharedMemoryView, NativeGuestContext};
+use ryujinx_horizon::sf::memory::ServiceMemory;
+use ryujinx_horizon::sf::server::ServerManager;
+use ryujinx_kernel::kernel::{GuestContext, KernelContext};
+use ryujinx_kernel::memory::{
+    KMemoryPermission, MemoryState, PAGE_SIZE, program_address_space_layout,
+    program_address_space_layout_32, program_address_space_layout_64_deprecated,
+};
+use ryujinx_kernel::process::KProcessCapabilities;
+use ryujinx_kernel::threading::{KThread, KTimeManager, ThreadId};
+
+use crate::ipc_bridge::{
+    SVC_CONNECT_TO_NAMED_PORT, SVC_SEND_SYNC_REQUEST, cmif_in_command,
+    dispatch_connect_to_named_port, dispatch_send_sync_request,
+};
+use crate::loader::{ProgramImage, SegmentKind};
+
+/// `svcExitProcess`.
+pub const SVC_EXIT_PROCESS: u32 = 0x07;
+/// `svcMapSharedMemory(W0 handle, X1 address, X2 size, W3 permission)`.
+pub const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
+/// `svcUnmapSharedMemory(W0 handle, X1 address, X2 size)`.
+pub const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
+/// `svcBreak`: the guest requests a debug break / process termination.
+pub const SVC_BREAK: u32 = 0x26;
+/// Bit set in a `svcBreak` reason to mean "notify the debugger only, do not
+/// terminate". When clear (the usual panic/assert case) the break ends the
+/// process. Mirrors Horizon's `BreakReason` notification flag.
+const BREAK_NOTIFICATION_FLAG: u64 = 0x8000_0000;
+
+/// Result a guest receives from `svcConnectToNamedPort` for an unknown port
+/// (the kernel `NotFound` code, matching hardware). A lossless reinterpret of the
+/// result's `i32` error code (the packed code is non-negative).
+const NAMED_PORT_NOT_FOUND: u32 = u32::from_ne_bytes(
+    ryujinx_horizon_common::kernel_result::NOT_FOUND
+        .error_code()
+        .to_ne_bytes(),
+);
+
+/// Title id reported for the loaded sysmodule's kernel process (a generic program
+/// id; a real multi-process boot uses each title's own id).
+const SYSMODULE_TITLE_ID: u64 = 0x0100_0000_0000_8000;
+/// CPU cores the kernel schedules the sysmodule's threads across (the Switch has
+/// four application cores).
+const GUEST_CORES: usize = 4;
+/// Default scheduling priority for the sysmodule's main thread.
+const MAIN_THREAD_PRIORITY: usize = 44;
+
+/// Guest main-thread stack size (pages), mapped in the stack region.
+const STACK_PAGES: u64 = 16;
+/// Offset in a thread's TLS where the Switch kernel seeds the thread's **tag**
+/// (its handle). The nnSDK userspace mutex reads it (`MRS x,TPIDRRO_EL0; LDR
+/// w,[x,#0x110]`) to detect lock ownership: a locked mutex word holds the
+/// owner's tag, and a thread compares its own tag against it. Left zero, the tag
+/// matches a *free* mutex's owner field (also 0), so the first uncontended
+/// acquire mis-detects recursive ownership and aborts (`__cxa_guard_acquire`).
+/// The kernel populates this on hardware; the executor must too.
+const TLS_THREAD_TAG_OFFSET: u64 = 0x110;
+/// Thread-local-storage size (pages) mapped in the TLS/IO region. The first
+/// 0x100 bytes of the thread's TLS slot are its IPC message buffer.
+const TLS_PAGES: u64 = 1;
+/// Sentinel return address loaded into `LR` for 64-bit processes: when the
+/// entry function returns to it, the dispatch loop stops. Must be non-zero so
+/// normal return is distinct from a synchronization-point stop (`next == 0`).
+const RETURN_SENTINEL_64: u64 = 0xFFFF_FFFF_FFFF_FFF0;
+/// Sentinel return address loaded into `LR` (R14) for 32-bit processes
+/// (4-byte aligned, bit 0 clear so `BX LR` preserves ARM state cleanly).
+const RETURN_SENTINEL_32: u64 = 0xFFFF_FFF0;
+
+/// Select the non-zero return sentinel for a 64-bit or 32-bit process.
+const fn return_sentinel(is_64bit: bool) -> u64 {
+    if is_64bit {
+        RETURN_SENTINEL_64
+    } else {
+        RETURN_SENTINEL_32
+    }
+}
+
+/// Derives the `AArch64` stack/pointer guard the kernel seeds in `X18` at process
+/// entry (`KSystemControl.GenerateRandom() | 1`). A real kernel uses a CSPRNG;
+/// we derive a deterministic odd value from the title id so a given program
+/// always starts identically (reproducible bring-up) while still being nonzero
+/// and odd, as the guest's `__stack_chk_guard` setup expects.
+const fn pointer_guard(title_id: u64) -> u64 {
+    // Multiply by the 64-bit golden ratio (splitmix64 increment) to scramble,
+    // then force the low bit so the guard is always odd.
+    title_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+}
+
+/// Why the dispatch loop stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitReason {
+    /// The guest executed `svcExitProcess` (carrying the exit code in `X0`).
+    ProcessExited(u64),
+    /// The entry function returned to the return sentinel.
+    Returned,
+    /// A block could not be translated (guest PC + the JIT error text).
+    TranslateError(u64, String),
+    /// The kernel could not service a supervisor call (the SVC number + the
+    /// kernel error). Surfaced instead of faking success, so an unmodelled SVC
+    /// reached during bring-up is visible rather than silently swallowed.
+    SvcError(u32, String),
+    /// The guest executed a terminating `svcBreak` (carrying the break reason
+    /// from `X0`) -- it hit an assertion/panic and asked to abort. Surfaced so a
+    /// guest abort stops the run cleanly instead of executing past the break.
+    Break(u64),
+    /// The block budget was exhausted without the guest exiting.
+    BudgetExhausted,
+}
+
+/// Mutable state the supervisor-call handler updates during a run.
+#[derive(Default)]
+struct ExitState {
+    exited: bool,
+    code: u64,
+    /// Set when the kernel rejected an SVC (number + rendered error).
+    svc_error: Option<(u32, String)>,
+    /// Set (to the break reason) when the guest executed a terminating
+    /// `svcBreak`.
+    broke: Option<u64>,
+    /// Set when the *main* guest thread reached the return sentinel (threaded run).
+    returned: bool,
+    /// Set when a guest block failed to translate (threaded run): PC + error text.
+    translate_error: Option<(u64, String)>,
+}
+
+impl ExitState {
+    /// Whether any terminal condition has been recorded (threaded run).
+    const fn is_terminal(&self) -> bool {
+        self.exited
+            || self.returned
+            || self.broke.is_some()
+            || self.svc_error.is_some()
+            || self.translate_error.is_some()
+    }
+
+    /// The [`ExitReason`] for a finished threaded run.
+    fn reason(&self) -> ExitReason {
+        if let Some((pc, err)) = &self.translate_error {
+            ExitReason::TranslateError(*pc, err.clone())
+        } else if let Some(reason) = self.broke {
+            ExitReason::Break(reason)
+        } else if let Some((svc, err)) = &self.svc_error {
+            ExitReason::SvcError(*svc, err.clone())
+        } else if self.exited {
+            ExitReason::ProcessExited(self.code)
+        } else {
+            ExitReason::Returned
+        }
+    }
+}
+
+/// The loaded main guest thread: its JIT register context, the guest PC to resume
+/// at, and its TLS / IPC-message-buffer address. `run_threaded` snapshots this to
+/// seed the main host thread.
+struct GuestThread {
+    tid: ThreadId,
+    ctx: NativeContext,
+    pc: u64,
+    /// This thread's IPC message buffer (the first `0x100` bytes of its TLS).
+    ipc_buffer: u64,
+}
+
+/// A guest process loaded into a host-mapped address space, executable on the
+/// JIT and serviced by a real [`KernelContext`].
+pub struct SysmoduleExecutor {
+    space: HostMappedAddressSpace,
+    entry: u64,
+    image_base: u64,
+    image_end: u64,
+    /// Whether this process runs `AArch64` (`true`) or `AArch32`/Thumb (`false`).
+    is_64bit: bool,
+    /// Loaded process title id (from `main.npdm` `ACI0`, or `SYSMODULE_TITLE_ID`).
+    title_id: u64,
+    /// The kernel servicing this process's supervisor calls.
+    kernel: KernelContext,
+    /// The owning process id (the main thread's process).
+    pid: u64,
+    /// The guest threads the executor schedules; `threads[0]` is the main thread.
+    threads: Vec<GuestThread>,
+    /// Next per-thread TLS page to hand out (the main thread took the first slot).
+    next_tls: u64,
+    /// End of the TLS/IO region: the ceiling for per-thread TLS allocation.
+    tls_region_end: u64,
+    /// Shared cooperative stop flag so external callers (window close, GUI stop,
+    /// headless cap) can cleanly halt all guest CPU threads.
+    stop: Arc<AtomicBool>,
+    /// Deterministic fingerprint of the loaded program image bytes (used to
+    /// validate on-disk PPTC hot-function profiles across game updates).
+    image_fingerprint: u64,
+    /// Optional on-disk path for the Persistent Translation Cache (`pptc.bin`).
+    pptc_cache_path: Option<std::path::PathBuf>,
+}
+
+impl SysmoduleExecutor {
+    /// Lay `image` out into a proper guest process address space and prepare a
+    /// [`NativeContext`] ready to run from the program entry point.
+    ///
+    /// The address-space layout is sized to the image (code region) and lays the
+    /// alias/heap/stack/TLS regions out after it; the image is mapped into the
+    /// **code region** (not over the heap the kernel later grows via
+    /// `svcSetHeapSize`), the main-thread stack into the **stack region**, and a
+    /// zeroed thread-local page into the **TLS region**. The entry register state
+    /// matches what the Switch kernel hands a freshly started process: `X0 = 0`
+    /// (no args), `X1 =` the main-thread handle, `X18 =` the pointer guard,
+    /// `SP =` the stack top, `LR =` the return sentinel, and `TPIDRRO_EL0 =` the
+    /// thread's TLS address -- the state an NSO `_start` / crt0 prologue reads.
+    ///
+    /// The kernel process servicing this guest's syscalls owns the authoritative
+    /// page table: the loader maps the code/stack/TLS *through it* (over the same
+    /// backing store the JIT executes against), so the memory syscalls
+    /// (`svcQueryMemory`, ...) report the real layout and the JIT still reads the
+    /// committed pages directly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the address space cannot be mapped or the kernel process cannot
+    /// be created (internal invariants).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn load(image: &ProgramImage) -> Self {
+        let is_64bit = image.is_64bit;
+        let title_id = if image.title_id != 0 {
+            image.title_id
+        } else {
+            SYSMODULE_TITLE_ID
+        };
+        // A layout whose code region is sized to the image; the JIT space (raw
+        // backing access) and the kernel process (the page table) share it.
+        // Honour NPDM `address_space_type == 1` (`Addr64BitDeprecated`, 36-bit)
+        // for early 64-bit games (e.g. BotW v1.0.0) whose SDK truncates HIPC
+        // buffer descriptor addresses to 36 bits.
+        let is_64bit_deprecated = is_64bit && image.address_space_type == 1;
+        let layout = if is_64bit_deprecated {
+            program_address_space_layout_64_deprecated(image.size())
+        } else if is_64bit {
+            program_address_space_layout(image.size())
+        } else {
+            let has_alias = image.address_space_type != 2;
+            program_address_space_layout_32(image.size(), has_alias)
+        };
+        let code_base = layout.code_region_start;
+        let mut space = HostMappedAddressSpace::with_layout(layout);
+
+        let image_pages = image.size() / PAGE_SIZE;
+        // The main thread's stack size + priority come from the program's
+        // `main.npdm` (`meta.MainThreadStackSize`/`MainThreadPriority`), exactly as
+        // C# maps them; a bare-`NSO` image (no manifest) falls back to defaults. A
+        // too-small stack would silently overflow into adjacent memory (the flat
+        // host mapping enforces no guard page), so honouring the real size matters.
+        let stack_pages = if image.main_thread_stack_size == 0 {
+            STACK_PAGES
+        } else {
+            u64::from(image.main_thread_stack_size).div_ceil(PAGE_SIZE)
+        };
+        let main_priority = if image.main_thread_priority == 0 {
+            MAIN_THREAD_PRIORITY
+        } else {
+            usize::from(image.main_thread_priority)
+        };
+        // In 32-bit and 36-bit deprecated Horizon layouts, code, stack, and TLS
+        // share the initial region (`[0x20_0000, 0x4000_0000)` / `[0x800_0000,
+        // 0x8000_0000)`). Place stack and TLS cleanly past the laid-out code
+        // image so they never overlap code pages.
+        let (stack_bottom, tls_addr) = if is_64bit && !is_64bit_deprecated {
+            (layout.stack_region_start, layout.tls_io_region_start)
+        } else {
+            let after_image = (code_base + image_pages * PAGE_SIZE + 0x10_0000) & !(PAGE_SIZE - 1);
+            let stack_end = after_image + stack_pages * PAGE_SIZE;
+            let tls_start = (stack_end + PAGE_SIZE) & !(PAGE_SIZE - 1);
+            (after_image, tls_start)
+        };
+        let stack_top = (stack_bottom + stack_pages * PAGE_SIZE) & !0xF;
+        // The thread-local page; its first 0x100 bytes are the IPC message buffer.
+        let ipc_buffer = tls_addr;
+        let entry = code_base + (image.entry - image.base);
+        let image_end = code_base + image.bytes.len() as u64;
+
+        // A kernel process for this guest, its page table bound to the same
+        // backing store the JIT executes against (and the same layout). Its main
+        // thread is the context SVCs run under, and its handle is what X1 holds.
+        let mut kernel = KernelContext::new(GUEST_CORES);
+        let capabilities = parse_process_capabilities(image);
+        let pid = kernel
+            .create_process_with_backend_and_layout(
+                title_id,
+                "sysmodule",
+                capabilities,
+                space.shared_backend(),
+                layout,
+            )
+            .expect("create kernel process");
+        // The NPDM's system-resource (personal mm heap) size, reported by
+        // `svcGetInfo` `SystemResourceSizeTotal`; the runtime's memory setup reads
+        // it and aborts if it is wrong for a program that declares one.
+        kernel.set_process_system_resource_size(pid, u64::from(image.system_resource_size));
+
+        // Map the program's regions through the process page table (committing
+        // the shared backing pages the JIT reads): the image per NSO segment, the
+        // stack, and a zeroed TLS page. Segments map read-write so the image write
+        // and crt0's RELRO relocations succeed; text is hardened to R-X afterwards
+        // (`apply_text_permissions`), which the guest rtld needs to enumerate
+        // modules. Stack and TLS follow.
+        let image_end_offset = image_pages * PAGE_SIZE;
+        map_image_segments(&mut kernel, pid, image, code_base, image_end_offset);
+        kernel
+            .map_process_region(
+                pid,
+                stack_bottom,
+                stack_pages,
+                MemoryState::STACK,
+                KMemoryPermission::READ_AND_WRITE,
+            )
+            .expect("map stack");
+        // The non-heap committed memory (image + main-thread stack) `svcGetInfo`
+        // `UsedMemorySize` reports together with the heap.
+        kernel.set_process_image_and_stack_size(pid, image_end_offset + stack_pages * PAGE_SIZE);
+        // `svcGetInfo` `IsApplication`: a full program image (the booted title) is
+        // the application; bare test `NSO`s are not. C# sets the equivalent flag
+        // when the application loader creates the process.
+        kernel.set_process_is_application(pid, image.is_application);
+        let user_exception_context = map_thread_local_pages(&mut kernel, pid, tls_addr);
+
+        // The image bytes now have backing pages committed (the memfd pages start
+        // zeroed, so `.bss` is already clear).
+        for (i, &byte) in image.bytes.iter().enumerate() {
+            space.write_u8(code_base + i as u64, byte);
+        }
+
+        // Now that the image is written, apply faithful executable permission to
+        // each module's text (C#'s `LoadIntoMemory` order: Write, then
+        // SetProcessMemoryPermission).
+        apply_text_permissions(&mut kernel, pid, image, code_base, image_end_offset);
+
+        let tid = kernel.create_thread(pid, "main", entry, 0, stack_top, main_priority, 0);
+        let thread_handle = kernel
+            .generate_thread_handle(pid, tid)
+            .expect("main thread handle");
+        kernel.start_thread(tid);
+        let tag = u32::from_ne_bytes(thread_handle.to_ne_bytes());
+        // Seed the thread's mutex tag in its TLS (the kernel does this on hardware).
+        space.write_u32(tls_addr + TLS_THREAD_TAG_OFFSET, tag);
+
+        let ctx = seed_main_context(
+            space.native_memory_base(),
+            is_64bit,
+            title_id,
+            tag,
+            stack_top,
+            entry,
+            tls_addr,
+        );
+
+        let main_thread = GuestThread {
+            tid,
+            ctx,
+            pc: if is_64bit { entry } else { entry & !1 },
+            ipc_buffer,
+        };
+
+        let image_fingerprint = compute_image_fingerprint(title_id, &image.bytes);
+        Self {
+            space,
+            entry,
+            image_base: code_base,
+            image_end,
+            is_64bit,
+            title_id,
+            kernel,
+            pid,
+            threads: vec![main_thread],
+            // The main thread took the first TLS slot and the user
+            // exception-context page the one after it; the next thread takes the
+            // page after those.
+            next_tls: user_exception_context + TLS_PAGES * PAGE_SIZE,
+            tls_region_end: layout.tls_io_region_end,
+            stop: Arc::new(AtomicBool::new(false)),
+            image_fingerprint,
+            pptc_cache_path: None,
+        }
+    }
+
+    /// Configure the on-disk Persistent Translation Cache (`pptc.bin`) file
+    /// path. When set, hot Tier-1 PCs discovered in prior sessions are
+    /// pre-compiled across background worker threads on boot and updated
+    /// atomically on exit.
+    pub fn set_pptc_cache_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.pptc_cache_path = path;
+    }
+
+    /// Shared cooperative stop flag for halting all guest threads cleanly from
+    /// outside [`run_threaded`](Self::run_threaded) (e.g. window close or timeout).
+    #[must_use]
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Read-only access to the kernel servicing this process (for tests/setup).
+    #[must_use]
+    pub const fn kernel(&self) -> &KernelContext {
+        &self.kernel
+    }
+
+    /// Guest base address the image was loaded at.
+    #[must_use]
+    pub const fn image_base(&self) -> u64 {
+        self.image_base
+    }
+
+    /// Guest entry-point PC.
+    #[must_use]
+    pub const fn entry(&self) -> u64 {
+        self.entry
+    }
+
+    /// The main thread's IPC message buffer address (where `svcSendSyncRequest`
+    /// marshals its HIPC request).
+    #[must_use]
+    pub fn ipc_buffer(&self) -> u64 {
+        self.threads[0].ipc_buffer
+    }
+
+    /// Read-only access to the underlying guest address space (for tests/setup).
+    #[must_use]
+    pub const fn space(&self) -> &HostMappedAddressSpace {
+        &self.space
+    }
+
+    /// Mutable access to the underlying guest address space (for setup).
+    pub const fn space_mut(&mut self) -> &mut HostMappedAddressSpace {
+        &mut self.space
+    }
+
+    /// The main thread's JIT execution context (register file).
+    #[must_use]
+    pub fn context(&self) -> &NativeContext {
+        &self.threads[0].ctx
+    }
+}
+
+/// The live environment one supervisor call is serviced against: the service
+/// host, the kernel and the servicing thread, the guest register file + address
+/// space, the IPC message-buffer address, and the run's exit state.
+struct SvcEnv<'a> {
+    server: &'a mut ServerManager,
+    kernel: &'a mut KernelContext,
+    tid: ThreadId,
+    space: &'a mut HostMappedAddressSpace,
+    ctx: &'a NativeContext,
+    ipc_buffer: u64,
+    is_64bit: bool,
+    exit: &'a mut ExitState,
+    /// Live shared-memory mappings the coordinator refreshes each tick;
+    /// `svcMapSharedMemory` records here and `svcUnmapSharedMemory` removes.
+    shmem: &'a Mutex<Vec<ShmemMapping>>,
+}
+
+/// One live (non-static) guest `svcMapSharedMemory` mapping kept updated by the
+/// coordinator through an independent `MAP_SHARED` read-write `memfd` alias.
+///
+/// The guest mapping keeps its requested protection (e.g. `PROT_READ`)
+/// permanently — zero `mprotect` toggling — while host services write live
+/// updates (HID input, time) directly into the exact same physical `memfd`
+/// pages through `alias`. Static regions (e.g. the 17 MiB shared font block)
+/// are populated once at map time and never placed in this list.
+struct ShmemMapping {
+    /// Guest base address of the mapping (used to remove on `svcUnmapSharedMemory`).
+    address: u64,
+    /// Independent host `PROT_READ | PROT_WRITE` `MAP_SHARED` alias over the
+    /// exact same `memfd` physical pages as the guest mapping.
+    alias: HostSharedMemoryView,
+    /// Service-owned memory source backing this region.
+    memory: ServiceMemory,
+}
+
+/// Parse the NPDM kernel capabilities (`ACI0`), or fall back to a permissive
+/// default for bare-`NSO` test images with no manifest.
+fn parse_process_capabilities(image: &ProgramImage) -> KProcessCapabilities {
+    let mut capabilities = KProcessCapabilities::default();
+    if image.kernel_capabilities.is_empty() {
+        capabilities.svc_access_mask.fill(0xff);
+        capabilities.allowed_cpu_cores_mask = 0xf;
+        capabilities.allowed_thread_prios_mask = u64::MAX;
+    } else {
+        capabilities
+            .parse_user(&image.kernel_capabilities)
+            .expect("parse program NPDM kernel capabilities");
+    }
+    capabilities
+}
+
+/// Seed the main thread's initial [`NativeContext`] (entry ABI for `AArch64` or `AArch32`).
+fn seed_main_context(
+    memory_base: u64,
+    is_64bit: bool,
+    title_id: u64,
+    tag: u32,
+    stack_top: u64,
+    entry: u64,
+    tls_addr: u64,
+) -> NativeContext {
+    let ctx = NativeContext::new();
+    if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+        eprintln!("[mem] native_memory_base = {memory_base:#x}");
+    }
+    ctx.set_memory_base(memory_base);
+    ctx.set_x(0, 0); // argsPtr (none for a sysmodule)
+    ctx.set_x(1, u64::from(tag)); // main thread handle
+    if is_64bit {
+        ctx.set_x(18, pointer_guard(title_id)); // stack/pointer guard (odd)
+        ctx.set_x(31, stack_top); // SP
+        ctx.set_x(30, return_sentinel(true)); // LR
+    } else {
+        ctx.set_x(13, stack_top); // AArch32 SP (R13)
+        ctx.set_x(14, return_sentinel(false)); // AArch32 LR (R14)
+        ctx.set_pstate_flag(PState::TFlag, (entry & 1) != 0);
+    }
+    ctx.set_tpidr_ro_el0(i64::from_ne_bytes(tls_addr.to_ne_bytes())); // TPIDRRO_EL0 = TLS
+    ctx
+}
+
+/// Zero unused `AArch32` SVC output registers (`R{first}..=R3`) matching C# `SyscallGenerator`.
+fn zero_a32_tail_regs(ctx: &NativeContext, is_64bit: bool, first_unused: usize) {
+    if !is_64bit {
+        for r in first_unused..4 {
+            ctx.set_x(r, 0);
+        }
+    }
+}
+
+/// Service one supervisor call.
+///
+/// `svcSendSyncRequest` is dispatched to the HLE service host (the kernel does not
+/// model IPC); `svcExitProcess` stops the dispatch loop; every other SVC is
+/// serviced by the real kernel under the process's main thread. A kernel
+/// rejection is recorded in `env.exit.svc_error` so the run stops with
+/// [`ExitReason::SvcError`] rather than continuing on a faked result.
+fn handle_svc(svc: u32, env: &mut SvcEnv) {
+    let mask_addr = |v: u64| if env.is_64bit { v } else { v & 0xFFFF_FFFF };
+    match svc {
+        SVC_SEND_SYNC_REQUEST => {
+            let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
+            let pid = env.kernel.thread(env.tid).map_or(0, |t| t.owner_process_id);
+            maybe_dump_terminate_chain(env.ctx, env.space, env.ipc_buffer);
+            let result = dispatch_send_sync_request(
+                env.server,
+                env.kernel,
+                pid,
+                env.space,
+                env.ipc_buffer,
+                handle,
+            );
+            if result == 0xF601 && std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+                dump_unrouted_request(env.ctx, env.space, handle);
+            }
+            env.ctx.set_x(0, u64::from(result));
+            zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+        }
+        SVC_EXIT_PROCESS => {
+            env.exit.exited = true;
+            env.exit.code = mask_addr(env.ctx.get_x(0));
+        }
+        SVC_MAP_SHARED_MEMORY => handle_map_shared_memory_svc(env),
+        SVC_UNMAP_SHARED_MEMORY => handle_unmap_shared_memory_svc(env),
+        ryujinx_kernel::kernel::svc::CLOSE_HANDLE => {
+            let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
+            let pid = env.kernel.thread(env.tid).map_or(0, |t| t.owner_process_id);
+            let closed_session = env.server.close_session_handle(handle);
+            let closed_kernel = env
+                .kernel
+                .close_handle(pid, i32::from_ne_bytes(handle.to_ne_bytes()));
+            let known_hle = closed_session
+                || closed_kernel
+                || env.server.memory(handle).is_some()
+                || env.server.event_is_signaled(handle).is_some();
+            let result = if known_hle {
+                0u64
+            } else {
+                u64::from(u32::from_ne_bytes(
+                    ryujinx_horizon_common::kernel_result::INVALID_HANDLE
+                        .error_code()
+                        .to_ne_bytes(),
+                ))
+            };
+            env.ctx.set_x(0, result);
+            zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+        }
+        SVC_BREAK => {
+            let reason = mask_addr(env.ctx.get_x(0));
+            trace_guest_break(
+                reason,
+                mask_addr(env.ctx.get_x(1)),
+                mask_addr(env.ctx.get_x(2)),
+                env.space,
+            );
+            if reason & BREAK_NOTIFICATION_FLAG == 0 {
+                trace_guest_break_chain(env.ctx, env.space);
+                env.exit.broke = Some(reason);
+            } else {
+                env.ctx.set_x(0, 0);
+            }
+        }
+        SVC_CONNECT_TO_NAMED_PORT => {
+            let name_addr = mask_addr(env.ctx.get_x(1));
+            if let Some(handle) = dispatch_connect_to_named_port(env.space, name_addr) {
+                env.ctx.set_x(1, u64::from(handle));
+                env.ctx.set_x(0, 0);
+                zero_a32_tail_regs(env.ctx, env.is_64bit, 2);
+            } else {
+                env.ctx.set_x(0, u64::from(NAMED_PORT_NOT_FOUND));
+                zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+            }
+        }
+        other => {
+            let mut guest = NativeGuestContext::new(env.ctx, env.space);
+            let res = if env.is_64bit {
+                env.kernel.handle_svc(other, &mut guest, env.tid)
+            } else {
+                env.kernel.handle_svc_32(other, &mut guest, env.tid)
+            };
+            if let Err(error) = res {
+                env.exit.svc_error = Some((other, format!("{error:?}")));
+            }
+        }
+    }
+}
+
+/// Handle `svcMapSharedMemory(W0 handle, X1/R1 address, X2/R2 size, W3 permission)`.
+fn handle_map_shared_memory_svc(env: &mut SvcEnv) {
+    let mask_addr = |v: u64| if env.is_64bit { v } else { v & 0xFFFF_FFFF };
+    let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
+    let address = mask_addr(env.ctx.get_x(1));
+    let size = mask_addr(env.ctx.get_x(2));
+    let permission = KMemoryPermission::from_bits_truncate(
+        u32::try_from(env.ctx.get_x(3) & 0xFFFF_FFFF).unwrap_or(0),
+    );
+    if std::env::var_os("RYUJINX_SHMEM_TRACE").is_some() {
+        let len = env.server.read_memory(handle).map_or(0, |b| b.len());
+        eprintln!(
+            "[shmem] MapSharedMemory(handle={handle:#x} addr={address:#x} size={size:#x}) service_bytes={len:#x}"
+        );
+    }
+    match map_shared_memory(env, handle, address, size, permission) {
+        Ok(live_mapping) => {
+            if let Some(mapping) = live_mapping {
+                env.shmem.lock().expect("shmem").push(mapping);
+            }
+            env.ctx.set_x(0, 0);
+            zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+        }
+        Err(result) => {
+            // Return the Horizon kernel error code (e.g. `InvalidCurrentMemory`
+            // 0xd401 when Unity/libnx probes a busy VA and retries another slot)
+            // rather than aborting the guest process (matches C# `Syscall.MapSharedMemory`).
+            let code = u32::from_ne_bytes(result.error_code().to_ne_bytes());
+            env.ctx.set_x(0, u64::from(code));
+            zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+        }
+    }
+}
+
+/// Handle `svcUnmapSharedMemory(W0 handle, X1/R1 address, X2/R2 size)`.
+fn handle_unmap_shared_memory_svc(env: &mut SvcEnv) {
+    let mask_addr = |v: u64| if env.is_64bit { v } else { v & 0xFFFF_FFFF };
+    let address = mask_addr(env.ctx.get_x(1));
+    let size = mask_addr(env.ctx.get_x(2));
+    let pid = env.kernel.thread(env.tid).map(|t| t.owner_process_id);
+    match pid.map_or(
+        Err(ryujinx_horizon_common::kernel_result::INVALID_HANDLE),
+        |pid| env.kernel.unmap_shared_memory(pid, address, size),
+    ) {
+        Ok(()) => {
+            env.shmem
+                .lock()
+                .expect("shmem")
+                .retain(|m| m.address != address);
+            env.ctx.set_x(0, 0);
+            zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+        }
+        Err(result) => {
+            let code = u32::from_ne_bytes(result.error_code().to_ne_bytes());
+            env.ctx.set_x(0, u64::from(code));
+            zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+        }
+    }
+}
+
+/// The kernel memory state an NSO segment is mapped with. Text and rodata are
+/// `CodeStatic`; data/`.bss` is `CodeMutable` -- a `MapAllowed` state, so the
+/// runtime can `svcMapMemory`-alias its own data pages (a single `CodeStatic`
+/// region would reject that). Mirrors how Horizon maps an NSO's segments.
+const fn segment_state(kind: SegmentKind) -> MemoryState {
+    match kind {
+        SegmentKind::Text | SegmentKind::Rodata => MemoryState::CODE_STATIC,
+        SegmentKind::Data => MemoryState::CODE_MUTABLE,
+    }
+}
+
+/// Map the process's thread-local pages and return the user-exception-context
+/// address. Two zeroed `THREAD_LOCAL` pages: the main thread's TLS page (its
+/// first 0x100 bytes are the IPC message buffer) and the process's user
+/// exception-context page. The latter is what `svcGetInfo(UserExceptionContextAddress)`
+/// reports (C# `KProcess.ParseProcessInfo` allocates it via
+/// `AllocateThreadLocalStorage`); the guest crt0 reads that address and writes
+/// its exception-handling context there during init, so a missing/`0` mapping
+/// faults the guest to a near-null page before it ever reaches `main`.
+fn map_thread_local_pages(kernel: &mut KernelContext, pid: u64, tls_addr: u64) -> u64 {
+    kernel
+        .map_process_region(
+            pid,
+            tls_addr,
+            TLS_PAGES,
+            MemoryState::THREAD_LOCAL,
+            KMemoryPermission::READ_AND_WRITE,
+        )
+        .expect("map tls");
+    let user_exception_context = tls_addr + TLS_PAGES * PAGE_SIZE;
+    kernel
+        .map_process_region(
+            pid,
+            user_exception_context,
+            TLS_PAGES,
+            MemoryState::THREAD_LOCAL,
+            KMemoryPermission::READ_AND_WRITE,
+        )
+        .expect("map user exception context");
+    kernel.set_process_user_exception_context_address(pid, user_exception_context);
+    user_exception_context
+}
+
+/// Map each NSO segment into the process page table as read-write, committing
+/// the shared backing pages the JIT reads. Each segment carries its real memory
+/// state: text/rodata as `CodeStatic`, data/.bss as `CodeMutable` (a `MapAllowed`
+/// state, so the runtime can `svcMapMemory`-alias its own data pages). Spans run
+/// from each segment start to the next (the last to the image end) so the whole
+/// image is covered with no gaps. Permissions are read-write here so the image
+/// write and crt0 relocations succeed; [`apply_text_permissions`] hardens text.
+fn map_image_segments(
+    kernel: &mut KernelContext,
+    pid: u64,
+    image: &ProgramImage,
+    code_base: u64,
+    image_end_offset: u64,
+) {
+    for (i, segment) in image.segments.iter().enumerate() {
+        let next_start = image
+            .segments
+            .get(i + 1)
+            .map_or(image_end_offset, |next| next.addr - image.base);
+        let start_offset = segment.addr - image.base;
+        let pages = (next_start - start_offset) / PAGE_SIZE;
+        if pages == 0 {
+            continue;
+        }
+        kernel
+            .map_process_region(
+                pid,
+                code_base + start_offset,
+                pages,
+                segment_state(segment.kind),
+                KMemoryPermission::READ_AND_WRITE,
+            )
+            .expect("map code segment");
+    }
+}
+
+/// Apply faithful executable permission (`R-X`) to each module's text segment
+/// after the image bytes are written -- mirroring C# `LoadIntoMemory`'s order
+/// (Write, then `SetProcessMemoryPermission`). The guest dynamic linker (rtld)
+/// enumerates modules by their `svcQueryMemory` permissions, so each module's
+/// text must read back as executable for it to be discovered; the all-RW load
+/// default hid them, and the rtld found only the first two of four modules
+/// (leaving cross-module symbols like `nn::init::Start` unresolved). Each text
+/// span runs from the segment start to the next segment (rodata), which stays
+/// read-write along with data so crt0's RELRO relocations do not fault.
+fn apply_text_permissions(
+    kernel: &mut KernelContext,
+    pid: u64,
+    image: &ProgramImage,
+    code_base: u64,
+    _image_end_offset: u64,
+) {
+    // C# `ProcessLoaderHelper.LoadIntoMemory`: after writing the image bytes,
+    // each module's text is hardened to R-X and its rodata to R-- (the data +
+    // .bss span stays RW), each over the segment's page-aligned-up length.
+    // Rodata being R-- (not the mapped-RW default) is load-bearing: the guest
+    // SDK's module walk (`svcQueryMemory` over the module regions, e.g. the NVN
+    // driver bootstrap) keys on the distinct r-- rodata region, and a merged or
+    // writable rodata makes it mis-classify the module and skip its driver init.
+    for segment in &image.segments {
+        let permission = match segment.kind {
+            SegmentKind::Text => KMemoryPermission::READ_AND_EXECUTE,
+            SegmentKind::Rodata => KMemoryPermission::READ,
+            // Data (+ .bss) is already mapped RW (CodeMutable).
+            SegmentKind::Data => continue,
+        };
+        let size = segment.size.next_multiple_of(PAGE_SIZE);
+        if size == 0 {
+            continue;
+        }
+        kernel
+            .set_process_memory_permission(
+                pid,
+                code_base + (segment.addr - image.base),
+                size,
+                permission,
+            )
+            .expect("reprotect segment permission");
+    }
+}
+
+/// Map the service-owned shared-memory region behind `handle` into the guest
+/// address space at `address` and populate it with the service's current bytes.
+///
+/// The handle was vended by an HLE service command (a copy handle in the IPC
+/// reply, e.g. `time:*`'s `GetSharedMemoryNativeHandle`), so it indexes the
+/// [`ServerManager`]'s memory table -- not a kernel object. The kernel commits
+/// identity-backed pages at `address` and records the `SharedMemory` state (so a
+/// later `svcQueryMemory` agrees), then the service's bytes are written into the
+/// freshly committed backing the JIT shares. The byte snapshot reflects the
+/// region's state at map time; a continuously-updated region (the time block)
+/// would need a host-side updater, tracked separately.
+fn map_shared_memory(
+    env: &mut SvcEnv,
+    handle: u32,
+    address: u64,
+    size: u64,
+    permission: KMemoryPermission,
+) -> Result<Option<ShmemMapping>, ryujinx_horizon_common::Result> {
+    let memory = env
+        .server
+        .memory(handle)
+        .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+    let pid = env
+        .kernel
+        .thread(env.tid)
+        .map(|t| t.owner_process_id)
+        .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+
+    // Map the guest pages with their final protection ONCE; never re-mprotect
+    // them on later ticks.
+    env.kernel.map_shared_memory(pid, address, size)?;
+    env.kernel
+        .protect_shared_memory(pid, address, size, permission)?;
+
+    // Create an independent host RW `MAP_SHARED` alias over the exact same
+    // `memfd` physical pages so host writes are instantly visible to the guest
+    // without ever touching the guest mapping's protection bits.
+    let mut alias = env
+        .space
+        .map_host_rw_alias(address, size)
+        .ok_or(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY)?;
+    memory.copy_into(alias.as_mut_slice());
+
+    if memory.is_static() {
+        // Static regions (e.g. 17 MiB shared font) never change after initial
+        // population; drop the host RW alias immediately so zero periodic work
+        // or extra VA mapping remains.
+        Ok(None)
+    } else {
+        Ok(Some(ShmemMapping {
+            address,
+            alias,
+            memory,
+        }))
+    }
+}
+
+/// Direct-mapped per-thread L1 JIT cache size (power of two; 16,384 slots ~ 384 KiB).
+const L1_CACHE_SLOTS: usize = 16_384;
+const L1_CACHE_MASK: usize = L1_CACHE_SLOTS - 1;
+/// Sentinel empty key in [`L1CacheEntry`].
+const L1_EMPTY_KEY: u64 = u64::MAX;
+/// Number of executions of a Tier-0 function before requesting background Tier-1
+/// optimizing recompilation (`opt_level = "speed"` + full SSA register promotion).
+const TIER1_PROMOTE_HITS: u32 = 64;
+/// Byte threshold for per-thread Tier-0 hit counters on the flat fast-table path.
+const TIER1_PROMOTE_HITS_U8: u8 = 64;
+/// How often a Tier-0 L1 entry peeks L2 for a completed Tier-1 upgrade.
+const TIER1_REFRESH_MASK: u32 = 0xFF;
+
+/// Maximum executable image size (512 MiB) backed by [`FastJitTable`].
+const FAST_JIT_TABLE_MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Lock-free flat direct-indexed native JIT dispatch table for 64-bit guest code.
+///
+/// Maps each 4-byte `AArch64` instruction slot `(pc - image_base) >> 2` to a
+/// single `AtomicU64` packing `(fn_ptr & !1) | u64::from(high_cq)` (valid
+/// because `JitCache` aligns every entry to at least 4 bytes). Backed by an
+/// anonymous demand-paged `MmapMut`, eliminating L1 conflict misses, `RwLock`
+/// read/write contention, `SipHash` lookups, and `Arc` refcount ping-pong.
+struct FastJitTable {
+    image_base: u64,
+    image_size: u64,
+    _mmap: memmap2::MmapMut,
+    ptr: *const AtomicU64,
+    len: usize,
+}
+
+// SAFETY: `FastJitTable` exposes only atomic loads/stores into its owned
+// `MmapMut` allocation whose base address is stable for the lifetime of `self`.
+unsafe impl Send for FastJitTable {}
+// SAFETY: All concurrent accesses go through `AtomicU64` operations.
+unsafe impl Sync for FastJitTable {}
+
+impl FastJitTable {
+    fn new(image_base: u64, image_end: u64) -> Option<Self> {
+        let image_size = image_end.checked_sub(image_base)?;
+        if image_size == 0 || image_size > FAST_JIT_TABLE_MAX_IMAGE_BYTES {
+            return None;
+        }
+        let slots = usize::try_from(image_size.div_ceil(4)).ok()?;
+        let byte_len = slots.checked_mul(std::mem::size_of::<AtomicU64>())?;
+        let mmap = memmap2::MmapMut::map_anon(byte_len).ok()?;
+        #[allow(clippy::cast_ptr_alignment)]
+        let ptr = mmap.as_ptr().cast::<AtomicU64>();
+        Some(Self {
+            image_base,
+            image_size,
+            _mmap: mmap,
+            ptr,
+            len: slots,
+        })
+    }
+
+    #[inline]
+    fn get(&self, pc: u64) -> Option<(GuestFunction, bool)> {
+        let off = pc.wrapping_sub(self.image_base);
+        if off >= self.image_size || (off & 3) != 0 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = (off >> 2) as usize;
+        if idx >= self.len {
+            return None;
+        }
+        // SAFETY: `idx < self.len` is checked above and `self.ptr` points into
+        // `self._mmap`, which is page-aligned and alive for the lifetime of `&self`.
+        let raw = unsafe { (*self.ptr.add(idx)).load(Ordering::Acquire) };
+        if raw == 0 {
+            return None;
+        }
+        let high_cq = (raw & 1) != 0;
+        let fn_addr = raw & !1;
+        #[allow(clippy::cast_possible_truncation)]
+        let fn_usize = fn_addr as usize;
+        // SAFETY: Non-zero entries were stored by `insert` from a live
+        // `TranslatedFunction::func()` whose backing `JitCache` outlives this table.
+        let func: GuestFunction = unsafe { std::mem::transmute(fn_usize) };
+        Some((func, high_cq))
+    }
+
+    fn insert(&self, pc: u64, func: GuestFunction, high_cq: bool) {
+        let off = pc.wrapping_sub(self.image_base);
+        if off >= self.image_size || (off & 3) != 0 {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = (off >> 2) as usize;
+        if idx >= self.len {
+            return;
+        }
+        let addr = func as usize as u64;
+        if addr == 0 || (addr & 1) != 0 {
+            return;
+        }
+        let packed = addr | u64::from(high_cq);
+        // SAFETY: `idx < self.len` is checked above and `self.ptr` is 8-byte aligned.
+        unsafe { (*self.ptr.add(idx)).store(packed, Ordering::Release) };
+    }
+}
+
+/// One direct-mapped per-thread L1 JIT cache slot (zero locks, zero hashing).
+#[derive(Clone, Copy)]
+struct L1CacheEntry {
+    key: u64,
+    func: Option<GuestFunction>,
+    guest_size: u64,
+    high_cq: bool,
+    hits: u32,
+}
+
+impl L1CacheEntry {
+    const EMPTY: Self = Self {
+        key: L1_EMPTY_KEY,
+        func: None,
+        guest_size: 0,
+        high_cq: false,
+        hits: 0,
+    };
+}
+
+/// Exact 0x320-byte `ThreadContext` snapshot for `svcGetThreadContext3` (SVC 0x33),
+/// mirroring C# `Ryujinx.HLE.HOS.Kernel.SupervisorCall.ThreadContext`.
+#[derive(Clone, Default)]
+struct ThreadContextSnapshot {
+    x: [u64; 32],
+    pc: u64,
+    pstate: u32,
+    v: [[u8; 16]; 32],
+    fpcr: u32,
+    fpsr: u32,
+    tpidr: u64,
+}
+
+impl ThreadContextSnapshot {
+    fn capture(ctx: &NativeContext, pc: u64) -> Self {
+        let mut x = [0u64; 32];
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = ctx.get_x(i);
+        }
+        let mut v = [[0u8; 16]; 32];
+        for (i, slot) in v.iter_mut().enumerate() {
+            *slot = ctx.get_v(i).to_bytes();
+        }
+        let pstate = (u32::from(ctx.get_pstate_flag(PState::NFlag)) << 31)
+            | (u32::from(ctx.get_pstate_flag(PState::ZFlag)) << 30)
+            | (u32::from(ctx.get_pstate_flag(PState::CFlag)) << 29)
+            | (u32::from(ctx.get_pstate_flag(PState::VFlag)) << 28);
+        let tpidr = u64::from_ne_bytes(ctx.get_tpidr_el0().to_ne_bytes());
+        Self {
+            x,
+            pc,
+            pstate,
+            v,
+            fpcr: 0,
+            fpsr: 0,
+            tpidr,
+        }
+    }
+
+    fn to_horizon_bytes(&self) -> [u8; 0x320] {
+        let mut out = [0u8; 0x320];
+        // X0..X28 (0x000..0x0E8), FP=X29 (0x0E8), LR=X30 (0x0F0), SP=X31 (0x0F8)
+        for (i, &val) in self.x.iter().enumerate() {
+            let off = i * 8;
+            out[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        out[0x100..0x108].copy_from_slice(&self.pc.to_le_bytes());
+        out[0x108..0x10C].copy_from_slice(&self.pstate.to_le_bytes());
+        // 0x10C..0x110 padding
+        for (i, bytes) in self.v.iter().enumerate() {
+            let off = 0x110 + i * 16;
+            out[off..off + 16].copy_from_slice(bytes);
+        }
+        out[0x310..0x314].copy_from_slice(&self.fpcr.to_le_bytes());
+        out[0x314..0x318].copy_from_slice(&self.fpsr.to_le_bytes());
+        out[0x318..0x320].copy_from_slice(&self.tpidr.to_le_bytes());
+        out
+    }
+}
+
+/// Per-thread cooperative pause & register snapshot state for
+/// `svcSetThreadActivity` (0x32) and `svcGetThreadContext3` (0x33).
+struct ThreadActivityState {
+    pause_requested: AtomicBool,
+    is_paused: AtomicBool,
+    snapshot: Mutex<ThreadContextSnapshot>,
+}
+
+impl ThreadActivityState {
+    fn new() -> Self {
+        Self {
+            pause_requested: AtomicBool::new(false),
+            is_paused: AtomicBool::new(false),
+            snapshot: Mutex::new(ThreadContextSnapshot::default()),
+        }
+    }
+}
+
+/// Shared L2 JIT function table (Tier-0 entries upgraded in-place to Tier-1).
+type JitL2Cache = Arc<RwLock<HashMap<(u64, bool), Arc<TranslatedFunction>>>>;
+
+/// Shared state for a host-thread (`run_threaded`) execution: one OS thread per
+/// guest thread, with the kernel, service host, and address space behind locks
+/// (lock order: kernel -> server -> space -> exit; `kernel` is always taken first).
+#[derive(Clone)]
+struct ThreadedShared {
+    kernel: Arc<Mutex<KernelContext>>,
+    server: Arc<Mutex<ServerManager>>,
+    space: Arc<Mutex<HostMappedAddressSpace>>,
+    exit: Arc<Mutex<ExitState>>,
+    /// Set once any thread records a terminal condition; every dispatcher loop
+    /// checks it between blocks and unwinds, and parked threads wake and stop.
+    stop: Arc<AtomicBool>,
+    /// Shared JIT translator & executable code cache across all guest threads
+    /// (eliminates per-thread 128 MiB mmaps and duplicate cross-thread compiles).
+    translator: Arc<Translator>,
+    /// Shared L2 compiled-function table (Tier-0 entries upgraded in-place to Tier-1).
+    jit_l2: JitL2Cache,
+    /// Optional lock-free direct-indexed 64-bit dispatch table (`[image_base, image_end)`).
+    fast_table: Option<Arc<FastJitTable>>,
+    /// Non-blocking queue feeding background Tier-1 optimizing compiler workers.
+    tier1_tx: mpsc::SyncSender<(u64, bool)>,
+    /// Deduplication set for pending/completed Tier-1 promotion requests.
+    tier1_queued: Arc<Mutex<HashSet<(u64, bool)>>>,
+    /// Cooperative pause & register snapshots per guest thread (`svcSetThreadActivity`).
+    thread_activity: Arc<Mutex<HashMap<ThreadId, Arc<ThreadActivityState>>>>,
+    /// Host-thread handles by guest thread id, for unparking.
+    registry: Arc<Mutex<HashMap<ThreadId, Thread>>>,
+    /// Guest thread ids already given a host thread (so each is spawned once).
+    spawned: Arc<Mutex<HashSet<ThreadId>>>,
+    /// Wakes a thread whose `svcWaitProcessWideKeyAtomic` finite timeout elapses
+    /// before a signal (the kernel's future-invocation timer).
+    time_manager: Arc<KTimeManager>,
+    /// Total guest blocks executed across all host threads (bring-up progress
+    /// signal: rising = making progress, flat = stuck).
+    blocks: Arc<AtomicU64>,
+    /// Each guest thread's most recent block PC (bring-up diagnostics).
+    pcs: Arc<Mutex<HashMap<ThreadId, u64>>>,
+    /// Each guest thread's `X0..=X30`, sampled alongside `pcs` (every 1024 blocks,
+    /// only when the wall-clock cap is armed). Lets the cap dump pointer-walk a
+    /// *worker* thread's registers -- e.g. the GPU worker busy-polling completion --
+    /// not just the main thread's `main_regs`.
+    thread_regs: Arc<Mutex<HashMap<ThreadId, [u64; 31]>>>,
+    /// Each guest thread's `V0..=V7` (low 64 bits = the `s`/`d` scalar), sampled with
+    /// `thread_regs`. Reveals a float argument a stuck thread is consuming -- e.g. the
+    /// `Inf`/`NaN` a number formatter loops on forever.
+    thread_vregs: Arc<Mutex<HashMap<ThreadId, [u64; 8]>>>,
+    /// The main thread's PC recorded *before* each block executes (lock-free), so
+    /// a non-returning self-looping JIT block's true PC is visible on the cap dump
+    /// (`pcs` only updates after a block returns, which such a block never does).
+    main_pc: Arc<AtomicU64>,
+    /// The main thread's `X0..=X30` recorded before each block (lock-free),
+    /// companion to `main_pc` -- the register a stuck poll loop dereferences.
+    main_regs: Arc<[AtomicU64; 31]>,
+    memory_base: u64,
+    /// Byte span of the guest address-space reservation, so the guest-fault
+    /// handler can tell a guest memory fault (`[memory_base, memory_base + this)`)
+    /// from a host bug.
+    addr_space_size: u64,
+    pid: u64,
+    /// Whether this process runs `AArch64` (`true`) or `AArch32`/Thumb (`false`).
+    is_64bit: bool,
+    /// Loaded process title id (for pointer-guard seeding on worker threads).
+    title_id: u64,
+    /// Live shared-memory mappings (hid input, time): recorded by
+    /// `svcMapSharedMemory`, refreshed from their service sources every
+    /// coordinator tick so the guest reads current bytes.
+    shmem: Arc<Mutex<Vec<ShmemMapping>>>,
+}
+
+/// Everything one guest thread's host thread needs to start running.
+struct ThreadStart {
+    tid: ThreadId,
+    entry: u64,
+    /// Initial Thumb-mode flag (`PState::TFlag`) for 32-bit threads.
+    is_thumb: bool,
+    /// This thread's IPC message buffer (the first `0x100` bytes of its TLS).
+    ipc_buffer: u64,
+    /// `TPIDRRO_EL0` -- the thread's TLS base.
+    tpidr_ro: u64,
+    /// Integer registers to seed (`X0..=X31`, with `X31` = SP).
+    registers: Vec<(usize, u64)>,
+    /// Whether this is the process's main thread (whose return ends the run).
+    is_main: bool,
+}
+
+/// Guest-memory-only [`GuestContext`] adapter used by the kernel timer worker
+/// so a timed-out `svcWaitProcessWideKeyAtomic` waiter can re-acquire its
+/// userspace mutex lock word before resuming.
+struct SpaceOnlyGuest<'a>(&'a mut HostMappedAddressSpace);
+
+impl GuestContext for SpaceOnlyGuest<'_> {
+    fn read_register(&self, _index: usize) -> u64 {
+        0
+    }
+    fn write_register(&mut self, _index: usize, _value: u64) {}
+    fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| {
+                let addr = address.wrapping_add(i as u64);
+                if self.0.is_mapped(addr) {
+                    self.0.read_u8(addr)
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+    fn write_memory(&mut self, address: u64, data: &[u8]) {
+        for (i, &byte) in data.iter().enumerate() {
+            let addr = address.wrapping_add(i as u64);
+            if self.0.is_mapped(addr) {
+                self.0.write_u8(addr, byte);
+            }
+        }
+    }
+    fn atomic_load_u32(&self, address: u64) -> Option<u32> {
+        self.0.atomic_load_u32(address)
+    }
+    fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
+        self.0.atomic_store_u32(address, value)
+    }
+    fn atomic_compare_exchange_u32(
+        &mut self,
+        address: u64,
+        current: u32,
+        new: u32,
+    ) -> Option<Result<u32, u32>> {
+        self.0.atomic_compare_exchange_u32(address, current, new)
+    }
+}
+
+/// Build the `KTimeManager` worker for a threaded run, respecting the global
+/// `kernel -> space` lock order on timeout wakeup.
+fn build_time_manager(
+    kernel: &Arc<Mutex<KernelContext>>,
+    space: &Arc<Mutex<HostMappedAddressSpace>>,
+    registry: &Arc<Mutex<HashMap<ThreadId, Thread>>>,
+) -> Arc<KTimeManager> {
+    let kernel = Arc::clone(kernel);
+    let space = Arc::clone(space);
+    let registry = Arc::clone(registry);
+    Arc::new(KTimeManager::new(move |tid| {
+        let woke = {
+            let mut kernel_guard = kernel.lock().expect("kernel");
+            let mut space_guard = space.lock().expect("space");
+            let watch_on = SYNC_WATCH.get().is_some_and(|v| !v.is_empty());
+            let before = if watch_on {
+                kernel_guard.describe_thread_wait(tid)
+            } else {
+                None
+            };
+            let mut guest = SpaceOnlyGuest(&mut space_guard);
+            let woke = kernel_guard.condvar_timeout_with_memory(&mut guest, tid);
+            if watch_on && before.is_some() {
+                let after = kernel_guard.describe_thread_wait(tid);
+                eprintln!(
+                    "[sync-watch] timeout tid={tid} woke={woke} before={before:?} after={after:?}"
+                );
+            }
+            drop(space_guard);
+            drop(kernel_guard);
+            woke
+        };
+        if woke {
+            if let Some(handle) = registry.lock().expect("registry").get(&tid) {
+                handle.unpark();
+            }
+        }
+    }))
+}
+
+impl SysmoduleExecutor {
+    /// Run the guest on the **host-thread execution model** (the faithful Ryujinx
+    /// model): each guest thread runs on its own OS thread, driven by the real
+    /// kernel, with `svcSendSyncRequest` serviced by `server`. `svcCreateThread` +
+    /// `svcStartThread` spawn a new host thread; a thread that blocks (mutex /
+    /// condition variable / wait) parks its host thread until the kernel makes it
+    /// runnable again -- so a producer/consumer relationship makes real progress
+    /// instead of deadlocking. The first thread to exit/break/error stops the rest.
+    /// Returns the [`ExitReason`] and the
+    /// shared guest address space (its final memory, for inspecting results the
+    /// guest left behind -- e.g. an IPC reply, or an eventual framebuffer).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a shared lock is poisoned (a host thread panicked).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn run_threaded(
+        self,
+        server: ServerManager,
+    ) -> (ExitReason, Arc<Mutex<HostMappedAddressSpace>>) {
+        let Self {
+            space,
+            kernel,
+            pid,
+            threads,
+            mut next_tls,
+            tls_region_end,
+            image_base,
+            image_end,
+            is_64bit,
+            title_id,
+            entry: _,
+            stop,
+            image_fingerprint,
+            pptc_cache_path,
+        } = self;
+        let memory_base = space.native_memory_base();
+        let addr_space_size = space.address_space_size();
+        let kernel = Arc::new(Mutex::new(kernel));
+        let space = Arc::new(Mutex::new(space));
+        let registry: Arc<Mutex<HashMap<ThreadId, Thread>>> = Arc::new(Mutex::new(HashMap::new()));
+        let time_manager = build_time_manager(&kernel, &space, &registry);
+        let translator = Arc::new(Translator::new());
+        let jit_l2: JitL2Cache = Arc::new(RwLock::new(HashMap::with_capacity(8192)));
+        let fast_table = if is_64bit {
+            FastJitTable::new(image_base, image_end).map(Arc::new)
+        } else {
+            None
+        };
+        let build_fp = current_binary_fingerprint();
+        if let Some(ref pptc_path) = pptc_cache_path {
+            let loaded = load_pptc_native_cache(
+                pptc_path,
+                image_fingerprint,
+                build_fp,
+                image_base,
+                image_end,
+                &translator,
+                &jit_l2,
+                fast_table.as_deref(),
+            );
+            if loaded > 0 {
+                tracing::info!(
+                    count = loaded,
+                    path = %pptc_path.display(),
+                    "loaded native PPTC JIT cache"
+                );
+            }
+        }
+        let (tier1_tx, tier1_rx) = mpsc::sync_channel::<(u64, bool)>(16_384);
+        let tier1_queued = Arc::new(Mutex::new(HashSet::with_capacity(8192)));
+        let shared = ThreadedShared {
+            kernel,
+            server: Arc::new(Mutex::new(server)),
+            space,
+            exit: Arc::new(Mutex::new(ExitState::default())),
+            stop,
+            translator,
+            jit_l2,
+            fast_table,
+            tier1_tx,
+            tier1_queued,
+            thread_activity: Arc::new(Mutex::new(HashMap::new())),
+            registry,
+            spawned: Arc::new(Mutex::new(HashSet::new())),
+            time_manager,
+            blocks: Arc::new(AtomicU64::new(0)),
+            pcs: Arc::new(Mutex::new(HashMap::new())),
+            thread_regs: Arc::new(Mutex::new(HashMap::new())),
+            thread_vregs: Arc::new(Mutex::new(HashMap::new())),
+            main_pc: Arc::new(AtomicU64::new(0)),
+            main_regs: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            memory_base,
+            addr_space_size,
+            pid,
+            is_64bit,
+            title_id,
+            shmem: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let read = make_image_instruction_reader(memory_base, image_base, image_end, is_64bit);
+
+        // Background Tier-1 optimizing compiler pool (compiles hot functions
+        // with `opt_level = "speed"` + SSA register promotion while guest
+        // threads keep executing Tier-0 code with zero stall).
+        let tier1_workers = spawn_tier1_workers(&shared, &read, tier1_rx);
+
+        // The main thread was already laid out by `load` (`threads[0]`).
+        let main = &threads[0];
+        let main_start = ThreadStart {
+            tid: main.tid,
+            entry: main.pc,
+            is_thumb: !is_64bit && main.ctx.get_pstate_flag(PState::TFlag),
+            ipc_buffer: main.ipc_buffer,
+            // `load` set `TPIDRRO_EL0` to the thread's TLS == its `ipc_buffer`.
+            tpidr_ro: main.ipc_buffer,
+            registers: (0..=31).map(|i| (i, main.ctx.get_x(i))).collect(),
+            is_main: true,
+        };
+        shared.spawned.lock().expect("spawned").insert(main.tid);
+
+        let (spawn_tx, spawn_rx) = mpsc::channel::<ThreadId>();
+        let mut handles: Vec<JoinHandle<()>> =
+            vec![spawn_host_thread(main_start, &shared, &read, &spawn_tx)];
+
+        let capped = run_coordinator(
+            &shared,
+            &spawn_rx,
+            &spawn_tx,
+            &mut handles,
+            &read,
+            &mut next_tls,
+            tls_region_end,
+        );
+
+        // Stop everyone and wake any parked threads so they observe the stop.
+        shared.stop.store(true, Ordering::Release);
+        for handle in shared.registry.lock().expect("registry").values() {
+            handle.unpark();
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        let reason = {
+            let exit = shared.exit.lock().expect("exit");
+            if capped && !exit.is_terminal() {
+                ExitReason::BudgetExhausted
+            } else {
+                exit.reason()
+            }
+        };
+        let final_space = Arc::clone(&shared.space);
+        if let Some(ref pptc_path) = pptc_cache_path {
+            save_pptc_native_cache(pptc_path, image_fingerprint, build_fp, &shared.jit_l2);
+        }
+        // Drop `shared` (closing `tier1_tx`) so Tier-1 workers exit promptly.
+        drop(shared);
+        for w in tier1_workers {
+            let _ = w.join();
+        }
+        (reason, final_space)
+    }
+}
+
+/// Magic header for on-disk native-code PPTC caches (version 2: stores
+/// position-independent native machine code directly for zero-compile warm boots).
+const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC2";
+
+/// Fingerprint the running host binary so native PPTC caches automatically
+/// invalidate across rebuilds or ABI changes.
+fn current_binary_fingerprint() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325
+        ^ (NativeContext::host_fn_base_offset() as u64)
+        ^ (NativeContext::memory_base_offset() as u64).rotate_left(17);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(meta) = std::fs::metadata(exe) {
+            h ^= meta.len();
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    h ^= dur.as_secs();
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                    h ^= u64::from(dur.subsec_nanos());
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Fast deterministic FNV-1a fingerprint over `title_id` and sampled program
+/// image words so PPTC automatically invalidates on ROM updates.
+fn compute_image_fingerprint(title_id: u64, bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ title_id ^ (bytes.len() as u64);
+    let step = (bytes.len() / 2048).max(1);
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= u64::from(bytes[i]);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += step;
+    }
+    hash
+}
+
+/// Load pre-compiled position-independent native machine code from `path`
+/// directly into `jit_l2`. Returns the number of loaded functions.
+#[allow(clippy::too_many_arguments)]
+fn load_pptc_native_cache(
+    path: &std::path::Path,
+    expected_image_fp: u64,
+    expected_build_fp: u64,
+    image_base: u64,
+    image_end: u64,
+    translator: &Translator,
+    jit_l2: &JitL2Cache,
+    fast_table: Option<&FastJitTable>,
+) -> usize {
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    if bytes.len() < 28 || &bytes[0..8] != PPTC_MAGIC {
+        return 0;
+    }
+    let image_fp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let build_fp = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    if image_fp != expected_image_fp || build_fp != expected_build_fp {
+        return 0;
+    }
+    let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+    let mut pos = 28usize;
+    let mut l2 = jit_l2.write().expect("jit_l2");
+    let mut loaded = 0usize;
+    for _ in 0..count {
+        if pos + 21 > bytes.len() {
+            break;
+        }
+        let pc = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let guest_size = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let flags = bytes[pos + 16];
+        let is_thumb = (flags & 1) != 0;
+        let high_cq = (flags & 2) != 0;
+        let code_len = u32::from_le_bytes(bytes[pos + 17..pos + 21].try_into().unwrap()) as usize;
+        pos += 21;
+        if code_len == 0 || pos + code_len > bytes.len() {
+            break;
+        }
+        let code = &bytes[pos..pos + code_len];
+        pos += code_len;
+        if pc >= image_base && pc < image_end {
+            // SAFETY: `build_fp` verified this file was produced by the exact
+            // same binary and ISA, and `image_fp` verified the same guest image.
+            let func = unsafe { translator.load_cached_function(code, guest_size, high_cq) };
+            if let Some(ft) = fast_table {
+                if !is_thumb {
+                    ft.insert(pc, func.func(), high_cq);
+                }
+            }
+            l2.insert((pc, is_thumb), Arc::new(func));
+            loaded += 1;
+        }
+    }
+    drop(l2);
+    loaded
+}
+
+/// Atomically persist all compiled native functions in `jit_l2` to `path`.
+fn save_pptc_native_cache(
+    path: &std::path::Path,
+    image_fp: u64,
+    build_fp: u64,
+    jit_l2: &JitL2Cache,
+) {
+    let l2 = jit_l2.read().expect("jit_l2");
+    let valid_count = l2.values().filter(|f| !f.code_bytes().is_empty()).count();
+    if valid_count == 0 {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let count = u32::try_from(valid_count).unwrap_or(u32::MAX);
+    let total_code: usize = l2.values().map(|f| f.code_bytes().len()).sum();
+    let mut buf = Vec::with_capacity(28 + (count as usize) * 21 + total_code);
+    buf.extend_from_slice(PPTC_MAGIC);
+    buf.extend_from_slice(&image_fp.to_le_bytes());
+    buf.extend_from_slice(&build_fp.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    for (&(pc, is_thumb), func) in l2.iter() {
+        let code = func.code_bytes();
+        if code.is_empty() {
+            continue;
+        }
+        let Ok(code_len) = u32::try_from(code.len()) else {
+            continue;
+        };
+        let flags = u8::from(is_thumb) | (u8::from(func.high_cq()) << 1);
+        buf.extend_from_slice(&pc.to_le_bytes());
+        buf.extend_from_slice(&func.guest_size().to_le_bytes());
+        buf.push(flags);
+        buf.extend_from_slice(&code_len.to_le_bytes());
+        buf.extend_from_slice(code);
+    }
+    drop(l2);
+    let tmp = path.with_extension("bin.tmp");
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Spawn background Tier-1 optimizing JIT compiler workers sharing `rx`.
+fn spawn_tier1_workers(
+    shared: &ThreadedShared,
+    read: &(impl Fn(u64) -> Option<u32> + Clone + Send + 'static),
+    rx: mpsc::Receiver<(u64, bool)>,
+) -> Vec<JoinHandle<()>> {
+    let rx = Arc::new(Mutex::new(rx));
+    let worker_count =
+        std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 2));
+    (0..worker_count)
+        .filter_map(|idx| {
+            let rx = Arc::clone(&rx);
+            let translator = Arc::clone(&shared.translator);
+            let jit_l2 = Arc::clone(&shared.jit_l2);
+            let fast_table = shared.fast_table.clone();
+            let stop = Arc::clone(&shared.stop);
+            let is_64bit = shared.is_64bit;
+            let read = read.clone();
+            thread::Builder::new()
+                .name(format!("JIT.Tier1.{idx}"))
+                .spawn(move || {
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let item = {
+                            let guard = rx.lock().expect("tier1_rx");
+                            guard.recv_timeout(Duration::from_millis(50))
+                        };
+                        let (pc, is_thumb) = match item {
+                            Ok(req) => req,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let translated =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if is_64bit {
+                                    translator.translate_function(pc, true, &read)
+                                } else {
+                                    translator.translate_a32_function(pc, is_thumb, true, &read)
+                                }
+                            }));
+                        if let Ok(Ok(func)) = translated {
+                            let fn_ptr = func.func();
+                            let mut l2 = jit_l2.write().expect("jit_l2");
+                            l2.insert((pc, is_thumb), Arc::new(func));
+                            drop(l2);
+                            if let Some(ref ft) = fast_table {
+                                if !is_thumb {
+                                    ft.insert(pc, fn_ptr, true);
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok()
+        })
+        .collect()
+}
+
+/// Build a **lock-free** instruction-fetch closure for JIT translation over
+/// `[image_base, image_end)`. The loaded code image is permanently mapped at
+/// `memory_base + a` for the lifetime of the run, so direct unaligned reads
+/// avoid taking `Mutex<HostMappedAddressSpace>` on every 4-byte instruction word.
+fn make_image_instruction_reader(
+    memory_base: u64,
+    image_base: u64,
+    image_end: u64,
+    is_64bit: bool,
+) -> impl Fn(u64) -> Option<u32> + Clone + Send + 'static {
+    move |a: u64| {
+        if a < image_base || a >= image_end {
+            return None;
+        }
+        if a + 4 <= image_end {
+            // SAFETY: `[image_base, image_end)` is mapped readable inside the
+            // host reservation at `memory_base` for the entire `run_threaded` call.
+            Some(unsafe { ((memory_base + a) as *const u32).read_unaligned() })
+        } else if !is_64bit && a + 2 <= image_end {
+            // SAFETY: same mapped code range (final 16-bit Thumb halfword).
+            Some(u32::from(unsafe {
+                ((memory_base + a) as *const u16).read_unaligned()
+            }))
+        } else {
+            None
+        }
+    }
+}
+
+/// The coordinator loop: spawn a host thread for each newly-started guest thread,
+/// returning once a terminal condition is recorded, every host thread has finished,
+/// or (bring-up only, via `RYUJINX_EXEC_CAP_MS`) the wall-clock cap elapses (then it
+/// dumps thread state). Returns whether the run was capped.
+fn run_coordinator(
+    shared: &ThreadedShared,
+    spawn_rx: &mpsc::Receiver<ThreadId>,
+    spawn_tx: &mpsc::Sender<ThreadId>,
+    handles: &mut Vec<JoinHandle<()>>,
+    read: &(impl Fn(u64) -> Option<u32> + Clone + Send + 'static),
+    next_tls: &mut u64,
+    tls_region_end: u64,
+) -> bool {
+    let cap = std::env::var("RYUJINX_EXEC_CAP_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_millis);
+    let trace = std::env::var("RYUJINX_EXEC_TRACE").is_ok();
+    let started = Instant::now();
+    let mut last_log = started;
+    loop {
+        match spawn_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(tid) => {
+                if let Some(start) =
+                    build_worker_start(shared, shared.pid, tid, next_tls, tls_region_end)
+                {
+                    handles.push(spawn_host_thread(start, shared, read, spawn_tx));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let terminal = shared.exit.lock().expect("exit").is_terminal();
+                if shared.stop.load(Ordering::Acquire)
+                    || terminal
+                    || handles.iter().all(JoinHandle::is_finished)
+                {
+                    return false;
+                }
+                tick_services(shared);
+                if trace && last_log.elapsed() >= Duration::from_secs(1) {
+                    eprintln!(
+                        "[run_threaded] {} blocks, {} host threads, {:?} elapsed",
+                        shared.blocks.load(Ordering::Relaxed),
+                        handles.len(),
+                        started.elapsed(),
+                    );
+                    last_log = Instant::now();
+                }
+                if cap.is_some_and(|c| started.elapsed() >= c) {
+                    dump_threaded_state(shared);
+                    return true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Dump every guest thread's scheduling state + last block PC (bring-up
+/// diagnostics, on a wall-clock cap): all-blocked = a deadlock; some runnable with
+/// moving PCs = still making progress.
+fn dump_threaded_state(shared: &ThreadedShared) {
+    eprintln!(
+        "[run_threaded] capped after {} blocks; thread states:",
+        shared.blocks.load(Ordering::Relaxed)
+    );
+    let lines: Vec<String> = {
+        let kernel = shared.kernel.lock().expect("kernel");
+        let pcs = shared.pcs.lock().expect("pcs");
+        let registry = shared.registry.lock().expect("registry");
+        let mut tids: Vec<ThreadId> = registry.keys().copied().collect();
+        tids.sort_unstable();
+        let lines = tids
+            .into_iter()
+            .map(|tid| {
+                let runnable = kernel.thread(tid).is_some_and(KThread::is_runnable);
+                let terminated = kernel.thread(tid).is_some_and(|t| t.terminated);
+                let pc = pcs.get(&tid).copied().unwrap_or_default();
+                let wait = if runnable {
+                    String::new()
+                } else {
+                    kernel
+                        .describe_thread_wait(tid)
+                        .map_or_else(|| " wait=<none>".to_string(), |w| format!(" wait=[{w}]"))
+                };
+                format!(
+                    "[run_threaded]   tid={tid} runnable={runnable} terminated={terminated} last_pc={pc:#x}{wait}"
+                )
+            })
+            .collect();
+        drop(registry);
+        drop(pcs);
+        drop(kernel);
+        lines
+    };
+    for line in lines {
+        eprintln!("{line}");
+    }
+    // A runnable thread whose block count has plateaued is stuck in a tight
+    // self-looping JIT block (the host loop never re-enters, so the spin trace
+    // cannot fire). Disassemble its sampled PC region from this coordinator
+    // thread so the poll loop's body + back-edge are visible.
+    // The main thread's true pre-execute PC (its stuck-loop block), plus any
+    // other runnable thread's last sampled PC.
+    let mut targets: Vec<(String, u64)> = Vec::new();
+    let main_pc = shared.main_pc.load(Ordering::Relaxed);
+    if main_pc != 0 {
+        targets.push(("main_pc".to_string(), main_pc));
+        let regs: Vec<u64> = shared
+            .main_regs
+            .iter()
+            .map(|r| r.load(Ordering::Relaxed))
+            .collect();
+        let shown: Vec<String> = regs
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("x{i}={v:#x}"))
+            .collect();
+        eprintln!("[run_threaded] main regs: {}", shown.join(" "));
+    }
+    let runnable_others: Vec<(ThreadId, u64)> = {
+        let kernel = shared.kernel.lock().expect("kernel");
+        let pcs = shared.pcs.lock().expect("pcs");
+        let mut others: Vec<(ThreadId, u64)> = pcs
+            .iter()
+            .filter(|(tid, pc)| **pc != 0 && kernel.thread(**tid).is_some_and(KThread::is_runnable))
+            .map(|(tid, pc)| (*tid, *pc))
+            .collect();
+        drop(pcs);
+        drop(kernel);
+        others.sort_unstable();
+        others
+    };
+    for (tid, pc) in &runnable_others {
+        targets.push((format!("tid={tid}"), *pc));
+    }
+    {
+        let space = shared.space.lock().expect("space");
+        dump_stuck_disasm(shared.memory_base, &targets, &|a| space.is_mapped(a));
+    }
+    let regs: Vec<u64> = shared
+        .main_regs
+        .iter()
+        .map(|r| r.load(Ordering::Relaxed))
+        .collect();
+    dump_pointer_walk_and_chain(shared, &regs, "[run_threaded]");
+    // Pointer-walk each runnable worker thread's sampled registers too (the main
+    // walk above only covers the main thread); the GPU worker's poll object + the
+    // value it awaits are visible here.
+    let worker_regs = shared.thread_regs.lock().expect("thread_regs").clone();
+    let worker_floats = shared.thread_vregs.lock().expect("thread_vregs").clone();
+    for (tid, _) in &runnable_others {
+        if let Some(regs) = worker_regs.get(tid) {
+            eprintln!("[run_threaded] tid={tid} register pointer walk:");
+            dump_pointer_walk_and_chain(shared, regs, &format!("[run_threaded] tid={tid}"));
+        }
+        dump_float_regs(&format!("[run_threaded] tid={tid}"), worker_floats.get(tid));
+    }
+    // The main thread's `V0..=V7` (its sampled scalar floats), so a stuck numeric
+    // routine on the main thread shows the float it is processing.
+    dump_float_regs(
+        "[run_threaded] main",
+        shared.thread_vregs.lock().expect("thread_vregs").get(&1),
+    );
+    // Optional extra disassembly windows (`RYUJINX_DISASM_AT=<hex,hex,...>`) -- e.g.
+    // the frame-pointer call-chain return addresses the walk above prints, to see a
+    // stuck spin's outer loop (its load + compare back-edge), which the forward
+    // branch-target follow from the leaf PC does not reach.
+    {
+        let space = shared.space.lock().expect("space");
+        dump_disasm_at_targets(shared.memory_base, &|a| space.is_mapped(a));
+    }
+}
+
+/// Disassemble each stuck-thread PC window, then follow its call/branch targets
+/// one level deep, and resolve any PLT/veneer thunk among them to the imported
+/// function (the primitive a spin actually waits on is usually a helper/import,
+/// not the window). `memory_base` maps guest VA `v` to host `memory_base + v`.
+fn dump_stuck_disasm(memory_base: u64, targets: &[(String, u64)], is_mapped: &dyn Fn(u64) -> bool) {
+    let table = armeilleure::decoders::OpCodeTable::new_a64();
+    // A stuck thread's `pc` is a leaf of a non-returning loop whose function entry
+    // can be far back; a wide window around the primary (stuck) PCs captures the
+    // whole loop body + its back-edges, while branch targets/imports stay narrow.
+    let disasm_window = |center: u64, label: &str, count: u64, secondary: &mut Vec<u64>| {
+        eprintln!("[run_threaded] {label} disasm around {center:#x}:");
+        let start = center.saturating_sub(count / 2 * 4);
+        for i in 0..count {
+            let addr = start + i * 4;
+            // The window can extend past the ends of the mapped image (e.g. a PC
+            // near the image base underflows below it); skip unmapped words rather
+            // than fault on the raw read.
+            if !is_mapped(addr) {
+                eprintln!("[run_threaded]   {addr:#x}: <unmapped>");
+                continue;
+            }
+            // SAFETY: `addr` is in the executing image region the guest just ran;
+            // its words are mapped, readable code (just checked).
+            let word = unsafe { ((memory_base + addr) as *const u32).read_unaligned() };
+            let op = table.decode(addr, word);
+            let target = branch_target(addr, word);
+            if let Some(t) = target {
+                if !(start..start + count * 4).contains(&t) {
+                    secondary.push(t);
+                }
+            }
+            let note = target.map_or_else(String::new, |t| format!(" -> {t:#x}"));
+            let here = if addr == center { "  <== pc" } else { "" };
+            eprintln!(
+                "[run_threaded]   {addr:#x}: {word:08x} {:?}{note}{here}",
+                op.inst_name()
+            );
+        }
+    };
+    let primary: Vec<u64> = targets.iter().map(|(_, pc)| *pc).collect();
+    let mut secondary: Vec<u64> = Vec::new();
+    for (label, pc) in targets {
+        disasm_window(*pc, label, 96, &mut secondary);
+    }
+    // Two levels of branch targets, so a slow path's own helper calls are seen.
+    let mut tertiary: Vec<u64> = Vec::new();
+    secondary.sort_unstable();
+    secondary.dedup();
+    for &t in &secondary {
+        if !primary.contains(&t) {
+            disasm_window(t, "branch target", 24, &mut tertiary);
+        }
+    }
+    // Resolve any thunk among the collected targets to the import it jumps through.
+    let mut thunks: Vec<u64> = secondary.iter().chain(tertiary.iter()).copied().collect();
+    thunks.sort_unstable();
+    thunks.dedup();
+    for t in thunks {
+        if let Some(resolved) = resolve_plt_thunk(memory_base, t, is_mapped) {
+            eprintln!("[run_threaded] thunk {t:#x} -> import {resolved:#x}");
+            disasm_window(resolved, "import", 24, &mut Vec::new());
+        }
+    }
+}
+
+/// Disassemble each comma-separated guest address in `RYUJINX_DISASM_AT` (a
+/// bring-up aid for inspecting a specific function that is not itself a dispatch
+/// entry -- e.g. the body between a constructor and destructor call); a thunk
+/// target resolves to its import. No-op when the variable is unset.
+fn dump_disasm_at_targets(memory_base: u64, is_mapped: &dyn Fn(u64) -> bool) {
+    let Some(list) = std::env::var_os("RYUJINX_DISASM_AT") else {
+        return;
+    };
+    let targets: Vec<(String, u64)> = list
+        .to_string_lossy()
+        .split(',')
+        .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        .map(|a| (format!("at {a:#x}"), a))
+        .collect();
+    for (_, a) in &targets {
+        if let Some(import) = resolve_plt_thunk(memory_base, *a, is_mapped) {
+            eprintln!("[disasm-at] {a:#x} is a thunk -> import {import:#x}");
+        }
+    }
+    dump_stuck_disasm(memory_base, &targets, is_mapped);
+}
+
+/// Dump (checked, no fault) a few words at each heap/shared-mem pointer the main
+/// thread held -- plus one level of indirection, so a poll loop's awaited value
+/// is visible -- then walk the AAPCS64 frame-pointer chain (`X29` -> saved `{FP,
+/// LR}`) to recover the call chain into the stuck spin (the spin is a leaf
+/// lock-free primitive; its callers name the higher-level wait).
+fn dump_pointer_walk_and_chain(shared: &ThreadedShared, regs: &[u64], tag: &str) {
+    use std::fmt::Write as _;
+    let space = shared.space.lock().expect("space");
+    let read = |a: u64| space.is_mapped(a).then(|| space.read_u64(a));
+    for (i, &base) in regs.iter().enumerate() {
+        if base < 0x1000 {
+            continue;
+        }
+        let mut s = String::new();
+        for w in 0..4u64 {
+            let a = base + w * 8;
+            let Some(v) = read(a) else {
+                let _ = write!(s, " [{a:#x}]=<unmapped>");
+                break;
+            };
+            let _ = write!(s, " [{a:#x}]={v:#x}");
+            // One level of indirection if the word looks like a guest pointer.
+            if (0x1000_0000..0x80_0000_0000).contains(&v) {
+                if let Some(d) = read(v) {
+                    let _ = write!(s, "(*={d:#x})");
+                }
+            }
+        }
+        eprintln!("{tag} x{i}={base:#x}:{s}");
+    }
+    let mut fp = regs.get(29).copied().unwrap_or(0);
+    eprintln!("{tag} call chain (frame-pointer walk):");
+    for _ in 0..12 {
+        if fp < 0x1000 || !space.is_mapped(fp) || !space.is_mapped(fp + 8) {
+            break;
+        }
+        let next_fp = space.read_u64(fp);
+        let ret = space.read_u64(fp + 8);
+        if ret < 0x1000 {
+            break;
+        }
+        let call_site = ret.wrapping_sub(4);
+        let note = space
+            .is_mapped(call_site)
+            .then(|| branch_target(call_site, space.read_u32(call_site)))
+            .flatten()
+            .map_or_else(String::new, |t| format!(" (call -> {t:#x})"));
+        eprintln!("{tag}   ret={ret:#x}{note}");
+        if next_fp <= fp {
+            break; // frame pointers must grow toward the stack base
+        }
+        fp = next_fp;
+    }
+    drop(space);
+}
+
+/// Print a thread's sampled `V0..=V7` scalar floats (low 64 bits), each as raw bits
+/// plus the single (`s`) and double (`d`) value it decodes to. `None` (the thread
+/// was never sampled) prints nothing. Lets the cap dump reveal the float a stuck
+/// numeric routine is processing (e.g. the `Inf`/`NaN` a formatter loops on).
+fn dump_float_regs(tag: &str, vregs: Option<&[u64; 8]>) {
+    use std::fmt::Write as _;
+    let Some(vregs) = vregs else { return };
+    let mut s = String::new();
+    for (i, &lo) in vregs.iter().enumerate() {
+        let bits32 = u32::try_from(lo & 0xFFFF_FFFF).unwrap_or(0);
+        let _ = write!(
+            s,
+            " v{i}={lo:#018x}(s={} d={})",
+            f32::from_bits(bits32),
+            f64::from_bits(lo)
+        );
+    }
+    eprintln!("{tag} floats:{s}");
+}
+
+/// Spawn the host thread for one guest thread.
+fn spawn_host_thread(
+    start: ThreadStart,
+    shared: &ThreadedShared,
+    read: &(impl Fn(u64) -> Option<u32> + Clone + Send + 'static),
+    spawn_tx: &mpsc::Sender<ThreadId>,
+) -> JoinHandle<()> {
+    let shared = shared.clone();
+    let read = read.clone();
+    let spawn_tx = spawn_tx.clone();
+    thread::spawn(move || run_guest_host_thread(&start, &shared, &read, &spawn_tx))
+}
+
+/// Number of most-recent dispatch records the `RYUJINX_SPIN_TRACE` ring keeps.
+const SPIN_RING: usize = 48;
+
+/// The per-guest-thread dispatcher loop: translate the block at the current PC,
+/// execute it (servicing SVCs through [`service_threaded_svc`]), continue at the
+/// returned PC -- until the thread returns or the run stops.
+/// Translate the function at `pc`, catching a codegen panic. A codegen bug
+/// surfaces as a panic inside Cranelift (e.g. a register type mismatch), not a
+/// [`TranslateError`]; catch it so the run records the offending PC (and, under
+/// `RYUJINX_SPIN_TRACE`, dumps the function's disassembly) instead of silently
+/// killing the worker thread. On any failure the run is stopped and `None` is
+/// returned so the dispatcher exits its loop.
+fn translate_catching_panic(
+    translator: &Translator,
+    pc: u64,
+    is_thumb: bool,
+    read: &impl Fn(u64) -> Option<u32>,
+    shared: &ThreadedShared,
+) -> Option<TranslatedFunction> {
+    let translated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if shared.is_64bit {
+            translator.translate_function(pc, false, read)
+        } else {
+            translator.translate_a32_function(pc, is_thumb, false, read)
+        }
+    }));
+    let record = match translated {
+        Ok(Ok(f)) => return Some(f),
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => {
+            if std::env::var_os("RYUJINX_SPIN_TRACE").is_some() {
+                dump_function_disasm(pc, shared.memory_base);
+            }
+            "codegen panic during translation".to_owned()
+        }
+    };
+    shared
+        .exit
+        .lock()
+        .expect("exit")
+        .translate_error
+        .get_or_insert((pc, record));
+    shared.stop.store(true, Ordering::Release);
+    None
+}
+
+/// `RYUJINX_WATCH_MEM` helper: read the watched qword (mapping-checked) and, when
+/// it changes, log the new value with the PC of the block that just ran plus the
+/// writer's call chain. `last` carries the previously-seen value across blocks so
+/// only transitions are logged. The call chain names the function responsible for
+/// each transition -- e.g. an allocator free, or a constructor populating a vtable.
+fn poll_watch_mem(
+    shared: &ThreadedShared,
+    addr: u64,
+    last: &mut Option<u64>,
+    ran_pc: u64,
+    ctx: &NativeContext,
+) {
+    let space = shared.space.lock().expect("space");
+    if !space.is_mapped(addr) {
+        return;
+    }
+    let value = space.read_u64(addr);
+    if *last == Some(value) {
+        return;
+    }
+    eprintln!(
+        "[watchmem] {addr:#x} = {value:#x} after block pc={ran_pc:#x} (was {})",
+        last.map_or_else(|| "<unread>".to_owned(), |v| format!("{v:#x}"))
+    );
+    eprintln!("[watchmem] writer call chain:");
+    let memory_base = space.native_memory_base();
+    dump_fp_call_chain("[watchmem]", &space, memory_base, ctx.get_x(29));
+    drop(space);
+    *last = Some(value);
+}
+
+/// `RYUJINX_REG_TRIPWIRE=<a>,<b>` helper: when both hex values `a` and `b` appear
+/// among `X0..=X8` at a block entry, dump the PC, those registers, and the
+/// frame-pointer call chain, then decrement `remaining`. Catches a call that
+/// passes two known argument values (e.g. an `OodleLZ_Decompress` whose
+/// `srcLen`/`dstLen` match a parsed archive descriptor) without needing the
+/// callee's address -- the entry block of the called function carries both
+/// arguments in its incoming registers.
+fn poll_reg_tripwire(
+    shared: &ThreadedShared,
+    (a, b): (u64, u64),
+    remaining: &mut u32,
+    pc: u64,
+    ctx: &NativeContext,
+) {
+    use std::fmt::Write as _;
+    if *remaining == 0 {
+        return;
+    }
+    let (mut saw_a, mut saw_b) = (false, false);
+    for i in 0..=8 {
+        let x = ctx.get_x(i);
+        saw_a |= x == a;
+        saw_b |= x == b;
+    }
+    if !(saw_a && saw_b) {
+        return;
+    }
+    *remaining -= 1;
+    let mut regs = String::new();
+    for i in 0..=8 {
+        let _ = write!(regs, " x{i}={:#x}", ctx.get_x(i));
+    }
+    eprintln!(
+        "[tripwire] pc={pc:#x} fp={:#x} lr={:#x}{regs}",
+        ctx.get_x(29),
+        ctx.get_x(30)
+    );
+    let space = shared.space.lock().expect("space");
+    let memory_base = space.native_memory_base();
+    dump_fp_call_chain("[tripwire]", &space, memory_base, ctx.get_x(29));
+    drop(space);
+}
+
+/// Parse `RYUJINX_REG_TRIPWIRE=<hexA>,<hexB>` into the two argument values to trip
+/// on (see [`poll_reg_tripwire`]), or `None` if unset / malformed.
+fn parse_reg_tripwire() -> Option<(u64, u64)> {
+    let s = std::env::var_os("RYUJINX_REG_TRIPWIRE")?;
+    let (a, b) = s.to_str()?.split_once(',')?;
+    Some((
+        u64::from_str_radix(a.trim(), 16).ok()?,
+        u64::from_str_radix(b.trim(), 16).ok()?,
+    ))
+}
+
+/// Load a thread's initial register state (`start.registers`, `TPIDR_RO_EL0`)
+/// into `ctx` and register the OS thread for unparking.
+fn init_thread_registers(ctx: &NativeContext, start: &ThreadStart, shared: &ThreadedShared) {
+    for &(r, v) in &start.registers {
+        ctx.set_x(r, v);
+    }
+    if !shared.is_64bit {
+        ctx.set_pstate_flag(PState::TFlag, start.is_thumb);
+    }
+    ctx.set_tpidr_ro_el0(i64::from_ne_bytes(start.tpidr_ro.to_ne_bytes()));
+    shared
+        .registry
+        .lock()
+        .expect("registry")
+        .insert(start.tid, thread::current());
+}
+
+/// Parse a hex (optionally `0x`-prefixed) guest address from environment variable
+/// `key`, or `None` if unset / malformed -- the common form for the bring-up
+/// diagnostics' target-PC variables.
+fn parse_hex_env(key: &str) -> Option<u64> {
+    let s = std::env::var_os(key)?;
+    u64::from_str_radix(s.to_string_lossy().trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// Parse the optional integer-register entry probe
+/// (`RYUJINX_XENTRY=<hex pc>[,<hex pc>...]`): each block-entry PC to trace with
+/// its own bounded hit budget (8 per PC). Enabled on every thread -- the
+/// interesting caller may be a worker.
+fn xentry_probe() -> Vec<(u64, u32)> {
+    let Some(s) = std::env::var_os("RYUJINX_XENTRY") else {
+        return Vec::new();
+    };
+    s.to_string_lossy()
+        .split(',')
+        .filter_map(|part| u64::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok())
+        .map(|pc| (pc, 8u32))
+        .collect()
+}
+
+/// Log the integer argument/scratch registers on entry to a block listed in
+/// `RYUJINX_XENTRY=<hex pc>[,...]` (up to 8 hits per PC) -- the
+/// integer-register sibling of [`trace_fentry`], for identifying which caller
+/// passed a bad object pointer (`x0`) and what its source structure
+/// (`x8`/`x9`) held.
+fn trace_xentry(xentry: &mut [(u64, u32)], pc: u64, ctx: &NativeContext) {
+    use std::fmt::Write as _;
+    let Some((_, remaining)) = xentry.iter_mut().find(|(p, left)| *p == pc && *left > 0) else {
+        return;
+    };
+    *remaining -= 1;
+    let mut regs = String::new();
+    for i in 0..=12 {
+        let _ = write!(regs, " x{i}={:#x}", ctx.get_x(i));
+    }
+    eprintln!(
+        "[xentry] {pc:#x}{regs} fp={:#x} lr={:#x} sp={:#x}",
+        ctx.get_x(29),
+        ctx.get_x(30),
+        ctx.get_x(31),
+    );
+}
+
+/// Parse `RYUJINX_FENTRY=<hex pc>` (the function-entry PC to trace), or `None` if
+/// unset / malformed. See [`trace_fentry`].
+fn fentry_pc() -> Option<u64> {
+    parse_hex_env("RYUJINX_FENTRY")
+}
+
+/// `RYUJINX_FENTRY` helper: on each entry to the watched PC, log the `s0`/`s1`
+/// float arguments (and `x0`/`x1`) **only when `s0` is not a sane finite value in
+/// `[0, 100]`** -- i.e. NaN, infinite, negative, or implausibly large. A routine
+/// (e.g. an sRGB `powf`) called for every colour channel hangs on one pathological
+/// argument; this isolates that argument without logging the thousands of benign
+/// calls. No-op when `fentry` is `None` or the PC does not match.
+fn trace_fentry(fentry: Option<u64>, pc: u64, ctx: &NativeContext) {
+    if fentry != Some(pc) {
+        return;
+    }
+    // Log every entry's scalar float arguments `s0..s3` (raw + decoded) plus the
+    // return address; a routine that hangs on one call never returns, so the LAST
+    // line is the culprit. `s0..s3` cover the SysV/AAPCS float-argument registers.
+    let s = |i: usize| {
+        let bits = u32::try_from(ctx.get_v(i).get_u64_e0() & 0xFFFF_FFFF).unwrap_or(0);
+        format!("s{i}={}({bits:#010x})", f32::from_bits(bits))
+    };
+    // Read the guest FPCR (the JIT tracks each control bit via `MSR FPCR`). A
+    // non-default rounding mode (bits 23:22), flush-to-zero (bit 24), or
+    // default-NaN (bit 25) that hardware honours but our SSE-backed FP path does
+    // not would make a transcendental loop diverge identically on the JIT and on
+    // a default-FPCR reference CPU -- so this distinguishes "wrong FP mode" from
+    // "wrong loaded image".
+    let fpcr = ctx.get_fp_state(0xFFFF_FFFF);
+    let rmode = (fpcr >> 22) & 0b11;
+    eprintln!(
+        "[fentry] {pc:#x} {} {} {} {} lr={:#x} fpcr={fpcr:#010x} (rmode={rmode} fz={} dn={})",
+        s(0),
+        s(1),
+        s(2),
+        s(3),
+        ctx.get_x(30),
+        (fpcr >> 24) & 1,
+        (fpcr >> 25) & 1,
+    );
+}
+
+/// Sample one thread's PC (always) and -- when the wall-clock cap is armed
+/// (`track_threads`) -- its `X0..=X30` and `V0..=V7` scalar floats into the shared
+/// maps, so the cap dump can pointer-walk and float-dump a stuck *worker* thread.
+/// Called every 1024 blocks to keep the lock off the hot path.
+fn sample_thread_state(
+    shared: &ThreadedShared,
+    tid: ThreadId,
+    pc: u64,
+    ctx: &NativeContext,
+    track_threads: bool,
+) {
+    shared.pcs.lock().expect("pcs").insert(tid, pc);
+    if !track_threads {
+        return;
+    }
+    let mut regs = [0u64; 31];
+    for (i, r) in regs.iter_mut().enumerate() {
+        *r = ctx.get_x(i);
+    }
+    shared
+        .thread_regs
+        .lock()
+        .expect("thread_regs")
+        .insert(tid, regs);
+    let mut vregs = [0u64; 8];
+    for (i, v) in vregs.iter_mut().enumerate() {
+        *v = ctx.get_v(i).get_u64_e0();
+    }
+    shared
+        .thread_vregs
+        .lock()
+        .expect("thread_vregs")
+        .insert(tid, vregs);
+}
+
+/// Publish the main thread's about-to-run PC and `X0..=X30` (lock-free) so the
+/// wall-clock cap dump can see a non-returning self-looping JIT block.
+fn publish_main_regs(shared: &ThreadedShared, pc: u64, ctx: &NativeContext) {
+    shared.main_pc.store(pc, Ordering::Relaxed);
+    for (i, slot) in shared.main_regs.iter().enumerate() {
+        slot.store(ctx.get_x(i), Ordering::Relaxed);
+    }
+}
+
+/// Post-dispatch loop control for [`run_guest_host_thread`]: whether the host
+/// thread's block loop breaks after a dispatch returned `next`.
+///
+/// - the global stop flag ends every loop (run teardown);
+/// - a `0` return / cleared `running` flag is a synchronization point stopping
+///   this context (the thread's own `svcExitThread`, or a terminal exit
+///   delivered while it was parked) -- the thread retires instead of executing
+///   the guest code past its exit (the nnSdk exit stub's defensive self-loop),
+///   mirroring C#'s dispatcher condition (`while (address != 0 && Running)`);
+/// - the return sentinel retires a worker, and ends the run when the main
+///   thread returns.
+fn dispatch_should_break(
+    shared: &ThreadedShared,
+    ctx: &NativeContext,
+    next: u64,
+    is_main: bool,
+) -> bool {
+    if shared.stop.load(Ordering::Acquire) {
+        return true;
+    }
+    if next == 0 || !ctx.get_running() {
+        return true;
+    }
+    if next == return_sentinel(shared.is_64bit) {
+        // The main thread returning ends the run; a worker just retires.
+        if is_main {
+            shared.exit.lock().expect("exit").returned = true;
+            shared.stop.store(true, Ordering::Release);
+        }
+        return true;
+    }
+    false
+}
+
+/// Install the synchronous supervisor-call handler for this thread, dispatching
+/// each `svc` through [`service_threaded_svc`] with the thread's live context.
+fn install_supervisor_call_handler(
+    ctx_ptr: *const NativeContext,
+    tid: ThreadId,
+    ipc_buffer: u64,
+    shared: &ThreadedShared,
+    spawn_tx: &mpsc::Sender<ThreadId>,
+) {
+    let handler_shared = shared.clone();
+    let handler_spawn = spawn_tx.clone();
+    set_supervisor_call_handler(Box::new(move |_addr, imm| {
+        // SAFETY: `ctx` lives on the running thread for the whole `execute` call.
+        let ctx = unsafe { &*ctx_ptr };
+        let svc = u32::from_ne_bytes(imm.to_ne_bytes());
+        service_threaded_svc(svc, ctx, tid, ipc_buffer, &handler_shared, &handler_spawn);
+    }));
+}
+
+/// Open the env-gated per-dispatch block-trace writer (`RYUJINX_BLOCK_TRACE`,
+/// main thread only): the entry PC and full register/flag state at each
+/// dispatch boundary, as fixed-size little-endian records. This is the input an
+/// offline differential check (a reference CPU re-running each block) consumes
+/// to localise a JIT miscompile to a single block; it is also a readable record
+/// of the guest's control flow. Mirrors the `RYUJINX_SVC_TRACE` diagnostic.
+fn open_block_trace(is_main: bool) -> Option<std::io::BufWriter<std::fs::File>> {
+    is_main
+        .then(|| std::env::var_os("RYUJINX_BLOCK_TRACE"))
+        .flatten()
+        .map(|path| {
+            std::io::BufWriter::new(
+                std::fs::File::create(path).expect("create RYUJINX_BLOCK_TRACE"),
+            )
+        })
+}
+
+/// Enqueue `(pc, is_thumb)` for background Tier-1 recompilation without
+/// permanently marking it queued if the bounded channel is temporarily full.
+#[cold]
+fn queue_tier1_promotion(shared: &ThreadedShared, pc: u64, is_thumb: bool) {
+    let mut queued = shared.tier1_queued.lock().expect("tier1_queued");
+    if queued.contains(&(pc, is_thumb)) {
+        return;
+    }
+    if shared.tier1_tx.try_send((pc, is_thumb)).is_ok() {
+        queued.insert((pc, is_thumb));
+    }
+}
+
+/// Resolve `(pc, is_thumb)` via per-thread direct-mapped L1 -> shared L2 ->
+/// Tier-0 compile, triggering background Tier-1 promotion once hot.
+#[inline]
+fn lookup_or_translate(
+    l1: &mut [L1CacheEntry; L1_CACHE_SLOTS],
+    pc: u64,
+    is_thumb: bool,
+    shared: &ThreadedShared,
+    read: &impl Fn(u64) -> Option<u32>,
+) -> Option<(GuestFunction, u64)> {
+    let key = (pc << 1) | u64::from(is_thumb);
+    #[allow(clippy::cast_possible_truncation)]
+    let slot_idx = (((pc >> 2) ^ (pc >> 16) ^ u64::from(is_thumb)) as usize) & L1_CACHE_MASK;
+    let slot = &mut l1[slot_idx];
+    if slot.key == key {
+        if let Some(func) = slot.func {
+            if !slot.high_cq {
+                slot.hits = slot.hits.wrapping_add(1);
+                if slot.hits == TIER1_PROMOTE_HITS {
+                    queue_tier1_promotion(shared, pc, is_thumb);
+                } else if slot.hits > TIER1_PROMOTE_HITS && (slot.hits & TIER1_REFRESH_MASK) == 0 {
+                    if let Ok(l2) = shared.jit_l2.try_read() {
+                        if let Some(upgraded) = l2.get(&(pc, is_thumb)) {
+                            if upgraded.high_cq() {
+                                slot.func = Some(upgraded.func());
+                                slot.guest_size = upgraded.guest_size();
+                                slot.high_cq = true;
+                                return Some((upgraded.func(), upgraded.guest_size()));
+                            }
+                        }
+                    }
+                }
+            }
+            return Some((func, slot.guest_size));
+        }
+    }
+    lookup_l2_or_compile(slot, key, pc, is_thumb, shared, read)
+}
+
+#[cold]
+fn lookup_l2_or_compile(
+    slot: &mut L1CacheEntry,
+    key: u64,
+    pc: u64,
+    is_thumb: bool,
+    shared: &ThreadedShared,
+    read: &impl Fn(u64) -> Option<u32>,
+) -> Option<(GuestFunction, u64)> {
+    // 1. Check shared L2 under a read lock (dropped immediately after clone).
+    let existing = shared
+        .jit_l2
+        .read()
+        .expect("jit_l2")
+        .get(&(pc, is_thumb))
+        .cloned();
+    if let Some(found) = existing {
+        if let Some(ref ft) = shared.fast_table {
+            if !is_thumb {
+                ft.insert(pc, found.func(), found.high_cq());
+            }
+        }
+        slot.key = key;
+        slot.func = Some(found.func());
+        slot.guest_size = found.guest_size();
+        slot.high_cq = found.high_cq();
+        slot.hits = 0;
+        return Some((found.func(), found.guest_size()));
+    }
+    // 2. Compile Tier-0 outside the L2 lock so other threads compile/execute freely.
+    let compiled = translate_catching_panic(&shared.translator, pc, is_thumb, read, shared)?;
+    let entry = {
+        let mut l2 = shared.jit_l2.write().expect("jit_l2");
+        Arc::clone(
+            l2.entry((pc, is_thumb))
+                .or_insert_with(|| Arc::new(compiled)),
+        )
+    };
+    if let Some(ref ft) = shared.fast_table {
+        if !is_thumb {
+            ft.insert(pc, entry.func(), entry.high_cq());
+        }
+    }
+    slot.key = key;
+    slot.func = Some(entry.func());
+    slot.guest_size = entry.guest_size();
+    slot.high_cq = entry.high_cq();
+    slot.hits = 0;
+    Some((entry.func(), entry.guest_size()))
+}
+
+/// Enter cooperative activity pause requested by another thread's
+/// `svcSetThreadActivity(handle, paused=true)`, snapshotting live guest
+/// registers so `svcGetThreadContext3` observes an exact quiescent state.
+#[cold]
+fn enter_activity_pause(
+    activity: &ThreadActivityState,
+    pc: u64,
+    ctx: &NativeContext,
+    shared: &ThreadedShared,
+) {
+    *activity.snapshot.lock().expect("activity snapshot") = ThreadContextSnapshot::capture(ctx, pc);
+    activity.is_paused.store(true, Ordering::Release);
+    while activity.pause_requested.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
+        thread::park_timeout(Duration::from_millis(2));
+    }
+    activity.is_paused.store(false, Ordering::Release);
+}
+
+/// Production zero-overhead dispatch fast path: lock-free flat table for
+/// 64-bit guest code (falling back to L1/L2 for 32-bit/out-of-image PCs),
+/// batched block counter (no cross-core atomic contention), and zero mutex
+/// traffic unless diagnostic cap tracking is enabled.
+fn run_guest_fast_loop(
+    l1: &mut [L1CacheEntry; L1_CACHE_SLOTS],
+    start: &ThreadStart,
+    track_cap: bool,
+    ctx: &NativeContext,
+    activity: &ThreadActivityState,
+    shared: &ThreadedShared,
+    read: &impl Fn(u64) -> Option<u32>,
+) {
+    let ctx_base_mut = ctx.base_ptr();
+    let ctx_base_u64 = ctx_base_mut as u64;
+    // Constant for the lifetime of this thread; set once outside the hot loop.
+    ryujinx_cpu::guest_fault::set_current_guest_ctx(ctx_base_u64);
+    let sentinel = return_sentinel(shared.is_64bit);
+    let is_64bit = shared.is_64bit;
+    let fast_table = shared.fast_table.as_deref();
+    let (tid, is_main) = (start.tid, start.is_main);
+    let track_main = is_main && track_cap;
+    let mut pc = start.entry;
+    let mut local_blocks: u64 = 0;
+    let mut tier0_hits = [0u8; 4096];
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        if activity.pause_requested.load(Ordering::Relaxed) {
+            enter_activity_pause(activity, pc, ctx, shared);
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        let func = if let Some(ft) = fast_table {
+            if let Some((f, high_cq)) = ft.get(pc) {
+                if !high_cq {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let hidx = ((pc >> 2) as usize) & 0xFFF;
+                    let c = tier0_hits[hidx].wrapping_add(1);
+                    tier0_hits[hidx] = c;
+                    if c == TIER1_PROMOTE_HITS_U8 {
+                        queue_tier1_promotion(shared, pc, false);
+                    }
+                }
+                f
+            } else {
+                let Some((f, _)) = lookup_or_translate(l1, pc, false, shared, read) else {
+                    break;
+                };
+                f
+            }
+        } else {
+            let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
+            let Some((f, _)) = lookup_or_translate(l1, pc, is_thumb, shared, read) else {
+                break;
+            };
+            f
+        };
+        ryujinx_cpu::guest_fault::set_current_guest_pc(pc);
+        // SAFETY: guest ABI matches; the handler's pointers stay live.
+        let next = unsafe { func(ctx_base_mut) };
+        pc = next;
+        local_blocks = local_blocks.wrapping_add(1);
+        if local_blocks.trailing_zeros() >= 12 {
+            shared.blocks.fetch_add(4096, Ordering::Relaxed);
+            if track_cap {
+                if track_main {
+                    publish_main_regs(shared, pc, ctx);
+                }
+                sample_thread_state(shared, tid, pc, ctx, true);
+            }
+        }
+        if (next == 0 || next == sentinel || !ctx.get_running())
+            && dispatch_should_break(shared, ctx, next, is_main)
+        {
+            break;
+        }
+    }
+    shared
+        .blocks
+        .fetch_add(local_blocks & 0xFFF, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_guest_host_thread(
+    start: &ThreadStart,
+    shared: &ThreadedShared,
+    read: &impl Fn(u64) -> Option<u32>,
+    spawn_tx: &mpsc::Sender<ThreadId>,
+) {
+    let ctx = NativeContext::new();
+    ctx.set_memory_base(shared.memory_base);
+    ryujinx_cpu::guest_fault::install(shared.memory_base, shared.addr_space_size);
+    init_thread_registers(&ctx, start, shared);
+
+    let (tid, ipc_buffer, is_main) = (start.tid, start.ipc_buffer, start.is_main);
+    let activity = Arc::new(ThreadActivityState::new());
+    shared
+        .thread_activity
+        .lock()
+        .expect("thread_activity")
+        .insert(tid, Arc::clone(&activity));
+    let ctx_ptr: *const NativeContext = &raw const ctx;
+    install_supervisor_call_handler(ctx_ptr, tid, ipc_buffer, shared, spawn_tx);
+
+    let mut l1: Box<[L1CacheEntry; L1_CACHE_SLOTS]> = vec![L1CacheEntry::EMPTY; L1_CACHE_SLOTS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("L1 cache length matches constant"));
+    let mut pc = start.entry;
+    let mut local_blocks: u64 = 0;
+    let mut block_trace = open_block_trace(is_main);
+    let mut disasm_pc = parse_hex_env("RYUJINX_DISASM_PC");
+    let trap_pc = is_main.then(|| parse_hex_env("RYUJINX_TRAP_PC")).flatten();
+    let mut trap_done = false;
+    let mut recent_pcs: [u64; 32] = [0; 32];
+    let mut recent_i: usize = 0;
+    let watch_mem = is_main
+        .then(|| parse_hex_env("RYUJINX_WATCH_MEM"))
+        .flatten();
+    let mut watch_mem_last: Option<u64> = None;
+    let fentry = is_main.then(fentry_pc).flatten();
+    let spin_enabled = is_main && std::env::var_os("RYUJINX_SPIN_TRACE").is_some();
+    let track_main = is_main && std::env::var_os("RYUJINX_EXEC_CAP_MS").is_some();
+    let track_threads = std::env::var_os("RYUJINX_EXEC_CAP_MS").is_some();
+    let reg_tripwire = parse_reg_tripwire();
+    let mut reg_tripwire_left: u32 = if reg_tripwire.is_some() { 32 } else { 0 };
+    let mut xentry = xentry_probe();
+    #[cfg(feature = "cpu-shadow")]
+    let mut shadow =
+        crate::cpu_shadow::Shadow::from_env(Arc::clone(&shared.space), shared.memory_base);
+    #[cfg(feature = "cpu-shadow")]
+    let shadow_active = shadow.is_some();
+    #[cfg(not(feature = "cpu-shadow"))]
+    let shadow_active = false;
+
+    let has_diagnostics = block_trace.is_some()
+        || disasm_pc.is_some()
+        || trap_pc.is_some()
+        || watch_mem.is_some()
+        || fentry.is_some()
+        || !xentry.is_empty()
+        || spin_enabled
+        || reg_tripwire.is_some()
+        || shadow_active;
+
+    if !has_diagnostics {
+        run_guest_fast_loop(&mut l1, start, track_threads, &ctx, &activity, shared, read);
+        activity.is_paused.store(true, Ordering::Release);
+        clear_supervisor_call_handler();
+        return;
+    }
+
+    let ctx_base_mut = ctx.base_ptr();
+    let ctx_base_u64 = ctx_base_mut as u64;
+    let is_64bit = shared.is_64bit;
+
+    let mut spin_buf = vec![(0u64, [0u64; 31]); SPIN_RING];
+    let mut spin_pos: usize = 0;
+    while !shared.stop.load(Ordering::Acquire) {
+        if activity.pause_requested.load(Ordering::Relaxed) {
+            enter_activity_pause(&activity, pc, &ctx, shared);
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
+        let Some((func, guest_size)) = lookup_or_translate(&mut l1, pc, is_thumb, shared, read)
+        else {
+            break;
+        };
+        #[cfg(not(feature = "cpu-shadow"))]
+        let _ = guest_size;
+        if let Some(trace) = block_trace.as_mut() {
+            write_block_trace_record(trace, pc, &ctx);
+        }
+        maybe_disasm_block(&mut disasm_pc, pc, &ctx, shared);
+        if trap_pc.is_some() {
+            recent_pcs[recent_i % recent_pcs.len()] = pc;
+            recent_i += 1;
+            if trap_pc == Some(pc) && !trap_done {
+                trap_done = true;
+                dump_trap_pc(pc, &ctx, shared, &recent_pcs, recent_i);
+            }
+        }
+        trace_fentry(fentry, pc, &ctx);
+        trace_xentry(&mut xentry, pc, &ctx);
+        if spin_enabled {
+            record_spin_entry(&mut spin_buf, &mut spin_pos, pc, &ctx);
+        }
+        if track_main {
+            publish_main_regs(shared, pc, &ctx);
+        }
+        if let Some(tw) = reg_tripwire {
+            poll_reg_tripwire(shared, tw, &mut reg_tripwire_left, pc, &ctx);
+        }
+        #[cfg(feature = "cpu-shadow")]
+        let shadow_plan = shadow.as_mut().and_then(|s| s.before(pc, guest_size, &ctx));
+        #[cfg(feature = "cpu-shadow")]
+        if shadow
+            .as_ref()
+            .is_some_and(crate::cpu_shadow::Shadow::finished)
+        {
+            shared.stop.store(true, Ordering::Release);
+            break;
+        }
+        ryujinx_cpu::guest_fault::set_current_guest_pc(pc);
+        ryujinx_cpu::guest_fault::set_current_guest_ctx(ctx_base_u64);
+        // SAFETY: guest ABI matches; the handler's pointers stay live.
+        let next = unsafe { func(ctx_base_mut) };
+        #[cfg(feature = "cpu-shadow")]
+        if let (Some(s), Some(plan)) = (shadow.as_mut(), shadow_plan.as_ref()) {
+            if s.after(pc, next, plan, &ctx) {
+                shared.stop.store(true, Ordering::Release);
+                break;
+            }
+        }
+        if let Some(addr) = watch_mem {
+            poll_watch_mem(shared, addr, &mut watch_mem_last, pc, &ctx);
+        }
+        pc = next;
+        shared.blocks.fetch_add(1, Ordering::Relaxed);
+        local_blocks = local_blocks.wrapping_add(1);
+        if local_blocks % 1024 == 0 {
+            sample_thread_state(shared, tid, pc, &ctx, track_threads);
+        }
+        if dispatch_should_break(shared, &ctx, next, is_main) {
+            break;
+        }
+    }
+    if spin_enabled {
+        dump_spin_trace_with_simd(&spin_buf, spin_pos, &ctx, shared.memory_base);
+    }
+    activity.is_paused.store(true, Ordering::Release);
+    clear_supervisor_call_handler();
+}
+
+/// Dump the spin trace plus the SIMD/FP register state at the stop point. The
+/// ring captures only `X0..=X30`, but a vectorised poll loop's comparand often
+/// lives in a `V` register, so the low four are dumped alongside.
+fn dump_spin_trace_with_simd(
+    buf: &[(u64, [u64; 31])],
+    pos: usize,
+    ctx: &NativeContext,
+    memory_base: u64,
+) {
+    dump_spin_trace(buf, pos, SPIN_RING, memory_base);
+    for v in [0usize, 1, 2, 3] {
+        use std::fmt::Write as _;
+        let mut hex = String::new();
+        for b in ctx.get_v(v).to_bytes() {
+            let _ = write!(hex, "{b:02x}");
+        }
+        eprintln!("[spin] v{v}={hex}");
+    }
+}
+
+/// Dump the ring-buffer spin trace (oldest to newest): the distinct loop PCs, the
+/// instruction words of each loop block, and the last few register snapshots --
+/// enough to read a tight poll loop's body and see which register (held constant
+/// across iterations) addresses the location it waits on. `memory_base` maps a
+/// guest VA `v` to the host pointer `memory_base + v`; only the loop PCs (which
+/// the guest is executing, hence mapped) are dereferenced, to read the code.
+fn dump_spin_trace(buf: &[(u64, [u64; 31])], pos: usize, ring: usize, memory_base: u64) {
+    let count = pos.min(ring);
+    if count == 0 {
+        return;
+    }
+    let start = if pos > ring { pos } else { 0 };
+    let recent: Vec<&(u64, [u64; 31])> = (0..count).map(|k| &buf[(start + k) % ring]).collect();
+
+    let mut distinct: Vec<u64> = recent.iter().map(|r| r.0).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    eprintln!(
+        "[spin] {count} recent blocks span {} distinct PCs:",
+        distinct.len()
+    );
+    let table = armeilleure::decoders::OpCodeTable::new_a64();
+    for &pc in &distinct {
+        for i in 0..48u64 {
+            let addr = pc + i * 4;
+            // SAFETY: `pc` is a block the guest just executed, so it is a mapped,
+            // executable host address; reading its words reads the code.
+            let word = unsafe { ((memory_base + addr) as *const u32).read_unaligned() };
+            let op = table.decode(addr, word);
+            let target = branch_target(addr, word);
+            let note = target.map_or_else(String::new, |t| format!(" -> {t:#x}"));
+            eprintln!("[spin]   {addr:#x}: {word:08x} {:?}{note}", op.inst_name());
+        }
+    }
+    // The last 3 register snapshots: a register that stays constant across them
+    // while the loop never exits is the address the loop is polling.
+    for (p, regs) in recent.iter().rev().take(3).rev() {
+        let shown: Vec<String> = (0..31).map(|i| format!("x{i}={:#x}", regs[i])).collect();
+        eprintln!("[spin] pc={p:#x} {}", shown.join(" "));
+    }
+}
+
+/// Decode and print a guest function's instructions from `pc` (64 words), used to
+/// surface the operation behind a codegen panic (a Cranelift type mismatch in an
+/// instruction emitter). `memory_base` maps guest VA `v` to host `memory_base + v`.
+fn dump_function_disasm(pc: u64, memory_base: u64) {
+    let table = armeilleure::decoders::OpCodeTable::new_a64();
+    eprintln!("[xlate-panic] function at pc={pc:#x} (SIMD/FP ops only):");
+    for i in 0..400u64 {
+        let addr = pc + i * 4;
+        // SAFETY: `pc` is an executable guest address the dispatcher resolved, so
+        // its words are mapped, readable code.
+        let word = unsafe { ((memory_base + addr) as *const u32).read_unaligned() };
+        let op = table.decode(addr, word);
+        // Print only SIMD/FP instructions -- a codegen type mismatch is a vector
+        // emitter writing a wrong-typed register, so the GP/branch scaffolding is
+        // noise. The SIMD/FP encoding group is bits[27:25] == 0b111.
+        let is_simd_fp = (word >> 25) & 0x7 == 0x7;
+        if is_simd_fp {
+            let note =
+                branch_target(addr, word).map_or_else(String::new, |t| format!(" -> {t:#x}"));
+            eprintln!(
+                "[xlate-panic]   {addr:#x}: {word:08x} {:?}{note}",
+                op.inst_name()
+            );
+        }
+    }
+}
+
+/// Decode the target address of a PC-relative branch (`B`/`BL`/`B.cond`/`CBZ`/
+/// `CBNZ`/`TBZ`/`TBNZ`) for the spin dump's `-> target` annotation, so a loop's
+/// back-edge is visible. Returns `None` for non-branch or register-indirect
+/// instructions (whose target is not encoded in the word).
+fn branch_target(addr: u64, word: u32) -> Option<u64> {
+    let sext = |imm: i64, bits: u32| (imm << (64 - bits)) >> (64 - bits);
+    let rel = |imm19_or: i64| Some(addr.wrapping_add_signed(imm19_or * 4));
+    if word & 0x7c00_0000 == 0x1400_0000 {
+        // B / BL: imm26.
+        rel(sext(i64::from(word & 0x03ff_ffff), 26))
+    } else if word & 0xfe00_0000 == 0x5400_0000 {
+        // B.cond / BC.cond: imm19.
+        rel(sext(i64::from((word >> 5) & 0x7_ffff), 19))
+    } else if word & 0x7e00_0000 == 0x3400_0000 {
+        // CBZ / CBNZ: imm19.
+        rel(sext(i64::from((word >> 5) & 0x7_ffff), 19))
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        // TBZ / TBNZ: imm14.
+        rel(sext(i64::from((word >> 5) & 0x3fff), 14))
+    } else {
+        None
+    }
+}
+
+/// If `addr` begins a PLT/veneer thunk (`ADRP X16,#page; LDR X17,[X16,#off];
+/// {ADD X16,..|STP..} ; BR X17`), resolve the imported function it jumps through
+/// by reading the GOT entry, following a chain of thunks (a far-call veneer can
+/// jump through several) up to a small bound, so a spin dump names the real
+/// import a stuck loop calls. Returns `None` if `addr` is not such a thunk.
+/// `memory_base` maps guest VA `v` to host `memory_base + v`.
+fn resolve_plt_thunk(memory_base: u64, addr: u64, is_mapped: &dyn Fn(u64) -> bool) -> Option<u64> {
+    let mut at = addr;
+    let mut resolved = None;
+    for _ in 0..4 {
+        // The thunk reads words at `at..=at+0xc`; if any of that is unmapped this
+        // is not a (resolvable) thunk, so stop rather than fault on a raw read.
+        if !is_mapped(at) || !is_mapped(at + 0xc) {
+            break;
+        }
+        // SAFETY: `at` is a guest code address (a disassembled branch target or a
+        // prior thunk's GOT target); the range was just checked mapped/readable.
+        let word = |off: u64| unsafe { ((memory_base + at + off) as *const u32).read_unaligned() };
+        // The thunk may start with the bare `ADRP X16` or push first (`STP
+        // X16,X30,[SP,#-16]!` -- a resolver veneer); skip a leading STP.
+        let base = if word(0) == 0xa9bf_7bf0 { 4 } else { 0 };
+        let (w0, w1, w3) = (word(base), word(base + 4), word(base + 0xc));
+        // ADRP X16 (bit31=1, [28:24]=10000, Rd=16); LDR Xt,[X16,#imm] (64-bit
+        // unsigned offset, Rn=16); BR X17.
+        if w0 & 0x9f00_001f != 0x9000_0010 || w1 & 0xffc0_03e0 != 0xf940_0200 || w3 != 0xd61f_0220 {
+            break;
+        }
+        let immlo = i64::from((w0 >> 29) & 0x3);
+        let immhi = i64::from((w0 >> 5) & 0x7_ffff);
+        let page_off = (((immhi << 2) | immlo) << (64 - 21) >> (64 - 21)) << 12;
+        let got = ((at + base) & !0xfff).wrapping_add_signed(page_off)
+            + (u64::from((w1 >> 10) & 0xfff) << 3);
+        if !is_mapped(got) {
+            break;
+        }
+        // SAFETY: the GOT entry is in the image's mapped data segment (just checked);
+        // reading it yields the rtld-resolved import (or the next veneer's) address.
+        let target = unsafe { ((memory_base + got) as *const u64).read_unaligned() };
+        resolved = Some(target);
+        if target == at || target < 0x1000 {
+            break;
+        }
+        at = target;
+    }
+    resolved
+}
+
+/// Unwind the frame-pointer (X29) call chain starting at `fp`, printing each
+/// return address and its (thunk-resolved) call target under `prefix`. Bounded to
+/// 16 frames; stops on an unmapped/zero frame or a non-increasing back-link.
+/// Shared by the watch/disasm/unrouted diagnostics so they unwind identically.
+fn dump_fp_call_chain(prefix: &str, space: &HostMappedAddressSpace, memory_base: u64, mut fp: u64) {
+    for _ in 0..16 {
+        if fp < 0x1000 || !space.is_mapped(fp) || !space.is_mapped(fp + 8) {
+            break;
+        }
+        let (next_fp, ret) = (space.read_u64(fp), space.read_u64(fp + 8));
+        if ret < 0x1000 {
+            break;
+        }
+        let call_site = ret.wrapping_sub(4);
+        let note = space
+            .is_mapped(call_site)
+            .then(|| branch_target(call_site, space.read_u32(call_site)))
+            .flatten()
+            .map_or_else(String::new, |t| {
+                resolve_plt_thunk(memory_base, t, &|a| space.is_mapped(a)).map_or_else(
+                    || format!(" (call -> {t:#x})"),
+                    |i| format!(" (call -> {t:#x} -> import {i:#x})"),
+                )
+            });
+        eprintln!("{prefix}   ret={ret:#x}{note}");
+        if next_fp <= fp {
+            break;
+        }
+        fp = next_fp;
+    }
+}
+
+/// Write one fixed-size little-endian record to a `RYUJINX_BLOCK_TRACE` file:
+/// the dispatch entry PC, then `X0..=X30`, then a packed `NZCV` nibble (260
+/// bytes total). A reference CPU can re-run each `[entry_pc, next_entry_pc)`
+/// block from the recorded registers and compare, localising a JIT miscompile.
+fn write_block_trace_record(w: &mut impl std::io::Write, pc: u64, ctx: &NativeContext) {
+    let mut buf = [0u8; 8 + 31 * 8 + 4];
+    buf[0..8].copy_from_slice(&pc.to_le_bytes());
+    for (i, chunk) in buf[8..8 + 31 * 8].chunks_exact_mut(8).enumerate() {
+        chunk.copy_from_slice(&ctx.get_x(i).to_le_bytes());
+    }
+    let nzcv = (u32::from(ctx.get_pstate_flag(PState::NFlag)) << 3)
+        | (u32::from(ctx.get_pstate_flag(PState::ZFlag)) << 2)
+        | (u32::from(ctx.get_pstate_flag(PState::CFlag)) << 1)
+        | u32::from(ctx.get_pstate_flag(PState::VFlag));
+    buf[8 + 31 * 8..].copy_from_slice(&nzcv.to_le_bytes());
+    w.write_all(&buf).expect("write RYUJINX_BLOCK_TRACE");
+    // Flush each record so a crashing run (guest fault) still records the final
+    // block (the one that faulted); a BufWriter would otherwise lose its buffer.
+    w.flush().expect("flush RYUJINX_BLOCK_TRACE");
+}
+
+/// Record one dispatch entry into the `RYUJINX_SPIN_TRACE` ring buffer.
+fn record_spin_entry(buf: &mut [(u64, [u64; 31])], pos: &mut usize, pc: u64, ctx: &NativeContext) {
+    let slot = &mut buf[*pos % buf.len()];
+    slot.0 = pc;
+    for (i, r) in slot.1.iter_mut().enumerate() {
+        *r = ctx.get_x(i);
+    }
+    *pos += 1;
+}
+
+/// Extract the signed nanosecond wait timeout for blocking synchronization SVCs
+/// *before* `handle_svc` runs (since `handle_svc_32` clears `R0..R3` on return).
+fn read_blocking_svc_timeout(svc: u32, ctx: &NativeContext, is_64bit: bool) -> i64 {
+    use ryujinx_kernel::kernel::svc as ksvc;
+    match svc {
+        ksvc::SLEEP_THREAD => {
+            if is_64bit {
+                i64::from_ne_bytes(ctx.get_x(0).to_ne_bytes())
+            } else {
+                let lo = ctx.get_x(0) & 0xFFFF_FFFF;
+                let hi = ctx.get_x(1) & 0xFFFF_FFFF;
+                i64::from_ne_bytes((lo | (hi << 32)).to_ne_bytes())
+            }
+        }
+        ksvc::WAIT_SYNCHRONIZATION => {
+            if is_64bit {
+                i64::from_ne_bytes(ctx.get_x(3).to_ne_bytes())
+            } else {
+                let lo = ctx.get_x(0) & 0xFFFF_FFFF;
+                let hi = ctx.get_x(3) & 0xFFFF_FFFF;
+                i64::from_ne_bytes((lo | (hi << 32)).to_ne_bytes())
+            }
+        }
+        ksvc::WAIT_PROCESS_WIDE_KEY_ATOMIC | ksvc::WAIT_FOR_ADDRESS => {
+            if is_64bit {
+                i64::from_ne_bytes(ctx.get_x(3).to_ne_bytes())
+            } else {
+                let lo = ctx.get_x(3) & 0xFFFF_FFFF;
+                let hi = ctx.get_x(4) & 0xFFFF_FFFF;
+                i64::from_ne_bytes((lo | (hi << 32)).to_ne_bytes())
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Service one SVC on a host thread: run it through the full [`handle_svc`]
+/// machinery under the shared locks, spawn host threads for any newly-started
+/// guest threads, then reconcile host-thread park state with the kernel
+/// (park if this thread is now blocked; unpark threads the kernel made runnable).
+#[allow(clippy::too_many_lines)]
+fn service_threaded_svc(
+    svc: u32,
+    ctx: &NativeContext,
+    tid: ThreadId,
+    ipc_buffer: u64,
+    shared: &ThreadedShared,
+    spawn_tx: &mpsc::Sender<ThreadId>,
+) {
+    svc_trace(svc, ctx, tid);
+    if svc == ryujinx_kernel::kernel::svc::SET_THREAD_ACTIVITY {
+        handle_set_thread_activity_svc(ctx, tid, shared);
+        return;
+    }
+    if svc == ryujinx_kernel::kernel::svc::GET_THREAD_CONTEXT3 {
+        handle_get_thread_context3_svc(ctx, tid, shared);
+        return;
+    }
+    let is_condvar_wait = svc == ryujinx_kernel::kernel::svc::WAIT_PROCESS_WIDE_KEY_ATOMIC;
+    let is_arbiter_wait = svc == ryujinx_kernel::kernel::svc::WAIT_FOR_ADDRESS;
+    let is_sync_wait = svc == ryujinx_kernel::kernel::svc::WAIT_SYNCHRONIZATION;
+    let raw_wait_timeout = read_blocking_svc_timeout(svc, ctx, shared.is_64bit);
+    let my_activity = shared
+        .thread_activity
+        .lock()
+        .expect("thread_activity")
+        .get(&tid)
+        .cloned();
+    // Snapshot live registers before entering kernel/blocking SVC so a concurrent
+    // `svcSetThreadActivity` + `svcGetThreadContext3` (Unity GC) sees valid state.
+    if let Some(ref act) = my_activity {
+        *act.snapshot.lock().expect("activity snapshot") =
+            ThreadContextSnapshot::capture(ctx, ctx.get_x(30));
+    }
+    // Whether the SVC handler descheduled this thread (a blocking wait). Captured
+    // while the kernel lock is still held, so no concurrent signal can race the
+    // observation -- the basis for deciding to park and to finalise the wait result.
+    let blocked_after_svc;
+    let schedule_timeout;
+    {
+        let mut kernel = shared.kernel.lock().expect("kernel");
+        let mut server = shared.server.lock().expect("server");
+        let mut space = shared.space.lock().expect("space");
+        let mut exit = shared.exit.lock().expect("exit");
+        sync_watch(svc, ctx, tid, &space);
+        {
+            let mut env = SvcEnv {
+                server: &mut server,
+                kernel: &mut kernel,
+                tid,
+                space: &mut space,
+                ctx,
+                ipc_buffer,
+                is_64bit: shared.is_64bit,
+                exit: &mut exit,
+                shmem: &shared.shmem,
+            };
+            handle_svc(svc, &mut env);
+        }
+        watch_singleton_handle(&space, svc, tid);
+        blocked_after_svc = kernel
+            .thread(tid)
+            .is_some_and(|t| !t.is_runnable() && !t.terminated);
+        schedule_timeout =
+            blocked_after_svc && !shared.stop.load(Ordering::Acquire) && raw_wait_timeout > 0;
+        if schedule_timeout {
+            // Schedule while holding `kernel` (matching C# `KAddressArbiter`:
+            // `ScheduleFutureInvocation` inside `CriticalSection`) so a concurrent
+            // wake cannot race ahead of timer registration.
+            let ns = u64::try_from(raw_wait_timeout).unwrap_or(u64::MAX);
+            shared
+                .time_manager
+                .schedule_future_invocation(tid, Duration::from_nanos(ns));
+        }
+        drop(exit);
+        drop(space);
+        drop(server);
+        drop(kernel);
+    }
+    if shared.exit.lock().expect("exit").is_terminal() {
+        shared.stop.store(true, Ordering::Release);
+    }
+    spawn_new_threads(shared, spawn_tx);
+    reconcile_unpark(shared, tid);
+
+    let did_block = !shared.stop.load(Ordering::Acquire) && blocked_after_svc;
+    if did_block {
+        if let Some(ref act) = my_activity {
+            act.is_paused.store(true, Ordering::Release);
+        }
+        park_until_runnable_or_stop(shared, tid);
+        if let Some(ref act) = my_activity {
+            while act.pause_requested.load(Ordering::Acquire)
+                && !shared.stop.load(Ordering::Acquire)
+            {
+                thread::park_timeout(Duration::from_millis(2));
+            }
+            act.is_paused.store(false, Ordering::Release);
+        }
+    }
+    if schedule_timeout {
+        shared.time_manager.unschedule_future_invocation(tid);
+    }
+    if is_condvar_wait {
+        let result = shared
+            .kernel
+            .lock()
+            .expect("kernel")
+            .take_condvar_result(tid);
+        ctx.set_x(0, u64::from(result));
+        zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+    } else if is_arbiter_wait && did_block {
+        let result = shared
+            .kernel
+            .lock()
+            .expect("kernel")
+            .take_arbiter_result(tid);
+        ctx.set_x(0, u64::from(result));
+        zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+    } else if is_sync_wait && did_block {
+        let (result, index) = shared.kernel.lock().expect("kernel").take_sync_result(tid);
+        ctx.set_x(0, u64::from(result));
+        ctx.set_x(1, index);
+        zero_a32_tail_regs(ctx, shared.is_64bit, 2);
+    }
+
+    let is_terminal_svc = svc == ryujinx_kernel::kernel::svc::EXIT_THREAD
+        || svc == ryujinx_kernel::kernel::svc::EXIT_PROCESS;
+    if is_terminal_svc
+        || (did_block
+            && shared
+                .kernel
+                .lock()
+                .expect("kernel")
+                .thread(tid)
+                .is_none_or(|t| t.terminated))
+    {
+        ctx.stop_running();
+    }
+}
+
+/// Handle `svcSetThreadActivity(W0 handle, W1 activity)` (SVC 0x32) with
+/// cooperative host-thread pause/resume so Unity GC (`Boehm`/`IL2CPP`) can
+/// safely stop worker threads and inspect their stack/registers via
+/// `svcGetThreadContext3`.
+fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &ThreadedShared) {
+    let raw_handle = u32::try_from(ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
+    let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
+    let pause = (ctx.get_x(1) & 0xFFFF_FFFF) != 0;
+
+    let outcome = {
+        let mut kernel = shared.kernel.lock().expect("kernel");
+        let pid = kernel
+            .thread(tid)
+            .map_or(shared.pid, |t| t.owner_process_id);
+        kernel.set_thread_activity(pid, tid, handle, pause)
+    };
+    let target_tid = match outcome {
+        Ok(t) => t,
+        Err(res) => {
+            let code = u32::from_ne_bytes(res.error_code().to_ne_bytes());
+            ctx.set_x(0, u64::from(code));
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+            return;
+        }
+    };
+
+    let target_act = shared
+        .thread_activity
+        .lock()
+        .expect("thread_activity")
+        .get(&target_tid)
+        .cloned();
+    if let Some(act) = target_act {
+        act.pause_requested.store(pause, Ordering::Release);
+        if pause {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !act.is_paused.load(Ordering::Acquire)
+                && !shared.stop.load(Ordering::Acquire)
+                && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+        } else if let Some(handle) = shared.registry.lock().expect("registry").get(&target_tid) {
+            handle.unpark();
+        }
+    }
+    ctx.set_x(0, 0);
+    zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+}
+
+/// Handle `svcGetThreadContext3(X0 address, W1 handle)` (SVC 0x33): write the
+/// paused target thread's 0x320-byte `ThreadContext` struct to guest memory.
+fn handle_get_thread_context3_svc(ctx: &NativeContext, tid: ThreadId, shared: &ThreadedShared) {
+    let address = if shared.is_64bit {
+        ctx.get_x(0)
+    } else {
+        ctx.get_x(0) & 0xFFFF_FFFF
+    };
+    let raw_handle = u32::try_from(ctx.get_x(1) & 0xFFFF_FFFF).unwrap_or(0);
+    let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
+
+    let outcome = {
+        let kernel = shared.kernel.lock().expect("kernel");
+        let pid = kernel
+            .thread(tid)
+            .map_or(shared.pid, |t| t.owner_process_id);
+        kernel.validate_get_thread_context3(pid, tid, handle)
+    };
+    let target_tid = match outcome {
+        Ok(t) => t,
+        Err(res) => {
+            let code = u32::from_ne_bytes(res.error_code().to_ne_bytes());
+            ctx.set_x(0, u64::from(code));
+            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+            return;
+        }
+    };
+
+    let bytes = shared
+        .thread_activity
+        .lock()
+        .expect("thread_activity")
+        .get(&target_tid)
+        .map_or_else(
+            || ThreadContextSnapshot::default().to_horizon_bytes(),
+            |act| {
+                act.snapshot
+                    .lock()
+                    .expect("activity snapshot")
+                    .to_horizon_bytes()
+            },
+        );
+
+    let mapped = {
+        let mut space = shared.space.lock().expect("space");
+        if space.is_mapped(address) && space.is_mapped(address.wrapping_add(bytes.len() as u64 - 1))
+        {
+            for (i, &b) in bytes.iter().enumerate() {
+                space.write_u8(address.wrapping_add(i as u64), b);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    let code = if mapped {
+        0u64
+    } else {
+        u64::from(u32::from_ne_bytes(
+            ryujinx_horizon_common::kernel_result::INVALID_MEM_STATE
+                .error_code()
+                .to_ne_bytes(),
+        ))
+    };
+    ctx.set_x(0, code);
+    zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+}
+
+/// Parsed `RYUJINX_SYNC_WATCH` addresses (comma-separated hex guest VAs), parsed
+/// once. Empty when the variable is unset -- the [`sync_watch`] fast path.
+static SYNC_WATCH: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+
+/// Env-gated (`RYUJINX_SYNC_WATCH=<hex_va>[,<hex_va>...]`) trace of the guest
+/// synchronisation SVCs touching a watched address: condition-variable
+/// wait/signal (`svcWaitProcessWideKeyAtomic` / `svcSignalProcessWideKey`) and
+/// address-arbiter wait/signal (`svcWaitForAddress` / `svcSignalToAddress`).
+///
+/// Runs before the kernel handles the SVC, so the argument registers are still
+/// the guest's. A matching *signal* additionally dumps the frame-pointer call
+/// chain -- naming the guest code path that delivers a wake other threads
+/// depend on. The tool for a parked-forever thread: watch the condvar/arbiter
+/// address from the thread dump, and the log shows every wait joined and every
+/// signal delivered on it across the run (who signalled last, and from where).
+/// Off (zero cost beyond one parsed env read) by default.
+fn sync_watch(svc: u32, ctx: &NativeContext, tid: ThreadId, space: &HostMappedAddressSpace) {
+    use ryujinx_kernel::kernel::svc;
+    let addrs = SYNC_WATCH.get_or_init(|| {
+        std::env::var("RYUJINX_SYNC_WATCH").map_or_else(
+            |_| Vec::new(),
+            |v| {
+                v.split(',')
+                    .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                    .collect()
+            },
+        )
+    });
+    if addrs.is_empty() {
+        return;
+    }
+    let timeout = |x: u64| i64::from_ne_bytes(x.to_ne_bytes());
+    let (name, addr, detail) = match svc {
+        svc::ARBITRATE_LOCK => (
+            "mutex-lock",
+            ctx.get_x(1),
+            format!(
+                "owner={:#x} req={:#x} word={:#x}",
+                ctx.get_x(0),
+                ctx.get_x(2),
+                space.atomic_load_u32(ctx.get_x(1)).unwrap_or(0)
+            ),
+        ),
+        svc::ARBITRATE_UNLOCK => (
+            "mutex-unlock",
+            ctx.get_x(0),
+            format!(
+                "word={:#x}",
+                space.atomic_load_u32(ctx.get_x(0)).unwrap_or(0)
+            ),
+        ),
+        // WaitProcessWideKeyAtomic(mutex, cond_var, tag, timeout) -- also
+        // matched on the *mutex* address, so a watched lock word's traffic
+        // (release-and-wait) is visible alongside its condvar's.
+        svc::WAIT_PROCESS_WIDE_KEY_ATOMIC => (
+            "condvar-wait",
+            ctx.get_x(1),
+            format!(
+                "mutex={:#x} tag={:#x} timeout={} mword={:#x}",
+                ctx.get_x(0),
+                ctx.get_x(2),
+                timeout(ctx.get_x(3)),
+                space.atomic_load_u32(ctx.get_x(0)).unwrap_or(0)
+            ),
+        ),
+        // SignalProcessWideKey(address, count).
+        svc::SIGNAL_PROCESS_WIDE_KEY => (
+            "condvar-signal",
+            ctx.get_x(0),
+            format!("count={}", timeout(ctx.get_x(1))),
+        ),
+        // WaitForAddress(address, arbitration_type, value, timeout).
+        svc::WAIT_FOR_ADDRESS => (
+            "arbiter-wait",
+            ctx.get_x(0),
+            format!(
+                "type={} value={:#x} timeout={}",
+                ctx.get_x(1),
+                ctx.get_x(2),
+                timeout(ctx.get_x(3))
+            ),
+        ),
+        // SignalToAddress(address, signal_type, value, count).
+        svc::SIGNAL_TO_ADDRESS => (
+            "arbiter-signal",
+            ctx.get_x(0),
+            format!(
+                "type={} value={:#x} count={}",
+                ctx.get_x(1),
+                ctx.get_x(2),
+                timeout(ctx.get_x(3))
+            ),
+        ),
+        _ => return,
+    };
+    let watched = addrs.contains(&addr)
+        || (svc == svc::WAIT_PROCESS_WIDE_KEY_ATOMIC && addrs.contains(&ctx.get_x(0)));
+    if !watched {
+        return;
+    }
+    eprintln!(
+        "[sync-watch] tid={tid} {name} addr={addr:#x} {detail} lr={:#x}",
+        ctx.get_x(30)
+    );
+    if svc == svc::SIGNAL_PROCESS_WIDE_KEY || svc == svc::SIGNAL_TO_ADDRESS {
+        dump_fp_call_chain(
+            "[sync-watch]",
+            space,
+            space.native_memory_base(),
+            ctx.get_x(29),
+        );
+    }
+}
+
+/// Env-gated (`RYUJINX_SVC_TRACE`) trace of one guest SVC: thread, number, and the
+/// first argument registers. A bring-up aid for following a stuck boot's syscalls;
+/// off (zero cost) by default.
+fn svc_trace(svc: u32, ctx: &NativeContext, tid: ThreadId) {
+    if std::env::var_os("RYUJINX_SVC_TRACE").is_none() {
+        return;
+    }
+    eprintln!(
+        "[svc] tid={tid} #{svc:#04x} x0={:#x} x1={:#x} x2={:#x} x3={:#x}",
+        ctx.get_x(0),
+        ctx.get_x(1),
+        ctx.get_x(2),
+        ctx.get_x(3),
+    );
+}
+
+/// Env-gated (`RYUJINX_SVC_TRACE`) decode of a guest `svcBreak`'s abort info: the
+/// reason, and the bytes at `info_addr` (the runtime points it at a small struct,
+/// commonly a 4-byte `nn::Result` -- decoded as `module`/`description`). The
+/// single most useful clue for *why* a boot aborts; off (zero cost) by default.
+fn trace_guest_break(reason: u64, info_addr: u64, size: u64, space: &HostMappedAddressSpace) {
+    use std::fmt::Write as _;
+    let terminating = reason & BREAK_NOTIFICATION_FLAG == 0;
+    if !terminating && std::env::var_os("RYUJINX_SVC_TRACE").is_none() {
+        return;
+    }
+    let count = size.min(64);
+    // A break may carry no info block (`svcBreak(reason, 0, ...)`); reading an
+    // unmapped address would fault the host-side tracer.
+    let bytes: Vec<u8> = (0..count)
+        .filter(|i| space.is_mapped(info_addr + i))
+        .map(|i| space.read_u8(info_addr + i))
+        .collect();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in &bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    if let (true, Some(first4)) = (terminating, bytes.get(0..4)) {
+        let raw = u32::from_le_bytes(first4.try_into().expect("4 bytes"));
+        eprintln!(
+            "[break] reason={reason:#x} size={size} info=[{hex}] result={raw:#x} (module={}, description={})",
+            raw & 0x1FF,
+            (raw >> 9) & 0x1FFF,
+        );
+    } else {
+        eprintln!("[break] reason={reason:#x} size={size} info=[{hex}]");
+    }
+}
+
+/// Env-gated (`RYUJINX_SVC_TRACE`) call chain at a terminating guest `svcBreak`:
+/// the abort site (`X30`/LR) then the AAPCS64 frame-pointer chain (`X29` -> saved
+/// `{FP, LR}`), so the higher-level guest code that triggered the panic is visible
+/// (the SDK abort machinery is the inner frames; its callers name the failing
+/// check). Same checked walk as the cap dump's call-chain unwind.
+/// Dump (checked) the register/frame context of an `svcSendSyncRequest` to a
+/// handle the HLE service host does not route -- so a `SessionClosed` abort can
+/// be traced to the SDK proxy object whose session that handle is. Walks each
+/// register that looks like a guest pointer one level deep (a proxy's first word
+/// is its vtable, naming the class), then the AAPCS64 frame-pointer chain with
+/// thunk-resolved call targets. Gated by the caller on `RYUJINX_SVC_TRACE`.
+/// Watch an SDK singleton's session-handle field (`RYUJINX_WATCH_HANDLE_AT=
+/// <global_hex>:<offset_hex>`): read `[global]` -> singleton pointer, then the
+/// 32-bit field at `singleton + offset`, and log -- once -- the SVC after which
+/// it first becomes non-zero. Localises which service interaction established the
+/// session whose handle a later `svcSendSyncRequest` finds unrouted.
+fn watch_singleton_handle(space: &HostMappedAddressSpace, svc: u32, tid: ThreadId) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let Some(spec) = std::env::var_os("RYUJINX_WATCH_HANDLE_AT") else {
+        return;
+    };
+    let spec = spec.to_string_lossy();
+    let Some((g, o)) = spec.split_once(':') else {
+        return;
+    };
+    let (Ok(global), Ok(offset)) = (
+        u64::from_str_radix(g.trim().trim_start_matches("0x"), 16),
+        u64::from_str_radix(o.trim().trim_start_matches("0x"), 16),
+    ) else {
+        return;
+    };
+    if !space.is_mapped(global) {
+        return;
+    }
+    let singleton = space.read_u64(global) & 0xFF_FFFF_FFFF;
+    if singleton < 0x1000 || !space.is_mapped(singleton + offset) {
+        return;
+    }
+    let value = space.read_u32(singleton + offset);
+    if value != 0 && LAST.swap(value, Ordering::Relaxed) != value {
+        eprintln!(
+            "[watch] singleton {singleton:#x} field +{offset:#x} = {value:#x} after svc #{svc:#04x} (tid={tid})"
+        );
+    }
+}
+
+/// One-shot disassembly of the block entered at `*want` (`RYUJINX_DISASM_PC`):
+/// when `pc` first matches, dump the entry registers and the block's
+/// instructions, then clear `*want` so it fires only once. Used to inspect the
+/// guest function that faults immediately after (no host fault handler needed).
+/// `RYUJINX_TRAP_PC` one-shot: dump the full integer register file, a window of the
+/// current stack frame (indexed off X29), and the ring of recent main-thread block
+/// leaders. Localises which case of a large switch/variant dispatch branched to a
+/// shared cold (throw/abort) block, and the discriminant value it carried.
+fn dump_trap_pc(
+    pc: u64,
+    ctx: &NativeContext,
+    shared: &ThreadedShared,
+    recent: &[u64; 32],
+    count: usize,
+) {
+    use std::fmt::Write as _;
+    eprintln!("[trap-pc] entering {pc:#x} lr={:#x}", ctx.get_x(30));
+    {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        for i in 0..31usize {
+            let _ = write!(s, " x{i}={:#x}", ctx.get_x(i));
+        }
+        eprintln!("[trap-pc] regs:{s}");
+    }
+    // Recent block leaders (oldest..newest), the control-flow path into this block.
+    {
+        use std::fmt::Write as _;
+        let n = recent.len();
+        let start = count.saturating_sub(n);
+        let mut s = String::new();
+        for k in start..count {
+            let _ = write!(s, " {:#x}", recent[k % n]);
+        }
+        eprintln!("[trap-pc] recent blocks:{s}");
+    }
+    let space = shared.space.lock().expect("space");
+    let rd = |a: u64| {
+        if space.is_mapped(a) {
+            space.read_u64(a)
+        } else {
+            u64::MAX
+        }
+    };
+    let rw = |a: u64| {
+        if space.is_mapped(a) {
+            u64::from(space.read_u32(a))
+        } else {
+            u64::MAX
+        }
+    };
+    // 0x90c77b0's frame: X29 = entry_sp - 0x50, and it then does `sub sp,#0x230`,
+    // so the local base SP = X29 - 0x230. Dump the locals as SP-relative words.
+    let sp = ctx.get_x(29).wrapping_sub(0x230);
+    eprintln!("[trap-pc] sp(=x29-0x230)={sp:#x}");
+    for w in (0..0x230u64).step_by(16) {
+        let a = sp + w;
+        if space.is_mapped(a) {
+            eprintln!(
+                "[trap-pc] [sp+{w:#05x}] u32={:#010x} {:#010x} {:#010x} {:#010x}",
+                rw(a),
+                rw(a + 4),
+                rw(a + 8),
+                rw(a + 12)
+            );
+        }
+    }
+    // Source singleton (X22) it copies the variant from, the aggregate it builds
+    // (X19), and X20/X21 targets -- 0x40 bytes each.
+    for (label, base) in [
+        ("x22src", ctx.get_x(22)),
+        ("x19agg", ctx.get_x(19)),
+        ("x20", ctx.get_x(20)),
+        ("x21", ctx.get_x(21)),
+    ] {
+        if space.is_mapped(base) {
+            let mut s = String::new();
+            for k in (0..0x40u64).step_by(8) {
+                let _ = write!(s, " +{k:#x}={:#x}", rd(base + k));
+            }
+            eprintln!("[trap-pc] {label}={base:#x}:{s}");
+        }
+    }
+    drop(space);
+}
+
+fn maybe_disasm_block(
+    want: &mut Option<u64>,
+    pc: u64,
+    ctx: &NativeContext,
+    shared: &ThreadedShared,
+) {
+    if *want != Some(pc) {
+        return;
+    }
+    *want = None;
+    eprintln!(
+        "[disasm-pc] entering {pc:#x} x0={:#x} x1={:#x} x8={:#x} lr={:#x}",
+        ctx.get_x(0),
+        ctx.get_x(1),
+        ctx.get_x(8),
+        ctx.get_x(30)
+    );
+    let space = shared.space.lock().expect("space");
+    let memory_base = space.native_memory_base();
+    // Dump a few words at each argument register that looks like a guest pointer
+    // (one level), so the object/struct a block operates on -- and any NULL field
+    // it is about to dereference -- is visible.
+    for i in [0usize, 1, 2, 8, 19, 20] {
+        let p = ctx.get_x(i);
+        if (0x1000..0x80_0000_0000).contains(&p) && space.is_mapped(p) {
+            let mut s = String::new();
+            for w in 0..6u64 {
+                use std::fmt::Write as _;
+                if space.is_mapped(p + w * 8) {
+                    let _ = write!(s, " +{:#x}={:#x}", w * 8, space.read_u64(p + w * 8));
+                }
+            }
+            eprintln!("[disasm-pc] x{i}={p:#x}:{s}");
+        }
+    }
+    // Scalar FP argument registers (`v0..v7`), each as its raw low-64 bits plus the
+    // single (`s`) and double (`d`) float it decodes to -- so a block that consumes
+    // a float argument (e.g. a number formatter looping forever on Inf/NaN) shows
+    // exactly which value it was handed.
+    {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        for i in 0..8usize {
+            let lo = ctx.get_v(i).get_u64_e0();
+            let bits32 = u32::try_from(lo & 0xFFFF_FFFF).unwrap_or(0);
+            let _ = write!(
+                s,
+                " v{i}={lo:#018x}(s={} d={})",
+                f32::from_bits(bits32),
+                f64::from_bits(lo)
+            );
+        }
+        eprintln!("[disasm-pc]{s}");
+    }
+    // Frame-pointer (X29) call chain, thunk-resolved -- names the callers that
+    // led to this block (e.g. the subsystem doing a virtual call on a NULL this).
+    eprintln!("[disasm-pc] call chain:");
+    dump_fp_call_chain("[disasm-pc]", &space, memory_base, ctx.get_x(29));
+    // Optional table dump (`RYUJINX_DUMP_TABLE=<ptr_global_hex>:<stride_hex>:<count>`):
+    // read the array base from `[ptr_global]`, then the first word of each
+    // `count` entry -- to see which slots of a manager table are populated.
+    if let Some(spec) = std::env::var_os("RYUJINX_DUMP_TABLE") {
+        let parts: Vec<u64> = spec
+            .to_string_lossy()
+            .split(':')
+            .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        if let [ptr_global, stride, count] = parts[..] {
+            if space.is_mapped(ptr_global) {
+                let base = space.read_u64(ptr_global);
+                eprintln!("[table] base=[{ptr_global:#x}]={base:#x} stride={stride:#x}");
+                for i in 0..count {
+                    let entry = base + i * stride;
+                    let w = if space.is_mapped(entry) {
+                        format!("{:#018x}", space.read_u64(entry))
+                    } else {
+                        "<unmapped>".to_owned()
+                    };
+                    eprintln!("[table]   arr[{i}] @ {entry:#x} = {w}");
+                }
+            }
+        }
+    }
+    dump_stuck_disasm(memory_base, &[(format!("block {pc:#x}"), pc)], &|a| {
+        space.is_mapped(a)
+    });
+    dump_disasm_at_targets(memory_base, &|a| space.is_mapped(a));
+    drop(space);
+}
+
+fn dump_unrouted_request(ctx: &NativeContext, space: &HostMappedAddressSpace, handle: u32) {
+    let memory_base = space.native_memory_base();
+    eprintln!("[unrouted] svcSendSyncRequest(handle={handle:#x}) -> 0xF601; registers:");
+    let dump_words = |label: &str, base: u64| {
+        for w in 0..8u64 {
+            let a = base + w * 8;
+            if !space.is_mapped(a) {
+                break;
+            }
+            let v = space.read_u64(a);
+            // Flag a word whose low 32 bits equal the unrouted handle.
+            let mark = if v & 0xFFFF_FFFF == u64::from(handle) {
+                "  <== handle"
+            } else {
+                ""
+            };
+            eprintln!("[unrouted]   {label}+{:#x}: {v:#018x}{mark}", w * 8);
+        }
+    };
+    for i in 0..31usize {
+        let v = ctx.get_x(i);
+        if (0x1000..0x80_0000_0000).contains(&v) && space.is_mapped(v) {
+            let d = space.read_u64(v);
+            eprintln!("[unrouted]   x{i}={v:#x} (*={d:#x})");
+            // Follow SDK-data (0xc.......) and heap (0x11........) pointers one
+            // level: a proxy's first word is its vtable, and the session handle
+            // is stored a few words in.
+            let is_heap = (0x10_0000_0000..0x80_0000_0000).contains(&v);
+            if (0x0c00_0000..0x0e00_0000).contains(&v) || is_heap {
+                dump_words(&format!("x{i}"), v);
+                if (0x10_0000_0000..0x80_0000_0000).contains(&d) {
+                    dump_words(&format!("[x{i}]"), d);
+                }
+            }
+        }
+    }
+    eprintln!("[unrouted] call chain:");
+    dump_fp_call_chain("[unrouted]", space, memory_base, ctx.get_x(29));
+    // Optional: disassemble specific guest addresses (comma-separated hex) at the
+    // unrouted send -- a bring-up aid for tracing the SDK routine that built the
+    // stale session handle. Thunk targets resolve to their imports.
+    dump_disasm_at_targets(memory_base, &|a| space.is_mapped(a));
+}
+
+/// Env-gated (`RYUJINX_TERMINATE_CHAIN`) dump of the guest frame-pointer call
+/// chain when a `svcSendSyncRequest` carries `IApplicationFunctions::SetTerminateResult`
+/// (CMIF command 22) -- the IPC a game makes to register the result it is about to
+/// terminate with. The chain names the game function that *chose* that result (and,
+/// disassembled with `RYUJINX_BREAK_DISASM`-style windows, the deeper `init()`
+/// callee that produced it), which a terminating `svcBreak`'s own call chain does
+/// not (it shows only the abort machinery run after the result was set).
+fn maybe_dump_terminate_chain(
+    ctx: &NativeContext,
+    space: &HostMappedAddressSpace,
+    ipc_buffer: u64,
+) {
+    /// `IApplicationFunctions::SetTerminateResult` command id.
+    const SET_TERMINATE_RESULT: u32 = 22;
+    if std::env::var_os("RYUJINX_TERMINATE_CHAIN").is_none() {
+        return;
+    }
+    let mut request = vec![0u8; 0x100];
+    for (i, byte) in request.iter_mut().enumerate() {
+        *byte = space.read_u8(ipc_buffer + i as u64);
+    }
+    let Ok(message) = ryujinx_horizon::sf::hipc::HipcMessage::parse(&request) else {
+        return;
+    };
+    let (object, command) = cmif_in_command(&message.raw_data);
+    if command != SET_TERMINATE_RESULT {
+        return;
+    }
+    eprintln!(
+        "[terminate-chain] SetTerminateResult (obj={object:?}) call chain (lr={:#x}):",
+        ctx.get_x(30)
+    );
+    dump_fp_call_chain(
+        "[terminate-chain]",
+        space,
+        space.native_memory_base(),
+        ctx.get_x(29),
+    );
+}
+
+fn trace_guest_break_chain(ctx: &NativeContext, space: &HostMappedAddressSpace) {
+    // The boundary frame whose caller is in the game image (the "main" module,
+    // < ~0xc00_0000) but whose import is in the SDK (>= that) is where the game
+    // invoked the SDK routine that ran down to the abort. Disassemble that caller
+    // and the SDK entry (RYUJINX_BREAK_DISASM) to localise the failing check.
+    //
+    // Gated on RYUJINX_BREAK_DISASM as well as RYUJINX_SVC_TRACE: the dump runs
+    // once, at the break, so the cheap flag lets timing-sensitive aborts be
+    // diagnosed without the per-SVC tracing overhead perturbing the schedule.
+    const SDK_BOUNDARY: u64 = 0x0c00_0000;
+    if std::env::var_os("RYUJINX_SVC_TRACE").is_none()
+        && std::env::var_os("RYUJINX_BREAK_DISASM").is_none()
+    {
+        return;
+    }
+    let memory_base = space.native_memory_base();
+    eprintln!("[break] abort site lr={:#x} call chain:", ctx.get_x(30));
+    let mut fp = ctx.get_x(29);
+    let mut boundary: Vec<(String, u64)> = Vec::new();
+    // Every game-region (non-SDK) call site in the chain, so RYUJINX_BREAK_DISASM
+    // shows the game's own decision code (e.g. the `SetTerminateResult` caller),
+    // not just the deepest game->SDK boundary frame.
+    let mut game_frames: Vec<(String, u64)> = Vec::new();
+    for _ in 0..16 {
+        if fp < 0x1000 || !space.is_mapped(fp) || !space.is_mapped(fp + 8) {
+            break;
+        }
+        let next_fp = space.read_u64(fp);
+        let ret = space.read_u64(fp + 8);
+        if ret < 0x1000 {
+            break;
+        }
+        let call_site = ret.wrapping_sub(4);
+        let target = space
+            .is_mapped(call_site)
+            .then(|| branch_target(call_site, space.read_u32(call_site)))
+            .flatten();
+        // Name the call target, resolving a PLT/veneer thunk to its import so the
+        // SDK function the game called (which led to the abort) is identifiable.
+        let import =
+            target.and_then(|t| resolve_plt_thunk(memory_base, t, &|a| space.is_mapped(a)));
+        let note = target.map_or_else(String::new, |t| {
+            import.map_or_else(
+                || format!(" (call -> {t:#x})"),
+                |i| format!(" (call -> {t:#x} -> import {i:#x})"),
+            )
+        });
+        eprintln!("[break]   ret={ret:#x}{note}");
+        if call_site < SDK_BOUNDARY {
+            game_frames.push((format!("game frame ret={ret:#x}"), call_site));
+        }
+        if boundary.is_empty() {
+            if let Some(i) = import {
+                if call_site < SDK_BOUNDARY && i >= SDK_BOUNDARY {
+                    boundary.push((format!("game caller ret={ret:#x}"), call_site));
+                    boundary.push((format!("SDK import {i:#x}"), i));
+                }
+            }
+        }
+        if next_fp <= fp {
+            break;
+        }
+        fp = next_fp;
+    }
+    if std::env::var_os("RYUJINX_BREAK_DISASM").is_some() {
+        let mut targets = vec![(format!("abort site lr={:#x}", ctx.get_x(30)), ctx.get_x(30))];
+        targets.extend(game_frames);
+        targets.extend(boundary);
+        dump_stuck_disasm(memory_base, &targets, &|a| space.is_mapped(a));
+    }
+}
+
+/// Send any newly-runnable, not-yet-spawned guest thread to the coordinator so it
+/// spawns a host thread for it.
+fn spawn_new_threads(shared: &ThreadedShared, spawn_tx: &mpsc::Sender<ThreadId>) {
+    let new: Vec<ThreadId> = {
+        let kernel = shared.kernel.lock().expect("kernel");
+        let tids = kernel
+            .process(shared.pid)
+            .map(|p| p.thread_ids.clone())
+            .unwrap_or_default();
+        let mut spawned = shared.spawned.lock().expect("spawned");
+        let new = tids
+            .into_iter()
+            .filter(|t| {
+                kernel
+                    .thread(*t)
+                    .is_some_and(ryujinx_kernel::threading::KThread::is_runnable)
+                    && spawned.insert(*t)
+            })
+            .collect();
+        drop(spawned);
+        drop(kernel);
+        new
+    };
+    for t in new {
+        let _ = spawn_tx.send(t);
+    }
+}
+
+/// One coordinator tick's host-side service work (the analogue of the C#
+/// frontend's `AppHost.UpdateFrame` loop): run service tick hooks (input
+/// polling into the HID block, live clock updates), reconcile host-side service
+/// events, and update only live (non-static) shared-memory mappings directly
+/// through their `MAP_SHARED` read-write `memfd` host aliases — zero `mprotect`
+/// toggling and zero static font re-copying.
+fn tick_services(shared: &ThreadedShared) {
+    // Lock order: kernel -> server.
+    let mut kernel = shared.kernel.lock().expect("kernel");
+    shared.server.lock().expect("server").tick();
+    // Deliver host-side service-event signals (vsync, style-set updates) to
+    // parked `svcWaitSynchronization` threads, then unpark newly runnable
+    // host threads.
+    kernel.reconcile_sync_waits();
+    {
+        let registry = shared.registry.lock().expect("registry");
+        for (&tid, handle) in registry.iter() {
+            if kernel
+                .thread(tid)
+                .is_some_and(ryujinx_kernel::threading::KThread::is_runnable)
+            {
+                handle.unpark();
+            }
+        }
+        drop(registry);
+    }
+    drop(kernel);
+
+    let mut mappings = shared.shmem.lock().expect("shmem");
+    for mapping in mappings.iter_mut() {
+        mapping.memory.copy_into(mapping.alias.as_mut_slice());
+    }
+}
+
+/// Unpark the host threads of any guest thread (other than `tid`) the kernel marks
+/// runnable -- reconciling park state after a wake (unlock / signal / event).
+fn reconcile_unpark(shared: &ThreadedShared, tid: ThreadId) {
+    let kernel = shared.kernel.lock().expect("kernel");
+    let registry = shared.registry.lock().expect("registry");
+    for (&other, handle) in registry.iter() {
+        if other != tid
+            && kernel
+                .thread(other)
+                .is_some_and(ryujinx_kernel::threading::KThread::is_runnable)
+        {
+            handle.unpark();
+        }
+    }
+}
+
+/// Park this host thread until the kernel makes `tid` runnable, terminates it
+/// (a process-wide termination must release the parked host thread so it can
+/// observe the stopped context and retire), or the run stops.
+fn park_until_runnable_or_stop(shared: &ThreadedShared, tid: ThreadId) {
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if shared
+            .kernel
+            .lock()
+            .expect("kernel")
+            .thread(tid)
+            .is_none_or(|t| t.is_runnable() || t.terminated)
+        {
+            return;
+        }
+        thread::park();
+    }
+}
+
+/// Build the start info for a dynamically-created guest thread `tid`: read its
+/// entry/argument/stack from the kernel, allocate + map its TLS page, seed its
+/// mutex tag, and form the entry register state (the NSO thread-entry ABI).
+fn build_worker_start(
+    shared: &ThreadedShared,
+    pid: u64,
+    tid: ThreadId,
+    next_tls: &mut u64,
+    tls_region_end: u64,
+) -> Option<ThreadStart> {
+    let (entry, arg, stack, tag, tls) = {
+        let mut kernel = shared.kernel.lock().expect("kernel");
+        let (entry, arg, stack) = {
+            let kt = kernel.thread(tid)?;
+            (kt.entrypoint, kt.argument, kt.stack_top)
+        };
+        let tls = *next_tls;
+        if tls + TLS_PAGES * PAGE_SIZE > tls_region_end {
+            return None;
+        }
+        kernel
+            .map_process_region(
+                pid,
+                tls,
+                TLS_PAGES,
+                MemoryState::THREAD_LOCAL,
+                KMemoryPermission::READ_AND_WRITE,
+            )
+            .ok()?;
+        *next_tls = tls + TLS_PAGES * PAGE_SIZE;
+        let tag = kernel
+            .generate_thread_handle(pid, tid)
+            .map(|h| u32::from_ne_bytes(h.to_ne_bytes()))
+            .unwrap_or(0);
+        drop(kernel);
+        (entry, arg, stack, tag, tls)
+    };
+    shared
+        .space
+        .lock()
+        .expect("space")
+        .write_u32(tls + TLS_THREAD_TAG_OFFSET, tag);
+    let (entry_pc, is_thumb, registers) = if shared.is_64bit {
+        (
+            entry,
+            false,
+            vec![
+                (0, arg),
+                (18, pointer_guard(shared.title_id)),
+                (31, stack),
+                (30, return_sentinel(true)),
+            ],
+        )
+    } else {
+        (
+            entry & !1,
+            (entry & 1) != 0,
+            vec![
+                (0, arg & 0xFFFF_FFFF),
+                (13, stack & 0xFFFF_FFFF),
+                (14, return_sentinel(false)),
+            ],
+        )
+    };
+    Some(ThreadStart {
+        tid,
+        entry: entry_pc,
+        is_thumb,
+        ipc_buffer: tls,
+        tpidr_ro: tls,
+        registers,
+        is_main: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExitReason, SysmoduleExecutor};
+    use crate::loader::ProgramImage;
+    use armeilleure::memory::MemoryManager;
+    use ryujinx_horizon::sf::cmif::{self, CmifOutHeader};
+    use ryujinx_horizon::sf::hipc::HipcMessage;
+    use ryujinx_horizon::sf::server::{FnService, SM_HANDLE, ServerManager, service_name};
+    use ryujinx_horizon::sf::service::{ServiceContext, ServiceReply};
+    use ryujinx_kernel::memory::PAGE_SIZE;
+    use ryujinx_libhac::nso::Nso;
+
+    /// Echo service: command 1 returns its `u32` input + 100.
+    fn echo(ctx: &ServiceContext) -> ServiceReply {
+        if ctx.command_id == 1 {
+            let x = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap());
+            ServiceReply::ok((x + 100).to_le_bytes().to_vec())
+        } else {
+            ServiceReply::err(0xF601)
+        }
+    }
+
+    fn hipc_request(command_id: u32, args: &[u8]) -> Vec<u8> {
+        HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command_id, args),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    /// Build a minimal uncompressed NSO whose `.text` is `code_words`.
+    fn build_nso(code_words: &[u32]) -> Vec<u8> {
+        let mut text = Vec::new();
+        for w in code_words {
+            text.extend_from_slice(&w.to_le_bytes());
+        }
+        let header_size = 0x100usize;
+        let mut buf = vec![0u8; header_size];
+        buf[0..4].copy_from_slice(b"NSO0");
+        let put = |b: &mut [u8], o: usize, v: usize| {
+            b[o..o + 4].copy_from_slice(&u32::try_from(v).unwrap().to_le_bytes());
+        };
+        put(&mut buf, 0x10, header_size); // text file offset
+        put(&mut buf, 0x14, 0); // text mem offset
+        put(&mut buf, 0x18, text.len()); // text size
+        put(&mut buf, 0x20, header_size + text.len());
+        put(&mut buf, 0x24, 0x1000); // rodata mem offset
+        put(&mut buf, 0x28, 0);
+        put(&mut buf, 0x30, header_size + text.len());
+        put(&mut buf, 0x34, 0x2000); // data mem offset
+        put(&mut buf, 0x38, 0);
+        put(&mut buf, 0x3C, 0x1000); // bss
+        put(&mut buf, 0x60, text.len());
+        buf.extend_from_slice(&text);
+        buf
+    }
+
+    /// The loader seeds each thread's mutex tag in its TLS (`TLS+0x110`), as the
+    /// Switch kernel does. Without it the tag is 0, matches a free mutex's owner
+    /// field, and the first uncontended `__cxa_guard_acquire` mis-detects
+    /// recursive ownership and aborts (qlaunch's GPU pixel-format static init).
+    #[test]
+    fn main_thread_tls_carries_its_mutex_tag() {
+        const CODE: [u32; 1] = [0xD65F_03C0]; // RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        let handle = u32::try_from(exec.context().get_x(1) & 0xFFFF_FFFF).unwrap();
+        assert_ne!(handle, 0, "main thread handle (X1) is non-zero");
+        let tag = exec
+            .space()
+            .read_u32(exec.ipc_buffer() + super::TLS_THREAD_TAG_OFFSET);
+        assert_eq!(
+            tag, handle,
+            "TLS+0x110 holds the thread's mutex tag (= its handle)"
+        );
+    }
+
+    /// Full boot/exec chain: a loaded NSO's guest code executes on the JIT,
+    /// issues `svcSendSyncRequest` into a registered service via `sm`, gets the
+    /// reply in its IPC buffer, then `svcExitProcess`.
+    #[test]
+    fn loaded_guest_calls_service_and_exits() {
+        // x0 already holds the echo session handle (set below); the loader sets
+        // SP/LR. Code: SVC #0x21 (SendSyncRequest), SVC #0x07 (ExitProcess), RET.
+        const CODE: [u32; 3] = [0xD400_0421, 0xD400_00E1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let mut exec = SysmoduleExecutor::load(&image);
+
+        // Register the echo service and resolve its handle through sm.
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+        let get = hipc_request(1, &service_name("echo").to_le_bytes());
+        let sm_reply = server.process(SM_HANDLE, &get).expect("sm");
+        let echo_handle = HipcMessage::parse(&sm_reply).unwrap().move_handles[0];
+
+        // Marshal the request into the guest IPC buffer; X0 = session handle.
+        let request = hipc_request(1, &7u32.to_le_bytes());
+        let ipc = exec.ipc_buffer();
+        for (i, &b) in request.iter().enumerate() {
+            exec.space_mut().write_u8(ipc + i as u64, b);
+        }
+        exec.context().set_x(0, u64::from(echo_handle));
+
+        let (reason, space) = exec.run_threaded(server);
+        assert_eq!(
+            reason,
+            ExitReason::ProcessExited(0),
+            "guest svcExitProcess(0)"
+        );
+
+        // The service's reply is in the guest IPC buffer -- read it from the shared
+        // address space the run returns.
+        let space = space.lock().expect("space");
+        let mut reply = vec![0u8; 0x100];
+        for (i, byte) in reply.iter_mut().enumerate() {
+            *byte = space.read_u8(ipc + i as u64);
+        }
+        drop(space);
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_eq!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
+        let value = u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap());
+        assert_eq!(value, 107, "echo(7) = 107 via guest svcSendSyncRequest");
+    }
+
+    /// The **threaded** executor runs a returning guest to the sentinel and reports
+    /// [`ExitReason::Returned`] -- the host-thread dispatcher loop's clean exit.
+    #[test]
+    fn threaded_guest_that_returns_stops_cleanly() {
+        const CODE: [u32; 1] = [0xD65F_03C0]; // RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        assert_eq!(
+            exec.run_threaded(ServerManager::new()).0,
+            ExitReason::Returned
+        );
+    }
+
+    /// The **threaded** executor services a foundational SVC through the real kernel
+    /// (the same `handle_svc` path the cooperative executor uses, now under shared
+    /// locks on a host thread): `svcGetSystemTick` (-> 1) then
+    /// `svcExitProcess(that)`.
+    #[test]
+    fn threaded_foundational_svc_is_serviced_by_the_real_kernel() {
+        const CODE: [u32; 3] = [0xD400_03C1, 0xD400_00E1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        assert!(
+            matches!(exec.run_threaded(ServerManager::new()).0, ExitReason::ProcessExited(t) if t > 0),
+            "GetSystemTick returned a non-zero 19.2 MHz tick and ExitProcess forwarded it",
+        );
+    }
+
+    /// The **threaded** executor runs the two-thread program on real host threads:
+    /// the main thread creates + starts a worker, then busy-waits forever; the
+    /// worker -- running *concurrently* on its own host thread, not via cooperative
+    /// preemption -- calls `svcExitProcess(0x42)`, which stops the run. This is the
+    /// case the single-threaded cooperative executor can only handle via a
+    /// round-robin time-slice; here it is true host-thread concurrency.
+    #[test]
+    fn threaded_executor_runs_a_second_thread_concurrently() {
+        const CODE: [u32; 15] = [
+            0xD280_0681, // MOVZ X1, #0x34
+            0xF2A1_0001, // MOVK X1, #0x0800, LSL#16   ; entry = 0x0800_0034
+            0xD285_E003, // MOVZ X3, #0x2F00
+            0xF2A1_0003, // MOVK X3, #0x0800, LSL#16    ; stack = 0x0800_2F00
+            0xD280_0002, // MOVZ X2, #0                 ; argument
+            0xD280_0404, // MOVZ X4, #0x20              ; priority
+            0xD280_0005, // MOVZ X5, #0                 ; core 0
+            0xD400_0101, // SVC #0x08 (CreateThread) -> X1 = handle
+            0xAA01_03E0, // MOV X0, X1
+            0xD400_0121, // SVC #0x09 (StartThread)
+            0xD280_0609, // MOVZ X9, #0x30
+            0xF2A1_0009, // MOVK X9, #0x0800, LSL#16    ; X9 = 0x0800_0030
+            0xD61F_0120, // BR X9                       ; busy-wait
+            0xD280_0840, // MOVZ X0, #0x42              ; [worker] exit code
+            0xD400_00E1, // SVC #0x07 (ExitProcess(0x42))
+        ];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        assert_eq!(
+            exec.run_threaded(ServerManager::new()).0,
+            ExitReason::ProcessExited(0x42),
+            "the worker ran concurrently on its own host thread and exited the process",
+        );
+    }
+
+    /// The threaded executor honours a condition-variable wait *timeout*: a guest
+    /// that waits with a finite timeout and no signaller is woken by the
+    /// `KTimeManager` with a `TimedOut` result, which it passes to `svcExitProcess`
+    /// -- proving the brick-2 timeout mechanism wired into the real executor.
+    #[test]
+    fn threaded_condvar_wait_times_out() {
+        // SVC #0x1C (WaitProcessWideKeyAtomic) -> X0 = result; SVC #0x07
+        // (ExitProcess(X0)); RET.
+        const CODE: [u32; 3] = [0xD400_0381, 0xD400_00E1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+
+        // The mutex/condvar words live in the (mapped, read-write) TLS page, clear
+        // of the IPC buffer [tls, tls+0x100) and the mutex tag at tls+0x110.
+        let tls = exec.ipc_buffer();
+        exec.context().set_x(0, tls + 0x300); // mutex address
+        exec.context().set_x(1, tls + 0x308); // condvar address
+        exec.context().set_x(2, 0x2000_0001); // mutex tag
+        exec.context().set_x(3, 30_000_000); // 30 ms timeout, with no signaller
+
+        match exec.run_threaded(ServerManager::new()).0 {
+            ExitReason::ProcessExited(code) => assert_ne!(
+                code, 0,
+                "the wait timed out (TimedOut, not Success) and exited with that result",
+            ),
+            other => panic!("expected ProcessExited(TimedOut), got {other:?}"),
+        }
+    }
+
+    /// An SVC neither the executor nor the kernel models stops the run with
+    /// [`ExitReason::SvcError`] instead of being silently faked: the guest issues
+    /// SVC 0x41 (`AcceptSession`, a later-subsystem SVC the kernel reports
+    /// `NotImplemented`, and which the executor does not intercept -- unlike,
+    /// e.g., 0x1F `ConnectToNamedPort`, which reads a guest name pointer).
+    #[test]
+    fn unsupported_svc_stops_the_run_honestly() {
+        // SVC #0x41: 0xD400_0001 | (0x41 << 5) = 0xD400_0821
+        const CODE: [u32; 2] = [0xD400_0821, 0xD65F_03C0]; // SVC 0x41 ; RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        let server = ServerManager::new();
+
+        match exec.run_threaded(server).0 {
+            ExitReason::SvcError(svc, _) => assert_eq!(svc, 0x41, "the unmodelled SVC is reported"),
+            other => panic!("expected an SvcError exit, got {other:?}"),
+        }
+    }
+
+    /// A terminating `svcBreak` (the notification flag clear) stops the run with
+    /// [`ExitReason::Break`] carrying the reason -- a guest assertion/panic aborts
+    /// the process instead of executing past the break into a runaway spin.
+    #[test]
+    fn terminating_break_stops_the_run() {
+        // x0 = break reason (set below). SVC #0x26 (Break):
+        //   0xD400_0001 | (0x26 << 5) = 0xD400_04C1 ; then RET (terminates the block).
+        const CODE: [u32; 2] = [0xD400_04C1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        let server = ServerManager::new();
+
+        // Reason 0 (Panic), notification flag clear -> the break terminates.
+        exec.context().set_x(0, 0);
+        assert_eq!(exec.run_threaded(server).0, ExitReason::Break(0));
+    }
+
+    /// A notification-only `svcBreak` (the high flag set) does not terminate: it is
+    /// acknowledged and execution continues, as on hardware where it only signals a
+    /// debugger. Here the guest falls through to its `RET`.
+    #[test]
+    fn notification_break_continues() {
+        const CODE: [u32; 2] = [0xD400_04C1, 0xD65F_03C0]; // SVC 0x26 ; RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        let server = ServerManager::new();
+
+        // Notification flag set -> the break is a no-op and the guest returns.
+        exec.context().set_x(0, super::BREAK_NOTIFICATION_FLAG);
+        assert_eq!(exec.run_threaded(server).0, ExitReason::Returned);
+    }
+
+    /// A guest connects to the `sm` port itself via `svcConnectToNamedPort("sm:")`
+    /// -- the first thing a real process does -- and receives the sm port handle in
+    /// X1 (no host-side handle pre-seeding).
+    #[test]
+    fn guest_connects_to_the_sm_named_port() {
+        use ryujinx_horizon::sf::server::SM_HANDLE;
+        // SVC #0x1F (ConnectToNamedPort) ; MOV X0,X1 (the returned handle) ;
+        // SVC #0x07 (ExitProcess(X0)) ; RET -- so the resolved sm port handle becomes
+        // the exit code (the host-thread run cannot inspect the per-thread context
+        // afterwards, as that thread's context is gone).
+        const CODE: [u32; 4] = [0xD400_03E1, 0xAA01_03E0, 0xD400_00E1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let mut exec = SysmoduleExecutor::load(&image);
+        let server = ServerManager::new();
+
+        // Place the port name "sm:" in guest memory; X1 points at it.
+        let name_addr = exec.ipc_buffer();
+        for (i, &b) in b"sm:\0".iter().enumerate() {
+            exec.space_mut().write_u8(name_addr + i as u64, b);
+        }
+        exec.context().set_x(1, name_addr);
+
+        // The port resolves and X1 holds the sm port handle, which the guest moves to
+        // X0 and exits with.
+        assert_eq!(
+            exec.run_threaded(server).0,
+            ExitReason::ProcessExited(u64::from(SM_HANDLE)),
+            "the sm port handle is returned to the guest",
+        );
+    }
+
+    /// Connecting to a port that does not exist returns the kernel `NotFound`
+    /// result to the guest (not a fake handle).
+    #[test]
+    fn guest_connects_to_unknown_named_port_is_not_found() {
+        // SVC #0x1F (ConnectToNamedPort) ; SVC #0x07 (ExitProcess) ; RET
+        const CODE: [u32; 3] = [0xD400_03E1, 0xD400_00E1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let mut exec = SysmoduleExecutor::load(&image);
+        let server = ServerManager::new();
+
+        let name_addr = exec.ipc_buffer();
+        for (i, &b) in b"bad:\0".iter().enumerate() {
+            exec.space_mut().write_u8(name_addr + i as u64, b);
+        }
+        exec.context().set_x(1, name_addr);
+
+        // The failure result lands in X0, which ExitProcess reports as its code.
+        assert_eq!(
+            exec.run_threaded(server).0,
+            ExitReason::ProcessExited(u64::from(super::NAMED_PORT_NOT_FOUND))
+        );
+    }
+
+    /// `svcSetHeapSize` through the executor maps real pages: the kernel's process
+    /// page table is bound to the JIT's backing store, so the heap the guest is
+    /// granted is actually backed and readable in the address space the JIT uses.
+    #[test]
+    fn heap_size_svc_maps_real_pages_through_the_executor() {
+        // x1 = requested heap size (set below). SVC #0x01 (SetHeapSize):
+        //   0xD400_0001 | (0x01 << 5) = 0xD400_0021 ; then ExitProcess ; RET
+        //   (the RET terminates the block for translation).
+        const CODE: [u32; 3] = [0xD400_0021, 0xD400_00E1, 0xD65F_03C0];
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        let server = ServerManager::new();
+
+        // Request a one-page heap; X1 carries the size, X0 the (success) result on
+        // return, so ExitProcess reports code 0.
+        exec.context().set_x(1, PAGE_SIZE);
+        let (reason, space) = exec.run_threaded(server);
+        assert_eq!(reason, ExitReason::ProcessExited(0));
+
+        // The kernel mapped the page into the shared backing; the address space the
+        // run returns can read/write it (a write round-trips through the real page).
+        let mut space = space.lock().expect("space");
+        let heap_base = space.guest_base();
+        space.write_u64(heap_base, 0xFEED_FACE_C0DE_1234);
+        let roundtrip = space.read_u64(heap_base);
+        drop(space);
+        assert_eq!(roundtrip, 0xFEED_FACE_C0DE_1234);
+    }
+
+    /// `load` lays the program out as a real process: the image is mapped into the
+    /// code region (clear of the heap), the entry register state matches what the
+    /// Switch kernel hands a started process, and the code/stack/TLS pages are
+    /// actually backed and readable in the JIT's address space.
+    #[test]
+    fn load_sets_up_proper_process_address_space_and_entry_abi() {
+        use ryujinx_kernel::memory::PROGRAM_CODE_BASE;
+
+        const CODE: [u32; 1] = [0xD65F_03C0]; // RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+
+        // The image is mapped in the code region, not over the heap.
+        assert_eq!(
+            exec.image_base(),
+            PROGRAM_CODE_BASE,
+            "image loads at the code region"
+        );
+        assert_eq!(
+            exec.entry(),
+            PROGRAM_CODE_BASE,
+            "entry is the code-region base"
+        );
+        let layout = *exec.space().page_table().layout();
+        assert!(
+            exec.image_base() < layout.heap_region_start,
+            "code is below the heap region"
+        );
+
+        // The image bytes are backed and readable (the RET word round-trips).
+        assert_eq!(
+            exec.space().read_u32(exec.entry()),
+            CODE[0],
+            "code is mapped and readable"
+        );
+
+        // Entry ABI: X0 = 0 (no args), X1 = a real main-thread handle (nonzero),
+        // X18 = an odd pointer guard, SP is 16-byte aligned in the stack region,
+        // and TPIDRRO_EL0 points at the TLS page (== the IPC buffer base).
+        let ctx = exec.context();
+        assert_eq!(ctx.get_x(0), 0, "X0 = argsPtr (none)");
+        assert_ne!(ctx.get_x(1), 0, "X1 = main thread handle");
+        assert_eq!(ctx.get_x(18) & 1, 1, "X18 pointer guard is odd");
+        let sp = ctx.get_x(31);
+        assert_eq!(sp & 0xF, 0, "SP is 16-byte aligned");
+        assert!(
+            sp > layout.stack_region_start && sp <= layout.stack_region_end,
+            "SP is inside the stack region"
+        );
+        let tls = u64::from_ne_bytes(ctx.get_tpidr_ro_el0().to_ne_bytes());
+        assert_eq!(
+            tls,
+            exec.ipc_buffer(),
+            "TPIDRRO_EL0 = TLS = IPC buffer base"
+        );
+        assert!(
+            tls >= layout.tls_io_region_start && tls < layout.tls_io_region_end,
+            "TLS is inside the TLS/IO region"
+        );
+
+        // The stack and TLS pages are backed (writes round-trip through real pages).
+        let mut exec = exec;
+        exec.space_mut().write_u64(sp - 8, 0x1122_3344_5566_7788);
+        assert_eq!(
+            exec.space().read_u64(sp - 8),
+            0x1122_3344_5566_7788,
+            "stack is mapped"
+        );
+        assert_eq!(exec.space().read_u64(tls), 0, "TLS page starts zeroed");
+    }
+
+    /// The regions are mapped *through the kernel process's* page table, so
+    /// `svcQueryMemory` reports the real layout: querying the code/stack/TLS
+    /// addresses returns the right memory state rather than `Unmapped`.
+    #[test]
+    fn kernel_process_page_table_reflects_the_program_layout() {
+        use ryujinx_kernel::memory::MemoryState;
+
+        const CODE: [u32; 1] = [0xD65F_03C0]; // RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+
+        // The sysmodule is the first (and only) process the executor creates.
+        let process = exec.kernel().process(1).expect("kernel process exists");
+        let layout = *process.page_table.layout();
+        let state_at = |addr: u64| process.page_table.query_memory(addr).state.index();
+
+        // The image maps per NSO segment: .text (offset 0) is CodeStatic, while
+        // .data/.bss (mem offset 0x2000 in `build_nso`) is CodeMutable so the
+        // runtime can svcMapMemory-alias its own data pages.
+        assert_eq!(
+            state_at(layout.code_region_start),
+            MemoryState::CODE_STATIC.index(),
+            ".text"
+        );
+        assert_eq!(
+            state_at(layout.code_region_start + 0x2000),
+            MemoryState::CODE_MUTABLE.index(),
+            ".data/.bss",
+        );
+        assert_eq!(
+            state_at(layout.stack_region_start),
+            MemoryState::STACK.index(),
+            "stack region"
+        );
+        assert_eq!(
+            state_at(layout.tls_io_region_start),
+            MemoryState::THREAD_LOCAL.index(),
+            "TLS region"
+        );
+    }
+
+    #[test]
+    fn nso_segment_state_maps_data_as_code_mutable() {
+        use super::segment_state;
+        use crate::loader::SegmentKind;
+        use ryujinx_kernel::memory::MemoryState;
+
+        assert_eq!(segment_state(SegmentKind::Text), MemoryState::CODE_STATIC);
+        assert_eq!(segment_state(SegmentKind::Rodata), MemoryState::CODE_STATIC);
+        assert_eq!(segment_state(SegmentKind::Data), MemoryState::CODE_MUTABLE);
+    }
+
+    /// 32-bit (`AArch32`) process execution: verifies 32-bit address-space layout
+    /// (`Addr32Bit`), non-overlapping stack/TLS, ARM32 `SVC` ABI (`svcGetSystemTick`
+    /// -> `(R0, R1)`, `svcExitProcess(R0)`), and ARM32 `BX LR` returning cleanly to
+    /// the non-zero 32-bit `RETURN_SENTINEL_32`.
+    #[test]
+    fn aarch32_guest_executes_svc_and_returns_cleanly() {
+        // ARM32:
+        //   0x00: SVC #0x1E (GetSystemTick -> R0=tick_lo, R1=tick_hi)
+        //   0x04: ADD R0, R0, #0x40
+        //   0x08: SVC #0x07 (ExitProcess(R0))
+        //   0x0C: BX LR
+        const ARM32_SVC_CODE: [u32; 4] = [
+            0xEF00_001E, // SVC #0x1E
+            0xE280_0040, // ADD R0, R0, #0x40
+            0xEF00_0007, // SVC #0x07
+            0xE12F_FF1E, // BX LR
+        ];
+        const ARM32_RET_CODE: [u32; 1] = [0xE12F_FF1E]; // BX LR
+        let nso = Nso::read(&build_nso(&ARM32_SVC_CODE)).expect("nso");
+        let mut image = ProgramImage::from_nso(&nso, 0);
+        image.is_64bit = false;
+        image.address_space_type = 0; // Addr32Bit
+        image.title_id = 0x0100_1520_0002_2000;
+        let exec = SysmoduleExecutor::load(&image);
+        assert_eq!(
+            exec.image_base(),
+            0x0020_0000,
+            "32-bit code starts at 0x200000"
+        );
+        assert!(
+            exec.context().get_x(13) > exec.image_base(),
+            "R13 stack placed past image"
+        );
+        assert!(
+            matches!(exec.run_threaded(ServerManager::new()).0, ExitReason::ProcessExited(t) if t > 0x40),
+            "ARM32 GetSystemTick (>0) + 0x40 -> ExitProcess(>0x40)",
+        );
+
+        // ARM32 return-to-sentinel: BX LR stops cleanly with ExitReason::Returned.
+        let nso = Nso::read(&build_nso(&ARM32_RET_CODE)).expect("nso");
+        let mut image = ProgramImage::from_nso(&nso, 0);
+        image.is_64bit = false;
+        image.address_space_type = 0;
+        let exec = SysmoduleExecutor::load(&image);
+        assert_eq!(
+            exec.run_threaded(ServerManager::new()).0,
+            ExitReason::Returned,
+            "ARM32 BX LR reaches non-zero RETURN_SENTINEL_32 cleanly",
+        );
+    }
+
+    /// 32-bit Thumb entry (`entry | 1`) + `TFlag` + Thumb `SVC` + `BX LR`.
+    #[test]
+    fn thumb_guest_executes_svc_and_exits() {
+        // Thumb-16 packed into two 32-bit words:
+        //   0x00: MOVS R0, #0x2A   (0x202A)
+        //   0x02: SVC #0x07        (0xDF07)
+        //   0x04: BX LR            (0x4770)
+        //   0x06: NOP              (0xBF00)
+        const THUMB_CODE: [u32; 2] = [0xDF07_202A, 0xBF00_4770];
+        let nso = Nso::read(&build_nso(&THUMB_CODE)).expect("nso");
+        let mut image = ProgramImage::from_nso(&nso, 0);
+        image.is_64bit = false;
+        image.address_space_type = 0;
+        image.entry |= 1; // Thumb entry bit
+        let exec = SysmoduleExecutor::load(&image);
+        assert_eq!(
+            exec.run_threaded(ServerManager::new()).0,
+            ExitReason::ProcessExited(0x2A),
+            "Thumb entry executes MOVS + SVC ExitProcess(0x2A)",
+        );
+    }
+}

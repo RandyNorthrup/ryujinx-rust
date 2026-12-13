@@ -1,0 +1,103 @@
+# cargo-fuzz (libFuzzer) target crate for the LibHac parsers.
+#
+# REQUIRES the nightly toolchain and `cargo install cargo-fuzz`. It is detached
+# from the parent (stable) workspace via the empty `[workspace]` table at the
+# bottom, so it never affects the stable build or CI. The in-tree `proptest`
+# suite (`tests/fuzz_parsers.rs`) is the stable-CI fuzzer; these targets are for
+# deeper, coverage-guided, on-demand campaigns, e.g.:
+#
+#   cargo +nightly fuzz run kip
+#   cargo +nightly fuzz run nca -- -max_total_time=300
+
+[package]
+name = "ryujinx-libhac-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ryujinx-libhac = { path = ".." }
+
+[[bin]]
+name = "partition_fs"
+path = "fuzz_targets/partition_fs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nca"
+path = "fuzz_targets/nca.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ticket"
+path = "fuzz_targets/ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "romfs"
+path = "fuzz_targets/romfs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cnmt"
+path = "fuzz_targets/cnmt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nso"
+path = "fuzz_targets/nso.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "npdm"
+path = "fuzz_targets/npdm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nro"
+path = "fuzz_targets/nro.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kip"
+path = "fuzz_targets/kip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xci"
+path = "fuzz_targets/xci.rs"
+test = false
+doc = false
+bench = false
+
+# Detach from the parent stable workspace.
+[workspace]

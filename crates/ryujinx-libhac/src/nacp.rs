@@ -1,0 +1,327 @@
+//! The application control property (`control.nacp`).
+//!
+//! Every title's Control NCA carries a fixed `0x4000`-byte `control.nacp` in its
+//! `RomFS`, describing the application: its localized names/publishers, display
+//! version, startup-user policy, save-data sizes and assorted flags. The Horizon
+//! services surface these to the guest -- `am`'s `GetDisplayVersion`, `acc`'s
+//! `IsUserAccountSwitchLocked`, `ns`' control-data getters. Mirrors the fields of
+//! `LibHac`'s `ApplicationControlProperty`.
+
+/// The fixed on-disk size of a `control.nacp` blob.
+pub const NACP_SIZE: usize = 0x4000;
+
+/// Number of per-language title entries.
+const TITLE_COUNT: usize = 16;
+/// Size of one `ApplicationControlTitle` entry (name + publisher).
+const TITLE_SIZE: usize = 0x300;
+/// Size of the name field within a title entry.
+const TITLE_NAME_SIZE: usize = 0x200;
+/// Offset of `StartupUserAccount`.
+const OFF_STARTUP_USER_ACCOUNT: usize = 0x3025;
+/// Offset of `UserAccountSwitchLock`.
+const OFF_USER_ACCOUNT_SWITCH_LOCK: usize = 0x3026;
+/// Offset of the `DisplayVersion` string.
+const OFF_DISPLAY_VERSION: usize = 0x3060;
+/// Size of the `DisplayVersion` string field.
+const DISPLAY_VERSION_SIZE: usize = 0x10;
+/// Offset of `SaveDataOwnerId` (u64).
+const OFF_SAVE_DATA_OWNER_ID: usize = 0x3078;
+/// Offset of `UserAccountSaveDataSize` (s64, account-save data area).
+const OFF_USER_ACCOUNT_SAVE_DATA_SIZE: usize = 0x3080;
+/// Offset of `UserAccountSaveDataJournalSize` (s64).
+const OFF_USER_ACCOUNT_SAVE_DATA_JOURNAL_SIZE: usize = 0x3088;
+/// Offset of `DeviceSaveDataSize` (s64, device-save data area).
+const OFF_DEVICE_SAVE_DATA_SIZE: usize = 0x3090;
+/// Offset of `DeviceSaveDataJournalSize` (s64).
+const OFF_DEVICE_SAVE_DATA_JOURNAL_SIZE: usize = 0x3098;
+/// Offset of `BcatDeliveryCacheStorageSize` (s64).
+const OFF_BCAT_DELIVERY_CACHE_STORAGE_SIZE: usize = 0x30A0;
+/// Offset of `CacheStorageSize` (s64, cache-storage data area).
+const OFF_CACHE_STORAGE_SIZE: usize = 0x3108;
+/// Offset of `CacheStorageJournalSize` (s64).
+const OFF_CACHE_STORAGE_JOURNAL_SIZE: usize = 0x3110;
+/// Offset of `CacheStorageDataAndJournalSizeMax` (s64).
+const OFF_CACHE_STORAGE_DATA_AND_JOURNAL_SIZE_MAX: usize = 0x3118;
+/// Offset of `CacheStorageIndexMax` (u16).
+const OFF_CACHE_STORAGE_INDEX_MAX: usize = 0x3120;
+
+/// Read a little-endian `u64` field at `off` (0 when out of range).
+fn read_u64(data: &[u8], off: usize) -> u64 {
+    data.get(off..off + 8)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
+}
+
+/// Errors parsing a `control.nacp`.
+#[derive(Debug, thiserror::Error)]
+pub enum NacpError {
+    /// The blob is shorter than the fixed `0x4000`-byte NACP layout.
+    #[error("NACP too short: {len} bytes (need {NACP_SIZE})")]
+    TooShort {
+        /// The actual length received.
+        len: usize,
+    },
+}
+
+/// One per-language title: the application's display name and publisher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NacpTitle {
+    /// The application name (localized).
+    pub name: String,
+    /// The publisher name (localized).
+    pub publisher: String,
+}
+
+/// A parsed `control.nacp` (`ApplicationControlProperty`).
+#[derive(Debug, Clone)]
+pub struct Nacp {
+    /// The 16 per-language title entries (index = `nn::settings::Language`).
+    titles: Vec<NacpTitle>,
+    /// The `DisplayVersion` string (e.g. `"1.0.0"`).
+    display_version: String,
+    /// Whether the title locks user-account switching while running.
+    user_account_switch_lock: bool,
+    /// The `StartupUserAccount` policy (0 = none, 1 = required, 2 = required with
+    /// network-service account).
+    startup_user_account: u8,
+    /// `SaveDataOwnerId` (0 = the application's own program id).
+    save_data_owner_id: u64,
+    /// `UserAccountSaveDataSize` -- account-save data-area size (0 = none).
+    user_account_save_data_size: u64,
+    /// `UserAccountSaveDataJournalSize`.
+    user_account_save_data_journal_size: u64,
+    /// `DeviceSaveDataSize` -- device-save data-area size (0 = no device save).
+    device_save_data_size: u64,
+    /// `DeviceSaveDataJournalSize`.
+    device_save_data_journal_size: u64,
+    /// `BcatDeliveryCacheStorageSize` (0 = no bcat storage).
+    bcat_delivery_cache_storage_size: u64,
+    /// `CacheStorageSize` -- cache-storage data-area size (0 = no cache storage).
+    cache_storage_size: u64,
+    /// `CacheStorageJournalSize`.
+    cache_storage_journal_size: u64,
+    /// `CacheStorageDataAndJournalSizeMax`.
+    cache_storage_data_and_journal_size_max: u64,
+    /// `CacheStorageIndexMax`.
+    cache_storage_index_max: u16,
+}
+
+/// Read a null-terminated UTF-8 string from a fixed-size field.
+fn read_string(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+impl Nacp {
+    /// Parse a `control.nacp` blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NacpError::TooShort`] if `data` is smaller than [`NACP_SIZE`].
+    pub fn from_bytes(data: &[u8]) -> Result<Self, NacpError> {
+        if data.len() < NACP_SIZE {
+            return Err(NacpError::TooShort { len: data.len() });
+        }
+
+        let mut titles = Vec::with_capacity(TITLE_COUNT);
+        for i in 0..TITLE_COUNT {
+            let base = i * TITLE_SIZE;
+            let name = read_string(&data[base..base + TITLE_NAME_SIZE]);
+            let publisher = read_string(&data[base + TITLE_NAME_SIZE..base + TITLE_SIZE]);
+            titles.push(NacpTitle { name, publisher });
+        }
+
+        let display_version =
+            read_string(&data[OFF_DISPLAY_VERSION..OFF_DISPLAY_VERSION + DISPLAY_VERSION_SIZE]);
+
+        Ok(Self {
+            titles,
+            display_version,
+            user_account_switch_lock: data[OFF_USER_ACCOUNT_SWITCH_LOCK] != 0,
+            startup_user_account: data[OFF_STARTUP_USER_ACCOUNT],
+            save_data_owner_id: read_u64(data, OFF_SAVE_DATA_OWNER_ID),
+            user_account_save_data_size: read_u64(data, OFF_USER_ACCOUNT_SAVE_DATA_SIZE),
+            user_account_save_data_journal_size: read_u64(
+                data,
+                OFF_USER_ACCOUNT_SAVE_DATA_JOURNAL_SIZE,
+            ),
+            device_save_data_size: read_u64(data, OFF_DEVICE_SAVE_DATA_SIZE),
+            device_save_data_journal_size: read_u64(data, OFF_DEVICE_SAVE_DATA_JOURNAL_SIZE),
+            bcat_delivery_cache_storage_size: read_u64(data, OFF_BCAT_DELIVERY_CACHE_STORAGE_SIZE),
+            cache_storage_size: read_u64(data, OFF_CACHE_STORAGE_SIZE),
+            cache_storage_journal_size: read_u64(data, OFF_CACHE_STORAGE_JOURNAL_SIZE),
+            cache_storage_data_and_journal_size_max: read_u64(
+                data,
+                OFF_CACHE_STORAGE_DATA_AND_JOURNAL_SIZE_MAX,
+            ),
+            cache_storage_index_max: u16::from_le_bytes(
+                data.get(OFF_CACHE_STORAGE_INDEX_MAX..OFF_CACHE_STORAGE_INDEX_MAX + 2)
+                    .and_then(|b| b.try_into().ok())
+                    .unwrap_or([0; 2]),
+            ),
+        })
+    }
+
+    /// `SaveDataOwnerId` (0 = the application's own program id).
+    #[must_use]
+    pub const fn save_data_owner_id(&self) -> u64 {
+        self.save_data_owner_id
+    }
+
+    /// `UserAccountSaveDataSize` -- account-save data-area size (0 = none).
+    #[must_use]
+    pub const fn user_account_save_data_size(&self) -> u64 {
+        self.user_account_save_data_size
+    }
+
+    /// `UserAccountSaveDataJournalSize`.
+    #[must_use]
+    pub const fn user_account_save_data_journal_size(&self) -> u64 {
+        self.user_account_save_data_journal_size
+    }
+
+    /// `DeviceSaveDataSize` -- device-save data-area size (0 = no device save).
+    #[must_use]
+    pub const fn device_save_data_size(&self) -> u64 {
+        self.device_save_data_size
+    }
+
+    /// `DeviceSaveDataJournalSize`.
+    #[must_use]
+    pub const fn device_save_data_journal_size(&self) -> u64 {
+        self.device_save_data_journal_size
+    }
+
+    /// `BcatDeliveryCacheStorageSize` (0 = no bcat storage).
+    #[must_use]
+    pub const fn bcat_delivery_cache_storage_size(&self) -> u64 {
+        self.bcat_delivery_cache_storage_size
+    }
+
+    /// `CacheStorageSize` -- cache-storage data-area size (0 = no cache storage).
+    #[must_use]
+    pub const fn cache_storage_size(&self) -> u64 {
+        self.cache_storage_size
+    }
+
+    /// `CacheStorageJournalSize`.
+    #[must_use]
+    pub const fn cache_storage_journal_size(&self) -> u64 {
+        self.cache_storage_journal_size
+    }
+
+    /// `CacheStorageDataAndJournalSizeMax`.
+    #[must_use]
+    pub const fn cache_storage_data_and_journal_size_max(&self) -> u64 {
+        self.cache_storage_data_and_journal_size_max
+    }
+
+    /// `CacheStorageIndexMax`.
+    #[must_use]
+    pub const fn cache_storage_index_max(&self) -> u16 {
+        self.cache_storage_index_max
+    }
+
+    /// The `DisplayVersion` string (e.g. `"1.0.0"`); empty if unset.
+    #[must_use]
+    pub fn display_version(&self) -> &str {
+        &self.display_version
+    }
+
+    /// Whether the title locks user-account switching while it runs
+    /// (`UserAccountSwitchLock`).
+    #[must_use]
+    pub const fn user_account_switch_lock(&self) -> bool {
+        self.user_account_switch_lock
+    }
+
+    /// The `StartupUserAccount` policy byte.
+    #[must_use]
+    pub const fn startup_user_account(&self) -> u8 {
+        self.startup_user_account
+    }
+
+    /// The title entry for a given language index, if in range.
+    #[must_use]
+    pub fn title(&self, language: usize) -> Option<&NacpTitle> {
+        self.titles.get(language)
+    }
+
+    /// The first title entry with a non-empty name (the fallback display title
+    /// when the desired language has none).
+    #[must_use]
+    pub fn first_named_title(&self) -> Option<&NacpTitle> {
+        self.titles.iter().find(|t| !t.name.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DISPLAY_VERSION_SIZE, NACP_SIZE, Nacp, NacpError, OFF_DISPLAY_VERSION,
+        OFF_STARTUP_USER_ACCOUNT, OFF_USER_ACCOUNT_SWITCH_LOCK, TITLE_NAME_SIZE, TITLE_SIZE,
+    };
+
+    /// Write a null-padded string into `buf` at `off` (up to `max` bytes).
+    fn put_str(buf: &mut [u8], off: usize, s: &str, max: usize) {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(max - 1);
+        buf[off..off + n].copy_from_slice(&bytes[..n]);
+    }
+
+    fn synth_nacp() -> Vec<u8> {
+        let mut buf = vec![0u8; NACP_SIZE];
+        // Language 0 title (name + publisher).
+        put_str(&mut buf, 0, "Super Test Game", TITLE_NAME_SIZE);
+        put_str(
+            &mut buf,
+            TITLE_NAME_SIZE,
+            "Test Publisher",
+            TITLE_SIZE - TITLE_NAME_SIZE,
+        );
+        // Language 2 title (a different one, to prove indexing).
+        put_str(&mut buf, 2 * TITLE_SIZE, "テストゲーム", TITLE_NAME_SIZE);
+        buf[OFF_STARTUP_USER_ACCOUNT] = 1; // Required
+        buf[OFF_USER_ACCOUNT_SWITCH_LOCK] = 1; // Enabled
+        put_str(&mut buf, OFF_DISPLAY_VERSION, "1.2.3", DISPLAY_VERSION_SIZE);
+        buf
+    }
+
+    #[test]
+    fn parses_synthesized_nacp() {
+        let nacp = Nacp::from_bytes(&synth_nacp()).expect("parse");
+        assert_eq!(nacp.display_version(), "1.2.3");
+        assert!(nacp.user_account_switch_lock());
+        assert_eq!(nacp.startup_user_account(), 1);
+
+        let title0 = nacp.title(0).expect("title 0");
+        assert_eq!(title0.name, "Super Test Game");
+        assert_eq!(title0.publisher, "Test Publisher");
+        assert_eq!(nacp.title(2).expect("title 2").name, "テストゲーム");
+        // An unset language has empty strings; the first-named fallback finds
+        // language 0.
+        assert_eq!(nacp.title(1).expect("title 1").name, "");
+        assert_eq!(
+            nacp.first_named_title().expect("named").name,
+            "Super Test Game"
+        );
+        // Out-of-range language index.
+        assert!(nacp.title(16).is_none());
+    }
+
+    #[test]
+    fn unlocked_default_and_trailing_garbage_ignored() {
+        // A larger buffer (extra trailing bytes) still parses; switch-lock 0.
+        let mut buf = synth_nacp();
+        buf[OFF_USER_ACCOUNT_SWITCH_LOCK] = 0;
+        buf.extend_from_slice(&[0xAB; 0x10]);
+        let nacp = Nacp::from_bytes(&buf).expect("parse");
+        assert!(!nacp.user_account_switch_lock());
+    }
+
+    #[test]
+    fn rejects_short_blob() {
+        let err = Nacp::from_bytes(&[0u8; 0x100]).expect_err("too short");
+        assert!(matches!(err, NacpError::TooShort { len: 0x100 }));
+    }
+}

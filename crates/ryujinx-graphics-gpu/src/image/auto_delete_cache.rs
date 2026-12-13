@@ -1,0 +1,340 @@
+//! A texture cache that automatically evicts textures that have not been used
+//! for some time. Backed by a rotated, fixed-capacity list: when new textures
+//! are added, the least-recently-used ones at the front are removed.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Image.AutoDeleteCache` (the
+//! long-duration cache). The short-duration cache (`ShortTextureCacheEntry` and
+//! the `AddShortCache`/`ProcessShortCache` machinery) is a separate optimization
+//! layered on top and is ported alongside `TextureCache`.
+
+// The cache is consumed by `TextureCache`/`TextureManager`, which arrive later
+// in the M10.1 chain; until then its surface is unused outside tests.
+#![allow(dead_code)]
+
+use std::sync::Arc;
+
+use ryujinx_graphics_gal::Renderer;
+
+use crate::image::lru_list::LruList;
+use crate::image::texture::Texture;
+
+/// Minimum number of cached textures before memory-pressure eviction kicks in.
+const MIN_COUNT_FOR_DELETION: usize = 32;
+/// Hard cap on the number of cached textures.
+const MAX_CAPACITY: usize = 2048;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+/// Cache size floor.
+const MIN_TEXTURE_SIZE_CAPACITY: u64 = 512 * 1024 * 1024;
+/// Cache size used when host memory is small / unknown.
+const DEFAULT_TEXTURE_SIZE_CAPACITY: u64 = GIB;
+/// Cache size ceilings by host memory tier.
+const TEXTURE_SIZE_CAPACITY_6GIB: u64 = 4 * GIB;
+const TEXTURE_SIZE_CAPACITY_8GIB: u64 = 6 * GIB;
+const TEXTURE_SIZE_CAPACITY_12GIB: u64 = 12 * GIB;
+/// Fraction of host GPU memory the cache is allowed to use.
+const MEMORY_SCALE_FACTOR: f32 = 0.50;
+
+/// The automatic-deletion (long-duration) texture cache.
+pub struct AutoDeleteCache<R: Renderer> {
+    /// Cached textures, ordered least- to most-recently used (front = oldest).
+    textures: LruList<Arc<Texture<R>>>,
+    /// Sum of the sizes of all cached textures.
+    total_size: u64,
+    /// Soft cap on `total_size` above which eviction is triggered.
+    max_cache_memory_usage: u64,
+}
+
+impl<R: Renderer> Default for AutoDeleteCache<R> {
+    fn default() -> Self {
+        Self {
+            textures: LruList::new(),
+            total_size: 0,
+            max_cache_memory_usage: DEFAULT_TEXTURE_SIZE_CAPACITY,
+        }
+    }
+}
+
+impl<R: Renderer> AutoDeleteCache<R> {
+    /// Create an empty cache with the default size budget.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the cache's memory budget from the host GPU/CPU memory sizes. With a
+    /// small or unknown host, the default budget is kept. Mirrors C#
+    /// `AutoDeleteCache.Initialize`.
+    pub fn initialize(&mut self, maximum_gpu_memory: u64, cpu_memory_size: u64) {
+        let cpu_memory_gib = cpu_memory_size / GIB;
+
+        if cpu_memory_gib < 6 || maximum_gpu_memory == 0 {
+            self.max_cache_memory_usage = DEFAULT_TEXTURE_SIZE_CAPACITY;
+            return;
+        }
+
+        let max_capacity = match cpu_memory_gib {
+            6 => TEXTURE_SIZE_CAPACITY_6GIB,
+            8 => TEXTURE_SIZE_CAPACITY_8GIB,
+            _ => TEXTURE_SIZE_CAPACITY_12GIB,
+        };
+
+        let cache_memory = (maximum_gpu_memory as f32 * MEMORY_SCALE_FACTOR) as u64;
+        self.max_cache_memory_usage = cache_memory.clamp(MIN_TEXTURE_SIZE_CAPACITY, max_capacity);
+    }
+
+    /// Add `texture` to the cache unconditionally (even if already present --
+    /// callers that may re-add should use [`lift`](Self::lift)). Takes a cache
+    /// reference and evicts the least-used texture if over capacity, returning
+    /// the evicted texture if its reference count reached zero. Mirrors C#
+    /// `AutoDeleteCache.Add`.
+    pub fn add(&mut self, texture: &Arc<Texture<R>>) -> Option<Arc<Texture<R>>> {
+        self.total_size += texture.size();
+
+        texture.increment_reference_count();
+        let node = self.textures.push_back(Arc::clone(texture));
+        texture.set_cache_node(Some(node));
+
+        if self.textures.len() > MAX_CAPACITY
+            || (self.total_size > self.max_cache_memory_usage
+                && self.textures.len() >= MIN_COUNT_FOR_DELETION)
+        {
+            self.remove_least_used_texture()
+        } else {
+            None
+        }
+    }
+
+    /// Move `texture` to the most-recently-used position, or add it if not yet
+    /// cached. Lifting keeps a texture alive against eviction; returns any
+    /// evicted texture whose reference count reached zero. Mirrors C#
+    /// `AutoDeleteCache.Lift`.
+    pub fn lift(&mut self, texture: &Arc<Texture<R>>) -> Option<Arc<Texture<R>>> {
+        if let Some(node) = texture.cache_node() {
+            self.textures.move_to_back(node);
+
+            if self.total_size > self.max_cache_memory_usage
+                && self.textures.len() >= MIN_COUNT_FOR_DELETION
+            {
+                self.remove_least_used_texture()
+            } else {
+                None
+            }
+        } else {
+            self.add(texture)
+        }
+    }
+
+    /// Evict the least-recently-used texture from the cache, flushing GPU
+    /// modifications back to guest memory first. Returns `Some(oldest)` if its
+    /// reference count dropped to zero (so `TextureCache` can remove it from
+    /// the range index).
+    fn remove_least_used_texture(&mut self) -> Option<Arc<Texture<R>>> {
+        let oldest = self.textures.front().map(Arc::clone)?;
+
+        self.total_size -= oldest.size();
+
+        // Flush GPU-modified data back to guest memory before disposal.
+        oldest.flush_if_modified();
+
+        self.textures.pop_front();
+        oldest.set_cache_node(None);
+
+        if oldest.decrement_reference_count() {
+            Some(oldest)
+        } else {
+            None
+        }
+    }
+
+    /// Remove a specific `texture` from the cache, returning `true` if it was
+    /// present and removed. When `flush` is set, modified data is flushed back
+    /// first. Mirrors C# `AutoDeleteCache.Remove`.
+    pub fn remove(&mut self, texture: &Arc<Texture<R>>, flush: bool) -> bool {
+        let Some(node) = texture.cache_node() else {
+            return false;
+        };
+
+        if flush {
+            texture.flush_if_modified();
+        }
+
+        self.textures.unlink(node);
+        self.total_size -= texture.size();
+        texture.set_cache_node(None);
+
+        texture.decrement_reference_count()
+    }
+
+    /// Number of textures currently cached.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// Whether the cache is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.textures.is_empty()
+    }
+
+    /// Total size in bytes of all cached textures.
+    #[must_use]
+    pub const fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    /// The cache's current memory budget.
+    #[must_use]
+    pub const fn max_cache_memory_usage(&self) -> u64 {
+        self.max_cache_memory_usage
+    }
+
+    /// Iterate the cached textures, least- to most-recently used.
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Texture<R>>> {
+        self.textures.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AutoDeleteCache, DEFAULT_TEXTURE_SIZE_CAPACITY, MIN_TEXTURE_SIZE_CAPACITY};
+    use crate::gpu_context::tests::{MockRenderer, make_test_gpu_context};
+    use crate::image::texture::Texture;
+    use crate::image::texture_scale_mode::TextureScaleMode;
+    use crate::image::{FormatInfo, TextureInfo};
+    use crate::memory::physical_memory::tests::make_test_physical_memory;
+    use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target};
+    use ryujinx_graphics_texture::size_info::SizeInfo;
+    use ryujinx_memory::range::MultiRange;
+    use std::sync::Arc;
+
+    fn make_info() -> TextureInfo {
+        TextureInfo {
+            gpu_address: 0x1000,
+            width: 64,
+            height: 64,
+            depth_or_layers: 1,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 0,
+            is_linear: false,
+            gob_blocks_in_y: 1,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            target: Target::Texture2D,
+            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
+            depth_stencil_mode: DepthStencilMode::Depth,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        }
+    }
+
+    fn make_texture(size_bytes: i32) -> Arc<Texture<MockRenderer>> {
+        let ctx = Arc::new(make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        Texture::new(
+            ctx,
+            pm,
+            make_info(),
+            SizeInfo::new_linear(size_bytes),
+            MultiRange::single(0x1000, size_bytes as u64),
+            TextureScaleMode::Undesired,
+        )
+    }
+
+    #[test]
+    fn initialize_picks_budget_from_host_memory() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        assert_eq!(
+            cache.max_cache_memory_usage(),
+            DEFAULT_TEXTURE_SIZE_CAPACITY
+        );
+
+        // Small host memory keeps the default budget.
+        cache.initialize(8 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+        assert_eq!(
+            cache.max_cache_memory_usage(),
+            DEFAULT_TEXTURE_SIZE_CAPACITY
+        );
+
+        // Larger host memory scales the budget (clamped to the floor here, since
+        // 50% of a small GPU-memory figure is below the minimum).
+        cache.initialize(64 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+        assert_eq!(cache.max_cache_memory_usage(), MIN_TEXTURE_SIZE_CAPACITY);
+    }
+
+    #[test]
+    fn add_tracks_size_refcount_and_cache_node() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let tex = make_texture(0x1000);
+
+        cache.add(&tex);
+
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_size(), 0x1000);
+        assert_eq!(tex.reference_count(), 1, "cache holds a reference");
+        assert!(tex.cache_node().is_some(), "cache node assigned");
+    }
+
+    #[test]
+    fn remove_releases_reference_and_clears_node() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let tex = make_texture(0x2000);
+        cache.add(&tex);
+
+        // The texture itself plus the cache hold references.
+        tex.increment_reference_count();
+        assert_eq!(tex.reference_count(), 2);
+
+        let still_referenced = !cache.remove(&tex, false);
+        assert!(still_referenced, "our extra reference remains");
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_size(), 0);
+        assert!(tex.cache_node().is_none());
+        assert_eq!(tex.reference_count(), 1);
+
+        // Removing again is a no-op (not cached).
+        assert!(!cache.remove(&tex, false));
+    }
+
+    #[test]
+    fn lift_adds_when_absent_and_reorders_when_present() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let a = make_texture(0x1000);
+        let b = make_texture(0x1000);
+
+        // Lifting an uncached texture adds it.
+        cache.lift(&a);
+        cache.add(&b);
+        assert_eq!(cache.len(), 2);
+
+        // `a` is the oldest; lifting it makes `b` the oldest instead.
+        cache.lift(&a);
+        let oldest = cache.iter().next().expect("non-empty");
+        assert!(Arc::ptr_eq(oldest, &b), "b is now least-recently-used");
+    }
+
+    #[test]
+    fn evicts_least_used_under_memory_pressure() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        // 64 MiB textures; the default budget is 1 GiB (16 of them), and
+        // memory eviction only triggers past MIN_COUNT_FOR_DELETION (32).
+        let textures: Vec<_> = (0..40).map(|_| make_texture(64 * 1024 * 1024)).collect();
+        let first = Arc::clone(&textures[0]);
+
+        for tex in &textures {
+            cache.add(tex);
+        }
+
+        assert!(cache.len() < 40, "eviction occurred under memory pressure");
+        assert!(cache.len() >= 31, "eviction only past the minimum count");
+        assert!(
+            first.cache_node().is_none(),
+            "the oldest texture was evicted"
+        );
+    }
+}

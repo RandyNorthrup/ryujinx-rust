@@ -1,0 +1,965 @@
+//! GPU General Purpose FIFO command processor.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.GPFifo.GPFifoProcessor`.
+//!
+//! Parses GPU push buffer command streams, maintaining a DMA state machine
+//! that tracks incrementing/non-incrementing method writes and dispatches
+//! to engine subchannels via the `ProcessorContext` trait.
+
+use std::time::Duration;
+
+use ryujinx_graphics_gal::Capabilities;
+
+use crate::engine::gpfifo::gpfifo_class::{FifoRegisterAction, GPFifoClass, SyncpointbAction};
+use crate::engine::gpfifo::{CompressedMethod, SecOp};
+use crate::engine::mme::MacroStartResult;
+use crate::memory::MemoryManager;
+use crate::synchronization::{HostSyncFlags, SynchronizationManager};
+
+/// Macro slot count and bitmask.
+const MACROS_COUNT: usize = 0x80;
+/// Mask for macro index extraction.
+const MACRO_INDEX_MASK: i32 = (MACROS_COUNT as i32) - 1;
+
+/// Method offset for inline-to-memory data loading.
+const LOAD_INLINE_DATA_METHOD_OFFSET: i32 = 0x6d;
+/// Method offset for uniform buffer update data (3D class).
+const UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET: i32 = 0x8e4;
+
+/// External operations needed by the FIFO command processor.
+///
+/// All methods take `&self` -- use interior mutability where needed.
+/// Implemented by the caller that holds engine classes and GPU context.
+pub trait ProcessorContext {
+    // ---- Memory ----
+
+    /// Access the channel's GPU memory manager.
+    fn memory_manager(&self) -> &MemoryManager;
+
+    // ---- GPU context operations ----
+
+    /// Get the current GPU timestamp (Maxwell ticks).
+    fn get_timestamp(&self) -> u64;
+    /// Get renderer capabilities.
+    fn capabilities(&self) -> Capabilities;
+    /// Whether macro HLE is enabled.
+    fn enable_macro_hle(&self) -> bool;
+    /// Access synchronization manager.
+    fn synchronization(&self) -> &SynchronizationManager;
+    /// Create a host sync if needed.
+    fn create_host_sync_if_needed(&self, flags: HostSyncFlags);
+    /// Advance the context sequence number.
+    fn advance_sequence(&self);
+    /// Issue a pipeline barrier.
+    fn pipeline_barrier(&self);
+    /// Issue a pipeline command buffer barrier.
+    fn pipeline_command_buffer_barrier(&self);
+    /// Notify that modified textures should be refreshed.
+    fn refresh_modified_textures(&self);
+    /// Set flush skip count on the FIFO device.
+    fn set_flush_skips(&self, count: i32);
+
+    // ---- Engine dispatch ----
+
+    /// Write to an engine subchannel register. `fifo_class` is the channel's
+    /// GPFIFO class, threaded through so 3D-engine draw callbacks can create
+    /// pending `WaitForIdle` syncs (C# `ThreedClass.UpdateState` ->
+    /// `_fifoClass.CreatePendingSyncs`), exactly like `execute_macro`.
+    fn write_subchannel(
+        &self,
+        subchannel: i32,
+        byte_offset: i32,
+        argument: i32,
+        fifo_class: &mut GPFifoClass,
+    );
+    /// Bulk load inline data to a subchannel engine.
+    fn load_inline_data(&self, subchannel: i32, data: &[i32]);
+    /// Fast constant buffer update on subchannel 0 (3D class).
+    fn constant_buffer_update(&self, data: &[i32]);
+    /// Flush dirty UBOs on the 3D class.
+    fn flush_ubo_dirty(&self);
+    /// Perform deferred draws on the 3D class.
+    fn perform_deferred_draws(&self);
+    /// Set shadow RAM control mode.
+    fn set_shadow_ram_control(&self, control: i32);
+    /// Force all engine state dirty (channel switch).
+    fn force_all_dirty(&self);
+    /// Execute a macro on the engine associated with the given subchannel.
+    fn execute_macro(&self, subchannel: i32, macro_index: usize, fifo_class: &mut GPFifoClass);
+}
+
+/// Internal DMA state machine for tracking method dispatches.
+#[derive(Debug, Default)]
+struct DmaState {
+    /// Current method offset.
+    method: i32,
+    /// Current subchannel.
+    sub_channel: i32,
+    /// Remaining method words to process.
+    method_count: i32,
+    /// Whether method address is non-incrementing.
+    non_incrementing: bool,
+    /// Whether to increment once then become non-incrementing.
+    increment_once: bool,
+}
+
+/// GPU FIFO command processor.
+///
+/// Parses push buffer command streams and dispatches register writes
+/// to the appropriate engine subchannels.
+pub struct GPFifoProcessor {
+    /// FIFO class handler (registers + macros).
+    fifo_class: GPFifoClass,
+    /// DMA state machine.
+    dma_state: DmaState,
+}
+
+impl GPFifoProcessor {
+    /// Creates a new FIFO command processor.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            fifo_class: GPFifoClass::new(),
+            dma_state: DmaState::default(),
+        }
+    }
+
+    /// Returns a shared reference to the FIFO class.
+    #[must_use]
+    pub const fn fifo_class(&self) -> &GPFifoClass {
+        &self.fifo_class
+    }
+
+    /// Returns a mutable reference to the FIFO class.
+    pub const fn fifo_class_mut(&mut self) -> &mut GPFifoClass {
+        &mut self.fifo_class
+    }
+
+    /// Creates any pending syncs from `WaitForIdle` commands.
+    pub fn create_pending_syncs(&mut self, ctx: &dyn ProcessorContext) {
+        if self.fifo_class.create_pending_syncs() {
+            ctx.create_host_sync_if_needed(HostSyncFlags::NONE);
+        }
+    }
+
+    /// Forces all engine state dirty (called on channel switch).
+    pub fn force_all_dirty(&self, ctx: &dyn ProcessorContext) {
+        ctx.force_all_dirty();
+    }
+
+    /// Processes a command buffer.
+    pub fn process(
+        &mut self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        ctx: &dyn ProcessorContext,
+    ) {
+        let mut index = 0;
+        while index < command_buffer.len() {
+            let command = command_buffer[index];
+            // Wrapping: C# computes `baseGpuVa + index * 4` unchecked, and host
+            // command buffers use the `u64::MAX` sentinel base (never a real
+            // address), which would overflow a checked add in debug builds.
+            let gpu_va = base_gpu_va.wrapping_add((index as u64) * 4);
+
+            if self.dma_state.method_count != 0 {
+                if self.try_fast_i2m_buffer_update(command_buffer, &mut index, ctx) {
+                    index += 1;
+                    continue;
+                }
+
+                let is_last = self.dma_state.method_count <= 1;
+                self.send(
+                    gpu_va,
+                    self.dma_state.method,
+                    command,
+                    self.dma_state.sub_channel,
+                    is_last,
+                    ctx,
+                );
+
+                if !self.dma_state.non_incrementing {
+                    self.dma_state.method += 1;
+                }
+
+                if self.dma_state.increment_once {
+                    self.dma_state.non_incrementing = true;
+                }
+
+                self.dma_state.method_count -= 1;
+            } else {
+                let meth = CompressedMethod {
+                    method: command as u32,
+                };
+
+                if self.try_fast_uniform_buffer_update(&meth, command_buffer, index, ctx) {
+                    index += meth.method_count() as usize;
+                    index += 1;
+                    continue;
+                }
+
+                match meth.sec_op() {
+                    SecOp::IncMethod | SecOp::NonIncMethod | SecOp::OneInc => {
+                        self.dma_state.method = meth.method_address();
+                        self.dma_state.sub_channel = meth.method_subchannel();
+                        self.dma_state.method_count = meth.method_count();
+                        self.dma_state.increment_once = meth.sec_op() == SecOp::OneInc;
+                        self.dma_state.non_incrementing = meth.sec_op() == SecOp::NonIncMethod;
+                    }
+                    SecOp::ImmdDataMethod => {
+                        self.send(
+                            gpu_va,
+                            meth.method_address(),
+                            meth.immd_data(),
+                            meth.method_subchannel(),
+                            true,
+                            ctx,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            index += 1;
+        }
+
+        ctx.flush_ubo_dirty();
+    }
+
+    /// Tries to perform a fast Inline-to-Memory data update.
+    ///
+    /// If the current method is `LoadInlineData` and non-incrementing on
+    /// subchannel 0-2, bulk-copies the remaining method data at once.
+    #[inline]
+    fn try_fast_i2m_buffer_update(
+        &mut self,
+        command_buffer: &[i32],
+        index: &mut usize,
+        ctx: &dyn ProcessorContext,
+    ) -> bool {
+        if self.dma_state.method == LOAD_INLINE_DATA_METHOD_OFFSET
+            && self.dma_state.non_incrementing
+            && self.dma_state.sub_channel <= 2
+        {
+            let available_count = (command_buffer.len() - *index) as i32;
+            let consume_count = self.dma_state.method_count.min(available_count) as usize;
+            let data = &command_buffer[*index..*index + consume_count];
+
+            ctx.load_inline_data(self.dma_state.sub_channel, data);
+
+            *index += consume_count - 1;
+            self.dma_state.method_count -= consume_count as i32;
+
+            return true;
+        }
+
+        false
+    }
+
+    /// Tries to perform a fast constant buffer data update.
+    ///
+    /// If the compressed method targets `UniformBufferUpdateData` with
+    /// `NonIncMethod`, copies all data words at once.
+    #[inline]
+    fn try_fast_uniform_buffer_update(
+        &self,
+        meth: &CompressedMethod,
+        command_buffer: &[i32],
+        offset: usize,
+        ctx: &dyn ProcessorContext,
+    ) -> bool {
+        let available_count = (command_buffer.len() - offset) as i32;
+
+        if meth.method_address() == UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET
+            && meth.method_count() < available_count
+            && meth.sec_op() == SecOp::NonIncMethod
+        {
+            let count = meth.method_count() as usize;
+            let data = &command_buffer[offset + 1..offset + 1 + count];
+            ctx.constant_buffer_update(data);
+            return true;
+        }
+
+        false
+    }
+
+    /// Dispatches a single method write to the appropriate handler.
+    fn send(
+        &mut self,
+        gpu_va: u64,
+        offset: i32,
+        argument: i32,
+        sub_channel: i32,
+        is_last_call: bool,
+        ctx: &dyn ProcessorContext,
+    ) {
+        if offset < 0x60 {
+            // FIFO class registers.
+            let action = self.fifo_class.write(
+                offset * 4,
+                argument,
+                Some(ctx.memory_manager()),
+                ctx.get_timestamp(),
+            );
+            self.handle_fifo_action(action, ctx);
+        } else if offset < 0xe00 {
+            // Engine subchannel register write.
+            ctx.write_subchannel(sub_channel, offset * 4, argument, &mut self.fifo_class);
+        } else {
+            // Macro execution.
+            let macro_index = ((offset >> 1) & MACRO_INDEX_MASK) as usize;
+
+            if (offset & 1) != 0 {
+                self.fifo_class
+                    .mme_push_argument(macro_index, gpu_va, argument);
+            } else {
+                let result = self.fifo_class.mme_start(
+                    macro_index,
+                    &ctx.capabilities(),
+                    ctx.enable_macro_hle(),
+                    argument,
+                );
+                if let MacroStartResult::SkipFlush(count) = result {
+                    ctx.set_flush_skips(count);
+                }
+            }
+
+            if is_last_call {
+                ctx.execute_macro(sub_channel, macro_index, &mut self.fifo_class);
+                ctx.perform_deferred_draws();
+            }
+        }
+    }
+
+    /// Handles the action returned by a FIFO class register write.
+    fn handle_fifo_action(&mut self, action: FifoRegisterAction, ctx: &dyn ProcessorContext) {
+        match action {
+            FifoRegisterAction::Syncpointb(sp) => {
+                match sp {
+                    SyncpointbAction::Wait { id, threshold } => {
+                        ctx.synchronization()
+                            .wait_on_syncpoint(id, threshold, Duration::MAX);
+                    }
+                    SyncpointbAction::Increment { id } => {
+                        ctx.refresh_modified_textures();
+                        ctx.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
+                        ctx.synchronization().increment_syncpoint(id);
+                    }
+                    SyncpointbAction::None => {}
+                }
+                ctx.advance_sequence();
+            }
+            FifoRegisterAction::WaitForIdle => {
+                ctx.perform_deferred_draws();
+                ctx.pipeline_barrier();
+            }
+            FifoRegisterAction::SetReference => {
+                ctx.pipeline_command_buffer_barrier();
+                ctx.create_host_sync_if_needed(HostSyncFlags::STRICT);
+            }
+            FifoRegisterAction::SetMmeShadowRamControl(control) => {
+                ctx.set_shadow_ram_control(control);
+            }
+            FifoRegisterAction::Semaphored | FifoRegisterAction::None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::PteKind;
+    use crate::memory::memory_manager::PhysicalMemoryOps;
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+    // ------------------------------------------------------------------
+    // Recording mock context
+    // ------------------------------------------------------------------
+
+    /// Recorded engine write.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct EngineWrite {
+        subchannel: i32,
+        byte_offset: i32,
+        argument: i32,
+    }
+
+    /// Recorded inline data load.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct InlineDataLoad {
+        subchannel: i32,
+        data: Vec<i32>,
+    }
+
+    /// Physical memory mock with backing storage.
+    struct TestPhysicalMem {
+        data: Mutex<Vec<u8>>,
+    }
+
+    impl TestPhysicalMem {
+        fn new(size: usize) -> Self {
+            Self {
+                data: Mutex::new(vec![0u8; size]),
+            }
+        }
+    }
+
+    impl PhysicalMemoryOps for TestPhysicalMem {
+        fn read(&self, pa: u64, data: &mut [u8]) {
+            let mem = self.data.lock();
+            let s = pa as usize;
+            let e = s + data.len();
+            if e <= mem.len() {
+                data.copy_from_slice(&mem[s..e]);
+            } else {
+                data.fill(0);
+            }
+        }
+        fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+            self.read(pa, data);
+        }
+        fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+            let mut buf = vec![0u8; size];
+            self.read(pa, &mut buf);
+            buf
+        }
+        fn write(&self, pa: u64, data: &[u8]) {
+            let mut mem = self.data.lock();
+            let s = pa as usize;
+            let e = s + data.len();
+            if e <= mem.len() {
+                mem[s..e].copy_from_slice(data);
+            }
+        }
+        fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+            self.write(pa, data);
+        }
+        fn write_untracked(&self, pa: u64, data: &[u8]) {
+            self.write(pa, data);
+        }
+        fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+            self.write(pa, data);
+            true
+        }
+        fn is_mapped(&self, _pa: u64) -> bool {
+            true
+        }
+    }
+
+    /// Recording mock for `ProcessorContext`.
+    struct MockContext {
+        mm: MemoryManager,
+        sync: SynchronizationManager,
+        engine_writes: Mutex<Vec<EngineWrite>>,
+        inline_loads: Mutex<Vec<InlineDataLoad>>,
+        ubo_updates: Mutex<Vec<Vec<i32>>>,
+        flush_ubo_count: AtomicU32,
+        deferred_draws_count: AtomicU32,
+        shadow_ram_control: AtomicI32,
+        flush_skips: AtomicI32,
+        macro_calls: Mutex<Vec<(i32, usize)>>,
+        advance_count: AtomicU32,
+        barrier_count: AtomicU32,
+        cmd_barrier_count: AtomicU32,
+        host_sync_count: AtomicU32,
+        refresh_tex_count: AtomicU32,
+    }
+
+    impl MockContext {
+        fn new() -> Self {
+            let phys = Box::new(TestPhysicalMem::new(0x10000));
+            let mm = MemoryManager::new(phys);
+            mm.map(0, 0x1000, 0x10000, PteKind::Pitch);
+            Self {
+                mm,
+                sync: SynchronizationManager::new(),
+                engine_writes: Mutex::new(Vec::new()),
+                inline_loads: Mutex::new(Vec::new()),
+                ubo_updates: Mutex::new(Vec::new()),
+                flush_ubo_count: AtomicU32::new(0),
+                deferred_draws_count: AtomicU32::new(0),
+                shadow_ram_control: AtomicI32::new(0),
+                flush_skips: AtomicI32::new(0),
+                macro_calls: Mutex::new(Vec::new()),
+                advance_count: AtomicU32::new(0),
+                barrier_count: AtomicU32::new(0),
+                cmd_barrier_count: AtomicU32::new(0),
+                host_sync_count: AtomicU32::new(0),
+                refresh_tex_count: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl ProcessorContext for MockContext {
+        fn memory_manager(&self) -> &MemoryManager {
+            &self.mm
+        }
+        fn get_timestamp(&self) -> u64 {
+            0
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn enable_macro_hle(&self) -> bool {
+            false
+        }
+        fn synchronization(&self) -> &SynchronizationManager {
+            &self.sync
+        }
+        fn create_host_sync_if_needed(&self, _flags: HostSyncFlags) {
+            self.host_sync_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn advance_sequence(&self) {
+            self.advance_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn pipeline_barrier(&self) {
+            self.barrier_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn pipeline_command_buffer_barrier(&self) {
+            self.cmd_barrier_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn refresh_modified_textures(&self) {
+            self.refresh_tex_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn set_flush_skips(&self, count: i32) {
+            self.flush_skips.store(count, Ordering::SeqCst);
+        }
+        fn write_subchannel(
+            &self,
+            subchannel: i32,
+            byte_offset: i32,
+            argument: i32,
+            _fifo_class: &mut GPFifoClass,
+        ) {
+            self.engine_writes.lock().push(EngineWrite {
+                subchannel,
+                byte_offset,
+                argument,
+            });
+        }
+        fn load_inline_data(&self, subchannel: i32, data: &[i32]) {
+            self.inline_loads.lock().push(InlineDataLoad {
+                subchannel,
+                data: data.to_vec(),
+            });
+        }
+        fn constant_buffer_update(&self, data: &[i32]) {
+            self.ubo_updates.lock().push(data.to_vec());
+        }
+        fn flush_ubo_dirty(&self) {
+            self.flush_ubo_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn perform_deferred_draws(&self) {
+            self.deferred_draws_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn set_shadow_ram_control(&self, control: i32) {
+            self.shadow_ram_control.store(control, Ordering::SeqCst);
+        }
+        fn force_all_dirty(&self) {}
+        fn execute_macro(
+            &self,
+            subchannel: i32,
+            macro_index: usize,
+            _fifo_class: &mut GPFifoClass,
+        ) {
+            self.macro_calls.lock().push((subchannel, macro_index));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Helper to build compressed method words
+    // ------------------------------------------------------------------
+
+    /// Build an `IncMethod` compressed word.
+    fn inc_method(subchannel: i32, method_addr: i32, count: i32) -> i32 {
+        let sec_op = SecOp::IncMethod as u32;
+        let word = (method_addr as u32 & 0xFFF)
+            | ((subchannel as u32 & 0x7) << 13)
+            | ((count as u32 & 0x1FFF) << 16)
+            | (sec_op << 29);
+        word as i32
+    }
+
+    /// Build a `NonIncMethod` compressed word.
+    fn non_inc_method(subchannel: i32, method_addr: i32, count: i32) -> i32 {
+        let sec_op = SecOp::NonIncMethod as u32;
+        let word = (method_addr as u32 & 0xFFF)
+            | ((subchannel as u32 & 0x7) << 13)
+            | ((count as u32 & 0x1FFF) << 16)
+            | (sec_op << 29);
+        word as i32
+    }
+
+    /// Build a `OneInc` compressed word.
+    fn one_inc_method(subchannel: i32, method_addr: i32, count: i32) -> i32 {
+        let sec_op = SecOp::OneInc as u32;
+        let word = (method_addr as u32 & 0xFFF)
+            | ((subchannel as u32 & 0x7) << 13)
+            | ((count as u32 & 0x1FFF) << 16)
+            | (sec_op << 29);
+        word as i32
+    }
+
+    /// Build an `ImmdDataMethod` compressed word.
+    fn immd_data_method(subchannel: i32, method_addr: i32, immd: i32) -> i32 {
+        let sec_op = SecOp::ImmdDataMethod as u32;
+        let word = (method_addr as u32 & 0xFFF)
+            | ((subchannel as u32 & 0x7) << 13)
+            | ((immd as u32 & 0x1FFF) << 16)
+            | (sec_op << 29);
+        word as i32
+    }
+
+    // ------------------------------------------------------------------
+    // Tests
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn empty_command_buffer_flushes_ubo() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+        proc.process(0, &[], &ctx);
+        assert_eq!(ctx.flush_ubo_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn inc_method_dispatches_to_subchannel() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // IncMethod: subchannel=0, method=0x100, count=2, followed by 2 data words
+        let commands = vec![
+            inc_method(0, 0x100, 2),
+            0xAABB, // data for method 0x100
+            0xCCDD, // data for method 0x101
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(
+            writes[0],
+            EngineWrite {
+                subchannel: 0,
+                byte_offset: 0x100 * 4,
+                argument: 0xAABB
+            }
+        );
+        assert_eq!(
+            writes[1],
+            EngineWrite {
+                subchannel: 0,
+                byte_offset: 0x101 * 4,
+                argument: 0xCCDD
+            }
+        );
+    }
+
+    #[test]
+    fn non_inc_method_keeps_same_offset() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // NonIncMethod: subchannel=1, method=0x200, count=3
+        let commands = vec![non_inc_method(1, 0x200, 3), 10, 20, 30];
+
+        proc.process(0, &commands, &ctx);
+
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 3);
+        // All writes go to the same offset
+        for (i, w) in writes.iter().enumerate() {
+            assert_eq!(w.subchannel, 1);
+            assert_eq!(w.byte_offset, 0x200 * 4);
+            assert_eq!(w.argument, (i as i32 + 1) * 10);
+        }
+    }
+
+    #[test]
+    fn one_inc_increments_once_then_stays() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // OneInc: subchannel=0, method=0x300, count=3
+        let commands = vec![one_inc_method(0, 0x300, 3), 1, 2, 3];
+
+        proc.process(0, &commands, &ctx);
+
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 3);
+        // First: 0x300, second: 0x301, third: 0x301 (non-incrementing)
+        assert_eq!(writes[0].byte_offset, 0x300 * 4);
+        assert_eq!(writes[1].byte_offset, 0x301 * 4);
+        assert_eq!(writes[2].byte_offset, 0x301 * 4);
+    }
+
+    #[test]
+    fn immd_data_method_dispatches_inline() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // ImmdDataMethod: subchannel=2, method=0x80, immd=42
+        let commands = vec![immd_data_method(2, 0x80, 42)];
+
+        proc.process(0, &commands, &ctx);
+
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0],
+            EngineWrite {
+                subchannel: 2,
+                byte_offset: 0x80 * 4,
+                argument: 42
+            }
+        );
+    }
+
+    #[test]
+    fn fifo_class_register_write() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // IncMethod to offset 0x44 (< 0x60, FIFO class), count=1
+        let commands = vec![inc_method(0, 0x44, 1), 0x1234];
+
+        proc.process(0, &commands, &ctx);
+
+        // Should be written to FIFO class, not engine
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 0);
+
+        // Read back from FIFO class state
+        let val = proc.fifo_class().read(0x44 * 4);
+        assert_eq!(val, 0x1234);
+    }
+
+    #[test]
+    fn fast_i2m_buffer_update() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // NonIncMethod: subchannel=0, method=LoadInlineData (0x6D), count=4
+        let commands = vec![
+            non_inc_method(0, LOAD_INLINE_DATA_METHOD_OFFSET, 4),
+            100,
+            200,
+            300,
+            400,
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        // Should go through fast I2M path, not individual writes
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 0);
+
+        let loads = ctx.inline_loads.lock();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].subchannel, 0);
+        assert_eq!(loads[0].data, vec![100, 200, 300, 400]);
+    }
+
+    #[test]
+    fn fast_i2m_subchannel_2() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // NonIncMethod: subchannel=2, method=LoadInlineData, count=2
+        let commands = vec![non_inc_method(2, LOAD_INLINE_DATA_METHOD_OFFSET, 2), 55, 66];
+
+        proc.process(0, &commands, &ctx);
+
+        let loads = ctx.inline_loads.lock();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].subchannel, 2);
+        assert_eq!(loads[0].data, vec![55, 66]);
+    }
+
+    #[test]
+    fn no_fast_i2m_for_subchannel_3() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // NonIncMethod: subchannel=3, method=LoadInlineData, count=1
+        // Subchannel 3 is NOT eligible for fast I2M path
+        let commands = vec![non_inc_method(3, LOAD_INLINE_DATA_METHOD_OFFSET, 1), 77];
+
+        proc.process(0, &commands, &ctx);
+
+        // Should go through normal write path
+        let loads = ctx.inline_loads.lock();
+        assert_eq!(loads.len(), 0);
+
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn fast_uniform_buffer_update() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // NonIncMethod: subchannel doesn't matter for UBO, method=0x8E4, count=3
+        let commands = vec![
+            non_inc_method(0, UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET, 3),
+            0xA,
+            0xB,
+            0xC,
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        let updates = ctx.ubo_updates.lock();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0], vec![0xA, 0xB, 0xC]);
+
+        // Should NOT go through normal write path
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 0);
+    }
+
+    #[test]
+    fn multiple_commands_in_sequence() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        let commands = vec![
+            // First: IncMethod sub=0, method=0x100, count=1
+            inc_method(0, 0x100, 1),
+            42,
+            // Second: ImmdDataMethod sub=1, method=0x200, immd=99
+            immd_data_method(1, 0x200, 99),
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].subchannel, 0);
+        assert_eq!(writes[0].byte_offset, 0x100 * 4);
+        assert_eq!(writes[0].argument, 42);
+        assert_eq!(writes[1].subchannel, 1);
+        assert_eq!(writes[1].byte_offset, 0x200 * 4);
+        assert_eq!(writes[1].argument, 99);
+    }
+
+    #[test]
+    fn wait_for_idle_triggers_barrier() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // Write to FIFO WaitForIdle register: offset 0x44 = wait_for_idle/4
+        // WaitForIdle byte offset is 0x110, so method offset = 0x110/4 = 0x44
+        let commands = vec![
+            inc_method(0, 0x110 / 4, 1),
+            0, // argument
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        assert!(ctx.deferred_draws_count.load(Ordering::SeqCst) >= 1);
+        assert!(ctx.barrier_count.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn set_reference_triggers_cmd_barrier() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // SetReference byte offset = 0x50, method offset = 0x50/4 = 0x14
+        let commands = vec![inc_method(0, 0x50 / 4, 1), 0];
+
+        proc.process(0, &commands, &ctx);
+
+        assert!(ctx.cmd_barrier_count.load(Ordering::SeqCst) >= 1);
+        assert!(ctx.host_sync_count.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn macro_execution_on_last_call() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // Macro at offset >= 0xE00. Macro index = (offset >> 1) & 0x7F.
+        // offset = 0xE00 => macro_index = (0xE00 >> 1) & 0x7F = 0x700 & 0x7F = 0
+        // Even offset => MmeStart, odd offset => MmePushArgument
+
+        // ImmdDataMethod to offset 0xE00 (even = MmeStart), subchannel=0
+        // This is isLastCall=true since ImmdData is always last.
+        let commands = vec![immd_data_method(0, 0xE00, 123)];
+
+        proc.process(0, &commands, &ctx);
+
+        let macros = ctx.macro_calls.lock();
+        assert_eq!(macros.len(), 1);
+        assert_eq!(macros[0], (0, 0)); // subchannel=0, macro_index=0
+    }
+
+    #[test]
+    fn macro_push_then_execute() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // IncMethod: subchannel=0, method=0xE00 (MmeStart macro 0), count=2
+        // First word = argument for MmeStart (even offset 0xE00)
+        // Second word = argument for MmePush (offset 0xE01, odd)
+        let commands = vec![
+            inc_method(0, 0xE00, 2),
+            11, // MmeStart argument
+            22, // MmePush argument (last call)
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        let macros = ctx.macro_calls.lock();
+        // Macro should be called on last word (0xE01)
+        assert_eq!(macros.len(), 1);
+    }
+
+    #[test]
+    fn shadow_ram_control_forwarded() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // SetMmeShadowRamControl byte offset = 0x124, method = 0x124/4 = 0x49
+        let commands = vec![
+            inc_method(0, 0x124 / 4, 1),
+            2, // shadow ram control value
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        assert_eq!(ctx.shadow_ram_control.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn process_flushes_ubo_at_end() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        let commands = vec![inc_method(0, 0x100, 1), 42];
+
+        proc.process(0, &commands, &ctx);
+
+        assert_eq!(ctx.flush_ubo_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn create_pending_syncs_after_wait_for_idle() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // WaitForIdle sets pending
+        let commands = vec![inc_method(0, 0x110 / 4, 1), 0];
+        proc.process(0, &commands, &ctx);
+
+        assert!(proc.fifo_class().is_sync_pending());
+
+        // Clear pending
+        proc.create_pending_syncs(&ctx);
+        assert!(!proc.fifo_class().is_sync_pending());
+    }
+}

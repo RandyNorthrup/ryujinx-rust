@@ -1,0 +1,35 @@
+[package]
+name = "armeilleure"
+description = "ARM64/ARM32 CPU JIT compiler and instruction translator for Ryujinx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+ryujinx-memory = { workspace = true }
+ryujinx-common = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+parking_lot = { workspace = true }
+static_assertions = { workspace = true }
+num-traits = { workspace = true }
+cranelift-codegen = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-jit = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-native = { workspace = true }
+dynasmrt = { workspace = true }
+region = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+unicorn-engine = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "jit_perf"
+harness = false

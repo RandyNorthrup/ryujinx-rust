@@ -1,0 +1,1877 @@
+//! The `hid` service: `IHidServer` and its `IAppletResource` sub-object. Port of
+//! C# `Ryujinx.HLE.HOS.Services.Hid.IHidServer`.
+//!
+//! `CreateAppletResource` hands the guest an `IAppletResource`, whose
+//! `GetSharedMemoryHandle` returns the handle of the npad shared memory the guest
+//! maps and reads input from. The npad-style / joy-hold configuration commands
+//! fold into the shared [`HidState`]. The emulator writes input into
+//! `HidState::shared_memory` each frame.
+//!
+//! Accommodation (matching `audren`/`audout`): the shared-memory handle is a
+//! value the guest receives, but mapping it to the real `0x40000` block in a
+//! running process needs the kernel shared-memory <-> service bridge (the P14
+//! stack-integration work); the IPC surface + state are fully handled.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use super::devices::TouchPoint;
+use super::mapping::{GamepadInput, map_snapshot};
+use super::npad::{JOY_ASSIGNMENT_DUAL, JOY_ASSIGNMENT_SINGLE};
+use super::npad_devices::{MAX_CONTROLLERS, MotionInput, NpadDevices, npad_id_to_index};
+use super::shared_memory::HidSharedMemory;
+use crate::services::UNKNOWN_COMMAND;
+use crate::sf::event::ServiceEvent;
+use crate::sf::memory::{MemorySource, ServiceMemory};
+use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use ryujinx_input::{
+    GamepadButtonInputId, GamepadDriver, GamepadStateSnapshot, Key, KeyboardStateSnapshot,
+    MotionInputId, MouseStateSnapshot, StickInputId,
+};
+
+/// C# `Hid.SharedMemEntryCount`: the number of priming update passes
+/// `ActivateNpad` runs to pre-fill the sample rings.
+const SHARED_MEM_ENTRY_COUNT: usize = 17;
+
+/// The HID shared memory is the live npad/input block the guest maps and reads;
+/// its bytes are the serialized [`HidSharedMemory`].
+impl MemorySource for Mutex<HidState> {
+    fn read(&self) -> Vec<u8> {
+        self.lock().shared_memory.serialize()
+    }
+}
+
+/// The six-axis (motion) sensor configuration a guest sets through `IHidServer`
+/// (fusion / accelerometer / gyroscope parameters). The emulator drives motion
+/// input directly, so these are write-then-read-back values with no sensor effect.
+#[derive(Debug)]
+struct SixAxisState {
+    /// C# `_sixAxisSensorFusionEnabled`: set by (69), read by (68).
+    fusion_enabled: bool,
+    /// C# `_sensorFusionParams.RevisePower`: set by (70), read by (71), zeroed by (72).
+    /// Held as `f32` because C# reads it with `ReadInt32()` into a `float` field
+    /// (see [`int_param_to_f32`]).
+    fusion_revise_power: f32,
+    /// C# `_sensorFusionParams.ReviseRange`: set by (70), read by (71), zeroed by (72).
+    fusion_revise_range: f32,
+    /// C# `_accelerometerParams.X` (a `float`): set by (73), read by (74), zeroed by (75).
+    accelerometer_x: f32,
+    /// C# `_accelerometerParams.Y`: set by (73), read by (74), zeroed by (75).
+    accelerometer_y: f32,
+    /// C# `_accelerometerPlayMode` (uint): set by (76), read by (77), reset by (78).
+    accelerometer_play_mode: u32,
+    /// C# `_gyroscopeZeroDriftMode` (Loose=0, Standard=1, Tight=2), ctor-defaulted to
+    /// `Standard`. Set by (79), read by (80), reset to `Standard` by (81).
+    gyroscope_zero_drift_mode: i32,
+    /// C# `_isSixAxisSensorUnalteredPassthroughEnabled`: set by (84), read by (85).
+    unaltered_passthrough_enabled: bool,
+}
+
+impl Default for SixAxisState {
+    fn default() -> Self {
+        Self {
+            fusion_enabled: false,
+            fusion_revise_power: 0.0,
+            fusion_revise_range: 0.0,
+            accelerometer_x: 0.0,
+            accelerometer_y: 0.0,
+            accelerometer_play_mode: 0,
+            gyroscope_zero_drift_mode: 1, // Standard
+            unaltered_passthrough_enabled: false,
+        }
+    }
+}
+
+/// Switch HD-rumble vibration parameters (`VibrationValue`, 16 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VibrationValue {
+    /// Low-band amplitude (`0.0..=1.0`).
+    pub amplitude_low: f32,
+    /// Low-band frequency in Hz (default 160.0).
+    pub frequency_low: f32,
+    /// High-band amplitude (`0.0..=1.0`).
+    pub amplitude_high: f32,
+    /// High-band frequency in Hz (default 320.0).
+    pub frequency_high: f32,
+}
+
+impl Default for VibrationValue {
+    fn default() -> Self {
+        Self {
+            amplitude_low: 0.0,
+            frequency_low: 160.0,
+            amplitude_high: 0.0,
+            frequency_high: 320.0,
+        }
+    }
+}
+
+impl VibrationValue {
+    /// Parse a 16-byte little-endian `VibrationValue`.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 16 {
+            return None;
+        }
+        Some(Self {
+            amplitude_low: f32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            frequency_low: f32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            amplitude_high: f32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            frequency_high: f32::from_le_bytes(bytes[12..16].try_into().ok()?),
+        })
+    }
+
+    /// Serialize to 16 little-endian bytes.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.amplitude_low.to_le_bytes());
+        out[4..8].copy_from_slice(&self.frequency_low.to_le_bytes());
+        out[8..12].copy_from_slice(&self.amplitude_high.to_le_bytes());
+        out[12..16].copy_from_slice(&self.frequency_high.to_le_bytes());
+        out
+    }
+}
+
+/// Configurable host-keyboard-to-Pro-Controller mapping used when
+/// [`HidState::keyboard_as_player1`] is enabled.
+#[derive(Debug, Clone)]
+pub struct KeyboardProKeymap {
+    /// Pro Controller `A` button.
+    pub a: Key,
+    /// Pro Controller `B` button.
+    pub b: Key,
+    /// Pro Controller `X` button.
+    pub x: Key,
+    /// Pro Controller `Y` button.
+    pub y: Key,
+    /// D-Pad Up.
+    pub dpad_up: Key,
+    /// D-Pad Down.
+    pub dpad_down: Key,
+    /// D-Pad Left.
+    pub dpad_left: Key,
+    /// D-Pad Right.
+    pub dpad_right: Key,
+    /// Left Shoulder (`L`).
+    pub l: Key,
+    /// Right Shoulder (`R`).
+    pub r: Key,
+    /// Left Trigger (`ZL`).
+    pub zl: Key,
+    /// Right Trigger (`ZR`).
+    pub zr: Key,
+    /// `Plus` (`+`) button.
+    pub plus: Key,
+    /// `Minus` (`-`) button.
+    pub minus: Key,
+    /// Left Stick click (`L3`).
+    pub left_stick_btn: Key,
+    /// Right Stick click (`R3`).
+    pub right_stick_btn: Key,
+    /// Left Stick Up (`+Y`).
+    pub left_stick_up: Key,
+    /// Left Stick Down (`-Y`).
+    pub left_stick_down: Key,
+    /// Left Stick Left (`-X`).
+    pub left_stick_left: Key,
+    /// Left Stick Right (`+X`).
+    pub left_stick_right: Key,
+    /// Right Stick Up (`+Y`).
+    pub right_stick_up: Key,
+    /// Right Stick Down (`-Y`).
+    pub right_stick_down: Key,
+    /// Right Stick Left (`-X`).
+    pub right_stick_left: Key,
+    /// Right Stick Right (`+X`).
+    pub right_stick_right: Key,
+}
+
+impl Default for KeyboardProKeymap {
+    fn default() -> Self {
+        Self {
+            a: Key::Z,
+            b: Key::X,
+            x: Key::C,
+            y: Key::V,
+            dpad_up: Key::Up,
+            dpad_down: Key::Down,
+            dpad_left: Key::Left,
+            dpad_right: Key::Right,
+            l: Key::Q,
+            r: Key::E,
+            zl: Key::U,
+            zr: Key::O,
+            plus: Key::Enter,
+            minus: Key::Tab,
+            left_stick_btn: Key::ShiftLeft,
+            right_stick_btn: Key::ShiftRight,
+            left_stick_up: Key::W,
+            left_stick_down: Key::S,
+            left_stick_left: Key::A,
+            left_stick_right: Key::D,
+            right_stick_up: Key::I,
+            right_stick_down: Key::K,
+            right_stick_left: Key::J,
+            right_stick_right: Key::L,
+        }
+    }
+}
+
+impl KeyboardProKeymap {
+    /// Parses a human-readable key name (e.g. `"Z"`, `"Enter"`, `"Up"`, `"Space"`,
+    /// `"1"`, `"ShiftLeft"`) into a [`Key`].
+    #[must_use]
+    pub fn parse_key_name(name: &str) -> Option<Key> {
+        let s = name.trim();
+        if s.len() == 1 {
+            let ch = s.as_bytes()[0].to_ascii_uppercase();
+            return match ch {
+                b'A' => Some(Key::A),
+                b'B' => Some(Key::B),
+                b'C' => Some(Key::C),
+                b'D' => Some(Key::D),
+                b'E' => Some(Key::E),
+                b'F' => Some(Key::F),
+                b'G' => Some(Key::G),
+                b'H' => Some(Key::H),
+                b'I' => Some(Key::I),
+                b'J' => Some(Key::J),
+                b'K' => Some(Key::K),
+                b'L' => Some(Key::L),
+                b'M' => Some(Key::M),
+                b'N' => Some(Key::N),
+                b'O' => Some(Key::O),
+                b'P' => Some(Key::P),
+                b'Q' => Some(Key::Q),
+                b'R' => Some(Key::R),
+                b'S' => Some(Key::S),
+                b'T' => Some(Key::T),
+                b'U' => Some(Key::U),
+                b'V' => Some(Key::V),
+                b'W' => Some(Key::W),
+                b'X' => Some(Key::X),
+                b'Y' => Some(Key::Y),
+                b'Z' => Some(Key::Z),
+                b'0' => Some(Key::Number0),
+                b'1' => Some(Key::Number1),
+                b'2' => Some(Key::Number2),
+                b'3' => Some(Key::Number3),
+                b'4' => Some(Key::Number4),
+                b'5' => Some(Key::Number5),
+                b'6' => Some(Key::Number6),
+                b'7' => Some(Key::Number7),
+                b'8' => Some(Key::Number8),
+                b'9' => Some(Key::Number9),
+                _ => None,
+            };
+        }
+        match s.to_ascii_lowercase().as_str() {
+            "up" | "arrowup" => Some(Key::Up),
+            "down" | "arrowdown" => Some(Key::Down),
+            "left" | "arrowleft" => Some(Key::Left),
+            "right" | "arrowright" => Some(Key::Right),
+            "enter" | "return" => Some(Key::Enter),
+            "space" | "spacebar" => Some(Key::Space),
+            "tab" => Some(Key::Tab),
+            "backspace" | "back" => Some(Key::BackSpace),
+            "escape" | "esc" => Some(Key::Escape),
+            "shiftleft" | "lshift" | "shift" => Some(Key::ShiftLeft),
+            "shiftright" | "rshift" => Some(Key::ShiftRight),
+            "controlleft" | "lctrl" | "ctrl" => Some(Key::ControlLeft),
+            "controlright" | "rctrl" => Some(Key::ControlRight),
+            "altleft" | "lalt" | "alt" => Some(Key::AltLeft),
+            "altright" | "ralt" => Some(Key::AltRight),
+            "comma" | "," => Some(Key::Comma),
+            "period" | "." => Some(Key::Period),
+            "slash" | "/" => Some(Key::Slash),
+            "semicolon" | ";" => Some(Key::Semicolon),
+            "minus" | "-" => Some(Key::Minus),
+            "plus" | "equal" | "=" => Some(Key::Plus),
+            _ => None,
+        }
+    }
+
+    /// Applies one `(button_name, key_name)` override from `Config.json`.
+    pub fn apply_binding(&mut self, button_name: &str, key_name: &str) -> bool {
+        let Some(key) = Self::parse_key_name(key_name) else {
+            return false;
+        };
+        match button_name {
+            "A" => self.a = key,
+            "B" => self.b = key,
+            "X" => self.x = key,
+            "Y" => self.y = key,
+            "DpadUp" => self.dpad_up = key,
+            "DpadDown" => self.dpad_down = key,
+            "DpadLeft" => self.dpad_left = key,
+            "DpadRight" => self.dpad_right = key,
+            "L" => self.l = key,
+            "R" => self.r = key,
+            "ZL" => self.zl = key,
+            "ZR" => self.zr = key,
+            "Plus" => self.plus = key,
+            "Minus" => self.minus = key,
+            "LeftStick" => self.left_stick_btn = key,
+            "RightStick" => self.right_stick_btn = key,
+            "LeftStickUp" => self.left_stick_up = key,
+            "LeftStickDown" => self.left_stick_down = key,
+            "LeftStickLeft" => self.left_stick_left = key,
+            "LeftStickRight" => self.left_stick_right = key,
+            "RightStickUp" => self.right_stick_up = key,
+            "RightStickDown" => self.right_stick_down = key,
+            "RightStickLeft" => self.right_stick_left = key,
+            "RightStickRight" => self.right_stick_right = key,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Maps the live host keyboard snapshot onto a Pro-Controller-shaped
+/// [`GamepadStateSnapshot`] using `keymap`.
+fn keyboard_to_gamepad_snapshot(
+    kb: &KeyboardStateSnapshot,
+    keymap: &KeyboardProKeymap,
+) -> GamepadStateSnapshot {
+    let mut snap = GamepadStateSnapshot::default();
+    let pairs = [
+        (GamepadButtonInputId::A, keymap.a),
+        (GamepadButtonInputId::B, keymap.b),
+        (GamepadButtonInputId::X, keymap.x),
+        (GamepadButtonInputId::Y, keymap.y),
+        (GamepadButtonInputId::DpadUp, keymap.dpad_up),
+        (GamepadButtonInputId::DpadDown, keymap.dpad_down),
+        (GamepadButtonInputId::DpadLeft, keymap.dpad_left),
+        (GamepadButtonInputId::DpadRight, keymap.dpad_right),
+        (GamepadButtonInputId::LeftShoulder, keymap.l),
+        (GamepadButtonInputId::RightShoulder, keymap.r),
+        (GamepadButtonInputId::LeftTrigger, keymap.zl),
+        (GamepadButtonInputId::RightTrigger, keymap.zr),
+        (GamepadButtonInputId::Plus, keymap.plus),
+        (GamepadButtonInputId::Minus, keymap.minus),
+        (GamepadButtonInputId::LeftStick, keymap.left_stick_btn),
+        (GamepadButtonInputId::RightStick, keymap.right_stick_btn),
+    ];
+    for (btn, key) in pairs {
+        if kb.is_pressed(key) {
+            snap.set_pressed(btn, true);
+        }
+    }
+    let lx = f32::from(
+        i8::from(kb.is_pressed(keymap.left_stick_right))
+            - i8::from(kb.is_pressed(keymap.left_stick_left)),
+    );
+    let ly = f32::from(
+        i8::from(kb.is_pressed(keymap.left_stick_up))
+            - i8::from(kb.is_pressed(keymap.left_stick_down)),
+    );
+    let rx = f32::from(
+        i8::from(kb.is_pressed(keymap.right_stick_right))
+            - i8::from(kb.is_pressed(keymap.right_stick_left)),
+    );
+    let ry = f32::from(
+        i8::from(kb.is_pressed(keymap.right_stick_up))
+            - i8::from(kb.is_pressed(keymap.right_stick_down)),
+    );
+    snap.set_stick(StickInputId::Left, lx, ly);
+    snap.set_stick(StickInputId::Right, rx, ry);
+    snap
+}
+
+/// Merge a live [`Gamepad`](ryujinx_input::Gamepad) into a [`GamepadStateSnapshot`].
+fn read_live_gamepad(pad: &dyn ryujinx_input::Gamepad) -> GamepadStateSnapshot {
+    let mut snap = GamepadStateSnapshot::default();
+    for &btn in &GamepadButtonInputId::ALL {
+        if pad.is_pressed(btn) {
+            snap.set_pressed(btn, true);
+        }
+    }
+    let (lx, ly) = pad.stick(StickInputId::Left);
+    let (rx, ry) = pad.stick(StickInputId::Right);
+    snap.set_stick(StickInputId::Left, lx, ly);
+    snap.set_stick(StickInputId::Right, rx, ry);
+    snap
+}
+
+/// Boolean IPC configuration flags owned by `IHidServer`.
+#[derive(Debug, Clone, Copy)]
+struct HidFlags {
+    /// C# `_unintendedHomeButtonInputProtectionEnabled`.
+    unintended_home_button_protection: bool,
+    /// C# `_vibrationPermitted` (initialized to `true` in C#).
+    vibration_permitted: bool,
+    /// C# `_isUsbFullKeyControllerEnabled`.
+    usb_full_key_controller_enabled: bool,
+}
+
+impl Default for HidFlags {
+    fn default() -> Self {
+        Self {
+            unintended_home_button_protection: false,
+            vibration_permitted: true,
+            usb_full_key_controller_enabled: false,
+        }
+    }
+}
+
+/// The shared HID state: the npad configuration plus the shared-memory block the
+/// guest reads. The emulator updates `shared_memory`; the service reads/writes
+/// the configuration.
+pub struct HidState {
+    /// The npad shared memory the guest maps and reads input from.
+    pub shared_memory: HidSharedMemory,
+    /// The controller connection model (C# `NpadDevices`): configured types,
+    /// the game's support masks, and the per-player style-set events.
+    pub npads: NpadDevices,
+    /// Optional host gamepad driver (`GilrsGamepadDriver`, SDL3, or mock).
+    pub gamepad_driver: Option<Arc<dyn GamepadDriver>>,
+    /// Live host keyboard state (written by windowing frontend / tests).
+    pub keyboard: KeyboardStateSnapshot,
+    /// Live host mouse state (written by windowing frontend / tests).
+    pub mouse: MouseStateSnapshot,
+    /// Live active touch-screen contacts (written by windowing frontend / tests).
+    pub touches: Vec<TouchPoint>,
+    /// Optional per-player live six-axis motion overrides.
+    pub motion: [Option<MotionInput>; MAX_CONTROLLERS],
+    /// Whether host keyboard keys also drive Player 1's Pro Controller.
+    pub keyboard_as_player1: bool,
+    /// Configurable keyboard-to-Pro-Controller keymap for Player 1.
+    pub keymap: KeyboardProKeymap,
+    /// Most recent vibration value sent per player slot.
+    pub vibration_values: [VibrationValue; MAX_CONTROLLERS],
+    npad_joy_hold_type: u64,
+    /// The npad handheld-activation mode (`NpadHandheldActivationMode`: 0=Dual,
+    /// 1=Single, 2=None). C# `IHidServer` defaults it to `Dual`.
+    npad_handheld_activation_mode: u64,
+    /// Boolean IPC settings (`vibration_permitted`, USB full-key, home button protection).
+    flags: HidFlags,
+    /// The six-axis (motion) sensor configuration (see [`SixAxisState`]).
+    six_axis: SixAxisState,
+    /// C# `_sevenSixAxisSensorFusionStrength` (a `float`): set by (308), read by (309).
+    seven_six_axis_sensor_fusion_strength: f32,
+    /// C# `_npadCommunicationMode`: `SetNpadCommunicationMode`(1000) writes it,
+    /// `GetNpadCommunicationMode`(1001) reads it. Default `0`.
+    npad_communication_mode: u64,
+}
+
+impl std::fmt::Debug for HidState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HidState")
+            .field("npads", &self.npads)
+            .field("has_gamepad_driver", &self.gamepad_driver.is_some())
+            .field("keyboard_as_player1", &self.keyboard_as_player1)
+            .field("touches", &self.touches.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for HidState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HidState {
+    /// Creates the default HID state (disconnected npads until the frontend
+    /// configures controllers and an update tick connects them).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            shared_memory: HidSharedMemory::new(),
+            npads: NpadDevices::new(),
+            gamepad_driver: None,
+            keyboard: KeyboardStateSnapshot::default(),
+            mouse: MouseStateSnapshot::default(),
+            touches: Vec::new(),
+            motion: [None; MAX_CONTROLLERS],
+            keyboard_as_player1: true,
+            keymap: KeyboardProKeymap::default(),
+            vibration_values: [VibrationValue::default(); MAX_CONTROLLERS],
+            npad_joy_hold_type: 0,
+            npad_handheld_activation_mode: 0, // Dual
+            flags: HidFlags::default(),
+            six_axis: SixAxisState::default(),
+            seven_six_axis_sensor_fusion_strength: 0.0,
+            npad_communication_mode: 0,
+        }
+    }
+
+    /// Attach a host [`GamepadDriver`] (such as `GilrsGamepadDriver`).
+    pub fn set_gamepad_driver(&mut self, driver: Arc<dyn GamepadDriver>) {
+        self.gamepad_driver = Some(driver);
+    }
+
+    /// Look up the connected host gamepad mapped to `player` (`0..MAX_CONTROLLERS`).
+    fn player_gamepad(&self, player: usize) -> Option<Arc<dyn ryujinx_input::Gamepad>> {
+        let driver = self.gamepad_driver.as_ref()?;
+        let ids = driver.gamepad_ids();
+        let pad_idx = if player == 8 { 0 } else { player };
+        let id = ids.get(pad_idx)?;
+        driver.gamepad(id)
+    }
+
+    /// Apply a guest vibration value to `player` and forward rumble to any
+    /// mapped host gamepad when vibration is permitted.
+    fn apply_vibration(&mut self, player: usize, value: VibrationValue) {
+        if player >= MAX_CONTROLLERS {
+            return;
+        }
+        self.vibration_values[player] = value;
+        if self.flags.vibration_permitted {
+            if let Some(pad) = self.player_gamepad(player) {
+                pad.rumble(
+                    value.amplitude_low.clamp(0.0, 1.0),
+                    value.amplitude_high.clamp(0.0, 1.0),
+                    50,
+                );
+            }
+        }
+    }
+
+    /// One host input tick (C# `AppHost.UpdateFrame`): read live host gamepads,
+    /// keyboard, mouse, touch, and six-axis motion into the HID shared memory.
+    pub fn tick_input(&mut self) {
+        let mut inputs: Vec<(usize, GamepadInput)> = Vec::new();
+        let mut motions: Vec<(usize, MotionInput)> = Vec::new();
+
+        for player in 0..MAX_CONTROLLERS {
+            if !self.npads.is_configured(player) {
+                continue;
+            }
+            let mut snap =
+                self.player_gamepad(player)
+                    .map_or_else(GamepadStateSnapshot::default, |pad| {
+                        let s = read_live_gamepad(pad.as_ref());
+                        let accel = pad.motion(MotionInputId::Accelerometer);
+                        let gyro = pad.motion(MotionInputId::Gyroscope);
+                        if accel.iter().any(|&v| v != 0.0) || gyro.iter().any(|&v| v != 0.0) {
+                            motions.push((
+                                player,
+                                MotionInput {
+                                    acceleration: accel,
+                                    angular_velocity: gyro,
+                                    ..MotionInput::default()
+                                },
+                            ));
+                        }
+                        s
+                    });
+
+            if (player == 0 || player == 8) && self.keyboard_as_player1 {
+                let kb_snap = keyboard_to_gamepad_snapshot(&self.keyboard, &self.keymap);
+                for &btn in &GamepadButtonInputId::ALL {
+                    if kb_snap.is_pressed(btn) {
+                        snap.set_pressed(btn, true);
+                    }
+                }
+                let (klx, kly) = kb_snap.stick(StickInputId::Left);
+                let (glx, gly) = snap.stick(StickInputId::Left);
+                if klx != 0.0 || kly != 0.0 {
+                    snap.set_stick(StickInputId::Left, klx, kly);
+                } else {
+                    snap.set_stick(StickInputId::Left, glx, gly);
+                }
+                let (krx, kry) = kb_snap.stick(StickInputId::Right);
+                let (grx, gry) = snap.stick(StickInputId::Right);
+                if krx != 0.0 || kry != 0.0 {
+                    snap.set_stick(StickInputId::Right, krx, kry);
+                } else {
+                    snap.set_stick(StickInputId::Right, grx, gry);
+                }
+            }
+
+            if let Some(m) = self.motion[player] {
+                motions.retain(|&(p, _)| p != player);
+                motions.push((player, m));
+            }
+            inputs.push((player, map_snapshot(&snap)));
+        }
+
+        self.npads
+            .update_with_motion(&mut self.shared_memory, &inputs, &motions);
+        if self.touches.is_empty() {
+            self.shared_memory.update_empty_touch();
+        } else {
+            self.shared_memory.update_touch(&self.touches);
+        }
+        self.shared_memory.update_keyboard(&self.keyboard);
+        self.shared_memory.update_mouse(&self.mouse);
+        self.shared_memory.update_debug_pad();
+    }
+}
+
+/// The `hid` service (`IHidServer`).
+pub struct HidServer {
+    state: Arc<Mutex<HidState>>,
+    pending: Vec<Box<dyn IpcService>>,
+    /// C# `_palmaOperationCompleteEvent`: `AcquirePalmaOperationCompleteEvent`(502)
+    /// hands out a copy; the Palma operation commands signal it when they "complete".
+    palma_operation_complete_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl HidServer {
+    /// Creates the service over the shared HID state.
+    #[must_use]
+    pub fn new(state: Arc<Mutex<HidState>>) -> Self {
+        Self {
+            state,
+            pending: Vec::new(),
+            palma_operation_complete_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    /// `ActivateNpad`(103) / `ActivateNpadWithRevision`(109) — C#
+    /// `ActiveNpadImpl`: mark the npads active, then run
+    /// [`SHARED_MEM_ENTRY_COUNT`] priming update passes (each runs `Remap`, so
+    /// configured controllers connect synchronously here, signalling their
+    /// style-set events, and the sample rings pre-fill).
+    fn activate_npad(&self) -> ServiceReply {
+        let mut state = self.state.lock();
+        state.npads.active = true;
+        for _ in 0..SHARED_MEM_ENTRY_COUNT {
+            let HidState {
+                shared_memory,
+                npads,
+                ..
+            } = &mut *state;
+            npads.update_all_players_empty(shared_memory);
+        }
+        drop(state);
+        ServiceReply::ok(vec![])
+    }
+
+    /// `SetSupportedNpadIdType`(102): the id array arrives in the request's
+    /// pointer buffer; each id maps to an npad index via C#
+    /// `HidUtils.GetIndexFromNpadIdType`. Clears then rebuilds the
+    /// supported-player set (the connect/disconnect follows on the next
+    /// update's `Remap`).
+    fn set_supported_npad_id_type(&self, ctx: &ServiceContext) -> ServiceReply {
+        let ids = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+        let mut state = self.state.lock();
+        state.npads.clear_supported_players();
+        for chunk in ids.chunks_exact(4) {
+            let id = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+            state.npads.set_supported_player(npad_id_to_index(id));
+        }
+        drop(state);
+        ServiceReply::ok(vec![])
+    }
+
+    /// The joy-assignment-mode writers (122/123/124/133): npadId @ 0 selects
+    /// the npad whose shared-memory `JoyAssignmentMode` is set.
+    fn set_joy_assignment(&self, ctx: &ServiceContext, mode: u32) -> ServiceReply {
+        let index = npad_id_to_index(read_u32(ctx.input, 0));
+        if let Some(npad) = self.state.lock().shared_memory.npads.get_mut(index) {
+            npad.joy_assignment_mode = mode;
+        }
+        ServiceReply::ok(vec![])
+    }
+}
+
+/// The player-indicator LED pattern for an `NpadIdType` (C#
+/// `IHidServer.GetPlayerLedPattern`). `Player1..=Player8` are `0`-based; any
+/// other id (Handheld/Unknown) has no pattern.
+const fn player_led_pattern(npad_id: u32) -> u64 {
+    match npad_id {
+        0 => 0b0001,
+        1 => 0b0011,
+        2 => 0b0111,
+        3 => 0b1111,
+        4 => 0b1001,
+        5 => 0b0101,
+        6 => 0b1101,
+        7 => 0b0110,
+        _ => 0,
+    }
+}
+
+/// `ResultCode.InvalidNpadIdType` (Hid module 202, description 123): the `PlayerId`
+/// in a `VibrationDeviceHandle` is not a valid `NpadIdType`.
+const INVALID_NPAD_ID_TYPE: u32 = crate::services::result(202, 123);
+/// `ResultCode.InvalidDeviceIndex` (Hid module 202, description 124): the
+/// `VibrationDeviceHandle` position is greater than 1.
+const INVALID_DEVICE_INDEX: u32 = crate::services::result(202, 124);
+
+/// Converts a six-axis fusion / accelerometer parameter the way C# `IHidServer` does.
+///
+/// C# reads the value with `ReadInt32()` and assigns the result into a `float`
+/// field — an `int`->`float` *numeric* conversion (not a bit reinterpret). These
+/// parameters are log-only and never applied to sensor output, so only the
+/// `Set`/`Get` round-trip is observable.
+#[allow(clippy::cast_precision_loss)] // faithful mirror of C#'s implicit int->float
+const fn int_param_to_f32(raw: i32) -> f32 {
+    raw as f32
+}
+
+/// Reads a little-endian `i32` from `input` at `offset`, or `0` if out of range.
+fn read_i32(input: &[u8], offset: usize) -> i32 {
+    input
+        .get(offset..offset + 4)
+        .map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap_or([0; 4])))
+}
+
+/// Reads a little-endian `u32` from `input` at `offset`, or `0` if out of range.
+fn read_u32(input: &[u8], offset: usize) -> u32 {
+    input
+        .get(offset..offset + 4)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])))
+}
+
+/// The `IActiveVibrationDeviceList` sub-object (C# `IActiveApplicationDeviceList`).
+///
+/// Vended by `CreateActiveVibrationDeviceList`(203). Its sole command activates a
+/// vibration device; C# reads the handle, acks `Success`, and stores nothing (the
+/// emulator drives no host rumble).
+pub struct ActiveVibrationDeviceList;
+
+impl IpcService for ActiveVibrationDeviceList {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // ActivateVibrationDevice(VibrationDeviceHandle): C# reads the i32 handle
+            // and returns Success (stores nothing).
+            0 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+impl IpcService for HidServer {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // CreateAppletResource -> IAppletResource.
+            0 => {
+                let shared_memory =
+                    ServiceMemory::shared(Arc::clone(&self.state) as Arc<dyn MemorySource>);
+                self.pending.push(Box::new(AppletResource {
+                    shared_memory,
+                    pending: Vec::new(),
+                }));
+                ServiceReply::ok(vec![])
+            }
+            // Activate{DebugPad/TouchScreen/Mouse/DebugMouse/Keyboard},
+            // DeactivateNpad (104), DisconnectNpad (107, a C# log-only stub),
+            // MergeSingleJoyAsDualJoy(125), Start/StopLrAssignmentMode(126/127),
+            // SwapNpadAssignment(130) and SetNpadUseAnalogStickUseCenterClamp(134):
+            // C# reads the args and acks Success with no observable HLE state.
+            // (The six-axis/vibration/console/palma/comms families are handled by
+            // the range-delegating arms below, each in its own helper.)
+            1 | 11 | 21 | 26 | 31 | 104 | 107 | 125..=127 | 130 | 134 => ServiceReply::ok(vec![]),
+            // SetSupportedNpadIdType(aruid; npadId array in the pointer buffer).
+            102 => self.set_supported_npad_id_type(ctx),
+            // ActivateNpad(aruid) / ActivateNpadWithRevision(revision, aruid):
+            // C# `ActiveNpadImpl` connects configured controllers synchronously
+            // and pre-fills the sample rings with 17 priming updates.
+            103 | 109 => self.activate_npad(),
+            // SetNpadJoyAssignmentModeSingleByDefault(122) /
+            // SetNpadJoyAssignmentModeSingle(123) /
+            // SetNpadJoyAssignmentModeSingleWithDestination(133): all write
+            // Single into the npad's shared-memory JoyAssignmentMode. For 133,
+            // C#'s `npadIdTypeIsSet` is always false, so the conditional
+            // response fields are never written -- the reply carries no data.
+            122 | 123 | 133 => self.set_joy_assignment(ctx, JOY_ASSIGNMENT_SINGLE),
+            // SetNpadJoyAssignmentModeDual(npadId, aruid).
+            124 => self.set_joy_assignment(ctx, JOY_ASSIGNMENT_DUAL),
+            // IsUnintendedHomeButtonInputProtectionEnabled(u32, aruid) -> bool.
+            131 => ServiceReply::ok(vec![u8::from(
+                self.state.lock().flags.unintended_home_button_protection,
+            )]),
+            // EnableUnintendedHomeButtonInputProtection(bool, u32, aruid): the bool
+            // is the first input byte.
+            132 => {
+                self.state.lock().flags.unintended_home_button_protection =
+                    ctx.input.first().is_some_and(|&b| b != 0);
+                ServiceReply::ok(vec![])
+            }
+            // AcquireNpadStyleSetUpdateEventHandle(npadId, aruid, styleSet) ->
+            // event handle<copy>: THAT player's event (C# keeps one per npad),
+            // signalled immediately ("games expect this event to be signaled
+            // after calling this function") and re-signalled by `SetupNpad` on
+            // every later connect/disconnect.
+            106 => {
+                let index = npad_id_to_index(read_u32(ctx.input, 0));
+                let event = self.state.lock().npads.style_set_update_event(index);
+                event.signal();
+                self.pending_events.push(event);
+                ServiceReply::ok(vec![])
+            }
+            // GetPlayerLedPattern(u32 npadId) -> u64 ledPattern.
+            108 => {
+                let npad_id = if ctx.input.len() >= 4 {
+                    u32::from_le_bytes(ctx.input[0..4].try_into().unwrap_or([0; 4]))
+                } else {
+                    0
+                };
+                ServiceReply::ok(player_led_pattern(npad_id).to_le_bytes().to_vec())
+            }
+            // SetSupportedNpadStyleSet(pid, aruid, NpadStyleTag): style @ 0,
+            // stored raw (C# casts the bits straight onto `ControllerType`).
+            // Controllers re-match against the new mask on the next update.
+            100 => {
+                if ctx.input.len() >= 4 {
+                    let bits = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap_or([0; 4]));
+                    self.state.lock().npads.supported_style_sets = bits;
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetSupportedNpadStyleSet -> NpadStyleTag (u32).
+            101 => {
+                let bits = self.state.lock().npads.supported_style_sets;
+                ServiceReply::ok(bits.to_le_bytes().to_vec())
+            }
+            // SetNpadJoyHoldType(aruid, NpadJoyHoldType): hold type @ 8.
+            120 => {
+                if ctx.input.len() >= 16 {
+                    let value = u64::from_le_bytes(ctx.input[8..16].try_into().unwrap_or([0; 8]));
+                    self.state.lock().npad_joy_hold_type = value;
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetNpadJoyHoldType -> u64.
+            121 => {
+                let value = self.state.lock().npad_joy_hold_type;
+                ServiceReply::ok(value.to_le_bytes().to_vec())
+            }
+            // SetNpadHandheldActivationMode(aruid, NpadHandheldActivationMode):
+            // aruid @ 0, mode @ 8 (both i64). The SDK asserts on any non-Success
+            // result -- this was the boot's `svcBreak`.
+            128 => {
+                if ctx.input.len() >= 16 {
+                    let value = u64::from_le_bytes(ctx.input[8..16].try_into().unwrap_or([0; 8]));
+                    self.state.lock().npad_handheld_activation_mode = value;
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetNpadHandheldActivationMode(aruid) -> NpadHandheldActivationMode (i64).
+            129 => {
+                let value = self.state.lock().npad_handheld_activation_mode;
+                ServiceReply::ok(value.to_le_bytes().to_vec())
+            }
+
+            // The deferred command families, each faithfully ported in its own helper
+            // (each range delegates to keep this dispatch small).
+            60..=92 => self.six_axis(ctx),
+            200..=211 => self.vibration(ctx),
+            300..=310 => self.console_six_axis(ctx),
+            400..=406 => self.usb_device(ctx),
+            500..=525 => self.palma(ctx),
+            1000..=1004 => self.comms(ctx),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+impl HidServer {
+    /// Six-axis (motion) sensor + gesture commands (`IHidServer` 60-92).
+    fn six_axis(&self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // Log-and-ack no-ops: Activate/Deactivate(Joy)SixAxisSensor(60/61/63/64),
+            // Start/StopSixAxisSensor(66/67), LoadSixAxisSensorCalibrationParameter(87),
+            // GetSixAxisSensorIcInformation(88, a C# TODO that never writes its `-> u64`),
+            // ActivateGesture(91)/SetGestureOutputRanges(92).
+            60 | 61 | 63 | 64 | 66 | 67 | 87 | 88 | 91 | 92 => ServiceReply::ok(vec![]),
+            // GetSixAxisSensorLifoHandle(62)/GetJoySixAxisSensorLifoHandle(65): C# sets
+            // HandleDesc = MakeCopy(0), a null (0) copy handle.
+            62 | 65 => ServiceReply {
+                copy_handles: vec![0],
+                ..ServiceReply::ok(vec![])
+            },
+            // IsSixAxisSensorFusionEnabled(68) -> bool.
+            68 => ServiceReply::ok(vec![u8::from(self.state.lock().six_axis.fusion_enabled)]),
+            // EnableSixAxisSensorFusion(69): Enabled = u32@0 != 0 (handle@4, aruid@8).
+            69 => {
+                self.state.lock().six_axis.fusion_enabled = read_u32(ctx.input, 0) != 0;
+                ServiceReply::ok(vec![])
+            }
+            // SetSixAxisSensorFusionParameters(70): RevisePower@8, ReviseRange@12
+            // (both read as i32 into float fields).
+            70 => {
+                let power = int_param_to_f32(read_i32(ctx.input, 8));
+                let range = int_param_to_f32(read_i32(ctx.input, 12));
+                let mut s = self.state.lock();
+                s.six_axis.fusion_revise_power = power;
+                s.six_axis.fusion_revise_range = range;
+                drop(s);
+                ServiceReply::ok(vec![])
+            }
+            // GetSixAxisSensorFusionParameters(71) -> (f32 RevisePower, f32 ReviseRange).
+            71 => {
+                let (power, range) = {
+                    let s = self.state.lock();
+                    (
+                        s.six_axis.fusion_revise_power,
+                        s.six_axis.fusion_revise_range,
+                    )
+                };
+                let mut out = power.to_le_bytes().to_vec();
+                out.extend_from_slice(&range.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // ResetSixAxisSensorFusionParameters(72): zero both.
+            72 => {
+                let mut s = self.state.lock();
+                s.six_axis.fusion_revise_power = 0.0;
+                s.six_axis.fusion_revise_range = 0.0;
+                drop(s);
+                ServiceReply::ok(vec![])
+            }
+            // SetAccelerometerParameters(73): X@8, Y@12 (i32 into float fields).
+            73 => {
+                let x = int_param_to_f32(read_i32(ctx.input, 8));
+                let y = int_param_to_f32(read_i32(ctx.input, 12));
+                let mut s = self.state.lock();
+                s.six_axis.accelerometer_x = x;
+                s.six_axis.accelerometer_y = y;
+                drop(s);
+                ServiceReply::ok(vec![])
+            }
+            // GetAccelerometerParameters(74) -> (f32 X, f32 Y).
+            74 => {
+                let (x, y) = {
+                    let s = self.state.lock();
+                    (s.six_axis.accelerometer_x, s.six_axis.accelerometer_y)
+                };
+                let mut out = x.to_le_bytes().to_vec();
+                out.extend_from_slice(&y.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // ResetAccelerometerParameters(75): zero X and Y.
+            75 => {
+                let mut s = self.state.lock();
+                s.six_axis.accelerometer_x = 0.0;
+                s.six_axis.accelerometer_y = 0.0;
+                drop(s);
+                ServiceReply::ok(vec![])
+            }
+            // SetAccelerometerPlayMode(76): PlayMode(u32)@8.
+            76 => {
+                self.state.lock().six_axis.accelerometer_play_mode = read_u32(ctx.input, 8);
+                ServiceReply::ok(vec![])
+            }
+            // GetAccelerometerPlayMode(77) -> u32 PlayMode.
+            77 => ServiceReply::ok(
+                self.state
+                    .lock()
+                    .six_axis
+                    .accelerometer_play_mode
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            // ResetAccelerometerPlayMode(78): reset to 0.
+            78 => {
+                self.state.lock().six_axis.accelerometer_play_mode = 0;
+                ServiceReply::ok(vec![])
+            }
+            // SetGyroscopeZeroDriftMode(79): mode(i32, NO padding before it)@4.
+            79 => {
+                self.state.lock().six_axis.gyroscope_zero_drift_mode = read_i32(ctx.input, 4);
+                ServiceReply::ok(vec![])
+            }
+            // GetGyroscopeZeroDriftMode(80) -> i32 mode.
+            80 => ServiceReply::ok(
+                self.state
+                    .lock()
+                    .six_axis
+                    .gyroscope_zero_drift_mode
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            // ResetGyroscopeZeroDriftMode(81): reset to Standard(1).
+            81 => {
+                self.state.lock().six_axis.gyroscope_zero_drift_mode = 1;
+                ServiceReply::ok(vec![])
+            }
+            // IsSixAxisSensorAtRest(82) -> bool: true when live gyro velocity is near zero.
+            82 => ServiceReply::ok(vec![u8::from(self.is_six_axis_at_rest(ctx))]),
+            // IsFirmwareUpdateAvailableForSixAxisSensor(83) -> bool: readonly false.
+            83 => ServiceReply::ok(vec![0]),
+            // EnableSixAxisSensorUnalteredPassthrough(84): enabled = u32@0 != 0.
+            84 => {
+                self.state.lock().six_axis.unaltered_passthrough_enabled =
+                    read_u32(ctx.input, 0) != 0;
+                ServiceReply::ok(vec![])
+            }
+            // IsSixAxisSensorUnalteredPassthroughEnabled(85) -> bool.
+            85 => ServiceReply::ok(vec![u8::from(
+                self.state.lock().six_axis.unaltered_passthrough_enabled,
+            )]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// Returns `true` when the player's six-axis sensor angular velocity is near zero.
+    fn is_six_axis_at_rest(&self, ctx: &ServiceContext) -> bool {
+        let handle = read_u32(ctx.input, 0);
+        let player = npad_id_to_index((handle >> 8) & 0xFF).min(MAX_CONTROLLERS - 1);
+        self.state.lock().motion[player].is_none_or(|m| {
+            let speed_sq = m.angular_velocity[0].mul_add(
+                m.angular_velocity[0],
+                m.angular_velocity[1].mul_add(
+                    m.angular_velocity[1],
+                    m.angular_velocity[2] * m.angular_velocity[2],
+                ),
+            );
+            speed_sq < 0.0025
+        })
+    }
+
+    /// Vibration commands (`IHidServer` 200-211).
+    fn vibration(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetVibrationDeviceInfo(200) -> VibrationDeviceValue{DeviceType, Position}
+            // (two i32 enums, 8 bytes). Validates the handle first.
+            200 => {
+                let device_type = ctx.input.first().copied().unwrap_or(0);
+                let player_id = ctx.input.get(1).copied().unwrap_or(0);
+                let position = ctx.input.get(2).copied().unwrap_or(0);
+                // HidUtils.IsValidNpadIdType: Player1..=Player8 (0..=7), Unknown(0x10),
+                // Handheld(0x20).
+                if !matches!(player_id, 0..=7 | 0x10 | 0x20) {
+                    return ServiceReply::err(INVALID_NPAD_ID_TYPE);
+                }
+                if position > 1 {
+                    return ServiceReply::err(INVALID_DEVICE_INDEX);
+                }
+                // Enum.IsDefined(NpadStyleIndex) -> LinearResonantActuator(1); else
+                // DeviceType 8 -> GcErm(2); else None(0).
+                let device: u32 = if matches!(device_type, 3..=7 | 32 | 33) {
+                    1
+                } else if device_type == 8 {
+                    2
+                } else {
+                    0
+                };
+                // Only a LinearResonantActuator reports a position (pos 0 -> Left(1),
+                // pos 1 -> Right(2)); position is guaranteed <= 1 here.
+                let pos: u32 = if device == 1 {
+                    u32::from(position) + 1
+                } else {
+                    0
+                };
+                let mut out = device.to_le_bytes().to_vec();
+                out.extend_from_slice(&pos.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // SendVibrationValue(201): VibrationDeviceHandle(u32)@0 + VibrationValue(16B)@4.
+            201 => {
+                let player_id = u32::from(ctx.input.get(1).copied().unwrap_or(0));
+                let player = npad_id_to_index(player_id);
+                if let Some(val) = ctx.input.get(4..20).and_then(VibrationValue::from_bytes) {
+                    self.state.lock().apply_vibration(player, val);
+                }
+                ServiceReply::ok(vec![])
+            }
+            // SendVibrationValues(206): send_data[0] = handles (u32[]), send_data[1] = values (16B[]).
+            206 => {
+                let handles = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+                let values = ctx.request.send_data.get(1).map_or(&[][..], Vec::as_slice);
+                let mut state = self.state.lock();
+                for (h_chunk, v_chunk) in handles.chunks_exact(4).zip(values.chunks_exact(16)) {
+                    let player = npad_id_to_index(u32::from(h_chunk[1]));
+                    if let Some(val) = VibrationValue::from_bytes(v_chunk) {
+                        state.apply_vibration(player, val);
+                    }
+                }
+                drop(state);
+                ServiceReply::ok(vec![])
+            }
+            // SendVibrationGcErmCommand(207) + Begin/End PermitVibrationSession(209/210).
+            207 | 209 | 210 => ServiceReply::ok(vec![]),
+            // GetActualVibrationValue(202) -> VibrationValue (4 f32).
+            202 => {
+                let player_id = u32::from(ctx.input.get(1).copied().unwrap_or(0));
+                let player = npad_id_to_index(player_id);
+                let val = self
+                    .state
+                    .lock()
+                    .vibration_values
+                    .get(player)
+                    .copied()
+                    .unwrap_or_default();
+                ServiceReply::ok(val.to_bytes().to_vec())
+            }
+            // CreateActiveVibrationDeviceList(203) -> IActiveVibrationDeviceList.
+            203 => {
+                self.pending.push(Box::new(ActiveVibrationDeviceList));
+                ServiceReply::ok(vec![])
+            }
+            // PermitVibration(204): bool @ 0.
+            204 => {
+                self.state.lock().flags.vibration_permitted =
+                    ctx.input.first().is_some_and(|&b| b != 0);
+                ServiceReply::ok(vec![])
+            }
+            // IsVibrationPermitted(205) -> bool.
+            205 => ServiceReply::ok(vec![u8::from(self.state.lock().flags.vibration_permitted)]),
+            // GetActualVibrationGcErmCommand(208) -> VibrationGcErmCommand (i64): C#'s
+            // `_vibrationGcErmCommand` is a readonly long, never assigned (0).
+            208 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
+            // IsVibrationDeviceMounted(211) -> bool: C# always writes true.
+            211 => ServiceReply::ok(vec![1]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// Console / seven-six-axis sensor commands (`IHidServer` 300-310).
+    fn console_six_axis(&self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // Console/seven-six-axis lifecycle (Activate/Start/Stop/Initialize/Finalize/
+            // ResetTimestamp): C# logs and returns Success with no output.
+            300..=307 | 310 => ServiceReply::ok(vec![]),
+            // SetSevenSixAxisSensorFusionStrength(308): Strength (f32 bits)@0.
+            308 => {
+                self.state.lock().seven_six_axis_sensor_fusion_strength =
+                    f32::from_bits(read_u32(ctx.input, 0));
+                ServiceReply::ok(vec![])
+            }
+            // GetSevenSixAxisSensorFusionStrength(309) -> f32 Strength.
+            309 => ServiceReply::ok(
+                self.state
+                    .lock()
+                    .seven_six_axis_sensor_fusion_strength
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// USB / npad device-info commands (`IHidServer` 400-406).
+    fn usb_device(&self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // IsUsbFullKeyControllerEnabled(400) -> bool.
+            400 => ServiceReply::ok(vec![u8::from(
+                self.state.lock().flags.usb_full_key_controller_enabled,
+            )]),
+            // EnableUsbFullKeyController(401): bool @ 0.
+            401 => {
+                self.state.lock().flags.usb_full_key_controller_enabled =
+                    ctx.input.first().is_some_and(|&b| b != 0);
+                ServiceReply::ok(vec![])
+            }
+            // IsUsbFullKeyControllerConnected(402)/HasBattery(403) -> bool true: C#
+            // reports the full-key controller connected and an npad battery present.
+            402 | 403 => ServiceReply::ok(vec![1]),
+            // HasLeftRightBattery(404) -> (bool left, bool right): both present.
+            404 => ServiceReply::ok(vec![1, 1]),
+            // GetNpadInterfaceType(405) -> u8: C# always writes 0.
+            405 => ServiceReply::ok(vec![0]),
+            // GetNpadLeftRightInterfaceType(406) -> (u8 left, u8 right): 0, 0.
+            406 => ServiceReply::ok(vec![0, 0]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// Palma (Poké Ball Plus) commands (`IHidServer` 500-525).
+    fn palma(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetPalmaConnectionHandle(500) -> i32 handle: C# always writes 0.
+            500 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
+            // The Palma operation commands: InitializePalma(501), PlayPalmaActivity(504),
+            // SetPalmaFrModeType(505), EnablePalmaStep(507), ResetPalmaStep(508),
+            // WritePalmaApplicationSection(510). C# logs, signals
+            // `_palmaOperationCompleteEvent`, and writes no output.
+            501 | 504 | 505 | 507 | 508 | 510 => {
+                self.palma_operation_complete_event.signal();
+                ServiceReply::ok(vec![])
+            }
+            // AcquirePalmaOperationCompleteEvent(502) -> event handle<copy>.
+            502 => {
+                self.pending_events
+                    .push(self.palma_operation_complete_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // GetPalmaOperationInfo(503) -> i64: C# always writes 0.
+            503 => ServiceReply::ok(0i64.to_le_bytes().to_vec()),
+            // Log-only Palma commands (Read*/SetPalmaUniqueCodeInvalid/
+            // SetIsPalmaAllConnectable(522)/SetPalmaBoostMode(525)): C# logs and returns Success.
+            506 | 509 | 511 | 512 | 522 | 525 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// Communication-mode + touch-screen config commands (`IHidServer` 1000-1004).
+    fn comms(&self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // SetNpadCommunicationMode(1000): mode(i64)@0, aruid@8.
+            1000 => {
+                if let Some(b) = ctx.input.get(..8) {
+                    self.state.lock().npad_communication_mode =
+                        u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetNpadCommunicationMode(1001) -> i64 mode.
+            1001 => ServiceReply::ok(
+                self.state
+                    .lock()
+                    .npad_communication_mode
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            // SetTouchScreenConfiguration(1002)/SetTouchScreenResolution(1004): C#
+            // C# logs and returns Success with no output.
+            1002 | 1004 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// The `IAppletResource` sub-object: exposes the HID shared-memory handle.
+pub struct AppletResource {
+    shared_memory: ServiceMemory,
+    pending: Vec<ServiceMemory>,
+}
+
+impl IpcService for AppletResource {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetSharedMemoryHandle -> handle<copy> to the live npad/input block.
+            0 => {
+                self.pending.push(self.shared_memory.clone());
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_memories(&mut self) -> Vec<ServiceMemory> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HidServer, HidState};
+    use crate::services::hid::shared_memory::NpadStyleTag;
+    use crate::sf::cmif::{self, CmifOutHeader};
+    use crate::sf::hipc::HipcMessage;
+    use crate::sf::server::{SM_HANDLE, ServerManager, service_name};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    fn req(command_id: u32, args: &[u8]) -> Vec<u8> {
+        HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command_id, args),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    fn out_result(reply: &[u8]) -> u32 {
+        CmifOutHeader::parse(&HipcMessage::parse(reply).unwrap().raw_data)
+            .unwrap()
+            .result
+    }
+
+    fn out_u32(reply: &[u8]) -> u32 {
+        u32::from_le_bytes(
+            HipcMessage::parse(reply).unwrap().raw_data[16..20]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    /// E2E: a guest opens `hid`, creates an applet resource, fetches the
+    /// shared-memory handle, and configures + reads back the supported style set.
+    #[test]
+    fn guest_drives_hid_over_ipc() {
+        let state = Arc::new(Mutex::new(HidState::new()));
+        let mut server = ServerManager::new();
+        server.register_service("hid", Box::new(HidServer::new(Arc::clone(&state))));
+
+        let get = req(1, &service_name("hid").to_le_bytes());
+        let hid = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        // CreateAppletResource -> IAppletResource sub-object.
+        let reply = server.process(hid, &req(0, &[])).unwrap();
+        assert_eq!(out_result(&reply), 0);
+        let applet = HipcMessage::parse(&reply).unwrap().move_handles[0];
+        assert_ne!(applet, hid);
+
+        // GetSharedMemoryHandle -> a real handle backing the live input block.
+        let reply = server.process(applet, &req(0, &[])).unwrap();
+        let shm_handle = HipcMessage::parse(&reply).unwrap().copy_handles[0];
+        // The handle reads the actual `0x40000`-byte shared memory (not a fake).
+        let block = server.read_memory(shm_handle).expect("real shared memory");
+        assert_eq!(block.len(), super::super::shared_memory::SHARED_MEMORY_SIZE);
+        // It reflects live state: an input tick with a configured controller
+        // changes the bytes the guest reads.
+        let before = block;
+        {
+            let mut st = state.lock();
+            st.npads.configure(
+                0,
+                crate::services::hid::npad_devices::controller_type::PRO_CONTROLLER,
+            );
+            st.tick_input();
+        }
+        assert_ne!(server.read_memory(shm_handle).unwrap(), before);
+
+        // SetSupportedNpadStyleSet(FullKey | Handheld) then read it back.
+        let style = (NpadStyleTag::FULL_KEY | NpadStyleTag::HANDHELD).bits();
+        let mut args = style.to_le_bytes().to_vec();
+        args.extend_from_slice(&[0u8; 12]); // padding + aruid
+        assert_eq!(
+            out_result(&server.process(hid, &req(100, &args)).unwrap()),
+            0
+        );
+        let reply = server.process(hid, &req(101, &[0u8; 8])).unwrap();
+        assert_eq!(out_u32(&reply), style);
+
+        // SetNpadJoyHoldType(.., 1) then read it back; ActivateNpad succeeds
+        // AND connects the configured Player1 synchronously (C# ActiveNpadImpl
+        // runs the priming updates, which Remap/SetupNpad into shared memory).
+        let mut hold = vec![0u8; 8]; // aruid
+        hold.extend_from_slice(&1u64.to_le_bytes());
+        assert_eq!(
+            out_result(&server.process(hid, &req(120, &hold)).unwrap()),
+            0
+        );
+        let reply = server.process(hid, &req(121, &[0u8; 8])).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(
+                HipcMessage::parse(&reply).unwrap().raw_data[16..24]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+        assert_eq!(
+            out_result(&server.process(hid, &req(103, &[0u8; 8])).unwrap()),
+            0
+        );
+        let (active, style, ring_count) = {
+            let st = state.lock();
+            (
+                st.npads.active,
+                st.shared_memory.npads[0].style_set,
+                st.shared_memory.npads[0].full_key.count(),
+            )
+        };
+        assert!(active, "ActivateNpad set Npads.Active");
+        assert_eq!(
+            style,
+            NpadStyleTag::FULL_KEY,
+            "the configured Player1 ProController connected"
+        );
+        assert!(
+            ring_count > 0,
+            "the priming updates pre-filled the sample ring"
+        );
+
+        // ActivateNpadWithRevision (109): the controller-setup command the SDK
+        // asserted on (svcBreak 0xf601) when it was unimplemented -- now acks.
+        assert_eq!(
+            out_result(&server.process(hid, &req(109, &[0u8; 16])).unwrap()),
+            0
+        );
+
+        // SetNpadHandheldActivationMode (128): aruid @ 0, mode @ 8. Defaults to
+        // Dual (0); set Single (1) and read it back via GetNpad... (129). This
+        // was the boot's `svcBreak(0xf601)` when 128 was unimplemented.
+        let reply = server.process(hid, &req(129, &[0u8; 8])).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(
+                HipcMessage::parse(&reply).unwrap().raw_data[16..24]
+                    .try_into()
+                    .unwrap()
+            ),
+            0 // Dual default
+        );
+        let mut mode = vec![0u8; 8]; // aruid
+        mode.extend_from_slice(&1u64.to_le_bytes()); // Single
+        assert_eq!(
+            out_result(&server.process(hid, &req(128, &mode)).unwrap()),
+            0
+        );
+        let reply = server.process(hid, &req(129, &[0u8; 8])).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(
+                HipcMessage::parse(&reply).unwrap().raw_data[16..24]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+
+        // GetPlayerLedPattern(Player1) -> 0b0001.
+        let reply = server.process(hid, &req(108, &0u32.to_le_bytes())).unwrap();
+        assert_eq!(out_result(&reply), 0);
+        assert_eq!(
+            u64::from_le_bytes(
+                HipcMessage::parse(&reply).unwrap().raw_data[16..24]
+                    .try_into()
+                    .unwrap()
+            ),
+            0b0001
+        );
+
+        // AcquireNpadStyleSetUpdateEventHandle (106) -> a real (signalled) event
+        // handle the game waits on.
+        let reply = server.process(hid, &req(106, &[0u8; 16])).unwrap();
+        assert_eq!(out_result(&reply), 0);
+        let evt = HipcMessage::parse(&reply).unwrap().copy_handles[0];
+        assert_ne!(evt, hid);
+        assert_ne!(evt, 0);
+    }
+
+    #[test]
+    fn npad_management_command_block() {
+        let state = Arc::new(Mutex::new(HidState::new()));
+        let mut server = ServerManager::new();
+        server.register_service("hid", Box::new(HidServer::new(Arc::clone(&state))));
+        let get = req(1, &service_name("hid").to_le_bytes());
+        let hid = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        // The void no-ops (merge/Lr-assignment/swap/center-clamp) ack Success.
+        for id in [125u32, 126, 127, 130, 134] {
+            assert_eq!(
+                out_result(&server.process(hid, &req(id, &[0u8; 20])).unwrap()),
+                0,
+                "cmd {id}"
+            );
+        }
+
+        // UnintendedHomeButtonInputProtection defaults false (131), is enabled (132),
+        // then reads back true.
+        let reply = server.process(hid, &req(131, &[0u8; 12])).unwrap();
+        assert_eq!(HipcMessage::parse(&reply).unwrap().raw_data[16], 0);
+        let mut on = vec![1u8];
+        on.extend_from_slice(&[0u8; 12]);
+        assert_eq!(out_result(&server.process(hid, &req(132, &on)).unwrap()), 0);
+        let reply = server.process(hid, &req(131, &[0u8; 12])).unwrap();
+        assert_eq!(HipcMessage::parse(&reply).unwrap().raw_data[16], 1);
+
+        // SetNpadJoyAssignmentModeSingleWithDestination (133) -> (false, 0): the
+        // emulator does no joy reassignment.
+        let reply = server.process(hid, &req(133, &[0u8; 16])).unwrap();
+        assert_eq!(out_result(&reply), 0);
+        let raw = HipcMessage::parse(&reply).unwrap().raw_data;
+        assert_eq!(raw[16], 0); // npadIdTypeIsSet = false
+        assert_eq!(u32::from_le_bytes(raw[17..21].try_into().unwrap()), 0); // npadIdTypeSet
+    }
+
+    /// The reply's return-data bytes (after the 16-byte CMIF out header).
+    fn out_data(reply: &[u8]) -> Vec<u8> {
+        HipcMessage::parse(reply).unwrap().raw_data[16..].to_vec()
+    }
+
+    fn hid_server() -> (Arc<Mutex<HidState>>, ServerManager, u32) {
+        let state = Arc::new(Mutex::new(HidState::new()));
+        let mut server = ServerManager::new();
+        server.register_service("hid", Box::new(HidServer::new(Arc::clone(&state))));
+        let get = req(1, &service_name("hid").to_le_bytes());
+        let hid = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+        (state, server, hid)
+    }
+
+    /// The six-axis (motion) sensor + gesture family (`IHidServer` 60-92): lifecycle
+    /// no-ops ack Success, and the fusion / accelerometer / gyroscope parameters
+    /// round-trip through the stored state exactly as C# does.
+    #[test]
+    fn six_axis_sensor_command_family() {
+        let (_state, mut server, hid) = hid_server();
+
+        // Lifecycle no-ops ack Success (an unrouted id would svcBreak the SDK).
+        for id in [60u32, 61, 66, 67, 91, 92] {
+            assert_eq!(
+                out_result(&server.process(hid, &req(id, &[0u8; 16])).unwrap()),
+                0,
+                "cmd {id}"
+            );
+        }
+
+        // Fusion enabled: default false (68), enable via u32@0 (69), reads true.
+        assert_eq!(
+            out_data(&server.process(hid, &req(68, &[0u8; 16])).unwrap())[0],
+            0
+        );
+        assert_eq!(
+            out_result(&server.process(hid, &req(69, &1u32.to_le_bytes())).unwrap()),
+            0
+        );
+        assert_eq!(
+            out_data(&server.process(hid, &req(68, &[0u8; 16])).unwrap())[0],
+            1
+        );
+
+        // Fusion params (70): C# reads RevisePower@8 / ReviseRange@12 as i32 into float
+        // fields, so 5 and 7 become 5.0 and 7.0; GetSixAxisSensorFusionParameters(71)
+        // echoes them.
+        let mut args = vec![0u8; 8]; // handle@0 + pad@4
+        args.extend_from_slice(&5i32.to_le_bytes()); // RevisePower@8
+        args.extend_from_slice(&7i32.to_le_bytes()); // ReviseRange@12
+        args.extend_from_slice(&0u64.to_le_bytes()); // aruid@16
+        assert_eq!(
+            out_result(&server.process(hid, &req(70, &args)).unwrap()),
+            0
+        );
+        let d = out_data(&server.process(hid, &req(71, &[0u8; 16])).unwrap());
+        assert_eq!(d[0..4], 5.0f32.to_le_bytes());
+        assert_eq!(d[4..8], 7.0f32.to_le_bytes());
+
+        // Gyroscope zero-drift mode defaults to Standard(1) (80); set Tight(2) via mode@4
+        // (no padding) (79); reset (81) returns to Standard(1).
+        let read_gyro = |server: &mut ServerManager| {
+            i32::from_le_bytes(
+                out_data(&server.process(hid, &req(80, &[0u8; 16])).unwrap())[0..4]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(read_gyro(&mut server), 1);
+        let mut m = vec![0u8; 4]; // handle@0
+        m.extend_from_slice(&2i32.to_le_bytes()); // mode@4
+        assert_eq!(out_result(&server.process(hid, &req(79, &m)).unwrap()), 0);
+        assert_eq!(read_gyro(&mut server), 2);
+        assert_eq!(
+            out_result(&server.process(hid, &req(81, &[0u8; 16])).unwrap()),
+            0
+        );
+        assert_eq!(read_gyro(&mut server), 1);
+
+        // IsSixAxisSensorAtRest(82) -> true (no motion); firmware-update(83) -> false.
+        assert_eq!(
+            out_data(&server.process(hid, &req(82, &[0u8; 16])).unwrap())[0],
+            1
+        );
+        assert_eq!(
+            out_data(&server.process(hid, &req(83, &[0u8; 16])).unwrap())[0],
+            0
+        );
+
+        // GetSixAxisSensorLifoHandle(62) -> a null (0) copy handle (C# MakeCopy(0)).
+        let reply = server.process(hid, &req(62, &0i32.to_le_bytes())).unwrap();
+        assert_eq!(HipcMessage::parse(&reply).unwrap().copy_handles, vec![0u32]);
+    }
+
+    /// The vibration / console / USB / Palma / communication-mode families: the C#
+    /// return values (incl. the `_vibrationPermitted = true` default) and the vended
+    /// `IActiveVibrationDeviceList` sub-object + Palma event.
+    #[test]
+    fn vibration_and_peripheral_command_families() {
+        let (_state, mut server, hid) = hid_server();
+
+        // Vibration permitted defaults to TRUE (C# ctor). IsVibrationPermitted(205).
+        assert_eq!(
+            out_data(&server.process(hid, &req(205, &[])).unwrap())[0],
+            1
+        );
+        // PermitVibration(204) false, then reads back false.
+        assert_eq!(
+            out_result(&server.process(hid, &req(204, &[0u8])).unwrap()),
+            0
+        );
+        assert_eq!(
+            out_data(&server.process(hid, &req(205, &[])).unwrap())[0],
+            0
+        );
+
+        // GetVibrationDeviceInfo(200) for a FullKey handle (DeviceType 3, Player1, pos 0)
+        // -> LinearResonantActuator(1), Left(1).
+        let d = out_data(&server.process(hid, &req(200, &[3u8, 0, 0, 0])).unwrap());
+        assert_eq!(u32::from_le_bytes(d[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(d[4..8].try_into().unwrap()), 1);
+        // Invalid npadId (9) -> non-Success (InvalidNpadIdType).
+        assert_ne!(
+            out_result(&server.process(hid, &req(200, &[3u8, 9, 0, 0])).unwrap()),
+            0
+        );
+
+        // GetActualVibrationValue(202) -> neutral (0, 160, 0, 320).
+        let d = out_data(&server.process(hid, &req(202, &[0u8; 12])).unwrap());
+        assert_eq!(d[4..8], 160.0f32.to_le_bytes());
+        assert_eq!(d[12..16], 320.0f32.to_le_bytes());
+        // GcErmCommand(208) -> 0; IsVibrationDeviceMounted(211) -> true.
+        assert_eq!(
+            u64::from_le_bytes(
+                out_data(&server.process(hid, &req(208, &[0u8; 12])).unwrap())[0..8]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            out_data(&server.process(hid, &req(211, &[0u8; 12])).unwrap())[0],
+            1
+        );
+
+        // CreateActiveVibrationDeviceList(203) -> sub-object; its cmd 0 acks Success.
+        let reply = server.process(hid, &req(203, &[])).unwrap();
+        let dev_list = HipcMessage::parse(&reply).unwrap().move_handles[0];
+        assert_eq!(
+            out_result(
+                &server
+                    .process(dev_list, &req(0, &0i32.to_le_bytes()))
+                    .unwrap()
+            ),
+            0
+        );
+
+        // Console seven-six-axis fusion strength: set f32 (308), read back (309).
+        assert_eq!(
+            out_result(
+                &server
+                    .process(hid, &req(308, &1.5f32.to_le_bytes()))
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            out_data(&server.process(hid, &req(309, &[0u8; 8])).unwrap())[0..4],
+            1.5f32.to_le_bytes()
+        );
+        // Console lifecycle no-op (300) acks Success.
+        assert_eq!(
+            out_result(&server.process(hid, &req(300, &[0u8; 8])).unwrap()),
+            0
+        );
+
+        // USB device: Enable(401) then IsEnabled(400); Connected(402)/battery(404)/
+        // interface type(406) fixed values.
+        assert_eq!(
+            out_data(&server.process(hid, &req(400, &[])).unwrap())[0],
+            0
+        );
+        assert_eq!(
+            out_result(&server.process(hid, &req(401, &[1u8])).unwrap()),
+            0
+        );
+        assert_eq!(
+            out_data(&server.process(hid, &req(400, &[])).unwrap())[0],
+            1
+        );
+        assert_eq!(
+            out_data(&server.process(hid, &req(402, &0u32.to_le_bytes())).unwrap())[0],
+            1
+        );
+        let d = out_data(&server.process(hid, &req(404, &0u32.to_le_bytes())).unwrap());
+        assert_eq!((d[0], d[1]), (1, 1));
+        let d = out_data(&server.process(hid, &req(406, &0u32.to_le_bytes())).unwrap());
+        assert_eq!((d[0], d[1]), (0, 0));
+
+        // Palma: connection handle(500) -> 0; operation-complete event(502) -> a handle;
+        // PlayPalmaActivity(504) signals + acks; GetPalmaOperationInfo(503) -> 0.
+        assert_eq!(
+            i32::from_le_bytes(
+                out_data(&server.process(hid, &req(500, &[0u8; 12])).unwrap())[0..4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        let reply = server.process(hid, &req(502, &0i32.to_le_bytes())).unwrap();
+        assert!(!HipcMessage::parse(&reply).unwrap().copy_handles.is_empty());
+        assert_eq!(
+            out_result(&server.process(hid, &req(504, &[0u8; 16])).unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                out_data(&server.process(hid, &req(503, &[0u8; 4])).unwrap())[0..8]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+
+        // Communication mode: Set(1000) i64 mode 3, Get(1001) echoes it.
+        let mut cm = 3u64.to_le_bytes().to_vec();
+        cm.extend_from_slice(&0u64.to_le_bytes()); // aruid
+        assert_eq!(
+            out_result(&server.process(hid, &req(1000, &cm)).unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                out_data(&server.process(hid, &req(1001, &[])).unwrap())[0..8]
+                    .try_into()
+                    .unwrap()
+            ),
+            3
+        );
+    }
+
+    struct MockPad {
+        rumble_log: Mutex<Vec<(f32, f32, u32)>>,
+    }
+
+    impl ryujinx_input::Gamepad for MockPad {
+        fn id(&self) -> &'static str {
+            "mock-pad-0"
+        }
+        fn name(&self) -> &'static str {
+            "Mock Pad"
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn features(&self) -> ryujinx_input::GamepadFeaturesFlag {
+            ryujinx_input::GamepadFeaturesFlag::RUMBLE | ryujinx_input::GamepadFeaturesFlag::MOTION
+        }
+        fn is_pressed(&self, button: ryujinx_input::GamepadButtonInputId) -> bool {
+            button == ryujinx_input::GamepadButtonInputId::B
+        }
+        fn stick(&self, stick: ryujinx_input::StickInputId) -> (f32, f32) {
+            match stick {
+                ryujinx_input::StickInputId::Left => (0.0, 0.5),
+                _ => (0.0, 0.0),
+            }
+        }
+        fn motion(&self, source: ryujinx_input::MotionInputId) -> [f32; 3] {
+            match source {
+                ryujinx_input::MotionInputId::Accelerometer => [0.0, 0.0, -1.0],
+                ryujinx_input::MotionInputId::Gyroscope => [0.25, 0.0, 0.0],
+                _ => [0.0; 3],
+            }
+        }
+        fn set_trigger_threshold(&self, _threshold: f32) {}
+        fn set_led(&self, _packed_rgb: u32) {}
+        fn rumble(&self, low_frequency: f32, high_frequency: f32, duration_ms: u32) {
+            self.rumble_log
+                .lock()
+                .push((low_frequency, high_frequency, duration_ms));
+        }
+    }
+
+    struct MockDriver(Arc<MockPad>);
+    impl ryujinx_input::GamepadDriver for MockDriver {
+        fn driver_name(&self) -> &'static str {
+            "mock"
+        }
+        fn gamepad_ids(&self) -> Vec<String> {
+            vec!["mock-pad-0".to_owned()]
+        }
+        fn gamepad(&self, id: &str) -> Option<Arc<dyn ryujinx_input::Gamepad>> {
+            (id == "mock-pad-0").then(|| Arc::clone(&self.0) as Arc<dyn ryujinx_input::Gamepad>)
+        }
+    }
+
+    #[test]
+    fn live_input_keyboard_gamepad_rumble_touch_and_motion() {
+        use super::{MotionInput, TouchPoint, VibrationValue};
+        use crate::services::hid::npad::NpadButton;
+        use crate::services::hid::npad_devices::controller_type;
+        use ryujinx_input::Key;
+
+        let (state, mut server, hid) = hid_server();
+        let pad = Arc::new(MockPad {
+            rumble_log: Mutex::new(Vec::new()),
+        });
+        {
+            let mut st = state.lock();
+            st.set_gamepad_driver(Arc::new(MockDriver(Arc::clone(&pad))));
+            st.npads.configure(0, controller_type::PRO_CONTROLLER);
+            st.keyboard.set_pressed(Key::Z, true); // Pro Controller A
+            st.keyboard.set_pressed(Key::D, true); // Left Stick +X
+            st.touches.push(TouchPoint {
+                delta_time: 0,
+                attributes: 0,
+                finger_id: 7,
+                x: 640,
+                y: 360,
+                diameter_x: 10,
+                diameter_y: 12,
+                angle: 0,
+            });
+            st.motion[0] = Some(MotionInput {
+                acceleration: [0.1, -0.2, -0.95],
+                angular_velocity: [0.5, 0.0, 0.0],
+                angle: [0.05, 0.0, 0.0],
+                ..MotionInput::default()
+            });
+        }
+
+        // ActivateNpad connects Player1, then tick_input writes live keyboard + gamepad + touch + motion.
+        assert_eq!(
+            out_result(&server.process(hid, &req(103, &[0u8; 8])).unwrap()),
+            0
+        );
+        state.lock().tick_input();
+
+        let (latest, touch, six) = {
+            let st = state.lock();
+            (
+                st.shared_memory.npads[0].full_key.latest(),
+                st.shared_memory.latest_touch(),
+                st.shared_memory.npads[0].full_key_six_axis.latest(),
+            )
+        };
+        assert!(
+            latest.buttons.contains(NpadButton::A),
+            "keyboard Z -> NpadButton::A"
+        );
+        assert!(
+            latest.buttons.contains(NpadButton::B),
+            "mock gamepad B -> NpadButton::B"
+        );
+        assert!(
+            latest.analog_stick_l.x > 30_000,
+            "keyboard D -> left stick +X"
+        );
+        assert_eq!(touch.touches_count, 1);
+        assert_eq!(touch.touches[0].finger_id, 7);
+        assert_eq!((touch.touches[0].x, touch.touches[0].y), (640, 360));
+        assert!((six.angular_velocity[0] - 0.5).abs() < 1e-4);
+
+        // IsSixAxisSensorAtRest(82) returns false (0) while gyro angular velocity is 0.5 rad/s.
+        assert_eq!(
+            out_data(&server.process(hid, &req(82, &[0u8; 16])).unwrap())[0],
+            0
+        );
+        // Zeroing gyro velocity brings it back to rest -> true (1).
+        state.lock().motion[0] = Some(MotionInput::default());
+        assert_eq!(
+            out_data(&server.process(hid, &req(82, &[0u8; 16])).unwrap())[0],
+            1
+        );
+
+        // SendVibrationValue(201) -> forwards rumble to MockPad + readable via GetActualVibrationValue(202).
+        let vib = VibrationValue {
+            amplitude_low: 0.75,
+            frequency_low: 160.0,
+            amplitude_high: 0.4,
+            frequency_high: 320.0,
+        };
+        let mut vib_args = vec![3u8, 0, 0, 0]; // VibrationDeviceHandle: FullKey, Player1, pos 0
+        vib_args.extend_from_slice(&vib.to_bytes());
+        assert_eq!(
+            out_result(&server.process(hid, &req(201, &vib_args)).unwrap()),
+            0
+        );
+
+        let log = pad.rumble_log.lock();
+        assert_eq!(log.len(), 1);
+        assert!((log[0].0 - 0.75).abs() < 1e-5);
+        assert!((log[0].1 - 0.4).abs() < 1e-5);
+        drop(log);
+
+        let readback = out_data(
+            &server
+                .process(hid, &req(202, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+                .unwrap(),
+        );
+        let parsed = VibrationValue::from_bytes(&readback).expect("16B vibration value");
+        assert!((parsed.amplitude_low - 0.75).abs() < 1e-5);
+        assert!((parsed.amplitude_high - 0.4).abs() < 1e-5);
+    }
+}

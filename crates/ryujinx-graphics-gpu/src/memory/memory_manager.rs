@@ -1,0 +1,1312 @@
+//! GPU virtual memory manager -- 2-level page table for GPU VA -> CPU PA.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.MemoryManager`.
+//!
+//! The GPU has its own 40-bit virtual address space. This module translates
+//! GPU virtual addresses to CPU physical addresses using a two-level page
+//! table (14 + 14 + 12 = 40 bits).
+//!
+//! Page table entries pack the physical address in the lower 56 bits and
+//! the [`PteKind`] in the upper 8 bits representing the memory kind.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use ryujinx_memory::range::{AddressRange, MemoryRange, MultiRange};
+
+use super::pte_kind::PteKind;
+use super::unmap_event_args::UnmapEventArgs;
+
+// ---------------------------------------------------------------------------
+// Page-table geometry
+// ---------------------------------------------------------------------------
+
+/// Number of bits for the level-0 index (top level).
+const PT_LVL0_BITS: u32 = 14;
+/// Number of bits for the level-1 index (bottom level).
+const PT_LVL1_BITS: u32 = 14;
+/// Number of bits for the page offset.
+pub const PT_PAGE_BITS: u32 = 12;
+
+/// Number of entries in a level-0 table.
+const PT_LVL0_SIZE: usize = 1 << PT_LVL0_BITS;
+/// Number of entries in a level-1 table.
+const PT_LVL1_SIZE: usize = 1 << PT_LVL1_BITS;
+/// Page size in bytes (4 KiB).
+pub const PAGE_SIZE: u64 = 1 << PT_PAGE_BITS;
+
+/// Mask for the level-0 index.
+const PT_LVL0_MASK: u64 = (PT_LVL0_SIZE as u64) - 1;
+/// Mask for the level-1 index.
+const PT_LVL1_MASK: u64 = (PT_LVL1_SIZE as u64) - 1;
+/// Mask for the page offset.
+pub const PAGE_MASK: u64 = PAGE_SIZE - 1;
+
+/// Starting bit position of the level-0 index in a VA.
+const PT_LVL0_BIT: u32 = PT_PAGE_BITS + PT_LVL1_BITS;
+/// Starting bit position of the level-1 index in a VA.
+const PT_LVL1_BIT: u32 = PT_PAGE_BITS;
+/// Total address space bits (40).
+const ADDRESS_SPACE_BITS: u32 = PT_PAGE_BITS + PT_LVL1_BITS + PT_LVL0_BITS;
+
+/// Sentinel value for unmapped page table entries.
+pub const PTE_UNMAPPED: u64 = u64::MAX;
+
+// ---------------------------------------------------------------------------
+// Physical memory operations trait
+// ---------------------------------------------------------------------------
+
+/// Operations that [`MemoryManager`] needs from the underlying physical memory.
+///
+/// This trait is object-safe (no generic methods) so it can be used as
+/// `dyn PhysicalMemoryOps`. Corresponds to the subset of C#
+/// `PhysicalMemory` methods used by `MemoryManager`.
+pub trait PhysicalMemoryOps: Send + Sync {
+    /// Read bytes from physical memory into `data`.
+    fn read(&self, pa: u64, data: &mut [u8]);
+
+    /// Read bytes from physical memory with read tracking.
+    fn read_tracked(&self, pa: u64, data: &mut [u8]);
+
+    /// Get a span of bytes from physical memory.
+    fn get_span(&self, pa: u64, size: usize, tracked: bool) -> Vec<u8>;
+
+    /// Write data to physical memory with write tracking.
+    fn write(&self, pa: u64, data: &[u8]);
+
+    /// Write data to physical memory destined for a tracked resource.
+    fn write_tracked_resource(&self, pa: u64, data: &[u8]);
+
+    /// Write data to physical memory without write tracking.
+    fn write_untracked(&self, pa: u64, data: &[u8]);
+
+    /// Write data, returning `true` if the data actually changed.
+    fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool;
+
+    /// Check if a physical address is mapped.
+    fn is_mapped(&self, pa: u64) -> bool;
+}
+
+/// Shared physical memory (e.g. the per-process `Arc<PhysicalMemory>` held by
+/// the context registry) is usable as a `MemoryManager` backing.
+impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
+    fn read(&self, pa: u64, data: &mut [u8]) {
+        (**self).read(pa, data);
+    }
+    fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+        (**self).read_tracked(pa, data);
+    }
+    fn get_span(&self, pa: u64, size: usize, tracked: bool) -> Vec<u8> {
+        (**self).get_span(pa, size, tracked)
+    }
+    fn write(&self, pa: u64, data: &[u8]) {
+        (**self).write(pa, data);
+    }
+    fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+        (**self).write_tracked_resource(pa, data);
+    }
+    fn write_untracked(&self, pa: u64, data: &[u8]) {
+        (**self).write_untracked(pa, data);
+    }
+    fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+        (**self).write_with_redundancy_check(pa, data)
+    }
+    fn is_mapped(&self, pa: u64) -> bool {
+        (**self).is_mapped(pa)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unmap event handler type
+// ---------------------------------------------------------------------------
+
+/// Callback invoked when GPU virtual memory is unmapped.
+pub type UnmapHandler = Box<dyn Fn(&mut UnmapEventArgs) + Send + Sync>;
+
+// ---------------------------------------------------------------------------
+// MemoryManager
+// ---------------------------------------------------------------------------
+
+/// GPU memory manager with a 2-level page table.
+///
+/// Translates 40-bit GPU virtual addresses to CPU physical addresses.
+/// Implements the `WritableBlock` trait from `ryujinx-memory` for GPU VA
+/// write access.
+pub struct MemoryManager {
+    /// Physical memory backing.
+    physical: Box<dyn PhysicalMemoryOps>,
+    /// Two-level page table. Level-0 is fixed at construction; level-1 tables
+    /// are created once on demand and their entries are atomics, so
+    /// translation is lock-free while `map`/`unmap` run concurrently -- the
+    /// C# model exactly (`Volatile.Read/Write` on `_pageTable` entries, HLE
+    /// `MapBufferEx` mapping while the GPU thread translates).
+    page_table: Vec<std::sync::OnceLock<Box<[AtomicU64]>>>,
+    /// Serializes `map`/`unmap` against each other (C# `lock (_pageTable)`).
+    /// Translation does NOT take this lock.
+    map_lock: parking_lot::Mutex<()>,
+    /// Event handlers for memory unmap notifications.
+    unmap_handlers: parking_lot::Mutex<Vec<UnmapHandler>>,
+    /// Counter events cache, keyed by GPU virtual address.
+    counter_cache: super::counter_cache::CounterCache,
+    /// Pending GPU-counter write-backs: results to write to guest memory once
+    /// the GPU finishes counting. See [`flush_counter_writebacks`](Self::flush_counter_writebacks).
+    counter_writebacks: parking_lot::Mutex<Vec<PendingCounterWrite>>,
+}
+
+/// A GPU counter result waiting to be written back to guest memory.
+///
+/// The Rust equivalent of C# `SemaphoreUpdater.ReportCounter`'s `resultHandler`
+/// closure (which captures the GPU VA, the report-time timestamp, the counter
+/// event, and the channel's memory manager). Here the memory manager owns the
+/// list and writes to itself, so no separate memory handle is captured.
+struct PendingCounterWrite {
+    /// Guest GPU virtual address to write the `CounterData` to.
+    gpu_va: u64,
+    /// The counter event whose result this write delivers.
+    event: Arc<dyn ryujinx_graphics_gal::CounterEvent>,
+    /// The GPU timestamp captured when the counter was reported.
+    ticks: u64,
+}
+
+impl MemoryManager {
+    /// Creates a new GPU memory manager backed by the given physical memory.
+    #[must_use]
+    pub fn new(physical: Box<dyn PhysicalMemoryOps>) -> Self {
+        let page_table = (0..PT_LVL0_SIZE)
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        Self {
+            physical,
+            page_table,
+            map_lock: parking_lot::Mutex::new(()),
+            unmap_handlers: parking_lot::Mutex::new(Vec::new()),
+            counter_cache: super::counter_cache::CounterCache::new(),
+            counter_writebacks: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers an unmap event handler.
+    pub fn add_unmap_handler(&self, handler: UnmapHandler) {
+        self.unmap_handlers.lock().push(handler);
+    }
+
+    /// Returns a reference to the physical memory backing.
+    #[must_use]
+    pub fn physical(&self) -> &dyn PhysicalMemoryOps {
+        &*self.physical
+    }
+
+    /// Returns a reference to the counter cache.
+    ///
+    /// The cache is interior-mutable, so counter reports can update it through
+    /// the shared `&MemoryManager` every GPU engine holds.
+    #[must_use]
+    pub const fn counter_cache(&self) -> &super::counter_cache::CounterCache {
+        &self.counter_cache
+    }
+
+    /// Queues a GPU-counter result to be written back to `gpu_va` once the GPU
+    /// finishes counting. `ticks` is the GPU timestamp captured at report time.
+    ///
+    /// The actual write happens in [`flush_counter_writebacks`](Self::flush_counter_writebacks).
+    /// Mirrors C# `SemaphoreUpdater.ReportCounter` registering its `resultHandler`.
+    pub fn queue_counter_writeback(
+        &self,
+        gpu_va: u64,
+        event: Arc<dyn ryujinx_graphics_gal::CounterEvent>,
+        ticks: u64,
+    ) {
+        self.counter_writebacks.lock().push(PendingCounterWrite {
+            gpu_va,
+            event,
+            ticks,
+        });
+    }
+
+    /// Writes back every pending GPU-counter result whose query has completed.
+    ///
+    /// For each queued write-back: a still-invalid counter (its region was
+    /// unmapped) is dropped without writing; a completed counter has its
+    /// `{counter, timestamp}` pair written to its GPU VA and is removed; a
+    /// counter still in flight is left for a later sweep. Mirrors the body of
+    /// C# `SemaphoreUpdater.ReportCounter`'s `resultHandler` (which writes
+    /// `CounterData` to the GPU VA when the result arrives, unless invalid).
+    ///
+    /// Call after [`BackendRenderer::update_counters`](ryujinx_graphics_gal::traits::BackendRenderer::update_counters),
+    /// which resolves the backend queries the pending results read.
+    pub fn flush_counter_writebacks(&self) {
+        self.counter_writebacks.lock().retain(|p| {
+            if p.event.invalid() {
+                // The counter's memory region was unmapped; drop without writing.
+                return false;
+            }
+            let Some(result) = p.event.poll_result() else {
+                // Still in flight -- keep it for a later sweep.
+                return true;
+            };
+            // CounterData: { counter: u64, timestamp: u64 } as little-endian
+            // bytes (matches the `#[repr(C)]` struct the Payload path writes).
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&result.to_le_bytes());
+            bytes[8..].copy_from_slice(&p.ticks.to_le_bytes());
+            self.write(p.gpu_va, &bytes);
+            false
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Read operations
+    // -----------------------------------------------------------------------
+
+    /// Reads a value of type `T` from GPU mapped memory.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the memory contains a valid `T`.
+    #[must_use]
+    pub unsafe fn read_val<T: Copy>(&self, va: u64, tracked: bool) -> T {
+        let size = size_of::<T>();
+        let mut buf = vec![0u8; size];
+
+        if self.is_contiguous(va, size) {
+            let pa = self.translate(va);
+            if tracked {
+                self.physical.read_tracked(pa, &mut buf);
+            } else {
+                self.physical.read(pa, &mut buf);
+            }
+        } else {
+            self.read_impl(va, &mut buf, tracked);
+        }
+
+        unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<T>()) }
+    }
+
+    /// Gets a span of data from GPU mapped memory.
+    #[must_use]
+    pub fn get_span(&self, va: u64, size: usize, tracked: bool) -> Vec<u8> {
+        if self.is_contiguous(va, size) {
+            self.physical.get_span(self.translate(va), size, tracked)
+        } else {
+            let mut data = vec![0u8; size];
+            self.read_impl(va, &mut data, tracked);
+            data
+        }
+    }
+
+    /// Gets a span of data from GPU mapped memory up to the last mapped page.
+    ///
+    /// Returns an empty vec if the start address is not mapped.
+    #[must_use]
+    pub fn get_span_mapped(&self, va: u64, size: usize, tracked: bool) -> Vec<u8> {
+        let mapped_size;
+        let mut is_contiguous = true;
+
+        if self.validate_address(va)
+            && self.get_pte(va) != PTE_UNMAPPED
+            && self.physical.is_mapped(self.translate(va))
+        {
+            let end_va = va + size as u64;
+            let end_va_aligned = (end_va + PAGE_MASK) & !PAGE_MASK;
+            let mut current_va = va & !PAGE_MASK;
+
+            let pages = ((end_va_aligned - current_va) / PAGE_SIZE) as usize;
+
+            for _ in 0..pages.saturating_sub(1) {
+                let next_va = current_va + PAGE_SIZE;
+                let next_pa = self.translate(next_va);
+
+                if !self.validate_address(next_va)
+                    || self.get_pte(next_va) == PTE_UNMAPPED
+                    || !self.physical.is_mapped(next_pa)
+                {
+                    break;
+                }
+
+                if self.translate(current_va) + PAGE_SIZE != next_pa {
+                    is_contiguous = false;
+                }
+
+                current_va += PAGE_SIZE;
+            }
+
+            current_va += PAGE_SIZE;
+            if current_va > end_va {
+                current_va = end_va;
+            }
+
+            mapped_size = (current_va - va) as usize;
+        } else {
+            return Vec::new();
+        }
+
+        if is_contiguous {
+            self.physical
+                .get_span(self.translate(va), mapped_size, tracked)
+        } else {
+            let mut data = vec![0u8; mapped_size];
+            self.read_impl(va, &mut data, tracked);
+            data
+        }
+    }
+
+    /// Reads from possibly non-contiguous GPU memory.
+    fn read_impl(&self, va: u64, data: &mut [u8], tracked: bool) {
+        if data.is_empty() {
+            return;
+        }
+
+        let mut offset = 0usize;
+
+        // Handle first partial page.
+        if (va & PAGE_MASK) != 0 {
+            let pa = self.translate(va);
+            let size = data.len().min((PAGE_SIZE - (va & PAGE_MASK)) as usize);
+            let span = self.physical.get_span(pa, size, tracked);
+            data[..size].copy_from_slice(&span);
+            offset += size;
+        }
+
+        // Handle remaining full/partial pages.
+        while offset < data.len() {
+            let pa = self.translate(va + offset as u64);
+            let size = (data.len() - offset).min(PAGE_SIZE as usize);
+            let span = self.physical.get_span(pa, size, tracked);
+            data[offset..offset + size].copy_from_slice(&span);
+            offset += size;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Write operations
+    // -----------------------------------------------------------------------
+
+    /// Writes a value of type `T` to GPU mapped memory.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `va` is mapped and large enough for `T`.
+    pub unsafe fn write_val<T: Copy>(&self, va: u64, value: T) {
+        let size = size_of::<T>();
+        let data =
+            unsafe { std::slice::from_raw_parts(std::ptr::from_ref(&value).cast::<u8>(), size) };
+        self.write(va, data);
+    }
+
+    /// Writes data to GPU mapped memory with tracking.
+    pub fn write(&self, va: u64, data: &[u8]) {
+        self.write_impl(va, data, WriteMode::Tracked);
+    }
+
+    /// Writes data to GPU mapped memory destined for a tracked resource.
+    pub fn write_tracked_resource(&self, va: u64, data: &[u8]) {
+        self.write_impl(va, data, WriteMode::TrackedResource);
+    }
+
+    /// Writes data to GPU mapped memory without write tracking.
+    pub fn write_untracked(&self, va: u64, data: &[u8]) {
+        self.write_impl(va, data, WriteMode::Untracked);
+    }
+
+    /// Internal write dispatching to the appropriate physical memory method.
+    fn write_impl(&self, va: u64, data: &[u8], mode: WriteMode) {
+        if self.is_contiguous(va, data.len()) {
+            let pa = self.translate(va);
+            Self::write_physical(&*self.physical, pa, data, mode);
+        } else {
+            let mut offset = 0usize;
+
+            // Handle first partial page.
+            if (va & PAGE_MASK) != 0 {
+                let pa = self.translate(va);
+                let size = data.len().min((PAGE_SIZE - (va & PAGE_MASK)) as usize);
+                Self::write_physical(&*self.physical, pa, &data[..size], mode);
+                offset += size;
+            }
+
+            // Handle remaining full/partial pages.
+            while offset < data.len() {
+                let pa = self.translate(va + offset as u64);
+                let size = (data.len() - offset).min(PAGE_SIZE as usize);
+                Self::write_physical(&*self.physical, pa, &data[offset..offset + size], mode);
+                offset += size;
+            }
+        }
+    }
+
+    /// Dispatch a write to physical memory using the specified mode.
+    fn write_physical(physical: &dyn PhysicalMemoryOps, pa: u64, data: &[u8], mode: WriteMode) {
+        match mode {
+            WriteMode::Tracked => physical.write(pa, data),
+            WriteMode::TrackedResource => physical.write_tracked_resource(pa, data),
+            WriteMode::Untracked => physical.write_untracked(pa, data),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Map / Unmap
+    // -----------------------------------------------------------------------
+
+    /// Maps GPU virtual addresses to CPU physical addresses.
+    ///
+    /// All addresses and sizes must be page aligned. Serialized against other
+    /// `map`/`unmap` calls; translation on other threads proceeds lock-free
+    /// (C# `MemoryManager.Map` under `lock (_pageTable)`).
+    pub fn map(&self, pa: u64, va: u64, size: u64, kind: PteKind) {
+        let _guard = self.map_lock.lock();
+        let mut e = UnmapEventArgs::new(va, size);
+        for handler in self.unmap_handlers.lock().iter() {
+            handler(&mut e);
+        }
+
+        let mut offset = 0u64;
+        while offset < size {
+            self.set_pte(va + offset, pack_pte(pa + offset, kind));
+            offset += PAGE_SIZE;
+        }
+
+        run_remap_actions(e);
+    }
+
+    /// Unmaps a range of GPU virtual addresses. Serialized like
+    /// [`map`](Self::map).
+    pub fn unmap(&self, va: u64, size: u64) {
+        let _guard = self.map_lock.lock();
+        let mut e = UnmapEventArgs::new(va, size);
+        for handler in self.unmap_handlers.lock().iter() {
+            handler(&mut e);
+        }
+
+        let mut offset = 0u64;
+        while offset < size {
+            self.set_pte(va + offset, PTE_UNMAPPED);
+            offset += PAGE_SIZE;
+        }
+
+        run_remap_actions(e);
+    }
+
+    // -----------------------------------------------------------------------
+    // Address translation & queries
+    // -----------------------------------------------------------------------
+
+    /// Checks if a virtual memory region is physically contiguous.
+    #[inline]
+    #[must_use]
+    pub fn is_contiguous(&self, va: u64, size: usize) -> bool {
+        if !self.validate_address(va) || self.get_pte(va) == PTE_UNMAPPED {
+            return false;
+        }
+
+        let end_va = (va + size as u64 + PAGE_MASK) & !PAGE_MASK;
+        let mut cur = va & !PAGE_MASK;
+        let pages = ((end_va - cur) / PAGE_SIZE) as usize;
+
+        for _ in 0..pages.saturating_sub(1) {
+            if !self.validate_address(cur + PAGE_SIZE)
+                || self.get_pte(cur + PAGE_SIZE) == PTE_UNMAPPED
+            {
+                return false;
+            }
+            if self.translate(cur) + PAGE_SIZE != self.translate(cur + PAGE_SIZE) {
+                return false;
+            }
+            cur += PAGE_SIZE;
+        }
+
+        true
+    }
+
+    /// Gets the physical regions that make up the given virtual address region.
+    #[must_use]
+    pub fn get_physical_regions(&self, va: u64, size: u64) -> MultiRange {
+        if self.is_contiguous(va, size as usize) {
+            return MultiRange::single(self.translate(va), size);
+        }
+
+        let mut region_start = self.translate(va);
+        let mut region_size = size.min(PAGE_SIZE - (va & PAGE_MASK));
+
+        let end_va = va + size;
+        let end_va_rounded = (end_va + PAGE_MASK) & !PAGE_MASK;
+        let mut cur = va & !PAGE_MASK;
+        let pages = ((end_va_rounded - cur) / PAGE_SIZE) as usize;
+
+        let mut regions: Vec<MemoryRange> = Vec::new();
+
+        for _ in 0..pages.saturating_sub(1) {
+            let curr_pa = self.translate(cur);
+            let next_pa = self.translate(cur + PAGE_SIZE);
+
+            if (curr_pa != PTE_UNMAPPED || next_pa != PTE_UNMAPPED)
+                && curr_pa + PAGE_SIZE != next_pa
+            {
+                regions.push(MemoryRange::new(region_start, region_size));
+                region_start = next_pa;
+                region_size = 0;
+            }
+
+            cur += PAGE_SIZE;
+            region_size += (end_va - cur).min(PAGE_SIZE);
+        }
+
+        if regions.is_empty() {
+            return MultiRange::single(region_start, region_size);
+        }
+
+        regions.push(MemoryRange::new(region_start, region_size));
+        MultiRange::new(regions)
+    }
+
+    /// Checks if a GPU VA region is mapped to the same physical regions as `range`.
+    #[must_use]
+    pub fn compare_range(&self, range: &MultiRange, mut va: u64) -> bool {
+        va &= !PAGE_MASK;
+
+        for i in 0..range.count() {
+            let sub = range.get_sub_range(i);
+
+            if sub.address() == PTE_UNMAPPED {
+                let end_va = va + ((sub.size() + PAGE_MASK) & !PAGE_MASK);
+
+                while va < end_va {
+                    if self.translate(va) != PTE_UNMAPPED {
+                        return false;
+                    }
+                    va += PAGE_SIZE;
+                }
+            } else {
+                let mut address = sub.address() & !PAGE_MASK;
+                let end_address = (sub.end_address() + PAGE_MASK) & !PAGE_MASK;
+
+                while address < end_address {
+                    if self.translate(va) != address {
+                        return false;
+                    }
+                    va += PAGE_SIZE;
+                    address += PAGE_SIZE;
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Translates a GPU virtual address to a CPU physical address.
+    ///
+    /// Returns [`PTE_UNMAPPED`] if the address is not mapped.
+    #[must_use]
+    pub fn translate(&self, va: u64) -> u64 {
+        if !self.validate_address(va) {
+            return PTE_UNMAPPED;
+        }
+
+        let pte = self.get_pte(va);
+        if pte == PTE_UNMAPPED {
+            return PTE_UNMAPPED;
+        }
+
+        unpack_pa_from_pte(pte) + (va & PAGE_MASK)
+    }
+
+    /// Translates the first mapped page in a GPU VA region.
+    ///
+    /// Returns [`PTE_UNMAPPED`] if no page in the range is mapped.
+    #[must_use]
+    pub fn translate_first_mapped(&self, va: u64, size: u64) -> u64 {
+        if !self.validate_address(va) {
+            return PTE_UNMAPPED;
+        }
+
+        let end_va = va + size;
+        let mut cur = va;
+        let mut pte = self.get_pte(cur);
+
+        while cur < end_va && pte == PTE_UNMAPPED {
+            cur += PAGE_SIZE - (cur & PAGE_MASK);
+            pte = self.get_pte(cur);
+        }
+
+        if pte == PTE_UNMAPPED {
+            return PTE_UNMAPPED;
+        }
+
+        unpack_pa_from_pte(pte) + (cur & PAGE_MASK)
+    }
+
+    /// Returns the number of contiguously mapped bytes starting at `va`.
+    #[must_use]
+    pub fn get_mapped_size(&self, va: u64, max_size: u64) -> u64 {
+        if !self.validate_address(va) {
+            return 0;
+        }
+
+        let start_va = va;
+        let end_va = va + max_size;
+        let mut cur = va;
+        let mut pte = self.get_pte(cur);
+
+        while pte != PTE_UNMAPPED && cur < end_va {
+            cur += PAGE_SIZE - (cur & PAGE_MASK);
+            pte = self.get_pte(cur);
+        }
+
+        max_size.min(cur - start_va)
+    }
+
+    /// Gets the [`PteKind`] for a given GPU virtual address.
+    #[must_use]
+    pub fn get_kind(&self, va: u64) -> PteKind {
+        if !self.validate_address(va) {
+            return PteKind::Invalid;
+        }
+
+        let pte = self.get_pte(va);
+        if pte == PTE_UNMAPPED {
+            return PteKind::Invalid;
+        }
+
+        unpack_kind_from_pte(pte)
+    }
+
+    /// Checks if a given GPU virtual address is mapped.
+    #[must_use]
+    pub fn is_mapped(&self, va: u64) -> bool {
+        self.translate(va) != PTE_UNMAPPED
+    }
+
+    // -----------------------------------------------------------------------
+    // Page table internals
+    // -----------------------------------------------------------------------
+
+    /// Validates that `va` is within the 40-bit address space.
+    #[inline]
+    const fn validate_address(&self, va: u64) -> bool {
+        va < (1u64 << ADDRESS_SPACE_BITS)
+    }
+
+    /// Gets the page table entry for a GPU virtual address (lock-free; C#
+    /// `Volatile.Read` of a `_pageTable` entry).
+    #[inline]
+    fn get_pte(&self, va: u64) -> u64 {
+        let l0 = ((va >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+        let l1 = ((va >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize;
+
+        match self.page_table[l0].get() {
+            Some(table) => table[l1].load(std::sync::atomic::Ordering::Acquire),
+            None => PTE_UNMAPPED,
+        }
+    }
+
+    /// Sets the page table entry for a GPU virtual address (C#
+    /// `Volatile.Write`; the level-1 table is created once on first use).
+    fn set_pte(&self, va: u64, pte: u64) {
+        let l0 = ((va >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+        let l1 = ((va >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize;
+
+        let table = self.page_table[l0].get_or_init(|| {
+            (0..PT_LVL1_SIZE)
+                .map(|_| AtomicU64::new(PTE_UNMAPPED))
+                .collect()
+        });
+        table[l1].store(pte, std::sync::atomic::Ordering::Release);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WritableBlock implementation (GPU VA write access)
+// ---------------------------------------------------------------------------
+
+impl ryujinx_memory::WritableBlock for MemoryManager {
+    fn write(&self, va: u64, data: &[u8]) {
+        self.write(va, data);
+    }
+
+    fn write_untracked(&self, va: u64, data: &[u8]) {
+        self.write_untracked(va, data);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PTE packing helpers
+// ---------------------------------------------------------------------------
+
+/// Write mode for physical memory writes.
+#[derive(Clone, Copy)]
+enum WriteMode {
+    /// Normal write with tracking.
+    Tracked,
+    /// Write destined for a tracked resource.
+    TrackedResource,
+    /// Write without tracking.
+    Untracked,
+}
+
+/// Packs a physical address and kind into a PTE.
+const fn pack_pte(pa: u64, kind: PteKind) -> u64 {
+    pa | ((kind as u64) << 56)
+}
+
+/// Unpacks the physical address from a PTE.
+const fn unpack_pa_from_pte(pte: u64) -> u64 {
+    pte & 0x00FF_FFFF_FFFF_FFFFu64
+}
+
+/// Unpacks the kind from a PTE.
+fn unpack_kind_from_pte(pte: u64) -> PteKind {
+    pte_kind_from_u8((pte >> 56) as u8)
+}
+
+/// Runs remap actions collected during an unmap event.
+fn run_remap_actions(e: UnmapEventArgs) {
+    for action in e.remap_actions {
+        action();
+    }
+}
+
+/// Convert a raw u8 to `PteKind` (see [`PteKind::from_raw`]).
+fn pte_kind_from_u8(value: u8) -> PteKind {
+    PteKind::from_raw(value)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mock physical memory that just stores data in a flat Vec.
+    struct MockPhysical {
+        data: std::sync::Mutex<Vec<u8>>,
+    }
+
+    impl MockPhysical {
+        fn new(size: usize) -> Self {
+            Self {
+                data: std::sync::Mutex::new(vec![0u8; size]),
+            }
+        }
+    }
+
+    impl PhysicalMemoryOps for MockPhysical {
+        fn read(&self, pa: u64, data: &mut [u8]) {
+            let mem = self.data.lock().unwrap();
+            let start = pa as usize;
+            data.copy_from_slice(&mem[start..start + data.len()]);
+        }
+
+        fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+            self.read(pa, data);
+        }
+
+        fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+            let mem = self.data.lock().unwrap();
+            let start = pa as usize;
+            mem[start..start + size].to_vec()
+        }
+
+        fn write(&self, pa: u64, data: &[u8]) {
+            let mut mem = self.data.lock().unwrap();
+            let start = pa as usize;
+            mem[start..start + data.len()].copy_from_slice(data);
+        }
+
+        fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+            self.write(pa, data);
+        }
+
+        fn write_untracked(&self, pa: u64, data: &[u8]) {
+            self.write(pa, data);
+        }
+
+        fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+            let mut mem = self.data.lock().unwrap();
+            let start = pa as usize;
+            let existing = &mem[start..start + data.len()];
+            if existing == data {
+                return false;
+            }
+            mem[start..start + data.len()].copy_from_slice(data);
+            true
+        }
+
+        fn is_mapped(&self, pa: u64) -> bool {
+            let mem = self.data.lock().unwrap();
+            (pa as usize) < mem.len()
+        }
+    }
+
+    fn make_mm(phys_size: usize) -> MemoryManager {
+        MemoryManager::new(Box::new(MockPhysical::new(phys_size)))
+    }
+
+    // -- Page table constants --
+
+    #[test]
+    fn page_table_geometry() {
+        assert_eq!(
+            PT_LVL0_BITS + PT_LVL1_BITS + PT_PAGE_BITS,
+            ADDRESS_SPACE_BITS
+        );
+        assert_eq!(ADDRESS_SPACE_BITS, 40);
+        assert_eq!(PAGE_SIZE, 4096);
+        assert_eq!(PT_LVL0_SIZE, 16384);
+        assert_eq!(PT_LVL1_SIZE, 16384);
+    }
+
+    // -- PTE packing --
+
+    #[test]
+    fn pte_pack_unpack_roundtrip() {
+        let pa = 0x0012_3456_7890u64;
+        let kind = PteKind::Pitch;
+        let pte = pack_pte(pa, kind);
+        assert_eq!(unpack_pa_from_pte(pte), pa);
+        assert_eq!(unpack_kind_from_pte(pte), kind);
+    }
+
+    #[test]
+    fn pte_pack_with_kind() {
+        let pa = 0x0000_0001_0000u64;
+        let kind = PteKind::Z24S8;
+        let pte = pack_pte(pa, kind);
+        assert_eq!(unpack_pa_from_pte(pte), pa);
+        assert_eq!(unpack_kind_from_pte(pte), kind);
+    }
+
+    #[test]
+    fn pte_unmapped_sentinel() {
+        assert_eq!(PTE_UNMAPPED, u64::MAX);
+    }
+
+    // -- Validate address --
+
+    #[test]
+    fn validate_address_in_range() {
+        let mm = make_mm(4096);
+        assert!(mm.validate_address(0));
+        assert!(mm.validate_address((1u64 << 40) - 1));
+    }
+
+    #[test]
+    fn validate_address_out_of_range() {
+        let mm = make_mm(4096);
+        assert!(!mm.validate_address(1u64 << 40));
+        assert!(!mm.validate_address(u64::MAX));
+    }
+
+    // -- Map / Translate / Unmap --
+
+    #[test]
+    fn map_and_translate_single_page() {
+        let mm = make_mm(0x10000);
+        let va = 0x1000u64;
+        let pa = 0x2000u64;
+
+        mm.map(pa, va, PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(mm.translate(va), pa);
+        assert_eq!(mm.translate(va + 0x100), pa + 0x100);
+        assert!(mm.is_mapped(va));
+    }
+
+    #[test]
+    fn translate_unmapped() {
+        let mm = make_mm(4096);
+        assert_eq!(mm.translate(0x1000), PTE_UNMAPPED);
+        assert!(!mm.is_mapped(0x1000));
+    }
+
+    #[test]
+    fn unmap_works() {
+        let mm = make_mm(0x10000);
+        let va = 0x1000u64;
+        let pa = 0x2000u64;
+
+        mm.map(pa, va, PAGE_SIZE, PteKind::Pitch);
+        assert!(mm.is_mapped(va));
+
+        mm.unmap(va, PAGE_SIZE);
+        assert!(!mm.is_mapped(va));
+        assert_eq!(mm.translate(va), PTE_UNMAPPED);
+    }
+
+    #[test]
+    fn map_multiple_pages() {
+        let mm = make_mm(0x10000);
+        let va = 0x2000u64;
+        let pa = 0x4000u64;
+        let size = PAGE_SIZE * 4;
+
+        mm.map(pa, va, size, PteKind::Pitch);
+
+        for i in 0..4 {
+            let offset = i * PAGE_SIZE;
+            assert_eq!(mm.translate(va + offset), pa + offset);
+        }
+    }
+
+    // -- Read / Write through page table --
+
+    #[test]
+    fn write_and_read_contiguous() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE * 4, PteKind::Pitch);
+
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        mm.write(0x100, &data);
+
+        let result = mm.get_span(0x100, 8, false);
+        assert_eq!(result, data);
+    }
+
+    #[test]
+    fn write_and_read_cross_page() {
+        let mm = make_mm(0x10000);
+        // Map two contiguous pages at VA 0x0 -> PA 0x0
+        mm.map(0x0, 0x0, PAGE_SIZE * 2, PteKind::Pitch);
+
+        // Write data that crosses a page boundary (page is 4096 bytes)
+        let offset = PAGE_SIZE - 4;
+        let data = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22];
+        mm.write(offset, &data);
+
+        let result = mm.get_span(offset, 8, false);
+        assert_eq!(result, data);
+    }
+
+    #[test]
+    fn write_and_read_non_contiguous() {
+        let mm = make_mm(0x20000);
+        // Map page at VA 0x0 -> PA 0x0
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+        // Map page at VA 0x1000 -> PA 0x10000 (non-contiguous PA)
+        mm.map(0x10000, PAGE_SIZE, PAGE_SIZE, PteKind::Pitch);
+
+        // Write data crossing the boundary
+        let offset = PAGE_SIZE - 3;
+        let data = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        mm.write(offset, &data);
+
+        let result = mm.get_span(offset, 6, false);
+        assert_eq!(result, data);
+    }
+
+    // -- IsContiguous --
+
+    #[test]
+    fn is_contiguous_true() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE * 4, PteKind::Pitch);
+        assert!(mm.is_contiguous(0, PAGE_SIZE as usize * 4));
+    }
+
+    #[test]
+    fn is_contiguous_false_for_gap() {
+        let mm = make_mm(0x20000);
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+        mm.map(0x10000, PAGE_SIZE, PAGE_SIZE, PteKind::Pitch);
+        assert!(!mm.is_contiguous(0, (PAGE_SIZE * 2) as usize));
+    }
+
+    #[test]
+    fn is_contiguous_false_for_unmapped() {
+        let mm = make_mm(4096);
+        assert!(!mm.is_contiguous(0, PAGE_SIZE as usize));
+    }
+
+    // -- GetPhysicalRegions --
+
+    #[test]
+    fn get_physical_regions_contiguous() {
+        let mm = make_mm(0x10000);
+        mm.map(0x2000, 0x0, PAGE_SIZE * 2, PteKind::Pitch);
+
+        let mr = mm.get_physical_regions(0, PAGE_SIZE * 2);
+        assert_eq!(mr.count(), 1);
+        assert_eq!(mr.get_sub_range(0).address(), 0x2000);
+        assert_eq!(mr.get_sub_range(0).size(), PAGE_SIZE * 2);
+    }
+
+    #[test]
+    fn get_physical_regions_non_contiguous() {
+        let mm = make_mm(0x20000);
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+        mm.map(0x10000, PAGE_SIZE, PAGE_SIZE, PteKind::Pitch);
+
+        let mr = mm.get_physical_regions(0, PAGE_SIZE * 2);
+        assert_eq!(mr.count(), 2);
+        assert_eq!(mr.get_sub_range(0).address(), 0x0);
+        assert_eq!(mr.get_sub_range(1).address(), 0x10000);
+    }
+
+    // -- CompareRange --
+
+    #[test]
+    fn compare_range_matches() {
+        let mm = make_mm(0x10000);
+        mm.map(0x2000, 0x0, PAGE_SIZE * 2, PteKind::Pitch);
+
+        let mr = mm.get_physical_regions(0, PAGE_SIZE * 2);
+        assert!(mm.compare_range(&mr, 0));
+    }
+
+    #[test]
+    fn compare_range_mismatch() {
+        let mm = make_mm(0x10000);
+        mm.map(0x2000, 0x0, PAGE_SIZE * 2, PteKind::Pitch);
+
+        let fake = MultiRange::single(0x5000, PAGE_SIZE * 2);
+        assert!(!mm.compare_range(&fake, 0));
+    }
+
+    // -- TranslateFirstMapped --
+
+    #[test]
+    fn translate_first_mapped_found() {
+        let mm = make_mm(0x10000);
+        // Leave first page unmapped, map second
+        mm.map(0x5000, PAGE_SIZE, PAGE_SIZE, PteKind::Pitch);
+
+        let result = mm.translate_first_mapped(0, PAGE_SIZE * 2);
+        assert_eq!(result, 0x5000);
+    }
+
+    #[test]
+    fn translate_first_mapped_none() {
+        let mm = make_mm(4096);
+        let result = mm.translate_first_mapped(0, PAGE_SIZE * 2);
+        assert_eq!(result, PTE_UNMAPPED);
+    }
+
+    // -- GetMappedSize --
+
+    #[test]
+    fn get_mapped_size_all_mapped() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE * 4, PteKind::Pitch);
+        assert_eq!(mm.get_mapped_size(0, PAGE_SIZE * 4), PAGE_SIZE * 4);
+    }
+
+    #[test]
+    fn get_mapped_size_partial() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE * 2, PteKind::Pitch);
+        // Only 2 pages mapped, scanning 4 pages
+        let result = mm.get_mapped_size(0, PAGE_SIZE * 4);
+        assert_eq!(result, PAGE_SIZE * 2);
+    }
+
+    #[test]
+    fn get_mapped_size_none() {
+        let mm = make_mm(4096);
+        assert_eq!(mm.get_mapped_size(0, PAGE_SIZE * 4), 0);
+    }
+
+    // -- GetKind --
+
+    #[test]
+    fn get_kind_returns_mapped_kind() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Z24S8);
+        assert_eq!(mm.get_kind(0), PteKind::Z24S8);
+    }
+
+    #[test]
+    fn get_kind_returns_invalid_for_unmapped() {
+        let mm = make_mm(4096);
+        assert_eq!(mm.get_kind(0), PteKind::Invalid);
+    }
+
+    // -- GetSpanMapped --
+
+    #[test]
+    fn get_span_mapped_partial() {
+        let mm = make_mm(0x10000);
+        // Only map first page
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+
+        // Write known data
+        mm.write(0, &[42u8; 32]);
+
+        // Request more than mapped
+        let result = mm.get_span_mapped(0, (PAGE_SIZE * 2) as usize, false);
+        assert_eq!(result.len(), PAGE_SIZE as usize);
+        assert_eq!(&result[..32], &[42u8; 32]);
+    }
+
+    #[test]
+    fn get_span_mapped_empty_for_unmapped() {
+        let mm = make_mm(4096);
+        let result = mm.get_span_mapped(0, 1024, false);
+        assert!(result.is_empty());
+    }
+
+    // -- Unmap event handlers --
+
+    #[test]
+    fn unmap_handler_called() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let called_va = Arc::new(AtomicU64::new(0));
+        let called_size = Arc::new(AtomicU64::new(0));
+
+        let va_clone = Arc::clone(&called_va);
+        let size_clone = Arc::clone(&called_size);
+
+        let mm = make_mm(0x10000);
+        mm.add_unmap_handler(Box::new(move |e: &mut UnmapEventArgs| {
+            va_clone.store(e.address, Ordering::SeqCst);
+            size_clone.store(e.size, Ordering::SeqCst);
+        }));
+
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+        mm.unmap(0x0, PAGE_SIZE);
+
+        assert_eq!(called_va.load(Ordering::SeqCst), 0);
+        assert_eq!(called_size.load(Ordering::SeqCst), PAGE_SIZE);
+    }
+
+    // -- WritableBlock impl --
+
+    #[test]
+    fn writable_block_write() {
+        use ryujinx_memory::WritableBlock;
+
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+
+        WritableBlock::write(&mm, 0x10, &[0xAB, 0xCD]);
+
+        let result = mm.get_span(0x10, 2, false);
+        assert_eq!(result, [0xAB, 0xCD]);
+    }
+
+    // -- read_val --
+
+    #[test]
+    fn read_val_u32() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+
+        mm.write(0x100, &0xDEAD_BEEFu32.to_le_bytes());
+
+        let val: u32 = unsafe { mm.read_val(0x100, false) };
+        assert_eq!(val, 0xDEAD_BEEF);
+    }
+
+    // -- Remap actions --
+
+    #[test]
+    fn remap_actions_run_after_map() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+
+        let mm = make_mm(0x10000);
+        mm.add_unmap_handler(Box::new(move |e: &mut UnmapEventArgs| {
+            let ran = Arc::clone(&ran_clone);
+            e.add_remap_action(move || {
+                ran.store(true, Ordering::SeqCst);
+            });
+        }));
+
+        // Map triggers unmap event (like C#), which queues remap action
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+        assert!(ran.load(Ordering::SeqCst));
+    }
+
+    // -- Counter write-backs --
+
+    /// A counter event whose resolution and validity the test controls.
+    struct TestCounterEvent {
+        result: parking_lot::Mutex<Option<u64>>,
+        invalid: std::sync::atomic::AtomicBool,
+    }
+
+    impl ryujinx_graphics_gal::CounterEvent for TestCounterEvent {
+        fn invalid(&self) -> bool {
+            self.invalid.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn set_invalid(&self, value: bool) {
+            self.invalid
+                .store(value, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn reserve_for_host_access(&self) -> bool {
+            false
+        }
+        fn flush(&self) {}
+        fn poll_result(&self) -> Option<u64> {
+            *self.result.lock()
+        }
+    }
+
+    fn test_event(result: Option<u64>, invalid: bool) -> Arc<TestCounterEvent> {
+        Arc::new(TestCounterEvent {
+            result: parking_lot::Mutex::new(result),
+            invalid: std::sync::atomic::AtomicBool::new(invalid),
+        })
+    }
+
+    #[test]
+    fn counter_writeback_writes_result_and_timestamp_once_resolved() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+
+        let event = test_event(None, false);
+        let dyn_event: Arc<dyn ryujinx_graphics_gal::CounterEvent> = Arc::clone(&event) as _;
+        mm.queue_counter_writeback(0x200, dyn_event, 0xABCD);
+
+        // In flight: a sweep writes nothing and keeps the entry.
+        mm.flush_counter_writebacks();
+        assert_eq!(
+            unsafe { mm.read_val::<u64>(0x200, false) },
+            0,
+            "no write while in flight"
+        );
+
+        // Resolve it: the next sweep writes { counter, timestamp }.
+        *event.result.lock() = Some(0x1234);
+        mm.flush_counter_writebacks();
+        assert_eq!(
+            unsafe { mm.read_val::<u64>(0x200, false) },
+            0x1234,
+            "counter written"
+        );
+        assert_eq!(
+            unsafe { mm.read_val::<u64>(0x208, false) },
+            0xABCD,
+            "timestamp written"
+        );
+
+        // Resolved entries are removed: changing the value + sweeping writes nothing.
+        *event.result.lock() = Some(0x9999);
+        mm.flush_counter_writebacks();
+        assert_eq!(
+            unsafe { mm.read_val::<u64>(0x200, false) },
+            0x1234,
+            "resolved entry removed; not rewritten"
+        );
+    }
+
+    #[test]
+    fn counter_writeback_drops_an_invalidated_counter() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x0, PAGE_SIZE, PteKind::Pitch);
+
+        // Resolved but invalid (its region was unmapped): dropped, never written.
+        let event = test_event(Some(0x5555), true);
+        let dyn_event: Arc<dyn ryujinx_graphics_gal::CounterEvent> = event as _;
+        mm.queue_counter_writeback(0x200, dyn_event, 0x1);
+        mm.flush_counter_writebacks();
+        assert_eq!(
+            unsafe { mm.read_val::<u64>(0x200, false) },
+            0,
+            "invalidated counter dropped without writing"
+        );
+    }
+}

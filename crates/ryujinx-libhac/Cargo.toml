@@ -1,0 +1,33 @@
+[package]
+name = "ryujinx-libhac"
+description = "NCA/NSP/XCI content handling, key management, virtual filesystem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+byteorder = { workspace = true }
+bytes = { workspace = true }
+memmap2 = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+lz4_flex = { workspace = true }
+zstd = { workspace = true }
+
+# Cryptography
+aes = { workspace = true }
+cbc = { workspace = true }
+ctr = { workspace = true }
+xts-mode = { workspace = true }
+sha2 = { workspace = true }
+cmac = { workspace = true }
+hmac = { workspace = true }
+cipher = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

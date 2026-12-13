@@ -1,0 +1,14 @@
+//! SPIR-V code generation backend.
+//!
+//! Translates a structured shader program (AST) into a SPIR-V binary module.
+
+mod context;
+mod declarations;
+mod enum_conversion;
+mod generator;
+mod instructions;
+mod io_map;
+mod operation_result;
+mod types;
+
+pub use generator::generate;

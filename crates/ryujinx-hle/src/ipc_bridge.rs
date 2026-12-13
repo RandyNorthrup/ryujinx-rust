@@ -1,0 +1,436 @@
+//! The CPU <-> service-host seam: routes a guest `svcSendSyncRequest` into the
+//! HLE [`ServerManager`].
+//!
+//! When guest code executes `SVC #0x21` (`SendSyncRequest`), the kernel must
+//! read the HIPC request the guest wrote into its IPC message buffer (in guest
+//! memory, at the thread's TLS), hand it to the addressed session's service,
+//! and write the reply back into the same buffer. [`dispatch_send_sync_request`]
+//! is that bridge; it ties Phase-6 execution (the JIT + guest address space) to
+//! the Phase-7 IPC framework ([`ryujinx_horizon::sf`]).
+
+use armeilleure::memory::MemoryManager;
+use ryujinx_horizon::sf::hipc::HipcMessage;
+use ryujinx_horizon::sf::server::ServerManager;
+use ryujinx_horizon::sf::service::RequestMemory;
+use ryujinx_kernel::kernel::KernelContext;
+
+/// Size of the per-thread IPC message buffer (Switch TLS message region).
+pub const IPC_BUFFER_SIZE: usize = 0x100;
+
+/// Read-only [`RequestMemory`] over the calling process's [`MemoryManager`] for
+/// the duration of one `svcSendSyncRequest`. A service whose command must read
+/// guest memory beyond its declared IPC buffers (e.g. `nvdrv` `SubmitGpfifo`
+/// following each GPFIFO entry to its pushbuffer at a GPU virtual address) reads
+/// it through this; writes it produces flow back via `ServiceReply::guest_writes`,
+/// which the bridge applies with the writable `&mut M` after dispatch.
+struct BridgeMemory<'a, M: MemoryManager> {
+    memory: &'a M,
+}
+
+impl<M: MemoryManager> RequestMemory for BridgeMemory<'_, M> {
+    fn read(&self, address: u64, size: usize) -> Vec<u8> {
+        (0..size)
+            .map(|i| self.memory.read_u8(address.wrapping_add(i as u64)))
+            .collect()
+    }
+}
+
+/// `svcSendSyncRequest`.
+pub const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
+
+/// `svcConnectToNamedPort`.
+pub const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
+
+/// Maximum length of a named-port string (`KObjectName`), excluding the null.
+const PORT_NAME_MAX: u64 = 11;
+
+/// Service a guest `svcConnectToNamedPort`.
+///
+/// Reads the null-terminated port name the guest placed at `name_addr` and
+/// resolves it to a session handle through the service host's port namespace.
+/// Returns `Some(handle)` if the port exists (e.g. `"sm:"`), else `None` (an
+/// unknown / malformed port name).
+pub fn dispatch_connect_to_named_port<M: MemoryManager>(memory: &M, name_addr: u64) -> Option<u32> {
+    let mut bytes = Vec::new();
+    for i in 0..PORT_NAME_MAX {
+        let byte = memory.read_u8(name_addr + i);
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    let name = core::str::from_utf8(&bytes).ok()?;
+    ServerManager::connect_to_named_port(name)
+}
+
+/// Service a guest `svcSendSyncRequest`.
+///
+/// Reads the HIPC request from the guest's IPC buffer at `ipc_buffer_addr`,
+/// routes it to the session `handle` via `server`, writes the HIPC reply back
+/// into the buffer, and copies any receive-buffer output (e.g. `IStorage::Read`
+/// bytes) into guest memory at the request's first receive-buffer address.
+/// Returns the SVC result code (0 on success).
+///
+/// Any service event the reply hands back as a copy handle is registered in the
+/// guest process (`pid`)'s kernel handle table via `kernel`, and its copy handle
+/// in the reply is rewritten to that kernel handle -- so the guest can wait on it
+/// through `svcWaitSynchronization` (the server's own handle space is not visible
+/// to the kernel).
+pub fn dispatch_send_sync_request<M: MemoryManager>(
+    server: &mut ServerManager,
+    kernel: &mut KernelContext,
+    pid: u64,
+    memory: &mut M,
+    ipc_buffer_addr: u64,
+    handle: u32,
+) -> u32 {
+    let mut request = vec![0u8; IPC_BUFFER_SIZE];
+    for (i, byte) in request.iter_mut().enumerate() {
+        *byte = memory.read_u8(ipc_buffer_addr + i as u64);
+    }
+
+    // Resolve the request's input buffers from guest memory (their bytes live at
+    // the descriptor addresses, not in the message buffer) so the service can read
+    // its input buffer -- e.g. the binder `TransactParcel`'s input parcel, or an
+    // `nvdrv` ioctl's argument struct. `in_buffer` mirrors C# `GetBufferType0x21`:
+    // an auto-select buffer small enough to travel by pointer arrives as an `X`
+    // (send-static) descriptor with a zero `A` placeholder, so a service that
+    // looked only at the `A` descriptors would see an empty buffer.
+    let send_data = ryujinx_horizon::sf::hipc::HipcMessage::parse(&request)
+        .map(|m| {
+            (0..m.in_buffer_count())
+                .map(|i| {
+                    let (address, size) = m.in_buffer(i).unwrap_or((0, 0));
+                    let len = usize::try_from(size).unwrap_or(0);
+                    let mut bytes = vec![0u8; len];
+                    for (j, byte) in bytes.iter_mut().enumerate() {
+                        *byte = memory.read_u8(address + j as u64);
+                    }
+                    bytes
+                })
+                .collect::<Vec<Vec<u8>>>()
+        })
+        .unwrap_or_default();
+
+    // On success, write the reply back into the message buffer; otherwise a
+    // generic "session closed"-style result. The service reads any guest memory
+    // beyond its IPC buffers (e.g. `SubmitGpfifo`'s pushbuffers) through a
+    // read-only view over this process's memory; the immutable borrow ends with
+    // the call, freeing `memory` for the write-back below.
+    let dispatched = {
+        let bridge_memory = BridgeMemory { memory: &*memory };
+        server.process_with_send_buffers(handle, &request, send_data, Some(&bridge_memory))
+    };
+    let Ok(out) = dispatched else {
+        if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+            let parsed = HipcMessage::parse(&request);
+            let (obj, cmd) = parsed
+                .as_ref()
+                .map_or((None, 0xFFFF_FFFF), |m| cmif_in_command(&m.raw_data));
+            let kind = parsed.as_ref().map_or(0, |m| m.kind);
+            eprintln!(
+                "[ipc] h={handle:#x} kind={kind} obj={obj:?} cmd={cmd:#x} -> UNROUTED (0xF601)"
+            );
+        }
+        return 0xF601;
+    };
+    if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+        if let Ok(m) = HipcMessage::parse(&out.reply) {
+            if !m.move_handles.is_empty() || !m.copy_handles.is_empty() {
+                let (obj, cmd) = HipcMessage::parse(&request)
+                    .map_or((None, 0xFFFF_FFFF), |r| cmif_in_command(&r.raw_data));
+                eprintln!(
+                    "[ipc-handles] from h={handle:#x} obj={obj:?} cmd={cmd:#x}: move={:x?} copy={:x?}",
+                    m.move_handles, m.copy_handles
+                );
+            }
+        }
+    }
+    let reply = bridge_event_handles(server, kernel, pid, &request, &out.reply);
+    for (i, &byte) in reply.iter().enumerate() {
+        memory.write_u8(ipc_buffer_addr + i as u64, byte);
+    }
+    ipc_trace(handle, &request, &reply);
+    // Copy receive-buffer output into guest memory at the request's output-buffer
+    // addresses (each truncated to its declared size): `recv_data` -> the first
+    // output buffer, `inline_recv_data` -> the second (e.g. `nvdrv` `Ioctl3`'s
+    // inline output). `out_buffer` mirrors C# `GetBufferType0x22`: an auto-select
+    // output buffer small enough to travel by pointer arrives as a `C` recv-list
+    // descriptor with a zero `B` placeholder, so writing only to the `B`
+    // descriptors would drop the reply (the `nvdrv` GPU-characteristics bug).
+    if !out.recv_data.is_empty() || !out.inline_recv_data.is_empty() {
+        let parsed = ryujinx_horizon::sf::hipc::HipcMessage::parse(&request).ok();
+        for (index, data) in [out.recv_data, out.inline_recv_data]
+            .into_iter()
+            .enumerate()
+        {
+            if data.is_empty() {
+                continue;
+            }
+            let Some((address, size)) = parsed.as_ref().and_then(|m| m.out_buffer(index)) else {
+                continue;
+            };
+            let limit = usize::try_from(size).unwrap_or(data.len());
+            if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+                use std::fmt::Write as _;
+                let head = data.iter().take(16).fold(String::new(), |mut acc, b| {
+                    let _ = write!(acc, "{b:02x}");
+                    acc
+                });
+                eprintln!(
+                    "[bridge-recv] out[{index}] -> {address:#x} limit={limit:#x} len={:#x} head={head}",
+                    data.len()
+                );
+            }
+            for (i, &byte) in data.iter().take(limit).enumerate() {
+                memory.write_u8(address + i as u64, byte);
+            }
+        }
+    }
+    // Apply any absolute guest-memory writes the command produced beyond the HIPC
+    // reply and receive buffers (e.g. `SubmitGpfifo` releasing the semaphore an
+    // executed pushbuffer targets, at a GPU VA the service already translated to a
+    // process address).
+    for (address, bytes) in &out.guest_writes {
+        for (i, &byte) in bytes.iter().enumerate() {
+            memory.write_u8(address.wrapping_add(i as u64), byte);
+        }
+    }
+    0
+}
+
+/// Rewrite any service-event copy handle in a HIPC `reply` to a kernel handle.
+///
+/// A service hands events back as copy handles allocated in the service host's
+/// own handle space, which `svcWaitSynchronization` (a kernel SVC) cannot
+/// resolve. For each copy handle that names a service event, register the event's
+/// shared readable half in the guest process (`pid`)'s kernel handle table and
+/// replace the copy handle with that kernel handle. Returns the original bytes
+/// unchanged when the reply carries no such handle (the common case) or cannot be
+/// parsed.
+fn bridge_event_handles(
+    server: &ServerManager,
+    kernel: &mut KernelContext,
+    pid: u64,
+    request: &[u8],
+    reply: &[u8],
+) -> Vec<u8> {
+    let Ok(mut message) = HipcMessage::parse(reply) else {
+        return reply.to_vec();
+    };
+    let (obj, cmd) =
+        HipcMessage::parse(request).map_or((None, 0xFFFF_FFFF), |m| cmif_in_command(&m.raw_data));
+    let mut rewrote = false;
+    for handle in &mut message.copy_handles {
+        let Some(readable) = server.event_readable(*handle) else {
+            continue;
+        };
+        let sig = readable.lock().map(|e| e.is_signaled()).unwrap_or(false);
+        if let Ok(kernel_handle) = kernel.register_service_event(pid, readable) {
+            if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+                eprintln!(
+                    "[bridge] event from obj={obj:?} cmd={cmd:#x}: copy handle {:#x} -> kernel handle {kernel_handle:#x} signaled={sig}",
+                    *handle
+                );
+            }
+            *handle = u32::from_ne_bytes(kernel_handle.to_ne_bytes());
+            rewrote = true;
+        }
+    }
+    if rewrote {
+        message.encode()
+    } else {
+        reply.to_vec()
+    }
+}
+
+/// Env-gated (`RYUJINX_IPC_TRACE`) trace of one `svcSendSyncRequest`: the session
+/// handle, the HIPC message type, the CMIF command id (from the request), and the
+/// CMIF result (from the reply). A bring-up aid for following which service a stuck
+/// boot is calling and what it returns; off (zero cost) by default.
+fn ipc_trace(handle: u32, request: &[u8], reply: &[u8]) {
+    use ryujinx_horizon::sf::hipc::HipcMessage;
+    if std::env::var_os("RYUJINX_IPC_TRACE").is_none() {
+        return;
+    }
+    let (kind, object, cmd) = HipcMessage::parse(request).map_or((0, None, 0xFFFF_FFFF), |m| {
+        let (object, cmd) = cmif_in_command(&m.raw_data);
+        (m.kind, object, cmd)
+    });
+    let reply_msg = HipcMessage::parse(reply).ok();
+    let result = reply_msg
+        .as_ref()
+        .map_or(0xFFFF_FFFF, |m| cmif_out_result(&m.raw_data));
+    // Surface the reply's moved/copied handles -- a moved session handle of 0 (or a
+    // command that should move an object but moves none) is how the guest ends up
+    // with a null session it then aborts on.
+    let handles = reply_msg.as_ref().map_or_else(String::new, |m| {
+        if m.move_handles.is_empty() && m.copy_handles.is_empty() {
+            String::new()
+        } else {
+            format!(" move={:#x?} copy={:#x?}", m.move_handles, m.copy_handles)
+        }
+    });
+    match object {
+        Some(obj) => eprintln!(
+            "[ipc] h={handle:#x} type={kind} obj={obj} cmd={cmd:#x} -> result={result:#x}{handles}"
+        ),
+        None => {
+            eprintln!(
+                "[ipc] h={handle:#x} type={kind} cmd={cmd:#x} -> result={result:#x}{handles}"
+            );
+        }
+    }
+}
+
+/// The CMIF command id from a request's data section, transparently handling the
+/// **domain** form: a domain `SendMessage` prefixes the CMIF header with a 16-byte
+/// `CmifDomainInHeader` (`[0]`=type, `[1]`=in-object count, `[2..4]`=data size,
+/// `[4..8]`=object id). Returns the domain object id (if domain-form) and the
+/// command id, or `(None, 0xFFFF_FFFF)` if neither offset holds a CMIF header.
+pub(crate) fn cmif_in_command(raw: &[u8]) -> (Option<i32>, u32) {
+    use ryujinx_horizon::sf::cmif::CmifInHeader;
+    if let Ok(h) = CmifInHeader::parse(raw) {
+        return (None, h.command_id);
+    }
+    if raw.len() >= 16 {
+        if let Ok(h) = CmifInHeader::parse(&raw[16..]) {
+            let object_id = i32::from_le_bytes(raw[4..8].try_into().unwrap_or([0; 4]));
+            return (Some(object_id), h.command_id);
+        }
+    }
+    (None, 0xFFFF_FFFF)
+}
+
+/// The CMIF result from a reply's data section, transparently handling the domain
+/// form (a 16-byte `CmifDomainOutHeader` precedes the `SFCO` header).
+fn cmif_out_result(raw: &[u8]) -> u32 {
+    use ryujinx_horizon::sf::cmif::CmifOutHeader;
+    if let Ok(h) = CmifOutHeader::parse(raw) {
+        return h.result;
+    }
+    if raw.len() >= 16 {
+        if let Ok(h) = CmifOutHeader::parse(&raw[16..]) {
+            return h.result;
+        }
+    }
+    0xFFFF_FFFF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IPC_BUFFER_SIZE, SVC_SEND_SYNC_REQUEST, dispatch_send_sync_request};
+    use armeilleure::instructions::{clear_supervisor_call_handler, set_supervisor_call_handler};
+    use armeilleure::memory::MemoryManager;
+    use armeilleure::state::NativeContext;
+    use armeilleure::translation::Translator;
+    use ryujinx_cpu::HostMappedAddressSpace;
+    use ryujinx_horizon::sf::cmif::{self, CmifOutHeader};
+    use ryujinx_horizon::sf::hipc::HipcMessage;
+    use ryujinx_horizon::sf::server::{FnService, SM_HANDLE, ServerManager, service_name};
+    use ryujinx_horizon::sf::service::{ServiceContext, ServiceReply};
+    use ryujinx_kernel::memory::KMemoryPermission;
+
+    /// Echo service: command 1 returns its `u32` input + 100.
+    fn echo(ctx: &ServiceContext) -> ServiceReply {
+        if ctx.command_id == 1 {
+            let x = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap());
+            ServiceReply::ok((x + 100).to_le_bytes().to_vec())
+        } else {
+            ServiceReply::err(0xF601)
+        }
+    }
+
+    fn hipc_request(command_id: u32, args: &[u8]) -> Vec<u8> {
+        HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(command_id, args),
+            ..HipcMessage::default()
+        }
+        .encode()
+    }
+
+    /// The M6<->M7 seam: a JIT'd guest executes `svcSendSyncRequest`; the handler
+    /// reads the request from guest memory, routes it through `sm` + the echo
+    /// service, and writes the reply back -- all observed in guest memory.
+    #[test]
+    #[allow(unsafe_code)] // JIT execution + the synchronous SVC handler.
+    fn jit_guest_send_sync_request_invokes_service() {
+        const CODE_ADDR: u64 = 0x9000_0000;
+        // SVC #0x21 ; RET   (0xD400_0001 | (0x21 << 5) = 0xD400_0421)
+        const CODE: [u32; 2] = [0xD400_0421, 0xD65F_03C0];
+
+        // Guest address space; the IPC buffer lives at the heap base.
+        let mut space = HostMappedAddressSpace::new(8);
+        let ipc_buffer = space.guest_base();
+        space
+            .map_heap(ipc_buffer, 1, KMemoryPermission::READ_AND_WRITE)
+            .expect("map ipc page");
+
+        // Host registers the echo service and resolves its handle through sm.
+        let mut server = ServerManager::new();
+        server.register_service("echo", Box::new(FnService(echo)));
+        let get = hipc_request(1, &service_name("echo").to_le_bytes());
+        let sm_reply = server.process(SM_HANDLE, &get).expect("sm");
+        let echo_handle = HipcMessage::parse(&sm_reply).unwrap().move_handles[0];
+
+        // The guest's IPC stub would marshal this; we write the request directly
+        // into the guest IPC buffer (echo, command 1, input = 7).
+        let request = hipc_request(1, &7u32.to_le_bytes());
+        for (i, &b) in request.iter().enumerate() {
+            space.write_u8(ipc_buffer + i as u64, b);
+        }
+
+        let ctx = NativeContext::new();
+        ctx.set_memory_base(space.native_memory_base());
+        ctx.set_x(0, u64::from(echo_handle)); // session handle for SendSyncRequest
+        ctx.set_x(30, 0);
+
+        let server_ptr: *mut ServerManager = &raw mut server;
+        let space_ptr: *mut HostMappedAddressSpace = &raw mut space;
+        let ctx_ptr: *const NativeContext = &raw const ctx;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        set_supervisor_call_handler(Box::new(move |_addr, imm| {
+            if imm as u32 == SVC_SEND_SYNC_REQUEST {
+                // SAFETY: server/space/ctx outlive this synchronous call.
+                let server = unsafe { &mut *server_ptr };
+                let space = unsafe { &mut *space_ptr };
+                let ctx = unsafe { &*ctx_ptr };
+                let handle = ctx.get_x(0) as u32;
+                // The echo service vends no events, so the kernel bridge is inert
+                // here; a fresh context with no process is sufficient.
+                let mut kernel = ryujinx_kernel::kernel::KernelContext::new(1);
+                let result =
+                    dispatch_send_sync_request(server, &mut kernel, 0, space, ipc_buffer, handle);
+                ctx.set_x(0, u64::from(result));
+            }
+        }));
+
+        let translator = Translator::new();
+        let func = translator
+            .translate(CODE_ADDR, true, |a: u64| {
+                usize::try_from(a.checked_sub(CODE_ADDR)? / 4)
+                    .ok()
+                    .and_then(|i| CODE.get(i).copied())
+            })
+            .expect("translate");
+        // SAFETY: matching guest ABI; ctx/space/server live for the call.
+        unsafe { func.execute(ctx.base_ptr()) };
+        clear_supervisor_call_handler();
+
+        assert_eq!(ctx.get_x(0), 0, "svcSendSyncRequest returned success");
+
+        // Read the reply the service wrote back into the guest IPC buffer.
+        let mut reply = vec![0u8; IPC_BUFFER_SIZE];
+        for (i, byte) in reply.iter_mut().enumerate() {
+            *byte = space.read_u8(ipc_buffer + i as u64);
+        }
+        let msg = HipcMessage::parse(&reply).unwrap();
+        assert_eq!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
+        let value = u32::from_le_bytes(msg.raw_data[16..20].try_into().unwrap());
+        assert_eq!(
+            value, 107,
+            "echo(7) = 107 via guest svcSendSyncRequest -> sm -> service"
+        );
+    }
+}

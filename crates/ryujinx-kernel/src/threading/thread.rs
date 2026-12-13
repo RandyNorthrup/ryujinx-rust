@@ -1,0 +1,91 @@
+//! Thread object (scheduling view). A slimmed port of C# `KThread` covering the
+//! fields the scheduler needs; the full guest register context is added with CPU
+//! integration in Phase 6.
+
+use super::ThreadId;
+use super::thread_context::KThreadContext;
+use super::thread_sched_state::ThreadSchedState;
+
+/// Lowest (numerically highest) valid priority.
+pub const LOWEST_PRIORITY: usize = 63;
+
+/// A schedulable thread.
+#[derive(Debug, Clone)]
+pub struct KThread {
+    /// Scheduler id.
+    pub id: ThreadId,
+    /// Owning process id (0 for kernel threads).
+    pub owner_process_id: u64,
+    /// Human-readable name.
+    pub name: String,
+    /// Current (dynamic) priority.
+    pub priority: usize,
+    /// Base priority before any inheritance.
+    pub base_priority: usize,
+    /// Scheduling state.
+    pub sched_state: ThreadSchedState,
+    /// Core the thread is currently assigned to.
+    pub active_core: usize,
+    /// Preferred (ideal) core.
+    pub preferred_core: usize,
+    /// Affinity mask of cores the thread may run on.
+    pub affinity_mask: u64,
+    /// Guest entry point.
+    pub entrypoint: u64,
+    /// Argument passed to the entry point.
+    pub argument: u64,
+    /// Top of the thread's stack.
+    pub stack_top: u64,
+    /// Guest CPU register context (set up at creation, run by the JIT in Phase 6).
+    pub context: KThreadContext,
+    /// `true` once the thread has terminated.
+    pub terminated: bool,
+    /// Armed by `svcCancelSynchronization` while the thread is not waiting: its
+    /// next cancellable wait returns `Cancelled` immediately (C#
+    /// `KThread.SyncCancelled`).
+    pub sync_cancelled: bool,
+    /// `true` while suspended by `svcSetThreadActivity(handle, paused=true)`.
+    pub activity_paused: bool,
+}
+
+impl KThread {
+    /// Creates a thread with the given id, owner, entry point and priority,
+    /// initially paused (not yet runnable).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // mirrors C# KThread.Initialize's parameter set
+    pub fn new(
+        id: ThreadId,
+        owner_process_id: u64,
+        name: impl Into<String>,
+        entrypoint: u64,
+        argument: u64,
+        stack_top: u64,
+        priority: usize,
+        preferred_core: usize,
+    ) -> Self {
+        Self {
+            id,
+            owner_process_id,
+            name: name.into(),
+            priority,
+            base_priority: priority,
+            sched_state: ThreadSchedState::PAUSED,
+            active_core: preferred_core,
+            preferred_core,
+            affinity_mask: 1u64 << preferred_core,
+            entrypoint,
+            argument,
+            stack_top,
+            context: KThreadContext::new(entrypoint, argument, stack_top),
+            terminated: false,
+            sync_cancelled: false,
+            activity_paused: false,
+        }
+    }
+
+    /// `true` if the thread is currently runnable.
+    #[must_use]
+    pub const fn is_runnable(&self) -> bool {
+        self.sched_state.is_runnable()
+    }
+}

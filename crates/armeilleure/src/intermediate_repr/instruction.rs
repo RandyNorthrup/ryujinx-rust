@@ -1,0 +1,180 @@
+//! IR instruction opcodes.
+
+/// Intermediate representation instruction opcode.
+///
+/// All opcodes up to (but not including) [`Extended`](Self::Extended) are "simple"
+/// instructions handled directly by the register allocator and code generator.
+/// [`Extended`](Self::Extended) is a sentinel that signals "look at the
+/// [`Intrinsic`](super::Intrinsic) field for the real operation".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum Instruction {
+    /// Integer addition.
+    Add = 0,
+    /// Bitwise AND.
+    BitwiseAnd,
+    /// Bitwise XOR.
+    BitwiseExclusiveOr,
+    /// Bitwise NOT (one's complement).
+    BitwiseNot,
+    /// Bitwise OR.
+    BitwiseOr,
+    /// Conditional branch (compares two operands).
+    BranchIf,
+    /// Byte-swap (endianness reversal).
+    ByteSwap,
+    /// Subroutine call.
+    Call,
+    /// Integer or float comparison.
+    Compare,
+    /// Atomic compare-and-swap (32/64-bit).
+    CompareAndSwap,
+    /// Atomic compare-and-swap (16-bit).
+    CompareAndSwap16,
+    /// Atomic compare-and-swap (8-bit).
+    CompareAndSwap8,
+    /// Conditional select (`cond ? a : b`).
+    ConditionalSelect,
+    /// Truncate 64-bit integer to 32-bit.
+    ConvertI64ToI32,
+    /// Convert integer to floating point (signed).
+    ConvertToFP,
+    /// Convert integer to floating point (unsigned).
+    ConvertToFPUI,
+    /// Convert floating point to signed integer, saturating (NaN -> 0,
+    /// out-of-range -> clamped). Truncates toward zero; the destination type
+    /// selects the integer width. Matches `AArch64` `FCVTZS` semantics.
+    ConvertToSIntSat,
+    /// Convert floating point to unsigned integer, saturating (NaN -> 0,
+    /// out-of-range -> clamped). Truncates toward zero. Matches `FCVTZU`.
+    ConvertToUIntSat,
+    /// Round a floating-point value to an integral value, keeping the FP type.
+    /// Source 1 is a constant `fp_rounding_mode` selector (to-nearest, toward
+    /// +inf/-inf/zero, or to-nearest-ties-away).
+    FpRound,
+    /// SSA copy (move between locals).
+    Copy,
+    /// Count leading zeros.
+    CountLeadingZeros,
+    /// Signed integer division.
+    Divide,
+    /// Unsigned integer division.
+    DivideUI,
+    /// Load value from memory (32/64-bit natural width).
+    Load,
+    /// Load 16-bit value from memory (zero-extended).
+    Load16,
+    /// Load 8-bit value from memory (zero-extended).
+    Load8,
+    /// Load a function argument from the calling convention slot.
+    LoadArgument,
+    /// Full memory barrier / fence.
+    MemoryBarrier,
+    /// Integer multiplication.
+    Multiply,
+    /// Signed 64-bit multiply, return high 64 bits.
+    Multiply64HighSI,
+    /// Unsigned 64-bit multiply, return high 64 bits.
+    Multiply64HighUI,
+    /// Two's complement negate.
+    Negate,
+    /// Return from function.
+    Return,
+    /// Rotate right.
+    RotateRight,
+    /// Shift left.
+    ShiftLeft,
+    /// Arithmetic (signed) shift right.
+    ShiftRightSI,
+    /// Logical (unsigned) shift right.
+    ShiftRightUI,
+    /// Sign-extend from 16-bit.
+    SignExtend16,
+    /// Sign-extend from 32-bit.
+    SignExtend32,
+    /// Sign-extend from 8-bit.
+    SignExtend8,
+    /// Allocate stack space (returns pointer).
+    StackAlloc,
+    /// Store value to memory (32/64-bit natural width).
+    Store,
+    /// Store 16-bit value to memory.
+    Store16,
+    /// Store 8-bit value to memory.
+    Store8,
+    /// Integer subtraction.
+    Subtract,
+    /// Tail-call (jump to callee, reusing current frame).
+    Tailcall,
+    /// Create a scalar SIMD vector from a single element.
+    VectorCreateScalar,
+    /// Extract a 32/64-bit element from a vector.
+    VectorExtract,
+    /// Extract a 16-bit element from a vector.
+    VectorExtract16,
+    /// Extract an 8-bit element from a vector.
+    VectorExtract8,
+    /// Insert a 32/64-bit element into a vector.
+    VectorInsert,
+    /// Insert a 16-bit element into a vector.
+    VectorInsert16,
+    /// Insert an 8-bit element into a vector.
+    VectorInsert8,
+    /// Vector with all bits set to 1.
+    VectorOne,
+    /// Vector with all bits set to 0.
+    VectorZero,
+    /// Zero the upper 64 bits of a 128-bit vector.
+    VectorZeroUpper64,
+    /// Zero the upper 96 bits of a 128-bit vector.
+    VectorZeroUpper96,
+    /// Zero-extend from 16-bit.
+    ZeroExtend16,
+    /// Zero-extend from 32-bit.
+    ZeroExtend32,
+    /// Zero-extend from 8-bit.
+    ZeroExtend8,
+
+    // -- Register-allocator / codegen internal instructions --
+    /// Mark a register as clobbered (used by the register allocator).
+    Clobber,
+    /// Extended instruction -- the real opcode is in the `Intrinsic` field.
+    Extended,
+    /// Fill (reload) a spilled value from its stack slot.
+    Fill,
+    /// Load a value from the guest CPU context struct.
+    LoadFromContext,
+    /// SSA phi-function (data-flow merge at control-flow join point).
+    Phi,
+    /// Spill a value to its stack slot.
+    Spill,
+    /// Spill a function argument to its stack slot.
+    SpillArg,
+    /// Store a value into the guest CPU context struct.
+    StoreToContext,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variant_count() {
+        // The C# enum has 65 variants; this Cranelift backend adds 3 native
+        // FP-to-int / FP-round ops (`ConvertToSIntSat`, `ConvertToUIntSat`,
+        // `FpRound`) that C# expresses through x86 intrinsics instead -> 68.
+        assert_eq!(Instruction::StoreToContext as u16 + 1, 68);
+    }
+
+    #[test]
+    fn first_and_last() {
+        assert_eq!(Instruction::Add as u16, 0);
+        assert_eq!(Instruction::StoreToContext as u16, 67);
+    }
+
+    #[test]
+    fn extended_is_sentinel() {
+        // Extended must come after all "simple" instructions.
+        assert!(Instruction::Extended as u16 > Instruction::ZeroExtend8 as u16);
+    }
+}

@@ -1,0 +1,265 @@
+//! The delay effect: a per-channel circular delay line with feedback.
+//!
+//! Each channel has a circular delay line with a low-pass filter in the feedback
+//! path and (for stereo) cross-channel feedback. Mirrors C#
+//! `Renderer/Dsp/Command/DelayCommand` (the mono and stereo paths); the
+//! [`DelayLine`] primitive itself lives in
+//! [`delay_line`](super::delay_line).
+
+use super::delay_line::DelayLine;
+
+/// The renderer scales delay I/O by this factor internally (matches the Switch).
+const INTERNAL_GAIN: f32 = 64.0;
+/// Feedback is attenuated by this factor for the multi-channel paths.
+const MULTI_FEEDBACK_ATTENUATION: f32 = 0.98;
+/// The low-pass feedback gain is scaled by this factor.
+const LOW_PASS_SCALE: f32 = 0.95;
+
+/// Delay-effect parameters (linear gains in `[0, 1]`, times in ms). Mirrors the
+/// float form of C# `DelayParameter`.
+#[derive(Debug, Clone, Copy)]
+pub struct DelayParameters {
+    /// Channel count (1 = mono, 2 = stereo).
+    pub channel_count: usize,
+    /// Sample rate in kHz (samples per ms).
+    pub sample_rate_khz: u32,
+    /// Current delay time, ms.
+    pub delay_time_ms: f32,
+    /// Maximum delay time, ms (sizes the line).
+    pub delay_time_max_ms: f32,
+    /// Input gain.
+    pub in_gain: f32,
+    /// Feedback gain.
+    pub feedback_gain: f32,
+    /// Dry (unprocessed) gain.
+    pub dry_gain: f32,
+    /// Wet (delayed) output gain.
+    pub out_gain: f32,
+    /// Low-pass amount in the feedback path (`0` = none).
+    pub low_pass_amount: f32,
+    /// Stereo channel spread (cross-feedback amount).
+    pub channel_spread: f32,
+}
+
+impl Default for DelayParameters {
+    fn default() -> Self {
+        Self {
+            channel_count: 1,
+            sample_rate_khz: 48,
+            delay_time_ms: 100.0,
+            delay_time_max_ms: 100.0,
+            in_gain: 1.0,
+            feedback_gain: 0.0,
+            dry_gain: 1.0,
+            out_gain: 1.0,
+            low_pass_amount: 0.0,
+            channel_spread: 0.0,
+        }
+    }
+}
+
+/// The delay effect: per-channel delay lines plus the derived feedback/low-pass
+/// gains, applied to mix buffers in place.
+#[derive(Debug, Clone)]
+pub struct DelayEffect {
+    lines: Vec<DelayLine>,
+    low_pass_z: Vec<f32>,
+    params: DelayParameters,
+    feedback_base_gain: f32,
+    feedback_cross_gain: f32,
+    low_pass_feedback_gain: f32,
+    low_pass_base_gain: f32,
+}
+
+impl DelayEffect {
+    /// Creates a delay effect for the given parameters.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `channel_count` is not 1 (mono) or 2 (stereo). The 4/6-channel
+    /// surround feedback routing is a follow-up.
+    #[must_use]
+    pub fn new(params: DelayParameters) -> Self {
+        assert!(
+            matches!(params.channel_count, 1 | 2),
+            "delay supports mono and stereo"
+        );
+        let mut lines = Vec::with_capacity(params.channel_count);
+        for _ in 0..params.channel_count {
+            let mut line = DelayLine::new(params.sample_rate_khz, params.delay_time_max_ms);
+            line.set_delay(params.delay_time_ms);
+            lines.push(line);
+        }
+        let mut effect = Self {
+            lines,
+            low_pass_z: vec![0.0; params.channel_count],
+            params,
+            feedback_base_gain: 0.0,
+            feedback_cross_gain: 0.0,
+            low_pass_feedback_gain: 0.0,
+            low_pass_base_gain: 0.0,
+        };
+        effect.update_gains();
+        effect
+    }
+
+    /// Recomputes the derived feedback/low-pass gains. Mirrors C#
+    /// `DelayState.UpdateParameter`.
+    fn update_gains(&mut self) {
+        let feedback = self.params.feedback_gain * MULTI_FEEDBACK_ATTENUATION;
+        self.feedback_base_gain = (1.0 - self.params.channel_spread) * feedback;
+        self.feedback_cross_gain = self.params.channel_spread * feedback;
+        self.low_pass_feedback_gain = LOW_PASS_SCALE * self.params.low_pass_amount;
+        self.low_pass_base_gain = 1.0 - self.low_pass_feedback_gain;
+    }
+
+    /// One-channel low-pass-and-store: filters `pre_feedback` into the delay line
+    /// of channel `ch`. Mirrors C# `DelayState.UpdateLowPassFilter` per channel.
+    fn low_pass_store(&mut self, ch: usize, pre_feedback: f32) {
+        let low_pass = self
+            .low_pass_feedback_gain
+            .mul_add(self.low_pass_z[ch], pre_feedback * self.low_pass_base_gain);
+        self.low_pass_z[ch] = low_pass;
+        self.lines[ch].update(low_pass);
+    }
+
+    /// Processes `channels` (one buffer per channel, all the same length) in
+    /// place. The channel count must match the configured parameters.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `channels.len()` does not match the configured channel count.
+    pub fn process(&mut self, channels: &mut [&mut [f32]]) {
+        assert_eq!(channels.len(), self.params.channel_count);
+        if channels.len() == 1 {
+            self.process_mono(channels[0]);
+        } else {
+            let (left, right) = channels.split_at_mut(1);
+            self.process_stereo(left[0], right[0]);
+        }
+    }
+
+    fn process_mono(&mut self, buffer: &mut [f32]) {
+        let (in_gain, dry_gain, out_gain, feedback) = (
+            self.params.in_gain,
+            self.params.dry_gain,
+            self.params.out_gain,
+            self.params.feedback_gain,
+        );
+        for sample in buffer.iter_mut() {
+            let input = *sample * INTERNAL_GAIN;
+            let delayed = self.lines[0].read();
+            // Mono: raw feedback gain, no cross-channel mixing.
+            let pre_feedback = input.mul_add(in_gain, delayed * feedback);
+            self.low_pass_store(0, pre_feedback);
+            *sample = input.mul_add(dry_gain, delayed * out_gain) / INTERNAL_GAIN;
+        }
+    }
+
+    fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let (in_gain, dry_gain, out_gain) = (
+            self.params.in_gain,
+            self.params.dry_gain,
+            self.params.out_gain,
+        );
+        let (base, cross) = (self.feedback_base_gain, self.feedback_cross_gain);
+
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let input = [*l * INTERNAL_GAIN, *r * INTERNAL_GAIN];
+            let delayed = [self.lines[0].read(), self.lines[1].read()];
+
+            // Stereo: a 2x2 feedback matrix (base on the diagonal, cross off).
+            let pre_l = input[0].mul_add(in_gain, base.mul_add(delayed[0], cross * delayed[1]));
+            let pre_r = input[1].mul_add(in_gain, base.mul_add(delayed[1], cross * delayed[0]));
+            self.low_pass_store(0, pre_l);
+            self.low_pass_store(1, pre_r);
+
+            *l = input[0].mul_add(dry_gain, delayed[0] * out_gain) / INTERNAL_GAIN;
+            *r = input[1].mul_add(dry_gain, delayed[1] * out_gain) / INTERNAL_GAIN;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DelayEffect, DelayLine, DelayParameters};
+
+    fn approx(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-3, "{a} != {b}");
+    }
+
+    #[test]
+    fn delay_line_reads_back_after_the_configured_delay() {
+        // 48 kHz, 3-sample delay (delay_time chosen so round(48*ms) == 3).
+        let mut line = DelayLine::new(48, 1.0); // max ~48 samples
+        line.set_delay(3.0 / 48.0); // round(48 * 0.0625) = 3
+        assert_eq!(line.sample_count_max(), 48);
+
+        // Push an impulse then zeros; it reappears after the delay length.
+        let outputs: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0]
+            .iter()
+            .map(|&v| line.update(v))
+            .collect();
+        // The impulse comes back out within the small cycle (len = sample_count-1).
+        assert!(outputs.iter().any(|&o| (o - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn mono_dry_only_passes_input_through() {
+        let params = DelayParameters {
+            channel_count: 1,
+            dry_gain: 1.0,
+            out_gain: 0.0,
+            feedback_gain: 0.0,
+            ..DelayParameters::default()
+        };
+        let mut effect = DelayEffect::new(params);
+        let mut buf = [0.1, 0.2, -0.3, 0.4];
+        effect.process(&mut [&mut buf]);
+        // out = (input*64 * dry) / 64 = input.
+        approx(buf[0], 0.1);
+        approx(buf[1], 0.2);
+        approx(buf[2], -0.3);
+        approx(buf[3], 0.4);
+    }
+
+    #[test]
+    fn mono_produces_a_delayed_echo() {
+        // A short delay with wet output: a leading impulse echoes later.
+        let params = DelayParameters {
+            channel_count: 1,
+            delay_time_ms: 2.0 / 48.0, // ~2 samples
+            delay_time_max_ms: 1.0,
+            dry_gain: 1.0,
+            out_gain: 1.0,
+            feedback_gain: 0.0,
+            ..DelayParameters::default()
+        };
+        let mut effect = DelayEffect::new(params);
+        let mut buf = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        effect.process(&mut [&mut buf]);
+        assert!((buf[0] - 1.0).abs() < 1e-3, "dry impulse present");
+        // The wet (delayed) copy appears in a later slot.
+        assert!(buf[1..].iter().any(|&s| s.abs() > 1e-3), "echo present");
+    }
+
+    #[test]
+    fn stereo_cross_feedback_leaks_between_channels() {
+        let params = DelayParameters {
+            channel_count: 2,
+            delay_time_ms: 1.0 / 48.0,
+            delay_time_max_ms: 1.0,
+            dry_gain: 1.0,
+            out_gain: 1.0,
+            feedback_gain: 0.8,
+            channel_spread: 1.0, // all feedback crosses to the other channel
+            ..DelayParameters::default()
+        };
+        let mut effect = DelayEffect::new(params);
+        let mut left = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut right = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        effect.process(&mut [&mut left, &mut right]);
+        // Energy injected on the left appears on the right via cross-feedback.
+        assert!(right.iter().any(|&s| s.abs() > 1e-3), "cross-feed to right");
+    }
+}

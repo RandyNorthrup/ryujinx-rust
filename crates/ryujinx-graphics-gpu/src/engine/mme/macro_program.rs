@@ -1,0 +1,196 @@
+//! GPU macro program wrapper.
+//!
+//! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.MME.Macro`.
+//!
+//! Each macro slot holds a code position and a lazily-created execution
+//! engine (interpreter, JIT, or HLE).  The FIFO class loads code and
+//! start addresses, then triggers execution through [`Macro::start_execution`]
+//! and [`Macro::execute`].
+
+use ryujinx_graphics_device::IDeviceState;
+use ryujinx_graphics_gal::Capabilities;
+
+use super::macro_hle_table::try_get_macro_hle_function;
+use super::{FifoWord, IMacroEE, MacroHleFunctionName, MacroInterpreter};
+
+/// GPU macro program slot.
+///
+/// Wraps a code position and execution engine.  On first call the engine
+/// is lazily selected based on HLE table / JIT / interpreter config.
+pub struct Macro {
+    /// Word offset into the macro code array.
+    position: usize,
+    /// Lazy execution engine.
+    execution_engine: Option<Box<dyn IMacroEE>>,
+    /// Whether execution is pending (start was called but execute hasn't run).
+    execution_pending: bool,
+    /// First argument for the pending execution.
+    argument: i32,
+    /// Detected HLE function name (if any).
+    hle_function: MacroHleFunctionName,
+}
+
+impl Macro {
+    /// Creates a new macro slot at the given code position.
+    #[must_use]
+    pub fn new(position: i32) -> Self {
+        Self {
+            position: position as usize,
+            execution_engine: None,
+            execution_pending: false,
+            argument: 0,
+            hle_function: MacroHleFunctionName::None,
+        }
+    }
+
+    /// Returns the code start position (word offset).
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Sets the first argument and marks execution pending.
+    ///
+    /// The execution engine is lazily created on first call.
+    /// Currently only the interpreter engine is available; HLE and JIT
+    /// engines will be added when their dependencies are ported.
+    pub fn start_execution(
+        &mut self,
+        capabilities: &Capabilities,
+        enable_macro_hle: bool,
+        code: &[i32],
+        argument: i32,
+    ) -> MacroStartResult {
+        self.argument = argument;
+        self.execution_pending = true;
+
+        if self.execution_engine.is_none() {
+            if enable_macro_hle {
+                if let Some(name) = try_get_macro_hle_function(&code[self.position..], capabilities)
+                {
+                    self.hle_function = name;
+                }
+            }
+
+            self.execution_engine = Some(Box::new(MacroInterpreter::new()));
+        }
+
+        // Certain HLE functions skip GPU flushes for performance.
+        match self.hle_function {
+            MacroHleFunctionName::DrawElementsIndirect => MacroStartResult::SkipFlush(1),
+            MacroHleFunctionName::MultiDrawElementsIndirectCount => MacroStartResult::SkipFlush(2),
+            _ => MacroStartResult::None,
+        }
+    }
+
+    /// If a matched HLE macro is pending execution, consumes its pending flag
+    /// and queued argument FIFO so the caller can invoke [`super::macro_hle::execute`].
+    pub fn take_pending_hle(
+        &mut self,
+    ) -> Option<(
+        MacroHleFunctionName,
+        i32,
+        std::collections::VecDeque<FifoWord>,
+    )> {
+        if self.execution_pending && self.hle_function != MacroHleFunctionName::None {
+            self.execution_pending = false;
+            let fifo = self
+                .execution_engine
+                .as_mut()
+                .map_or_else(std::collections::VecDeque::new, |engine| {
+                    std::mem::take(engine.fifo_mut())
+                });
+            return Some((self.hle_function, self.argument, fifo));
+        }
+        None
+    }
+
+    /// Executes the pending macro program.
+    ///
+    /// Does nothing if no execution is pending.
+    pub fn execute(&mut self, code: &[i32], state: &mut dyn IDeviceState) {
+        if self.execution_pending {
+            self.execution_pending = false;
+            if let Some(engine) = &mut self.execution_engine {
+                engine.execute(&code[self.position..], state, self.argument);
+            }
+        }
+    }
+
+    /// Pushes an argument to the execution engine's FIFO.
+    pub fn push_argument(&mut self, gpu_va: u64, argument: i32) {
+        if let Some(engine) = &mut self.execution_engine {
+            engine.fifo_mut().push_back(FifoWord::new(gpu_va, argument));
+        }
+    }
+}
+
+/// Result of [`Macro::start_execution`] indicating flush skip requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroStartResult {
+    /// No special action needed.
+    None,
+    /// Skip the given number of command buffer flushes.
+    SkipFlush(i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_macro_position() {
+        let m = Macro::new(42);
+        assert_eq!(m.position(), 42);
+        assert!(!m.execution_pending);
+    }
+
+    #[test]
+    fn start_and_execute_interpreter() {
+        let mut m = Macro::new(0);
+        // Three-word program: prefetch reads [0], step reads [1] (exit), delay slot reads [2].
+        let code = vec![0x0000_0090_i32, 0x0000_0090_i32, 0x0000_0090_i32];
+
+        let caps = Capabilities::default();
+        let result = m.start_execution(&caps, false, &code, 0);
+        assert_eq!(result, MacroStartResult::None);
+        assert!(m.execution_pending);
+
+        // Execute against a dummy device state.
+        let mut state = DummyDeviceState;
+        m.execute(&code, &mut state);
+        assert!(!m.execution_pending);
+    }
+
+    #[test]
+    fn push_argument_before_engine_is_noop() {
+        let mut m = Macro::new(0);
+        // No engine yet, should not panic.
+        m.push_argument(0x1000, 42);
+    }
+
+    #[test]
+    fn push_argument_after_start() {
+        let mut m = Macro::new(0);
+        let code = vec![0x0000_0090_i32, 0x0000_0090_i32, 0x0000_0090_i32];
+        let caps = Capabilities::default();
+        m.start_execution(&caps, false, &code, 0);
+        m.start_execution(&caps, false, &code, 0);
+        m.push_argument(0x1000, 99);
+
+        // Engine should have the argument in its FIFO.
+        if let Some(engine) = &mut m.execution_engine {
+            assert_eq!(engine.fifo_mut().len(), 1);
+        }
+    }
+
+    /// Dummy device state for testing.
+    struct DummyDeviceState;
+
+    impl IDeviceState for DummyDeviceState {
+        fn read(&self, _offset: i32) -> i32 {
+            0
+        }
+        fn write(&mut self, _offset: i32, _data: i32) {}
+    }
+}

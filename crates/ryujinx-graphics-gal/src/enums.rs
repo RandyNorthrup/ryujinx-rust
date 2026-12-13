@@ -1,0 +1,599 @@
+//! GPU enumeration types.
+//!
+//! Corresponds to the C# `Ryujinx.Graphics.GAL` enums. Many enums carry
+//! dual discriminant values for Vulkan and OpenGL compatibility.
+
+use bitflags::bitflags;
+
+// ---------------------------------------------------------------------------
+// Simple enums
+// ---------------------------------------------------------------------------
+
+/// Texture address mode (wrapping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AddressMode {
+    /// Repeat the texture.
+    Repeat,
+    /// Repeat with mirror.
+    MirroredRepeat,
+    /// Clamp to edge texels.
+    ClampToEdge,
+    /// Clamp to border color.
+    ClampToBorder,
+    /// Clamp (legacy).
+    Clamp,
+    /// Mirror + clamp to edge.
+    MirrorClampToEdge,
+    /// Mirror + clamp to border.
+    MirrorClampToBorder,
+    /// Mirror + clamp.
+    MirrorClamp,
+}
+
+/// Advanced blend operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+#[allow(missing_docs)]
+pub enum AdvancedBlendOp {
+    Zero,
+    Src,
+    Dst,
+    SrcOver,
+    DstOver,
+    SrcIn,
+    DstIn,
+    SrcOut,
+    DstOut,
+    SrcAtop,
+    DstAtop,
+    Xor,
+    Plus,
+    PlusClamped,
+    PlusClampedAlpha,
+    PlusDarker,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Minus,
+    MinusClamped,
+    Exclusion,
+    Contrast,
+    Invert,
+    InvertRgb,
+    InvertOvg,
+    LinearDodge,
+    LinearBurn,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    Red,
+    Green,
+    Blue,
+    HslHue,
+    HslSaturation,
+    HslColor,
+    HslLuminosity,
+}
+
+/// Advanced blend overlap mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AdvancedBlendOverlap {
+    /// Uncorrelated overlap.
+    Uncorrelated,
+    /// Disjoint overlap.
+    Disjoint,
+    /// Conjoint overlap.
+    Conjoint,
+}
+
+/// Blend factor for color/alpha blending.
+///
+/// Contains both Vulkan-style (low) and GL-style (high) discriminants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[allow(missing_docs)]
+pub enum BlendFactor {
+    Zero = 1,
+    One = 2,
+    SrcColor = 3,
+    OneMinusSrcColor = 4,
+    SrcAlpha = 5,
+    OneMinusSrcAlpha = 6,
+    DstAlpha = 7,
+    OneMinusDstAlpha = 8,
+    DstColor = 9,
+    OneMinusDstColor = 10,
+    SrcAlphaSaturate = 11,
+    Src1Color = 0x10,
+    OneMinusSrc1Color = 0x11,
+    Src1Alpha = 0x12,
+    OneMinusSrc1Alpha = 0x13,
+    ConstantColor = 0xc001,
+    OneMinusConstantColor = 0xc002,
+    ConstantAlpha = 0xc003,
+    OneMinusConstantAlpha = 0xc004,
+
+    ZeroGl = 0x4000,
+    OneGl = 0x4001,
+    SrcColorGl = 0x4300,
+    OneMinusSrcColorGl = 0x4301,
+    SrcAlphaGl = 0x4302,
+    OneMinusSrcAlphaGl = 0x4303,
+    DstAlphaGl = 0x4304,
+    OneMinusDstAlphaGl = 0x4305,
+    DstColorGl = 0x4306,
+    OneMinusDstColorGl = 0x4307,
+    SrcAlphaSaturateGl = 0x4308,
+    Src1ColorGl = 0xc900,
+    OneMinusSrc1ColorGl = 0xc901,
+    Src1AlphaGl = 0xc902,
+    OneMinusSrc1AlphaGl = 0xc903,
+}
+
+impl BlendFactor {
+    /// Returns `true` if this factor references `Src1` (dual-source blending).
+    #[must_use]
+    pub const fn is_dual_source(self) -> bool {
+        matches!(
+            self,
+            Self::Src1Color
+                | Self::Src1ColorGl
+                | Self::Src1Alpha
+                | Self::Src1AlphaGl
+                | Self::OneMinusSrc1Color
+                | Self::OneMinusSrc1ColorGl
+                | Self::OneMinusSrc1Alpha
+                | Self::OneMinusSrc1AlphaGl
+        )
+    }
+}
+
+/// Blend operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[allow(missing_docs)]
+pub enum BlendOp {
+    Add = 1,
+    Subtract = 2,
+    ReverseSubtract = 3,
+    Minimum = 4,
+    Maximum = 5,
+
+    AddGl = 0x8006,
+    MinimumGl = 0x8007,
+    MaximumGl = 0x8008,
+    SubtractGl = 0x800a,
+    ReverseSubtractGl = 0x800b,
+}
+
+/// Sampler compare mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CompareMode {
+    /// No comparison.
+    None,
+    /// Compare R to texture value.
+    CompareRToTexture,
+}
+
+/// Comparison functions for depth/stencil/sampler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[allow(missing_docs)]
+pub enum CompareOp {
+    Never = 1,
+    Less = 2,
+    Equal = 3,
+    LessOrEqual = 4,
+    Greater = 5,
+    NotEqual = 6,
+    GreaterOrEqual = 7,
+    Always = 8,
+
+    NeverGl = 0x200,
+    LessGl = 0x201,
+    EqualGl = 0x202,
+    LessOrEqualGl = 0x203,
+    GreaterGl = 0x204,
+    NotEqualGl = 0x205,
+    GreaterOrEqualGl = 0x206,
+    AlwaysGl = 0x207,
+}
+
+/// GPU performance counter type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CounterType {
+    /// Samples that pass depth/stencil tests.
+    SamplesPassed,
+    /// Primitives generated by the geometry stage.
+    PrimitivesGenerated,
+    /// Primitives written by transform feedback.
+    TransformFeedbackPrimitivesWritten,
+}
+
+/// Depth range mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DepthMode {
+    /// Depth range [-1, 1] (OpenGL default).
+    MinusOneToOne,
+    /// Depth range [0, 1] (Vulkan default).
+    ZeroToOne,
+}
+
+/// Depth-stencil texture sampling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DepthStencilMode {
+    /// Sample depth component.
+    Depth,
+    /// Sample stencil component.
+    Stencil,
+}
+
+/// Triangle face for culling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Face {
+    /// Front-facing triangles.
+    Front = 0x404,
+    /// Back-facing triangles.
+    Back = 0x405,
+    /// Both front and back.
+    FrontAndBack = 0x408,
+}
+
+/// Front-face winding order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum FrontFace {
+    /// Clockwise winding.
+    Clockwise = 0x900,
+    /// Counter-clockwise winding.
+    CounterClockwise = 0x901,
+}
+
+/// Index buffer element type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+#[allow(clippy::enum_variant_names)]
+pub enum IndexType {
+    /// Unsigned byte (8-bit).
+    UByte,
+    /// Unsigned short (16-bit).
+    UShort,
+    /// Unsigned int (32-bit).
+    UInt,
+}
+
+/// Logical framebuffer operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[allow(missing_docs)]
+pub enum LogicalOp {
+    Clear = 0x1500,
+    And = 0x1501,
+    AndReverse = 0x1502,
+    Copy = 0x1503,
+    AndInverted = 0x1504,
+    Noop = 0x1505,
+    Xor = 0x1506,
+    Or = 0x1507,
+    Nor = 0x1508,
+    Equiv = 0x1509,
+    Invert = 0x150A,
+    OrReverse = 0x150B,
+    CopyInverted = 0x150C,
+    OrInverted = 0x150D,
+    Nand = 0x150E,
+    Set = 0x150F,
+}
+
+/// Magnification filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MagFilter {
+    /// Nearest-neighbor filtering.
+    Nearest = 1,
+    /// Linear filtering.
+    Linear = 2,
+}
+
+/// Minification filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MinFilter {
+    /// Nearest-neighbor.
+    Nearest = 1,
+    /// Linear.
+    Linear = 2,
+    /// Nearest mip, nearest texel.
+    NearestMipmapNearest = 3,
+    /// Linear mip, nearest texel.
+    LinearMipmapNearest = 4,
+    /// Nearest mip, linear texel.
+    NearestMipmapLinear = 5,
+    /// Linear mip, linear texel.
+    LinearMipmapLinear = 6,
+}
+
+/// Coordinate origin for point sprites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Origin {
+    /// Upper-left origin.
+    UpperLeft,
+    /// Lower-left origin.
+    LowerLeft,
+}
+
+/// Polygon rasterization mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum PolygonMode {
+    /// Render as points.
+    Point = 0x1b00,
+    /// Render as lines.
+    Line = 0x1b01,
+    /// Render as filled triangles.
+    Fill = 0x1b02,
+}
+
+/// Primitive topology for draw calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+#[allow(missing_docs)]
+pub enum PrimitiveTopology {
+    Points,
+    Lines,
+    LineLoop,
+    LineStrip,
+    Triangles,
+    TriangleStrip,
+    TriangleFan,
+    Quads,
+    QuadStrip,
+    Polygon,
+    LinesAdjacency,
+    LineStripAdjacency,
+    TrianglesAdjacency,
+    TriangleStripAdjacency,
+    Patches,
+}
+
+/// Shader program link status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ProgramLinkStatus {
+    /// Compilation/linking still in progress.
+    Incomplete,
+    /// Successfully linked.
+    Success,
+    /// Failed to link.
+    Failure,
+}
+
+/// Stencil buffer operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+#[allow(missing_docs)]
+pub enum StencilOp {
+    Keep = 1,
+    Zero = 2,
+    Replace = 3,
+    IncrementAndClamp = 4,
+    DecrementAndClamp = 5,
+    Invert = 6,
+    IncrementAndWrap = 7,
+    DecrementAndWrap = 8,
+
+    ZeroGl = 0x0,
+    InvertGl = 0x150a,
+    KeepGl = 0x1e00,
+    ReplaceGl = 0x1e01,
+    IncrementAndClampGl = 0x1e02,
+    DecrementAndClampGl = 0x1e03,
+    IncrementAndWrapGl = 0x8507,
+    DecrementAndWrapGl = 0x8508,
+}
+
+/// Texture channel swizzle component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SwizzleComponent {
+    /// Force zero.
+    Zero,
+    /// Force one.
+    One,
+    /// Red channel.
+    Red,
+    /// Green channel.
+    Green,
+    /// Blue channel.
+    Blue,
+    /// Alpha channel.
+    Alpha,
+}
+
+/// GPU memory type classification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SystemMemoryType {
+    /// The backend manages memory ownership. Never supports host-imported memory.
+    #[default]
+    BackendManaged,
+    /// Shared CPU/GPU memory; prefer host memory.
+    UnifiedMemory,
+    /// GPU has dedicated VRAM with slow host interconnect.
+    DedicatedMemory,
+    /// Dedicated VRAM with very slow storage access; copy via DMA.
+    DedicatedMemorySlowStorage,
+}
+
+/// Texture target / dimensionality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Target {
+    /// 1D texture.
+    Texture1D,
+    /// 2D texture.
+    Texture2D,
+    /// 3D texture.
+    Texture3D,
+    /// 1D array texture.
+    Texture1DArray,
+    /// 2D array texture.
+    Texture2DArray,
+    /// 2D multisample texture.
+    Texture2DMultisample,
+    /// 2D multisample array texture.
+    Texture2DMultisampleArray,
+    /// Cubemap texture.
+    Cubemap,
+    /// Cubemap array texture.
+    CubemapArray,
+    /// Buffer texture.
+    TextureBuffer,
+}
+
+impl Target {
+    /// Returns `true` if this target is a multisample variant.
+    #[must_use]
+    pub const fn is_multisample(self) -> bool {
+        matches!(
+            self,
+            Self::Texture2DMultisample | Self::Texture2DMultisampleArray
+        )
+    }
+
+    /// Returns `true` if this target has depth or layer dimensions.
+    #[must_use]
+    pub const fn has_depth_or_layers(self) -> bool {
+        matches!(
+            self,
+            Self::Texture3D
+                | Self::Texture1DArray
+                | Self::Texture2DArray
+                | Self::Texture2DMultisampleArray
+                | Self::Cubemap
+                | Self::CubemapArray
+        )
+    }
+}
+
+/// Viewport coordinate swizzle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ViewportSwizzle {
+    /// Positive X.
+    PositiveX = 0,
+    /// Negative X.
+    NegativeX = 1,
+    /// Positive Y.
+    PositiveY = 2,
+    /// Negative Y.
+    NegativeY = 3,
+    /// Positive Z.
+    PositiveZ = 4,
+    /// Negative Z.
+    NegativeZ = 5,
+    /// Positive W.
+    PositiveW = 6,
+    /// Negative W.
+    NegativeW = 7,
+}
+
+impl ViewportSwizzle {
+    /// Flag indicating the negative variant.
+    pub const NEGATIVE_FLAG: u8 = 1;
+}
+
+/// Shader resource binding type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ResourceType {
+    /// Uniform buffer.
+    UniformBuffer,
+    /// Storage buffer.
+    StorageBuffer,
+    /// Texture.
+    Texture,
+    /// Sampler.
+    Sampler,
+    /// Combined texture + sampler.
+    TextureAndSampler,
+    /// Image.
+    Image,
+    /// Buffer texture.
+    BufferTexture,
+    /// Buffer image.
+    BufferImage,
+}
+
+// ---------------------------------------------------------------------------
+// Flags
+// ---------------------------------------------------------------------------
+
+bitflags! {
+    /// Buffer access flags.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct BufferAccess: u32 {
+        /// Default access.
+        const DEFAULT = 0;
+        /// Host memory import.
+        const HOST_MEMORY = 1;
+        /// Device-local memory.
+        const DEVICE_MEMORY = 2;
+        /// Device-local, host-mapped memory.
+        const DEVICE_MEMORY_MAPPED = 3;
+        /// Memory type mask (lower 4 bits).
+        const MEMORY_TYPE_MASK = 0xf;
+        /// Streaming / short-lived buffer.
+        const STREAM = 1 << 4;
+        /// Compatible with sparse binding.
+        const SPARSE_COMPATIBLE = 1 << 5;
+    }
+}
+
+bitflags! {
+    /// Polygon mode mask (bitmask of active polygon modes).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct PolygonModeMask: u32 {
+        /// Point rasterization enabled.
+        const POINT = 1 << 0;
+        /// Line rasterization enabled.
+        const LINE = 1 << 1;
+        /// Fill rasterization enabled.
+        const FILL = 1 << 2;
+    }
+}
+
+bitflags! {
+    /// Shader resource stage visibility.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct ResourceStages: u8 {
+        /// Compute stage.
+        const COMPUTE = 1 << 0;
+        /// Vertex stage.
+        const VERTEX = 1 << 1;
+        /// Tessellation control stage.
+        const TESSELLATION_CONTROL = 1 << 2;
+        /// Tessellation evaluation stage.
+        const TESSELLATION_EVALUATION = 1 << 3;
+        /// Geometry stage.
+        const GEOMETRY = 1 << 4;
+        /// Fragment stage.
+        const FRAGMENT = 1 << 5;
+    }
+}

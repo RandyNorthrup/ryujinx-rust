@@ -1,0 +1,298 @@
+[workspace]
+resolver = "3"
+members = [
+    # Main binary
+    ".",
+    # Core
+    "crates/ryujinx-common",
+    "crates/ryujinx-memory",
+    "crates/ryujinx-cpu",
+    "crates/ryujinx-horizon-common",
+    "crates/ryujinx-kernel",
+    # CPU JIT
+    "crates/armeilleure",
+    # Graphics - Core
+    "crates/ryujinx-graphics-gal",
+    "crates/ryujinx-graphics-gpu",
+    "crates/ryujinx-graphics-device",
+    "crates/ryujinx-graphics-shader",
+    "crates/ryujinx-graphics-texture",
+    "crates/spv-generator",
+    # Graphics - Backends
+    "crates/ryujinx-graphics-vulkan",
+    "crates/ryujinx-graphics-opengl",
+    "crates/ryujinx-graphics-renderdoc",
+    # Graphics - Media
+    "crates/ryujinx-graphics-host1x",
+    "crates/ryujinx-graphics-nvdec",
+    "crates/ryujinx-graphics-vic",
+    "crates/ryujinx-graphics-video",
+    # Audio
+    "crates/ryujinx-audio",
+    # Input
+    "crates/ryujinx-input",
+    # HLE / OS
+    "crates/ryujinx-hle",
+    "crates/ryujinx-horizon",
+    # Content
+    "crates/ryujinx-libhac",
+    # SDL3
+    "crates/ryujinx-sdl3-common",
+    # Tools
+    "crates/ryujinx-shader-tools",
+    # Proc macros
+    "crates/ryujinx-hle-macros",
+    "crates/ryujinx-horizon-macros",
+    "crates/ryujinx-horizon-kernel-macros",
+    "crates/ryujinx-locale-macros",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/RandyNorthrup/ryujinx-rust"
+
+[workspace.dependencies]
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rmp-serde = "1"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Async
+tokio = { version = "1", features = ["full"] }
+
+# Data structures
+bitflags = "2"
+byteorder = "1"
+bytes = "1"
+crossbeam = "0.8"
+parking_lot = "0.12"
+num-traits = "0.2"
+num_enum = "0.7"
+derive_more = { version = "2", features = ["full"] }
+static_assertions = "1"
+
+# Hashing
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# Cryptography (RustCrypto -- MIT/Apache-2.0)
+aes = "0.8"
+cbc = "0.1"
+ctr = "0.9"
+xts-mode = "0.5"
+sha2 = "0.10"
+cmac = "0.7"
+hmac = "0.12"
+cipher = "0.4"
+
+# Regex
+regex = "1"
+
+# Compression
+zip = "2"
+flate2 = "1"
+brotli = "7"
+# LZ4 block (de)compression for NSO executable segments (pure-Rust, safe).
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "safe-encode"] }
+# Zstd decompression for NSZ / NCZ compressed Switch packages.
+zstd = { version = "0.13", default-features = false, features = ["pkg-config"] }
+
+# Humanize
+humantime = "2"
+
+# UUID
+uuid = { version = "1", features = ["v4"] }
+
+# Date/Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Config
+config = "0.15"
+
+# Memory mapping
+memmap2 = "0.9"
+region = "3"
+
+# CSV
+csv = "1"
+
+# Image processing
+image = "0.25"
+resvg = "0.44"
+
+# Vulkan
+ash = "0.38"
+gpu-allocator = "0.27"
+
+# OpenGL
+gl = "0.14"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+
+# SPIR-V
+rspirv = "0.12"
+spirv = "0.3"
+
+# Windowing
+winit = "0.30"
+
+# Audio
+cpal = "0.17"
+opus = "0.3"
+
+# Input
+gilrs = "0.11"
+
+# SDL3: dynamically linked against the system library (as upstream Ryujinx links
+# SDL2). The `backend-sdl3` feature is off by default; enabling it requires the
+# system SDL3 dev library to link. (`build-from-source` is available but pulls in
+# SDL's X11/video build dependencies, which the audio backend does not need.)
+sdl3 = "0.17"
+
+# JIT / Code generation
+cranelift = "0.130"
+cranelift-codegen = { version = "0.130", features = ["x86", "arm64"] }
+cranelift-module = "0.130"
+cranelift-jit = "0.130"
+cranelift-frontend = "0.130"
+cranelift-native = "0.130"
+dynasmrt = "2"
+
+# Video
+ffmpeg-next = "8"
+
+# Networking
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+trust-dns-resolver = "0.24"
+igd-next = "0.15"
+jsonwebtoken = "9"
+
+# UI
+iced = { version = "0.14", features = ["tokio", "image"] }
+rfd = "0.15"
+
+# Discord
+discord-rich-presence = "0.2"
+
+# Platform
+libc = "0.2"
+windows-sys = { version = "0.59", features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
+
+# Testing (dev)
+mockall = "0.13"
+proptest = "1"
+criterion = { version = "0.5", features = ["html_reports"] }
+tempfile = "3"
+unicorn-engine = "2"
+
+# Proc macros
+proc-macro2 = "1"
+syn = { version = "2", features = ["full"] }
+quote = "1"
+
+# Internal crates
+ryujinx-common = { version = "0.1.0", path = "crates/ryujinx-common" }
+ryujinx-memory = { version = "0.1.0", path = "crates/ryujinx-memory" }
+ryujinx-cpu = { version = "0.1.0", path = "crates/ryujinx-cpu" }
+ryujinx-horizon-common = { version = "0.1.0", path = "crates/ryujinx-horizon-common" }
+ryujinx-kernel = { version = "0.1.0", path = "crates/ryujinx-kernel" }
+armeilleure = { version = "0.1.0", path = "crates/armeilleure" }
+ryujinx-graphics-gal = { version = "0.1.0", path = "crates/ryujinx-graphics-gal" }
+ryujinx-graphics-gpu = { version = "0.1.0", path = "crates/ryujinx-graphics-gpu" }
+ryujinx-graphics-device = { version = "0.1.0", path = "crates/ryujinx-graphics-device" }
+ryujinx-graphics-shader = { version = "0.1.0", path = "crates/ryujinx-graphics-shader" }
+ryujinx-graphics-texture = { version = "0.1.0", path = "crates/ryujinx-graphics-texture" }
+ryujinx-graphics-vulkan = { version = "0.1.0", path = "crates/ryujinx-graphics-vulkan" }
+ryujinx-graphics-opengl = { version = "0.1.0", path = "crates/ryujinx-graphics-opengl" }
+ryujinx-graphics-renderdoc = { version = "0.1.0", path = "crates/ryujinx-graphics-renderdoc" }
+ryujinx-graphics-host1x = { version = "0.1.0", path = "crates/ryujinx-graphics-host1x" }
+ryujinx-graphics-nvdec = { version = "0.1.0", path = "crates/ryujinx-graphics-nvdec" }
+ryujinx-graphics-vic = { version = "0.1.0", path = "crates/ryujinx-graphics-vic" }
+ryujinx-graphics-video = { version = "0.1.0", path = "crates/ryujinx-graphics-video" }
+ryujinx-audio = { version = "0.1.0", path = "crates/ryujinx-audio", features = ["backend-cpal", "codec-opus"] }
+ryujinx-input = { version = "0.1.0", path = "crates/ryujinx-input" }
+ryujinx-hle = { version = "0.1.0", path = "crates/ryujinx-hle" }
+ryujinx-horizon = { version = "0.1.0", path = "crates/ryujinx-horizon" }
+ryujinx-libhac = { version = "0.1.0", path = "crates/ryujinx-libhac" }
+ryujinx-sdl3-common = { version = "0.1.0", path = "crates/ryujinx-sdl3-common" }
+spv-generator = { version = "0.1.0", path = "crates/spv-generator" }
+ryujinx-hle-macros = { version = "0.1.0", path = "crates/ryujinx-hle-macros" }
+ryujinx-horizon-macros = { version = "0.1.0", path = "crates/ryujinx-horizon-macros" }
+ryujinx-horizon-kernel-macros = { version = "0.1.0", path = "crates/ryujinx-horizon-kernel-macros" }
+ryujinx-locale-macros = { version = "0.1.0", path = "crates/ryujinx-locale-macros" }
+
+[package]
+name = "ryujinx"
+description = "Nintendo Switch emulator written in Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Internal crates
+ryujinx-common = { workspace = true }
+ryujinx-memory = { workspace = true }
+ryujinx-cpu = { workspace = true }
+ryujinx-horizon-common = { workspace = true }
+armeilleure = { workspace = true }
+ryujinx-graphics-gal = { workspace = true }
+ryujinx-graphics-gpu = { workspace = true }
+ryujinx-graphics-vulkan = { workspace = true }
+ryujinx-graphics-opengl = { workspace = true }
+ryujinx-graphics-renderdoc = { workspace = true }
+ryujinx-audio = { workspace = true }
+ryujinx-input = { workspace = true }
+ryujinx-hle = { workspace = true }
+ryujinx-horizon = { workspace = true }
+ryujinx-libhac = { workspace = true }
+ryujinx-sdl3-common = { workspace = true }
+ryujinx-locale-macros = { workspace = true }
+
+# External
+anyhow = { workspace = true }
+clap = { workspace = true }
+image = { workspace = true }
+memmap2 = { workspace = true }
+parking_lot = { workspace = true }
+raw-window-handle = { workspace = true }
+rfd = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+iced = { workspace = true }
+winit = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+ryujinx-graphics-shader = { workspace = true }
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "cpu_jit"
+harness = false
+
+[[bench]]
+name = "memory"
+harness = false
+
+[[bench]]
+name = "shader_compile"
+harness = false

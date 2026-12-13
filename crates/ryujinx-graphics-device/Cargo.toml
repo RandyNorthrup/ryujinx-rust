@@ -1,0 +1,18 @@
+[package]
+name = "ryujinx-graphics-device"
+description = "GPU device memory manager and register access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+ryujinx-memory = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+
+[dev-dependencies]
+mockall = { workspace = true }

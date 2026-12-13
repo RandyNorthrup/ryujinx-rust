@@ -1,0 +1,1252 @@
+//! The top-level texture manager -- the engine-facing facade over the binding
+//! layer plus the channel's render-target state.
+//!
+//! `TextureManager` owns the graphics and compute `TextureBindingsManager`s
+//! and routes the engine's per-draw / per-dispatch binding calls to them, and
+//! tracks the bound render-target color / depth-stencil textures, the host
+//! framebuffer attachments derived from them, the render-target resolution
+//! scale, and the host clip region. Mirrors C#
+//! `Ryujinx.Graphics.Gpu.Image.TextureManager`.
+//!
+//! The C# class also owns the texture/sampler pool caches and reaches the
+//! backend through `GpuContext`/`GpuChannel` back-references; this port threads
+//! those dependencies as explicit arguments instead (the channel pool caches,
+//! texture cache, memory manager, and pipeline are passed into the commit
+//! calls), matching the rest of the crate.
+
+use std::sync::Arc;
+
+use ryujinx_graphics_gal::{Pipeline, Renderer};
+
+use super::TextureScaleMode;
+use super::sampler::Sampler;
+use super::sampler_pool_cache::SamplerPoolCache;
+use super::texture::Texture;
+use super::texture_binding_info::TextureBindingInfo;
+use super::texture_bindings_manager::{BindingsCommit, TextureBindingsManager};
+use super::texture_cache::TextureCache;
+use super::texture_pool_cache::TexturePoolCache;
+use crate::constants::TOTAL_RENDER_TARGETS;
+use crate::engine::types::SamplerIndex;
+use crate::memory::support_buffer_updater::SupportBufferUpdater;
+use crate::memory::{MemoryManager, PhysicalMemory};
+use crate::shader::{CachedShaderBindings, ShaderSpecializationState};
+
+/// Identity of a host texture bound to the host framebuffer: the owning cached
+/// texture (by `Arc` pointer) plus its invalidation sequence number, which
+/// increments whenever the host texture backing it is swapped. Stands in for
+/// the C# `ITexture` reference comparisons on `_rtHostColors` / `_rtHostDs`,
+/// since host textures are owned by their cache texture in this port and are
+/// not reference-comparable.
+type HostTextureId = (usize, i32);
+
+/// Result of [`TextureManager::commit_graphics_bindings`]. Mirrors the C#
+/// `CommitGraphicsBindings` return value plus its `out bool scaleMismatch`
+/// parameter, with the bound-count diagnostic the Rust binding layer reports.
+#[derive(Debug, Clone, Copy)]
+pub struct GraphicsBindingsCommit {
+    /// `true` if all bound textures match the current shader specialization
+    /// state, `false` otherwise (the C# return value).
+    pub spec_state_matches: bool,
+    /// `true` if there is a scale mismatch in the render targets, indicating
+    /// they must be re-evaluated (the C# `out scaleMismatch` parameter).
+    pub scale_mismatch: bool,
+    /// Number of texture bindings successfully bound.
+    pub bound: usize,
+}
+
+/// Owns the graphics + compute binding managers, routes binding calls, and
+/// tracks the channel's render-target state. Mirrors C# `TextureManager`.
+pub struct TextureManager<R: Renderer + 'static> {
+    graphics: TextureBindingsManager<R>,
+    compute: TextureBindingsManager<R>,
+
+    /// Bound render-target color textures (C# `_rtColors`).
+    rt_colors: [Option<Arc<Texture<R>>>; TOTAL_RENDER_TARGETS],
+    /// Host texture identities last passed to the backend for each color slot
+    /// (C# `_rtHostColors`).
+    rt_host_colors: [Option<HostTextureId>; TOTAL_RENDER_TARGETS],
+    /// Whether each bound color target has been signalled as a modifying
+    /// binding (C# `_rtColorsBound`).
+    rt_colors_bound: [bool; TOTAL_RENDER_TARGETS],
+    /// Bound render-target depth-stencil texture (C# `_rtDepthStencil`).
+    rt_depth_stencil: Option<Arc<Texture<R>>>,
+    /// Host texture identity last passed to the backend for the depth-stencil
+    /// slot (C# `_rtHostDs`).
+    rt_host_ds: Option<HostTextureId>,
+    /// Whether the bound depth-stencil target has been signalled as a
+    /// modifying binding (C# `_rtDsBound`).
+    rt_ds_bound: bool,
+
+    /// Width of the host clip region (C# `ClipRegionWidth`).
+    clip_region_width: i32,
+    /// Height of the host clip region (C# `ClipRegionHeight`).
+    clip_region_height: i32,
+    /// The scaling factor applied to all currently bound render targets (C#
+    /// `RenderTargetScale`).
+    render_target_scale: f32,
+}
+
+impl<R: Renderer + 'static> Default for TextureManager<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R: Renderer + 'static> TextureManager<R> {
+    /// Create an empty texture manager. Mirrors the C# constructor (minus the
+    /// pool caches and bindings-array cache, which are channel-owned and
+    /// threaded through the commit calls in this port).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            graphics: TextureBindingsManager::new(),
+            compute: TextureBindingsManager::new(),
+            rt_colors: std::array::from_fn(|_| None),
+            rt_host_colors: [None; TOTAL_RENDER_TARGETS],
+            rt_colors_bound: [false; TOTAL_RENDER_TARGETS],
+            rt_depth_stencil: None,
+            rt_host_ds: None,
+            rt_ds_bound: false,
+            clip_region_width: 0,
+            clip_region_height: 0,
+            render_target_scale: 1.0,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Shader bindings
+    // -----------------------------------------------------------------------
+
+    /// Sets the texture and image bindings for the compute pipeline. Mirrors
+    /// C# `TextureManager.SetComputeBindings`.
+    pub fn set_compute_bindings(&mut self, bindings: &CachedShaderBindings) {
+        // Compute cached bindings hold a single stage, routed to the binding
+        // manager's compute slot (stage 0).
+        self.compute.set_texture_bindings(
+            0,
+            bindings
+                .texture_bindings
+                .first()
+                .cloned()
+                .unwrap_or_default(),
+        );
+        self.compute.set_image_bindings(
+            0,
+            bindings.image_bindings.first().cloned().unwrap_or_default(),
+        );
+    }
+
+    /// Sets the texture and image bindings for the graphics pipeline. Mirrors
+    /// C# `TextureManager.SetGraphicsBindings`.
+    pub fn set_graphics_bindings(&mut self, bindings: &CachedShaderBindings) {
+        // Graphics cached bindings are indexed 0..4 (vertex..fragment); the
+        // binding manager reserves stage 0 for compute, so shift by one.
+        for (stage_index, stage_bindings) in bindings.texture_bindings.iter().enumerate() {
+            self.graphics
+                .set_texture_bindings(stage_index + 1, stage_bindings.clone());
+        }
+        for (stage_index, stage_bindings) in bindings.image_bindings.iter().enumerate() {
+            self.graphics
+                .set_image_bindings(stage_index + 1, stage_bindings.clone());
+        }
+    }
+
+    /// Set the texture bindings for a graphics shader `stage` (1 = vertex ..
+    /// 5 = fragment) directly.
+    pub fn set_graphics_texture_bindings(
+        &mut self,
+        stage: usize,
+        bindings: Vec<TextureBindingInfo>,
+    ) {
+        self.graphics.set_texture_bindings(stage, bindings);
+    }
+
+    /// Set the texture bindings for the compute shader (stage 0) directly.
+    pub fn set_compute_texture_bindings(&mut self, bindings: Vec<TextureBindingInfo>) {
+        self.compute.set_texture_bindings(0, bindings);
+    }
+
+    // -----------------------------------------------------------------------
+    // Pool state
+    // -----------------------------------------------------------------------
+
+    /// Sets the texture constant buffer index on the compute pipeline. Mirrors
+    /// C# `TextureManager.SetComputeTextureBufferIndex`.
+    pub const fn set_compute_texture_buffer_index(&mut self, index: i32) {
+        self.compute.set_texture_buffer_index(index);
+    }
+
+    /// Sets the texture constant buffer index on the graphics pipeline.
+    /// Mirrors C# `TextureManager.SetGraphicsTextureBufferIndex`.
+    pub const fn set_graphics_texture_buffer_index(&mut self, index: i32) {
+        self.graphics.set_texture_buffer_index(index);
+    }
+
+    /// Sets the current sampler pool on the compute pipeline. Mirrors C#
+    /// `TextureManager.SetComputeSamplerPool`.
+    ///
+    /// * `gpu_va` - The start GPU virtual address of the sampler pool.
+    /// * `maximum_id` - The maximum ID of the sampler pool.
+    /// * `sampler_index` - The indexing type of the sampler pool.
+    pub const fn set_compute_sampler_pool(
+        &mut self,
+        gpu_va: u64,
+        maximum_id: i32,
+        sampler_index: SamplerIndex,
+    ) {
+        self.compute
+            .set_sampler_pool(gpu_va, maximum_id, sampler_index);
+    }
+
+    /// Sets the current sampler pool on the graphics pipeline. Mirrors C#
+    /// `TextureManager.SetGraphicsSamplerPool`.
+    ///
+    /// * `gpu_va` - The start GPU virtual address of the sampler pool.
+    /// * `maximum_id` - The maximum ID of the sampler pool.
+    /// * `sampler_index` - The indexing type of the sampler pool.
+    pub const fn set_graphics_sampler_pool(
+        &mut self,
+        gpu_va: u64,
+        maximum_id: i32,
+        sampler_index: SamplerIndex,
+    ) {
+        self.graphics
+            .set_sampler_pool(gpu_va, maximum_id, sampler_index);
+    }
+
+    /// Sets the current texture pool on the compute pipeline. Mirrors C#
+    /// `TextureManager.SetComputeTexturePool`.
+    ///
+    /// * `gpu_va` - The start GPU virtual address of the texture pool.
+    /// * `maximum_id` - The maximum ID of the texture pool.
+    pub const fn set_compute_texture_pool(&mut self, gpu_va: u64, maximum_id: i32) {
+        self.compute.set_texture_pool(gpu_va, maximum_id);
+    }
+
+    /// Sets the current texture pool on the graphics pipeline. Mirrors C#
+    /// `TextureManager.SetGraphicsTexturePool`.
+    ///
+    /// * `gpu_va` - The start GPU virtual address of the texture pool.
+    /// * `maximum_id` - The maximum ID of the texture pool.
+    pub const fn set_graphics_texture_pool(&mut self, gpu_va: u64, maximum_id: i32) {
+        self.graphics.set_texture_pool(gpu_va, maximum_id);
+    }
+
+    // -----------------------------------------------------------------------
+    // Render targets
+    // -----------------------------------------------------------------------
+
+    /// Check if a texture's scale must be updated to match the configured
+    /// resolution scale (`res_scale`, C# `GraphicsConfig.ResScale`). Mirrors
+    /// C# `TextureManager.ScaleNeedsUpdated`.
+    fn scale_needs_updated(texture: Option<&Arc<Texture<R>>>, res_scale: f32) -> bool {
+        texture.is_some_and(|texture| {
+            !matches!(
+                texture.scale_mode(),
+                TextureScaleMode::Blacklisted | TextureScaleMode::Undesired
+            ) && texture.scale_factor() != res_scale
+        })
+    }
+
+    /// Sets the render target color buffer. Mirrors C#
+    /// `TextureManager.SetRenderTargetColor`; `res_scale` is the configured
+    /// resolution scale (C# reads `GraphicsConfig.ResScale` directly).
+    ///
+    /// * `index` - The index of the color buffer to set (up to 8).
+    /// * `color` - The color buffer texture.
+    ///
+    /// Returns `true` if render target scale must be updated.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is out of bounds (matches the C# array access).
+    pub fn set_render_target_color(
+        &mut self,
+        index: usize,
+        color: Option<Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        let has_value = color.is_some();
+        let changes_scale = (has_value != self.rt_colors[index].is_some())
+            || color
+                .as_ref()
+                .is_some_and(|color| self.render_target_scale != color.scale_factor());
+
+        let same_texture = match (&self.rt_colors[index], &color) {
+            (Some(current), Some(new)) => Arc::ptr_eq(current, new),
+            (None, None) => true,
+            _ => false,
+        };
+
+        if !same_texture {
+            if self.rt_colors_bound[index] {
+                if let Some(current) = &self.rt_colors[index] {
+                    current.signal_modifying(false);
+                }
+            } else {
+                self.rt_colors_bound[index] = true;
+            }
+
+            if let Some(color) = &color {
+                color.synchronize_memory();
+                color.signal_modifying(true);
+            }
+
+            self.rt_colors[index] = color.clone();
+        }
+
+        changes_scale || Self::scale_needs_updated(color.as_ref(), res_scale)
+    }
+
+    /// Sets the render target depth-stencil buffer. Mirrors C#
+    /// `TextureManager.SetRenderTargetDepthStencil`; `res_scale` is the
+    /// configured resolution scale (C# reads `GraphicsConfig.ResScale`
+    /// directly).
+    ///
+    /// * `depth_stencil` - The depth-stencil buffer texture.
+    ///
+    /// Returns `true` if render target scale must be updated.
+    pub fn set_render_target_depth_stencil(
+        &mut self,
+        depth_stencil: Option<Arc<Texture<R>>>,
+        res_scale: f32,
+    ) -> bool {
+        let has_value = depth_stencil.is_some();
+        let changes_scale = (has_value != self.rt_depth_stencil.is_some())
+            || depth_stencil
+                .as_ref()
+                .is_some_and(|ds| self.render_target_scale != ds.scale_factor());
+
+        let same_texture = match (&self.rt_depth_stencil, &depth_stencil) {
+            (Some(current), Some(new)) => Arc::ptr_eq(current, new),
+            (None, None) => true,
+            _ => false,
+        };
+
+        if !same_texture {
+            if self.rt_ds_bound {
+                if let Some(current) = &self.rt_depth_stencil {
+                    current.signal_modifying(false);
+                }
+            } else {
+                self.rt_ds_bound = true;
+            }
+
+            if let Some(depth_stencil) = &depth_stencil {
+                depth_stencil.synchronize_memory();
+                depth_stencil.signal_modifying(true);
+            }
+
+            self.rt_depth_stencil = depth_stencil.clone();
+        }
+
+        changes_scale || Self::scale_needs_updated(depth_stencil.as_ref(), res_scale)
+    }
+
+    /// Sets the host clip region, which should be the intersection of all
+    /// render target texture sizes. Mirrors C# `TextureManager.SetClipRegion`.
+    ///
+    /// * `width` - Width of the clip region, defined as the minimum width
+    ///   across all bound textures.
+    /// * `height` - Height of the clip region, defined as the minimum height
+    ///   across all bound textures.
+    pub const fn set_clip_region(&mut self, width: i32, height: i32) {
+        self.clip_region_width = width;
+        self.clip_region_height = height;
+    }
+
+    /// Width of the host clip region. Mirrors C#
+    /// `TextureManager.ClipRegionWidth`.
+    #[must_use]
+    pub const fn clip_region_width(&self) -> i32 {
+        self.clip_region_width
+    }
+
+    /// Height of the host clip region. Mirrors C#
+    /// `TextureManager.ClipRegionHeight`.
+    #[must_use]
+    pub const fn clip_region_height(&self) -> i32 {
+        self.clip_region_height
+    }
+
+    /// The scaling factor applied to all currently bound render targets.
+    /// Mirrors C# `TextureManager.RenderTargetScale`.
+    #[must_use]
+    pub const fn render_target_scale(&self) -> f32 {
+        self.render_target_scale
+    }
+
+    /// Gets the first available bound colour target, or the depth stencil
+    /// target if not present. Mirrors C# `TextureManager.GetAnyRenderTarget`.
+    #[must_use]
+    pub const fn get_any_render_target(&self) -> Option<&Arc<Texture<R>>> {
+        match &self.rt_colors[0] {
+            Some(color) => Some(color),
+            None => self.rt_depth_stencil.as_ref(),
+        }
+    }
+
+    /// Updates the render target scale, given the currently bound render
+    /// targets. This will update scale to match the configured scale
+    /// (`res_scale`, C# `GraphicsConfig.ResScale`), scale textures that are
+    /// eligible but not scaled, and propagate blacklisted status from one
+    /// texture to the ones bound with it. Mirrors C#
+    /// `TextureManager.UpdateRenderTargetScale`.
+    ///
+    /// * `single_use` - If not `None`, it indicates that only the given
+    ///   indexed target will be used (C# passes `-1` for "all").
+    pub fn update_render_target_scale(&mut self, single_use: Option<usize>, res_scale: f32) {
+        // Make sure all scales for render targets are at the highest they
+        // should be. Blacklisted targets should propagate their scale to the
+        // other targets.
+        let mut mismatch = false;
+        let mut blacklisted = false;
+        let mut has_upscaled = false;
+        let mut has_undesired = false;
+        let mut target_scale = res_scale;
+
+        {
+            let mut consider_target = |target: Option<&Arc<Texture<R>>>| {
+                let Some(target) = target else {
+                    return;
+                };
+
+                let scale = target.scale_factor();
+
+                match target.scale_mode() {
+                    TextureScaleMode::Blacklisted => {
+                        mismatch |= scale != 1.0;
+                        blacklisted = true;
+                    }
+                    TextureScaleMode::Eligible => {
+                        mismatch = true; // We must make a decision.
+                    }
+                    TextureScaleMode::Undesired => {
+                        has_undesired = true;
+                        // If another target is upscaled, scale this one up too.
+                        mismatch |= scale != 1.0 || has_upscaled;
+                    }
+                    TextureScaleMode::Scaled => {
+                        has_upscaled = true;
+                        // If the target scale has changed, reset the scale for
+                        // all targets.
+                        mismatch |= has_undesired || scale != target_scale;
+                    }
+                }
+            };
+
+            if let Some(index) = single_use {
+                // If only one target is in use (by a clear, for example) the
+                // others do not need to be checked for mismatching scale.
+                consider_target(self.rt_colors[index].as_ref());
+            } else {
+                for color in &self.rt_colors {
+                    consider_target(color.as_ref());
+                }
+            }
+
+            consider_target(self.rt_depth_stencil.as_ref());
+        }
+
+        mismatch |= blacklisted && has_upscaled;
+
+        if blacklisted || (has_undesired && !has_upscaled) {
+            target_scale = 1.0;
+        }
+
+        if mismatch {
+            if blacklisted {
+                // Propagate the blacklisted state to the other textures.
+                for color in self.rt_colors.iter().flatten() {
+                    color.blacklist_scale();
+                }
+
+                if let Some(depth_stencil) = &self.rt_depth_stencil {
+                    depth_stencil.blacklist_scale();
+                }
+            } else {
+                // Set the scale of the other textures.
+                for color in self.rt_colors.iter().flatten() {
+                    color.set_scale(target_scale);
+                }
+
+                if let Some(depth_stencil) = &self.rt_depth_stencil {
+                    depth_stencil.set_scale(target_scale);
+                }
+            }
+        }
+
+        self.render_target_scale = target_scale;
+    }
+
+    // -----------------------------------------------------------------------
+    // Texture/sampler lookup + commits
+    // -----------------------------------------------------------------------
+
+    /// Gets a texture and a sampler from their respective pools from a texture
+    /// ID and a sampler ID, resolving the graphics binding manager's
+    /// guest-programmed pools through the channel pool caches. Mirrors C#
+    /// `TextureManager.GetGraphicsTextureAndSampler` (which delegates to
+    /// `TextureBindingsManager.GetTextureAndSampler`).
+    pub fn get_graphics_texture_and_sampler<'pool>(
+        &mut self,
+        texture_id: i32,
+        sampler_id: i32,
+        memory_manager: &MemoryManager,
+        physical_memory: &Arc<PhysicalMemory>,
+        texture_pool_cache: &mut TexturePoolCache<R>,
+        sampler_pool_cache: &'pool mut SamplerPoolCache<R>,
+        texture_cache: &mut TextureCache<R>,
+    ) -> (Option<Arc<Texture<R>>>, Option<&'pool Sampler<R>>) {
+        self.graphics.get_texture_and_sampler(
+            texture_id,
+            sampler_id,
+            memory_manager,
+            physical_memory,
+            texture_pool_cache,
+            sampler_pool_cache,
+            texture_cache,
+        )
+    }
+
+    /// Commits bindings on the compute pipeline. Mirrors C#
+    /// `TextureManager.CommitComputeBindings(specState)`: ticks both channel
+    /// pool caches, then commits the compute binding manager's declared
+    /// bindings against the pools resolved from its guest-programmed pool
+    /// state.
+    ///
+    /// The C# method also rebinds both binding managers around the dispatch
+    /// (compute and graphics work share host binding state there); the Rust
+    /// binding layer keeps no cached binding state and re-resolves every
+    /// declared binding on each commit, so those rebinds are implicit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_compute_bindings(
+        &mut self,
+        pipeline: &R::Pipeline,
+        read_cbuf_word: impl Fn(usize, i32, i32) -> i32,
+        memory_manager: &MemoryManager,
+        physical_memory: &Arc<PhysicalMemory>,
+        texture_pool_cache: &mut TexturePoolCache<R>,
+        sampler_pool_cache: &mut SamplerPoolCache<R>,
+        texture_cache: &mut TextureCache<R>,
+        spec_state: &ShaderSpecializationState,
+        support_buffer_updater: Option<&mut SupportBufferUpdater>,
+    ) -> BindingsCommit {
+        texture_pool_cache.tick();
+        sampler_pool_cache.tick();
+
+        self.compute.commit_bindings(
+            pipeline,
+            read_cbuf_word,
+            memory_manager,
+            physical_memory,
+            texture_pool_cache,
+            sampler_pool_cache,
+            texture_cache,
+            spec_state,
+            support_buffer_updater,
+        )
+    }
+
+    /// Commits bindings on the graphics pipeline. Mirrors C#
+    /// `TextureManager.CommitGraphicsBindings(specState, out scaleMismatch)`:
+    /// ticks both channel pool caches, commits the declared graphics bindings
+    /// against the pools resolved from the guest-programmed pool state, then
+    /// updates the host framebuffer attachments via
+    /// [`update_render_targets`](Self::update_render_targets), reporting both
+    /// the specialization-state match and the render-target scale mismatch.
+    ///
+    /// `read_cbuf_word(stage_index, cbuf_slot, word_offset)` reads a 32-bit
+    /// word from the bound constant buffer for `stage_index` (`1..=5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_graphics_bindings(
+        &mut self,
+        pipeline: &R::Pipeline,
+        read_cbuf_word: impl Fn(usize, i32, i32) -> i32,
+        memory_manager: &MemoryManager,
+        physical_memory: &Arc<PhysicalMemory>,
+        texture_pool_cache: &mut TexturePoolCache<R>,
+        sampler_pool_cache: &mut SamplerPoolCache<R>,
+        texture_cache: &mut TextureCache<R>,
+        spec_state: &ShaderSpecializationState,
+        support_buffer_updater: Option<&mut SupportBufferUpdater>,
+    ) -> GraphicsBindingsCommit {
+        texture_pool_cache.tick();
+        sampler_pool_cache.tick();
+
+        let commit = self.graphics.commit_bindings(
+            pipeline,
+            read_cbuf_word,
+            memory_manager,
+            physical_memory,
+            texture_pool_cache,
+            sampler_pool_cache,
+            texture_cache,
+            spec_state,
+            support_buffer_updater,
+        );
+
+        let scale_mismatch = self.update_render_targets(pipeline);
+
+        GraphicsBindingsCommit {
+            spec_state_matches: commit.spec_state_matches,
+            scale_mismatch,
+            bound: commit.bound,
+        }
+    }
+
+    /// Forces the texture and sampler pools of both binding managers to be
+    /// re-resolved from the pool caches on next use. Mirrors C#
+    /// `TextureManager.ReloadPools`.
+    ///
+    /// This should be called if the memory mappings change, to ensure the
+    /// correct pools are being used.
+    pub const fn reload_pools(&mut self) {
+        self.compute.reload_pools();
+        self.graphics.reload_pools();
+    }
+
+    // -----------------------------------------------------------------------
+    // Host framebuffer updates
+    // -----------------------------------------------------------------------
+
+    /// The host texture identity currently backing `texture`, or `None` if no
+    /// host texture is allocated (the equivalent of a null C# `HostTexture`).
+    fn host_texture_id(texture: &Arc<Texture<R>>) -> Option<HostTextureId> {
+        texture.host_texture_present().then(|| {
+            (
+                Arc::as_ptr(texture) as usize,
+                texture.invalidated_sequence(),
+            )
+        })
+    }
+
+    /// Update host framebuffer attachments based on currently bound render
+    /// target buffers. Mirrors C# `TextureManager.UpdateRenderTargets` (which
+    /// reaches the pipeline through `_context.Renderer.Pipeline`; the pipeline
+    /// is threaded in here).
+    ///
+    /// Returns `true` if there is a scale mismatch in the render targets,
+    /// indicating they must be re-evaluated.
+    pub fn update_render_targets(&mut self, pipeline: &R::Pipeline) -> bool {
+        let mut any_changed = false;
+        let expected_scale = self.render_target_scale;
+        let mut scale_mismatch = false;
+
+        let ds_texture = self.rt_depth_stencil.clone();
+        let host_ds_id = ds_texture.as_ref().and_then(Self::host_texture_id);
+
+        if let Some(ds_texture) = &ds_texture {
+            if !self.rt_ds_bound {
+                ds_texture.signal_modifying(true);
+                self.rt_ds_bound = true;
+            }
+        }
+
+        if self.rt_host_ds != host_ds_id {
+            self.rt_host_ds = host_ds_id;
+            any_changed = true;
+
+            if let Some(ds_texture) = &ds_texture {
+                if ds_texture.scale_factor() != expected_scale {
+                    scale_mismatch = true;
+                }
+            }
+        }
+
+        for index in 0..TOTAL_RENDER_TARGETS {
+            let texture = self.rt_colors[index].clone();
+            let host_id = texture.as_ref().and_then(Self::host_texture_id);
+
+            if let Some(texture) = &texture {
+                if !self.rt_colors_bound[index] {
+                    texture.signal_modifying(true);
+                    self.rt_colors_bound[index] = true;
+                }
+            }
+
+            if self.rt_host_colors[index] != host_id {
+                self.rt_host_colors[index] = host_id;
+                any_changed = true;
+
+                if let Some(texture) = &texture {
+                    if texture.scale_factor() != expected_scale {
+                        scale_mismatch = true;
+                    }
+                }
+            }
+        }
+
+        if any_changed {
+            self.bind_host_render_targets(pipeline);
+        }
+
+        scale_mismatch
+    }
+
+    /// Update host framebuffer attachments based on currently bound render
+    /// target buffers, binding only the depth-stencil attachment. Mirrors C#
+    /// `TextureManager.UpdateRenderTargetDepthStencil`.
+    ///
+    /// All color attachments will be unbound.
+    pub fn update_render_target_depth_stencil(&mut self, pipeline: &R::Pipeline) {
+        self.rt_host_colors = [None; TOTAL_RENDER_TARGETS];
+        self.rt_host_ds = self
+            .rt_depth_stencil
+            .as_ref()
+            .and_then(Self::host_texture_id);
+
+        self.bind_host_render_targets(pipeline);
+    }
+
+    /// Pass the currently tracked host render targets to the backend pipeline
+    /// -- the `SetRenderTargets(_rtHostColors, _rtHostDs)` calls in C#. The GAL
+    /// `set_render_targets` takes the bound color attachments as a dense slice,
+    /// so unbound slots are skipped where C# passes `null` entries.
+    fn bind_host_render_targets(&self, pipeline: &R::Pipeline) {
+        let mut color_guards = Vec::with_capacity(TOTAL_RENDER_TARGETS);
+        for (index, texture) in self.rt_colors.iter().enumerate() {
+            if self.rt_host_colors[index].is_some() {
+                if let Some(guard) = texture.as_ref().and_then(|t| t.host_texture_guard()) {
+                    color_guards.push(guard);
+                }
+            }
+        }
+
+        let ds_guard = if self.rt_host_ds.is_some() {
+            self.rt_depth_stencil
+                .as_ref()
+                .and_then(|t| t.host_texture_guard())
+        } else {
+            None
+        };
+
+        let colors: Vec<&R::Texture> = color_guards.iter().map(|guard| &**guard).collect();
+        pipeline.set_render_targets(&colors, ds_guard.as_deref());
+    }
+
+    /// Marks all currently bound render target textures as modified, and also
+    /// makes them be set as modified again on next use. Mirrors C#
+    /// `TextureManager.RefreshModifiedTextures`.
+    pub fn refresh_modified_textures(&mut self) {
+        if let Some(ds_texture) = &self.rt_depth_stencil {
+            if self.rt_ds_bound {
+                ds_texture.signal_modifying(false);
+                self.rt_ds_bound = false;
+            }
+        }
+
+        for index in 0..TOTAL_RENDER_TARGETS {
+            if let Some(texture) = &self.rt_colors[index] {
+                if self.rt_colors_bound[index] {
+                    texture.signal_modifying(false);
+                    self.rt_colors_bound[index] = false;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Accessors + lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Read access to the graphics binding manager.
+    #[must_use]
+    pub const fn graphics(&self) -> &TextureBindingsManager<R> {
+        &self.graphics
+    }
+
+    /// Read access to the compute binding manager.
+    #[must_use]
+    pub const fn compute(&self) -> &TextureBindingsManager<R> {
+        &self.compute
+    }
+
+    /// Forces all textures, samplers, images and render targets to be rebound
+    /// the next time [`commit_graphics_bindings`](Self::commit_graphics_bindings)
+    /// is called. Mirrors C# `TextureManager.Rebind`: the tracked host
+    /// framebuffer attachments are dropped so the next update re-sends them to
+    /// the backend. (The binding managers keep no cached host binding state in
+    /// this port, so clearing their declared bindings -- re-declared on the
+    /// next shader bind -- is the pre-existing analogue of the C# bindings
+    /// rebind.)
+    pub fn rebind(&mut self) {
+        self.graphics.clear();
+        self.compute.clear();
+
+        self.rt_host_colors = [None; TOTAL_RENDER_TARGETS];
+        self.rt_host_ds = None;
+    }
+
+    /// Disposes the texture manager's render-target references. Mirrors the
+    /// render-target half of C# `TextureManager.Dispose`: every bound target's
+    /// reference count is decremented and the slots are cleared. (The C#
+    /// method also disposes the sampler pool cache, which is channel-owned in
+    /// this port; textures are owned by the texture cache, so none are
+    /// host-disposed here.)
+    pub fn dispose(&mut self) {
+        for index in 0..TOTAL_RENDER_TARGETS {
+            if self.rt_colors_bound[index] {
+                if let Some(texture) = &self.rt_colors[index] {
+                    // The cache owns host disposal; the return value (fully
+                    // released) is acted upon there.
+                    let _ = texture.decrement_reference_count();
+                }
+            }
+
+            self.rt_colors[index] = None;
+        }
+
+        if self.rt_ds_bound {
+            if let Some(ds_texture) = &self.rt_depth_stencil {
+                let _ = ds_texture.decrement_reference_count();
+            }
+        }
+
+        self.rt_depth_stencil = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::TextureManager;
+    use crate::engine::test_utils::{MockPipeline, MockRenderer};
+    use crate::engine::types::SamplerIndex;
+    // The binding-table tests use the engine's record-nothing mock renderer;
+    // the render-target tests build real `Texture`s, which need the
+    // `gpu_context` test renderer (its context can allocate host textures).
+    use crate::gpu_context::GpuContext;
+    use crate::gpu_context::tests::{
+        MockPipeline as GpuMockPipeline, MockRenderer as GpuMockRenderer, make_test_gpu_context,
+    };
+    use crate::image::texture::Texture;
+    use crate::image::texture_binding_info::TextureBindingInfo;
+    use crate::image::{FormatInfo, TextureInfo, TextureScaleMode};
+    use crate::memory::PhysicalMemory;
+    use crate::memory::physical_memory::tests::make_test_physical_memory;
+    use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target};
+    use ryujinx_graphics_shader::enums::TextureUsageFlags;
+    use ryujinx_graphics_texture::size_info::SizeInfo;
+    use ryujinx_memory::range::MultiRange;
+
+    fn binding(handle: i32) -> TextureBindingInfo {
+        TextureBindingInfo::new(
+            Target::Texture2D,
+            FormatInfo::INVALID,
+            0,
+            1,
+            1,
+            0,
+            handle,
+            TextureUsageFlags::empty(),
+        )
+    }
+
+    fn make_info(width: i32, height: i32) -> TextureInfo {
+        TextureInfo {
+            gpu_address: 0x1000,
+            width,
+            height,
+            depth_or_layers: 1,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 0,
+            is_linear: false,
+            gob_blocks_in_y: 1,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            target: Target::Texture2D,
+            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
+            depth_stencil_mode: DepthStencilMode::Depth,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        }
+    }
+
+    /// A cached texture with the given scale mode (no host allocation).
+    fn make_texture(
+        ctx: &Arc<GpuContext<GpuMockRenderer>>,
+        pm: &Arc<PhysicalMemory>,
+        scale_mode: TextureScaleMode,
+    ) -> Arc<Texture<GpuMockRenderer>> {
+        let size = 64 * 64 * 4;
+        Texture::new(
+            Arc::clone(ctx),
+            Arc::clone(pm),
+            make_info(64, 64),
+            SizeInfo::new_linear(size),
+            MultiRange::single(0x1000, size as u64),
+            scale_mode,
+        )
+    }
+
+    fn make_env() -> (Arc<GpuContext<GpuMockRenderer>>, Arc<PhysicalMemory>) {
+        let ctx = Arc::new(make_test_gpu_context());
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        (ctx, pm)
+    }
+
+    #[test]
+    fn routes_graphics_and_compute_bindings_independently() {
+        let mut mgr = TextureManager::<MockRenderer>::new();
+        mgr.set_graphics_texture_bindings(1, vec![binding(0x10), binding(0x20)]);
+        mgr.set_compute_texture_bindings(vec![binding(0x30)]);
+
+        assert_eq!(mgr.graphics().binding_count(1), 2);
+        assert_eq!(mgr.compute().binding_count(0), 1);
+        // Graphics stage 0 (compute slot) is untouched by the graphics setter.
+        assert_eq!(mgr.graphics().binding_count(0), 0);
+
+        mgr.rebind();
+        assert_eq!(mgr.graphics().binding_count(1), 0);
+        assert_eq!(mgr.compute().binding_count(0), 0);
+    }
+
+    /// The pool setters store the pool specification on the right binding
+    /// manager, like the C# `SetGraphics*`/`SetCompute*` delegation.
+    #[test]
+    fn pool_setters_store_state_per_binding_manager() {
+        let mut mgr = TextureManager::<MockRenderer>::new();
+
+        mgr.set_graphics_texture_pool(0x1_0000, 255);
+        mgr.set_graphics_sampler_pool(0x2_0000, 31, SamplerIndex::ViaHeaderIndex);
+        mgr.set_graphics_texture_buffer_index(2);
+
+        assert_eq!(mgr.graphics().texture_pool_gpu_va(), 0x1_0000);
+        assert_eq!(mgr.graphics().texture_pool_maximum_id(), 255);
+        assert_eq!(mgr.graphics().sampler_pool_gpu_va(), 0x2_0000);
+        assert_eq!(mgr.graphics().sampler_pool_maximum_id(), 31);
+        assert_eq!(mgr.graphics().sampler_index(), SamplerIndex::ViaHeaderIndex);
+        assert_eq!(mgr.graphics().texture_buffer_index(), 2);
+
+        // The compute pipeline state is independent.
+        assert_eq!(mgr.compute().texture_pool_gpu_va(), 0);
+        mgr.set_compute_texture_pool(0x3_0000, 7);
+        mgr.set_compute_sampler_pool(0x4_0000, 3, SamplerIndex::Independently);
+        mgr.set_compute_texture_buffer_index(5);
+        assert_eq!(mgr.compute().texture_pool_gpu_va(), 0x3_0000);
+        assert_eq!(mgr.compute().sampler_pool_gpu_va(), 0x4_0000);
+        assert_eq!(mgr.compute().texture_buffer_index(), 5);
+        assert_eq!(
+            mgr.graphics().texture_buffer_index(),
+            2,
+            "graphics unchanged"
+        );
+    }
+
+    /// C# `SetRenderTargetColor` returns true when the binding changes the
+    /// render-target scale evaluation and false when re-binding the same
+    /// texture with a matching scale.
+    #[test]
+    fn set_render_target_color_detects_changes() {
+        let (ctx, pm) = make_env();
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+        let tex = make_texture(&ctx, &pm, TextureScaleMode::Undesired);
+
+        // None -> Some: the has-value flip requires a scale update.
+        assert!(mgr.set_render_target_color(0, Some(Arc::clone(&tex)), 1.0));
+
+        // Re-binding the same texture with matching scales: no update needed.
+        assert!(!mgr.set_render_target_color(0, Some(Arc::clone(&tex)), 1.0));
+        assert!(
+            mgr.get_any_render_target()
+                .is_some_and(|t| Arc::ptr_eq(t, &tex)),
+            "the texture is stored as the bound target"
+        );
+
+        // A different texture with the same (1x, Undesired) scale state does
+        // not change the scale evaluation, but is stored.
+        let other = make_texture(&ctx, &pm, TextureScaleMode::Undesired);
+        assert!(!mgr.set_render_target_color(0, Some(Arc::clone(&other)), 1.0));
+        assert!(
+            mgr.get_any_render_target()
+                .is_some_and(|t| Arc::ptr_eq(t, &other)),
+            "the new texture replaced the old binding"
+        );
+
+        // Some -> None: the has-value flip requires a scale update again.
+        assert!(mgr.set_render_target_color(0, None, 1.0));
+        assert!(mgr.get_any_render_target().is_none());
+    }
+
+    /// An `Eligible` texture must trigger a scale update decision (C#
+    /// `ScaleNeedsUpdated`), and the depth-stencil setter mirrors the color
+    /// setter's change detection.
+    #[test]
+    fn set_render_target_depth_stencil_detects_changes() {
+        let (ctx, pm) = make_env();
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+
+        let eligible = make_texture(&ctx, &pm, TextureScaleMode::Eligible);
+        // First bind flips has-value; also `Eligible` at 1x vs res_scale 2x
+        // needs its scale updated.
+        assert!(mgr.set_render_target_depth_stencil(Some(Arc::clone(&eligible)), 2.0));
+        // Same texture again: no has-value/scale change, but the eligible
+        // texture still mismatches the configured 2x scale.
+        assert!(mgr.set_render_target_depth_stencil(Some(Arc::clone(&eligible)), 2.0));
+        // At 1x configured scale the eligible texture's 1x scale matches.
+        assert!(!mgr.set_render_target_depth_stencil(Some(Arc::clone(&eligible)), 1.0));
+
+        assert!(
+            mgr.get_any_render_target()
+                .is_some_and(|t| Arc::ptr_eq(t, &eligible)),
+            "no color bound -> the depth-stencil target is returned"
+        );
+
+        assert!(mgr.set_render_target_depth_stencil(None, 1.0));
+        assert!(mgr.get_any_render_target().is_none());
+    }
+
+    #[test]
+    fn set_clip_region_stores_dimensions() {
+        let mut mgr = TextureManager::<MockRenderer>::new();
+        assert_eq!(mgr.clip_region_width(), 0);
+        assert_eq!(mgr.clip_region_height(), 0);
+
+        mgr.set_clip_region(1280, 720);
+        assert_eq!(mgr.clip_region_width(), 1280);
+        assert_eq!(mgr.clip_region_height(), 720);
+    }
+
+    /// An `Eligible` render target forces a scale decision: at a 2x configured
+    /// scale it is upscaled (C# `Texture.SetScale`), and the manager adopts
+    /// the configured scale.
+    #[test]
+    fn update_render_target_scale_upscales_eligible_targets() {
+        let (ctx, pm) = make_env();
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+
+        let eligible = make_texture(&ctx, &pm, TextureScaleMode::Eligible);
+        mgr.set_render_target_color(0, Some(Arc::clone(&eligible)), 2.0);
+
+        mgr.update_render_target_scale(None, 2.0);
+
+        assert_eq!(mgr.render_target_scale(), 2.0);
+        assert_eq!(eligible.scale_mode(), TextureScaleMode::Scaled);
+        assert_eq!(eligible.scale_factor(), 2.0);
+    }
+
+    /// A blacklisted target propagates its blacklist to the other bound
+    /// targets and forces the scale back to 1x.
+    #[test]
+    fn update_render_target_scale_propagates_blacklist() {
+        let (ctx, pm) = make_env();
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+
+        let blacklisted = make_texture(&ctx, &pm, TextureScaleMode::Blacklisted);
+        let eligible = make_texture(&ctx, &pm, TextureScaleMode::Eligible);
+        mgr.set_render_target_color(0, Some(Arc::clone(&blacklisted)), 2.0);
+        mgr.set_render_target_color(1, Some(Arc::clone(&eligible)), 2.0);
+
+        mgr.update_render_target_scale(None, 2.0);
+
+        assert_eq!(mgr.render_target_scale(), 1.0, "blacklist forces 1x");
+        assert_eq!(eligible.scale_mode(), TextureScaleMode::Blacklisted);
+
+        // With `single_use` targeting only the eligible slot, the blacklist
+        // in slot 0 is not considered... but the (now blacklisted) slot-1
+        // target still forces 1x.
+        mgr.update_render_target_scale(Some(1), 2.0);
+        assert_eq!(mgr.render_target_scale(), 1.0);
+    }
+
+    /// `update_render_targets` sends newly available host attachments to the
+    /// pipeline and reports a scale mismatch when a bound target's scale
+    /// disagrees with the current render-target scale.
+    #[test]
+    fn update_render_targets_binds_hosts_and_reports_scale_mismatch() {
+        let (ctx, pm) = make_env();
+        ctx.set_gpu_thread(); // capabilities for host-texture allocation
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+        let pipeline = GpuMockPipeline;
+
+        // Nothing bound: nothing changes, no mismatch.
+        assert!(!mgr.update_render_targets(&pipeline));
+
+        // A color target scaled to 2x while the manager is still at 1x.
+        let color = make_texture(&ctx, &pm, TextureScaleMode::Eligible);
+        color.create_default_host_texture();
+        color.set_scale(2.0);
+        let ds = make_texture(&ctx, &pm, TextureScaleMode::Undesired);
+        ds.create_default_host_texture();
+
+        mgr.set_render_target_color(0, Some(Arc::clone(&color)), 1.0);
+        mgr.set_render_target_depth_stencil(Some(Arc::clone(&ds)), 1.0);
+
+        // The host attachments change (None -> bound), and the 2x color
+        // target mismatches the manager's 1x scale.
+        assert!(mgr.update_render_targets(&pipeline));
+
+        // Second call: attachments unchanged -> no mismatch re-reported.
+        assert!(!mgr.update_render_targets(&pipeline));
+
+        // After a rebind the tracked host attachments are dropped, so the next
+        // update re-sends them (and re-reports the mismatch).
+        mgr.rebind();
+        assert!(mgr.update_render_targets(&pipeline));
+
+        // Depth-stencil-only rebinding leaves the tracked colors cleared, so
+        // the next full update re-binds the color attachment again.
+        mgr.update_render_target_depth_stencil(&pipeline);
+        assert!(mgr.update_render_targets(&pipeline));
+    }
+
+    /// `refresh_modified_textures` clears the bound-state so `dispose` (which
+    /// only releases still-bound targets) leaves the reference counts alone.
+    #[test]
+    fn refresh_and_dispose_release_bound_targets() {
+        let (ctx, pm) = make_env();
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+
+        // Simulate the cache reference the C# FindOrCreateTexture holds.
+        let color = make_texture(&ctx, &pm, TextureScaleMode::Undesired);
+        color.increment_reference_count();
+        let ds = make_texture(&ctx, &pm, TextureScaleMode::Undesired);
+        ds.increment_reference_count();
+
+        mgr.set_render_target_color(0, Some(Arc::clone(&color)), 1.0);
+        mgr.set_render_target_depth_stencil(Some(Arc::clone(&ds)), 1.0);
+
+        mgr.dispose();
+        assert_eq!(color.reference_count(), 0, "bound color released");
+        assert_eq!(ds.reference_count(), 0, "bound depth-stencil released");
+        assert!(mgr.get_any_render_target().is_none());
+
+        // Re-bind; refresh marks everything un-bound, so dispose must not
+        // decrement again.
+        let color2 = make_texture(&ctx, &pm, TextureScaleMode::Undesired);
+        color2.increment_reference_count();
+        let mut mgr = TextureManager::<GpuMockRenderer>::new();
+        mgr.set_render_target_color(0, Some(Arc::clone(&color2)), 1.0);
+        mgr.refresh_modified_textures();
+        mgr.dispose();
+        assert_eq!(color2.reference_count(), 1, "unbound target not released");
+    }
+
+    /// `set_graphics_bindings` maps the cached per-stage tables onto the
+    /// binding manager's stage slots (shifted past the compute slot), like the
+    /// C# `SetGraphicsBindings` -> `SetBindings` delegation.
+    #[test]
+    fn set_graphics_bindings_installs_cached_tables() {
+        use crate::shader::CachedShaderBindings;
+
+        let mut mgr = TextureManager::<MockRenderer>::new();
+        let bindings = CachedShaderBindings {
+            texture_bindings: vec![
+                vec![binding(0x10)], // vertex
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![binding(0x20), binding(0x30)], // fragment
+            ],
+            image_bindings: vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![binding(0x40)],
+            ],
+            constant_buffer_bindings: vec![Vec::new(); 5],
+            storage_buffer_bindings: vec![Vec::new(); 5],
+            texture_counts: vec![0; 5],
+            max_texture_binding: 1,
+            max_image_binding: 1,
+        };
+
+        mgr.set_graphics_bindings(&bindings);
+        assert_eq!(mgr.graphics().binding_count(1), 1, "vertex -> stage 1");
+        assert_eq!(mgr.graphics().binding_count(5), 2, "fragment -> stage 5");
+        assert_eq!(mgr.graphics().image_binding_count(5), 1);
+        assert_eq!(mgr.graphics().binding_count(0), 0, "compute slot untouched");
+
+        let compute_bindings = CachedShaderBindings {
+            texture_bindings: vec![vec![binding(0x50)]],
+            image_bindings: vec![Vec::new()],
+            constant_buffer_bindings: vec![Vec::new()],
+            storage_buffer_bindings: vec![Vec::new()],
+            texture_counts: vec![1],
+            max_texture_binding: 1,
+            max_image_binding: -1,
+        };
+        mgr.set_compute_bindings(&compute_bindings);
+        assert_eq!(mgr.compute().binding_count(0), 1);
+    }
+
+    /// `commit_graphics_bindings` reports the spec-state match, scale
+    /// mismatch, and bound count; `get_graphics_texture_and_sampler` resolves
+    /// through the channel pool caches from the guest-programmed pool state.
+    #[test]
+    fn commit_graphics_bindings_reports_composite_result() {
+        use crate::graphics_config::GraphicsConfig;
+        use crate::image::sampler_pool_cache::SamplerPoolCache;
+        use crate::image::texture_cache::TextureCache;
+        use crate::image::texture_pool_cache::TexturePoolCache;
+        use crate::memory::{MemoryManager, PteKind};
+        use crate::shader::{GpuChannelGraphicsState, ShaderSpecializationState};
+        use ryujinx_common::configuration::DirtyHacks;
+
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let mut texture_pool_cache = TexturePoolCache::new(Arc::clone(&ctx));
+        let mut sampler_pool_cache = SamplerPoolCache::new(Arc::clone(&ctx));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        // Guest mapping the pool VAs resolve through (VA = PA + 0x10000).
+        mm.map(0, 0x10000, 0x10000, PteKind::Pitch);
+        let spec_state = ShaderSpecializationState::new_graphics(
+            &GpuChannelGraphicsState::default(),
+            None,
+            None,
+        );
+
+        let mut mgr = TextureManager::<MockRenderer>::new();
+        mgr.set_graphics_texture_pool(0x11000, 3);
+        mgr.set_graphics_sampler_pool(0x12000, 3, SamplerIndex::Independently);
+
+        let commit = mgr.commit_graphics_bindings(
+            &MockPipeline,
+            |_, _, _| 0,
+            &mm,
+            &pm,
+            &mut texture_pool_cache,
+            &mut sampler_pool_cache,
+            &mut cache,
+            &spec_state,
+            None,
+        );
+
+        assert_eq!(commit.bound, 0, "no bindings declared");
+        assert!(commit.spec_state_matches);
+        assert!(!commit.scale_mismatch, "no render targets bound");
+        assert_eq!(
+            texture_pool_cache.pool_count(),
+            1,
+            "the guest-programmed texture pool resolved into the cache",
+        );
+        assert_eq!(sampler_pool_cache.pool_count(), 1);
+
+        // Out-of-range pool ids resolve to nothing.
+        let (texture, sampler) = mgr.get_graphics_texture_and_sampler(
+            99,
+            99,
+            &mm,
+            &pm,
+            &mut texture_pool_cache,
+            &mut sampler_pool_cache,
+            &mut cache,
+        );
+        assert!(texture.is_none());
+        assert!(sampler.is_none());
+        assert_eq!(texture_pool_cache.pool_count(), 1, "cached pools reused");
+    }
+}

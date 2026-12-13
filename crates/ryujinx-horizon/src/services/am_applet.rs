@@ -1,0 +1,505 @@
+//! The library-applet proxy IPC: `ILibraryAppletCreator` + `ILibraryAppletAccessor`.
+//!
+//! Port of C# `Ryujinx.HLE.HOS.Services.Am.AppletAE` (`ILibraryAppletCreator` +
+//! `LibraryAppletCreator.ILibraryAppletAccessor`).
+//!
+//! A guest creates a library applet via [`ILibraryAppletCreator`], exchanges
+//! [`IStorage`] payloads with it over the normal / interactive channels (the
+//! applet's [`AppletSession`]s), starts it, and pops its output. `PushInData`
+//! receives an `IStorage` as an *input object* (resolved by the `sf` framework's
+//! [`IpcService::dispatch_with_in_objects`]).
+
+use crate::applets::{
+    AppletContext, AppletId, AppletManager, AppletSession, AppletStateChangedEvent, IApplet,
+};
+use crate::services::UNKNOWN_COMMAND;
+use crate::services::am_storage::IStorage;
+use crate::sf::event::ServiceEvent;
+use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+/// am result codes (module 128).
+mod rc {
+    use crate::services::result;
+    /// No output data is available.
+    pub const NOT_AVAILABLE: u32 = result(128, 2);
+    /// The object/argument is invalid.
+    pub const OBJECT_INVALID: u32 = result(128, 500);
+    /// The am `999` sentinel result Ryujinx returns for unsupported applet-accessor
+    /// queries (`NeedsToExitProcess`, `RequestForAppletToGetForeground`).
+    pub const COMMAND_NOT_SUPPORTED: u32 = result(128, 999);
+}
+
+fn read_u32(input: &[u8], offset: usize) -> Option<u32> {
+    input
+        .get(offset..offset + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+}
+
+/// `ILibraryAppletCreator` -- creates library applets and storage objects.
+pub struct ILibraryAppletCreator {
+    context: AppletContext,
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl ILibraryAppletCreator {
+    /// Creates the applet-creator, reading host state from `context` and guest
+    #[must_use]
+    pub fn new(context: AppletContext) -> Self {
+        Self {
+            context,
+            pending: Vec::new(),
+        }
+    }
+
+    /// `CreateLibraryApplet(u32 applet_id, u32 mode) -> ILibraryAppletAccessor`.
+    /// Also serves `CreateLibraryAppletEx(u32 applet_id, u32 mode, u64 thread_id)`
+    /// (20.0.0+), which adds a trailing thread id this HLE path ignores.
+    fn create_library_applet(&mut self, input: &[u8]) -> ServiceReply {
+        let (Some(applet_id_raw), Some(_mode)) = (read_u32(input, 0), read_u32(input, 4)) else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        let Some(applet_id) = AppletId::from_u32(applet_id_raw) else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        self.pending.push(Box::new(ILibraryAppletAccessor::new(
+            applet_id,
+            &self.context,
+        )));
+        ServiceReply::ok(vec![])
+    }
+
+    /// `CreateStorage(i64 size) -> IStorage`.
+    fn create_storage(&mut self, input: &[u8]) -> ServiceReply {
+        let Some(bytes) = input.get(0..8) else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        let size = i64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+        let Ok(size) = usize::try_from(size) else {
+            return ServiceReply::err(rc::OBJECT_INVALID); // size <= 0
+        };
+        if size == 0 {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        }
+        self.pending
+            .push(Box::new(IStorage::new(vec![0u8; size], false)));
+        ServiceReply::ok(vec![])
+    }
+}
+
+impl IpcService for ILibraryAppletCreator {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // CreateLibraryApplet(0) and CreateLibraryAppletEx(3) share a handler;
+            // the latter's trailing thread id is ignored. CreateTransferMemory-
+            // Storage(11)/CreateHandleStorage(12) (which build an IStorage from a
+            // copy-handle transfer memory's contents) need transfer-memory handle
+            // resolution this service layer lacks -- see FAITHFULNESS_AUDIT §7.
+            0 | 3 => self.create_library_applet(ctx.input),
+            10 => self.create_storage(ctx.input),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `ILibraryAppletAccessor` -- drives one launched library applet.
+///
+/// The accessor exposes three real waitable events: the applet's
+/// [`AppletStateChangedEvent`] (signalled when the applet completes) and the
+/// pop-data events for the normal / interactive channels (signalled while output
+/// is waiting to be popped).
+pub struct ILibraryAppletAccessor {
+    applet: Box<dyn IApplet>,
+    state_changed: AppletStateChangedEvent,
+    pop_out_event: ServiceEvent,
+    pop_interactive_out_event: ServiceEvent,
+    normal_session: AppletSession,
+    interactive_session: AppletSession,
+    pending: Vec<Box<dyn IpcService>>,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl ILibraryAppletAccessor {
+    /// Creates an accessor for the applet `applet_id`, using `context` for the
+    /// applet.
+    #[must_use]
+    pub fn new(applet_id: AppletId, context: &AppletContext) -> Self {
+        let state_changed = AppletStateChangedEvent::new();
+        let applet = AppletManager::create(applet_id, state_changed.clone(), context);
+        Self {
+            applet,
+            state_changed,
+            pop_out_event: ServiceEvent::new(),
+            pop_interactive_out_event: ServiceEvent::new(),
+            normal_session: AppletSession::new(),
+            interactive_session: AppletSession::new(),
+            pending: Vec::new(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    /// Updates the pop-data events to match whether each channel has output
+    /// waiting to be popped (they are level-triggered).
+    fn refresh_pop_events(&self) {
+        set_event(&self.pop_out_event, !self.normal_session.input_is_empty());
+        set_event(
+            &self.pop_interactive_out_event,
+            !self.interactive_session.input_is_empty(),
+        );
+    }
+
+    /// `Start()` -- runs the applet with the consumer ends of its sessions.
+    fn start(&mut self) -> ServiceReply {
+        let result = self.applet.start(
+            &self.normal_session.consumer(),
+            &self.interactive_session.consumer(),
+        );
+        self.refresh_pop_events();
+        ServiceReply {
+            result,
+            ..ServiceReply::default()
+        }
+    }
+
+    /// `PushInData` / `PushInteractiveInData` -- push the input object's storage
+    /// bytes onto the chosen session. An interactive push also drives the applet's
+    /// background protocol via [`IApplet::on_interactive_data`].
+    fn push_in_data(&mut self, in_objects: &[&dyn IpcService], interactive: bool) -> ServiceReply {
+        let Some(data) = in_objects
+            .first()
+            .and_then(|object| object.as_any())
+            .and_then(|any| any.downcast_ref::<IStorage>())
+            .map(IStorage::data)
+        else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        if interactive {
+            self.interactive_session.push(data);
+            self.applet.on_interactive_data(
+                &self.normal_session.consumer(),
+                &self.interactive_session.consumer(),
+            );
+        } else {
+            self.normal_session.push(data);
+        }
+        self.refresh_pop_events();
+        ServiceReply::ok(vec![])
+    }
+
+    /// `PopOutData` / `PopInteractiveOutData` -- pop the next output as a new
+    /// `IStorage`, or `NotAvailable` if none is waiting.
+    fn pop_out_data(&mut self, interactive: bool) -> ServiceReply {
+        let popped = if interactive {
+            self.interactive_session.pop()
+        } else {
+            self.normal_session.pop()
+        };
+        let reply = match popped {
+            Some(data) => {
+                self.pending.push(Box::new(IStorage::new(data, false)));
+                ServiceReply::ok(vec![])
+            }
+            None => ServiceReply::err(rc::NOT_AVAILABLE),
+        };
+        self.refresh_pop_events();
+        reply
+    }
+
+    /// Stages `event` to be handed back as a copy handle and replies success.
+    fn event_reply(&mut self, event: ServiceEvent) -> ServiceReply {
+        self.pending_events.push(event);
+        ServiceReply::ok(vec![])
+    }
+}
+
+/// Signals or clears `event` to match `signaled`.
+fn set_event(event: &ServiceEvent, signaled: bool) {
+    if signaled {
+        event.signal();
+    } else {
+        event.clear();
+    }
+}
+
+impl IpcService for ILibraryAppletAccessor {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 => self.event_reply(self.state_changed.event()), // GetAppletStateChangedEvent
+            105 => self.event_reply(self.pop_out_event.clone()), // GetPopOutDataEvent
+            106 => self.event_reply(self.pop_interactive_out_event.clone()), // GetPopInteractiveOutDataEvent
+            10 => self.start(),
+            // RequestExit(): C# signals the state-changed event (we run no real
+            // software applet, so completing it is the faithful response).
+            20 => {
+                self.state_changed.signal();
+                ServiceReply::ok(vec![])
+            }
+            30 => ServiceReply {
+                result: self.applet.get_result(),
+                ..ServiceReply::default()
+            },
+            // PresetLibraryAppletGpuTimeSliceZero(): host-inert.
+            60 => ServiceReply::ok(vec![]),
+            // Unknown90(u64[4]): SDK 20+ sends this with all-zero args when an
+            // applet is invoked; C# only rejects non-zero values (to learn their
+            // meaning), so accept the zero case and flag anything else.
+            90 => {
+                if ctx.input.iter().take(32).all(|&b| b == 0) {
+                    ServiceReply::ok(vec![])
+                } else {
+                    ServiceReply::err(rc::OBJECT_INVALID)
+                }
+            }
+            101 => self.pop_out_data(false), // PopOutData
+            104 => self.pop_out_data(true),  // PopInteractiveOutData
+            // NeedsToExitProcess / RequestForAppletToGetForeground: C# returns the
+            // am `999` sentinel for both.
+            110 | 150 => ServiceReply::err(rc::COMMAND_NOT_SUPPORTED),
+            // GetIndirectLayerConsumerHandle() -> u64: a synthetic non-zero consumer
+            // handle (the indirect-layer compositor path is not modelled here).
+            160 => ServiceReply::ok(1u64.to_le_bytes().to_vec()),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn dispatch_with_in_objects(
+        &mut self,
+        ctx: &ServiceContext,
+        in_objects: &[&dyn IpcService],
+    ) -> ServiceReply {
+        match ctx.command_id {
+            100 => self.push_in_data(in_objects, false), // PushInData
+            103 => self.push_in_data(in_objects, true),  // PushInteractiveInData
+            _ => self.dispatch(ctx),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ILibraryAppletAccessor, ILibraryAppletCreator};
+    use crate::applets::{AppletContext, AppletId, CommonArguments, ShimKind};
+    use crate::services::am_storage::IStorage;
+    use crate::sf::hipc::HipcMessage;
+    use crate::sf::service::{IpcService, ServiceContext};
+
+    fn ctx<'a>(command_id: u32, input: &'a [u8], request: &'a HipcMessage) -> ServiceContext<'a> {
+        ServiceContext {
+            command_id,
+            input,
+            request,
+        }
+    }
+
+    #[test]
+    fn applet_round_trip_push_start_pop() {
+        let mut accessor =
+            ILibraryAppletAccessor::new(AppletId::LibAppletWeb, &AppletContext::new());
+        let request = HipcMessage::default();
+
+        // PushInData: the common arguments (new-format-triggering version), then
+        // the web arguments (a Web shim). Both go on the normal channel.
+        let common = IStorage::new(
+            CommonArguments {
+                applet_version: 0x8_0000,
+                ..CommonArguments::default()
+            }
+            .to_bytes()
+            .to_vec(),
+            false,
+        );
+        accessor.dispatch_with_in_objects(&ctx(100, &[], &request), &[&common]);
+
+        let mut web_bytes = vec![0u8; 8];
+        web_bytes[4..8].copy_from_slice(&(ShimKind::Web as u32).to_le_bytes());
+        let web = IStorage::new(web_bytes, false);
+        accessor.dispatch_with_in_objects(&ctx(100, &[], &request), &[&web]);
+
+        // Start the applet (it pops the two inputs and pushes its response).
+        assert_eq!(accessor.dispatch(&ctx(10, &[], &request)).result, 0);
+
+        // PopOutData vends the response as a new IStorage sub-object.
+        assert_eq!(accessor.dispatch(&ctx(101, &[], &request)).result, 0);
+        let objects = accessor.take_pending_objects();
+        assert_eq!(objects.len(), 1);
+        let response = objects[0]
+            .as_any()
+            .and_then(|any| any.downcast_ref::<IStorage>())
+            .expect("output storage")
+            .data();
+        // The browser's new-format response is 0x2000 bytes.
+        assert_eq!(response.len(), 0x2000);
+    }
+
+    #[test]
+    fn pop_out_data_without_output_is_not_available() {
+        let mut accessor = ILibraryAppletAccessor::new(AppletId::Error, &AppletContext::new());
+        let request = HipcMessage::default();
+        // No data pushed/produced yet.
+        assert_eq!(
+            accessor.dispatch(&ctx(101, &[], &request)).result,
+            super::rc::NOT_AVAILABLE
+        );
+    }
+
+    #[test]
+    fn creator_vends_applet_and_storage_objects() {
+        let mut creator = ILibraryAppletCreator::new(AppletContext::new());
+        let request = HipcMessage::default();
+
+        // CreateLibraryApplet(Error, mode=0) -> accessor.
+        let mut args = Vec::new();
+        args.extend_from_slice(&(AppletId::Error as u32).to_le_bytes());
+        args.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(creator.dispatch(&ctx(0, &args, &request)).result, 0);
+        assert_eq!(creator.take_pending_objects().len(), 1);
+
+        // CreateStorage(0x88) -> IStorage.
+        assert_eq!(
+            creator
+                .dispatch(&ctx(10, &0x88i64.to_le_bytes(), &request))
+                .result,
+            0
+        );
+        assert_eq!(creator.take_pending_objects().len(), 1);
+
+        // CreateStorage(0) is rejected.
+        assert_eq!(
+            creator
+                .dispatch(&ctx(10, &0i64.to_le_bytes(), &request))
+                .result,
+            super::rc::OBJECT_INVALID
+        );
+    }
+
+    #[test]
+    fn accessor_serves_lifecycle_command_table() {
+        let request = HipcMessage::default();
+
+        // CreateLibraryAppletEx(Error, mode=0, thread_id=7) vends an accessor too.
+        let mut creator = ILibraryAppletCreator::new(AppletContext::new());
+        let mut args = (AppletId::Error as u32).to_le_bytes().to_vec();
+        args.extend_from_slice(&0u32.to_le_bytes());
+        args.extend_from_slice(&7u64.to_le_bytes());
+        assert_eq!(creator.dispatch(&ctx(3, &args, &request)).result, 0);
+        assert_eq!(creator.take_pending_objects().len(), 1);
+
+        let mut accessor = ILibraryAppletAccessor::new(AppletId::Error, &AppletContext::new());
+
+        // RequestExit(20) signals the state-changed event (observed via cmd 0).
+        assert_eq!(accessor.dispatch(&ctx(20, &[], &request)).result, 0);
+        assert_eq!(accessor.dispatch(&ctx(0, &[], &request)).result, 0);
+        let events = accessor.take_pending_events();
+        assert!(events[0].is_signaled(), "RequestExit completes the applet");
+
+        // PresetLibraryAppletGpuTimeSliceZero(60) acks.
+        assert_eq!(accessor.dispatch(&ctx(60, &[], &request)).result, 0);
+
+        // Unknown90(90): all-zero args succeed, non-zero is rejected.
+        assert_eq!(accessor.dispatch(&ctx(90, &[0u8; 32], &request)).result, 0);
+        assert_eq!(
+            accessor.dispatch(&ctx(90, &[1u8; 32], &request)).result,
+            super::rc::OBJECT_INVALID
+        );
+
+        // NeedsToExitProcess(110) / RequestForAppletToGetForeground(150) -> 999.
+        assert_eq!(
+            accessor.dispatch(&ctx(110, &[], &request)).result,
+            super::rc::COMMAND_NOT_SUPPORTED
+        );
+        assert_eq!(
+            accessor.dispatch(&ctx(150, &[], &request)).result,
+            super::rc::COMMAND_NOT_SUPPORTED
+        );
+
+        // GetIndirectLayerConsumerHandle(160) -> a non-zero u64 handle.
+        let handle = accessor.dispatch(&ctx(160, &[], &request)).output;
+        assert_ne!(u64::from_le_bytes(handle[0..8].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn push_interactive_in_data_drives_the_inline_keyboard() {
+        let context = AppletContext::new().with_keyboard_text("Test".to_owned());
+        let mut accessor = ILibraryAppletAccessor::new(AppletId::SoftwareKeyboard, &context);
+        let request = HipcMessage::default();
+
+        // PushInData the launch params, then the inline-mode config (8 bytes).
+        let launch = IStorage::new(vec![], false);
+        accessor.dispatch_with_in_objects(&ctx(100, &[], &request), &[&launch]);
+        let config = IStorage::new(vec![0u8; 8], false);
+        accessor.dispatch_with_in_objects(&ctx(100, &[], &request), &[&config]);
+
+        // Start: inline mode, no immediate completion.
+        assert_eq!(accessor.dispatch(&ctx(10, &[], &request)).result, 0);
+
+        // PushInteractiveInData a Calc(Initialize) -> the accessor invokes the
+        // applet's interactive handler, which queues the inline responses.
+        let mut calc = vec![0u8; 4 + 64];
+        calc[0..4].copy_from_slice(&0xAu32.to_le_bytes()); // request: Calc
+        calc[12..20].copy_from_slice(&1u64.to_le_bytes()); // Flags: Initialize
+        let calc_storage = IStorage::new(calc, false);
+        accessor.dispatch_with_in_objects(&ctx(103, &[], &request), &[&calc_storage]);
+
+        // PopInteractiveOutData vends the FinishedInitialize response (code 0).
+        assert_eq!(accessor.dispatch(&ctx(104, &[], &request)).result, 0);
+        let objects = accessor.take_pending_objects();
+        assert_eq!(objects.len(), 1);
+        let response = objects[0]
+            .as_any()
+            .and_then(|any| any.downcast_ref::<IStorage>())
+            .expect("response storage")
+            .data();
+        assert_eq!(&response[4..8], &0u32.to_le_bytes()); // FinishedInitialize
+    }
+
+    #[test]
+    fn applet_events_are_real_and_track_completion_and_output() {
+        let mut accessor =
+            ILibraryAppletAccessor::new(AppletId::LibAppletWeb, &AppletContext::new());
+        let request = HipcMessage::default();
+
+        // GetAppletStateChangedEvent stages the real (unsignalled) event.
+        accessor.dispatch(&ctx(0, &[], &request));
+        let state_event = accessor.take_pending_events().pop().expect("state event");
+        assert!(!state_event.is_signaled());
+
+        // Push the browser applet's inputs, then Start.
+        let common = IStorage::new(
+            CommonArguments {
+                applet_version: 0x8_0000,
+                ..CommonArguments::default()
+            }
+            .to_bytes()
+            .to_vec(),
+            false,
+        );
+        accessor.dispatch_with_in_objects(&ctx(100, &[], &request), &[&common]);
+        let mut web_bytes = vec![0u8; 8];
+        web_bytes[4..8].copy_from_slice(&(ShimKind::Web as u32).to_le_bytes());
+        let web = IStorage::new(web_bytes, false);
+        accessor.dispatch_with_in_objects(&ctx(100, &[], &request), &[&web]);
+        accessor.dispatch(&ctx(10, &[], &request)); // Start
+
+        // The applet completed -> the real state event is signalled.
+        assert!(state_event.is_signaled());
+
+        // The pop-out-data event is signalled while output waits...
+        accessor.dispatch(&ctx(105, &[], &request)); // GetPopOutDataEvent
+        let pop_event = accessor.take_pending_events().pop().expect("pop event");
+        assert!(pop_event.is_signaled());
+        // ...and cleared once the output is drained.
+        accessor.dispatch(&ctx(101, &[], &request)); // PopOutData
+        assert!(!pop_event.is_signaled());
+    }
+}

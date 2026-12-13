@@ -1,0 +1,980 @@
+//! The draw-time texture/sampler binding layer.
+//!
+//! `TextureBindingsManager` holds the texture bindings a shader declares (per
+//! stage) and, on commit, resolves each one -- unpacking the Maxwell handle into
+//! a texture-pool id + sampler-pool id, resolving the guest-programmed pool
+//! addresses through the channel's `TexturePoolCache`/`SamplerPoolCache`
+//! (the C# `GetPools` flow), fetching the `Texture` and
+//! `Sampler` from the resolved pools, and binding their
+//! host (backend) objects to the renderer pipeline. Mirrors C#
+//! `Ryujinx.Graphics.Gpu.Image.TextureBindingsManager`.
+
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use ryujinx_graphics_gal::{Pipeline, Renderer, ShaderStage};
+use ryujinx_graphics_shader::constants::RENDER_SCALE_MAX_COUNT;
+use ryujinx_graphics_shader::enums::{TextureHandleType, TextureUsageFlags};
+use ryujinx_graphics_shader::texture_handle;
+
+use super::sampler::Sampler;
+use super::sampler_pool::SamplerPool;
+use super::sampler_pool_cache::SamplerPoolCache;
+use super::texture::Texture;
+use super::texture_binding_info::TextureBindingInfo;
+use super::texture_cache::TextureCache;
+use super::texture_pool::TexturePool;
+use super::texture_pool_cache::TexturePoolCache;
+use crate::engine::types::SamplerIndex;
+use crate::memory::memory_manager::PTE_UNMAPPED;
+use crate::memory::support_buffer_updater::SupportBufferUpdater;
+use crate::memory::{MemoryManager, PhysicalMemory};
+use crate::shader::ShaderSpecializationState;
+
+/// Number of shader stages tracked (`Compute` .. `Fragment`).
+pub const STAGE_COUNT: usize = 6;
+
+/// The bits a Maxwell combined texture/sampler handle is packed from: the low 20
+/// bits select the texture pool entry, the next 12 the sampler pool entry.
+const TEXTURE_ID_MASK: i32 = 0x000f_ffff;
+const SAMPLER_ID_SHIFT: i32 = 20;
+const SAMPLER_ID_MASK: i32 = 0x0000_0fff;
+
+/// Unpack the texture-pool id from a combined handle.
+#[must_use]
+pub const fn unpack_texture_id(handle: i32) -> i32 {
+    handle & TEXTURE_ID_MASK
+}
+
+/// Unpack the sampler-pool id from a combined handle.
+#[must_use]
+pub const fn unpack_sampler_id(handle: i32) -> i32 {
+    (handle >> SAMPLER_ID_SHIFT) & SAMPLER_ID_MASK
+}
+
+/// Map a stage index (`0 = Compute`, `1 = Vertex` .. `5 = Fragment`) to its
+/// [`ShaderStage`].
+const fn stage_from_index(index: usize) -> ShaderStage {
+    match index {
+        0 => ShaderStage::Compute,
+        1 => ShaderStage::Vertex,
+        2 => ShaderStage::TessellationControl,
+        3 => ShaderStage::TessellationEvaluation,
+        4 => ShaderStage::Geometry,
+        _ => ShaderStage::Fragment,
+    }
+}
+
+/// Result of [`TextureBindingsManager::commit_bindings`]: the number of
+/// bindings bound plus the C# `CommitBindings` return value (whether every
+/// checked texture descriptor still matches the shader specialization state).
+#[derive(Debug, Clone, Copy)]
+pub struct BindingsCommit {
+    /// Number of bindings successfully bound (those whose texture and sampler
+    /// both resolved and whose texture has a host allocation).
+    pub bound: usize,
+    /// `false` if any bound texture's guest descriptor no longer matches the
+    /// specialization state the shader was compiled against. Mirrors the C#
+    /// `TextureBindingsManager.CommitBindings` return value.
+    pub spec_state_matches: bool,
+    /// `true` if the texture or sampler pool contents changed since the
+    /// previous commit (the C# `poolModified` local). C# uses it to skip
+    /// re-resolving handles whose per-binding cached state is still valid;
+    /// this port re-resolves every declared binding on each commit, so the
+    /// flag is reported for observability instead of gating a fast path.
+    pub pool_modified: bool,
+}
+
+/// Manages texture/sampler bindings for one binding context (compute or
+/// graphics), committing them to the pipeline per draw/dispatch.
+pub struct TextureBindingsManager<R: Renderer + 'static> {
+    /// Declared texture bindings, indexed by stage.
+    texture_bindings: Vec<Vec<TextureBindingInfo>>,
+    /// Declared image bindings, indexed by stage (committed via `pipeline.set_image`).
+    image_bindings: Vec<Vec<TextureBindingInfo>>,
+    /// Start GPU virtual address of the current texture pool (C#
+    /// `_texturePoolGpuVa`).
+    texture_pool_gpu_va: u64,
+    /// Maximum ID of the current texture pool (C# `_texturePoolMaximumId`).
+    texture_pool_maximum_id: i32,
+    /// Physical address the current texture pool GPU VA resolved to, cached
+    /// until the pool registers change or the pools are reloaded. Stands in
+    /// for the C# `_texturePool` cached pool reference: pools are owned by
+    /// the channel's [`TexturePoolCache`] in this port, so the resolved pool
+    /// is re-borrowed from the cache by this address on each commit instead
+    /// of holding the object.
+    texture_pool: Option<u64>,
+    /// Start GPU virtual address of the current sampler pool (C#
+    /// `_samplerPoolGpuVa`).
+    sampler_pool_gpu_va: u64,
+    /// Maximum ID of the current sampler pool (C# `_samplerPoolMaximumId`).
+    sampler_pool_maximum_id: i32,
+    /// Physical address the current sampler pool GPU VA resolved to (the C#
+    /// `_samplerPool` cached pool reference; same note as
+    /// [`Self::texture_pool`]).
+    sampler_pool: Option<u64>,
+    /// Indexing mode of the sampler pool (C# `_samplerIndex`).
+    sampler_index: SamplerIndex,
+    /// Texture pool the last commit bound against, by resolved address (C#
+    /// `_cachedTexturePool`).
+    cached_texture_pool_address: Option<u64>,
+    /// Sampler pool the last commit bound against, by resolved address (C#
+    /// `_cachedSamplerPool`).
+    cached_sampler_pool_address: Option<u64>,
+    /// Modified-sequence number of the texture pool at the last commit (C#
+    /// `_texturePoolSequence`).
+    texture_pool_sequence: i32,
+    /// Modified-sequence number of the sampler pool at the last commit (C#
+    /// `_samplerPoolSequence`).
+    sampler_pool_sequence: i32,
+    /// Constant buffer slot holding the texture handles (C#
+    /// `_textureBufferIndex`).
+    texture_buffer_index: i32,
+    _marker: PhantomData<R>,
+}
+
+impl<R: Renderer + 'static> Default for TextureBindingsManager<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R: Renderer + 'static> TextureBindingsManager<R> {
+    /// Create an empty binding manager.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            texture_bindings: (0..STAGE_COUNT).map(|_| Vec::new()).collect(),
+            image_bindings: (0..STAGE_COUNT).map(|_| Vec::new()).collect(),
+            texture_pool_gpu_va: 0,
+            texture_pool_maximum_id: 0,
+            texture_pool: None,
+            sampler_pool_gpu_va: 0,
+            sampler_pool_maximum_id: 0,
+            sampler_pool: None,
+            sampler_index: SamplerIndex::Independently,
+            cached_texture_pool_address: None,
+            cached_sampler_pool_address: None,
+            texture_pool_sequence: 0,
+            sampler_pool_sequence: 0,
+            texture_buffer_index: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Set the texture bindings declared by `stage`'s shader.
+    pub fn set_texture_bindings(&mut self, stage: usize, bindings: Vec<TextureBindingInfo>) {
+        if stage < STAGE_COUNT {
+            self.texture_bindings[stage] = bindings;
+        }
+    }
+
+    /// Set the image bindings declared by `stage`'s shader.
+    pub fn set_image_bindings(&mut self, stage: usize, bindings: Vec<TextureBindingInfo>) {
+        if stage < STAGE_COUNT {
+            self.image_bindings[stage] = bindings;
+        }
+    }
+
+    /// The number of texture bindings declared for `stage`.
+    #[must_use]
+    pub fn binding_count(&self, stage: usize) -> usize {
+        self.texture_bindings.get(stage).map_or(0, Vec::len)
+    }
+
+    /// The number of image bindings declared for `stage`.
+    #[must_use]
+    pub fn image_binding_count(&self, stage: usize) -> usize {
+        self.image_bindings.get(stage).map_or(0, Vec::len)
+    }
+
+    /// Clear all declared bindings.
+    pub fn clear(&mut self) {
+        for bindings in &mut self.texture_bindings {
+            bindings.clear();
+        }
+        for bindings in &mut self.image_bindings {
+            bindings.clear();
+        }
+    }
+
+    /// Sets the constant buffer slot that holds the texture handles. Mirrors
+    /// C# `TextureBindingsManager.SetTextureBufferIndex`.
+    pub const fn set_texture_buffer_index(&mut self, index: i32) {
+        self.texture_buffer_index = index;
+    }
+
+    /// The constant buffer slot that holds the texture handles.
+    #[must_use]
+    pub const fn texture_buffer_index(&self) -> i32 {
+        self.texture_buffer_index
+    }
+
+    /// Sets the current texture sampler pool to be used, dropping the cached
+    /// resolved pool so the next use re-resolves it from the pool cache.
+    /// Mirrors C# `TextureBindingsManager.SetSamplerPool` (including the
+    /// `_samplerPool = null`).
+    ///
+    /// * `gpu_va` - Start GPU virtual address of the pool.
+    /// * `maximum_id` - Maximum ID of the pool (total count minus one).
+    /// * `sampler_index` - Type of the sampler pool indexing used for bound
+    ///   samplers.
+    pub const fn set_sampler_pool(
+        &mut self,
+        gpu_va: u64,
+        maximum_id: i32,
+        sampler_index: SamplerIndex,
+    ) {
+        self.sampler_pool_gpu_va = gpu_va;
+        self.sampler_pool_maximum_id = maximum_id;
+        self.sampler_index = sampler_index;
+        self.sampler_pool = None;
+    }
+
+    /// Sets the current texture pool to be used, dropping the cached resolved
+    /// pool so the next use re-resolves it from the pool cache. Mirrors C#
+    /// `TextureBindingsManager.SetTexturePool` (including the
+    /// `_texturePool = null`).
+    ///
+    /// * `gpu_va` - Start GPU virtual address of the pool.
+    /// * `maximum_id` - Maximum ID of the pool (total count minus one).
+    pub const fn set_texture_pool(&mut self, gpu_va: u64, maximum_id: i32) {
+        self.texture_pool_gpu_va = gpu_va;
+        self.texture_pool_maximum_id = maximum_id;
+        self.texture_pool = None;
+    }
+
+    /// Forces the texture and sampler pools to be re-resolved from the pool
+    /// caches on next use. Mirrors C# `TextureBindingsManager.ReloadPools`.
+    ///
+    /// This should be called if the memory mappings change, to ensure the
+    /// correct pools are being used.
+    pub const fn reload_pools(&mut self) {
+        self.sampler_pool = None;
+        self.texture_pool = None;
+    }
+
+    /// Start GPU virtual address of the current texture pool.
+    #[must_use]
+    pub const fn texture_pool_gpu_va(&self) -> u64 {
+        self.texture_pool_gpu_va
+    }
+
+    /// Maximum ID of the current texture pool.
+    #[must_use]
+    pub const fn texture_pool_maximum_id(&self) -> i32 {
+        self.texture_pool_maximum_id
+    }
+
+    /// Start GPU virtual address of the current sampler pool.
+    #[must_use]
+    pub const fn sampler_pool_gpu_va(&self) -> u64 {
+        self.sampler_pool_gpu_va
+    }
+
+    /// Maximum ID of the current sampler pool.
+    #[must_use]
+    pub const fn sampler_pool_maximum_id(&self) -> i32 {
+        self.sampler_pool_maximum_id
+    }
+
+    /// Indexing mode of the current sampler pool.
+    #[must_use]
+    pub const fn sampler_index(&self) -> SamplerIndex {
+        self.sampler_index
+    }
+
+    /// Gets the texture and sampler pool for the GPU virtual addresses that
+    /// are currently set, resolving them from the channel pool caches.
+    /// Mirrors C# `TextureBindingsManager.GetPools`: an unresolved pool is
+    /// translated through `memory_manager` and, if the address is mapped,
+    /// looked up (or created) in its pool cache; a pool whose GPU VA is
+    /// unmapped stays unresolved (`None`), so binds against it skip
+    /// gracefully.
+    ///
+    /// Where C# caches the resolved pool object reference, this port caches
+    /// the translated physical address and re-borrows the cache-owned pool
+    /// from it on every call (a `find_or_create` address hit returns the same
+    /// pool; the extra lookup also refreshes the pool's LRU timestamp, which
+    /// C# only does when re-resolving).
+    fn get_pools<'t, 's>(
+        &mut self,
+        memory_manager: &MemoryManager,
+        physical_memory: &Arc<PhysicalMemory>,
+        texture_pool_cache: &'t mut TexturePoolCache<R>,
+        sampler_pool_cache: &'s mut SamplerPoolCache<R>,
+    ) -> (
+        Option<&'t mut TexturePool<R>>,
+        Option<&'s mut SamplerPool<R>>,
+    ) {
+        if self.texture_pool.is_none() {
+            let pool_address = memory_manager.translate(self.texture_pool_gpu_va);
+
+            if pool_address != PTE_UNMAPPED {
+                self.texture_pool = Some(pool_address);
+            }
+        }
+
+        if self.sampler_pool.is_none() {
+            let pool_address = memory_manager.translate(self.sampler_pool_gpu_va);
+
+            if pool_address != PTE_UNMAPPED {
+                self.sampler_pool = Some(pool_address);
+            }
+        }
+
+        // C# hands the pool caches its `TextureBindingsArrayCache` so evicted
+        // pools drop their array bindings; the array-bindings cache is not
+        // ported yet, so eviction has nothing to clear here.
+        let texture_pool = self.texture_pool.map(|pool_address| {
+            texture_pool_cache.find_or_create(
+                Arc::clone(physical_memory),
+                pool_address,
+                self.texture_pool_maximum_id,
+                &mut |_| {},
+            )
+        });
+        let sampler_pool = self.sampler_pool.map(|pool_address| {
+            sampler_pool_cache.find_or_create(
+                Arc::clone(physical_memory),
+                pool_address,
+                self.sampler_pool_maximum_id,
+                &mut |_| {},
+            )
+        });
+
+        (texture_pool, sampler_pool)
+    }
+
+    /// Gets a texture and a sampler from their respective pools from a
+    /// texture ID and a sampler ID, resolving the pools from the channel pool
+    /// caches. Mirrors C# `TextureBindingsManager.GetTextureAndSampler`
+    /// (where C# would throw on an unset texture pool, an unresolved pool or
+    /// ID yields `None` here).
+    pub fn get_texture_and_sampler<'s>(
+        &mut self,
+        texture_id: i32,
+        sampler_id: i32,
+        memory_manager: &MemoryManager,
+        physical_memory: &Arc<PhysicalMemory>,
+        texture_pool_cache: &mut TexturePoolCache<R>,
+        sampler_pool_cache: &'s mut SamplerPoolCache<R>,
+        texture_cache: &mut TextureCache<R>,
+    ) -> (Option<Arc<Texture<R>>>, Option<&'s Sampler<R>>) {
+        let (texture_pool, sampler_pool) = self.get_pools(
+            memory_manager,
+            physical_memory,
+            texture_pool_cache,
+            sampler_pool_cache,
+        );
+
+        let texture =
+            texture_pool.and_then(|pool| pool.get(texture_id, memory_manager, texture_cache));
+        let sampler = sampler_pool.and_then(|pool| pool.get(sampler_id));
+
+        (texture, sampler)
+    }
+
+    /// Resolve a Maxwell combined or separate-sampler handle from the stage's
+    /// constant buffer(s), matching C# `TextureBindingsManager.ReadPackedId`.
+    fn resolve_packed_id(
+        &self,
+        stage_index: usize,
+        info: &TextureBindingInfo,
+        read_cbuf_word: &impl Fn(usize, i32, i32) -> i32,
+    ) -> i32 {
+        let (tex_slot, samp_slot) =
+            texture_handle::unpack_slots(info.cbuf_slot, self.texture_buffer_index);
+        let (tex_off, samp_off, handle_type) = texture_handle::unpack_offsets(info.handle);
+
+        let mut packed = read_cbuf_word(stage_index, tex_slot, tex_off);
+        if handle_type != TextureHandleType::CombinedSampler {
+            let mut sampler_handle =
+                if handle_type == TextureHandleType::SeparateConstantSamplerHandle {
+                    samp_off
+                } else {
+                    read_cbuf_word(stage_index, samp_slot, samp_off)
+                };
+            if matches!(
+                handle_type,
+                TextureHandleType::SeparateSamplerId
+                    | TextureHandleType::SeparateConstantSamplerHandle
+            ) {
+                sampler_handle <<= SAMPLER_ID_SHIFT;
+            }
+            packed |= sampler_handle;
+        }
+        packed
+    }
+
+    /// Resolve and bind every declared texture+sampler and storage image to
+    /// `pipeline`, updating render-scale slots in `support_buffer_updater`.
+    ///
+    /// Mirrors C# `TextureBindingsManager.CommitBindings` (`CommitTextureBindings`
+    /// + `CommitImageBindings` + `CommitRenderScale`).
+    ///
+    /// `read_cbuf_word(stage_index, cbuf_slot, word_offset)` reads a 32-bit word
+    /// from the constant buffer bound at `(stage_index, cbuf_slot)` (where
+    /// `stage_index` is `0` for Compute and `1..=5` for Vertex..Fragment).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_bindings(
+        &mut self,
+        pipeline: &R::Pipeline,
+        read_cbuf_word: impl Fn(usize, i32, i32) -> i32,
+        memory_manager: &MemoryManager,
+        physical_memory: &Arc<PhysicalMemory>,
+        texture_pool_cache: &mut TexturePoolCache<R>,
+        sampler_pool_cache: &mut SamplerPoolCache<R>,
+        texture_cache: &mut TextureCache<R>,
+        spec_state: &ShaderSpecializationState,
+        mut support_buffer_updater: Option<&mut SupportBufferUpdater>,
+    ) -> BindingsCommit {
+        let (mut texture_pool, mut sampler_pool) = self.get_pools(
+            memory_manager,
+            physical_memory,
+            texture_pool_cache,
+            sampler_pool_cache,
+        );
+
+        let texture_pool_address = texture_pool.as_deref().map(TexturePool::address);
+        let sampler_pool_address = sampler_pool.as_deref().map(SamplerPool::address);
+
+        if self.cached_texture_pool_address != texture_pool_address
+            || self.cached_sampler_pool_address != sampler_pool_address
+        {
+            self.cached_texture_pool_address = texture_pool_address;
+            self.cached_sampler_pool_address = sampler_pool_address;
+        }
+
+        let mut pool_modified = false;
+
+        if let Some(pool) = texture_pool.as_deref_mut() {
+            let texture_pool_sequence = pool.check_modified();
+            if self.texture_pool_sequence != texture_pool_sequence {
+                pool_modified = true;
+                self.texture_pool_sequence = texture_pool_sequence;
+            }
+        }
+
+        if let Some(pool) = sampler_pool.as_deref_mut() {
+            let sampler_pool_sequence = pool.check_modified();
+            if self.sampler_pool_sequence != sampler_pool_sequence {
+                pool_modified = true;
+                self.sampler_pool_sequence = sampler_pool_sequence;
+            }
+        }
+
+        let mut bound = 0usize;
+        let mut spec_state_matches = true;
+        let mut scale_slot = 0usize;
+        let mut fragment_scale_count = 0i32;
+
+        for stage_index in 0..STAGE_COUNT {
+            let stage = stage_from_index(stage_index);
+            let tex_bindings = &self.texture_bindings[stage_index];
+            let img_bindings = &self.image_bindings[stage_index];
+
+            // --- Texture & sampler bindings ---
+            if !tex_bindings.is_empty() {
+                let Some(pool) = texture_pool.as_deref_mut() else {
+                    tracing::error!(
+                        target: "gpu",
+                        "Shader stage \"{stage:?}\" uses textures, but texture pool was not set."
+                    );
+                    continue;
+                };
+                for (index, info) in tex_bindings.iter().enumerate() {
+                    if info.is_sampler_only {
+                        continue;
+                    }
+                    let packed = self.resolve_packed_id(stage_index, info, &read_cbuf_word);
+                    let texture_id = unpack_texture_id(packed);
+                    let sampler_id = if self.sampler_index == SamplerIndex::ViaHeaderIndex {
+                        texture_id
+                    } else {
+                        unpack_sampler_id(packed)
+                    };
+
+                    let Some(texture) = pool.get(texture_id, memory_manager, texture_cache) else {
+                        continue;
+                    };
+                    texture.synchronize_memory();
+
+                    let descriptor = pool.get_descriptor(texture_id);
+                    spec_state_matches &=
+                        spec_state.matches_texture(stage_index, index, &descriptor);
+
+                    if let Some(updater) = support_buffer_updater.as_deref_mut() {
+                        if scale_slot + 1 < RENDER_SCALE_MAX_COUNT {
+                            updater.update_render_scale(scale_slot, texture.scale_factor());
+                            scale_slot += 1;
+                            if stage == ShaderStage::Fragment {
+                                fragment_scale_count += 1;
+                            }
+                        }
+                    }
+
+                    let Some(sampler) = sampler_pool
+                        .as_deref_mut()
+                        .and_then(|sp| sp.get(sampler_id))
+                    else {
+                        continue;
+                    };
+                    let host_sampler = sampler.get_host_sampler(false);
+
+                    let did_bind = texture.with_target_host_texture(info.target, |host| {
+                        if let Some(host) = host {
+                            pipeline.set_texture_and_sampler(
+                                stage,
+                                info.binding,
+                                host,
+                                host_sampler,
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if did_bind {
+                        bound += 1;
+                    }
+                }
+            }
+
+            // --- Storage image bindings (C# CommitImageBindings) ---
+            if !img_bindings.is_empty() {
+                let Some(pool) = texture_pool.as_deref_mut() else {
+                    tracing::error!(
+                        target: "gpu",
+                        "Shader stage \"{stage:?}\" uses images, but texture pool was not set."
+                    );
+                    continue;
+                };
+                for (index, info) in img_bindings.iter().enumerate() {
+                    let packed = self.resolve_packed_id(stage_index, info, &read_cbuf_word);
+                    let texture_id = unpack_texture_id(packed);
+
+                    let Some(texture) = pool.get(texture_id, memory_manager, texture_cache) else {
+                        continue;
+                    };
+                    texture.synchronize_memory();
+
+                    let descriptor = pool.get_descriptor(texture_id);
+                    spec_state_matches &=
+                        spec_state.matches_texture(stage_index, index, &descriptor);
+
+                    if info.flags.contains(TextureUsageFlags::IMAGE_STORE) {
+                        texture.signal_modifying(true);
+                    }
+
+                    if let Some(updater) = support_buffer_updater.as_deref_mut() {
+                        if scale_slot + 1 < RENDER_SCALE_MAX_COUNT {
+                            updater.update_render_scale(scale_slot, texture.scale_factor());
+                            scale_slot += 1;
+                            if stage == ShaderStage::Fragment {
+                                fragment_scale_count += 1;
+                            }
+                        }
+                    }
+
+                    let did_bind = texture.with_target_host_texture(info.target, |host| {
+                        if let Some(host) = host {
+                            pipeline.set_image(stage, info.binding, host);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if did_bind {
+                        bound += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(updater) = support_buffer_updater {
+            updater.update_render_scale_fragment_count(scale_slot as i32, fragment_scale_count);
+        }
+
+        BindingsCommit {
+            bound,
+            spec_state_matches,
+            pool_modified,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        STAGE_COUNT, TextureBindingsManager, stage_from_index, unpack_sampler_id, unpack_texture_id,
+    };
+    use crate::engine::test_utils::MockRenderer;
+    use crate::image::FormatInfo;
+    use crate::image::texture_binding_info::TextureBindingInfo;
+    use ryujinx_graphics_gal::{ShaderStage, Target};
+    use ryujinx_graphics_shader::enums::TextureUsageFlags;
+
+    #[test]
+    fn unpacks_combined_handles() {
+        // Texture id in the low 20 bits, sampler id in the next 12.
+        let handle = (0x123 << 20) | 0x456;
+        assert_eq!(unpack_texture_id(handle), 0x456);
+        assert_eq!(unpack_sampler_id(handle), 0x123);
+        assert_eq!(unpack_texture_id(0), 0);
+        assert_eq!(unpack_sampler_id(0), 0);
+    }
+
+    #[test]
+    fn maps_stage_indices() {
+        assert_eq!(stage_from_index(0), ShaderStage::Compute);
+        assert_eq!(stage_from_index(1), ShaderStage::Vertex);
+        assert_eq!(stage_from_index(5), ShaderStage::Fragment);
+    }
+
+    #[test]
+    fn tracks_per_stage_bindings() {
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+        assert_eq!(mgr.binding_count(1), 0);
+
+        let binding = TextureBindingInfo::new(
+            Target::Texture2D,
+            FormatInfo::INVALID,
+            0,
+            3,
+            1,
+            0,
+            (0x2 << 20) | 0x5,
+            TextureUsageFlags::empty(),
+        );
+        mgr.set_texture_bindings(1, vec![binding.clone(), binding]);
+        assert_eq!(mgr.binding_count(1), 2);
+        assert_eq!(mgr.binding_count(5), 0);
+        assert_eq!(mgr.binding_count(STAGE_COUNT + 1), 0);
+
+        mgr.clear();
+        assert_eq!(mgr.binding_count(1), 0);
+    }
+
+    #[test]
+    fn tracks_pool_specification_state() {
+        use crate::engine::types::SamplerIndex;
+
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+        assert_eq!(mgr.texture_pool_gpu_va(), 0);
+        assert_eq!(mgr.sampler_index(), SamplerIndex::Independently);
+        assert_eq!(mgr.texture_buffer_index(), 0);
+
+        mgr.set_texture_pool(0x1_0000, 255);
+        mgr.set_sampler_pool(0x2_0000, 31, SamplerIndex::ViaHeaderIndex);
+        mgr.set_texture_buffer_index(3);
+
+        assert_eq!(mgr.texture_pool_gpu_va(), 0x1_0000);
+        assert_eq!(mgr.texture_pool_maximum_id(), 255);
+        assert_eq!(mgr.sampler_pool_gpu_va(), 0x2_0000);
+        assert_eq!(mgr.sampler_pool_maximum_id(), 31);
+        assert_eq!(mgr.sampler_index(), SamplerIndex::ViaHeaderIndex);
+        assert_eq!(mgr.texture_buffer_index(), 3);
+    }
+
+    /// Everything a `commit_bindings` test needs: a guest memory with a
+    /// GPU-VA mapping at [`CommitFx::VA_BASE`], the channel pool caches, the
+    /// texture cache, and an empty specialization state.
+    struct CommitFx {
+        mm: crate::memory::MemoryManager,
+        phys: std::sync::Arc<crate::memory::PhysicalMemory>,
+        texture_pool_cache: crate::image::texture_pool_cache::TexturePoolCache<MockRenderer>,
+        sampler_pool_cache: crate::image::sampler_pool_cache::SamplerPoolCache<MockRenderer>,
+        texture_cache: crate::image::texture_cache::TextureCache<MockRenderer>,
+        spec_state: crate::shader::ShaderSpecializationState,
+    }
+
+    impl CommitFx {
+        /// GPU VA base of the identity-style mapping (VA = PA + `VA_BASE`).
+        const VA_BASE: u64 = 0x10000;
+        /// Size of the mapped/backed region.
+        const MEM_SIZE: u64 = 0x10000;
+
+        fn new() -> Self {
+            use crate::gpu_context::GpuContext;
+            use crate::graphics_config::GraphicsConfig;
+            use crate::image::sampler_pool_cache::SamplerPoolCache;
+            use crate::image::texture_cache::TextureCache;
+            use crate::image::texture_pool_cache::TexturePoolCache;
+            use crate::memory::physical_memory::tests::make_test_physical_memory;
+            use crate::memory::{MemoryManager, PteKind};
+            use crate::shader::{GpuChannelGraphicsState, ShaderSpecializationState};
+            use ryujinx_common::configuration::DirtyHacks;
+            use std::sync::Arc;
+
+            let ctx = Arc::new(GpuContext::new(
+                MockRenderer,
+                GraphicsConfig::default(),
+                DirtyHacks::default(),
+            ));
+            // Sampler creation reads the host capabilities, which are
+            // populated by the GPU-thread initialization.
+            ctx.set_gpu_thread();
+            let phys = Arc::new(make_test_physical_memory(Self::MEM_SIZE as usize));
+            let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+            mm.map(0, Self::VA_BASE, Self::MEM_SIZE, PteKind::Pitch);
+
+            Self {
+                mm,
+                texture_pool_cache: TexturePoolCache::new(Arc::clone(&ctx)),
+                sampler_pool_cache: SamplerPoolCache::new(Arc::clone(&ctx)),
+                texture_cache: TextureCache::new(Arc::clone(&ctx), Arc::clone(&phys)),
+                spec_state: ShaderSpecializationState::new_graphics(
+                    &GpuChannelGraphicsState::default(),
+                    None,
+                    None,
+                ),
+                phys,
+            }
+        }
+    }
+
+    /// A binding whose handle is word offset 7 in constant-buffer slot 2.
+    fn cbuf_slot_2_binding() -> TextureBindingInfo {
+        TextureBindingInfo::new(
+            Target::Texture2D,
+            FormatInfo::INVALID,
+            0,
+            4,
+            1,
+            2,
+            7,
+            TextureUsageFlags::empty(),
+        )
+    }
+
+    #[test]
+    fn commit_reads_the_handle_from_the_constant_buffer() {
+        use crate::engine::test_utils::MockPipeline;
+        use std::cell::RefCell;
+
+        let mut fx = CommitFx::new();
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+        mgr.set_texture_bindings(1, vec![cbuf_slot_2_binding()]);
+
+        // Tiny pools (maximum id 3) programmed at mapped guest addresses.
+        mgr.set_texture_pool(CommitFx::VA_BASE + 0x1000, 3);
+        mgr.set_sampler_pool(
+            CommitFx::VA_BASE + 0x2000,
+            3,
+            crate::engine::types::SamplerIndex::Independently,
+        );
+
+        // Record which (stage, cbuf_slot, word_offset) the manager reads; return a packed
+        // id (texture 0x9, sampler 0x3) that is out of range of the small pools.
+        let reads = RefCell::new(Vec::new());
+        let read_packed_id = |stage: usize, cbuf_slot: i32, word: i32| {
+            reads.borrow_mut().push((stage, cbuf_slot, word));
+            (0x3 << 20) | 0x9
+        };
+
+        let pipeline = MockPipeline;
+        let commit = mgr.commit_bindings(
+            &pipeline,
+            read_packed_id,
+            &fx.mm,
+            &fx.phys,
+            &mut fx.texture_pool_cache,
+            &mut fx.sampler_pool_cache,
+            &mut fx.texture_cache,
+            &fx.spec_state,
+            None,
+        );
+
+        assert_eq!(commit.bound, 0, "out-of-range pool id binds nothing");
+        assert!(
+            commit.spec_state_matches,
+            "no descriptor checked -> matches"
+        );
+        assert!(
+            !commit.pool_modified,
+            "freshly resolved pools are unmodified"
+        );
+        assert_eq!(
+            reads.into_inner(),
+            vec![(1, 2, 7)],
+            "read the packed id from stage 1, cbuf slot 2, word offset 7",
+        );
+    }
+
+    /// The C# `GetPools` flow: the guest-programmed pool VA is translated and
+    /// resolved through the pool cache once, later commits reuse the cached
+    /// pool, and reprogramming the pool registers resolves a new pool.
+    #[test]
+    fn commit_resolves_pools_from_the_cache_and_reuses_them() {
+        use crate::engine::test_utils::MockPipeline;
+        use crate::engine::types::SamplerIndex;
+        use std::sync::Arc;
+
+        let mut fx = CommitFx::new();
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+        mgr.set_texture_bindings(1, vec![cbuf_slot_2_binding()]);
+        mgr.set_texture_pool(CommitFx::VA_BASE + 0x1000, 3);
+        mgr.set_sampler_pool(CommitFx::VA_BASE + 0x2000, 3, SamplerIndex::Independently);
+
+        let pipeline = MockPipeline;
+        let commit = |mgr: &mut TextureBindingsManager<MockRenderer>, fx: &mut CommitFx| {
+            mgr.commit_bindings(
+                &pipeline,
+                |_, _, _| (0x3 << 20) | 0x9,
+                &fx.mm,
+                &fx.phys,
+                &mut fx.texture_pool_cache,
+                &mut fx.sampler_pool_cache,
+                &mut fx.texture_cache,
+                &fx.spec_state,
+                None,
+            )
+        };
+
+        commit(&mut mgr, &mut fx);
+        assert_eq!(
+            fx.texture_pool_cache.pool_count(),
+            1,
+            "texture pool created"
+        );
+        assert_eq!(
+            fx.sampler_pool_cache.pool_count(),
+            1,
+            "sampler pool created"
+        );
+
+        // Same address again: the cached pools are found, not re-created.
+        commit(&mut mgr, &mut fx);
+        assert_eq!(fx.texture_pool_cache.pool_count(), 1, "texture pool reused");
+        assert_eq!(fx.sampler_pool_cache.pool_count(), 1, "sampler pool reused");
+
+        // The resolved pool sits at the translated physical address.
+        let pool =
+            fx.texture_pool_cache
+                .find_or_create(Arc::clone(&fx.phys), 0x1000, 3, &mut |_| {});
+        assert_eq!(pool.address(), 0x1000, "pool keyed by translated address");
+        assert_eq!(
+            fx.texture_pool_cache.pool_count(),
+            1,
+            "lookup did not create"
+        );
+
+        // Reprogramming the texture pool registers resolves the new pool on
+        // the next commit (the C# `SetTexturePool` nulls the cached pool).
+        mgr.set_texture_pool(CommitFx::VA_BASE + 0x3000, 3);
+        commit(&mut mgr, &mut fx);
+        assert_eq!(
+            fx.texture_pool_cache.pool_count(),
+            2,
+            "new texture pool address resolved into the cache",
+        );
+        assert_eq!(
+            fx.sampler_pool_cache.pool_count(),
+            1,
+            "untouched sampler pool state keeps its single pool",
+        );
+    }
+
+    /// An unmapped pool GPU VA stays unresolved, so binds skip gracefully
+    /// (the C# `GetPools` `PteUnmapped` path + the null-pool check in
+    /// `CommitTextureBindings`).
+    #[test]
+    fn commit_skips_gracefully_when_pool_va_is_unmapped() {
+        use crate::engine::test_utils::MockPipeline;
+        use crate::engine::types::SamplerIndex;
+        use std::cell::RefCell;
+
+        let mut fx = CommitFx::new();
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+        mgr.set_texture_bindings(1, vec![cbuf_slot_2_binding()]);
+
+        // Pool VAs outside the mapped region translate to `PTE_UNMAPPED`.
+        mgr.set_texture_pool(CommitFx::VA_BASE + CommitFx::MEM_SIZE + 0x1000, 3);
+        mgr.set_sampler_pool(
+            CommitFx::VA_BASE + CommitFx::MEM_SIZE + 0x2000,
+            3,
+            SamplerIndex::Independently,
+        );
+
+        let reads = RefCell::new(Vec::new());
+        let pipeline = MockPipeline;
+        let commit = mgr.commit_bindings(
+            &pipeline,
+            |stage, cbuf_slot, word| {
+                reads.borrow_mut().push((stage, cbuf_slot, word));
+                0
+            },
+            &fx.mm,
+            &fx.phys,
+            &mut fx.texture_pool_cache,
+            &mut fx.sampler_pool_cache,
+            &mut fx.texture_cache,
+            &fx.spec_state,
+            None,
+        );
+
+        assert_eq!(commit.bound, 0, "no pool -> nothing bound");
+        assert!(
+            commit.spec_state_matches,
+            "skipped stage counts as matching"
+        );
+        assert_eq!(fx.texture_pool_cache.pool_count(), 0, "no pool created");
+        assert_eq!(fx.sampler_pool_cache.pool_count(), 0, "no pool created");
+        assert!(
+            reads.into_inner().is_empty(),
+            "the stage is skipped before any handle is read (C# null-pool early out)",
+        );
+    }
+
+    /// `get_texture_and_sampler` resolves through the pool caches and yields
+    /// `None` for unresolved pools or out-of-range ids (where C# would throw
+    /// on a null texture pool).
+    #[test]
+    fn get_texture_and_sampler_resolves_through_the_caches() {
+        use crate::engine::types::SamplerIndex;
+
+        let mut fx = CommitFx::new();
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+
+        // Unmapped pools: nothing resolves, nothing is created.
+        let (texture, sampler) = mgr.get_texture_and_sampler(
+            0,
+            0,
+            &fx.mm,
+            &fx.phys,
+            &mut fx.texture_pool_cache,
+            &mut fx.sampler_pool_cache,
+            &mut fx.texture_cache,
+        );
+        assert!(texture.is_none());
+        assert!(sampler.is_none());
+        assert_eq!(fx.texture_pool_cache.pool_count(), 0);
+
+        // Mapped pools: the sampler resolves from the cached pool (id 1 is in
+        // range); the texture id is out of range and stays `None`.
+        mgr.set_texture_pool(CommitFx::VA_BASE + 0x1000, 3);
+        mgr.set_sampler_pool(CommitFx::VA_BASE + 0x2000, 3, SamplerIndex::Independently);
+
+        // Give sampler descriptor 1 valid filter fields (a zeroed guest
+        // descriptor has an invalid filter bit pattern): word1 = mag Nearest
+        // (1) | min Nearest (1 << 4) | mip None (1 << 6).
+        let word1: u32 = 1 | (1 << 4) | (1 << 6);
+        fx.mm
+            .write(CommitFx::VA_BASE + 0x2000 + 0x20 + 4, &word1.to_le_bytes());
+
+        let (texture, sampler) = mgr.get_texture_and_sampler(
+            0x9,
+            1,
+            &fx.mm,
+            &fx.phys,
+            &mut fx.texture_pool_cache,
+            &mut fx.sampler_pool_cache,
+            &mut fx.texture_cache,
+        );
+        assert!(texture.is_none(), "out-of-range texture id");
+        assert!(sampler.is_some(), "in-range sampler id resolves");
+        assert_eq!(fx.texture_pool_cache.pool_count(), 1);
+        assert_eq!(fx.sampler_pool_cache.pool_count(), 1);
+    }
+}

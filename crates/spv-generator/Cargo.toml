@@ -1,0 +1,16 @@
+[package]
+name = "spv-generator"
+description = "SPIR-V binary module builder and instruction encoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ryujinx-common = { workspace = true }
+rspirv = { workspace = true }
+spirv = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -1,0 +1,1157 @@
+//! Production `ProcessorContext`: the engine-ownership half of the GPFIFO
+//! processor.
+//!
+//! Corresponds to the ownership/dispatch half of C#
+//! `Ryujinx.Graphics.Gpu.Engine.GPFifo.GPFifoProcessor` (its constructor and
+//! `Send`/`Write` engine routing, `GPFifoProcessor.cs:56-79, 217-276`). The
+//! Rust port split the C# class in two: the DMA state machine and pushbuffer
+//! decode live in [`GPFifoProcessor`](crate::engine::gpfifo::gpfifo_processor::GPFifoProcessor)
+//! (owned by `GpuChannel`), while everything that class *owns* in C# -- the
+//! five engine subchannel classes and the channel resources they operate on --
+//! lives here, reached through the `ProcessorContext` trait.
+//!
+//! Ownership map (C# member -> Rust field):
+//!
+//! * `_3dClass`      -> `ThreeDClass` (subchannel 0, also macro target)
+//! * `_computeClass` -> `ComputeClass` (subchannel 1)
+//! * `_i2mClass`     -> `InlineToMemoryClass` (subchannel 2)
+//! * `_2dClass`      -> `TwodClass` (subchannel 3, also macro target)
+//! * `_dmaClass`     -> `DmaClass` (subchannel 4)
+//! * `_fifoClass`    -> stays inside the channel's `GPFifoProcessor` (the
+//!   trait hands it back to `ProcessorContext::execute_macro` and
+//!   `ProcessorContext::write_subchannel` by reference)
+//! * `_channel.BufferManager` / `_channel.TextureManager` and the caches C#
+//!   reaches through `PhysicalMemory` -> owned here (`BufferManager`,
+//!   `TextureManager`, `BufferCache`, `TextureCache`,
+//!   `ShaderCache` -- C# reaches it through `PhysicalMemory.ShaderCache` --
+//!   and `SupportBufferUpdater` -- C# `_context.SupportBufferUpdater`),
+//!   because the ported `GpuChannel` predates them.
+//! * The `TexturePoolCache`/`SamplerPoolCache` threaded into
+//!   `StateUpdaterDeps` are owned here too (C# `TextureManager` owns them;
+//!   the Rust `TextureManager` takes its dependencies as arguments, so the
+//!   channel context holds them alongside the other channel resources). The
+//!   binding commit resolves the guest-programmed pool-state registers into
+//!   pools through these caches at bind time, exactly like C#
+//!   `TextureBindingsManager.GetPools`.
+//!
+//! Lock order: `threed` is always the outermost lock; the deps mutexes are
+//! then taken in one fixed order (see `ChannelProcessorContext::lock_deps`):
+//! `buffer_manager` -> `buffer_cache` -> `texture_manager` -> `texture_cache`
+//! -> `texture_pool_cache` -> `sampler_pool_cache` -> `shader_cache` ->
+//! `support_buffer_updater`. No code may lock `threed` while holding any deps
+//! guard.
+//!
+//! The type also implements the device-side
+//! [`FifoProcessor`](crate::engine::gpfifo::gpfifo_device::FifoProcessor)
+//! trait, so an `Arc<ChannelProcessorContext<R>>` is what a GPU executor hands
+//! to [`GPFifoDevice::push_entries`](crate::engine::gpfifo::gpfifo_device::GPFifoDevice::push_entries)
+//! (C# passes the `GPFifoProcessor` itself, which is one and the same object
+//! there).
+//!
+//! Threading: all trait methods take `&self`; each engine sits behind a
+//! [`parking_lot::Mutex`], matching the existing `GpuChannel` pattern of
+//! `RwLock<GPFifoProcessor>`. The GPU thread is the only caller during
+//! dispatch, so the locks are uncontended; they exist to satisfy the
+//! `Send + Sync` bound of `FifoProcessor`.
+//!
+//! Caller contract: `GpuContext::set_gpu_thread` must have been called on
+//! the dispatching thread before the first
+//! [`GPFifoDevice::dispatch_calls`](crate::engine::gpfifo::gpfifo_device::GPFifoDevice::dispatch_calls)
+//! (it populates the host `Capabilities` exactly like C# `GpuContext`
+//! setting `Capabilities` during GPU-thread initialization).
+
+use std::sync::Arc;
+
+use parking_lot::{Mutex, MutexGuard};
+use ryujinx_graphics_device::IDeviceState;
+use ryujinx_graphics_gal::traits::Pipeline;
+use ryujinx_graphics_gal::types::{BufferHandle, BufferRange, Capabilities};
+use ryujinx_graphics_gal::{BufferAccess, Renderer};
+
+use crate::engine::compute::{ComputeClass, ComputeClassAction};
+use crate::engine::dma::dma_class::DmaClass;
+use crate::engine::gpfifo::gpfifo_class::GPFifoClass;
+use crate::engine::gpfifo::gpfifo_device::FifoProcessor;
+use crate::engine::gpfifo::gpfifo_processor::ProcessorContext;
+use crate::engine::inline_to_memory::inline_to_memory_class::InlineToMemoryClass;
+use crate::engine::threed::ThreeDClass;
+use crate::engine::threed::state_updater::StateUpdaterDeps;
+use crate::engine::twod::TwodClass;
+use crate::gpu_channel::GpuChannel;
+use crate::gpu_context::GpuContext;
+use crate::image::sampler_pool_cache::SamplerPoolCache;
+use crate::image::texture_cache::TextureCache;
+use crate::image::texture_manager::TextureManager;
+use crate::image::texture_pool_cache::TexturePoolCache;
+use crate::memory::buffer::{BufferContextOps, BufferRendererOps};
+use crate::memory::support_buffer_updater::SupportBufferUpdater;
+use crate::memory::{BufferCache, BufferManager, BufferMigration, MemoryManager, PhysicalMemory};
+use crate::shader::ShaderCache;
+use crate::synchronization::{HostSyncFlags, SyncActionHandler, SynchronizationManager};
+
+// ---------------------------------------------------------------------------
+// Buffer-cache adapters over GpuContext
+// ---------------------------------------------------------------------------
+
+/// [`BufferRendererOps`] over the context's renderer: the host-buffer
+/// operations C# `Buffer` performs through `_context.Renderer` /
+/// `_context.Renderer.Pipeline`.
+struct RendererBufferOps<R: Renderer + 'static>(Arc<GpuContext<R>>);
+
+impl<R: Renderer + 'static> BufferRendererOps for RendererBufferOps<R> {
+    fn create_buffer(&self, size: i32, access: BufferAccess) -> BufferHandle {
+        self.0.renderer().create_buffer(size, access)
+    }
+    fn create_buffer_sparse(&self, storages: &[BufferRange]) -> BufferHandle {
+        self.0.renderer().create_buffer_sparse(storages)
+    }
+    fn delete_buffer(&self, buffer: BufferHandle) {
+        self.0.renderer().delete_buffer(buffer);
+    }
+    fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+        self.0.renderer().set_buffer_data(buffer, offset, data);
+    }
+    fn get_buffer_data(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
+        self.0.renderer().get_buffer_data(buffer, offset, size)
+    }
+    fn copy_buffer(
+        &self,
+        src: BufferHandle,
+        dst: BufferHandle,
+        src_offset: i32,
+        dst_offset: i32,
+        size: i32,
+    ) {
+        self.0
+            .renderer()
+            .pipeline()
+            .copy_buffer(src, dst, src_offset, dst_offset, size);
+    }
+    fn clear_buffer(&self, buffer: BufferHandle, offset: i32, size: i32, value: u32) {
+        self.0
+            .renderer()
+            .pipeline()
+            .clear_buffer(buffer, offset, size, value);
+    }
+    fn wait_sync(&self, sync_number: u64) {
+        self.0.renderer().wait_sync(sync_number);
+    }
+    fn create_sync(&self, id: u64, strict: bool) {
+        self.0.renderer().create_sync(id, strict);
+    }
+    fn background_context_action(&self, action: Box<dyn FnOnce() + Send>) {
+        // C# `IRenderer.BackgroundContextAction(action)` defaults
+        // `alwaysBackground` to false.
+        self.0.renderer().background_context_action(action, false);
+    }
+}
+
+/// [`BufferContextOps`] over the context: the sync/sequence bookkeeping C#
+/// `Buffer` performs through `_context`.
+struct ContextBufferOps<R: Renderer + 'static>(Arc<GpuContext<R>>);
+
+impl<R: Renderer + 'static> BufferContextOps for ContextBufferOps<R> {
+    fn sync_number(&self) -> u64 {
+        self.0.sync_number()
+    }
+    fn sequence_number(&self) -> i32 {
+        self.0.sequence_number()
+    }
+    fn register_sync_action(&self, action: Box<dyn SyncActionHandler + Send>) {
+        // C# `GpuContext.RegisterSyncAction(action)` defaults `syncpointOnly`
+        // to false.
+        self.0.register_sync_action(action, false);
+    }
+    fn register_buffer_migration(&self, migration: Arc<BufferMigration>) {
+        self.0.register_buffer_migration(migration);
+    }
+    fn system_memory_type(&self) -> ryujinx_graphics_gal::SystemMemoryType {
+        self.0.capabilities().memory_type
+    }
+    fn supports_sparse_buffer(&self) -> bool {
+        self.0.capabilities().supports_sparse_buffer
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Macro write targets
+// ---------------------------------------------------------------------------
+
+/// [`IDeviceState`] view of the 3D engine for MME macro execution
+/// (C# passes `_3dClass` as the `IDeviceState` to `GPFifoClass.CallMme`).
+///
+/// Each macro-issued register write locks the 3D engine and the channel deps
+/// in the documented order and runs the full production write path. The
+/// GPFIFO class itself is *not* reachable here -- `GPFifoClass::call_mme`
+/// holds the exclusive borrow while the macro runs -- so draws issued from
+/// inside a macro pass `fifo_class: None` to `ThreeDClass::write`: a pending
+/// `WaitForIdle` sync is then created by the next non-macro `UpdateState`
+/// (C# creates it inside the macro's draw; the sync itself is never lost).
+struct ThreedMacroTarget<'a, R: Renderer + 'static> {
+    ctx: &'a ChannelProcessorContext<R>,
+}
+
+impl<R: Renderer + 'static> IDeviceState for ThreedMacroTarget<'_, R>
+where
+    R::Program: 'static,
+{
+    fn read(&self, offset: i32) -> i32 {
+        self.ctx.threed.lock().read(offset)
+    }
+    fn write(&mut self, offset: i32, data: i32) {
+        let mut threed = self.ctx.threed.lock();
+        let mut guards = self.ctx.lock_deps();
+        let mut deps = guards.deps();
+        threed.write(offset, data, None, &mut deps);
+    }
+}
+
+/// [`IDeviceState`] view of the 2D engine for MME macro execution
+/// (C# passes `_2dClass` as the `IDeviceState` to `GPFifoClass.CallMme`).
+struct TwodMacroTarget<'a, R: Renderer + 'static> {
+    twod: &'a Mutex<TwodClass<R>>,
+    texture_cache: &'a Mutex<TextureCache<R>>,
+    memory: &'a MemoryManager,
+}
+
+impl<R: Renderer + 'static> IDeviceState for TwodMacroTarget<'_, R> {
+    fn read(&self, offset: i32) -> i32 {
+        self.twod.lock().read(offset)
+    }
+    fn write(&mut self, offset: i32, data: i32) {
+        self.twod
+            .lock()
+            .write(offset, data, self.memory, &mut self.texture_cache.lock());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ChannelProcessorContext
+// ---------------------------------------------------------------------------
+
+/// Production [`ProcessorContext`] + [`FifoProcessor`]: owns the engine
+/// subchannel classes and channel host resources for one GPU channel (see the
+/// module documentation for the C# mapping).
+pub struct ChannelProcessorContext<R: Renderer + 'static> {
+    /// Shared GPU context (C# `GPFifoProcessor`'s `context` argument).
+    context: Arc<GpuContext<R>>,
+    /// The channel whose `GPFifoProcessor` decodes pushbuffers for us
+    /// (C# `_channel`).
+    channel: Arc<GpuChannel>,
+    /// The channel's bound address space (C# `_channel.MemoryManager`).
+    memory_manager: Arc<MemoryManager>,
+    /// The physical memory the address space translates into (C#
+    /// `_channel.MemoryManager.Physical`); pool creation inside the pool
+    /// caches keeps an owning reference.
+    physical_memory: Arc<PhysicalMemory>,
+    /// 3D engine, subchannel 0 (C# `_3dClass`).
+    threed: Mutex<ThreeDClass<R>>,
+    /// Compute engine, subchannel 1 (C# `_computeClass`).
+    compute: Mutex<ComputeClass<R>>,
+    /// Inline-to-memory engine, subchannel 2 (C# `_i2mClass`).
+    i2m: Mutex<InlineToMemoryClass<R>>,
+    /// 2D engine, subchannel 3 (C# `_2dClass`).
+    twod: Mutex<TwodClass<R>>,
+    /// DMA copy engine, subchannel 4 (C# `_dmaClass`).
+    dma: Mutex<DmaClass<R>>,
+    /// Shared per-process buffer cache (C# `PhysicalMemory.BufferCache`).
+    buffer_cache: Arc<Mutex<BufferCache>>,
+    /// Buffer binding manager (C# `_channel.BufferManager`).
+    buffer_manager: Mutex<BufferManager>,
+    /// Texture binding manager (C# `_channel.TextureManager`).
+    texture_manager: Mutex<TextureManager<R>>,
+    /// Shared per-process texture cache (C# `PhysicalMemory.TextureCache`).
+    texture_cache: Arc<Mutex<TextureCache<R>>>,
+    /// Texture pool cache binding commits resolve guest-programmed texture
+    /// pools from (C# `TextureManager._texturePoolCache`; see the module
+    /// docs).
+    texture_pool_cache: Mutex<TexturePoolCache<R>>,
+    /// Sampler pool cache (C# `TextureManager._samplerPoolCache`; same note
+    /// as [`Self::texture_pool_cache`]).
+    sampler_pool_cache: Mutex<SamplerPoolCache<R>>,
+    /// Shared per-process shader cache (C# `PhysicalMemory.ShaderCache`).
+    shader_cache: Arc<Mutex<ShaderCache<R>>>,
+}
+
+/// Every channel resource of [`StateUpdaterDeps`], locked in the documented
+/// order and held together so a [`StateUpdaterDeps`] view can be built from
+/// the guards (the deps struct wants plain `&mut` borrows).
+struct ChannelDepsGuards<'a, R: Renderer + 'static> {
+    context: &'a Arc<GpuContext<R>>,
+    memory_manager: &'a Arc<MemoryManager>,
+    physical_memory: &'a Arc<PhysicalMemory>,
+    buffer_manager: MutexGuard<'a, BufferManager>,
+    buffer_cache: MutexGuard<'a, BufferCache>,
+    texture_manager: MutexGuard<'a, TextureManager<R>>,
+    texture_cache: MutexGuard<'a, TextureCache<R>>,
+    texture_pool_cache: MutexGuard<'a, TexturePoolCache<R>>,
+    sampler_pool_cache: MutexGuard<'a, SamplerPoolCache<R>>,
+    shader_cache: MutexGuard<'a, ShaderCache<R>>,
+    support_buffer_updater: MutexGuard<'a, SupportBufferUpdater>,
+}
+
+impl<R: Renderer + 'static> ChannelDepsGuards<'_, R> {
+    /// Views the held guards as the state updater's dependency bundle.
+    fn deps(&mut self) -> StateUpdaterDeps<'_, R> {
+        StateUpdaterDeps {
+            context: self.context,
+            memory_manager: self.memory_manager,
+            physical_memory: self.physical_memory,
+            buffer_manager: &mut self.buffer_manager,
+            buffer_cache: &mut self.buffer_cache,
+            texture_manager: &mut self.texture_manager,
+            texture_cache: &mut self.texture_cache,
+            texture_pool_cache: &mut self.texture_pool_cache,
+            sampler_pool_cache: &mut self.sampler_pool_cache,
+            shader_cache: &mut self.shader_cache,
+            support_buffer_updater: &mut self.support_buffer_updater,
+        }
+    }
+}
+
+impl<R: Renderer + 'static> ChannelProcessorContext<R>
+where
+    R::Program: 'static,
+{
+    /// Creates the production processor context for `channel`, binding
+    /// `memory_manager` as the channel's address space.
+    ///
+    /// Mirrors the C# `GPFifoProcessor(GpuContext, GpuChannel)` constructor
+    /// (engine construction order included), plus the
+    /// `GpuChannel.BindMemory` step: callers create the channel, create the
+    /// address-space `MemoryManager` (see
+    /// [`GpuContext::create_memory_manager`]), and hand both here.
+    /// `physical_memory` is the same process memory the manager translates
+    /// into (see [`GpuContext::physical_memory`]); the channel caches are
+    /// built over it. The [`ShaderCache`] shares the context's one renderer
+    /// instance via [`GpuContext::renderer_arc`] (C# shares the single
+    /// `IRenderer` reference; a second live backend would be a second device).
+    #[must_use]
+    pub fn new(
+        context: Arc<GpuContext<R>>,
+        channel: Arc<GpuChannel>,
+        memory_manager: Arc<MemoryManager>,
+        physical_memory: Arc<PhysicalMemory>,
+    ) -> Arc<Self> {
+        channel.bind_memory(Arc::clone(&memory_manager));
+
+        let threed = ThreeDClass::new(Arc::clone(&context), Arc::clone(&channel));
+        let compute = ComputeClass::new(Arc::clone(&context), Arc::clone(&channel));
+        let i2m = InlineToMemoryClass::new_standalone(Arc::clone(&context), Arc::clone(&channel));
+        let twod = TwodClass::new(Arc::clone(&context));
+        let dma = DmaClass::new(Arc::clone(&context), Arc::clone(&channel));
+
+        let caches = context.get_or_create_process_caches(&physical_memory, || {
+            let buffer_cache = BufferCache::new(
+                Arc::new(RendererBufferOps(Arc::clone(&context))),
+                Arc::clone(&physical_memory),
+                Arc::new(ContextBufferOps(Arc::clone(&context))),
+            );
+            let texture_cache = context.get_or_create_texture_cache(&physical_memory);
+            let mut shader_cache = ShaderCache::new(Arc::clone(&context), context.renderer_arc());
+            shader_cache.initialize(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            crate::gpu_context::ProcessGpuCaches {
+                buffer_cache: Arc::new(Mutex::new(buffer_cache)),
+                texture_cache,
+                shader_cache: Arc::new(Mutex::new(shader_cache)),
+            }
+        });
+        // The channel pool caches: binding commits resolve the guest
+        // pool-state registers into pools through these (C# `TextureManager`
+        // constructs its `TexturePoolCache`/`SamplerPoolCache` the same way).
+        let texture_pool_cache = TexturePoolCache::new(Arc::clone(&context));
+        let sampler_pool_cache = SamplerPoolCache::new(Arc::clone(&context));
+
+        Arc::new(Self {
+            context,
+            channel,
+            memory_manager,
+            physical_memory,
+            threed: Mutex::new(threed),
+            compute: Mutex::new(compute),
+            i2m: Mutex::new(i2m),
+            twod: Mutex::new(twod),
+            dma: Mutex::new(dma),
+            buffer_cache: Arc::clone(&caches.buffer_cache),
+            buffer_manager: Mutex::new(BufferManager::new()),
+            texture_manager: Mutex::new(TextureManager::new()),
+            texture_cache: Arc::clone(&caches.texture_cache),
+            texture_pool_cache: Mutex::new(texture_pool_cache),
+            sampler_pool_cache: Mutex::new(sampler_pool_cache),
+            shader_cache: Arc::clone(&caches.shader_cache),
+        })
+    }
+
+    /// The channel this context processes commands for.
+    #[must_use]
+    pub fn channel(&self) -> &Arc<GpuChannel> {
+        &self.channel
+    }
+
+    /// The shared GPU context.
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext<R>> {
+        &self.context
+    }
+
+    /// Populates Maxwell 3D and 2D hardware reset defaults on this channel,
+    /// mirroring C# `ChannelInitialization.InitializeState(Channel)` called
+    /// when `nvhost-gpu` opens a channel.
+    pub fn initialize_state(&self) {
+        let mut threed = self.threed.lock();
+        let mut twod = self.twod.lock();
+        crate::engine::channel_initialization::initialize_state(&mut threed, &mut twod);
+    }
+
+    /// Locks every [`StateUpdaterDeps`] resource in the documented order
+    /// (`buffer_manager` -> `buffer_cache` -> `texture_manager` ->
+    /// `texture_cache` -> `texture_pool_cache` -> `sampler_pool_cache` ->
+    /// `shader_cache` -> `support_buffer_updater`). Callers that also need
+    /// the 3D engine must lock `threed` *before* calling this (see the module
+    /// docs).
+    fn lock_deps(&self) -> ChannelDepsGuards<'_, R> {
+        ChannelDepsGuards {
+            context: &self.context,
+            memory_manager: &self.memory_manager,
+            physical_memory: &self.physical_memory,
+            buffer_manager: self.buffer_manager.lock(),
+            buffer_cache: self.buffer_cache.lock(),
+            texture_manager: self.texture_manager.lock(),
+            texture_cache: self.texture_cache.lock(),
+            texture_pool_cache: self.texture_pool_cache.lock(),
+            sampler_pool_cache: self.sampler_pool_cache.lock(),
+            shader_cache: self.shader_cache.lock(),
+            support_buffer_updater: self.context.support_buffer_updater().lock(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProcessorContext
+// ---------------------------------------------------------------------------
+
+impl<R: Renderer + 'static> ProcessorContext for ChannelProcessorContext<R>
+where
+    R::Program: 'static,
+{
+    fn memory_manager(&self) -> &MemoryManager {
+        &self.memory_manager
+    }
+
+    fn get_timestamp(&self) -> u64 {
+        self.context.get_timestamp()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.context.capabilities()
+    }
+
+    fn enable_macro_hle(&self) -> bool {
+        self.context.config().enable_macro_hle
+    }
+
+    fn synchronization(&self) -> &SynchronizationManager {
+        self.context.synchronization()
+    }
+
+    fn create_host_sync_if_needed(&self, flags: HostSyncFlags) {
+        self.context.create_host_sync_if_needed(flags);
+    }
+
+    fn advance_sequence(&self) {
+        self.context.advance_sequence();
+    }
+
+    fn pipeline_barrier(&self) {
+        // C# `GPFifoClass.WaitForIdle`: `_context.Renderer.Pipeline.Barrier()`.
+        self.context.renderer().pipeline().barrier();
+    }
+
+    fn pipeline_command_buffer_barrier(&self) {
+        // C# `GPFifoClass.SetReference`:
+        // `_context.Renderer.Pipeline.CommandBufferBarrier()`.
+        self.context.renderer().pipeline().command_buffer_barrier();
+    }
+
+    fn refresh_modified_textures(&self) {
+        // C# `Syncpointb(Incr)`: `_channel.TextureManager.RefreshModifiedTextures()`.
+        self.texture_manager.lock().refresh_modified_textures();
+    }
+
+    fn set_flush_skips(&self, count: i32) {
+        self.channel.device().set_flush_skips(count);
+    }
+
+    fn write_subchannel(
+        &self,
+        subchannel: i32,
+        byte_offset: i32,
+        argument: i32,
+        fifo_class: &mut GPFifoClass,
+    ) {
+        // Env-gated bring-up trace of every engine method (off = zero cost).
+        if std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some() {
+            eprintln!("[gpu-method] sub={subchannel} offset={byte_offset:#x} arg={argument:#x}");
+        }
+        // C# `GPFifoProcessor.Send` subchannel switch (hardcoded NVN binding;
+        // `SetObject` bind-channel writes are stored-and-ignored, and
+        // subchannels 5-7 are dropped exactly like the C# switch without a
+        // default arm).
+        match subchannel {
+            0 => {
+                // Lock order: threed first, then the deps mutexes.
+                let mut threed = self.threed.lock();
+                let mut guards = self.lock_deps();
+                let mut deps = guards.deps();
+                threed.write(byte_offset, argument, Some(fifo_class), &mut deps);
+            }
+            1 => {
+                let action = {
+                    let mut compute = self.compute.lock();
+                    let mut bc = self.buffer_cache.lock();
+                    let mut tc = self.texture_cache.lock();
+                    compute.write_with_caches(byte_offset, argument, &mut bc, &mut tc)
+                };
+                if action == ComputeClassAction::SendSignalingPcasB {
+                    // C# `ComputeClass.SendSignalingPcasB`: flush pending 3D
+                    // draws & UBOs, execute full compute dispatch, then force
+                    // 3D shader rebind before the next draw.
+                    self.perform_deferred_draws();
+                    self.flush_ubo_dirty();
+                    {
+                        let mut compute = self.compute.lock();
+                        let mut guards = self.lock_deps();
+                        let mut deps = guards.deps();
+                        compute.dispatch_compute(&mut deps);
+                    }
+                    self.threed.lock().force_shader_update();
+                }
+            }
+            2 => {
+                let mut i2m = self.i2m.lock();
+                let mut bc = self.buffer_cache.lock();
+                let mut tc = self.texture_cache.lock();
+                i2m.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
+            }
+            3 => self.twod.lock().write(
+                byte_offset,
+                argument,
+                &self.memory_manager,
+                &mut self.texture_cache.lock(),
+            ),
+            4 => {
+                if byte_offset == crate::engine::dma::dma_class::LAUNCH_DMA_OFFSET {
+                    // C# `DmaClass.DmaCopy`: refresh modified textures and flush
+                    // dirty UBOs/pending draws before performing DMA transfers.
+                    self.perform_deferred_draws();
+                    self.refresh_modified_textures();
+                    self.flush_ubo_dirty();
+                }
+                let mut dma = self.dma.lock();
+                let mut bc = self.buffer_cache.lock();
+                let mut tc = self.texture_cache.lock();
+                dma.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
+            }
+            _ => {}
+        }
+    }
+
+    fn load_inline_data(&self, subchannel: i32, data: &[i32]) {
+        // C# `GPFifoProcessor.TryFastI2mBufferUpdate` routing (subchannel
+        // 0 -> 3D, 1 -> compute, 2 -> inline-to-memory).
+        match subchannel {
+            0 => {
+                let mut threed = self.threed.lock();
+                let mut bc = self.buffer_cache.lock();
+                let mut tc = self.texture_cache.lock();
+                threed.load_inline_data_with_caches(data, &mut bc, &mut tc);
+            }
+            1 => {
+                let mut compute = self.compute.lock();
+                let mut bc = self.buffer_cache.lock();
+                let mut tc = self.texture_cache.lock();
+                compute.load_inline_data_with_caches(data, &mut bc, &mut tc);
+            }
+            _ => {
+                let mut i2m = self.i2m.lock();
+                let mut bc = self.buffer_cache.lock();
+                let mut tc = self.texture_cache.lock();
+                i2m.load_inline_data_with_caches(data, &mut bc, &mut tc);
+            }
+        }
+    }
+
+    fn constant_buffer_update(&self, data: &[i32]) {
+        // C# `ThreedClass.ConstantBufferUpdate(ReadOnlySpan<int>)`.
+        self.threed.lock().constant_buffer_update_bulk(
+            data,
+            &self.memory_manager,
+            &mut self.buffer_cache.lock(),
+        );
+    }
+
+    fn flush_ubo_dirty(&self) {
+        // C# `ThreedClass.FlushUboDirty()`.
+        self.threed
+            .lock()
+            .flush_ubo_dirty(&self.memory_manager, &mut self.buffer_cache.lock());
+    }
+
+    fn perform_deferred_draws(&self) {
+        // C# `ThreedClass.PerformDeferredDraws()`: drains the deferred
+        // instanced-draw queue. Lock order: threed first, then the deps.
+        let mut threed = self.threed.lock();
+        let mut guards = self.lock_deps();
+        let mut deps = guards.deps();
+        threed.perform_deferred_draws(&mut deps);
+    }
+
+    fn set_shadow_ram_control(&self, control: i32) {
+        // C# `GPFifoProcessor.SetShadowRamControl` -> `_3dClass`.
+        self.threed.lock().set_shadow_ram_control(control);
+    }
+
+    fn force_all_dirty(&self) {
+        // C# `GPFifoProcessor.ForceAllDirty`: `_3dClass.ForceStateDirty()` +
+        // `_channel.BufferManager.Rebind()` + `_channel.TextureManager.Rebind()`.
+        self.threed.lock().force_state_dirty();
+        self.buffer_manager.lock().rebind();
+        self.texture_manager.lock().rebind();
+    }
+
+    fn execute_macro(&self, subchannel: i32, macro_index: usize, fifo_class: &mut GPFifoClass) {
+        // Env-gated bring-up trace (off = zero cost): a macro that never
+        // returns shows as this line with no following `[gpu-method]` output.
+        if std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some() {
+            let snapshot = fifo_class.macro_snapshot(macro_index, 8);
+            eprintln!("[gpu-macro] sub={subchannel} index={macro_index:#x} snapshot={snapshot:x?}");
+        }
+        // C# `GPFifoProcessor.Send` macro path: only subchannel 0 (3D) and
+        // subchannel 3 (2D) are valid macro targets; anything else is
+        // ignored.
+        match subchannel {
+            0 => {
+                if let Some((hle_fn, arg0, fifo)) = fifo_class.take_pending_hle(macro_index) {
+                    let mut threed = self.threed.lock();
+                    let mut guards = self.lock_deps();
+                    let mut deps = guards.deps();
+                    crate::engine::mme::macro_hle::execute(
+                        hle_fn,
+                        arg0,
+                        fifo,
+                        &mut threed,
+                        &mut deps,
+                    );
+                } else {
+                    let mut target = ThreedMacroTarget { ctx: self };
+                    fifo_class.call_mme(macro_index, &mut target);
+                }
+            }
+            3 => {
+                let mut target = TwodMacroTarget {
+                    twod: &self.twod,
+                    texture_cache: &self.texture_cache,
+                    memory: &self.memory_manager,
+                };
+                fifo_class.call_mme(macro_index, &mut target);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FifoProcessor
+// ---------------------------------------------------------------------------
+
+impl<R: Renderer + 'static> FifoProcessor for ChannelProcessorContext<R>
+where
+    R::Program: 'static,
+{
+    fn memory_manager(&self) -> &MemoryManager {
+        &self.memory_manager
+    }
+
+    fn force_all_dirty(&self) {
+        // C# `GPFifoDevice.DispatchCalls` channel switch:
+        // `entry.Processor.ForceAllDirty()`.
+        self.channel.force_all_dirty(self);
+    }
+
+    fn process(&self, base_gpu_va: u64, command_buffer: &[i32]) {
+        // C# `GPFifoDevice.DispatchCalls`:
+        // `entry.Processor.Process(entry.EntryAddress, words)`.
+        self.channel
+            .process_command_buffer(base_gpu_va, command_buffer, self);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::dma::dma_class_state::DmaClassState;
+    use crate::engine::gpfifo::SecOp;
+    use crate::engine::gpfifo::gpfifo_device::GPFifoDevice;
+    use crate::engine::threed::threed_class_state::ThreedClassState;
+    use crate::engine::types::GpuVa;
+    use crate::graphics_config::GraphicsConfig;
+    use crate::memory::physical_memory::tests::make_test_physical_memory;
+    use crate::memory::{PhysicalMemory, PteKind};
+    use crate::null_renderer::NullRenderer;
+    use ryujinx_common::configuration::DirtyHacks;
+
+    // -- Pushbuffer word builders (`CompressedMethod` encoding) --
+
+    /// Builds a compressed-method header word:
+    /// `(sec_op << 29) | (count << 16) | (subchannel << 13) | method`.
+    fn method_header(sec_op: SecOp, subchannel: i32, method: i32, count: i32) -> i32 {
+        (((sec_op as u32) << 29)
+            | ((count as u32 & 0x1FFF) << 16)
+            | ((subchannel as u32 & 0x7) << 13)
+            | (method as u32 & 0xFFF)) as i32
+    }
+
+    fn inc_method(subchannel: i32, method: i32, count: i32) -> i32 {
+        method_header(SecOp::IncMethod, subchannel, method, count)
+    }
+
+    fn non_inc_method(subchannel: i32, method: i32, count: i32) -> i32 {
+        method_header(SecOp::NonIncMethod, subchannel, method, count)
+    }
+
+    /// Converts a state-struct byte offset to a FIFO method (word) offset.
+    fn method_of(byte_offset: usize) -> i32 {
+        i32::try_from(byte_offset / 4).expect("method offset fits i32")
+    }
+
+    /// Encodes a `GpEntry` for a pushbuffer at `va` with `word_count` words.
+    fn gp_entry(va: u64, word_count: u32) -> u64 {
+        assert_eq!(va & 3, 0, "pushbuffer must be word aligned");
+        let entry0 = va & 0xFFFF_FFFF;
+        let entry1 = ((va >> 32) & 0xFF) | (u64::from(word_count) << 10);
+        entry0 | (entry1 << 32)
+    }
+
+    // -- Harness --
+
+    /// GPU VA base of the identity-style mapping (VA = PA + `VA_BASE`).
+    const VA_BASE: u64 = 0x10000;
+    /// Size of the mapped/backed region.
+    const MEM_SIZE: u64 = 0x40000;
+    /// GPU VA at which pushbuffers are written.
+    const PUSHBUF_VA: u64 = VA_BASE + 0x8000;
+
+    struct Harness {
+        context: Arc<GpuContext<NullRenderer>>,
+        device: Arc<GPFifoDevice>,
+        proc_ctx: Arc<ChannelProcessorContext<NullRenderer>>,
+        mm: Arc<MemoryManager>,
+    }
+
+    impl Harness {
+        /// Builds the full production stack over a `Vec`-backed guest memory:
+        /// `CpuMemoryBackend -> PhysicalMemory -> MemoryManager ->
+        /// GpuContext<NullRenderer> + GpuChannel + ChannelProcessorContext`.
+        fn new() -> Self {
+            let phys = Arc::new(make_test_physical_memory(MEM_SIZE as usize));
+            let mm = MemoryManager::new(Box::new(Arc::<PhysicalMemory>::clone(&phys)));
+            mm.map(0, VA_BASE, MEM_SIZE, PteKind::Pitch);
+            let mm = Arc::new(mm);
+
+            let context = Arc::new(GpuContext::new(
+                NullRenderer,
+                GraphicsConfig::default(),
+                DirtyHacks::default(),
+            ));
+            // The dispatching thread is the GPU thread (populates host
+            // capabilities, exactly like the C# GPU main thread).
+            context.set_gpu_thread();
+
+            let device = Arc::new(GPFifoDevice::new());
+            let channel = Arc::new(GpuChannel::new(Arc::clone(&device)));
+            let proc_ctx =
+                ChannelProcessorContext::new(Arc::clone(&context), channel, Arc::clone(&mm), phys);
+
+            Self {
+                context,
+                device,
+                proc_ctx,
+                mm,
+            }
+        }
+
+        /// Writes `words` at [`PUSHBUF_VA`], pushes a matching `GpEntry`
+        /// through `GPFifoDevice::push_entries`, and dispatches.
+        fn run_pushbuffer(&self, words: &[i32]) {
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            self.mm.write(PUSHBUF_VA, &bytes);
+
+            let entry = gp_entry(PUSHBUF_VA, u32::try_from(words.len()).expect("word count"));
+            let processor: Arc<dyn FifoProcessor> =
+                Arc::<ChannelProcessorContext<NullRenderer>>::clone(&self.proc_ctx);
+            self.device.push_entries(processor, &[entry]);
+            assert!(self.device.wait_for_commands());
+            self.device
+                .dispatch_calls(&|| self.context.run_deferred_actions());
+        }
+
+        fn read_u32(&self, va: u64) -> u32 {
+            let bytes = self.mm.get_span(va, 4, false);
+            u32::from_le_bytes(bytes.try_into().expect("4 bytes"))
+        }
+    }
+
+    // -- (a) GPFIFO-class SyncpointAction increment --
+
+    /// The exact host increment-command-buffer word sequence
+    /// (C# `NvHostChannelDeviceFile.CreateIncrementCommandBuffer`):
+    /// `0x2001001C, 0` writes `SyncpointA` (payload 0), `0x2001001D,
+    /// (id << 8) | 1` writes `SyncpointB` with the `Incr` operation.
+    #[test]
+    fn gpfifo_syncpoint_increment_words_increment_syncpoint() {
+        let h = Harness::new();
+        let id = 9_u32;
+
+        // Verify the magic words against the ported encoding before use.
+        assert_eq!(inc_method(0, 0x1C, 1), 0x2001001C_u32 as i32);
+        assert_eq!(inc_method(0, 0x1D, 1), 0x2001001D_u32 as i32);
+
+        // The counters must be observable through the shared Arc taken
+        // *before* dispatch (Step 0.3: one `SynchronizationManager` shared by
+        // reference between HLE and the GPU context).
+        let shared = h.context.synchronization_arc();
+        assert_eq!(shared.get_syncpoint_value(id), 0);
+
+        h.run_pushbuffer(&[
+            0x2001001C_u32 as i32,
+            0,
+            0x2001001D_u32 as i32,
+            ((id << 8) | 1) as i32,
+        ]);
+
+        assert_eq!(shared.get_syncpoint_value(id), 1);
+        assert_eq!(h.context.synchronization().get_syncpoint_value(id), 1);
+    }
+
+    // -- (b) GPFIFO-class Semaphored release --
+
+    /// GPFIFO `SemaphoreA..D` (methods 0x4..0x7): a `Release` operation with
+    /// 4-byte size writes the payload to the semaphore GPU VA
+    /// (C# `GPFifoClass.Semaphored`).
+    #[test]
+    fn gpfifo_semaphored_release_writes_payload_to_memory() {
+        let h = Harness::new();
+        let sem_va = VA_BASE + 0x100;
+        let payload = 0x0BAD_F00D_i32;
+
+        h.run_pushbuffer(&[
+            inc_method(0, 0x4, 4),
+            (sem_va >> 32) as i32,         // SemaphoreA: address bits 39:32
+            (sem_va & 0xFFFF_FFFF) as i32, // SemaphoreB: address bits 31:0
+            payload,                       // SemaphoreC: payload
+            2 | (1 << 24),                 // SemaphoreD: Release, 4-byte size
+        ]);
+
+        assert_eq!(h.read_u32(sem_va), payload as u32);
+    }
+
+    // -- (c) Maxwell3D SemaphoreControl release --
+
+    /// 3D-class `SemaphoreAddress`/`SemaphorePayload`/`SemaphoreControl`
+    /// (subchannel 0): a `Release` control write lands the 4-byte payload at
+    /// the semaphore address (C# `ThreedClass.Write` -> `SemaphoreUpdater`).
+    #[test]
+    fn threed_semaphore_release_writes_payload_to_memory() {
+        let h = Harness::new();
+        let sem_va = VA_BASE + 0x200;
+        let payload = 0x1234_5678_i32;
+
+        let addr = core::mem::offset_of!(ThreedClassState, semaphore_address);
+        // The four registers are contiguous: GpuVa{high, low}, payload, control.
+        assert_eq!(
+            core::mem::offset_of!(ThreedClassState, semaphore_payload),
+            addr + 8
+        );
+        assert_eq!(
+            core::mem::offset_of!(ThreedClassState, semaphore_control),
+            addr + 12
+        );
+        assert_eq!(core::mem::offset_of!(GpuVa, high), 0);
+
+        h.run_pushbuffer(&[
+            inc_method(0, method_of(addr), 4),
+            (sem_va >> 32) as i32,         // SemaphoreAddress.high
+            (sem_va & 0xFFFF_FFFF) as i32, // SemaphoreAddress.low
+            payload,                       // SemaphorePayload
+            0,                             // SemaphoreControl: op 0 = Release
+        ]);
+
+        assert_eq!(h.read_u32(sem_va), payload as u32);
+    }
+
+    // -- (d) Maxwell3D SyncpointAction --
+
+    /// 3D-class `SyncpointAction` (subchannel 0) increments the syncpoint in
+    /// the argument's low 16 bits (C# `ThreedClass.IncrementSyncpoint`).
+    #[test]
+    fn threed_syncpoint_action_increments_syncpoint() {
+        let h = Harness::new();
+        let id = 11_i32;
+
+        let method = method_of(core::mem::offset_of!(ThreedClassState, syncpoint_action));
+        h.run_pushbuffer(&[inc_method(0, method, 1), id]);
+
+        assert_eq!(
+            h.context.synchronization().get_syncpoint_value(id as u32),
+            1
+        );
+    }
+
+    // -- (e) DMA class copy on subchannel 4 --
+
+    /// Subchannel-4 methods reach the `DmaClass`: program a small linear
+    /// buffer-to-buffer copy and launch it (C# `DmaClass.LaunchDma`
+    /// -> `DmaCopy`), then verify the copied bytes through the memory
+    /// manager.
+    #[test]
+    fn dma_subchannel_copies_buffer_to_buffer() {
+        let h = Harness::new();
+        let src_va = VA_BASE + 0x300;
+        let dst_va = VA_BASE + 0x400;
+        let data = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+        h.mm.write(src_va, &data);
+
+        // offset_in_upper..line_count are contiguous registers.
+        let base = core::mem::offset_of!(DmaClassState, offset_in_upper);
+        assert_eq!(
+            core::mem::offset_of!(DmaClassState, line_count),
+            base + 7 * 4
+        );
+
+        h.run_pushbuffer(&[
+            inc_method(4, method_of(base), 8),
+            (src_va >> 32) as i32,         // offset_in_upper
+            (src_va & 0xFFFF_FFFF) as i32, // offset_in_lower
+            (dst_va >> 32) as i32,         // offset_out_upper
+            (dst_va & 0xFFFF_FFFF) as i32, // offset_out_lower
+            0,                             // pitch_in
+            0,                             // pitch_out
+            data.len() as i32,             // line_length_in
+            1,                             // line_count
+            inc_method(
+                4,
+                method_of(core::mem::offset_of!(DmaClassState, launch_dma)),
+                1,
+            ),
+            (1 << 7) | (1 << 8), // SrcLinear | DstLinear (1D copy)
+        ]);
+
+        assert_eq!(h.mm.get_span(dst_va, data.len(), false), data);
+    }
+
+    // -- MME macro execution on subchannel 0 --
+
+    /// Loads a one-instruction macro through the GPFIFO MME RAM registers and
+    /// invokes it on subchannel 0 (methods >= 0xE00). The macro sets the
+    /// method address from its first argument and sends the fetched second
+    /// argument to it -- targeting `SyncpointAction`, so a successful
+    /// interpreter round trip is observable as a syncpoint increment
+    /// (C# `GPFifoClass.MmeStart`/`MmePushArgument`/`CallMme` with `_3dClass`
+    /// as the target state).
+    #[test]
+    fn macro_on_subchannel_0_executes_against_threed() {
+        let h = Harness::new();
+        let id = 23_i32;
+        let target_method = method_of(core::mem::offset_of!(ThreedClassState, syncpoint_action));
+
+        // AddImmediate(R1 + 0) with assignment op 6
+        // (MoveAndSetMaddrThenFetchAndSend) and the exit flag: sets the
+        // method address from arg0, then sends the fetched FIFO argument.
+        let instruction: i32 = 1 | (6 << 4) | 0x80 | (2 << 8) | (1 << 11);
+
+        h.run_pushbuffer(&[
+            // LoadMmeInstructionRamPointer (byte 0x114 -> method 0x45) = 0.
+            inc_method(0, 0x45, 1),
+            0,
+            // LoadMmeInstructionRam (method 0x46): program + delay padding.
+            non_inc_method(0, 0x46, 4),
+            instruction,
+            0,
+            0,
+            0,
+            // LoadMmeStartAddressRamPointer (method 0x47) = 0.
+            inc_method(0, 0x47, 1),
+            0,
+            // LoadMmeStartAddressRam (method 0x48): macro 0 starts at word 0.
+            inc_method(0, 0x48, 1),
+            0,
+            // Invoke macro 0: 0xE00 (MmeStart, arg0 = target method) then
+            // 0xE01 (MmePushArgument = syncpoint id; last call -> execute).
+            inc_method(0, 0xE00, 2),
+            target_method,
+            id,
+        ]);
+
+        assert_eq!(
+            h.context.synchronization().get_syncpoint_value(id as u32),
+            1,
+            "macro interpreter must send SyncpointAction to the 3D engine",
+        );
+    }
+
+    /// Macros invoked on subchannels other than 0/3 are ignored (C#
+    /// `GPFifoProcessor.Send` selects `null` state and skips execution).
+    #[test]
+    fn macro_on_invalid_subchannel_is_ignored() {
+        let h = Harness::new();
+        // ImmdDataMethod on subchannel 4 at a macro offset: must not panic
+        // and must not touch any engine.
+        h.run_pushbuffer(&[method_header(SecOp::ImmdDataMethod, 4, 0xE00, 5)]);
+    }
+
+    // -- Fast inline-to-memory path (subchannel 2) --
+
+    /// The GPFIFO fast-i2m path (`NonIncMethod` on `LoadInlineData`) routes a
+    /// block of words to the standalone inline-to-memory engine, which copies
+    /// them into guest memory (C# `GPFifoProcessor.TryFastI2mBufferUpdate` ->
+    /// `InlineToMemoryClass`).
+    #[test]
+    fn i2m_inline_data_lands_in_guest_memory() {
+        let h = Harness::new();
+        let dst_va = VA_BASE + 0x500;
+
+        use crate::engine::inline_to_memory::inline_to_memory_class_state::InlineToMemoryClassState;
+        let line_length = method_of(core::mem::offset_of!(
+            InlineToMemoryClassState,
+            line_length_in
+        ));
+        let offset_out_upper = method_of(core::mem::offset_of!(
+            InlineToMemoryClassState,
+            offset_out_upper
+        ));
+        let launch = method_of(core::mem::offset_of!(InlineToMemoryClassState, launch_dma));
+        // LoadInlineData must be the fast-path method offset 0x6D.
+        assert_eq!(
+            method_of(core::mem::offset_of!(
+                InlineToMemoryClassState,
+                load_inline_data
+            )),
+            0x6D
+        );
+
+        h.run_pushbuffer(&[
+            inc_method(2, line_length, 2),
+            8, // line_length_in
+            1, // line_count
+            inc_method(2, offset_out_upper, 2),
+            (dst_va >> 32) as i32,
+            (dst_va & 0xFFFF_FFFF) as i32,
+            inc_method(2, launch, 1),
+            1, // linear layout
+            non_inc_method(2, 0x6D, 2),
+            0x44332211,
+            0x08070605_i32,
+        ]);
+
+        assert_eq!(
+            h.mm.get_span(dst_va, 8, false),
+            vec![0x11, 0x22, 0x33, 0x44, 0x05, 0x06, 0x07, 0x08],
+        );
+    }
+
+    // -- Pushbuffer-driven draw (subchannel 0 full path) --
+
+    /// A guest-style draw sequence through the production stack: pushbuffer
+    /// words program the vertex-draw registers, then `DrawBegin`/`DrawEnd`.
+    /// The writes flow guest registers -> dirty tracking -> `StateUpdater` ->
+    /// GAL pipeline; the recording `NullPipeline` proves the draw and its
+    /// topology reached the backend.
+    #[test]
+    fn pushbuffer_draw_reaches_the_backend_pipeline() {
+        use crate::engine::threed::state_structs::VertexBufferDrawState;
+        use crate::null_renderer::recording::{self, PipelineCall};
+        use ryujinx_graphics_gal::PrimitiveTopology;
+
+        let h = Harness::new();
+
+        let vbds = core::mem::offset_of!(ThreedClassState, vertex_buffer_draw_state);
+        let first = method_of(vbds + core::mem::offset_of!(VertexBufferDrawState, first));
+        let draw_begin = method_of(core::mem::offset_of!(ThreedClassState, draw_begin));
+        let draw_end = method_of(core::mem::offset_of!(ThreedClassState, draw_end));
+
+        let _ = recording::take();
+        h.run_pushbuffer(&[
+            // VertexBufferDrawState: first = 0, count = 3.
+            inc_method(0, first, 2),
+            0,
+            3,
+            // DrawBegin: Triangles.
+            inc_method(0, draw_begin, 1),
+            4,
+            // DrawEnd.
+            inc_method(0, draw_end, 1),
+            0,
+        ]);
+
+        let calls = recording::take();
+        assert!(
+            calls.contains(&PipelineCall::SetPrimitiveTopology(
+                PrimitiveTopology::Triangles
+            )),
+            "DrawBegin programmed the host topology: {calls:?}",
+        );
+        assert!(
+            calls.contains(&PipelineCall::Draw {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            }),
+            "the pushbuffer-driven DrawEnd reached the backend pipeline: {calls:?}",
+        );
+    }
+
+    /// A pushbuffer-driven clear on subchannel 0: the `Clear` register write
+    /// runs the full C# clear sequence and the color clear reaches the
+    /// pipeline.
+    #[test]
+    fn pushbuffer_clear_reaches_the_backend_pipeline() {
+        use crate::null_renderer::recording::{self, PipelineCall};
+
+        let h = Harness::new();
+
+        let clear = method_of(core::mem::offset_of!(ThreedClassState, clear));
+
+        let _ = recording::take();
+        // Component mask 0xf, target 0.
+        h.run_pushbuffer(&[inc_method(0, clear, 1), 0xf << 2]);
+
+        let calls = recording::take();
+        assert!(
+            calls.iter().any(|call| matches!(
+                call,
+                PipelineCall::ClearColor {
+                    index: 0,
+                    component_mask: 0xf,
+                    ..
+                }
+            )),
+            "the pushbuffer-driven clear reached the backend pipeline: {calls:?}",
+        );
+    }
+
+    // -- Trait-object requirements --
+
+    #[test]
+    fn context_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ChannelProcessorContext<NullRenderer>>();
+    }
+}

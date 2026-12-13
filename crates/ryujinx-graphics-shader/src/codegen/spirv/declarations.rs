@@ -1,0 +1,999 @@
+//! SPIR-V variable and resource declarations.
+//!
+//! Declares constant buffers, storage buffers, memories, samplers, images,
+//! and shader inputs/outputs as SPIR-V global variables with the appropriate
+//! decorations.
+
+#![allow(clippy::too_many_lines)]
+#![allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+#![allow(clippy::needless_pass_by_value)]
+
+use crate::enums::AggregateType as EnumAggregateType;
+use crate::enums::{SamplerType, ShaderStage, TextureFormat, TextureUsageFlags};
+use crate::ir::{IoVariable, StorageKind};
+use crate::structured_ir::definitions::{BufferDefinition, BufferLayout, IoDefinition};
+use crate::structured_ir::structured_function::StructuredFunction;
+use crate::translation::aggregate_type::AggregateType;
+
+use super::context::CodeGenContext;
+use super::io_map;
+use super::types::{ImageDeclaration, SamplerDeclaration};
+
+use spv_generator::{Word, spirv};
+use std::collections::HashSet;
+
+// -----------------------------------------------------------------------
+// Public entry points
+// -----------------------------------------------------------------------
+
+/// Declare function parameters in the current function block.
+pub fn declare_parameters(context: &mut CodeGenContext<'_>, function: &StructuredFunction) {
+    let mut arg_index = 0usize;
+    for arg_type in &function.in_arguments {
+        let spv_type = context.get_type(*arg_type, 1);
+        let ptr_type = context
+            .module
+            .type_pointer(None, spirv::StorageClass::Function, spv_type);
+        let spv_arg = context.module.function_parameter(ptr_type).expect("param");
+        context.declare_argument(arg_index, spv_arg);
+        arg_index += 1;
+    }
+    for arg_type in &function.out_arguments {
+        let spv_type = context.get_type(*arg_type, 1);
+        let ptr_type = context
+            .module
+            .type_pointer(None, spirv::StorageClass::Function, spv_type);
+        let spv_arg = context.module.function_parameter(ptr_type).expect("param");
+        context.declare_argument(arg_index, spv_arg);
+        arg_index += 1;
+    }
+}
+
+/// Declare local variables for the current function.
+pub fn declare_locals(context: &mut CodeGenContext<'_>, function: &StructuredFunction) {
+    for &local_id in &function.locals {
+        let var_type = context.arena.operand(local_id).var_type;
+        let spv_type = context.get_type(var_type, 1);
+        let ptr_type = context
+            .module
+            .type_pointer(None, spirv::StorageClass::Function, spv_type);
+        let spv_local =
+            context
+                .module
+                .variable(ptr_type, None, spirv::StorageClass::Function, None);
+        context.declare_local(local_id, spv_local);
+    }
+}
+
+/// Declare all global resources and I/O variables.
+pub fn declare_all(context: &mut CodeGenContext<'_>) {
+    // Buffers
+    declare_constant_buffers(context);
+    declare_storage_buffers(context);
+
+    // Memories
+    declare_memories(context, MemoryKind::Local, spirv::StorageClass::Private);
+    declare_memories(context, MemoryKind::Shared, spirv::StorageClass::Workgroup);
+
+    // Samplers and images
+    declare_samplers(context);
+    declare_images(context);
+
+    // Inputs and outputs
+    declare_inputs_and_outputs(context);
+}
+
+// -----------------------------------------------------------------------
+// Memory declarations
+// -----------------------------------------------------------------------
+
+enum MemoryKind {
+    Local,
+    Shared,
+}
+
+fn declare_memories(
+    context: &mut CodeGenContext<'_>,
+    kind: MemoryKind,
+    storage: spirv::StorageClass,
+) {
+    let memories = match kind {
+        MemoryKind::Local => context.properties.local_memories(),
+        MemoryKind::Shared => context.properties.shared_memories(),
+    };
+
+    // Collect keys to avoid borrow conflicts.
+    let entries: Vec<_> = memories
+        .iter()
+        .map(|(&id, m)| (id, m.mem_type, m.array_length))
+        .collect();
+
+    for (id, mem_type, array_length) in entries {
+        let spv_type = context.get_type(mem_type, array_length);
+        let ptr_type = context.module.type_pointer(None, storage, spv_type);
+        let variable = context.module.variable(ptr_type, None, storage, None);
+        // add_global_variable is a no-op in rspirv (auto-placed)
+        context.module.add_global_variable(variable);
+
+        match kind {
+            MemoryKind::Local => {
+                context.local_memories.insert(id, variable);
+            }
+            MemoryKind::Shared => {
+                context.shared_memories.insert(id, variable);
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------
+// Buffer declarations (constant + storage)
+// -----------------------------------------------------------------------
+
+fn declare_constant_buffers(context: &mut CodeGenContext<'_>) {
+    let buffers: Vec<_> = context
+        .properties
+        .constant_buffers()
+        .values()
+        .cloned()
+        .collect();
+    declare_buffers(context, &buffers, false);
+}
+
+fn declare_storage_buffers(context: &mut CodeGenContext<'_>) {
+    let buffers: Vec<_> = context
+        .properties
+        .storage_buffers()
+        .values()
+        .cloned()
+        .collect();
+    declare_buffers(context, &buffers, true);
+}
+
+fn declare_buffers(
+    context: &mut CodeGenContext<'_>,
+    buffers: &[BufferDefinition],
+    is_buffer: bool,
+) {
+    let mut decorated_types: HashSet<Word> = HashSet::new();
+
+    for buffer in buffers {
+        let set_index = if context.target_api == crate::translation::target::TargetApi::Vulkan {
+            buffer.set
+        } else {
+            0
+        };
+        let alignment = if buffer.layout == BufferLayout::Std140 {
+            16
+        } else {
+            4
+        };
+        let alignment_mask = alignment - 1;
+        let mut offset = 0i32;
+
+        let mut struct_field_types = Vec::with_capacity(buffer.buffer_type.fields.len());
+        let mut struct_field_offsets = Vec::with_capacity(buffer.buffer_type.fields.len());
+
+        for (field_index, field) in buffer.buffer_type.fields.iter().enumerate() {
+            let field_size =
+                (field.field_type.size_in_bytes() as i32 + alignment_mask) & !alignment_mask;
+
+            struct_field_types.push(context.get_type(field.field_type, field.array_length));
+            struct_field_offsets.push(offset);
+
+            if field.field_type.contains(AggregateType::ARRAY) {
+                let ft = struct_field_types[field_index];
+                if decorated_types.insert(ft) {
+                    context.module.decorate(
+                        ft,
+                        spirv::Decoration::ArrayStride,
+                        &[spv_generator::dr::Operand::LiteralBit32(field_size as u32)],
+                    );
+                }
+                offset += field_size * field.array_length;
+            } else {
+                offset += field_size;
+            }
+        }
+
+        let struct_type = context.module.type_struct(&struct_field_types);
+
+        if decorated_types.insert(struct_type) {
+            let block_decoration = if is_buffer {
+                spirv::Decoration::BufferBlock
+            } else {
+                spirv::Decoration::Block
+            };
+            context.module.decorate(struct_type, block_decoration, &[]);
+
+            for (field_index, &field_offset) in struct_field_offsets.iter().enumerate() {
+                context.module.member_decorate(
+                    struct_type,
+                    field_index as u32,
+                    spirv::Decoration::Offset,
+                    &[spv_generator::dr::Operand::LiteralBit32(
+                        field_offset as u32,
+                    )],
+                );
+            }
+        }
+
+        let ptr_type = context
+            .module
+            .type_pointer(None, spirv::StorageClass::Uniform, struct_type);
+        let variable = context
+            .module
+            .variable(ptr_type, None, spirv::StorageClass::Uniform, None);
+
+        context.module.name(variable, &buffer.name);
+        context.module.decorate(
+            variable,
+            spirv::Decoration::DescriptorSet,
+            &[spv_generator::dr::Operand::LiteralBit32(set_index as u32)],
+        );
+        context.module.decorate(
+            variable,
+            spirv::Decoration::Binding,
+            &[spv_generator::dr::Operand::LiteralBit32(
+                buffer.binding as u32,
+            )],
+        );
+        context.module.add_global_variable(variable);
+
+        if is_buffer {
+            context.storage_buffers.insert(buffer.binding, variable);
+        } else {
+            context.constant_buffers.insert(buffer.binding, variable);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------
+// Sampler declarations
+// -----------------------------------------------------------------------
+
+fn declare_samplers(context: &mut CodeGenContext<'_>) {
+    let samplers: Vec<_> = context.properties.textures().values().cloned().collect();
+    for sampler in &samplers {
+        let set_index = if context.target_api == crate::translation::target::TargetApi::Vulkan {
+            sampler.set
+        } else {
+            0
+        };
+
+        let (image_type, sampled_image_type) = if sampler.sampler_type == SamplerType::NONE {
+            let s = context.module.type_sampler();
+            (s, s)
+        } else {
+            let dim = sampler_type_to_dim(sampler.sampler_type);
+            let fp32_ty = context.type_fp32();
+
+            let img_type = context.module.type_image(
+                fp32_ty,
+                dim,
+                u32::from(sampler.sampler_type.is_shadow()),
+                u32::from(sampler.sampler_type.is_array()),
+                u32::from(sampler.sampler_type.is_multisample()),
+                1, // sampled
+                spirv::ImageFormat::Unknown,
+                None,
+            );
+
+            let sampled_img = context.module.type_sampled_image(img_type);
+            (img_type, sampled_img)
+        };
+
+        let sampled_or_separate = if sampler.separate {
+            image_type
+        } else {
+            sampled_image_type
+        };
+
+        let ptr_type = context.module.type_pointer(
+            None,
+            spirv::StorageClass::UniformConstant,
+            sampled_or_separate,
+        );
+        let array_ptr_type = if sampler.array_length == 0 {
+            let arr = context.module.type_runtime_array(sampled_or_separate);
+            context
+                .module
+                .type_pointer(None, spirv::StorageClass::UniformConstant, arr)
+        } else if sampler.array_length != 1 {
+            let u32_ty = context.type_u32();
+            let len_const = context
+                .module
+                .constant_bit32(u32_ty, sampler.array_length as u32);
+            let arr = context.module.type_array(sampled_or_separate, len_const);
+            context
+                .module
+                .type_pointer(None, spirv::StorageClass::UniformConstant, arr)
+        } else {
+            ptr_type
+        };
+
+        let variable = context.module.variable(
+            array_ptr_type,
+            None,
+            spirv::StorageClass::UniformConstant,
+            None,
+        );
+
+        context.samplers.insert(
+            crate::descriptors::SetBindingPair::new(sampler.set, sampler.binding),
+            SamplerDeclaration {
+                image_type,
+                sampled_image_type,
+                sampled_image_pointer_type: ptr_type,
+                image: variable,
+                is_indexed: sampler.array_length != 1,
+            },
+        );
+        context.samplers_types.insert(
+            crate::descriptors::SetBindingPair::new(sampler.set, sampler.binding),
+            sampler.sampler_type,
+        );
+
+        context.module.name(variable, &sampler.name);
+        context.module.decorate(
+            variable,
+            spirv::Decoration::DescriptorSet,
+            &[spv_generator::dr::Operand::LiteralBit32(set_index as u32)],
+        );
+        context.module.decorate(
+            variable,
+            spirv::Decoration::Binding,
+            &[spv_generator::dr::Operand::LiteralBit32(
+                sampler.binding as u32,
+            )],
+        );
+        context.module.add_global_variable(variable);
+    }
+}
+
+// -----------------------------------------------------------------------
+// Image declarations
+// -----------------------------------------------------------------------
+
+fn declare_images(context: &mut CodeGenContext<'_>) {
+    let images: Vec<_> = context.properties.images().values().cloned().collect();
+    for image in &images {
+        let set_index = if context.target_api == crate::translation::target::TargetApi::Vulkan {
+            image.set
+        } else {
+            0
+        };
+
+        let dim = sampler_type_to_dim(image.sampler_type);
+        let component_agg = enum_aggregate_to_bitflag(image.format.component_type());
+        let component_type = context.get_type(component_agg, 1);
+
+        let img_type = context.module.type_image(
+            component_type,
+            dim,
+            u32::from(image.sampler_type.is_shadow()),
+            u32::from(image.sampler_type.is_array()),
+            u32::from(image.sampler_type.is_multisample()),
+            2, // ReadWrite
+            get_image_format(image.format),
+            None,
+        );
+
+        let ptr_type =
+            context
+                .module
+                .type_pointer(None, spirv::StorageClass::UniformConstant, img_type);
+        let array_ptr_type = if image.array_length == 0 {
+            let arr = context.module.type_runtime_array(img_type);
+            context
+                .module
+                .type_pointer(None, spirv::StorageClass::UniformConstant, arr)
+        } else if image.array_length != 1 {
+            let u32_ty = context.type_u32();
+            let len_const = context
+                .module
+                .constant_bit32(u32_ty, image.array_length as u32);
+            let arr = context.module.type_array(img_type, len_const);
+            context
+                .module
+                .type_pointer(None, spirv::StorageClass::UniformConstant, arr)
+        } else {
+            ptr_type
+        };
+
+        let variable = context.module.variable(
+            array_ptr_type,
+            None,
+            spirv::StorageClass::UniformConstant,
+            None,
+        );
+
+        context.images.insert(
+            crate::descriptors::SetBindingPair::new(image.set, image.binding),
+            ImageDeclaration {
+                image_type: img_type,
+                image_pointer_type: ptr_type,
+                image: variable,
+                is_indexed: image.array_length != 1,
+            },
+        );
+
+        context.module.name(variable, &image.name);
+        context.module.decorate(
+            variable,
+            spirv::Decoration::DescriptorSet,
+            &[spv_generator::dr::Operand::LiteralBit32(set_index as u32)],
+        );
+        context.module.decorate(
+            variable,
+            spirv::Decoration::Binding,
+            &[spv_generator::dr::Operand::LiteralBit32(
+                image.binding as u32,
+            )],
+        );
+
+        if image.flags.contains(TextureUsageFlags::IMAGE_COHERENT) {
+            context
+                .module
+                .decorate(variable, spirv::Decoration::Coherent, &[]);
+        }
+
+        context.module.add_global_variable(variable);
+    }
+}
+
+// -----------------------------------------------------------------------
+// I/O declarations
+// -----------------------------------------------------------------------
+
+fn declare_inputs_and_outputs(context: &mut CodeGenContext<'_>) {
+    let mut first_location = i32::MAX;
+
+    // Collect io_definitions upfront to avoid borrow conflicts.
+    let io_defs: Vec<IoDefinition> = context.info.io_definitions.iter().copied().collect();
+
+    if context.definitions.stage == ShaderStage::Fragment && context.definitions.dual_source_blend()
+    {
+        for io_def in &io_defs {
+            if io_def.io_variable == IoVariable::FragmentOutputColor
+                && io_def.location < first_location
+            {
+                first_location = io_def.location;
+            }
+        }
+    }
+
+    for io_def in &io_defs {
+        let mut iq = crate::translation::shader_header::PixelImap::Unused;
+
+        if context.definitions.stage == ShaderStage::Fragment {
+            if io_def.io_variable == IoVariable::UserDefined {
+                if let Some(imap) = context.definitions.imap_types.get(io_def.location as usize) {
+                    iq = imap.first_used_type();
+                }
+            } else if let Some((_, var_type)) = io_map::get_spirv_built_in(io_def.io_variable) {
+                let elem_type = var_type & AggregateType::ELEMENT_TYPE_MASK;
+                if elem_type == AggregateType::S32 || elem_type == AggregateType::U32 {
+                    iq = crate::translation::shader_header::PixelImap::Constant;
+                }
+            }
+        } else if io_map::is_per_vertex_built_in(io_def.io_variable) {
+            continue;
+        }
+
+        let is_output = io_def.storage_kind.is_output();
+        let is_per_patch = io_def.storage_kind.is_per_patch();
+
+        declare_input_or_output(context, io_def, is_output, is_per_patch, iq, first_location);
+    }
+
+    declare_per_vertex_block(context);
+}
+
+fn declare_per_vertex_block(context: &mut CodeGenContext<'_>) {
+    let stage = context.definitions.stage;
+    if !stage.is_vtg() {
+        return;
+    }
+
+    // Input per-vertex block (non-vertex stages)
+    if stage != ShaderStage::Vertex {
+        let struct_type = create_per_vertex_struct_type(context);
+        let array_size = if stage == ShaderStage::Geometry {
+            context.definitions.input_topology().input_vertex_count()
+        } else {
+            32
+        };
+        let u32_ty = context.type_u32();
+        let len_const = context.module.constant_bit32(u32_ty, array_size);
+        let arr_type = context.module.type_array(struct_type, len_const);
+        let ptr_type = context
+            .module
+            .type_pointer(None, spirv::StorageClass::Input, arr_type);
+        let variable = context
+            .module
+            .variable(ptr_type, None, spirv::StorageClass::Input, None);
+
+        context.module.name(variable, "gl_in");
+        context.module.add_global_variable(variable);
+        context.inputs.insert(
+            IoDefinition::simple(StorageKind::Input, IoVariable::Position),
+            variable,
+        );
+
+        if stage == ShaderStage::Geometry
+            && context.definitions.gp_passthrough
+            && context
+                .host_capabilities
+                .supports_geometry_shader_passthrough
+        {
+            for i in 0..4u32 {
+                context.module.member_decorate(
+                    struct_type,
+                    i,
+                    spirv::Decoration::PassthroughNV,
+                    &[],
+                );
+            }
+        }
+    }
+
+    // Output per-vertex block
+    let out_struct = create_per_vertex_struct_type(context);
+
+    // Transform-feedback member decorations for gl_Position, gl_PointSize, gl_ClipDistance.
+    for (io_var, field_index) in [
+        (IoVariable::Position, 0u32),
+        (IoVariable::PointSize, 1u32),
+        (IoVariable::ClipDistance, 2u32),
+    ] {
+        if let Some(tf) = context
+            .definitions
+            .try_get_transform_feedback_output(io_var, 0, 0)
+        {
+            context.module.member_decorate(
+                out_struct,
+                field_index,
+                spirv::Decoration::XfbBuffer,
+                &[spv_generator::dr::Operand::LiteralBit32(
+                    u32::try_from(tf.buffer).unwrap_or(0),
+                )],
+            );
+            context.module.member_decorate(
+                out_struct,
+                field_index,
+                spirv::Decoration::XfbStride,
+                &[spv_generator::dr::Operand::LiteralBit32(
+                    u32::try_from(tf.stride).unwrap_or(0),
+                )],
+            );
+            context.module.member_decorate(
+                out_struct,
+                field_index,
+                spirv::Decoration::Offset,
+                &[spv_generator::dr::Operand::LiteralBit32(
+                    u32::try_from(tf.offset).unwrap_or(0),
+                )],
+            );
+        }
+    }
+
+    let out_array_type = if stage == ShaderStage::TessellationControl {
+        let u32_ty = context.type_u32();
+        let len = context.module.constant_bit32(
+            u32_ty,
+            context.definitions.threads_per_input_primitive as u32,
+        );
+        context.module.type_array(out_struct, len)
+    } else {
+        out_struct
+    };
+
+    let ptr_type = context
+        .module
+        .type_pointer(None, spirv::StorageClass::Output, out_array_type);
+    let variable = context
+        .module
+        .variable(ptr_type, None, spirv::StorageClass::Output, None);
+
+    context.module.add_global_variable(variable);
+    context.outputs.insert(
+        IoDefinition::simple(StorageKind::Output, IoVariable::Position),
+        variable,
+    );
+}
+
+fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
+    let fp32_ty = context.type_fp32();
+    let vec4_fp32 = context.module.type_vector(fp32_ty, 4);
+    let u32_ty = context.type_u32();
+    let arr8 = {
+        let len = context.module.constant_bit32(u32_ty, 8);
+        context.module.type_array(fp32_ty, len)
+    };
+    let arr1 = {
+        let len = context.module.constant_bit32(u32_ty, 1);
+        context.module.type_array(fp32_ty, len)
+    };
+
+    let struct_type = context.module.type_struct([vec4_fp32, fp32_ty, arr8, arr1]);
+
+    context.module.name(struct_type, "gl_PerVertex");
+    context.module.member_name(struct_type, 0, "gl_Position");
+    context.module.member_name(struct_type, 1, "gl_PointSize");
+    context
+        .module
+        .member_name(struct_type, 2, "gl_ClipDistance");
+    context
+        .module
+        .member_name(struct_type, 3, "gl_CullDistance");
+
+    context
+        .module
+        .decorate(struct_type, spirv::Decoration::Block, &[]);
+
+    if context.host_capabilities.reduced_precision {
+        context
+            .module
+            .member_decorate(struct_type, 0, spirv::Decoration::Invariant, &[]);
+    }
+
+    context.module.member_decorate(
+        struct_type,
+        0,
+        spirv::Decoration::BuiltIn,
+        &[spv_generator::dr::Operand::LiteralBit32(
+            spirv::BuiltIn::Position as u32,
+        )],
+    );
+    context.module.member_decorate(
+        struct_type,
+        1,
+        spirv::Decoration::BuiltIn,
+        &[spv_generator::dr::Operand::LiteralBit32(
+            spirv::BuiltIn::PointSize as u32,
+        )],
+    );
+    context.module.member_decorate(
+        struct_type,
+        2,
+        spirv::Decoration::BuiltIn,
+        &[spv_generator::dr::Operand::LiteralBit32(
+            spirv::BuiltIn::ClipDistance as u32,
+        )],
+    );
+    context.module.member_decorate(
+        struct_type,
+        3,
+        spirv::Decoration::BuiltIn,
+        &[spv_generator::dr::Operand::LiteralBit32(
+            spirv::BuiltIn::CullDistance as u32,
+        )],
+    );
+
+    struct_type
+}
+
+fn declare_input_or_output(
+    context: &mut CodeGenContext<'_>,
+    io_def: &IoDefinition,
+    is_output: bool,
+    is_per_patch: bool,
+    iq: crate::translation::shader_header::PixelImap,
+    first_location: i32,
+) {
+    let io_variable = io_def.io_variable;
+    let storage_class = if is_output {
+        spirv::StorageClass::Output
+    } else {
+        spirv::StorageClass::Input
+    };
+
+    let is_built_in;
+    let mut built_in = spirv::BuiltIn::Position; // default placeholder
+    let var_type;
+    let mut effective_storage_class = storage_class;
+
+    if io_variable == IoVariable::UserDefined {
+        var_type = context
+            .definitions
+            .get_user_defined_type(io_def.location as usize, is_output);
+        is_built_in = false;
+    } else if io_variable == IoVariable::FragmentOutputColor {
+        var_type = context
+            .definitions
+            .get_fragment_output_color_type(io_def.location as usize);
+        is_built_in = false;
+    } else if let Some((bi, vt)) = io_map::get_spirv_built_in(io_variable) {
+        built_in = bi;
+        var_type = vt;
+        is_built_in = true;
+    } else {
+        // Legacy OpenGL compatibility I/O variables (e.g. BackColorSpecular,
+        // FrontColorDiffuse, FogCoord, TextureCoord) have no Vulkan SPIR-V
+        // BuiltIn equivalent. Emit a Private variable so reads yield zero and
+        // writes remain valid SPIR-V instead of panicking.
+        effective_storage_class = spirv::StorageClass::Private;
+        var_type = match io_variable {
+            IoVariable::FogCoord => AggregateType::FP32,
+            _ => AggregateType::VECTOR4 | AggregateType::FP32,
+        };
+        is_built_in = false;
+    }
+
+    let has_component = context
+        .definitions
+        .has_per_location_input_or_output_component(
+            io_variable,
+            io_def.location,
+            io_def.component,
+            is_output,
+        );
+
+    let final_var_type = if has_component {
+        var_type & AggregateType::ELEMENT_TYPE_MASK
+    } else {
+        var_type
+    };
+
+    let array_len = io_map::get_spirv_built_in_array_length(io_variable);
+    let mut spv_type = context.get_type(final_var_type, array_len);
+
+    if !is_per_patch && io_map::is_per_vertex(io_variable, context.definitions.stage, is_output) {
+        let arr_size = if context.definitions.stage == ShaderStage::Geometry {
+            context.definitions.input_topology().input_vertex_count()
+        } else {
+            32
+        };
+        let u32_ty = context.type_u32();
+        let len_const = context.module.constant_bit32(u32_ty, arr_size);
+        spv_type = context.module.type_array(spv_type, len_const);
+    }
+
+    if context.definitions.stage == ShaderStage::TessellationControl && is_output && !is_per_patch {
+        let u32_ty = context.type_u32();
+        let len = context.module.constant_bit32(
+            u32_ty,
+            context.definitions.threads_per_input_primitive as u32,
+        );
+        spv_type = context.module.type_array(spv_type, len);
+    }
+
+    let ptr_type = context
+        .module
+        .type_pointer(None, effective_storage_class, spv_type);
+    let spv_var = context
+        .module
+        .variable(ptr_type, None, effective_storage_class, None);
+
+    // Decorations
+    if is_built_in {
+        if is_per_patch {
+            context
+                .module
+                .decorate(spv_var, spirv::Decoration::Patch, &[]);
+        }
+        if context.host_capabilities.reduced_precision && io_variable == IoVariable::Position {
+            context
+                .module
+                .decorate(spv_var, spirv::Decoration::Invariant, &[]);
+        }
+        context.module.decorate(
+            spv_var,
+            spirv::Decoration::BuiltIn,
+            &[spv_generator::dr::Operand::LiteralBit32(built_in as u32)],
+        );
+    } else if is_per_patch {
+        context
+            .module
+            .decorate(spv_var, spirv::Decoration::Patch, &[]);
+        if io_variable == IoVariable::UserDefined {
+            let location = context
+                .attribute_usage
+                .get_per_patch_attribute_location(io_def.location);
+            context.module.decorate(
+                spv_var,
+                spirv::Decoration::Location,
+                &[spv_generator::dr::Operand::LiteralBit32(location as u32)],
+            );
+        }
+    } else if io_variable == IoVariable::UserDefined {
+        context.module.decorate(
+            spv_var,
+            spirv::Decoration::Location,
+            &[spv_generator::dr::Operand::LiteralBit32(
+                io_def.location as u32,
+            )],
+        );
+        if has_component {
+            context.module.decorate(
+                spv_var,
+                spirv::Decoration::Component,
+                &[spv_generator::dr::Operand::LiteralBit32(
+                    io_def.component as u32,
+                )],
+            );
+        }
+        if !is_output
+            && !is_per_patch
+            && (context.attribute_usage.passthrough_attributes & (1 << io_def.location)) != 0
+            && context
+                .host_capabilities
+                .supports_geometry_shader_passthrough
+        {
+            context
+                .module
+                .decorate(spv_var, spirv::Decoration::PassthroughNV, &[]);
+        }
+    } else if io_variable == IoVariable::FragmentOutputColor {
+        let location = io_def.location;
+        if context.definitions.stage == ShaderStage::Fragment
+            && context.definitions.dual_source_blend()
+        {
+            let index = location - first_location;
+            if (index as u32) < 2 {
+                context.module.decorate(
+                    spv_var,
+                    spirv::Decoration::Location,
+                    &[spv_generator::dr::Operand::LiteralBit32(
+                        first_location as u32,
+                    )],
+                );
+                context.module.decorate(
+                    spv_var,
+                    spirv::Decoration::Index,
+                    &[spv_generator::dr::Operand::LiteralBit32(index as u32)],
+                );
+            } else {
+                context.module.decorate(
+                    spv_var,
+                    spirv::Decoration::Location,
+                    &[spv_generator::dr::Operand::LiteralBit32(location as u32)],
+                );
+            }
+        } else {
+            context.module.decorate(
+                spv_var,
+                spirv::Decoration::Location,
+                &[spv_generator::dr::Operand::LiteralBit32(location as u32)],
+            );
+        }
+    }
+
+    if !is_output && effective_storage_class != spirv::StorageClass::Private {
+        match iq {
+            crate::translation::shader_header::PixelImap::Constant => {
+                context
+                    .module
+                    .decorate(spv_var, spirv::Decoration::Flat, &[]);
+            }
+            crate::translation::shader_header::PixelImap::ScreenLinear => {
+                context
+                    .module
+                    .decorate(spv_var, spirv::Decoration::NoPerspective, &[]);
+            }
+            crate::translation::shader_header::PixelImap::Unused
+            | crate::translation::shader_header::PixelImap::Perspective => {}
+        }
+    } else if let Some(tf) = context.definitions.try_get_transform_feedback_output(
+        io_variable,
+        io_def.location,
+        io_def.component,
+    ) {
+        context.module.decorate(
+            spv_var,
+            spirv::Decoration::XfbBuffer,
+            &[spv_generator::dr::Operand::LiteralBit32(
+                u32::try_from(tf.buffer).unwrap_or(0),
+            )],
+        );
+        context.module.decorate(
+            spv_var,
+            spirv::Decoration::XfbStride,
+            &[spv_generator::dr::Operand::LiteralBit32(
+                u32::try_from(tf.stride).unwrap_or(0),
+            )],
+        );
+        context.module.decorate(
+            spv_var,
+            spirv::Decoration::Offset,
+            &[spv_generator::dr::Operand::LiteralBit32(
+                u32::try_from(tf.offset).unwrap_or(0),
+            )],
+        );
+    }
+
+    if effective_storage_class != spirv::StorageClass::Private {
+        context.module.add_global_variable(spv_var);
+    }
+
+    let dict = if is_per_patch {
+        if is_output {
+            &mut context.outputs_per_patch
+        } else {
+            &mut context.inputs_per_patch
+        }
+    } else if is_output {
+        &mut context.outputs
+    } else {
+        &mut context.inputs
+    };
+    dict.insert(*io_def, spv_var);
+}
+
+// -----------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------
+
+const fn enum_aggregate_to_bitflag(t: EnumAggregateType) -> AggregateType {
+    match t {
+        EnumAggregateType::Void => AggregateType::VOID,
+        EnumAggregateType::Bool => AggregateType::BOOL,
+        EnumAggregateType::FP32 => AggregateType::FP32,
+        EnumAggregateType::FP64 => AggregateType::FP64,
+        EnumAggregateType::S32 => AggregateType::S32,
+        EnumAggregateType::U32 => AggregateType::U32,
+    }
+}
+
+fn sampler_type_to_dim(sampler_type: SamplerType) -> spirv::Dim {
+    let base = SamplerType::from_bits(sampler_type.base_type());
+    match base {
+        SamplerType::TEXTURE_1D => spirv::Dim::Dim1D,
+        SamplerType::TEXTURE_2D => spirv::Dim::Dim2D,
+        SamplerType::TEXTURE_3D => spirv::Dim::Dim3D,
+        SamplerType::TEXTURE_CUBE => spirv::Dim::DimCube,
+        SamplerType::TEXTURE_BUFFER => spirv::Dim::DimBuffer,
+        other => panic!("invalid sampler type base {other:?}"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+const fn get_image_format(format: TextureFormat) -> spirv::ImageFormat {
+    match format {
+        TextureFormat::Unknown => spirv::ImageFormat::Unknown,
+        TextureFormat::R8Unorm => spirv::ImageFormat::R8,
+        TextureFormat::R8Snorm => spirv::ImageFormat::R8Snorm,
+        TextureFormat::R8Uint => spirv::ImageFormat::R8ui,
+        TextureFormat::R8Sint => spirv::ImageFormat::R8i,
+        TextureFormat::R16Float => spirv::ImageFormat::R16f,
+        TextureFormat::R16Unorm => spirv::ImageFormat::R16,
+        TextureFormat::R16Snorm => spirv::ImageFormat::R16Snorm,
+        TextureFormat::R16Uint => spirv::ImageFormat::R16ui,
+        TextureFormat::R16Sint => spirv::ImageFormat::R16i,
+        TextureFormat::R32Float => spirv::ImageFormat::R32f,
+        TextureFormat::R32Uint => spirv::ImageFormat::R32ui,
+        TextureFormat::R32Sint => spirv::ImageFormat::R32i,
+        TextureFormat::R8G8Unorm => spirv::ImageFormat::Rg8,
+        TextureFormat::R8G8Snorm => spirv::ImageFormat::Rg8Snorm,
+        TextureFormat::R8G8Uint => spirv::ImageFormat::Rg8ui,
+        TextureFormat::R8G8Sint => spirv::ImageFormat::Rg8i,
+        TextureFormat::R16G16Float => spirv::ImageFormat::Rg16f,
+        TextureFormat::R16G16Unorm => spirv::ImageFormat::Rg16,
+        TextureFormat::R16G16Snorm => spirv::ImageFormat::Rg16Snorm,
+        TextureFormat::R16G16Uint => spirv::ImageFormat::Rg16ui,
+        TextureFormat::R16G16Sint => spirv::ImageFormat::Rg16i,
+        TextureFormat::R32G32Float => spirv::ImageFormat::Rg32f,
+        TextureFormat::R32G32Uint => spirv::ImageFormat::Rg32ui,
+        TextureFormat::R32G32Sint => spirv::ImageFormat::Rg32i,
+        TextureFormat::R8G8B8A8Unorm => spirv::ImageFormat::Rgba8,
+        TextureFormat::R8G8B8A8Snorm => spirv::ImageFormat::Rgba8Snorm,
+        TextureFormat::R8G8B8A8Uint => spirv::ImageFormat::Rgba8ui,
+        TextureFormat::R8G8B8A8Sint => spirv::ImageFormat::Rgba8i,
+        TextureFormat::R16G16B16A16Float => spirv::ImageFormat::Rgba16f,
+        TextureFormat::R16G16B16A16Unorm => spirv::ImageFormat::Rgba16,
+        TextureFormat::R16G16B16A16Snorm => spirv::ImageFormat::Rgba16Snorm,
+        TextureFormat::R16G16B16A16Uint => spirv::ImageFormat::Rgba16ui,
+        TextureFormat::R16G16B16A16Sint => spirv::ImageFormat::Rgba16i,
+        TextureFormat::R32G32B32A32Float => spirv::ImageFormat::Rgba32f,
+        TextureFormat::R32G32B32A32Uint => spirv::ImageFormat::Rgba32ui,
+        TextureFormat::R32G32B32A32Sint => spirv::ImageFormat::Rgba32i,
+        TextureFormat::R10G10B10A2Unorm => spirv::ImageFormat::Rgb10A2,
+        TextureFormat::R10G10B10A2Uint => spirv::ImageFormat::Rgb10a2ui,
+        TextureFormat::R11G11B10Float => spirv::ImageFormat::R11fG11fB10f,
+    }
+}

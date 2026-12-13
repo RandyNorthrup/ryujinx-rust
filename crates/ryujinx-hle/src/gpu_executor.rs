@@ -1,0 +1,743 @@
+//! The host GPU executor: the real graphics stack behind `nvdrv`'s
+//! [`GpuChannelBackend`] seam, driven by a dedicated GPU thread.
+//!
+//! Owns one [`GpuContext`] over the selected backend renderer, the shared
+//! [`GPFifoDevice`] queue, and the channel / address-space tables the
+//! nv device files allocate through the trait. The `GPU.MainThread` loop
+//! mirrors C#'s render-thread gpuLoop (`Ryujinx/Headless/Windows/
+//! WindowBase.cs` `Render()`): `SetGpuThread`, then
+//! `WaitFifo -> ProcessFrame (DispatchCalls)` until stopped -- so pushbuffer
+//! methods (engine semaphore releases, syncpoint actions) execute exactly
+//! when their words are processed, off the guest ioctl threads, and fences
+//! signal for real through the shared
+//! [`SynchronizationManager`](ryujinx_graphics_gpu::synchronization::SynchronizationManager).
+//!
+//! Backend selection ([`start`]): the real [`VulkanRenderer`] when the host
+//! supports it (the C# default backend), the record-not-render
+//! [`NullRenderer`] otherwise or when `RYUJINX_RENDERER=null` requests it.
+//! Every renderer call happens on the GPU thread -- the C#
+//! `BackendThreading.Off` configuration; the `ThreadedRenderer` wrapper
+//! becomes necessary only when another thread must issue backend work (e.g. a
+//! presentation window).
+//!
+//! One guest process is supported (the executor runs a single application),
+//! registered under `GUEST_PID`; C# keys the physical-memory registry by
+//! the owning process pid, which for a single-process executor collapses to a
+//! constant.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+use ryujinx_common::configuration::DirtyHacks;
+use ryujinx_cpu::GuestMemoryView;
+use ryujinx_graphics_gal::multithreading::ThreadedRenderer;
+use ryujinx_graphics_gal::{Format, ImageCrop, Renderer};
+pub use ryujinx_graphics_gpu::GraphicsConfig;
+use ryujinx_graphics_gpu::engine::channel_context::ChannelProcessorContext;
+use ryujinx_graphics_gpu::engine::gpfifo::gpfifo_device::{FifoProcessor, GPFifoDevice};
+use ryujinx_graphics_gpu::gpu_channel::GpuChannel;
+use ryujinx_graphics_gpu::gpu_context::GpuContext;
+use ryujinx_graphics_gpu::memory::{MemoryManager, PteKind};
+use ryujinx_graphics_gpu::null_renderer::NullRenderer;
+use ryujinx_graphics_opengl::GlRenderer;
+use ryujinx_graphics_vulkan::{VulkanRenderer, VulkanWindow};
+use ryujinx_horizon::services::gpu_backend::{DisplayFrameRequest, GpuChannelBackend};
+use ryujinx_horizon::services::syncpoints::GpuSyncpoints;
+
+use crate::gpu_memory::GuestCpuMemory;
+use crate::gpu_syncpoints::GpuBackedSyncpoints;
+use crate::host1x::Host1xExecutor;
+
+/// The single guest process's id in the GPU physical-memory registry.
+const GUEST_PID: u64 = 1;
+
+/// Maps Switch `SurfaceFlinger` `ColorFormat` (64-bit `NvColorFormat` at
+/// `Surfaces[0] + 0x08`) to the GAL [`Format`] and bytes-per-pixel.
+///
+/// Mirrors C# `SurfaceFlinger.ConvertColorFormat` (`SurfaceFlinger.cs:489-504`).
+const fn map_display_color_format(color_format: u64) -> (Format, u8) {
+    // Matches C# `ColorFormat` (`NvColorFormat.cs`):
+    // A8B8G8R8 = (0x1 << 32) | (0x053 << 16) | (0x21 << 8) | 32
+    // X8B8G8R8 = (0x1 << 32) | (0xa53 << 16) | (0x21 << 8) | 32
+    const A8B8G8R8_SRGB: u64 = (0x2 << 32) | (0x053 << 16) | (0x21 << 8) | 32;
+    const R5G6B5: u64 = (0x1 << 32) | (0xa88 << 16) | (0x12 << 8) | 16;
+    const A8R8G8B8: u64 = (0x1 << 32) | (0x0d1 << 16) | (0x21 << 8) | 32;
+    const A4B4G4R4: u64 = (0x1 << 32) | (0x053 << 16) | (0x15 << 8) | 16;
+
+    match color_format {
+        A8B8G8R8_SRGB => (Format::R8G8B8A8Srgb, 4),
+        R5G6B5 => (Format::B5G6R5Unorm, 2),
+        A8R8G8B8 => (Format::B8G8R8A8Unorm, 4),
+        A4B4G4R4 => (Format::R4G4B4A4Unorm, 2),
+        // A8B8G8R8, X8B8G8R8, and any unknown format default to RGBA8.
+        _ => (Format::R8G8B8A8Unorm, 4),
+    }
+}
+
+/// The backend-erased executor surface `application` boot consumes.
+///
+/// The channel backend seam plus the syncpoint seam and shutdown (C# reaches
+/// the same members through the `IRenderer`-agnostic `GpuContext`).
+pub trait GpuExecutorHandle: GpuChannelBackend + Send + Sync + std::fmt::Debug {
+    /// The syncpoint seam for `nvdrv` (see [`GpuExecutor::syncpoints`]).
+    fn syncpoints(&self) -> Arc<dyn GpuSyncpoints>;
+    /// Number of frames presented through the host GPU window so far.
+    fn presented_frames(&self) -> u64;
+    /// Stop the GPU thread and wait for it to exit.
+    fn stop(&self);
+}
+
+/// Build the GPU stack over `view` and start `GPU.MainThread` with the given
+/// [`GraphicsConfig`].
+///
+/// Selects `backend` (`"vulkan"`, `"opengl"`, `"null"`, or `""` for auto) and
+/// returns the executor handle plus the shared [`VulkanWindow`] handle when
+/// running on Vulkan so a windowing host can attach a native OS surface.
+#[must_use]
+pub fn start_with_backend_and_config(
+    backend: &str,
+    view: GuestMemoryView,
+    mut config: GraphicsConfig,
+) -> (Arc<dyn GpuExecutorHandle>, Option<Arc<VulkanWindow>>) {
+    if backend.eq_ignore_ascii_case("null") {
+        eprintln!("[gpu] backend: NullRenderer");
+        return (
+            GpuExecutor::start_with_config(NullRenderer, view, config),
+            None,
+        );
+    }
+    if backend.eq_ignore_ascii_case("opengl") || backend.eq_ignore_ascii_case("gl") {
+        config.enable_spirv_compilation_on_vulkan = false;
+        match ThreadedRenderer::try_new(GlRenderer::new) {
+            Ok(renderer) => {
+                eprintln!("[gpu] backend: OpenGL");
+                return (GpuExecutor::start_with_config(renderer, view, config), None);
+            }
+            Err(err) => {
+                eprintln!("[gpu] OpenGL unavailable ({err:?}); falling back to Vulkan");
+            }
+        }
+    }
+    match VulkanRenderer::new_present_capable().or_else(|_| VulkanRenderer::new()) {
+        Ok(renderer) => {
+            let win = renderer.window_arc();
+            eprintln!("[gpu] backend: Vulkan");
+            (
+                GpuExecutor::start_with_config(renderer, view, config),
+                Some(win),
+            )
+        }
+        Err(err) => {
+            eprintln!("[gpu] Vulkan unavailable ({err:?}); backend: NullRenderer");
+            (
+                GpuExecutor::start_with_config(NullRenderer, view, config),
+                None,
+            )
+        }
+    }
+}
+
+/// Build the GPU stack over `view` and start `GPU.MainThread`.
+///
+/// Selects `backend` (`"vulkan"`, `"null"`, or `""` for auto) and returns the
+/// executor handle plus the shared [`VulkanWindow`] handle when running on
+/// Vulkan so a windowing host can attach a native OS surface.
+#[must_use]
+pub fn start_with_backend(
+    backend: &str,
+    view: GuestMemoryView,
+) -> (Arc<dyn GpuExecutorHandle>, Option<Arc<VulkanWindow>>) {
+    start_with_backend_and_config(backend, view, GraphicsConfig::default())
+}
+
+/// Build the GPU stack over the guest's memory `view` with the selected
+/// backend and start the `GPU.MainThread` dispatch loop.
+#[must_use]
+pub fn start(view: GuestMemoryView) -> Arc<dyn GpuExecutorHandle> {
+    let choice = std::env::var("RYUJINX_RENDERER").unwrap_or_default();
+    start_with_backend(&choice, view).0
+}
+
+/// One GPU channel: created at `/dev/nvhost-gpu` open, its processor context
+/// (the engine set) materializes when `BindChannel` attaches an address space
+/// -- the C# split between `GpuContext.CreateChannel()` (constructor) and
+/// `Channel.BindMemory` (as-gpu `BindChannel`).
+struct ChannelSlot<R: Renderer + 'static> {
+    channel: Arc<GpuChannel>,
+    processor: Option<Arc<ChannelProcessorContext<R>>>,
+}
+
+/// The live GPU executor (see module docs). Generic over the backend
+/// renderer; [`start`] performs the runtime selection.
+pub struct GpuExecutor<R: Renderer + 'static> {
+    context: Arc<GpuContext<R>>,
+    device: Arc<GPFifoDevice>,
+    host1x: Host1xExecutor,
+    channels: Mutex<HashMap<u64, ChannelSlot<R>>>,
+    address_spaces: Mutex<HashMap<u64, Arc<MemoryManager>>>,
+    next_id: AtomicU64,
+    presented_frames: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl<R: Renderer + 'static> std::fmt::Debug for GpuExecutor<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuExecutor")
+            .field("channels", &self.channels.lock().len())
+            .field("address_spaces", &self.address_spaces.lock().len())
+            .field(
+                "presented_frames",
+                &self.presented_frames.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: Renderer + 'static> GpuExecutor<R> {
+    /// Build the GPU stack over the guest's memory `view` with `renderer` and
+    /// start the `GPU.MainThread` dispatch loop using default [`GraphicsConfig`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the GPU thread cannot be spawned.
+    #[must_use]
+    pub fn start_with(renderer: R, view: GuestMemoryView) -> Arc<Self> {
+        Self::start_with_config(renderer, view, GraphicsConfig::default())
+    }
+
+    /// Build the GPU stack over the guest's memory `view` with `renderer` and
+    /// `config`, and start the `GPU.MainThread` dispatch loop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the GPU thread cannot be spawned.
+    #[must_use]
+    pub fn start_with_config(
+        renderer: R,
+        view: GuestMemoryView,
+        config: GraphicsConfig,
+    ) -> Arc<Self> {
+        let context = Arc::new(GpuContext::new(renderer, config, DirtyHacks::default()));
+        let host1x = Host1xExecutor::new(view.clone(), context.synchronization_arc());
+        context.register_process(GUEST_PID, Box::new(GuestCpuMemory::new(view)));
+
+        let device = Arc::new(GPFifoDevice::new());
+        let presented_frames = Arc::new(AtomicU64::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let thread = {
+            let context = Arc::clone(&context);
+            let device = Arc::clone(&device);
+            let presented_frames = Arc::clone(&presented_frames);
+            let running = Arc::clone(&running);
+            std::thread::Builder::new()
+                .name("GPU.MainThread".into())
+                .spawn(move || {
+                    // C# gpuLoop: claim the GPU thread (populates renderer
+                    // capabilities), then wait-dispatch-present until stopped.
+                    let trace = std::env::var_os("RYUJINX_GPU_TRACE").is_some();
+                    context.set_gpu_thread();
+                    let _ = ready_tx.send(());
+                    while running.load(Ordering::Acquire) {
+                        if device.wait_for_commands() {
+                            device.dispatch_calls(&|| context.run_deferred_actions());
+                            if trace {
+                                let sync = context.synchronization_arc();
+                                let values: Vec<u32> =
+                                    (0..4).map(|id| sync.get_syncpoint_value(id)).collect();
+                                eprintln!("[gpu-trace] dispatched; syncpoints[0..4]={values:?}");
+                            }
+                        } else {
+                            // Clear any interrupt raised to wake for display present
+                            // when no FIFO command buffers were queued.
+                            device.clear_interrupt();
+                            context.run_deferred_actions();
+                        }
+
+                        while context.window().consume_frame_available() {
+                            if context.present(Box::new(|| {})) {
+                                let n = presented_frames.fetch_add(1, Ordering::AcqRel) + 1;
+                                if trace {
+                                    eprintln!("[gpu-trace] presented frame #{n}");
+                                }
+                            }
+                        }
+                    }
+                })
+                .expect("spawn GPU.MainThread")
+        };
+        // Wait for `GPU.MainThread` to finish `set_gpu_thread()` (populating
+        // renderer capabilities) before callers can bind channels against it.
+        let _ = ready_rx.recv();
+
+        Arc::new(Self {
+            context,
+            device,
+            host1x,
+            channels: Mutex::new(HashMap::new()),
+            address_spaces: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            presented_frames,
+            running,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// The syncpoint seam for `nvdrv`, backed by this executor's
+    /// synchronization manager -- the same counters the dispatched pushbuffer
+    /// methods increment.
+    #[must_use]
+    pub fn syncpoints(&self) -> Arc<dyn GpuSyncpoints> {
+        Arc::new(GpuBackedSyncpoints::new(self.context.synchronization_arc()))
+    }
+
+    /// The GPU context (diagnostics/integration).
+    #[must_use]
+    pub const fn context(&self) -> &Arc<GpuContext<R>> {
+        &self.context
+    }
+
+    /// Number of frames presented through the host GPU window so far.
+    #[must_use]
+    pub fn presented_frames(&self) -> u64 {
+        self.presented_frames.load(Ordering::Acquire)
+    }
+
+    /// Stop the GPU thread and wait for it to exit, flushing any pending
+    /// shader cache writes and disposing GPU process caches.
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Release);
+        // Interrupt aborts any remaining entries in `dispatch_calls` and wakes
+        // `wait_for_commands` so `GPU.MainThread` exits promptly.
+        self.device.interrupt();
+        let thread = self.thread.lock().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        // Release channel contexts and process caches so `ShaderCache::drop`
+        // flushes all pending SPIR-V binaries through `BackgroundDiskCacheWriter`.
+        self.channels.lock().clear();
+        self.context.dispose();
+    }
+
+    fn mint_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl<R: Renderer + 'static> GpuExecutorHandle for GpuExecutor<R> {
+    fn syncpoints(&self) -> Arc<dyn GpuSyncpoints> {
+        Self::syncpoints(self)
+    }
+
+    fn presented_frames(&self) -> u64 {
+        Self::presented_frames(self)
+    }
+
+    fn stop(&self) {
+        Self::stop(self);
+    }
+}
+
+impl<R: Renderer + 'static> Drop for GpuExecutor<R> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
+    fn create_channel(&self) -> u64 {
+        let id = self.mint_id();
+        let channel = Arc::new(GpuChannel::new(Arc::clone(&self.device)));
+        self.channels.lock().insert(
+            id,
+            ChannelSlot {
+                channel,
+                processor: None,
+            },
+        );
+        id
+    }
+
+    fn destroy_channel(&self, channel: u64) {
+        self.channels.lock().remove(&channel);
+    }
+
+    fn create_address_space(&self) -> u64 {
+        let id = self.mint_id();
+        let manager = Arc::new(self.context.create_memory_manager(GUEST_PID, 0));
+        self.address_spaces.lock().insert(id, manager);
+        id
+    }
+
+    fn as_map(&self, as_id: u64, cpu_va: u64, gpu_va: u64, size: u64, kind: u8) {
+        let Some(manager) = self.address_spaces.lock().get(&as_id).cloned() else {
+            eprintln!("[gpu-exec] as_map on unknown address space {as_id}");
+            return;
+        };
+        manager.map(cpu_va, gpu_va, size, PteKind::from_raw(kind));
+    }
+
+    fn as_unmap(&self, as_id: u64, gpu_va: u64, size: u64) {
+        let Some(manager) = self.address_spaces.lock().get(&as_id).cloned() else {
+            eprintln!("[gpu-exec] as_unmap on unknown address space {as_id}");
+            return;
+        };
+        manager.unmap(gpu_va, size);
+    }
+
+    fn bind_channel(&self, channel: u64, as_id: u64) {
+        let Some(manager) = self.address_spaces.lock().get(&as_id).cloned() else {
+            eprintln!("[gpu-exec] bind_channel to unknown address space {as_id}");
+            return;
+        };
+        let Some(physical) = self.context.physical_memory(GUEST_PID) else {
+            unreachable!("GUEST_PID is registered in start()");
+        };
+        // Builds the engine set over the bound memory (C# Channel.BindMemory;
+        // the processor context is the GPFifoProcessor ownership half). The
+        // channel Arc is cloned out so the context is constructed without
+        // holding the table lock.
+        let gpu_channel = self
+            .channels
+            .lock()
+            .get(&channel)
+            .map(|s| Arc::clone(&s.channel));
+        let Some(gpu_channel) = gpu_channel else {
+            eprintln!("[gpu-exec] bind_channel on unknown channel {channel}");
+            return;
+        };
+        let processor =
+            ChannelProcessorContext::new(Arc::clone(&self.context), gpu_channel, manager, physical);
+        processor.initialize_state();
+        if let Some(slot) = self.channels.lock().get_mut(&channel) {
+            slot.processor = Some(processor);
+        }
+    }
+
+    fn push_entries(&self, channel: u64, entries: &[u64]) {
+        let processor = self
+            .channels
+            .lock()
+            .get(&channel)
+            .and_then(|s| s.processor.clone());
+        let Some(processor) = processor else {
+            eprintln!("[gpu-exec] push_entries on unbound channel {channel}; entries dropped");
+            return;
+        };
+        if std::env::var_os("RYUJINX_GPU_TRACE").is_some() {
+            let mm = processor.memory_manager();
+            for &raw in entries {
+                // GpEntry: word0 bits 2..32 = va low (4-byte units), word1
+                // bits 0..8 = va high, bits 10..31 = word count (the
+                // `GPFifoDevice::create_command_buffer` decode).
+                let va = (raw & 0xFFFF_FFFC) | (((raw >> 32) & 0xFF) << 32);
+                let words = (raw >> 42) & 0x1F_FFFF;
+                let mapped = mm.is_mapped(va);
+                eprintln!("[gpu-trace] entry va={va:#x} words={words} mapped={mapped}");
+            }
+        }
+        self.device
+            .push_entries(processor as Arc<dyn FifoProcessor>, entries);
+    }
+
+    fn push_host_command_buffer(&self, channel: u64, words: &[u32]) {
+        let processor = self
+            .channels
+            .lock()
+            .get(&channel)
+            .and_then(|s| s.processor.clone());
+        let Some(processor) = processor else {
+            eprintln!("[gpu-exec] host command buffer on unbound channel {channel}; dropped");
+            return;
+        };
+        let words: Vec<i32> = words
+            .iter()
+            .map(|&w| i32::from_ne_bytes(w.to_ne_bytes()))
+            .collect();
+        self.device
+            .push_host_command_buffer(processor as Arc<dyn FifoProcessor>, words);
+    }
+
+    fn signal_new_entries(&self) {
+        self.device.signal_new_entries();
+    }
+
+    fn interrupt(&self) {
+        self.device.interrupt();
+    }
+
+    fn enqueue_display_frame(
+        &self,
+        frame: DisplayFrameRequest,
+        release: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let (format, bpp) = map_display_color_format(frame.color_format);
+        let (aspect_x, aspect_y) = match (u16::try_from(frame.width), u16::try_from(frame.height)) {
+            (Ok(w), Ok(h)) if w > 0 && h > 0 => (f32::from(w), f32::from(h)),
+            _ => (16.0, 9.0),
+        };
+        let crop = ImageCrop {
+            left: frame.crop_left,
+            right: frame.crop_right,
+            top: frame.crop_top,
+            bottom: frame.crop_bottom,
+            flip_x: frame.flip_x,
+            flip_y: frame.flip_y,
+            is_stretched: false,
+            aspect_ratio_x: aspect_x,
+            aspect_ratio_y: aspect_y,
+        };
+        self.context.window().enqueue_frame_thread_safe(
+            GUEST_PID,
+            frame.cpu_address,
+            frame.width,
+            frame.height,
+            frame.stride,
+            frame.is_linear,
+            frame.gob_blocks_in_y,
+            format,
+            bpp,
+            crop,
+            Box::new(|_| {}),
+            Box::new(move |_| release()),
+            Box::new(()),
+        )
+    }
+
+    fn signal_frame_ready(&self) {
+        self.context.window().signal_frame_ready();
+    }
+
+    fn map_host1x_buffer(&self, cpu_va: u64, size: u64) -> Option<u32> {
+        self.host1x.map_buffer(cpu_va, size)
+    }
+
+    fn submit_host1x_commands(&self, words: &[i32]) {
+        self.host1x.submit(words);
+    }
+
+    fn submit_host1x_guest_buffer(&self, cpu_va: u64, words_count: usize) {
+        self.host1x.submit_guest_buffer(cpu_va, words_count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GpuChannelBackend, GpuExecutor};
+    use ryujinx_cpu::HostMappedAddressSpace;
+    use ryujinx_graphics_gal::BackendRenderer;
+    use ryujinx_horizon::services::gpu_backend::DisplayFrameRequest;
+    use ryujinx_kernel::memory::KMemoryPermission;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// End-to-end fence loop: an ioctl-shaped submit (map guest memory into
+    /// the GPU address space, push a host syncpoint-increment buffer, signal)
+    /// must increment the shared syncpoint ON THE GPU THREAD -- the contract
+    /// `SubmitGpfifo`'s deferred fences rely on.
+    #[test]
+    fn host_command_buffer_increments_syncpoint_on_gpu_thread() {
+        let mut space = HostMappedAddressSpace::new(8);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 4, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+
+        let gpu = GpuExecutor::start_with(super::NullRenderer, space.memory_view());
+        let syncpoints = gpu.syncpoints();
+
+        let channel = gpu.create_channel();
+        let as_id = gpu.create_address_space();
+        gpu.bind_channel(channel, as_id);
+
+        let before = syncpoints.read(9).expect("syncpoint 9 readable");
+
+        // GPFIFO class: SyncpointValue = 0, then two SyncpointAction(9,
+        // increment) -- the exact shape of C# CreateIncrementCommandBuffer
+        // minus the WFI.
+        let incr = (9u32 << 8) | 1;
+        gpu.push_host_command_buffer(
+            channel,
+            &[0x2001_001C, 0, 0x2001_001D, incr, 0x2001_001D, incr],
+        );
+        gpu.signal_new_entries();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let value = syncpoints.read(9).expect("syncpoint 9 readable");
+            if value == before + 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "syncpoint 9 stuck at {value}"
+            );
+            std::thread::yield_now();
+        }
+
+        gpu.stop();
+    }
+
+    /// A submit on a channel that was never bound to an address space is
+    /// rejected loudly instead of faulting (C# would NRE on the null memory
+    /// manager; the guest always binds before submitting).
+    #[test]
+    fn unbound_channel_drops_work() {
+        let mut space = HostMappedAddressSpace::new(8);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 1, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+
+        let gpu = GpuExecutor::start_with(super::NullRenderer, space.memory_view());
+        let channel = gpu.create_channel();
+        gpu.push_entries(channel, &[0]);
+        gpu.push_host_command_buffer(channel, &[0x2001_001C, 0]);
+        gpu.signal_new_entries();
+        gpu.stop();
+    }
+
+    /// End-to-end display presentation: enqueueing a `DisplayFrameRequest` and
+    /// signalling frame-ready + interrupt wakes `GPU.MainThread`, presents the
+    /// texture through the renderer window, increments `presented_frames`, and
+    /// invokes the `BufferQueue` release callback.
+    #[test]
+    fn display_frame_presents_and_invokes_release_callback() {
+        let mut space = HostMappedAddressSpace::new(16);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 8, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+
+        // Write a non-zero 64x64 RGBA8 framebuffer into guest memory.
+        let view = space.memory_view();
+        let fb = vec![0xAAu8; 64 * 64 * 4];
+        view.write(base, &fb);
+
+        let gpu = GpuExecutor::start_with(super::NullRenderer, view);
+        let released = Arc::new(AtomicBool::new(false));
+        let released_flag = Arc::clone(&released);
+
+        let frame = DisplayFrameRequest {
+            cpu_address: base,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            is_linear: true,
+            gob_blocks_in_y: 1,
+            color_format: (0x1 << 32) | (0x053 << 16) | (0x21 << 8) | 32,
+            crop_left: 0,
+            crop_top: 0,
+            crop_right: 64,
+            crop_bottom: 64,
+            flip_x: false,
+            flip_y: false,
+        };
+        assert!(gpu.enqueue_display_frame(
+            frame,
+            Arc::new(move || released_flag.store(true, Ordering::Release)),
+        ));
+        gpu.signal_frame_ready();
+        gpu.interrupt();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !released.load(Ordering::Acquire) || gpu.presented_frames() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "frame did not present/release in time (presented={}, released={})",
+                gpu.presented_frames(),
+                released.load(Ordering::Acquire),
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(gpu.presented_frames(), 1);
+        gpu.stop();
+    }
+
+    /// End-to-end Vulkan display presentation: guest framebuffer in RAM ->
+    /// `GpuExecutor` with real `VulkanRenderer::new_present_capable()` ->
+    /// `GpuContext::present` -> `VulkanWindow` swapchain blit -> screenshot
+    /// pixel readback verifies the exact guest color reached the swapchain.
+    #[test]
+    fn vulkan_display_frame_presents_and_captures_guest_pixels() {
+        let Ok(renderer) = super::VulkanRenderer::new_present_capable() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        if !renderer.device().swapchain_supported()
+            || !renderer.device().headless_surface_supported()
+        {
+            eprintln!("skipping: headless Vulkan present unsupported");
+            return;
+        }
+
+        let mut space = HostMappedAddressSpace::new(16);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 8, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+
+        // Fill a 64x64 linear RGBA8 guest framebuffer with solid green [0, 255, 0, 255]
+        // (green is channel 1 in both RGBA8 and BGRA8 swapchains).
+        let view = space.memory_view();
+        let mut fb = vec![0u8; 64 * 64 * 4];
+        for px in fb.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 255, 0, 255]);
+        }
+        view.write(base, &fb);
+
+        let gpu = GpuExecutor::start_with(renderer, view);
+        gpu.context().renderer().window().request_screenshot();
+
+        let released = Arc::new(AtomicBool::new(false));
+        let released_flag = Arc::clone(&released);
+        let frame = DisplayFrameRequest {
+            cpu_address: base,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            is_linear: true,
+            gob_blocks_in_y: 1,
+            color_format: (0x1 << 32) | (0x053 << 16) | (0x21 << 8) | 32,
+            crop_left: 0,
+            crop_top: 0,
+            crop_right: 64,
+            crop_bottom: 64,
+            flip_x: false,
+            flip_y: false,
+        };
+        assert!(gpu.enqueue_display_frame(
+            frame,
+            Arc::new(move || released_flag.store(true, Ordering::Release)),
+        ));
+        gpu.signal_frame_ready();
+        gpu.interrupt();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !released.load(Ordering::Acquire) || gpu.presented_frames() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Vulkan frame did not present in time"
+            );
+            std::thread::yield_now();
+        }
+        let shot = gpu
+            .context()
+            .renderer()
+            .window()
+            .take_screenshot()
+            .expect("Vulkan swapchain screenshot captured");
+        assert_eq!((shot.width, shot.height), (64, 64));
+        assert_eq!(
+            &shot.data[0..4],
+            &[0, 255, 0, 255],
+            "presented swapchain pixel matches guest FB"
+        );
+        gpu.stop();
+    }
+}

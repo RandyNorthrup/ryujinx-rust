@@ -1,0 +1,27 @@
+//! GPU engine subsystem -- 3D, compute, 2D, DMA, FIFO, and macro engines.
+
+/// Production `ProcessorContext` owning the engine subchannel classes.
+pub mod channel_context;
+/// Hardware reset register table for newly opened Maxwell GPU channels.
+pub mod channel_initialization;
+pub mod compute;
+pub mod conditional_render_enabled;
+pub mod device_state_with_shadow;
+pub mod dma;
+pub mod gpfifo;
+pub mod inline_to_memory;
+pub mod mme;
+pub mod set_mme_shadow_ram_control_mode;
+pub mod shader_texture;
+pub mod shadow_state;
+pub mod threed;
+pub mod twod;
+pub mod types;
+
+#[cfg(test)]
+pub(crate) mod test_utils;
+
+pub use conditional_render_enabled::ConditionalRenderEnabled;
+pub use device_state_with_shadow::DeviceStateWithShadow;
+pub use set_mme_shadow_ram_control_mode::SetMmeShadowRamControlMode;
+pub use shadow_state::IShadowState;
