@@ -33,7 +33,8 @@ sudo apt-get install -y \
   pkg-config cmake clang libclang-dev \
   libasound2-dev libopus-dev libzstd-dev libudev-dev \
   libgtk-3-dev libxkbcommon-dev \
-  libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+  libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+  libavfilter-dev libavdevice-dev libswresample-dev
 ```
 
 ### Build & Test
