@@ -31,6 +31,39 @@ pub struct ServiceContext<'a> {
 pub trait RequestMemory {
     /// Read `size` bytes at guest `address` (absent bytes read as 0).
     fn read(&self, address: u64, size: usize) -> Vec<u8>;
+
+    /// Map a guest NRO image (`nro_addr..nro_addr+nro_size`) and optional
+    /// contiguous BSS (`bss_addr..bss_addr+bss_size`) into executable process
+    /// code memory, returning the mapped base VA (`ldr:ro` `LoadNro`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a Horizon result code if mapping fails.
+    fn map_nro(
+        &self,
+        nro_addr: u64,
+        _nro_size: u64,
+        _bss_addr: u64,
+        _bss_size: u64,
+    ) -> Result<u64, u32> {
+        Ok(nro_addr)
+    }
+
+    /// Unmap a previously mapped NRO image (`ldr:ro` `UnloadNro`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a Horizon result code if unmapping fails.
+    fn unmap_nro(
+        &self,
+        _mapped_addr: u64,
+        _nro_addr: u64,
+        _nro_size: u64,
+        _bss_addr: u64,
+        _bss_size: u64,
+    ) -> Result<(), u32> {
+        Ok(())
+    }
 }
 
 /// A service command's result: a `Result` code plus CMIF output and any
@@ -91,6 +124,11 @@ impl ServiceReply {
 /// to serve their concurrent `svcSendSyncRequest`s -- mirroring how Switch services
 /// serve many client threads.
 pub trait IpcService: Send {
+    /// Concrete type name of this service for diagnostic logging.
+    fn service_type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Handle the command identified by `ctx.command_id`.
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply;
 
@@ -247,6 +285,13 @@ pub fn dispatch_parsed(
         };
         service.dispatch_with_memory(&ctx, in_objects, memory)
     };
+    if reply.result == crate::services::UNKNOWN_COMMAND {
+        tracing::warn!(
+            service = service.service_type_name(),
+            command_id = header.command_id,
+            "unimplemented IPC command"
+        );
+    }
     Ok((request.kind, reply))
 }
 

@@ -196,11 +196,100 @@ fn block_conditions_match(blocks: &[BasicBlock], current_index: usize, query_ind
     is_same_condition(*current_branch.source(0), *query_branch.source(0), blocks)
 }
 
-/// Returns `true` if two condition operands are equivalent.
-///
-/// In C# this uses `AsgOp` to compare defining operations. Here we check
-/// value equality for constants and variable-id equality for locals.
-fn is_same_condition(current: Operand, query: Operand, _blocks: &[BasicBlock]) -> bool {
-    // Direct operand comparison (covers constants, same local var id).
-    is_same_operand(current, query)
+/// Finds the defining [`Operation`] of a `LocalVariable` operand anywhere in
+/// `blocks`.
+fn find_def_op_in_blocks(blocks: &[BasicBlock], operand: Operand) -> Option<&Operation> {
+    if operand.op_type != OperandType::LocalVariable {
+        return None;
+    }
+    for block in blocks {
+        for node in &block.operations {
+            if let Some(op) = node.as_operation() {
+                if op.dest().is_some_and(|d| {
+                    d.op_type == OperandType::LocalVariable && d.value == operand.value
+                }) {
+                    return Some(op);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if two condition operands are equivalent (mirrors C#
+/// `Utils.IsSameCondition`).
+fn is_same_condition(current: Operand, query: Operand, blocks: &[BasicBlock]) -> bool {
+    if is_same_operand(current, query) {
+        return true;
+    }
+    let (Some(current_op), Some(query_op)) = (
+        find_def_op_in_blocks(blocks, current),
+        find_def_op_in_blocks(blocks, query),
+    ) else {
+        return false;
+    };
+    current_op.inst == query_op.inst && are_all_sources_equal(current_op, query_op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_last_operation_matches_equivalent_branch_condition_ops() {
+        let cond_a = Operand::local(10);
+        let cond_b = Operand::local(20);
+        let handle_a = Operand::from_cbuf(2, 8);
+        let handle_b = Operand::from_cbuf(2, 16);
+        let phi_dest = Operand::local(30);
+
+        // Block 0: cond_a = CompareEqual(cbuf(2, 0), 1); BranchIfFalse(cond_a) -> next=1
+        let mut b0 = BasicBlock::new();
+        b0.index = 0;
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::COMPARE_EQUAL,
+            Some(cond_a),
+            vec![Operand::from_cbuf(2, 0), Operand::constant(1)],
+        )));
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BRANCH_IF_FALSE,
+            None,
+            vec![cond_a],
+        )));
+        b0.set_next(Some(1));
+        b0.set_branch(Some(2));
+
+        // Block 1 (guarded by cond_a)
+        let mut b1 = BasicBlock::new();
+        b1.index = 1;
+        b1.predecessors.push(0);
+
+        // Block 2 (merge + second identical condition cond_b)
+        let mut b2 = BasicBlock::new();
+        b2.index = 2;
+        b2.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::COMPARE_EQUAL,
+            Some(cond_b),
+            vec![Operand::from_cbuf(2, 0), Operand::constant(1)],
+        )));
+        b2.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BRANCH_IF_FALSE,
+            None,
+            vec![cond_b],
+        )));
+        b2.set_next(Some(3));
+
+        // Block 3 (guarded by cond_b, uses phi)
+        let mut b3 = BasicBlock::new();
+        b3.index = 3;
+        b3.predecessors.push(2);
+
+        let mut phi = PhiNode::new(phi_dest);
+        phi.add_source(2, handle_b);
+        phi.add_source(1, handle_a);
+
+        let blocks = vec![b0, b1, b2, b3];
+        let resolved = find_last_operation(phi_dest, &blocks, 3, &[phi], true);
+        assert_eq!(resolved, handle_a);
+    }
 }

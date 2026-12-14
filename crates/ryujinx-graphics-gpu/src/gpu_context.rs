@@ -381,7 +381,8 @@ impl<R: Renderer> GpuContext<R> {
             if trace {
                 let after_count = texture_cache.lock().indexed_count();
                 eprintln!(
-                    "[gpu-present] addr={addr:#x} size={}x{} fmt={:?} linear={} gob_y={} cache_cnt={before_count}->{after_count} has_data={}",
+                    "[gpu-present] addr={addr:#x} len={:#x} size={}x{} fmt={:?} linear={} gob_y={} cache_cnt={before_count}->{after_count} has_data={}",
+                    pt.range.total_size(),
                     pt.info.width,
                     pt.info.height,
                     pt.info.format_info.format,

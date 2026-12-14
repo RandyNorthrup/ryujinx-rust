@@ -1546,8 +1546,7 @@ fn emit_shl_imm(
 
     let res = ctx.ctx.allocate_local(OperandType::I64);
 
-    // Note: condition is ported faithfully from C#.
-    if shift_lsb >= e_size {
+    if shift_lsb < e_size {
         let shift_c = ctx.ctx.const_i32(shift_lsb as i32);
         let shl = ctx.ctx.shift_left(op_val, shift_c);
         ctx.ctx.copy_to(res, shl);

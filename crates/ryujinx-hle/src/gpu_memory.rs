@@ -429,4 +429,38 @@ mod tests {
             vec![0xAA, 0xBB, 0xCC, 0xDD]
         );
     }
+
+    /// Regression test for the AB-BA deadlock between `HostReservation::mappings`
+    /// (held during `write_bytes` / `read_bytes`) and `MemoryTracking` (which
+    /// calls `ViewTrackable::is_range_mapped` while holding its lock).
+    #[test]
+    fn concurrent_tracked_write_fault_and_signal_do_not_deadlock() {
+        use ryujinx_memory::tracking::RegionFlags;
+        use std::sync::Arc;
+
+        let (mem, base) = mapped_backend(4);
+        let mem = Arc::new(mem);
+        let handle = mem.begin_tracking(base, PAGE_SIZE, 0, RegionFlags::NONE);
+
+        let mem_reader = Arc::clone(&mem);
+        let reader = std::thread::spawn(move || {
+            for i in 0..200u64 {
+                // Signal on an adjacent un-tracked page to force `is_range_mapped`
+                // while holding `MemoryTracking`'s internal mutex.
+                let _ = mem_reader.get_span(base + (1 + (i % 3)) * PAGE_SIZE, 16, true);
+            }
+        });
+
+        for i in 0..200u8 {
+            handle.reprotect(false);
+            mem.write_untracked(
+                base + 32,
+                &[i, i.wrapping_add(1), i.wrapping_add(2), i.wrapping_add(3)],
+            );
+        }
+
+        reader
+            .join()
+            .expect("concurrent signal thread finished without deadlock");
+    }
 }

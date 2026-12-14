@@ -44,16 +44,20 @@ pub fn run_pass(
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
 ) {
-    let phi_nodes: Vec<PhiNode> = blocks[block_index]
-        .operations
+    // Collect phi nodes and SSA definitions across ALL basic blocks (mirroring
+    // C#'s global `operand.AsgOp` pointers), because bindless handles are often
+    // computed in a dominating entry block and sampled inside a conditional
+    // successor block.
+    let phi_nodes: Vec<PhiNode> = blocks
         .iter()
+        .flat_map(|b| b.operations.iter())
         .filter_map(|n| match n {
             IrNode::Phi(p) => Some(p.clone()),
             _ => None,
         })
         .collect();
 
-    let def_map = build_def_map(&blocks[block_index]);
+    let mut def_map = build_def_map(blocks);
 
     let mut i = 0;
     while i < blocks[block_index].operations.len() {
@@ -83,10 +87,12 @@ pub fn run_pass(
             blocks,
             block_index,
             &phi_nodes,
+            &def_map,
             resource_manager,
             gpu_accessor,
             i,
         ) {
+            def_map = build_def_map(blocks);
             i += inserted + 1;
             continue;
         }
@@ -124,6 +130,7 @@ pub fn run_pass(
 
         // Remove the now-shifted texture op.
         blocks[block_index].operations.remove(i + n_dests);
+        def_map = build_def_map(blocks);
         // Advance past the inserted copies.
         i += n_dests;
     }
@@ -133,56 +140,82 @@ pub fn run_pass(
 // Analysis helpers
 // ---------------------------------------------------------------------------
 
-/// Map `LocalVariable` id -> index in `block.operations` of the defining
-/// node.
-fn build_def_map(block: &BasicBlock) -> HashMap<i32, usize> {
+/// Map `LocalVariable` id -> `(block_index, op_index)` of the defining node
+/// across the entire shader CFG.
+fn build_def_map(blocks: &[BasicBlock]) -> HashMap<i32, (usize, usize)> {
     let mut map = HashMap::new();
-    for (idx, node) in block.operations.iter().enumerate() {
-        if let Some(d) = node.dest() {
-            if d.op_type == OperandType::LocalVariable {
-                map.insert(d.value, idx);
+    for (blk_idx, block) in blocks.iter().enumerate() {
+        for (op_idx, node) in block.operations.iter().enumerate() {
+            if let Some(d) = node.dest() {
+                if d.op_type == OperandType::LocalVariable {
+                    map.insert(d.value, (blk_idx, op_idx));
+                }
             }
         }
     }
     map
 }
 
-/// Returns the defining [`Operation`] for a `LocalVariable` operand.
+/// Returns the defining [`Operation`] for a `LocalVariable` operand anywhere in
+/// `blocks`.
 fn find_def_op<'a>(
-    block: &'a BasicBlock,
-    def_map: &HashMap<i32, usize>,
+    blocks: &'a [BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
     operand: Operand,
 ) -> Option<&'a Operation> {
     if operand.op_type != OperandType::LocalVariable {
         return None;
     }
-    let &idx = def_map.get(&operand.value)?;
-    block.operations[idx].as_operation()
+    let &(blk_idx, op_idx) = def_map.get(&operand.value)?;
+    blocks[blk_idx].operations[op_idx].as_operation()
 }
 
-/// See-through a phi node where all sources are semantically the same
-/// `BitwiseOr` of two constant-buffer operands.
+/// See-through a phi node (recursively) where all leaves are semantically the
+/// same `BitwiseOr` of two constant-buffer operands.
 fn try_get_operation<'a>(
     operand: Operand,
-    block: &'a BasicBlock,
-    def_map: &HashMap<i32, usize>,
+    blocks: &'a [BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
     phi_nodes: &[PhiNode],
 ) -> Option<&'a Operation> {
     if operand.op_type == OperandType::LocalVariable {
-        if let Some(phi) = find_phi_for_operand(operand, phi_nodes) {
-            if phi.sources_count() == 0 {
-                return None;
-            }
-            let first = *phi.source(0);
-            for idx in 1..phi.sources_count() {
-                if !is_same_operand_deep(first, *phi.source(idx), block, def_map) {
+        if find_phi_for_operand(operand, phi_nodes).is_some() {
+            let mut leaves = Vec::new();
+            let mut visited = Vec::new();
+            collect_phi_leaves(operand, phi_nodes, &mut visited, &mut leaves);
+            let &first = leaves.first()?;
+            for &leaf in &leaves[1..] {
+                if !is_same_operand_deep(first, leaf, blocks, def_map) {
                     return None;
                 }
             }
-            return find_def_op(block, def_map, first);
+            return find_def_op(blocks, def_map, first);
         }
     }
-    find_def_op(block, def_map, operand)
+    find_def_op(blocks, def_map, operand)
+}
+
+/// Flattens nested `PhiNode` chains into their non-phi leaf operands (breaking
+/// phi cycles via `visited`).
+fn collect_phi_leaves(
+    operand: Operand,
+    phi_nodes: &[PhiNode],
+    visited: &mut Vec<i32>,
+    out: &mut Vec<Operand>,
+) {
+    if operand.op_type == OperandType::LocalVariable {
+        if let Some(phi) = find_phi_for_operand(operand, phi_nodes) {
+            if visited.contains(&operand.value) {
+                return;
+            }
+            visited.push(operand.value);
+            for idx in 0..phi.sources_count() {
+                collect_phi_leaves(*phi.source(idx), phi_nodes, visited, out);
+            }
+            return;
+        }
+    }
+    out.push(operand);
 }
 
 /// Deep operand comparison: for two `LocalVariable` operands, check whether
@@ -191,15 +224,15 @@ fn try_get_operation<'a>(
 fn is_same_operand_deep(
     x: Operand,
     y: Operand,
-    block: &BasicBlock,
-    def_map: &HashMap<i32, usize>,
+    blocks: &[BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
 ) -> bool {
     if x.op_type != OperandType::LocalVariable || y.op_type != OperandType::LocalVariable {
         return false;
     }
     let (Some(x_op), Some(y_op)) = (
-        find_def_op(block, def_map, x),
-        find_def_op(block, def_map, y),
+        find_def_op(blocks, def_map, x),
+        find_def_op(blocks, def_map, y),
     ) else {
         return false;
     };
@@ -235,11 +268,11 @@ fn find_phi_for_operand(operand: Operand, phi_nodes: &[PhiNode]) -> Option<&PhiN
 fn get_source_for_masked_handle(
     op: &Operation,
     mask: u32,
-    def_map: &HashMap<i32, usize>,
-    block: &BasicBlock,
+    def_map: &HashMap<i32, (usize, usize)>,
+    blocks: &[BasicBlock],
 ) -> Option<Operand> {
-    let src0 = resolve_operand(*op.source(0), block, def_map);
-    let src1 = resolve_operand(*op.source(1), block, def_map);
+    let src0 = resolve_operand(*op.source(0), blocks, def_map);
+    let src1 = resolve_operand(*op.source(1), blocks, def_map);
 
     if src0.op_type == OperandType::ConstantBuffer && src1.op_type == OperandType::ConstantBuffer {
         return Some(if src0.cbuf_slot() == 1 { src1 } else { src0 });
@@ -260,15 +293,23 @@ fn get_source_for_masked_handle(
 }
 
 /// Resolve an operand through `Copy` chains / trivial assignments.
-fn resolve_operand(operand: Operand, block: &BasicBlock, def_map: &HashMap<i32, usize>) -> Operand {
-    if operand.op_type != OperandType::LocalVariable {
-        return operand;
-    }
-    let Some(op) = find_def_op(block, def_map, operand) else {
-        return operand;
-    };
-    if op.inst == Instruction::COPY && op.sources_count() == 1 {
-        return *op.source(0);
+fn resolve_operand(
+    mut operand: Operand,
+    blocks: &[BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
+) -> Operand {
+    for _ in 0..16 {
+        if operand.op_type != OperandType::LocalVariable {
+            break;
+        }
+        let Some(op) = find_def_op(blocks, def_map, operand) else {
+            break;
+        };
+        if op.inst == Instruction::COPY && op.sources_count() == 1 {
+            operand = *op.source(0);
+        } else {
+            break;
+        }
     }
     operand
 }
@@ -284,7 +325,7 @@ fn try_convert_bindless(
     blocks: &mut [BasicBlock],
     block_index: usize,
     phi_nodes: &[PhiNode],
-    def_map: &HashMap<i32, usize>,
+    def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     op_index: usize,
@@ -326,18 +367,19 @@ fn try_convert_bindless_sample(
     blocks: &mut [BasicBlock],
     block_index: usize,
     phi_nodes: &[PhiNode],
-    def_map: &HashMap<i32, usize>,
+    def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     op_index: usize,
 ) -> bool {
-    let block = &blocks[block_index];
-    let tex_op = block.operations[op_index].as_texture_op().unwrap();
+    let tex_op = blocks[block_index].operations[op_index]
+        .as_texture_op()
+        .unwrap();
 
     let mut bindless_handle = *tex_op.op.source(0);
 
     // See through Shuffle (used by some textureGrad implementations).
-    if let Some(shuffle_op) = find_def_op(block, def_map, bindless_handle) {
+    if let Some(shuffle_op) = find_def_op(blocks, def_map, bindless_handle) {
         if shuffle_op.inst == Instruction::SHUFFLE {
             bindless_handle = *shuffle_op.source(0);
         }
@@ -352,8 +394,9 @@ fn try_convert_bindless_sample(
         true,
     );
 
-    let block = &blocks[block_index];
-    let tex_op = block.operations[op_index].as_texture_op().unwrap();
+    let tex_op = blocks[block_index].operations[op_index]
+        .as_texture_op()
+        .unwrap();
 
     let rewrite_sampler_type = tex_op.sampler_type == SamplerType::TEXTURE_BUFFER
         || tex_op.op.inst == Instruction::TEXTURE_QUERY_SAMPLES
@@ -376,8 +419,7 @@ fn try_convert_bindless_sample(
     }
 
     // BitwiseOr pattern.
-    let block = &blocks[block_index];
-    let Some(combine_op) = try_get_operation(bindless_handle, block, def_map, phi_nodes) else {
+    let Some(combine_op) = try_get_operation(bindless_handle, blocks, def_map, phi_nodes) else {
         return false;
     };
     if combine_op.inst != Instruction::BITWISE_OR {
@@ -412,45 +454,53 @@ fn try_convert_bindless_sample(
         (src0_resolved, src1_resolved)
     };
 
-    let block = &blocks[block_index];
     let mut handle_type = TextureHandleType::SeparateSamplerHandle;
 
-    let src0_def = find_def_op(block, def_map, src0);
-    let src1_def = find_def_op(block, def_map, src1);
+    let src0_def = find_def_op(blocks, def_map, src0);
+    let src1_def = find_def_op(blocks, def_map, src1);
 
-    // Masked pattern: both sides are BitwiseAnd with complementary masks.
-    if let (Some(src0_op), Some(src1_op)) = (src0_def, src1_def) {
-        if src0_op.inst == Instruction::BITWISE_AND && src1_op.inst == Instruction::BITWISE_AND {
-            let mut tex_src = get_source_for_masked_handle(src0_op, 0xF_FFFF, def_map, block);
-            let mut samp_src = get_source_for_masked_handle(src1_op, 0xFFF0_0000, def_map, block);
+    // Match C# BindlessElimination.TryConvertBindless patterns:
+    // 1. Masked pattern: (tex & 0xFFFFF) | (samp & 0xFFF00000)
+    // 2. Shifted pattern: (samp_id << 20) | tex   OR   tex | (samp_id << 20)
+    // 3. Constant pattern: tex | const_sampler_handle
+    if let Some((src0_op, src1_op)) = src0_def
+        .zip(src1_def)
+        .filter(|(a, b)| a.inst == Instruction::BITWISE_AND && b.inst == Instruction::BITWISE_AND)
+    {
+        let mut tex_src = get_source_for_masked_handle(src0_op, 0xF_FFFF, def_map, blocks);
+        let mut samp_src = get_source_for_masked_handle(src1_op, 0xFFF0_0000, def_map, blocks);
 
-            // OR is commutative -- try swapping.
-            if tex_src.is_none() || samp_src.is_none() {
-                tex_src = get_source_for_masked_handle(src1_op, 0xF_FFFF, def_map, block);
-                samp_src = get_source_for_masked_handle(src0_op, 0xFFF0_0000, def_map, block);
-            }
-
-            let (Some(t), Some(s)) = (tex_src, samp_src) else {
-                return false;
-            };
-            src0 = t;
-            src1 = s;
-        } else if src0_op.inst == Instruction::SHIFT_LEFT {
-            if let Some(shift_src) = check_shift_left_20(src0_op) {
-                src0 = src1;
-                src1 = shift_src;
-                handle_type = TextureHandleType::SeparateSamplerId;
-            }
+        // OR is commutative -- try swapping.
+        if tex_src.is_none() || samp_src.is_none() {
+            tex_src = get_source_for_masked_handle(src1_op, 0xF_FFFF, def_map, blocks);
+            samp_src = get_source_for_masked_handle(src0_op, 0xFFF0_0000, def_map, blocks);
         }
-    } else if let Some(src1_op) = src1_def {
-        if src1_op.inst == Instruction::SHIFT_LEFT {
-            if let Some(shift_src) = check_shift_left_20(src1_op) {
-                src1 = shift_src;
-                handle_type = TextureHandleType::SeparateSamplerId;
-            }
-        }
+
+        let (Some(t), Some(s)) = (tex_src, samp_src) else {
+            return false;
+        };
+        src0 = t;
+        src1 = s;
+    } else if let Some(shift_src) = src0_def
+        .filter(|op0| op0.inst == Instruction::SHIFT_LEFT)
+        .and_then(check_shift_left_20)
+    {
+        src0 = resolve_operand(src1, blocks, def_map);
+        src1 = resolve_operand(shift_src, blocks, def_map);
+        handle_type = TextureHandleType::SeparateSamplerId;
+    } else if let Some(shift_src) = src1_def
+        .filter(|op1| op1.inst == Instruction::SHIFT_LEFT)
+        .and_then(check_shift_left_20)
+    {
+        src0 = resolve_operand(src0, blocks, def_map);
+        src1 = resolve_operand(shift_src, blocks, def_map);
+        handle_type = TextureHandleType::SeparateSamplerId;
     } else if src1.op_type == OperandType::Constant && src1.value.trailing_zeros() >= 20 {
+        src0 = resolve_operand(src0, blocks, def_map);
         handle_type = TextureHandleType::SeparateConstantSamplerHandle;
+    } else {
+        src0 = resolve_operand(src0, blocks, def_map);
+        src1 = resolve_operand(src1, blocks, def_map);
     }
 
     if src0.op_type != OperandType::ConstantBuffer {
@@ -510,7 +560,7 @@ fn try_convert_bindless_image(
     blocks: &mut [BasicBlock],
     block_index: usize,
     phi_nodes: &[PhiNode],
-    _def_map: &HashMap<i32, usize>,
+    _def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     op_index: usize,
@@ -583,6 +633,7 @@ fn generate_bindless_access(
     blocks: &mut [BasicBlock],
     block_index: usize,
     phi_nodes: &[PhiNode],
+    def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     op_index: usize,
@@ -596,7 +647,7 @@ fn generate_bindless_access(
         .unwrap();
     let bindless_handle = *tex_op.op.source(0);
 
-    if !is_bindless_access_allowed(bindless_handle, phi_nodes, &blocks[block_index]) {
+    if !is_bindless_access_allowed(bindless_handle, phi_nodes, blocks, def_map) {
         return None;
     }
 
@@ -738,48 +789,115 @@ fn build_bindless_ops(
 }
 
 /// Returns `true` when the bindless handle source is allowed for pool-based
-/// bindless access (constant buffer, shader input, or storage buffer load).
-fn is_bindless_access_allowed(handle: Operand, phi_nodes: &[PhiNode], block: &BasicBlock) -> bool {
-    if handle.op_type == OperandType::ConstantBuffer {
+/// bindless access (constant buffer, shader input, storage buffer load, or
+/// phi/bit-packing expressions combining those with constants).
+fn is_bindless_access_allowed(
+    handle: Operand,
+    phi_nodes: &[PhiNode],
+    blocks: &[BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
+) -> bool {
+    let mut visited = Vec::new();
+    is_bindless_handle_expr_allowed(handle, phi_nodes, blocks, def_map, &mut visited, 0)
+}
+
+/// Recursively checks whether `operand` is a valid dynamic bindless handle
+/// expression (constant buffer, input/SSBO load, phi over valid handles, or
+/// bit-packing via `Copy`/`BitwiseOr`/`BitwiseAnd`/`ShiftLeft` of valid handles
+/// and constants).
+fn is_bindless_handle_expr_allowed(
+    operand: Operand,
+    phi_nodes: &[PhiNode],
+    blocks: &[BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
+    visited: &mut Vec<i32>,
+    depth: usize,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    if operand.op_type == OperandType::ConstantBuffer {
         return true;
     }
+    if operand.op_type != OperandType::LocalVariable {
+        return false;
+    }
+    if visited.contains(&operand.value) {
+        return true;
+    }
+    visited.push(operand.value);
 
-    // Check phi sources.
-    if let Some(phi) = find_phi_for_operand(handle, phi_nodes) {
+    if let Some(phi) = find_phi_for_operand(operand, phi_nodes) {
+        if phi.sources_count() == 0 {
+            return false;
+        }
+        let mut any_non_const = false;
         for i in 0..phi.sources_count() {
             let src = *phi.source(i);
-            if find_phi_for_operand(src, phi_nodes).is_none()
-                && !is_single_operand_allowed(src, block)
+            if matches!(src.op_type, OperandType::Undefined | OperandType::Constant) {
+                continue;
+            }
+            any_non_const = true;
+            if !is_bindless_handle_expr_allowed(src, phi_nodes, blocks, def_map, visited, depth + 1)
             {
                 return false;
             }
         }
-        return true;
+        return any_non_const;
     }
 
-    is_single_operand_allowed(handle, block)
-}
-
-/// Check a single operand against the allowed patterns for bindless access.
-fn is_single_operand_allowed(operand: Operand, block: &BasicBlock) -> bool {
-    if operand.op_type == OperandType::ConstantBuffer {
-        return true;
-    }
-
-    if operand.op_type == OperandType::LocalVariable {
-        for node in &block.operations {
-            if let Some(op) = node.as_operation() {
-                if let Some(d) = op.dests.first() {
-                    if d.op_type == OperandType::LocalVariable
-                        && d.value == operand.value
-                        && op.inst == Instruction::LOAD
-                        && (op.storage_kind == StorageKind::Input
-                            || op.storage_kind == StorageKind::StorageBuffer)
-                    {
-                        return true;
-                    }
+    if let Some(op) = find_def_op(blocks, def_map, operand) {
+        if op.inst == Instruction::LOAD
+            && matches!(
+                op.storage_kind,
+                StorageKind::Input
+                    | StorageKind::StorageBuffer
+                    | StorageKind::ConstantBuffer
+                    | StorageKind::GlobalMemory
+            )
+        {
+            return true;
+        }
+        if op.inst == Instruction::COPY && op.sources_count() == 1 {
+            return is_bindless_handle_expr_allowed(
+                *op.source(0),
+                phi_nodes,
+                blocks,
+                def_map,
+                visited,
+                depth + 1,
+            );
+        }
+        if matches!(
+            op.inst,
+            Instruction::BITWISE_OR
+                | Instruction::BITWISE_AND
+                | Instruction::SHIFT_LEFT
+                | Instruction::SHIFT_RIGHT_U32
+                | Instruction::BITFIELD_INSERT
+                | Instruction::BITFIELD_EXTRACT_U32
+                | Instruction::ADD
+        ) && op.sources_count() >= 2
+        {
+            let mut any_non_const = false;
+            for idx in 0..op.sources_count() {
+                let s = *op.source(idx);
+                if s.op_type == OperandType::Constant {
+                    continue;
+                }
+                any_non_const = true;
+                if !is_bindless_handle_expr_allowed(
+                    s,
+                    phi_nodes,
+                    blocks,
+                    def_map,
+                    visited,
+                    depth + 1,
+                ) {
+                    return false;
                 }
             }
+            return any_non_const;
         }
     }
 
@@ -882,5 +1000,265 @@ fn rewrite_type(
         }
 
         tex_op.sampler_type = final_type;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::enums::{ShaderStage, TextureFormat};
+    use crate::gpu_accessor::NullGpuAccessor;
+    use crate::ir::TextureOperation;
+
+    fn make_resource_manager() -> ResourceManager {
+        ResourceManager::new(ShaderStage::Fragment, Arc::new(NullGpuAccessor), None)
+    }
+
+    #[test]
+    fn cross_block_shifted_sampler_id_converts_bindless_sample() {
+        // Block 0 defines `shifted = cbuf(slot=2, off=4) << 20` and
+        // `combined = shifted | cbuf(slot=2, off=8)`.
+        // Block 1 samples with `combined` across a CFG edge.
+        let shifted_var = Operand::local(100);
+        let combined_var = Operand::local(101);
+        let dest_var = Operand::local(102);
+
+        let mut b0 = BasicBlock::new();
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::SHIFT_LEFT,
+            Some(shifted_var),
+            vec![Operand::from_cbuf(2, 4), Operand::constant(20)],
+        )));
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BITWISE_OR,
+            Some(combined_var),
+            vec![shifted_var, Operand::from_cbuf(2, 8)],
+        )));
+
+        let mut b1 = BasicBlock::new();
+        let tex_op = TextureOperation::new(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::BINDLESS,
+            0,
+            0,
+            0,
+            vec![dest_var],
+            vec![combined_var, Operand::constant(0), Operand::constant(0)],
+        );
+        b1.operations.push(IrNode::TextureOp(Box::new(tex_op)));
+
+        let mut blocks = vec![b0, b1];
+        let mut rm = make_resource_manager();
+        let gpu = NullGpuAccessor;
+
+        run_pass(&mut blocks, 1, &mut rm, &gpu);
+
+        let tex = blocks[1].operations[0]
+            .as_texture_op()
+            .expect("bindless texture op should be converted rather than deleted");
+        assert!(!tex.flags.contains(TextureFlags::BINDLESS));
+    }
+
+    #[test]
+    fn cross_block_storage_buffer_load_generates_bindless_pool_access() {
+        // Block 0 loads a handle from a storage buffer; block 1 samples it.
+        let handle_var = Operand::local(200);
+        let dest_var = Operand::local(201);
+
+        let mut b0 = BasicBlock::new();
+        b0.operations.push(IrNode::Op(Operation::with_storage(
+            Instruction::LOAD,
+            StorageKind::StorageBuffer,
+            Some(handle_var),
+            vec![Operand::constant(0), Operand::constant(0)],
+        )));
+
+        let mut b1 = BasicBlock::new();
+        let tex_op = TextureOperation::new(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::BINDLESS,
+            0,
+            0,
+            0,
+            vec![dest_var],
+            vec![handle_var, Operand::constant(0), Operand::constant(0)],
+        );
+        b1.operations.push(IrNode::TextureOp(Box::new(tex_op)));
+
+        let mut blocks = vec![b0, b1];
+        let mut rm = make_resource_manager();
+        let gpu = NullGpuAccessor;
+
+        run_pass(&mut blocks, 1, &mut rm, &gpu);
+
+        assert!(
+            blocks[1]
+                .operations
+                .iter()
+                .any(|n| n.as_texture_op().is_some()),
+            "cross-block storage-buffer bindless access should lower to pool array, not zero"
+        );
+    }
+
+    #[test]
+    fn nested_phi_of_distinct_bitwise_or_handles_generates_bindless_pool_access() {
+        // Mirrors Wolfenstein II's `blk=b7 phi=[b4:phi(...), b5:BitwiseOr(cbufA, cbufB << 20)]`.
+        let shift_a = Operand::local(300);
+        let comb_a = Operand::local(301);
+        let shift_b = Operand::local(302);
+        let comb_b = Operand::local(303);
+        let inner_phi_var = Operand::local(304);
+        let outer_phi_var = Operand::local(305);
+        let dest_var = Operand::local(306);
+
+        let mut b0 = BasicBlock::new();
+        b0.index = 0;
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::SHIFT_LEFT,
+            Some(shift_a),
+            vec![Operand::from_cbuf(2, 4), Operand::constant(20)],
+        )));
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BITWISE_OR,
+            Some(comb_a),
+            vec![Operand::from_cbuf(2, 8), shift_a],
+        )));
+
+        let mut b1 = BasicBlock::new();
+        b1.index = 1;
+        b1.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::SHIFT_LEFT,
+            Some(shift_b),
+            vec![Operand::from_cbuf(2, 12), Operand::constant(20)],
+        )));
+        b1.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BITWISE_OR,
+            Some(comb_b),
+            vec![Operand::from_cbuf(2, 16), shift_b],
+        )));
+
+        let mut b2 = BasicBlock::new();
+        b2.index = 2;
+        let mut inner_phi = PhiNode::new(inner_phi_var);
+        inner_phi.add_source(0, comb_a);
+        inner_phi.add_source(1, Operand::from_cbuf(2, 20));
+        b2.operations.push(IrNode::Phi(inner_phi));
+
+        let mut b3 = BasicBlock::new();
+        b3.index = 3;
+        let mut outer_phi = PhiNode::new(outer_phi_var);
+        outer_phi.add_source(2, inner_phi_var);
+        outer_phi.add_source(1, comb_b);
+        b3.operations.push(IrNode::Phi(outer_phi));
+        let tex_op = TextureOperation::new(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::BINDLESS,
+            0,
+            0,
+            0,
+            vec![dest_var],
+            vec![outer_phi_var, Operand::constant(0), Operand::constant(0)],
+        );
+        b3.operations.push(IrNode::TextureOp(Box::new(tex_op)));
+
+        let mut blocks = vec![b0, b1, b2, b3];
+        let mut rm = make_resource_manager();
+        let gpu = NullGpuAccessor;
+
+        run_pass(&mut blocks, 3, &mut rm, &gpu);
+
+        assert!(
+            blocks[3]
+                .operations
+                .iter()
+                .any(|n| n.as_texture_op().is_some()),
+            "nested phi over distinct BitwiseOr handles should lower to pool array, not zero"
+        );
+    }
+
+    #[test]
+    fn phi_with_constant_fallback_arm_in_bitwise_or_generates_bindless_pool_access() {
+        let v_mask_and = emitter_context::local();
+        let v_tex_phi = emitter_context::local();
+        let v_cb_phi = emitter_context::local();
+        let v_samp_and = emitter_context::local();
+        let v_comb = emitter_context::local();
+        let v_outer = emitter_context::local();
+        let dest_var = emitter_context::local();
+
+        let mut b0 = BasicBlock::new();
+        b0.index = 0;
+
+        let mut b1 = BasicBlock::new();
+        b1.index = 1;
+        b1.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BITWISE_AND,
+            Some(v_mask_and),
+            vec![Operand::constant(0xf_ffff), Operand::from_cbuf(2, 23)],
+        )));
+
+        let mut b2 = BasicBlock::new();
+        b2.index = 2;
+        let mut tex_phi = PhiNode::new(v_tex_phi);
+        tex_phi.add_source(0, Operand::constant(0xf_ffff));
+        tex_phi.add_source(1, v_mask_and);
+        b2.operations.push(IrNode::Phi(tex_phi));
+
+        let mut cb_phi = PhiNode::new(v_cb_phi);
+        cb_phi.add_source(0, Operand::undefined());
+        cb_phi.add_source(1, Operand::from_cbuf(2, 23));
+        b2.operations.push(IrNode::Phi(cb_phi));
+
+        b2.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BITWISE_AND,
+            Some(v_samp_and),
+            vec![Operand::from_cbuf(1, 3), v_cb_phi],
+        )));
+        b2.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BITWISE_OR,
+            Some(v_comb),
+            vec![v_tex_phi, v_samp_and],
+        )));
+
+        let mut b3 = BasicBlock::new();
+        b3.index = 3;
+        let mut outer = PhiNode::new(v_outer);
+        outer.add_source(1, v_cb_phi);
+        outer.add_source(2, v_comb);
+        b3.operations.push(IrNode::Phi(outer));
+        b3.operations
+            .push(IrNode::TextureOp(Box::new(TextureOperation::new(
+                Instruction::TEXTURE_SAMPLE,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::Unknown,
+                TextureFlags::BINDLESS,
+                0,
+                0,
+                0,
+                vec![dest_var],
+                vec![v_outer, Operand::constant(0), Operand::constant(0)],
+            ))));
+
+        let mut blocks = vec![b0, b1, b2, b3];
+        let mut rm = make_resource_manager();
+        let gpu = NullGpuAccessor;
+
+        run_pass(&mut blocks, 3, &mut rm, &gpu);
+
+        assert!(
+            blocks[3]
+                .operations
+                .iter()
+                .any(|n| n.as_texture_op().is_some()),
+            "phi with constant fallback arm inside BitwiseOr should lower to pool array, not zero"
+        );
     }
 }

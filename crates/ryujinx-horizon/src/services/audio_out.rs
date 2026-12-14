@@ -50,19 +50,31 @@ const fn map_err(err: AudioSessionResult) -> u32 {
     }
 }
 
-/// Writes a device name (NUL-padded to `DEVICE_NAME_SIZE`) into the guest
-/// receive buffer, if one is present.
-fn write_device_name(memory: &dyn AudioMemoryManager, ctx: &ServiceContext, name: &str) {
-    if let Some(desc) = ctx.request.recv_buffers.first() {
-        let len = usize::try_from(desc.size)
-            .unwrap_or(0)
-            .min(DEVICE_NAME_SIZE);
-        let mut buffer = vec![0u8; len];
-        let bytes = name.as_bytes();
-        let n = bytes.len().min(len);
-        buffer[..n].copy_from_slice(&bytes[..n]);
-        memory.write(desc.address, &buffer);
+/// Encodes a device name (NUL-padded to `len` bytes) and writes it into the
+/// first non-zero receive buffer in `memory` when invoked directly without the
+/// IPC bridge.
+fn encode_device_name(
+    memory: &dyn AudioMemoryManager,
+    ctx: &ServiceContext,
+    name: &str,
+) -> Vec<u8> {
+    let Some((addr, size)) = ctx.request.out_buffer(0) else {
+        return Vec::new();
+    };
+    let len = usize::try_from(size).unwrap_or(0).min(DEVICE_NAME_SIZE);
+    let mut buffer = vec![0u8; len];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(len);
+    buffer[..n].copy_from_slice(&bytes[..n]);
+    if ctx
+        .request
+        .recv_buffers
+        .first()
+        .is_some_and(|b| b.address != 0 && b.address == addr)
+    {
+        memory.write(addr, &buffer);
     }
+    buffer
 }
 
 /// `IAudioOut` -- a single opened audio output session (a sub-object).
@@ -105,19 +117,30 @@ impl AudioOut {
             let _ = handle.join();
         }
     }
-    /// Command 3/7: read the `AudioUserBuffer` referenced by the send buffer and
-    /// queue it on the output session.
+    /// Command 3/7: read the `AudioUserBuffer` referenced by the input buffer
+    /// (MapAlias `A` or AutoSelect `X` pointer) and queue it on the output session.
     fn append_buffer(&self, ctx: &ServiceContext) -> ServiceReply {
         if ctx.input.len() < 8 {
             return ServiceReply::err(INVALID_REQUEST);
         }
         let tag = u64::from_le_bytes(ctx.input[0..8].try_into().expect("8 bytes"));
-        let Some(desc) = ctx.request.send_buffers.first() else {
-            return ServiceReply::err(INVALID_REQUEST);
-        };
-
         let mut user_buffer = [0u8; AUDIO_USER_BUFFER_SIZE];
-        self.memory.read(desc.address, &mut user_buffer);
+        if let Some(data) = ctx
+            .request
+            .send_data
+            .first()
+            .filter(|d| d.len() >= AUDIO_USER_BUFFER_SIZE)
+        {
+            user_buffer.copy_from_slice(&data[..AUDIO_USER_BUFFER_SIZE]);
+        } else if let Some((addr, size)) = ctx.request.in_buffer(0) {
+            if addr == 0 || size < AUDIO_USER_BUFFER_SIZE as u64 {
+                return ServiceReply::err(INVALID_REQUEST);
+            }
+            self.memory.read(addr, &mut user_buffer);
+        } else {
+            return ServiceReply::err(INVALID_REQUEST);
+        }
+
         let data_pointer = u64::from_le_bytes(
             user_buffer[USER_BUFFER_DATA_OFFSET..USER_BUFFER_DATA_OFFSET + 8]
                 .try_into()
@@ -135,29 +158,44 @@ impl AudioOut {
         }
     }
 
-    /// Command 5/8: pop released buffer tags into the guest receive buffer.
+    /// Command 5/8: pop released buffer tags into the guest output buffer
+    /// (MapAlias `B` or AutoSelect `C` recv-list).
     fn get_released_buffers(&self, ctx: &ServiceContext) -> ServiceReply {
         // With no receive buffer the C# `GetReleasedBuffer` writes into an empty
         // span and reports a zero count (Success), so mirror that.
-        let Some(desc) = ctx.request.recv_buffers.first() else {
+        let Some((addr, size)) = ctx.request.out_buffer(0) else {
             return ServiceReply::ok(0u32.to_le_bytes().to_vec());
         };
-        // Advance the buffer lifecycle: on real hardware the audio-renderer
-        // thread ticks the session on a timer; in the HLE service we tick when
-        // the game polls for completed buffers (and on append/flush), so
-        // consumed buffers are released here.
-        self.system.update();
-        let max = usize::try_from(desc.size / 8).unwrap_or(0);
-        let tags = self.system.released_buffer_tags(max);
+        // Atomically advance completed buffers, pop up to `max` tags, and sync
+        // `buffer_event` under a single lock so draining the last released
+        // buffer never leaves `buffer_event` stale-signaled.
+        let max = usize::try_from(size / 8).unwrap_or(0);
+        let tags = self.system.update_and_released_buffer_tags(max);
 
-        let mut bytes = Vec::with_capacity(tags.len() * 8);
+        // Mirror C# `AudioOutputSystem.GetReleasedBuffer`: zero the first entry
+        // when no buffers are returned so callers never observe stale bytes.
+        let mut bytes = if tags.is_empty() && max > 0 {
+            vec![0u8; 8]
+        } else {
+            Vec::with_capacity(tags.len() * 8)
+        };
         for tag in &tags {
             bytes.extend_from_slice(&tag.to_le_bytes());
         }
-        self.memory.write(desc.address, &bytes);
+        if ctx
+            .request
+            .recv_buffers
+            .first()
+            .is_some_and(|b| b.address != 0 && b.address == addr)
+        {
+            self.memory.write(addr, &bytes);
+        }
 
         let count = u32::try_from(tags.len()).unwrap_or(0);
-        ServiceReply::ok(count.to_le_bytes().to_vec())
+        ServiceReply {
+            recv_data: bytes,
+            ..ServiceReply::ok(count.to_le_bytes().to_vec())
+        }
     }
 }
 
@@ -251,12 +289,15 @@ impl AudioOutManager {
 
     /// Command 0/2: write the available output device names; report the count.
     fn list_audio_outs(&self, ctx: &ServiceContext) -> ServiceReply {
-        write_device_name(
+        let recv_data = encode_device_name(
             self.memory.as_ref(),
             ctx,
             AudioOutputSystem::default_device_name(),
         );
-        ServiceReply::ok(1u32.to_le_bytes().to_vec())
+        ServiceReply {
+            recv_data,
+            ..ServiceReply::ok(1u32.to_le_bytes().to_vec())
+        }
     }
 
     /// Command 1/3: open a new output session and return its configuration plus
@@ -288,7 +329,7 @@ impl AudioOutManager {
             Err(err) => return ServiceReply::err(map_err(err)),
         };
 
-        write_device_name(self.memory.as_ref(), ctx, system.device_name());
+        let recv_data = encode_device_name(self.memory.as_ref(), ctx, system.device_name());
 
         self.pending.push(Box::new(AudioOut {
             system,
@@ -307,7 +348,10 @@ impl AudioOutManager {
         output.push(config.sample_format as u8);
         output.extend_from_slice(&[0u8; 3]);
         output.extend_from_slice(&(config.state as u32).to_le_bytes());
-        ServiceReply::ok(output)
+        ServiceReply {
+            recv_data,
+            ..ServiceReply::ok(output)
+        }
     }
 }
 
@@ -500,5 +544,100 @@ mod tests {
         let reply = server.process(audout, &req(1, &args)).unwrap();
         assert_ne!(out_result(&reply), 0, "44.1 kHz is rejected");
         assert!(HipcMessage::parse(&reply).unwrap().move_handles.is_empty());
+    }
+
+    /// AutoSelect (`cmd=7` AppendAudioOutBufferAuto + `cmd=8`
+    /// GetReleasedAudioOutBuffersAuto) uses `X` pointer / `C` recv-list
+    /// descriptors with zero `A`/`B` placeholders, routed via `send_data` and
+    /// `recv_data`.
+    #[test]
+    fn append_and_reclaim_over_auto_select_buffers() {
+        use crate::sf::hipc::{HipcRecvListDescriptor, HipcStaticDescriptor};
+
+        let memory: Arc<dyn AudioMemoryManager> =
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x1_0000])));
+        let driver: Arc<dyn HardwareDeviceDriver> = Arc::new(DummyHardwareDeviceDriver::new());
+        let mut server = ServerManager::new();
+        server.register_service("audout:u", Box::new(AudioOutManager::new(driver, memory)));
+
+        let get = req(1, &service_name("audout:u").to_le_bytes());
+        let audout = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        let mut open_args = Vec::new();
+        open_args.extend_from_slice(&48_000u32.to_le_bytes());
+        open_args.extend_from_slice(&2u16.to_le_bytes());
+        open_args.extend_from_slice(&0u16.to_le_bytes());
+        let audio_out = HipcMessage::parse(&server.process(audout, &req(1, &open_args)).unwrap())
+            .unwrap()
+            .move_handles[0];
+
+        // AppendAudioOutBufferAuto (cmd 7) with zero A-buffer and AudioUserBuffer in send_data.
+        let mut user_buf = vec![0u8; 0x28];
+        user_buf[0x08..0x10].copy_from_slice(&0x2000u64.to_le_bytes());
+        user_buf[0x18..0x20].copy_from_slice(&1920u64.to_le_bytes());
+        let append_msg = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(7, &0xDEAD_BEEFu64.to_le_bytes()),
+            send_statics: vec![HipcStaticDescriptor {
+                address: 0x1000,
+                size: 0x28,
+                index: 0,
+            }],
+            send_buffers: vec![buf(0, 0)],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let append_res = server
+            .process_with_send_buffers(audio_out, &append_msg, vec![user_buf], None)
+            .unwrap();
+        assert_eq!(out_result(&append_res.reply), 0);
+
+        // Start playback so dummy backend consumes the buffer.
+        assert_eq!(
+            out_result(&server.process(audio_out, &req(1, &[])).unwrap()),
+            0
+        );
+
+        // GetReleasedAudioOutBuffersAuto (cmd 8) with zero B-buffer and C recv-list.
+        let release_msg = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(8, &[]),
+            recv_buffers: vec![buf(0, 0)],
+            recv_list: vec![HipcRecvListDescriptor {
+                address: 0x3000,
+                size: 64,
+            }],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let release_res = server
+            .process_with_send_buffers(audio_out, &release_msg, vec![], None)
+            .unwrap();
+        assert_eq!(out_result(&release_res.reply), 0);
+        let count = u32::from_le_bytes(
+            HipcMessage::parse(&release_res.reply).unwrap().raw_data[16..20]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(count, 1);
+        assert_eq!(release_res.recv_data, 0xDEAD_BEEFu64.to_le_bytes());
+
+        // Subsequent poll with no more released buffers returns count=0 and
+        // zeros the first output slot (matching C# AudioOutputSystem).
+        let empty_res = server
+            .process_with_send_buffers(audio_out, &release_msg, vec![], None)
+            .unwrap();
+        assert_eq!(out_result(&empty_res.reply), 0);
+        let empty_count = u32::from_le_bytes(
+            HipcMessage::parse(&empty_res.reply).unwrap().raw_data[16..20]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(empty_count, 0);
+        assert_eq!(empty_res.recv_data, 0u64.to_le_bytes());
+
+        let _ = server.process(audio_out, &req(2, &[]));
     }
 }

@@ -292,7 +292,7 @@ pub fn x86_get_all_elements_f64(ctx: &mut ArmEmitterContext, value: f64) -> Oper
 
 /// Broadcast an `i16` to all 8 H lanes.
 pub fn x86_get_all_elements_i16(ctx: &mut ArmEmitterContext, value: i16) -> OperandId {
-    let imm = i64::from(value) * 0x0001_0001_0001_0001;
+    let imm = i64::from(value as u16).wrapping_mul(0x0001_0001_0001_0001);
     x86_get_elements(ctx, imm, imm)
 }
 
@@ -3046,21 +3046,25 @@ pub fn emit_sse41_process_nans_op_f(
     n: Option<OperandId>,
     m: Option<OperandId>,
 ) -> OperandId {
-    let op = read_simd_reg_op(ctx);
-    let size_f = op.size & 1;
+    // Callers such as FMAXV/FMINV/FMAXNMV/FMINNMV pass both `n` and `m` as
+    // `Some` while the current opcode is a 2-register `OpCodeSimd` with no `Rm`
+    // field. Only read `Rn`/`Rm`/`Rd` when actually needed.
+    let curr = ctx.curr_op.expect("no current opcode");
+    let op_a64 = curr.as_a64();
+    let size_f = op_a64.simd_size() & 1;
     let is_passthrough = n.is_some() || m.is_some();
 
     let n_copy = match n {
         Some(v) => v,
         None => {
-            let nv = get_vec(ctx, op.rn as i32);
+            let nv = get_vec(ctx, op_a64.simd_rn() as i32);
             ctx.ctx.copy(nv)
         }
     };
     let m_copy = match m {
         Some(v) => v,
         None => {
-            let mv = get_vec(ctx, op.rm as i32);
+            let mv = get_vec(ctx, op_a64.simd_rm() as i32);
             ctx.ctx.copy(mv)
         }
     };
@@ -3106,13 +3110,13 @@ pub fn emit_sse41_process_nans_op_f(
 
         let res = if scalar {
             ctx.ctx.vector_zero_upper96(res)
-        } else if op.is_simd64 {
+        } else if op_a64.register_size() == RegisterSize::Simd64 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
             res
         };
 
-        let d = get_vec(ctx, op.rd as i32);
+        let d = get_vec(ctx, op_a64.simd_rd() as i32);
         ctx.ctx.copy_to(d, res);
         OperandId::NONE
     } else {
@@ -3157,7 +3161,7 @@ pub fn emit_sse41_process_nans_op_f(
             res
         };
 
-        let d = get_vec(ctx, op.rd as i32);
+        let d = get_vec(ctx, op_a64.simd_rd() as i32);
         ctx.ctx.copy_to(d, res);
         OperandId::NONE
     }
@@ -3231,21 +3235,24 @@ pub fn emit_sse41_max_min_num_op_f(
     n: Option<OperandId>,
     m: Option<OperandId>,
 ) -> OperandId {
-    let op = read_simd_reg_op(ctx);
-    let size_f = op.size & 1;
+    // Callers such as FMAXNMV/FMINNMV pass both `n` and `m` as `Some` while the
+    // current opcode is a 2-register `OpCodeSimd` with no `Rm` field.
+    let curr = ctx.curr_op.expect("no current opcode");
+    let op_a64 = curr.as_a64();
+    let size_f = op_a64.simd_size() & 1;
     let is_passthrough = n.is_some() || m.is_some();
 
     let n_copy = match n {
         Some(v) => v,
         None => {
-            let nv = get_vec(ctx, op.rn as i32);
+            let nv = get_vec(ctx, op_a64.simd_rn() as i32);
             ctx.ctx.copy(nv)
         }
     };
     let m_copy = match m {
         Some(v) => v,
         None => {
-            let mv = get_vec(ctx, op.rm as i32);
+            let mv = get_vec(ctx, op_a64.simd_rm() as i32);
             ctx.ctx.copy(mv)
         }
     };
@@ -3293,13 +3300,13 @@ pub fn emit_sse41_max_min_num_op_f(
 
         let res = if scalar {
             ctx.ctx.vector_zero_upper96(res)
-        } else if op.is_simd64 {
+        } else if op_a64.register_size() == RegisterSize::Simd64 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
             res
         };
 
-        let d = get_vec(ctx, op.rd as i32);
+        let d = get_vec(ctx, op_a64.simd_rd() as i32);
         ctx.ctx.copy_to(d, res);
         OperandId::NONE
     } else {
@@ -3346,7 +3353,7 @@ pub fn emit_sse41_max_min_num_op_f(
             res
         };
 
-        let d = get_vec(ctx, op.rd as i32);
+        let d = get_vec(ctx, op_a64.simd_rd() as i32);
         ctx.ctx.copy_to(d, res);
         OperandId::NONE
     }

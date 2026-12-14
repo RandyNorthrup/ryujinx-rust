@@ -12,6 +12,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use ryujinx_cpu::GuestMemoryView;
 use ryujinx_graphics_device::{DeviceMemory, SynchronizationManager as DeviceSyncManager};
+use ryujinx_graphics_gpu::memory::PhysicalMemory;
 use ryujinx_graphics_gpu::synchronization::SynchronizationManager as GpuSyncManager;
 use ryujinx_graphics_host1x::{ClassId, Host1xDevice};
 use ryujinx_graphics_nvdec::NvdecDevice;
@@ -38,10 +39,13 @@ struct SmmuState {
 }
 
 /// 32-bit Host1x SMMU translating DMA addresses used by NVDEC and VIC registers
-/// into guest CPU virtual addresses in [`GuestMemoryView`].
+/// into guest CPU virtual addresses in [`GuestMemoryView`]. When bound to the
+/// GPU's [`PhysicalMemory`], writes signal GPU memory tracking so the texture
+/// cache re-uploads decoded video surfaces to Vulkan/OpenGL.
 #[derive(Clone)]
 pub struct Host1xSmmu {
     view: GuestMemoryView,
+    physical_memory: Option<Arc<PhysicalMemory>>,
     state: Arc<Mutex<SmmuState>>,
 }
 
@@ -58,8 +62,20 @@ impl Host1xSmmu {
     /// Creates an empty SMMU backed by `view`.
     #[must_use]
     pub fn new(view: GuestMemoryView) -> Self {
+        Self::new_with_physical_memory(view, None)
+    }
+
+    /// Creates an empty SMMU backed by `view`, routing writes through
+    /// `physical_memory` when present so GPU memory tracking invalidates any
+    /// cached textures covering NVDEC/VIC output surfaces.
+    #[must_use]
+    pub fn new_with_physical_memory(
+        view: GuestMemoryView,
+        physical_memory: Option<Arc<PhysicalMemory>>,
+    ) -> Self {
         Self {
             view,
+            physical_memory,
             state: Arc::new(Mutex::new(SmmuState {
                 next_va: SMMU_BASE_VA,
                 mappings: Vec::new(),
@@ -133,7 +149,12 @@ impl DeviceMemory for Host1xSmmu {
             let cur = address.saturating_add(done as u64);
             if let Some((cpu_va, avail)) = self.translate(cur) {
                 let chunk = (data.len() - done).min(avail);
-                self.view.write(cpu_va, &data[done..done + chunk]);
+                let slice = &data[done..done + chunk];
+                if let Some(ref pm) = self.physical_memory {
+                    pm.write(cpu_va, slice);
+                } else {
+                    self.view.write(cpu_va, slice);
+                }
                 done += chunk;
             } else {
                 break;
@@ -180,7 +201,19 @@ impl Host1xExecutor {
     /// attached over `view` and synchronized through `sync_mgr`.
     #[must_use]
     pub fn new(view: GuestMemoryView, sync_mgr: Arc<GpuSyncManager>) -> Self {
-        let smmu = Host1xSmmu::new(view);
+        Self::new_with_physical_memory(view, None, sync_mgr)
+    }
+
+    /// Creates a Host1x command processor with `NvdecDevice` and `VicDevice`
+    /// attached over `view`, routing SMMU writes through `physical_memory` so
+    /// GPU texture-cache tracking observes decoded NVDEC/VIC video frames.
+    #[must_use]
+    pub fn new_with_physical_memory(
+        view: GuestMemoryView,
+        physical_memory: Option<Arc<PhysicalMemory>>,
+        sync_mgr: Arc<GpuSyncManager>,
+    ) -> Self {
+        let smmu = Host1xSmmu::new_with_physical_memory(view, physical_memory);
         let mut device = Host1xDevice::new(Arc::new(Host1xSyncAdapter(sync_mgr)));
         device.register_device(ClassId::Nvdec, NvdecDevice::new(smmu.clone()));
         device.register_device(ClassId::Vic, VicDevice::new(smmu.clone()));

@@ -552,18 +552,41 @@ impl BsdClient {
         let Some(fd) = Self::read_i32(ctx.input, 0) else {
             return Self::bsd_reply_with_addr(-1, errno::EINVAL, None);
         };
-        let listener_clone = {
+        let (listener, nonblocking) = {
             let table = self.table.lock();
             match table.get(fd) {
-                Some(BsdEntry::TcpListener { listener, .. }) => listener.try_clone().ok(),
+                Some(BsdEntry::TcpListener {
+                    listener,
+                    nonblocking,
+                }) => {
+                    let Some(cloned) = listener.try_clone().ok() else {
+                        return Self::bsd_reply_with_addr(-1, errno::EBADF, None);
+                    };
+                    (cloned, *nonblocking)
+                }
                 Some(_) => return Self::bsd_reply_with_addr(-1, errno::EINVAL, None),
                 None => return Self::bsd_reply_with_addr(-1, errno::EBADF, None),
             }
         };
-        let Some(listener) = listener_clone else {
-            return Self::bsd_reply_with_addr(-1, errno::EBADF, None);
+        // Never block indefinitely inside synchronous IPC dispatch while global
+        // kernel/server locks are held: poll non-blockingly with a short cap.
+        let _ = listener.set_nonblocking(true);
+        let deadline =
+            std::time::Instant::now() + Duration::from_millis(if nonblocking { 0 } else { 50 });
+        let accepted = loop {
+            match listener.accept() {
+                Ok(pair) => break Ok(pair),
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => break Err(e),
+            }
         };
-        match listener.accept() {
+        let _ = listener.set_nonblocking(nonblocking);
+        match accepted {
             Ok((stream, peer)) => {
                 let bsd_addr = BsdSockAddr::from_socket_addr(peer);
                 let new_fd = self.table.lock().insert(BsdEntry::TcpStream {
@@ -698,14 +721,47 @@ impl BsdClient {
             return Self::bsd_reply(-1, errno::EBADF);
         };
         let (res, from_addr) = match entry {
-            BsdEntry::TcpStream { stream, .. } => {
+            BsdEntry::TcpStream {
+                stream,
+                nonblocking,
+            } => {
+                // Bound blocking reads so a silent peer cannot deadlock global
+                // IPC/kernel locks across guest threads and the coordinator.
+                let prev_timeout = if *nonblocking {
+                    None
+                } else {
+                    let prev = stream.read_timeout().ok().flatten();
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    Some(prev)
+                };
                 let peer = stream.peer_addr().ok().map(BsdSockAddr::from_socket_addr);
-                (stream.read(&mut buf), peer)
+                let out = (stream.read(&mut buf), peer);
+                if let Some(prev) = prev_timeout {
+                    let _ = stream.set_read_timeout(prev);
+                }
+                out
             }
-            BsdEntry::Udp { socket, .. } => match socket.recv_from(&mut buf) {
-                Ok((n, addr)) => (Ok(n), Some(BsdSockAddr::from_socket_addr(addr))),
-                Err(e) => (Err(e), None),
-            },
+            BsdEntry::Udp {
+                socket,
+                nonblocking,
+                ..
+            } => {
+                let prev_timeout = if *nonblocking {
+                    None
+                } else {
+                    let prev = socket.read_timeout().ok().flatten();
+                    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+                    Some(prev)
+                };
+                let out = match socket.recv_from(&mut buf) {
+                    Ok((n, addr)) => (Ok(n), Some(BsdSockAddr::from_socket_addr(addr))),
+                    Err(e) => (Err(e), None),
+                };
+                if let Some(prev) = prev_timeout {
+                    let _ = socket.set_read_timeout(prev);
+                }
+                out
+            }
             BsdEntry::EventFd { counter, .. } => {
                 if *counter == 0 {
                     (Err(io::Error::from(io::ErrorKind::WouldBlock)), None)

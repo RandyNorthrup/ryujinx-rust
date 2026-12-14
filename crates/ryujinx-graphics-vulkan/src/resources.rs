@@ -75,6 +75,10 @@ impl CounterEvent for VulkanCounterEvent {
 // Image & Texture Arrays
 // ---------------------------------------------------------------------------
 
+/// Monotonic id generator for [`VulkanTextureArray`] and [`VulkanImageArray`]
+/// (used to key per-command-buffer Set 4+ descriptor-set caches).
+static NEXT_ARRAY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// One bound entry in a [`VulkanImageArray`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ImageArraySlot {
@@ -85,8 +89,9 @@ pub(crate) struct ImageArraySlot {
 
 /// Bindable array of storage images or storage texel buffers (`IImageArray`).
 pub struct VulkanImageArray {
+    id: u64,
     is_buffer: bool,
-    slots: Mutex<Vec<ImageArraySlot>>,
+    slots: Mutex<(u64, Arc<Vec<ImageArraySlot>>)>,
 }
 
 impl Default for VulkanImageArray {
@@ -101,8 +106,9 @@ impl VulkanImageArray {
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
+            id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new(vec![ImageArraySlot::default(); len]),
+            slots: Mutex::new((1, Arc::new(vec![ImageArraySlot::default(); len]))),
         }
     }
 
@@ -119,7 +125,7 @@ impl VulkanImageArray {
     /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.lock().expect("image array lock").len()
+        self.slots.lock().expect("image array lock").1.len()
     }
 
     /// Whether the array has zero slots.
@@ -128,9 +134,20 @@ impl VulkanImageArray {
         self.len() == 0
     }
 
+    /// O(1) shared snapshot `(id, version, slots)` for descriptor updates and caching.
+    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<Vec<ImageArraySlot>>) {
+        let guard = self.slots.lock().expect("image array lock");
+        (self.id, guard.0, Arc::clone(&guard.1))
+    }
+
     /// Snapshot the current array slots for descriptor updates.
     pub(crate) fn snapshot(&self) -> Vec<ImageArraySlot> {
-        self.slots.lock().expect("image array lock").clone()
+        self.slots
+            .lock()
+            .expect("image array lock")
+            .1
+            .as_ref()
+            .clone()
     }
 }
 
@@ -141,7 +158,8 @@ impl ImageArray for VulkanImageArray {
         let Ok(start) = usize::try_from(index) else {
             return;
         };
-        let mut slots = self.slots.lock().expect("image array lock");
+        let mut guard = self.slots.lock().expect("image array lock");
+        let slots = Arc::make_mut(&mut guard.1);
         if start + images.len() > slots.len() {
             slots.resize(start + images.len(), ImageArraySlot::default());
         }
@@ -161,6 +179,7 @@ impl ImageArray for VulkanImageArray {
                 }
             };
         }
+        guard.0 = guard.0.wrapping_add(1);
     }
 }
 
@@ -175,8 +194,9 @@ pub(crate) struct TextureArraySlot {
 
 /// Bindable array of sampled textures + samplers (`ITextureArray`).
 pub struct VulkanTextureArray {
+    id: u64,
     is_buffer: bool,
-    slots: Mutex<Vec<TextureArraySlot>>,
+    slots: Mutex<(u64, Arc<Vec<TextureArraySlot>>)>,
 }
 
 impl Default for VulkanTextureArray {
@@ -191,8 +211,9 @@ impl VulkanTextureArray {
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
+            id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new(vec![TextureArraySlot::default(); len]),
+            slots: Mutex::new((1, Arc::new(vec![TextureArraySlot::default(); len]))),
         }
     }
 
@@ -209,7 +230,7 @@ impl VulkanTextureArray {
     /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.lock().expect("texture array lock").len()
+        self.slots.lock().expect("texture array lock").1.len()
     }
 
     /// Whether the array has zero slots.
@@ -218,9 +239,20 @@ impl VulkanTextureArray {
         self.len() == 0
     }
 
+    /// O(1) shared snapshot `(id, version, slots)` for descriptor updates and caching.
+    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<Vec<TextureArraySlot>>) {
+        let guard = self.slots.lock().expect("texture array lock");
+        (self.id, guard.0, Arc::clone(&guard.1))
+    }
+
     /// Snapshot the current array slots for descriptor updates.
     pub(crate) fn snapshot(&self) -> Vec<TextureArraySlot> {
-        self.slots.lock().expect("texture array lock").clone()
+        self.slots
+            .lock()
+            .expect("texture array lock")
+            .1
+            .as_ref()
+            .clone()
     }
 }
 
@@ -237,13 +269,15 @@ impl TextureArray for VulkanTextureArray {
         let Ok(start) = usize::try_from(index) else {
             return;
         };
-        let mut slots = self.slots.lock().expect("texture array lock");
+        let mut guard = self.slots.lock().expect("texture array lock");
+        let slots = Arc::make_mut(&mut guard.1);
         if start + samplers.len() > slots.len() {
             slots.resize(start + samplers.len(), TextureArraySlot::default());
         }
         for (offset, sampler) in samplers.iter().enumerate() {
             slots[start + offset].sampler = sampler.handle();
         }
+        guard.0 = guard.0.wrapping_add(1);
     }
 
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
@@ -261,7 +295,8 @@ impl TextureArray for VulkanTextureArray {
                 }
             })
             .collect();
-        let mut slots = self.slots.lock().expect("texture array lock");
+        let mut guard = self.slots.lock().expect("texture array lock");
+        let slots = Arc::make_mut(&mut guard.1);
         if start + updates.len() > slots.len() {
             slots.resize(start + updates.len(), TextureArraySlot::default());
         }
@@ -274,7 +309,8 @@ impl TextureArray for VulkanTextureArray {
                 is_buffer: is_buf,
             };
         }
-        drop(slots);
+        guard.0 = guard.0.wrapping_add(1);
+        drop(guard);
     }
 }
 
@@ -579,6 +615,26 @@ impl VulkanWindow {
 
         let mut st = self.state.lock().expect("window state lock");
         if st.swapchain.is_none() && !self.device.headless_surface_supported() {
+            // Even when the host Vulkan driver does not expose
+            // `VK_EXT_headless_surface`, still satisfy headless screenshot
+            // requests by reading back the presented texture directly.
+            if st.screenshot_requested {
+                if let Ok(pixels) = texture.download() {
+                    let is_bgra = matches!(
+                        texture.vk_format(),
+                        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+                    );
+                    st.last_screenshot = Some(ScreenCaptureImageInfo {
+                        width: texture.width().try_into().unwrap_or(0),
+                        height: texture.height().try_into().unwrap_or(0),
+                        is_bgra,
+                        data: pixels,
+                        flip_x: crop.flip_x,
+                        flip_y: crop.flip_y,
+                    });
+                    st.screenshot_requested = false;
+                }
+            }
             return Ok(false);
         }
 

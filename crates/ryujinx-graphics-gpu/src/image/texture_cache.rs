@@ -244,45 +244,94 @@ impl<R: Renderer> TextureCache<R> {
         let scale_mode =
             is_upscale_compatible(&info, flags.contains(TextureSearchFlags::WITH_UPSCALE));
 
-        // Check overlapping cached textures for view compatibility or flush
-        // needed before creating a fresh host texture over the same memory.
+        let is_sampler = flags.contains(TextureSearchFlags::FOR_SAMPLER);
+        let discard = flags.contains(TextureSearchFlags::DISCARD_DATA);
+
+        // Check overlapping cached textures for view compatibility, copy
+        // dependencies, or flush needed before creating a fresh host texture.
         let overlaps = self.find_overlaps(&texture_range);
         if !overlaps.is_empty() {
+            use crate::image::TextureViewCompatibility;
+
             let caps = self.context.capabilities();
-            let mut best_view: Option<(Arc<Texture<R>>, i32, i32, i64)> = None;
-            for overlap in &overlaps {
-                let (compat, first_layer, first_level) = overlap.is_view_compatible(
+            let mut overlap_info: Vec<(TextureViewCompatibility, i32, i32)> =
+                Vec::with_capacity(overlaps.len());
+            let mut best_view: Option<(usize, i64)> = None;
+            let mut copy_only_idx: Option<usize> = None;
+
+            for (idx, overlap) in overlaps.iter().enumerate() {
+                let (mut compat, first_layer, first_level) = overlap.is_view_compatible(
                     &info,
                     &texture_range,
-                    false,
+                    is_sampler,
                     size_info.layer_size,
                     &caps,
                     flags,
                 );
-                if compat == crate::image::TextureViewCompatibility::Full {
-                    let seq = overlap
-                        .with_group(TextureGroup::modified_sequence)
-                        .unwrap_or(0);
-                    if best_view.as_ref().is_none_or(|b| seq > b.3) {
-                        best_view = Some((Arc::clone(overlap), first_layer, first_level, seq));
+                if compat >= TextureViewCompatibility::FormatAlias {
+                    if overlap.is_view() {
+                        compat = TextureViewCompatibility::CopyOnly;
+                    } else {
+                        let seq = overlap
+                            .with_group(TextureGroup::modified_sequence)
+                            .unwrap_or(0);
+                        if best_view.is_none_or(|(_, best_seq)| seq > best_seq) {
+                            best_view = Some((idx, seq));
+                        }
                     }
                 }
+                if compat == TextureViewCompatibility::CopyOnly && copy_only_idx.is_none() {
+                    copy_only_idx = Some(idx);
+                }
+                overlap_info.push((compat, first_layer, first_level));
             }
 
-            if let Some((storage, first_layer, first_level, _)) = best_view {
+            if let Some((best_idx, _)) = best_view {
+                let storage = &overlaps[best_idx];
+                let (compat, first_layer, first_level) = overlap_info[best_idx];
+                let aliased = compat == TextureViewCompatibility::FormatAlias;
+                let view_info = if !is_sampler {
+                    info.create_info_for_level_view(&storage.info(), first_level, aliased)
+                } else if aliased {
+                    info.create_info_with_format(storage.info().format_info)
+                } else {
+                    info
+                };
+
                 if let Some(view) = storage.create_view(
-                    info,
+                    view_info,
                     size_info.clone(),
                     texture_range.clone(),
                     first_layer,
                     first_level,
                 ) {
-                    if flags.contains(TextureSearchFlags::DISCARD_DATA) {
+                    let view_storage = view.storage_texture();
+                    for (idx, overlap) in overlaps.iter().enumerate() {
+                        if idx == best_idx {
+                            continue;
+                        }
+                        let (o_compat, o_fl, o_flv) = overlap_info[idx];
+                        if o_compat == TextureViewCompatibility::LayoutIncompatible {
+                            if !overlap.is_view() && view.data_overlaps(overlap, o_compat) {
+                                let _ = Texture::link_layout_incompatible_copy_dependencies(
+                                    &view, overlap, false,
+                                );
+                            }
+                        } else if o_compat > TextureViewCompatibility::LayoutIncompatible
+                            && !Arc::ptr_eq(&overlap.storage_texture(), &view_storage)
+                        {
+                            overlap.synchronize_memory();
+                            let _ = Texture::link_view_copy_dependency(
+                                overlap, &view, o_fl, o_flv, true,
+                            );
+                        }
+                    }
+                    if discard {
                         view.discard_data();
                     } else {
                         view.synchronize_memory();
                     }
-                    if !flags.contains(TextureSearchFlags::FOR_SAMPLER) {
+                    if !is_sampler {
                         if let Some(evicted) = self.cache.add(&view) {
                             self.remove_texture_from_cache(&evicted);
                         }
@@ -292,11 +341,156 @@ impl<R: Renderer> TextureCache<R> {
                 }
             }
 
-            // Incompatible overlaps: flush any GPU-modified data back to guest
-            // memory so the new texture uploads coherent bytes.
-            for overlap in &overlaps {
-                overlap.flush_if_modified();
+            if let Some(copy_idx) = copy_only_idx {
+                let overlap = &overlaps[copy_idx];
+                let (_, first_layer, first_level) = overlap_info[copy_idx];
+
+                let texture = Texture::new(
+                    Arc::clone(&self.context),
+                    Arc::clone(&self.physical_memory),
+                    info,
+                    size_info,
+                    texture_range,
+                    scale_mode,
+                );
+                texture.create_default_host_texture();
+                texture.initialize_group(false, false);
+
+                let update_from_cpu =
+                    texture.width() > overlap.width() || texture.height() > overlap.height();
+                if discard || !update_from_cpu {
+                    texture.discard_data();
+                } else {
+                    texture.synchronize_memory();
+                }
+
+                overlap.synchronize_memory();
+                let _ = Texture::link_view_copy_dependency(
+                    overlap,
+                    &texture,
+                    first_layer,
+                    first_level,
+                    true,
+                );
+
+                for (idx, other) in overlaps.iter().enumerate() {
+                    if idx == copy_idx {
+                        continue;
+                    }
+                    let (o_compat, o_fl, o_flv) = overlap_info[idx];
+                    if o_compat == TextureViewCompatibility::LayoutIncompatible {
+                        if !other.is_view() && texture.data_overlaps(other, o_compat) {
+                            let _ = Texture::link_layout_incompatible_copy_dependencies(
+                                &texture, other, false,
+                            );
+                        }
+                    } else if o_compat > TextureViewCompatibility::LayoutIncompatible {
+                        other.synchronize_memory();
+                        let _ =
+                            Texture::link_view_copy_dependency(other, &texture, o_fl, o_flv, true);
+                    }
+                }
+
+                if !is_sampler {
+                    if let Some(evicted) = self.cache.add(&texture) {
+                        self.remove_texture_from_cache(&evicted);
+                    }
+                }
+                self.add_to_index(&texture);
+                return Some(texture);
             }
+
+            // Create a new storage texture and link any reverse-compatible or
+            // slice-copy-compatible overlapping textures (such as a GOB-aligned
+            // render target overlapped by a cropped swapchain presentation buffer).
+            let texture = Texture::new(
+                Arc::clone(&self.context),
+                Arc::clone(&self.physical_memory),
+                info,
+                size_info,
+                texture_range,
+                scale_mode,
+            );
+            texture.create_default_host_texture();
+            texture.initialize_group(false, false);
+
+            let rev_info: Vec<(TextureViewCompatibility, i32, i32)> = overlaps
+                .iter()
+                .map(|overlap| {
+                    texture.is_view_compatible(
+                        &overlap.info(),
+                        &overlap.range(),
+                        true,
+                        overlap.layer_size(),
+                        &caps,
+                        TextureSearchFlags::NONE,
+                    )
+                })
+                .collect();
+
+            let full_cover_gpu_overlap = !discard
+                && overlaps
+                    .iter()
+                    .zip(rev_info.iter())
+                    .any(|(overlap, (rc, _, _))| {
+                        *rc >= TextureViewCompatibility::LayoutIncompatible
+                            && overlap.is_gpu_modified()
+                            && overlap.width() >= texture.width()
+                            && overlap.height() >= texture.height()
+                            && overlap.info().levels >= texture.info().levels
+                            && overlap.info().get_slices() >= texture.info().get_slices()
+                    });
+
+            if discard || full_cover_gpu_overlap {
+                texture.discard_data();
+            } else {
+                for (overlap, (rc, _, _)) in overlaps.iter().zip(rev_info.iter()) {
+                    if *rc == TextureViewCompatibility::Incompatible {
+                        overlap.flush_if_modified();
+                    }
+                }
+                texture.synchronize_memory();
+            }
+
+            let mut any_copied = false;
+            let mut flushed_after_skip = false;
+            for (overlap, &(rev_compat, fl, flv)) in overlaps.iter().zip(rev_info.iter()) {
+                if rev_compat > TextureViewCompatibility::LayoutIncompatible {
+                    overlap.synchronize_memory();
+                    any_copied |=
+                        Texture::link_view_copy_dependency(&texture, overlap, fl, flv, false);
+                } else if rev_compat == TextureViewCompatibility::LayoutIncompatible
+                    && !overlap.is_view()
+                    && texture.data_overlaps(overlap, rev_compat)
+                {
+                    overlap.synchronize_memory();
+                    let (linked, copied) = Texture::link_layout_incompatible_copy_dependencies(
+                        &texture, overlap, false,
+                    );
+                    any_copied |= copied;
+                    if !linked {
+                        overlap.flush_if_modified();
+                        flushed_after_skip = true;
+                    }
+                } else if rev_compat == TextureViewCompatibility::Incompatible
+                    && full_cover_gpu_overlap
+                {
+                    overlap.flush_if_modified();
+                    flushed_after_skip = true;
+                }
+            }
+
+            if !discard && ((full_cover_gpu_overlap && !any_copied) || flushed_after_skip) {
+                texture.synchronize_full();
+            }
+
+            if !is_sampler {
+                if let Some(evicted) = self.cache.add(&texture) {
+                    self.remove_texture_from_cache(&evicted);
+                }
+            }
+            self.add_to_index(&texture);
+            return Some(texture);
         }
 
         let texture = Texture::new(
@@ -310,7 +504,7 @@ impl<R: Renderer> TextureCache<R> {
         texture.create_default_host_texture();
         texture.initialize_group(false, false);
 
-        if flags.contains(TextureSearchFlags::DISCARD_DATA) {
+        if discard {
             texture.discard_data();
         } else {
             texture.synchronize_memory();
@@ -318,7 +512,7 @@ impl<R: Renderer> TextureCache<R> {
 
         // Sampler textures are owned by the texture pool; all others by the
         // automatic-deletion cache.
-        if !flags.contains(TextureSearchFlags::FOR_SAMPLER) {
+        if !is_sampler {
             if let Some(evicted) = self.cache.add(&texture) {
                 self.remove_texture_from_cache(&evicted);
             }
@@ -1039,6 +1233,90 @@ mod tests {
         assert!(
             tex.cache_node().is_some(),
             "lifted into the AutoDeleteCache"
+        );
+    }
+
+    #[test]
+    fn layout_incompatible_gob_aligned_rt_copies_to_cropped_present_texture_on_vulkan() {
+        use crate::gpu_context::GpuContext;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::image::TextureSearchFlags;
+        use ryujinx_common::configuration::DirtyHacks;
+        use ryujinx_graphics_gal::Texture as _;
+        use ryujinx_graphics_vulkan::VulkanRenderer;
+
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+
+        let ctx = Arc::new(GpuContext::new(
+            renderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        // 64x128 RGBA8 with gob_y=16 (aligned height 128) = 32768 bytes.
+        let pm = Arc::new(make_test_physical_memory(0x20000));
+        let mut cache = TextureCache::new(ctx, pm);
+
+        let mut rt_info = info(64, 128, 1, Target::Texture2D, rgba8());
+        rt_info.gob_blocks_in_y = 16;
+        let rt_size = rt_info.calculate_size_info(0);
+        let range = MultiRange::single(0x1000, rt_size.total_size as u64);
+
+        // 1. Create GOB-aligned render target (64x128), fill with red on GPU, mark modified.
+        let rt = cache
+            .find_or_create_texture(
+                0x1000,
+                rt_info,
+                TextureSearchFlags::WITH_UPSCALE,
+                Some(range.clone()),
+                0,
+            )
+            .expect("rt created");
+        let red_rt: Vec<u8> = [255u8, 0, 0, 255].repeat(64 * 128);
+        rt.with_host_texture(|h| h.expect("host").set_data(red_rt));
+        rt.signal_modifying(true);
+        rt.signal_modifying(false);
+
+        // 2. Present looks up cropped 64x96 texture with same aligned GOB size.
+        let mut present_info = rt_info;
+        present_info.height = 96;
+        let present = cache
+            .find_or_create_texture(
+                0x1000,
+                present_info,
+                TextureSearchFlags::WITH_UPSCALE,
+                Some(range.clone()),
+                0,
+            )
+            .expect("present created");
+        assert!(!Arc::ptr_eq(&rt, &present));
+        let px1 = present.with_host_texture(|h| h.expect("host").get_data());
+        assert_eq!(&px1[0..4], &[255, 0, 0, 255], "initial GPU copy from RT");
+
+        // 3. Subsequent frame: GPU draws green into RT, Present syncs via deferred copy.
+        let green_rt: Vec<u8> = [0u8, 255, 0, 255].repeat(64 * 128);
+        rt.with_host_texture(|h| h.expect("host").set_data(green_rt));
+        rt.signal_modifying(true);
+        rt.signal_modifying(false);
+
+        let present2 = cache
+            .find_or_create_texture(
+                0x1000,
+                present_info,
+                TextureSearchFlags::WITH_UPSCALE,
+                Some(range),
+                0,
+            )
+            .expect("present exact match");
+        assert!(Arc::ptr_eq(&present, &present2));
+        let px2 = present2.with_host_texture(|h| h.expect("host").get_data());
+        assert_eq!(
+            &px2[0..4],
+            &[0, 255, 0, 255],
+            "deferred GPU copy on frame 2"
         );
     }
 }

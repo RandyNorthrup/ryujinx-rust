@@ -134,8 +134,8 @@ impl IpcService for NifmGeneralService {
                 let ip = detect_local_ipv4();
                 ServiceReply::ok(Self::write_ip_and_dns_settings(ip))
             }
-            // GetInternetConnectionStatus() -> (type=WiFi(1), strength=3, state=Connected(5))
-            18 => ServiceReply::ok(vec![1, 3, 5, 0]),
+            // GetInternetConnectionStatus() -> (type=WiFi(1), strength=3, state=Connected(4))
+            18 => ServiceReply::ok(vec![1, 3, 4, 0]),
             // IsAnyInternetRequestAccepted(client_id) -> bool
             21 => ServiceReply::ok(vec![1]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
@@ -147,14 +147,23 @@ impl IpcService for NifmGeneralService {
     }
 }
 
+/// `nifm` Horizon error module (110).
+const NIFM_MODULE: u32 = 110;
+/// `ResultPendingConnection` (module 110, desc 111): returned by `IRequest::GetResult`
+/// while transitioning `OnHold` -> `Accepted` (matching Yuzu `nifm.cpp`).
+const RESULT_PENDING_CONNECTION: u32 = (111 << 9) | NIFM_MODULE;
+/// `NifmResult::Unknown180` (module 110, desc 180): returned by `IRequest::GetAppletInfo`
+/// when `GetResult()` is `Success` (matching Ryubing `Request.cs:113`).
+const RESULT_APPLET_INFO_UNAVAILABLE: u32 = (180 << 9) | NIFM_MODULE;
+
 /// Request state matching Switch `nn::nifm::RequestState`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestState {
-    /// Not yet submitted.
+    /// Not yet submitted (or error/free).
     NotSubmitted = 1,
-    /// Pending / processing.
-    Invalid = 2,
+    /// Submitted and pending connection.
+    OnHold = 2,
     /// Accepted and online.
     Accepted = 3,
 }
@@ -176,6 +185,11 @@ impl NifmRequest {
             pending_events: Vec::new(),
         }
     }
+
+    fn update_state(&mut self, new_state: RequestState) {
+        self.state = new_state;
+        self.event0.signal();
+    }
 }
 
 impl IpcService for NifmRequest {
@@ -183,8 +197,14 @@ impl IpcService for NifmRequest {
         match ctx.command_id {
             // GetRequestState() -> u32
             0 => ServiceReply::ok((self.state as u32).to_le_bytes().to_vec()),
-            // GetResult(1) / SetRequestState / SetConnectionConfirmationOption / SetPersistent / SetInstant
-            1 | 5..=14 => ServiceReply::ok(vec![]),
+            // GetResult()
+            1 => match self.state {
+                RequestState::OnHold => {
+                    self.update_state(RequestState::Accepted);
+                    ServiceReply::err(RESULT_PENDING_CONNECTION)
+                }
+                RequestState::NotSubmitted | RequestState::Accepted => ServiceReply::ok(vec![]),
+            },
             // GetSystemEventReadableHandles() -> (handle<copy>, handle<copy>)
             2 => {
                 self.pending_events.push(self.event0.clone());
@@ -193,16 +213,20 @@ impl IpcService for NifmRequest {
             }
             // Cancel()
             3 => {
-                self.state = RequestState::NotSubmitted;
-                self.event0.signal();
+                self.update_state(RequestState::NotSubmitted);
                 ServiceReply::ok(vec![])
             }
             // Submit()
             4 => {
-                self.state = RequestState::Accepted;
-                self.event0.signal();
+                if self.state == RequestState::NotSubmitted {
+                    self.update_state(RequestState::OnHold);
+                }
                 ServiceReply::ok(vec![])
             }
+            // SetRequirement / SetRequirementPreset / SetConnectionConfirmationOption / etc.
+            5..=18 | 23..=25 => ServiceReply::ok(vec![]),
+            // GetAppletInfo(u32 theme_color) -> (u32, u32, u32, buffer)
+            21 => ServiceReply::err(RESULT_APPLET_INFO_UNAVAILABLE),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -238,7 +262,7 @@ mod tests {
         assert_eq!(ip_reply.output.len(), 4);
 
         let status = call(general.as_mut(), 18);
-        assert_eq!(status.output[0..3], [1, 3, 5]); // WiFi, strength 3, Connected
+        assert_eq!(status.output[0..3], [1, 3, 4]); // WiFi, strength 3, Connected
 
         assert_eq!(call(general.as_mut(), 4).result, 0);
         let mut req = general.take_pending_objects().pop().expect("IRequest");
@@ -249,7 +273,13 @@ mod tests {
         assert_eq!(call(req.as_mut(), 4).result, 0);
         assert_eq!(
             u32::from_le_bytes(call(req.as_mut(), 0).output[0..4].try_into().unwrap()),
+            RequestState::OnHold as u32
+        );
+        assert_eq!(call(req.as_mut(), 1).result, RESULT_PENDING_CONNECTION);
+        assert_eq!(
+            u32::from_le_bytes(call(req.as_mut(), 0).output[0..4].try_into().unwrap()),
             RequestState::Accepted as u32
         );
+        assert_eq!(call(req.as_mut(), 1).result, 0);
     }
 }

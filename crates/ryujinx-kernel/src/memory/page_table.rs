@@ -409,6 +409,45 @@ impl KPageTable {
         Ok(pages)
     }
 
+    /// Restores a range previously borrowed by [`borrow_transfer_memory`] back
+    /// to read-write with `MemoryAttribute::NONE` when the `KTransferMemory`
+    /// handle is closed. Mirrors C# `KPageTableBase.UnborrowTransferMemory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
+    /// currently borrowed transfer-memory region, or a backend reprotect error.
+    pub fn unborrow_transfer_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
+        let pages_count = size / PAGE_SIZE;
+
+        let Some((state, _, _)) = self.check_range(
+            address,
+            size,
+            &RangeExpectation {
+                state_mask: MemoryState::TRANSFER_MEMORY_ALLOWED.bits(),
+                state_expected: MemoryState::TRANSFER_MEMORY_ALLOWED.bits(),
+                perm_mask: KMemoryPermission::NONE.bits(),
+                perm_expected: KMemoryPermission::NONE.bits(),
+                attr_mask: MemoryAttribute::MASK.bits(),
+                attr_expected: MemoryAttribute::BORROWED.bits(),
+                attr_ignore: MemoryAttribute::IPC_AND_DEVICE_MAPPED.bits(),
+            },
+        ) else {
+            return Err(kernel_result::INVALID_MEM_STATE);
+        };
+
+        self.backend
+            .reprotect(address, pages_count, KMemoryPermission::READ_AND_WRITE)?;
+        self.block_manager.set_block_state(
+            address,
+            pages_count,
+            KMemoryPermission::READ_AND_WRITE,
+            state,
+            MemoryAttribute::NONE,
+        );
+        Ok(())
+    }
+
     /// `svcUnmapMemory`: the inverse of [`map_memory`](Self::map_memory). Unmaps
     /// the `Stack` alias at `dst` and restores read-write access to the borrowed
     /// `src`. The physical pages of `src` and `dst` must match (they are aliases).
@@ -470,6 +509,234 @@ impl KPageTable {
         self.backend
             .reprotect(src, pages_count, KMemoryPermission::READ_AND_WRITE)?;
 
+        self.block_manager.set_block_state(
+            src,
+            pages_count,
+            KMemoryPermission::READ_AND_WRITE,
+            src_state,
+            MemoryAttribute::NONE,
+        );
+        self.block_manager.set_block_state(
+            dst,
+            pages_count,
+            KMemoryPermission::NONE,
+            MemoryState::UNMAPPED,
+            MemoryAttribute::NONE,
+        );
+        Ok(())
+    }
+
+    /// Finds an unmapped virtual address suitable for mapping `size` bytes of
+    /// module code (`MOD_CODE_STATIC`) with `guard_size` unmapped guard pages on
+    /// both sides (mirrors `RoInterface.MapCodeMemoryInProcess`).
+    #[must_use]
+    pub fn find_free_code_region(&self, size: u64, guard_size: u64) -> Option<u64> {
+        if size == 0 || (size & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        const ALIGN: u64 = 0x1_0000; // 64 KiB alignment keeps Windows placeholder maps clean.
+        let mut cursor = self
+            .layout
+            .code_region_start
+            .max(self.layout.addr_space_start)
+            .max(0x800_0000);
+        let limit = self.layout.addr_space_end;
+        while cursor < limit {
+            // Skip reserved heap and alias regions.
+            if cursor >= self.layout.heap_region_start && cursor < self.layout.heap_region_end {
+                cursor = self.layout.heap_region_end;
+                continue;
+            }
+            if cursor >= self.layout.alias_region_start && cursor < self.layout.alias_region_end {
+                cursor = self.layout.alias_region_end;
+                continue;
+            }
+            let Some(block) = self.block_manager.find_block(cursor) else {
+                break;
+            };
+            let block_end = block.end_address().min(limit);
+            if block.state == MemoryState::UNMAPPED {
+                // Clamp the candidate gap so it does not cross into heap or alias regions.
+                let mut avail_end = block_end;
+                if cursor < self.layout.heap_region_start
+                    && avail_end > self.layout.heap_region_start
+                {
+                    avail_end = self.layout.heap_region_start;
+                }
+                if cursor < self.layout.alias_region_start
+                    && avail_end > self.layout.alias_region_start
+                {
+                    avail_end = self.layout.alias_region_start;
+                }
+                let candidate = cursor.saturating_add(guard_size).next_multiple_of(ALIGN);
+                if let Some(end) = candidate
+                    .checked_add(size)
+                    .and_then(|e| e.checked_add(guard_size))
+                {
+                    if end <= avail_end
+                        && candidate >= cursor.saturating_add(guard_size)
+                        && self.can_contain(candidate, size, MemoryState::MOD_CODE_STATIC)
+                    {
+                        return Some(candidate);
+                    }
+                }
+            }
+            cursor = block_end.max(cursor.saturating_add(PAGE_SIZE));
+        }
+        None
+    }
+
+    /// `svcMapProcessCodeMemory`: aliases `size` bytes from `src` (a
+    /// `CodeMemoryAllowed` read-write region such as heap) to unmapped `dst`
+    /// as `MOD_CODE_STATIC` (initially read-write so `ldr:ro` can zero BSS
+    /// before calling [`set_process_memory_permission`]). Mirrors C#
+    /// `KPageTableBase.MapProcessCodeMemory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] or
+    /// [`kernel_result::INVALID_MEM_RANGE`] when the ranges fail validation.
+    pub fn map_process_code_memory(
+        &mut self,
+        dst: u64,
+        src: u64,
+        size: u64,
+    ) -> Result<(), ResultCode> {
+        let pages_count = size / PAGE_SIZE;
+        let Some((src_state, _, _)) = self.check_range(
+            src,
+            size,
+            &RangeExpectation {
+                state_mask: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                state_expected: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                perm_mask: KMemoryPermission::all().bits(),
+                perm_expected: KMemoryPermission::READ_AND_WRITE.bits(),
+                attr_mask: MemoryAttribute::MASK.bits(),
+                attr_expected: MemoryAttribute::NONE.bits(),
+                attr_ignore: MemoryAttribute::IPC_AND_DEVICE_MAPPED.bits(),
+            },
+        ) else {
+            return Err(kernel_result::INVALID_MEM_STATE);
+        };
+        if !self.is_unmapped(dst, size)
+            || !self.can_contain(dst, size, MemoryState::MOD_CODE_STATIC)
+        {
+            return Err(kernel_result::INVALID_MEM_STATE);
+        }
+        let pages = self.backend.get_physical_regions(src, pages_count);
+        if pages.pages_count() != pages_count {
+            return Err(kernel_result::INVALID_MEM_RANGE);
+        }
+        self.backend
+            .reprotect(src, pages_count, KMemoryPermission::NONE)?;
+        if let Err(err) = self
+            .backend
+            .map_pages(dst, &pages, KMemoryPermission::READ_AND_WRITE)
+        {
+            let _ = self
+                .backend
+                .reprotect(src, pages_count, KMemoryPermission::READ_AND_WRITE);
+            return Err(err);
+        }
+        self.block_manager.set_block_state(
+            src,
+            pages_count,
+            KMemoryPermission::NONE,
+            src_state,
+            MemoryAttribute::BORROWED,
+        );
+        self.block_manager.set_block_state(
+            dst,
+            pages_count,
+            KMemoryPermission::READ_AND_WRITE,
+            MemoryState::MOD_CODE_STATIC,
+            MemoryAttribute::NONE,
+        );
+        Ok(())
+    }
+
+    /// `svcSetProcessMemoryPermission`: reprotects a mapped module-code range
+    /// and promotes writable segments to `MOD_CODE_MUTABLE` (mirrors C#
+    /// `KPageTableBase.SetProcessMemoryPermission`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if unmapped or backend fails.
+    pub fn set_process_memory_permission(
+        &mut self,
+        address: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ResultCode> {
+        if size == 0 {
+            return Ok(());
+        }
+        if self.is_unmapped(address, size) {
+            return Err(kernel_result::INVALID_MEM_STATE);
+        }
+        let pages_count = size / PAGE_SIZE;
+        let state = if permission.contains(KMemoryPermission::WRITE) {
+            MemoryState::MOD_CODE_MUTABLE
+        } else {
+            MemoryState::MOD_CODE_STATIC
+        };
+        self.backend.reprotect(address, pages_count, permission)?;
+        self.block_manager.set_block_state(
+            address,
+            pages_count,
+            permission,
+            state,
+            MemoryAttribute::NONE,
+        );
+        Ok(())
+    }
+
+    /// `svcUnmapProcessCodeMemory`: unmaps `dst` (mapped via
+    /// [`map_process_code_memory`]) and restores `src` to read-write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the ranges do not match.
+    pub fn unmap_process_code_memory(
+        &mut self,
+        dst: u64,
+        src: u64,
+        size: u64,
+    ) -> Result<(), ResultCode> {
+        if size == 0 {
+            return Ok(());
+        }
+        let pages_count = size / PAGE_SIZE;
+        let Some((src_state, _, _)) = self.check_range(
+            src,
+            size,
+            &RangeExpectation {
+                state_mask: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                state_expected: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                perm_mask: KMemoryPermission::all().bits(),
+                perm_expected: KMemoryPermission::NONE.bits(),
+                attr_mask: MemoryAttribute::MASK.bits(),
+                attr_expected: MemoryAttribute::BORROWED.bits(),
+                attr_ignore: MemoryAttribute::IPC_AND_DEVICE_MAPPED.bits(),
+            },
+        ) else {
+            return Err(kernel_result::INVALID_MEM_STATE);
+        };
+        // Every page in `dst` must allow unmapping process code memory.
+        let end = dst + size;
+        let mut cur = dst;
+        while cur < end {
+            let Some(block) = self.block_manager.find_block(cur) else {
+                return Err(kernel_result::INVALID_MEM_STATE);
+            };
+            if (block.state.bits() & MemoryState::UNMAP_PROCESS_CODE_MEMORY_ALLOWED.bits()) == 0 {
+                return Err(kernel_result::INVALID_MEM_STATE);
+            }
+            cur = block.end_address();
+        }
+        self.backend.unmap(dst, pages_count)?;
+        self.backend
+            .reprotect(src, pages_count, KMemoryPermission::READ_AND_WRITE)?;
         self.block_manager.set_block_state(
             src,
             pages_count,
@@ -1129,6 +1396,17 @@ mod tests {
             table
                 .borrow_transfer_memory(stack_base, 0x1000, KMemoryPermission::READ)
                 .is_err()
+        );
+
+        // Unborrowing restores RW + NONE and lets the same range be borrowed again.
+        table.unborrow_transfer_memory(heap_base, 0x2000).unwrap();
+        let restored = table.query_memory(heap_base);
+        assert_eq!(restored.permission, KMemoryPermission::READ_AND_WRITE);
+        assert_eq!(restored.attribute, MemoryAttribute::NONE);
+        assert!(
+            table
+                .borrow_transfer_memory(heap_base, 0x2000, KMemoryPermission::NONE)
+                .is_ok()
         );
     }
 

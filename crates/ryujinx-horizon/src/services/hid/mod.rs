@@ -20,5 +20,5 @@ pub use mapping::{GamepadInput, JoystickPosition, map_snapshot};
 pub use npad::{AnalogStickState, NpadAttribute, NpadButton, NpadCommonState};
 pub use npad_devices::{MotionInput, NpadDevices, controller_type, npad_id_to_index};
 pub use ring_lifo::{RING_LIFO_ENTRIES, RingLifo, SampledState};
-pub use service::{HidServer, HidState, VibrationValue};
+pub use service::{HidServer, HidState, HidSystemServer, VibrationValue};
 pub use shared_memory::{HidSharedMemory, NPAD_COUNT, NpadStyleTag, SHARED_MEMORY_SIZE};

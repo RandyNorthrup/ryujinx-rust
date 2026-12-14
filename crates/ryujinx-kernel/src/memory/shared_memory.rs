@@ -107,6 +107,8 @@ impl KSharedMemory {
 #[derive(Debug, Clone)]
 pub struct KTransferMemory {
     creator_pid: u64,
+    address: u64,
+    size: u64,
     page_list: KPageList,
     permission: KMemoryPermission,
     is_mapped: bool,
@@ -122,6 +124,30 @@ impl KTransferMemory {
     ) -> Self {
         Self {
             creator_pid,
+            address: 0,
+            size: 0,
+            page_list,
+            permission,
+            is_mapped: false,
+        }
+    }
+
+    /// Creates a transfer-memory object borrowed from the creator's
+    /// `[address, address + size)` virtual range so closing its handle can
+    /// restore the creator's page-table permissions and clear
+    /// `MemoryAttribute::BORROWED`.
+    #[must_use]
+    pub const fn new_borrowed(
+        creator_pid: u64,
+        address: u64,
+        size: u64,
+        page_list: KPageList,
+        permission: KMemoryPermission,
+    ) -> Self {
+        Self {
+            creator_pid,
+            address,
+            size,
             page_list,
             permission,
             is_mapped: false,
@@ -132,6 +158,18 @@ impl KTransferMemory {
     #[must_use]
     pub const fn creator_pid(&self) -> u64 {
         self.creator_pid
+    }
+
+    /// Virtual address in the creator's address space (`0` if unattached).
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// Byte size of the borrowed range (`0` if unattached).
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.size
     }
 
     /// `true` if currently mapped into a borrower.

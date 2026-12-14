@@ -393,7 +393,7 @@ impl<R: Renderer> ComputeClass<R> {
                 }
             };
             let _ = deps.texture_manager.commit_compute_bindings(
-                pipeline,
+                deps.context.renderer(),
                 read_cbuf_word,
                 mm,
                 deps.physical_memory,

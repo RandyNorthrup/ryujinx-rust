@@ -151,6 +151,22 @@ impl AudioOutputSystem {
         tags
     }
 
+    /// Atomically updates completed buffers, pops up to `max` released buffer
+    /// tags, and synchronizes `buffer_event` under a single session lock.
+    pub fn update_and_released_buffer_tags(&self, max: usize) -> Vec<u64> {
+        let mut session = self.session.lock();
+        session.update();
+        let mut tags = Vec::new();
+        for _ in 0..max {
+            match session.try_pop_released_buffer() {
+                Some(buffer) => tags.push(buffer.buffer_tag),
+                None => break,
+            }
+        }
+        session.sync_buffer_event();
+        tags
+    }
+
     /// The current device state.
     #[must_use]
     pub fn state(&self) -> AudioDeviceState {

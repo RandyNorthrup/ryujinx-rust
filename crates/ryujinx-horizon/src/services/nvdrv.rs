@@ -9,8 +9,9 @@
 //! Mirrors C# `Ryujinx.HLE.HOS.Services.Nv.NvDrvServices`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use super::gpu_address_space::{GpuAddressSpace, GpuMapping};
 use super::gpu_backend::GpuChannelBackend;
@@ -417,6 +418,10 @@ impl NvDrv {
                 }
                 nv_result::SUCCESS
             }
+            // ZbcSetTable (0x03): NVN zeroes/configures the ZBC clear-color table during
+            // device init (required by Persona 5 Royal and newer NVN runtimes); upstream
+            // Ryujinx stubs it to Success.
+            0x03 => nv_result::SUCCESS,
             // GetCharacteristics { u64 buffer_size; u64 buffer_address;
             //                      GpuCharacteristics[0xa0] }.
             0x05 => {
@@ -449,9 +454,13 @@ impl NvDrv {
                 write_u32(data, 4, 0x1);
                 nv_result::SUCCESS
             }
-            // GetGpuTime { out u64 timestamp @0 }
+            // GetGpuTime { out u64 timestamp @0 } (monotonic nanoseconds masked to 56 bits,
+            // matching C# `NvHostCtrlGpuDeviceFile.GetPTimerNanoSeconds`).
             0x1C => {
-                write_u64(data, 0, 0);
+                static GPU_PTIMER: OnceLock<Instant> = OnceLock::new();
+                let start = GPU_PTIMER.get_or_init(Instant::now);
+                let ns = (start.elapsed().as_nanos() as u64) & 0x00ff_ffff_ffff_ffff;
+                write_u64(data, 0, ns);
                 nv_result::SUCCESS
             }
             _ => nv_result::NOT_SUPPORTED,
@@ -624,12 +633,17 @@ impl NvDrv {
                 }
 
                 let mut size = read_u64(data, 24);
+                let (handle_size, handle_align) = self
+                    .nvmap
+                    .lock()
+                    .get(handle)
+                    .map_or((0, 0), |h| (u64::from(h.size), u64::from(h.align)));
                 if size == 0 {
-                    size = self
-                        .nvmap
-                        .lock()
-                        .get(handle)
-                        .map_or(0, |h| u64::from(h.size));
+                    size = handle_size;
+                }
+                let mut page_size = u64::from(read_u32(data, 12));
+                if page_size == 0 {
+                    page_size = handle_align;
                 }
                 let mapping = GpuMapping {
                     nvmap_handle: handle,
@@ -639,7 +653,7 @@ impl NvDrv {
                 let mapped = if (flags & FIXED_OFFSET) != 0 {
                     self.as_gpu.map_fixed(offset, mapping).map(|()| offset)
                 } else {
-                    self.as_gpu.map_auto(mapping)
+                    self.as_gpu.map_auto_aligned(mapping, page_size)
                 };
                 mapped.map_or(nv_result::INVALID_INPUT, |va| {
                     self.mirror_map_to_gpu(va, &mapping, data);
@@ -706,6 +720,49 @@ impl NvDrv {
             // InitializeEx (0x09) { in u32 flags, s32 as_fd, u32 big_page_size, ..;
             //   u64 unknown[3] } -- mirrors C# `NvHostAsGpuDeviceFile` returning Success.
             0x09 => nv_result::SUCCESS,
+            // Remap (0x14): array of 20-byte RemapArguments { u16 flags, u16 kind,
+            // s32 nvmap_handle, u32 map_offset, u32 gpu_offset, u32 pages }.
+            0x14 => {
+                for entry in data.chunks_exact(20) {
+                    let kind = u8::try_from(u16::from_le_bytes([entry[2], entry[3]]) & 0xFF)
+                        .expect("masked to byte");
+                    let nvmap_handle = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+                    let map_offset = u64::from(u32::from_le_bytes([
+                        entry[8], entry[9], entry[10], entry[11],
+                    ])) << 16;
+                    let gpu_va = u64::from(u32::from_le_bytes([
+                        entry[12], entry[13], entry[14], entry[15],
+                    ])) << 16;
+                    let size = u64::from(u32::from_le_bytes([
+                        entry[16], entry[17], entry[18], entry[19],
+                    ])) << 16;
+
+                    if nvmap_handle == 0 {
+                        let _ = self.as_gpu.unmap(gpu_va);
+                        if let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend) {
+                            gpu.as_unmap(as_id, gpu_va, size);
+                        }
+                    } else {
+                        let backing = self.nvmap.lock().get(nvmap_handle).cloned();
+                        let Some(backing) = backing else {
+                            return nv_result::INVALID_INPUT;
+                        };
+                        let mapping = GpuMapping {
+                            nvmap_handle,
+                            buffer_offset: map_offset,
+                            size,
+                        };
+                        let _ = self.as_gpu.map_fixed(gpu_va, mapping);
+                        if backing.allocated
+                            && let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend)
+                        {
+                            let cpu_va = backing.address.wrapping_add(map_offset);
+                            gpu.as_map(as_id, cpu_va, gpu_va, size, kind);
+                        }
+                    }
+                }
+                nv_result::SUCCESS
+            }
             _ => nv_result::NOT_SUPPORTED,
         }
     }
@@ -855,9 +912,9 @@ impl NvDrv {
         let mut result = self.syncpoints.wait(id, thresh);
         if result == WaitResult::Pending && timeout_ms != 0 {
             let duration = if timeout_ms < 0 {
-                std::time::Duration::from_secs(1)
+                std::time::Duration::from_millis(250)
             } else {
-                std::time::Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0).min(10_000))
+                std::time::Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0).min(250))
             };
             let (tx, rx) = std::sync::mpsc::channel();
             match self.syncpoints.register_callback(
@@ -1148,7 +1205,10 @@ impl NvDrv {
         ) {
             None => {}
             Some(handle) => {
-                if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+                if rx
+                    .recv_timeout(std::time::Duration::from_millis(250))
+                    .is_err()
+                {
                     self.syncpoints.unregister_callback(id, handle);
                 }
             }
@@ -3305,5 +3365,26 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0x20);
         assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0x400);
         assert_eq!(u32::from_le_bytes(out[12..16].try_into().unwrap()), 0x800);
+    }
+
+    #[test]
+    fn ctrl_gpu_zbc_set_table_and_monotonic_gpu_time() {
+        let mut nv = NvDrv::new();
+        let fd = nv.open("/dev/nvhost-ctrl-gpu").unwrap();
+
+        let mut zbc = [0u8; 44];
+        assert_eq!(nv.ioctl(fd, 0x402c_4703, &mut zbc), nv_result::SUCCESS);
+
+        let mut t1_buf = [0u8; 16];
+        let mut t2_buf = [0u8; 16];
+        assert_eq!(nv.ioctl(fd, 0x8010_471c, &mut t1_buf), nv_result::SUCCESS);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(nv.ioctl(fd, 0x8010_471c, &mut t2_buf), nv_result::SUCCESS);
+        let t1 = read_u64(&t1_buf, 0);
+        let t2 = read_u64(&t2_buf, 0);
+        assert!(
+            t2 > t1,
+            "GetGpuTime must advance monotonically ({t1} -> {t2})"
+        );
     }
 }

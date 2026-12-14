@@ -5296,6 +5296,7 @@ dependencies = [
  "ryujinx-memory",
  "thiserror 2.0.18",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5531,8 +5532,10 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
+ "chrono",
  "crossbeam",
  "hmac",
+ "image",
  "mockall",
  "num-traits",
  "opus",

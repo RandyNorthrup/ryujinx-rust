@@ -835,19 +835,97 @@ impl SaveDataStore {
         size: i64,
         journal_size: i64,
     ) -> Result<(), u32> {
+        self.ensure_application_cache_storage_with_index(
+            program_id,
+            owner_id,
+            0,
+            size,
+            journal_size,
+        )
+    }
+
+    /// Ensure cache storage for `index` exists (`SaveDataType.Cache`, user
+    /// space, no user id). Used both at boot (index 0) and by `am`'s
+    /// `CreateCacheStorage` (cmd 27).
+    ///
+    /// # Errors
+    ///
+    /// The fs data-corrupted result when the save cannot be created on the host.
+    pub fn ensure_application_cache_storage_with_index(
+        &self,
+        program_id: u64,
+        owner_id: u64,
+        index: u16,
+        size: i64,
+        journal_size: i64,
+    ) -> Result<(), u32> {
         let attribute = SaveDataAttribute {
             program_id,
             ty: save_data_type::CACHE,
+            index,
             ..SaveDataAttribute::default()
         };
         self.ensure(&attribute, owner_id, size, journal_size)
     }
 
-    /// Create the save described by `attribute` if it does not exist yet (the
-    /// create step of C# `LibHac` `EnsureAndExtendSaveData`; extension of an
-    /// existing save is not modelled -- wire-invisible for the directory store).
+    /// Ensure BCAT delivery cache storage exists (`SaveDataType.Bcat`, user
+    /// space, `BcatDeliveryCacheStorageSize` from the control property).
+    ///
+    /// # Errors
+    ///
+    /// The fs data-corrupted result when the save cannot be created on the host.
+    pub fn ensure_application_bcat_storage(
+        &self,
+        program_id: u64,
+        owner_id: u64,
+        size: i64,
+    ) -> Result<(), u32> {
+        let attribute = SaveDataAttribute {
+            program_id,
+            ty: save_data_type::BCAT,
+            ..SaveDataAttribute::default()
+        };
+        self.ensure_in_space(space_id::USER, &attribute, owner_id, size, 0)
+    }
+
+    /// Ensure temporary storage exists (`SaveDataType.Temporary` in
+    /// `SaveDataSpaceId.Temporary`, `TemporaryStorageSize` from the control
+    /// property).
+    ///
+    /// # Errors
+    ///
+    /// The fs data-corrupted result when the save cannot be created on the host.
+    pub fn ensure_application_temporary_storage(
+        &self,
+        program_id: u64,
+        owner_id: u64,
+        size: i64,
+    ) -> Result<(), u32> {
+        let attribute = SaveDataAttribute {
+            program_id,
+            ty: save_data_type::TEMPORARY,
+            ..SaveDataAttribute::default()
+        };
+        self.ensure_in_space(space_id::TEMPORARY, &attribute, owner_id, size, 0)
+    }
+
+    /// Create the save described by `attribute` in `space_id::USER` if it does
+    /// not exist yet.
     fn ensure(
         &self,
+        attribute: &SaveDataAttribute,
+        owner_id: u64,
+        size: i64,
+        journal_size: i64,
+    ) -> Result<(), u32> {
+        self.ensure_in_space(space_id::USER, attribute, owner_id, size, journal_size)
+    }
+
+    /// Create the save described by `attribute` in `space` if it does not exist
+    /// yet (the create step of C# `LibHac` `EnsureAndExtendSaveData`).
+    fn ensure_in_space(
+        &self,
+        space: u8,
         attribute: &SaveDataAttribute,
         owner_id: u64,
         size: i64,
@@ -863,9 +941,9 @@ impl SaveDataStore {
                 owner_id
             },
             flags: 0,
-            space_id: space_id::USER,
+            space_id: space,
         };
-        match self.create(space_id::USER, attribute, &info) {
+        match self.create(space, attribute, &info) {
             Ok(_) | Err(rc::PATH_ALREADY_EXISTS) => Ok(()),
             Err(other) => Err(other),
         }

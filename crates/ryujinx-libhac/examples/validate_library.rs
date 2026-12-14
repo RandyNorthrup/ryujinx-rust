@@ -23,7 +23,10 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -355,7 +358,22 @@ fn read_at(file: &File, offset: u64, len: u64) -> io::Result<Vec<u8>> {
     let len = usize::try_from(len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "length too large"))?;
     let mut buf = vec![0u8; len];
+    #[cfg(unix)]
     file.read_exact_at(&mut buf, offset)?;
+    #[cfg(windows)]
+    {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let n = file.seek_read(&mut buf[pos..], offset + pos as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            pos += n;
+        }
+    }
     Ok(buf)
 }
 

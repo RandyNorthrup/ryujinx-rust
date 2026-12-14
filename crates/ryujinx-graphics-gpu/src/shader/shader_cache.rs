@@ -30,6 +30,7 @@ use ryujinx_graphics_shader::translation::translator;
 use ryujinx_graphics_shader::translation::translator_context::TranslatorContext;
 
 use crate::gpu_context::GpuContext;
+use crate::memory::memory_manager::PTE_UNMAPPED;
 use crate::memory::{BufferManager, MemoryManager};
 use crate::shader::disk_cache::{
     BackgroundDiskCacheWriter, DiskCacheHostStorage, ParallelDiskCacheLoader, pack_shader_binaries,
@@ -320,6 +321,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         let mut tc = Self::decode_compute_shader(Box::new(gpu_accessor), capabilities.api, gpu_va);
 
         let program = tc.translate(false);
+        let cb1_addr = buffer_manager.get_compute_uniform_buffer_address(1);
+        let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, tc.cb1_data_size());
+        let code = Self::read_shader_code(memory_manager, Some(code_accessor), gpu_va, tc.size());
         drop(tc);
         let spec_state = Arc::try_unwrap(spec_state_arc)
             .expect("compute spec state still shared")
@@ -334,11 +338,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 .create_program(&shader_sources, info),
         ) as Arc<dyn Program>;
 
-        let shader_stage = CachedShaderStage::new(
-            Some(program.info),
-            Some(code_accessor.data().to_vec()),
-            None,
-        );
+        let shader_stage = CachedShaderStage::new(Some(program.info), code, Some(cb1_data));
 
         let cp_shader = Arc::new(CachedShaderProgram::new(
             Arc::clone(&host_program),
@@ -574,28 +574,50 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
                     let translated = current.translate_dual(&mut vertex_a, as_compute);
 
-                    let code_a = code_accessors[0].map(|a| a.data().to_vec());
-                    let code_b = code_accessors[1].map(|a| a.data().to_vec());
+                    let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(0, 1);
+                    let cb1_a =
+                        Self::read_cb1_data(memory_manager, cb1_addr, vertex_a.cb1_data_size());
+                    let cb1_b =
+                        Self::read_cb1_data(memory_manager, cb1_addr, current.cb1_data_size());
+                    let code_a = Self::read_shader_code(
+                        memory_manager,
+                        code_accessors[0],
+                        vertex_a.address(),
+                        vertex_a.size(),
+                    );
+                    let code_b = Self::read_shader_code(
+                        memory_manager,
+                        code_accessors[1],
+                        current.address(),
+                        current.size(),
+                    );
 
-                    shaders[0] = Some(CachedShaderStage::new(None, code_a, None));
+                    shaders[0] = Some(CachedShaderStage::new(None, code_a, Some(cb1_a)));
                     shaders[1] = Some(CachedShaderStage::new(
                         Some(translated.info.clone()),
                         code_b,
-                        None,
+                        Some(cb1_b),
                     ));
                     program = translated;
                 } else {
                     let current = translator_contexts[stage_index + 1].as_mut().unwrap();
                     let translated = current.translate(as_compute);
 
-                    let code = code_accessors
-                        .get(stage_index + 1)
-                        .and_then(|a| a.map(|a| a.data().to_vec()));
+                    let cb1_addr =
+                        buffer_manager.get_graphics_uniform_buffer_address(stage_index, 1);
+                    let cb1_data =
+                        Self::read_cb1_data(memory_manager, cb1_addr, current.cb1_data_size());
+                    let code = Self::read_shader_code(
+                        memory_manager,
+                        code_accessors.get(stage_index + 1).copied().flatten(),
+                        current.address(),
+                        current.size(),
+                    );
 
                     shaders[stage_index + 1] = Some(CachedShaderStage::new(
                         Some(translated.info.clone()),
                         code,
-                        None,
+                        Some(cb1_data),
                     ));
                     program = translated;
                 }
@@ -737,6 +759,38 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     // -----------------------------------------------------------------------
     // Shader decode helpers
     // -----------------------------------------------------------------------
+
+    /// Reads constant buffer 1 data accessed during decoding (e.g. BRX jump
+    /// tables) from physical memory, returning an empty buffer if unmapped or
+    /// zero-sized (mirrors C# `ShaderCache.ReadArray`).
+    fn read_cb1_data(memory_manager: &MemoryManager, address: u64, size: i32) -> Vec<u8> {
+        if address == PTE_UNMAPPED || size <= 0 {
+            return Vec::new();
+        }
+        memory_manager
+            .physical()
+            .get_span(address, size as usize, false)
+    }
+
+    /// Slices the guest shader binary to the decoded shader size (mirrors C#
+    /// `memoryManager.GetSpan(context.Address, context.Size).ToArray()`).
+    fn read_shader_code(
+        memory_manager: &MemoryManager,
+        code_accessor: Option<&ShaderCodeAccessor>,
+        address: u64,
+        size: i32,
+    ) -> Option<Vec<u8>> {
+        if size > 0 {
+            let len = size as usize;
+            if let Some(acc) = code_accessor {
+                if acc.data().len() >= len {
+                    return Some(acc.data()[..len].to_vec());
+                }
+            }
+            return Some(memory_manager.get_span_mapped(address, len, false));
+        }
+        code_accessor.map(|a| a.data().to_vec())
+    }
 
     /// Decodes a compute shader into a translator context.
     #[must_use]

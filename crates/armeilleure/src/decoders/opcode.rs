@@ -2164,12 +2164,12 @@ impl OpCodeSimdRegElem {
         let size = simd.size;
         let (rm, index) = match size {
             1 => {
-                // H: Rm = M:Rm, index = H:L
+                // H (16-bit): Rm is 4-bit (V0..V15), and bit 20 (M) is the
+                // low bit of the 3-bit halfword index `H:L:M` (0..=7).
+                // Mirrors C# `OpCodeSimdRegElem`.
                 let rm = (op_code >> 16) & 0xF;
-                let m = (op_code >> 20) & 1;
-                let h = (op_code >> 11) & 1;
-                let l = (op_code >> 21) & 1;
-                (rm | (m << 4), (h << 1) | l)
+                let index = ((op_code >> 20) & 3) | ((op_code >> 9) & 4);
+                (rm, index)
             }
             2 => {
                 // S: index = H:L
@@ -2209,22 +2209,24 @@ impl OpCodeSimdRegElemF {
     pub const fn create(inst_name: InstName, address: u64, op_code: u32) -> OpCode {
         let simd = OpCodeSimd::decode(inst_name, address, op_code);
 
-        let sz = (op_code >> 22) & 1;
-        let (rm, index) = if sz == 0 {
-            // Single: index = H:L
-            let rm = (op_code >> 16) & 0xF;
-            let m = (op_code >> 20) & 1;
-            let h = (op_code >> 11) & 1;
-            let l = (op_code >> 21) & 1;
-            (rm | (m << 4), (h << 1) | l)
-        } else {
-            // Double: index = H
-            let rm = (op_code >> 16) & 0x1F;
-            let h = (op_code >> 11) & 1;
-            (rm, h)
+        let sz_l = (op_code >> 21) & 3;
+        let rm = (op_code >> 16) & 0x1F;
+        let (index, undefined) = match sz_l {
+            // Single (sz=0, L=0): index = H:0 (0 or 2).
+            0 => ((op_code >> 10) & 2, false),
+            // Single (sz=0, L=1): index = H:1 (1 or 3).
+            1 => (((op_code >> 10) & 2) + 1, false),
+            // Double (sz=1, L=0): index = H (0 or 1).
+            2 => ((op_code >> 11) & 1, false),
+            // sz=1, L=1 is reserved (mirrors C# `OpCodeSimdRegElemF`).
+            _ => (0, true),
         };
 
-        OpCode::SimdRegElemF(Self { simd, rm, index })
+        let mut oc = OpCode::SimdRegElemF(Self { simd, rm, index });
+        if undefined {
+            oc.set_undefined();
+        }
+        oc
     }
 }
 

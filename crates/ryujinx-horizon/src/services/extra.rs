@@ -6,6 +6,9 @@
 //! - `nim` / `nim:eca`, `olsc:u`, `usb:hs`, `wlan:inf`, `es`
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::services::UNKNOWN_COMMAND;
 use crate::sf::event::ServiceEvent;
@@ -17,13 +20,112 @@ use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply
 
 /// Wire size of `nn::mii::CharInfo` (88 bytes).
 const MII_CHAR_INFO_SIZE: usize = 88;
+/// Wire size of `nn::mii::CharInfoElement` (`CharInfo` + 4-byte `Source`, 92 bytes).
+const MII_CHAR_INFO_ELEMENT_SIZE: usize = 92;
 /// Wire size of `nn::mii::StoreData` (68 bytes).
 const MII_STORE_DATA_SIZE: usize = 68;
+/// Number of built-in default Mii templates exposed by `BuildDefault` / `SourceFlag::Default`.
+const MII_DEFAULT_COUNT: usize = 6;
+/// Maximum number of Miis stored in the database (`NintendoFigurineDatabase`).
+const MII_MAX_DATABASE_ENTRIES: usize = 100;
+
+/// Horizon's 6 built-in `DefaultMii` facial/attribute blocks (`CharInfo` bytes `0x26..0x58`),
+/// matching C# `DefaultMii.Table[_fromIndex[0..6]]` with `Ver3` color tables applied.
+const DEFAULT_MII_BODIES: [[u8; 50]; MII_DEFAULT_COUNT] = [
+    [
+        0x00, 0x04, 0x00, 0x40, 0x40, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x44, 0x08, 0x00, 0x02,
+        0x08, 0x04, 0x03, 0x04, 0x02, 0x0c, 0x06, 0x08, 0x04, 0x03, 0x06, 0x02, 0x0a, 0x01, 0x04,
+        0x09, 0x17, 0x13, 0x04, 0x03, 0x0d, 0x08, 0x00, 0x00, 0x04, 0x0a, 0x00, 0x08, 0x04, 0x0a,
+        0x00, 0x04, 0x02, 0x14, 0x00,
+    ],
+    [
+        0x00, 0x05, 0x00, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x37, 0x06, 0x00, 0x02,
+        0x0c, 0x04, 0x03, 0x04, 0x02, 0x0c, 0x06, 0x06, 0x04, 0x03, 0x06, 0x02, 0x0a, 0x01, 0x04,
+        0x09, 0x17, 0x13, 0x04, 0x03, 0x0d, 0x08, 0x00, 0x00, 0x04, 0x0a, 0x00, 0x08, 0x04, 0x0a,
+        0x00, 0x04, 0x02, 0x14, 0x00,
+    ],
+    [
+        0x00, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x21, 0x01, 0x00, 0x02,
+        0x08, 0x04, 0x03, 0x04, 0x02, 0x0c, 0x06, 0x01, 0x04, 0x03, 0x06, 0x02, 0x0a, 0x01, 0x04,
+        0x09, 0x17, 0x13, 0x04, 0x03, 0x0d, 0x08, 0x00, 0x00, 0x04, 0x0a, 0x00, 0x08, 0x04, 0x0a,
+        0x00, 0x04, 0x02, 0x14, 0x00,
+    ],
+    [
+        0x00, 0x02, 0x01, 0x40, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x18, 0x08, 0x00, 0x04,
+        0x08, 0x04, 0x03, 0x03, 0x02, 0x0c, 0x00, 0x08, 0x04, 0x03, 0x06, 0x02, 0x0a, 0x01, 0x04,
+        0x09, 0x17, 0x13, 0x04, 0x03, 0x0d, 0x08, 0x00, 0x00, 0x04, 0x0a, 0x00, 0x08, 0x04, 0x0a,
+        0x00, 0x04, 0x02, 0x14, 0x00,
+    ],
+    [
+        0x00, 0x06, 0x01, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x07, 0x00, 0x04,
+        0x0d, 0x04, 0x03, 0x03, 0x02, 0x0c, 0x00, 0x07, 0x04, 0x03, 0x06, 0x02, 0x0a, 0x01, 0x04,
+        0x09, 0x17, 0x13, 0x04, 0x03, 0x0d, 0x08, 0x00, 0x00, 0x04, 0x0a, 0x00, 0x08, 0x04, 0x0a,
+        0x00, 0x04, 0x02, 0x14, 0x00,
+    ],
+    [
+        0x00, 0x07, 0x01, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x01, 0x00, 0x04,
+        0x08, 0x04, 0x03, 0x03, 0x02, 0x0c, 0x00, 0x01, 0x04, 0x03, 0x06, 0x02, 0x0a, 0x01, 0x04,
+        0x09, 0x17, 0x13, 0x04, 0x03, 0x0d, 0x08, 0x00, 0x00, 0x04, 0x0a, 0x00, 0x08, 0x04, 0x0a,
+        0x00, 0x04, 0x02, 0x14, 0x00,
+    ],
+];
+
+/// `mii` service result codes (module 126).
+pub mod mii_rc {
+    use crate::services::result;
+    /// Invalid argument (`MiiResult.InvalidArgument`).
+    pub const INVALID_ARGUMENT: u32 = result(126, 1);
+    /// Mii has not changed since the caller's copy (`MiiResult.NotUpdated`).
+    pub const NOT_UPDATED: u32 = result(126, 3);
+    /// Requested Mii `CreateId` was not found (`MiiResult.NotFound`).
+    pub const NOT_FOUND: u32 = result(126, 4);
+    /// Database already contains 100 Miis (`MiiResult.DatabaseFull`).
+    pub const DATABASE_FULL: u32 = result(126, 5);
+    /// `CharInfo` failed field validation (`MiiResult.InvalidCharInfo`).
+    pub const INVALID_CHAR_INFO: u32 = result(126, 100);
+    /// Operation rejected on a special Mii (`MiiResult.InvalidOperationOnSpecialMii`).
+    pub const INVALID_OPERATION_ON_SPECIAL_MII: u32 = result(126, 202);
+}
+
+/// Shared backing database across `mii:u` and `mii:e` sessions.
+pub struct MiiDatabaseState {
+    miis: Vec<[u8; MII_CHAR_INFO_SIZE]>,
+    next_id_counter: u64,
+}
+
+impl Default for MiiDatabaseState {
+    fn default() -> Self {
+        Self {
+            miis: vec![MiiDatabaseService::build_default_char_info(0)],
+            next_id_counter: 100,
+        }
+    }
+}
+
+/// Shared handle to the system Mii database.
+pub type SharedMiiDatabase = Arc<Mutex<MiiDatabaseState>>;
 
 /// `mii:u` / `mii:e` root service (`IStaticService`).
-#[derive(Default)]
 pub struct MiiStaticService {
+    db: SharedMiiDatabase,
     pending: Vec<Box<dyn IpcService>>,
+}
+
+impl Default for MiiStaticService {
+    fn default() -> Self {
+        Self::with_database(Arc::new(Mutex::new(MiiDatabaseState::default())))
+    }
+}
+
+impl MiiStaticService {
+    /// Creates a `mii` root service backed by a shared [`SharedMiiDatabase`].
+    #[must_use]
+    pub const fn with_database(db: SharedMiiDatabase) -> Self {
+        Self {
+            db,
+            pending: Vec::new(),
+        }
+    }
 }
 
 impl IpcService for MiiStaticService {
@@ -31,7 +133,10 @@ impl IpcService for MiiStaticService {
         match ctx.command_id {
             // GetDatabaseService(u32 key_code) -> object<IDatabaseService>
             0 => {
-                self.pending.push(Box::new(MiiDatabaseService::new()));
+                self.pending
+                    .push(Box::new(MiiDatabaseService::with_database(Arc::clone(
+                        &self.db,
+                    ))));
                 ServiceReply::ok(vec![])
             }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
@@ -45,36 +150,163 @@ impl IpcService for MiiStaticService {
 
 /// `nn::mii::detail::IDatabaseService` holding stored Miis + default Mii builder.
 pub struct MiiDatabaseService {
-    miis: Vec<[u8; MII_CHAR_INFO_SIZE]>,
+    db: SharedMiiDatabase,
     updated: bool,
     interface_version: u32,
 }
 
 impl MiiDatabaseService {
-    fn new() -> Self {
+    const fn with_database(db: SharedMiiDatabase) -> Self {
         Self {
-            miis: vec![Self::build_default_char_info(0)],
+            db,
             updated: false,
             interface_version: 1,
         }
     }
 
     /// Build a deterministic valid 88-byte `CharInfo` for default index `idx`.
+    ///
+    /// Populates the full packed `nn::mii::CharInfo` layout (`0x58` bytes)
+    /// from Horizon's 6 built-in `DefaultMii` templates (including valid
+    /// `EyebrowY = 10`, facial scales/aspects, and `CommonColor` indices) so
+    /// guest `nn::mii::CharInfo::Verify()` succeeds unconditionally.
     #[must_use]
     pub fn build_default_char_info(index: u32) -> [u8; MII_CHAR_INFO_SIZE] {
         let mut info = [0u8; MII_CHAR_INFO_SIZE];
-        // CreateId (16-byte UUID)
+        // CreateId (16-byte non-zero UUID with RFC 4122 variant bits `(byte[8] & 0xC0) == 0x80`,
+        // required by `nn::mii::CreateId::IsValid`).
         info[0..4].copy_from_slice(&(index.wrapping_add(1)).to_le_bytes());
+        info[6] = 0x40;
+        info[8] = 0x80;
         info[15] = 0x4D;
-        // Nickname (UTF-16LE, 11 chars at offset 0x10..0x26): "Mii"
-        for (i, ch) in ['M', 'i', 'i'].iter().enumerate() {
-            let code = *ch as u16;
-            info[0x10 + i * 2..0x10 + i * 2 + 2].copy_from_slice(&code.to_le_bytes());
+        // Nickname (UTF-16LE, 11 chars at offset 0x10..0x26): "no name\0"
+        for (i, ch) in "no name".encode_utf16().enumerate() {
+            info[0x10 + i * 2..0x10 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
         }
-        // Build / Height defaults at 0x28..0x2A
-        info[0x28] = 64;
-        info[0x29] = 64;
+        let template = &DEFAULT_MII_BODIES[(index as usize) % MII_DEFAULT_COUNT];
+        info[0x26..MII_CHAR_INFO_SIZE].copy_from_slice(template);
         info
+    }
+
+    /// Validates core `nn::mii::CharInfo` invariants matching C# `CharInfo.Verify`.
+    fn validate_char_info(info: &[u8; MII_CHAR_INFO_SIZE]) -> bool {
+        // CreateId must be non-zero and carry the Horizon/RFC 4122 variant bits
+        // (`((u128 >> 64) & 0xC0) == 0x80`, i.e. byte 8 in little-endian).
+        if info[0..16].iter().all(|&b| b == 0) || (info[8] & 0xC0) != 0x80 {
+            return false;
+        }
+        // Nickname (11 UTF-16LE units at 0x10..0x26): non-empty and NUL-terminated.
+        let mut has_char = false;
+        let mut has_nul = false;
+        for chunk in info[0x10..0x26].chunks_exact(2) {
+            let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if unit == 0 {
+                has_nul = true;
+                break;
+            }
+            has_char = true;
+        }
+        if !has_char || !has_nul {
+            return false;
+        }
+        info[0x26] <= 3 // FontRegion
+            && info[0x27] <= 11 // FavoriteColor
+            && info[0x28] <= 1 // Gender
+            && info[0x29] <= 127 // Height
+            && info[0x2A] <= 127 // Build
+            && info[0x2B] <= 1 // Type
+            && info[0x2C] <= 3 // RegionMove
+            && info[0x36] <= 7 // EyeScale
+            && info[0x37] <= 6 // EyeAspect
+            && info[0x38] <= 7 // EyeRotate
+            && info[0x39] <= 12 // EyeX
+            && info[0x3A] <= 18 // EyeY
+            && info[0x3D] <= 8 // EyebrowScale
+            && info[0x3E] <= 6 // EyebrowAspect
+            && info[0x3F] <= 11 // EyebrowRotate
+            && info[0x40] <= 12 // EyebrowX
+            && (3..=18).contains(&info[0x41]) // EyebrowY
+            && info[0x43] <= 8 // NoseScale
+            && info[0x44] <= 18 // NoseY
+            && info[0x47] <= 8 // MouthScale
+            && info[0x48] <= 6 // MouthAspect
+            && info[0x49] <= 18 // MouthY
+            && info[0x4D] <= 8 // MustacheScale
+            && info[0x4E] <= 16 // MustacheY
+            && info[0x51] <= 7 // GlassScale
+            && info[0x52] <= 20 // GlassY
+            && info[0x54] <= 8 // MoleScale
+            && info[0x55] <= 16 // MoleX
+            && info[0x56] < 31 // MoleY
+    }
+
+    /// Allocates a unique 16-byte `CreateId` not already present in `state.miis`.
+    fn next_unique_create_id(state: &mut MiiDatabaseState) -> [u8; 16] {
+        loop {
+            state.next_id_counter = state.next_id_counter.wrapping_add(1);
+            let mut id = [0u8; 16];
+            id[0..8].copy_from_slice(&state.next_id_counter.to_le_bytes());
+            id[6] = (id[6] & 0x0F) | 0x40;
+            id[8] = 0x80; // required by `nn::mii::CreateId::IsValid`
+            id[9..15].copy_from_slice(b"RYUMII");
+            id[15] = 0x4D;
+            if !state.miis.iter().any(|m| m[0..16] == id) {
+                return id;
+            }
+        }
+    }
+    /// `UpdateLatest(5)(CharInfo old_info, SourceFlag flag) -> CharInfo` (Ryubing `#43`).
+    fn update_latest(&self, input: &[u8]) -> ServiceReply {
+        let Some(old_slice) = input.get(0..MII_CHAR_INFO_SIZE) else {
+            return ServiceReply::err(mii_rc::INVALID_CHAR_INFO);
+        };
+        let flag = input
+            .get(MII_CHAR_INFO_SIZE..MII_CHAR_INFO_SIZE + 4)
+            .and_then(|b| b.try_into().ok())
+            .map_or(1u32, u32::from_le_bytes);
+        if (flag & 1) == 0 {
+            return ServiceReply::err(mii_rc::NOT_FOUND);
+        }
+        let stored = self
+            .db
+            .lock()
+            .miis
+            .iter()
+            .find(|m| m[0..16] == old_slice[0..16])
+            .copied();
+        let Some(stored) = stored else {
+            return ServiceReply::err(mii_rc::NOT_FOUND);
+        };
+        if stored.as_slice() == old_slice {
+            return ServiceReply::err(mii_rc::NOT_UPDATED);
+        }
+        ServiceReply::ok(stored.to_vec())
+    }
+
+    /// `Append(26)(CharInfo)` (10.2.0+, Ryubing `#43`).
+    fn append_char_info(&mut self, input: &[u8]) -> ServiceReply {
+        let Some(raw) = input.get(0..MII_CHAR_INFO_SIZE) else {
+            return ServiceReply::err(mii_rc::INVALID_CHAR_INFO);
+        };
+        let mut info = [0u8; MII_CHAR_INFO_SIZE];
+        info.copy_from_slice(raw);
+        if !Self::validate_char_info(&info) {
+            return ServiceReply::err(mii_rc::INVALID_CHAR_INFO);
+        }
+        if info[0x2B] == 1 {
+            return ServiceReply::err(mii_rc::INVALID_OPERATION_ON_SPECIAL_MII);
+        }
+        {
+            let mut guard = self.db.lock();
+            if guard.miis.len() >= MII_MAX_DATABASE_ENTRIES {
+                return ServiceReply::err(mii_rc::DATABASE_FULL);
+            }
+            let new_id = Self::next_unique_create_id(&mut guard);
+            info[0..16].copy_from_slice(&new_id);
+            guard.miis.push(info);
+        }
+        self.updated = true;
+        ServiceReply::ok(vec![])
     }
 }
 
@@ -87,36 +319,73 @@ impl IpcService for MiiDatabaseService {
                 ServiceReply::ok(vec![u8::from(was)])
             }
             // IsFullDatabase(1) -> bool
-            1 => ServiceReply::ok(vec![u8::from(self.miis.len() >= 100)]),
-            // GetCount(2) -> u32
-            2 => ServiceReply::ok(
-                u32::try_from(self.miis.len())
-                    .unwrap_or(0)
-                    .to_le_bytes()
-                    .to_vec(),
-            ),
-            // Get(3) / Get1(4) -> (i32 count, buffer<CharInfo, 6>)
-            3 | 4 => {
-                let count = i32::try_from(self.miis.len()).unwrap_or(0);
-                let mut data = Vec::with_capacity(self.miis.len() * MII_CHAR_INFO_SIZE);
-                for m in &self.miis {
-                    data.extend_from_slice(m);
+            1 => {
+                let full = self.db.lock().miis.len() >= MII_MAX_DATABASE_ENTRIES;
+                ServiceReply::ok(vec![u8::from(full)])
+            }
+            // GetCount(2)(SourceFlag flag) -> u32
+            2 => {
+                let flag = ctx
+                    .input
+                    .get(0..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(1u32, u32::from_le_bytes);
+                let mut count = 0usize;
+                if (flag & 1) != 0 {
+                    count += self.db.lock().miis.len();
                 }
+                if (flag & 2) != 0 {
+                    count += MII_DEFAULT_COUNT;
+                }
+                let count = u32::try_from(count).unwrap_or(0);
+                ServiceReply::ok(count.to_le_bytes().to_vec())
+            }
+            // Get(3)(SourceFlag) -> (i32 count, buffer<CharInfoElement, 6>)
+            // Get1(4)(SourceFlag) -> (i32 count, buffer<CharInfo, 6>)
+            3 | 4 => {
+                let include_source = ctx.command_id == 3;
+                let flag = ctx
+                    .input
+                    .get(0..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(1u32, u32::from_le_bytes);
+                let stride = if include_source {
+                    MII_CHAR_INFO_ELEMENT_SIZE
+                } else {
+                    MII_CHAR_INFO_SIZE
+                };
+                let mut data = Vec::new();
+                let mut total = 0usize;
+                if (flag & 1) != 0 {
+                    let guard = self.db.lock();
+                    data.reserve(guard.miis.len() * stride);
+                    for m in &guard.miis {
+                        data.extend_from_slice(m);
+                        if include_source {
+                            data.extend_from_slice(&0u32.to_le_bytes()); // Source::Database
+                        }
+                        total += 1;
+                    }
+                }
+                if (flag & 2) != 0 {
+                    for idx in 0..MII_DEFAULT_COUNT {
+                        let m = Self::build_default_char_info(u32::try_from(idx).unwrap_or(0));
+                        data.extend_from_slice(&m);
+                        if include_source {
+                            data.extend_from_slice(&1u32.to_le_bytes()); // Source::Default
+                        }
+                        total += 1;
+                    }
+                }
+                let count = i32::try_from(total).unwrap_or(0);
                 let mut reply = ServiceReply::ok(count.to_le_bytes().to_vec());
                 reply.recv_data = data;
                 reply
             }
-            // UpdateLatest(5) -> CharInfo
-            5 => {
-                let info = self
-                    .miis
-                    .first()
-                    .copied()
-                    .unwrap_or_else(|| Self::build_default_char_info(0));
-                ServiceReply::ok(info.to_vec())
-            }
-            // BuildRandom(6) / BuildDefault(7) -> CharInfo
-            6 | 7 => {
+            // UpdateLatest(5)(CharInfo old_info, SourceFlag flag) -> CharInfo (Ryubing #43)
+            5 => self.update_latest(ctx.input),
+            // BuildRandom(6) -> CharInfo
+            6 => {
                 let idx = ctx
                     .input
                     .get(0..4)
@@ -124,23 +393,127 @@ impl IpcService for MiiDatabaseService {
                     .map_or(0, u32::from_le_bytes);
                 ServiceReply::ok(Self::build_default_char_info(idx).to_vec())
             }
+            // BuildDefault(7)(u32 index) -> CharInfo
+            7 => {
+                let idx = ctx
+                    .input
+                    .get(0..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(0, u32::from_le_bytes);
+                if (idx as usize) >= MII_DEFAULT_COUNT {
+                    return ServiceReply::err(mii_rc::INVALID_ARGUMENT);
+                }
+                ServiceReply::ok(Self::build_default_char_info(idx).to_vec())
+            }
             // Get2(8) / Get3(9) -> (u32 count, buffer<StoreData, 6>)
             8 | 9 => {
-                let count = u32::try_from(self.miis.len()).unwrap_or(0);
-                let mut data = Vec::with_capacity(self.miis.len() * MII_STORE_DATA_SIZE);
-                for m in &self.miis {
-                    data.extend_from_slice(&m[..MII_STORE_DATA_SIZE]);
-                }
+                let (count, data) = {
+                    let guard = self.db.lock();
+                    let count = u32::try_from(guard.miis.len()).unwrap_or(0);
+                    let mut data = Vec::with_capacity(guard.miis.len() * MII_STORE_DATA_SIZE);
+                    for m in &guard.miis {
+                        data.extend_from_slice(&m[..MII_STORE_DATA_SIZE]);
+                    }
+                    (count, data)
+                };
                 let mut reply = ServiceReply::ok(count.to_le_bytes().to_vec());
                 reply.recv_data = data;
                 reply
             }
-            // FindIndex(11) / GetIndex(21) -> i32
-            11 | 21 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
-            // Move(12) / AddOrReplace(13) / Delete(14) / DestroyFile(15) / DeleteFile(16) / Format(17)
-            12..=17 => {
+            // FindIndex(11) / GetIndex(21)(CreateId) -> i32
+            11 | 21 => {
+                let Some(create_id) = ctx.input.get(0..16) else {
+                    return ServiceReply::err(mii_rc::NOT_FOUND);
+                };
+                let pos = self
+                    .db
+                    .lock()
+                    .miis
+                    .iter()
+                    .position(|m| &m[0..16] == create_id);
+                let Some(idx) = pos else {
+                    return ServiceReply::err(mii_rc::NOT_FOUND);
+                };
+                let idx = i32::try_from(idx).unwrap_or(0);
+                ServiceReply::ok(idx.to_le_bytes().to_vec())
+            }
+            // Move(12)(CreateId, i32 new_index)
+            12 => {
+                if let (Some(create_id), Some(idx_bytes)) = (
+                    ctx.input.get(0..16),
+                    ctx.input.get(16..20).and_then(|b| b.try_into().ok()),
+                ) {
+                    let moved = {
+                        let mut guard = self.db.lock();
+                        guard
+                            .miis
+                            .iter()
+                            .position(|m| &m[0..16] == create_id)
+                            .map(|old_pos| {
+                                let new_pos = usize::try_from(i32::from_le_bytes(idx_bytes))
+                                    .unwrap_or(0)
+                                    .min(guard.miis.len().saturating_sub(1));
+                                let entry = guard.miis.remove(old_pos);
+                                guard.miis.insert(new_pos, entry);
+                            })
+                            .is_some()
+                    };
+                    if moved {
+                        self.updated = true;
+                    }
+                }
+                ServiceReply::ok(vec![])
+            }
+            // AddOrReplace(13)(StoreData / CharInfo)
+            13 => {
+                if ctx.input.len() >= MII_STORE_DATA_SIZE {
+                    let mut entry = [0u8; MII_CHAR_INFO_SIZE];
+                    let copy_len = ctx.input.len().min(MII_CHAR_INFO_SIZE);
+                    entry[..copy_len].copy_from_slice(&ctx.input[..copy_len]);
+                    let full = {
+                        let mut guard = self.db.lock();
+                        if let Some(existing) =
+                            guard.miis.iter_mut().find(|m| m[0..16] == entry[0..16])
+                        {
+                            *existing = entry;
+                            false
+                        } else if guard.miis.len() >= MII_MAX_DATABASE_ENTRIES {
+                            true
+                        } else {
+                            guard.miis.push(entry);
+                            false
+                        }
+                    };
+                    if full {
+                        return ServiceReply::err(mii_rc::DATABASE_FULL);
+                    }
+                    self.updated = true;
+                }
+                ServiceReply::ok(vec![])
+            }
+            // Delete(14)(CreateId)
+            14 => {
+                if let Some(create_id) = ctx.input.get(0..16) {
+                    let removed = {
+                        let mut guard = self.db.lock();
+                        guard
+                            .miis
+                            .iter()
+                            .position(|m| &m[0..16] == create_id)
+                            .map(|pos| guard.miis.remove(pos))
+                            .is_some()
+                    };
+                    if !removed {
+                        return ServiceReply::err(mii_rc::NOT_FOUND);
+                    }
+                    self.updated = true;
+                }
+                ServiceReply::ok(vec![])
+            }
+            // DestroyFile(15) / DeleteFile(16) / Format(17)
+            15..=17 => {
                 if ctx.command_id == 17 {
-                    self.miis.clear();
+                    self.db.lock().miis.clear();
                     self.updated = true;
                 }
                 ServiceReply::ok(vec![])
@@ -154,8 +527,95 @@ impl IpcService for MiiDatabaseService {
                 }
                 ServiceReply::ok(vec![])
             }
+            // Append(26)(CharInfo) (10.2.0+, Ryubing #43)
+            26 => self.append_char_info(ctx.input),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// notif:a / notif:s -- Notification Services (9.0.0+, Ryubing #6)
+// ---------------------------------------------------------------------------
+
+/// `notif:a` (`INotificationServicesForApplication`) service.
+#[derive(Default)]
+pub struct NotificationServicesForApplication;
+
+impl IpcService for NotificationServicesForApplication {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // ListAlarmSettings(520) -> s32 alarm_settings_count
+            520 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
+            // Initialize(1000)(pid_desc, u64 pid_reserved)
+            1000 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `notif:s` (`INotificationServices`) service.
+#[derive(Default)]
+pub struct NotificationServices {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for NotificationServices {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetNotificationCount(1000) / GetNotificationSendingNotifier(1040)
+            // -> object<INotificationSystemEventAccessor>
+            1000 | 1040 => {
+                self.pending
+                    .push(Box::new(NotificationSystemEventAccessor::new()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `INotificationSystemEventAccessor` vended by [`NotificationServices`].
+pub struct NotificationSystemEventAccessor {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl NotificationSystemEventAccessor {
+    /// Creates an accessor with a quiescent notification event.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl Default for NotificationSystemEventAccessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IpcService for NotificationSystemEventAccessor {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetSystemEvent(0) -> handle<copy>
+            0 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
     }
 }
 
@@ -168,11 +628,16 @@ impl IpcService for MiiDatabaseService {
 pub struct RoInterface {
     initialized: bool,
     nrr_addresses: Vec<u64>,
-    loaded_nros: BTreeMap<u64, (u64, u64)>,
+    /// `mapped_addr -> (nro_addr, nro_size, bss_addr, bss_size)`.
+    loaded_nros: BTreeMap<u64, (u64, u64, u64, u64)>,
 }
 
-impl IpcService for RoInterface {
-    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+impl RoInterface {
+    fn dispatch_ro(
+        &mut self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn crate::sf::service::RequestMemory>,
+    ) -> ServiceReply {
         let read_u64 = |off: usize| -> u64 {
             ctx.input
                 .get(off..off + 8)
@@ -185,13 +650,32 @@ impl IpcService for RoInterface {
                 let nro_addr = read_u64(8);
                 let nro_size = read_u64(16);
                 let bss_addr = read_u64(24);
-                self.loaded_nros.insert(nro_addr, (nro_size, bss_addr));
-                ServiceReply::ok(nro_addr.to_le_bytes().to_vec())
+                let bss_size = read_u64(32);
+                let mapped_addr = match memory {
+                    Some(mem) => match mem.map_nro(nro_addr, nro_size, bss_addr, bss_size) {
+                        Ok(addr) => addr,
+                        Err(rc) => return ServiceReply::err(rc),
+                    },
+                    None => nro_addr,
+                };
+                self.loaded_nros
+                    .insert(mapped_addr, (nro_addr, nro_size, bss_addr, bss_size));
+                ServiceReply::ok(mapped_addr.to_le_bytes().to_vec())
             }
-            // UnloadNro(1)(pid_ph, nro_addr)
+            // UnloadNro(1)(pid_ph, mapped_addr)
             1 => {
-                let nro_addr = read_u64(8);
-                self.loaded_nros.remove(&nro_addr);
+                let mapped_addr = read_u64(8);
+                if let Some((nro_addr, nro_size, bss_addr, bss_size)) =
+                    self.loaded_nros.remove(&mapped_addr)
+                {
+                    if let Some(mem) = memory {
+                        if let Err(rc) =
+                            mem.unmap_nro(mapped_addr, nro_addr, nro_size, bss_addr, bss_size)
+                        {
+                            return ServiceReply::err(rc);
+                        }
+                    }
+                }
                 ServiceReply::ok(vec![])
             }
             // LoadNrr(2) / LoadNrr2(10)(pid_ph, nrr_addr, nrr_size)
@@ -215,6 +699,21 @@ impl IpcService for RoInterface {
             }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
+    }
+}
+
+impl IpcService for RoInterface {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        self.dispatch_ro(ctx, None)
+    }
+
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        _in_objects: &[&dyn IpcService],
+        memory: Option<&dyn crate::sf::service::RequestMemory>,
+    ) -> ServiceReply {
+        self.dispatch_ro(ctx, memory)
     }
 }
 
@@ -549,17 +1048,49 @@ impl IpcService for NimService {
     }
 }
 
-/// `usb:hs` (USB Host Stack) service reporting no attached USB peripherals.
-#[derive(Default)]
-pub struct UsbHsService;
+/// `usb:hs` (USB Host Stack) service reporting no attached USB peripherals
+/// while vending real waitable events for interface-state / availability queries.
+pub struct UsbHsService {
+    state_change_event: ServiceEvent,
+    available_events: Vec<ServiceEvent>,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl Default for UsbHsService {
+    fn default() -> Self {
+        Self {
+            state_change_event: ServiceEvent::new(),
+            available_events: Vec::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
 
 impl IpcService for UsbHsService {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            // QueryAllInterfaces(1) / QueryAvailableInterfaces(2) -> 0 count
-            1 | 2 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
+            // BindClientProcess(0) / DestroyInterfaceAvailableEvent(7) -> Success
+            0 | 7 => ServiceReply::ok(vec![]),
+            // QueryAllInterfaces(1) / QueryAvailableInterfaces(2) / QueryAcquiredInterfaces(3) -> 0 count
+            1..=3 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
+            // GetInterfaceStateChangeEvent(4) -> handle<copy>
+            4 => {
+                self.pending_events.push(self.state_change_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // CreateInterfaceAvailableEvent(6) -> handle<copy>
+            6 => {
+                let ev = ServiceEvent::new();
+                self.pending_events.push(ev.clone());
+                self.available_events.push(ev);
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::ok(vec![]),
         }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
     }
 }
 
@@ -591,6 +1122,529 @@ impl IpcService for EsService {
             // CountCommonTicket(9) / CountPersonalizedTicket(10) -> u32
             9 | 10 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
             _ => ServiceReply::ok(vec![]),
+        }
+    }
+}
+
+/// Result codes for `friend:*` (module 121).
+mod friend_rc {
+    const fn rc(desc: u32) -> u32 {
+        (desc << 9) | 121
+    }
+    /// `FriendResult::InvalidArgument` (2121-0002).
+    pub const INVALID_ARGUMENT: u32 = rc(2);
+    /// `FriendResult::NotificationQueueEmpty` (2121-0015).
+    pub const NOTIFICATION_QUEUE_EMPTY: u32 = rc(15);
+}
+
+/// Result codes for `bcat:*` (module 122).
+mod bcat_rc {
+    const fn rc(desc: u32) -> u32 {
+        (desc << 9) | 122
+    }
+    /// `BcatResult::TargetNotFound` (2122-0001) when a delivery-cache entry is absent.
+    pub const TARGET_NOT_FOUND: u32 = rc(1);
+}
+
+/// `friend:u` / `friend:a` / `friend:m` / `friend:s` / `friend:v` (`IServiceCreator`).
+///
+/// Port of C# `Ryujinx.Horizon.Services.Friends.Ipc.ServiceCreator`. Vends real
+/// `IFriendService`, `INotificationService`, and `IDaemonSuspendSessionService`
+/// sub-objects (rather than returning an empty ack, which caused `nn::friends`
+/// clients like *Super Smash Bros. Ultimate* and *Pokémon Legends: Arceus* to
+/// dereference a null session handle).
+#[derive(Default)]
+pub struct FriendsServiceCreator {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for FriendsServiceCreator {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // CreateFriendService() -> object<IFriendService>
+            0 => {
+                self.pending.push(Box::new(FriendService::new()));
+                ServiceReply::ok(vec![])
+            }
+            // CreateNotificationService(Uid user_id) -> object<INotificationService>
+            1 => {
+                let uid = ctx.input.get(0..16).map_or(0u128, |b| {
+                    u128::from_le_bytes(b.try_into().unwrap_or([0; 16]))
+                });
+                if uid == 0 {
+                    return ServiceReply::err(friend_rc::INVALID_ARGUMENT);
+                }
+                self.pending
+                    .push(Box::new(FriendsNotificationService::new()));
+                ServiceReply::ok(vec![])
+            }
+            // CreateDaemonSuspendSessionService() -> object<IDaemonSuspendSessionService>
+            2 => {
+                self.pending
+                    .push(Box::new(FriendsDaemonSuspendSessionService));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::friends::detail::ipc::IFriendService`.
+pub struct FriendService {
+    completion_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl FriendService {
+    fn new() -> Self {
+        let completion_event = ServiceEvent::new();
+        completion_event.signal();
+        Self {
+            completion_event,
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for FriendService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetCompletionEvent() -> handle<copy>
+            0 => {
+                self.pending_events.push(self.completion_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // Cancel()
+            1 => ServiceReply::ok(vec![]),
+            // GetFriendListIds(10100) / GetFriendList(10101) / GetBlockedUserListIds(10400) /
+            // GetFriendProfileImage(10110) / GetFriendCount(20100) / GetBlockedUserList(20400) /
+            // GetPlayHistoryList(20700) / GetFriendRequestList(20201) / GetFriendCandidateList(20300) /
+            // GetSnsAccountFriendList(20304): return 0 count.
+            10100 | 10101 | 10110 | 10400 | 20100 | 20201 | 20300 | 20304 | 20400 | 20700 => {
+                if matches!(ctx.command_id, 10100 | 10101 | 10400) {
+                    let uid = ctx.input.get(0..16).map_or(0u128, |b| {
+                        u128::from_le_bytes(b.try_into().unwrap_or([0; 16]))
+                    });
+                    if uid == 0 {
+                        return ServiceReply::err(friend_rc::INVALID_ARGUMENT);
+                    }
+                }
+                ServiceReply::ok(0i32.to_le_bytes().to_vec())
+            }
+            // GetReceivedFriendRequestCount(20200) -> (i32 count, i32 count2)
+            20200 => ServiceReply::ok(vec![0u8; 8]),
+            // CheckFriendListAvailability(10120) / CheckBlockedUserListAvailability(10420) -> bool
+            10120 | 10420 => ServiceReply::ok(vec![1]),
+            // GetPlayHistoryRegistrationKey(10700) / WithNetworkServiceAccountId(10701) -> 0x40 buffer
+            10700 | 10701 => {
+                let mut reply = ServiceReply::ok(vec![]);
+                reply.recv_data = vec![0u8; 0x40];
+                reply
+            }
+            // GetUserPresenceView(20600) -> 0xE0 buffer
+            20600 => {
+                let mut reply = ServiceReply::ok(vec![]);
+                reply.recv_data = vec![0u8; 0xE0];
+                reply
+            }
+            // UpdateFriendInfo(10102) / EnsureFriendListAvailable(10121) /
+            // SendFriendRequestForApplication(10200) / AddFacedFriendRequestForApplication(10211) /
+            // EnsureBlockedUserListAvailable(10421) / GetProfileList(10500) /
+            // DeclareOpenOnlinePlaySession(10600) / DeclareCloseOnlinePlaySession(10601) /
+            // UpdateUserPresence(10610) / AddPlayHistory(10702) / GetProfileImageUrl(11000) /
+            // SyncFriendList(20103) / RequestSyncFriendList(20104) / SyncBlockedUserList(20401)
+            10102 | 10121 | 10200 | 10211 | 10421 | 10500 | 10600 | 10601 | 10610 | 10702
+            | 11000 | 20103 | 20104 | 20401 => ServiceReply::ok(vec![]),
+            // GetRelationship(20501) -> u8 Relationship::None (0)
+            20501 => ServiceReply::ok(vec![0]),
+            // GetSnsAccountLinkage(20302) -> 0x38 zeroed struct
+            20302 => ServiceReply::ok(vec![0u8; 0x38]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `nn::friends::detail::ipc::INotificationService`.
+pub struct FriendsNotificationService {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl FriendsNotificationService {
+    fn new() -> Self {
+        Self {
+            event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for FriendsNotificationService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetEvent() -> handle<copy>
+            0 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // Clear()
+            1 => ServiceReply::ok(vec![]),
+            // Pop() -> SizedNotificationInfo (empty queue)
+            2 => ServiceReply::err(friend_rc::NOTIFICATION_QUEUE_EMPTY),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `nn::friends::detail::ipc::IDaemonSuspendSessionService`.
+pub struct FriendsDaemonSuspendSessionService;
+
+impl IpcService for FriendsDaemonSuspendSessionService {
+    fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+        ServiceReply::ok(vec![])
+    }
+}
+
+/// `bcat:u` / `bcat:a` / `bcat:m` / `bcat:s` (`IServiceCreator`).
+#[derive(Default)]
+pub struct BcatServiceCreator {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for BcatServiceCreator {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // CreateBcatService(u64 pid) -> object<IBcatService>
+            0 => {
+                self.pending.push(Box::new(BcatService::default()));
+                ServiceReply::ok(vec![])
+            }
+            // CreateDeliveryCacheStorageService(1) / WithApplicationId(2)
+            1 | 2 => {
+                self.pending
+                    .push(Box::new(BcatDeliveryCacheStorageService::default()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::bcat::detail::ipc::IBcatService`.
+#[derive(Default)]
+pub struct BcatService {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for BcatService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // RequestSyncDeliveryCache(10100) -> object<IDeliveryCacheProgressService>
+            10100 => {
+                self.pending
+                    .push(Box::new(BcatDeliveryCacheProgressService::new()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::bcat::detail::ipc::IDeliveryCacheProgressService`.
+pub struct BcatDeliveryCacheProgressService {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl BcatDeliveryCacheProgressService {
+    fn new() -> Self {
+        let event = ServiceEvent::new();
+        event.signal();
+        Self {
+            event,
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for BcatDeliveryCacheProgressService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetEvent() -> handle<copy>
+            0 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // GetImpl() -> buffer<DeliveryCacheProgressImpl, 0x200> (State = Done(9), Result = 0)
+            1 => {
+                let mut progress = vec![0u8; 0x200];
+                progress[0..4].copy_from_slice(&9u32.to_le_bytes());
+                let mut reply = ServiceReply::ok(vec![]);
+                reply.recv_data = progress;
+                reply
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `nn::bcat::detail::ipc::IDeliveryCacheStorageService`.
+#[derive(Default)]
+pub struct BcatDeliveryCacheStorageService {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for BcatDeliveryCacheStorageService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // CreateFileService() -> object<IDeliveryCacheFileService>
+            0 => {
+                self.pending.push(Box::new(BcatDeliveryCacheFileService));
+                ServiceReply::ok(vec![])
+            }
+            // CreateDirectoryService() -> object<IDeliveryCacheDirectoryService>
+            1 => {
+                self.pending
+                    .push(Box::new(BcatDeliveryCacheDirectoryService));
+                ServiceReply::ok(vec![])
+            }
+            // EnumerateDeliveryCacheDirectory() -> (i32 count=0, buffer<out>)
+            10 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::bcat::detail::ipc::IDeliveryCacheFileService` (empty offline cache).
+pub struct BcatDeliveryCacheFileService;
+
+impl IpcService for BcatDeliveryCacheFileService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 => ServiceReply::err(bcat_rc::TARGET_NOT_FOUND),
+            1 | 2 => ServiceReply::ok(0i64.to_le_bytes().to_vec()),
+            3 => ServiceReply::ok(vec![0u8; 16]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `nn::bcat::detail::ipc::IDeliveryCacheDirectoryService` (empty offline cache).
+pub struct BcatDeliveryCacheDirectoryService;
+
+impl IpcService for BcatDeliveryCacheDirectoryService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 => ServiceReply::err(bcat_rc::TARGET_NOT_FOUND),
+            1 | 2 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `psc:m` / `psc:c` / `psc:l` power-state-control service (`IPmService`).
+#[derive(Default)]
+pub struct PscService {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for PscService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetPmModule() -> object<IPmModule>
+            0 => {
+                self.pending.push(Box::new(PscPmModule::new()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::psc::sf::IPmModule`.
+pub struct PscPmModule {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl PscPmModule {
+    fn new() -> Self {
+        Self {
+            event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for PscPmModule {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // Initialize(u32 module_id, buffer<deps>) -> handle<copy>
+            0 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // GetRequest() -> (u32 state=0, u32 flags=0)
+            1 => ServiceReply::ok(vec![0u8; 8]),
+            // Acknowledge(2) / Finalize(3) / AcknowledgeEx(4)
+            2..=4 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `ovln:rcv` overlay notification receiver creator (`IReceiverService`).
+#[derive(Default)]
+pub struct OvlnService {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for OvlnService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // OpenReceiver() -> object<IReceiver>
+            0 => {
+                self.pending.push(Box::new(OvlnReceiver::new()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::ovln::IReceiver`.
+pub struct OvlnReceiver {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl OvlnReceiver {
+    fn new() -> Self {
+        Self {
+            event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for OvlnReceiver {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // AddSource(0) / RemoveSource(1)
+            0 | 1 => ServiceReply::ok(vec![]),
+            // GetReceiveEvent(2) -> handle<copy>
+            2 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `ngc:u` profanity filter service (`nn::ngc::detail::INgcService`).
+/// Mirrors C# `Ryujinx.Horizon.Services.Ngc.Ngc.Ipc.Service`.
+#[derive(Default)]
+pub struct NgcService;
+
+impl IpcService for NgcService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetContentVersion() -> u32
+            0 => ServiceReply::ok(1u32.to_le_bytes().to_vec()),
+            // Check(in text, u32 regionMask, ProfanityFilterOption) -> u32 checkMask (0 = clean)
+            1 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
+            // Mask(out filteredText, in text, u32 regionMask, ProfanityFilterOption) -> i32 maskedCount
+            2 => {
+                let text = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+                let out_len = ctx
+                    .request
+                    .out_buffer(0)
+                    .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
+                let copy_len = text.len().min(out_len);
+                let mut filtered = vec![0u8; out_len];
+                filtered[..copy_len].copy_from_slice(&text[..copy_len]);
+                ServiceReply {
+                    recv_data: filtered,
+                    ..ServiceReply::ok(0i32.to_le_bytes().to_vec())
+                }
+            }
+            // Reload() -> Result::Success
+            3 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `ngct` profanity filter test service (`nn::ngc::t::detail::IService`).
+#[derive(Default)]
+pub struct NgctService;
+
+impl IpcService for NgctService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // Match(in text) -> bool (0 = clean)
+            0 => ServiceReply::ok(vec![0u8]),
+            // Filter(out filteredText, in text)
+            1 => {
+                let text = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+                let out_len = ctx
+                    .request
+                    .out_buffer(0)
+                    .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
+                let copy_len = text.len().min(out_len);
+                let mut filtered = vec![0u8; out_len];
+                filtered[..copy_len].copy_from_slice(&text[..copy_len]);
+                ServiceReply {
+                    recv_data: filtered,
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
 }
@@ -649,5 +1703,183 @@ mod tests {
         assert_eq!(call(&mut olsc, 14, &set_in).result, 0);
         let got = call(&mut olsc, 13, &42u128.to_le_bytes());
         assert_eq!(got.output, vec![1]);
+    }
+
+    #[test]
+    fn mii_append_update_latest_and_special_mii_rejection() {
+        let mut root = MiiStaticService::default();
+        assert_eq!(call(&mut root, 0, &0u32.to_le_bytes()).result, 0);
+        let mut mii = root.take_pending_objects().pop().unwrap();
+
+        // UpdateLatest returns updated CharInfo when Height differs, NotUpdated when identical.
+        let mut old = MiiDatabaseService::build_default_char_info(0);
+        let mut req_same = old.to_vec();
+        req_same.extend_from_slice(&1u32.to_le_bytes()); // SourceFlag::Database
+        assert_eq!(call(mii.as_mut(), 5, &req_same).result, mii_rc::NOT_UPDATED);
+
+        old[0x29] = 50; // modify Height
+        let mut req_diff = old.to_vec();
+        req_diff.extend_from_slice(&1u32.to_le_bytes());
+        let updated = call(mii.as_mut(), 5, &req_diff);
+        assert_eq!(updated.result, 0);
+        assert_eq!(updated.output[0x29], 64); // restored stored Height
+        assert_eq!(updated.output[0x28], 0); // valid Gender::Male
+
+        // Append(26) adds a regular CharInfo with a newly generated unique CreateId.
+        let regular = MiiDatabaseService::build_default_char_info(1);
+        assert_eq!(call(mii.as_mut(), 26, &regular).result, 0);
+        let count = u32::from_le_bytes(call(mii.as_mut(), 2, &[]).output[0..4].try_into().unwrap());
+        assert_eq!(count, 2);
+        let list_elem = call(mii.as_mut(), 3, &[]);
+        assert_eq!(list_elem.recv_data.len(), 2 * MII_CHAR_INFO_ELEMENT_SIZE);
+        let list = call(mii.as_mut(), 4, &[]);
+        assert_eq!(list.recv_data.len(), 2 * MII_CHAR_INFO_SIZE);
+        assert_ne!(
+            &list.recv_data[MII_CHAR_INFO_SIZE..MII_CHAR_INFO_SIZE + 16],
+            &regular[0..16]
+        );
+        // SourceFlag::Default returns all 6 built-in Miis and rejects index >= 6.
+        let def_count = u32::from_le_bytes(
+            call(mii.as_mut(), 2, &2u32.to_le_bytes()).output[0..4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(def_count, 6);
+        assert_eq!(
+            call(mii.as_mut(), 7, &6u32.to_le_bytes()).result,
+            mii_rc::INVALID_ARGUMENT
+        );
+        for i in 0..6u32 {
+            let built = call(mii.as_mut(), 7, &i.to_le_bytes());
+            assert_eq!(built.result, 0);
+            let arr: [u8; MII_CHAR_INFO_SIZE] = built.output.try_into().unwrap();
+            assert!(MiiDatabaseService::validate_char_info(&arr));
+            assert!((3..=18).contains(&arr[0x41])); // valid EyebrowY
+        }
+
+        // Append(26) rejects special Mii (Type == 1).
+        let mut special = MiiDatabaseService::build_default_char_info(2);
+        special[0x2B] = 1;
+        assert_eq!(
+            call(mii.as_mut(), 26, &special).result,
+            mii_rc::INVALID_OPERATION_ON_SPECIAL_MII
+        );
+    }
+
+    #[test]
+    fn notification_services_match_canary_contract() {
+        let mut notif_a = NotificationServicesForApplication;
+        let list = call(&mut notif_a, 520, &[]);
+        assert_eq!(list.result, 0);
+        assert_eq!(i32::from_le_bytes(list.output[0..4].try_into().unwrap()), 0);
+        assert_eq!(call(&mut notif_a, 1000, &[0u8; 8]).result, 0);
+
+        let mut notif_s = NotificationServices::default();
+        for cmd in [1000u32, 1040] {
+            assert_eq!(call(&mut notif_s, cmd, &[]).result, 0);
+            let mut accessor = notif_s.take_pending_objects().pop().expect("accessor");
+            assert_eq!(call(accessor.as_mut(), 0, &[]).result, 0);
+            let events = accessor.take_pending_events();
+            assert_eq!(events.len(), 1);
+            assert!(!events[0].is_signaled());
+        }
+    }
+
+    #[test]
+    fn usb_hs_vends_waitable_interface_events() {
+        let mut usb = UsbHsService::default();
+        assert_eq!(call(&mut usb, 0, &[]).result, 0);
+        assert_eq!(call(&mut usb, 4, &[]).result, 0);
+        assert_eq!(usb.take_pending_events().len(), 1);
+        assert_eq!(call(&mut usb, 6, &[]).result, 0);
+        assert_eq!(usb.take_pending_events().len(), 1);
+        assert_eq!(call(&mut usb, 7, &[]).result, 0);
+    }
+
+    #[test]
+    fn friends_bcat_psc_and_ovln_vend_real_subobjects_and_events() {
+        // friend:u -> IFriendService + INotificationService + IDaemonSuspendSessionService
+        let mut friend_creator = FriendsServiceCreator::default();
+        assert_eq!(call(&mut friend_creator, 0, &[]).result, 0);
+        let mut fs = friend_creator
+            .take_pending_objects()
+            .pop()
+            .expect("IFriendService");
+        assert_eq!(call(fs.as_mut(), 0, &[]).result, 0);
+        let evs = fs.take_pending_events();
+        assert_eq!(evs.len(), 1);
+        assert!(evs[0].is_signaled());
+        // Invalid null UID rejected, valid UID succeeds with 0 friends.
+        assert_eq!(
+            call(fs.as_mut(), 10101, &[0u8; 16]).result,
+            friend_rc::INVALID_ARGUMENT
+        );
+        let uid = 0x1111_1111_1111_1111_1111_1111_1111_1111_u128.to_le_bytes();
+        let list = call(fs.as_mut(), 10101, &uid);
+        assert_eq!(list.result, 0);
+        assert_eq!(i32::from_le_bytes(list.output[0..4].try_into().unwrap()), 0);
+        assert_eq!(call(fs.as_mut(), 10120, &uid).output, vec![1]);
+
+        assert_eq!(
+            call(&mut friend_creator, 1, &[0u8; 16]).result,
+            friend_rc::INVALID_ARGUMENT
+        );
+        assert_eq!(call(&mut friend_creator, 1, &uid).result, 0);
+        let mut notif = friend_creator
+            .take_pending_objects()
+            .pop()
+            .expect("INotificationService");
+        assert_eq!(call(notif.as_mut(), 0, &[]).result, 0);
+        assert_eq!(notif.take_pending_events().len(), 1);
+        assert_eq!(
+            call(notif.as_mut(), 2, &[]).result,
+            friend_rc::NOTIFICATION_QUEUE_EMPTY
+        );
+
+        // bcat:u -> IBcatService -> IDeliveryCacheProgressService(Done=9)
+        let mut bcat_creator = BcatServiceCreator::default();
+        assert_eq!(call(&mut bcat_creator, 0, &[]).result, 0);
+        let mut bcat = bcat_creator
+            .take_pending_objects()
+            .pop()
+            .expect("IBcatService");
+        assert_eq!(call(bcat.as_mut(), 10100, &[]).result, 0);
+        let mut prog = bcat.take_pending_objects().pop().expect("progress");
+        assert_eq!(call(prog.as_mut(), 0, &[]).result, 0);
+        assert!(prog.take_pending_events()[0].is_signaled());
+        let impl_reply = call(prog.as_mut(), 1, &[]);
+        assert_eq!(impl_reply.recv_data.len(), 0x200);
+        assert_eq!(
+            u32::from_le_bytes(impl_reply.recv_data[0..4].try_into().unwrap()),
+            9
+        );
+
+        // psc:m -> IPmModule -> waitable event
+        let mut psc = PscService::default();
+        assert_eq!(call(&mut psc, 0, &[]).result, 0);
+        let mut pm = psc.take_pending_objects().pop().expect("IPmModule");
+        assert_eq!(call(pm.as_mut(), 0, &[]).result, 0);
+        assert_eq!(pm.take_pending_events().len(), 1);
+
+        // ovln:rcv -> IReceiver -> waitable event
+        let mut ovln = OvlnService::default();
+        assert_eq!(call(&mut ovln, 0, &[]).result, 0);
+        let mut rcv = ovln.take_pending_objects().pop().expect("IReceiver");
+        assert_eq!(call(rcv.as_mut(), 2, &[]).result, 0);
+        assert_eq!(rcv.take_pending_events().len(), 1);
+
+        // ngc:u / ngct -> profanity filter services
+        let mut ngc = NgcService;
+        assert_eq!(
+            u32::from_le_bytes(call(&mut ngc, 0, &[]).output[0..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(call(&mut ngc, 1, &[]).output[0..4].try_into().unwrap()),
+            0
+        );
+        assert_eq!(call(&mut ngc, 3, &[]).result, 0);
+        let mut ngct = NgctService;
+        assert_eq!(call(&mut ngct, 0, &[]).output, vec![0]);
     }
 }

@@ -16,6 +16,8 @@ use ryujinx_graphics_video::surface::FrameBuffer;
 /// A libavcodec-backed H.264 decoder.
 pub struct FfmpegH264Decoder {
     inner: FfmpegDecoder,
+    old_width: usize,
+    old_height: usize,
 }
 
 impl FfmpegH264Decoder {
@@ -31,6 +33,8 @@ impl FfmpegH264Decoder {
             .ok_or_else(|| FfmpegError::Unavailable("H.264: no codec id".to_owned()))?;
         Ok(Self {
             inner: FfmpegDecoder::new(codec_id, "H.264")?,
+            old_width: 0,
+            old_height: 0,
         })
     }
 
@@ -59,6 +63,22 @@ impl H264Decoder for FfmpegH264Decoder {
         output: &mut FrameBuffer,
         bitstream: &[u8],
     ) -> bool {
+        use ryujinx_graphics_video::surface::Surface;
+
+        // Recreate the decoder context when the coded dimensions change
+        // (matching C# `Ryujinx.Graphics.Nvdec.FFmpeg.H264.Decoder.Decode`) so
+        // stale DPB references from a prior video stream never collide.
+        let (w, h) = (output.width(), output.height());
+        if (w != self.old_width || h != self.old_height) && self.old_width != 0 {
+            if let Some(codec_id) = ApplicationId::H264.ffmpeg_codec_id() {
+                if let Ok(fresh) = FfmpegDecoder::new(codec_id, "H.264") {
+                    self.inner = fresh;
+                }
+            }
+        }
+        self.old_width = w;
+        self.old_height = h;
+
         // NVDEC slices are header-less: rebuild the SPS/PPS from the picture info
         // and prepend them so libavcodec can decode the slice.
         let mut data = crate::sps_pps::reconstruct(picture_info);

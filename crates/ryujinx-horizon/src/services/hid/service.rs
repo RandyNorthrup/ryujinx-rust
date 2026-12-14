@@ -1251,6 +1251,59 @@ impl IpcService for AppletResource {
     }
 }
 
+/// `hid:sys` (`IHidSystemServer`): system-level HID service queried by
+/// system applets and modern Switch homebrew (`sphaira`, etc.).
+///
+/// Mirrors C# `Ryujinx.Horizon.Services.Hid.Hid.Ipc.HidSystemServer`.
+pub struct HidSystemServer {
+    state: Arc<Mutex<HidState>>,
+}
+
+impl HidSystemServer {
+    /// Creates a `hid:sys` server backed by the shared [`HidState`].
+    #[must_use]
+    pub const fn new(state: Arc<Mutex<HidState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl IpcService for HidSystemServer {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // ApplyNpadSystemCommonPolicy(303) / EnableAssigningSingleOnSlSrPress(304) /
+            // DisableAssigningSingleOnSlSrPress(305) / SetHomeButtonEnabled(308) / etc.
+            301..=305 | 308..=313 | 321..=324 | 500..=510 => ServiceReply::ok(vec![]),
+            // GetLastActiveNpad(306) -> u32
+            306 => {
+                let active = {
+                    let guard = self.state.lock();
+                    let count = (0..MAX_CONTROLLERS)
+                        .filter(|&i| guard.npads.is_configured(i))
+                        .count();
+                    u32::try_from(count).unwrap_or(0)
+                };
+                ServiceReply::ok(active.to_le_bytes().to_vec())
+            }
+            // GetNpadSystemExtStyle(307) -> u64
+            307 => {
+                let style = u64::from(self.state.lock().npads.supported_style_sets);
+                ServiceReply::ok(style.to_le_bytes().to_vec())
+            }
+            // GetAppletFooterUiType(314)(u32 npad_id) -> u8 (0 = None / SwitchProController = 3)
+            314 => ServiceReply::ok(vec![3u8]),
+            // GetUniquePadsFromNpad(100) / GetUniquePadIds(703) -> i64 count = 0
+            100 | 703 => ServiceReply::ok(0i64.to_le_bytes().to_vec()),
+            // GetMaskedSupportedNpadStyleSet(31) -> u32
+            31 => {
+                let style = self.state.lock().npads.supported_style_sets;
+                ServiceReply::ok(style.to_le_bytes().to_vec())
+            }
+            320 => ServiceReply::ok(vec![0u8]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HidServer, HidState};

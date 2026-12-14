@@ -455,6 +455,8 @@ pub mod af_command {
     pub const SET_TERMINATE_RESULT: u32 = 22;
     /// `GetDisplayVersion() -> nn::oe::DisplayVersion` (16-byte string).
     pub const GET_DISPLAY_VERSION: u32 = 23;
+    /// `GetCacheStorageMax() -> (s32 index_max, s64 data_and_journal_size_max)` (11.0.0+).
+    pub const GET_CACHE_STORAGE_MAX: u32 = 29;
     /// `NotifyRunning() -> u8`.
     pub const NOTIFY_RUNNING: u32 = 40;
     /// `GetPseudoDeviceId() -> nn::util::Uuid` (16 bytes) (2.0.0+).
@@ -536,6 +538,10 @@ pub struct ApplicationFunctions {
     /// C# `_defaultJournalSaveDataSize` (default `200_000_000`): the journal companion
     /// to [`Self::default_save_data_size`].
     default_journal_save_data_size: i64,
+    /// Loaded title's NACP `CacheStorageIndexMax`, reported by `GetCacheStorageMax` (29).
+    cache_storage_index_max: i32,
+    /// Loaded title's NACP `CacheStorageDataAndJournalSizeMax`, reported by `GetCacheStorageMax` (29).
+    cache_storage_data_and_journal_size_max: i64,
     /// The boot's save-data store (`EnsureSaveData` creates the account save).
     save_data: crate::services::save_data::SharedSaveData,
     /// The running application's program id (the save attribute's owner).
@@ -573,7 +579,22 @@ impl ApplicationFunctions {
             pending: Vec::new(),
             default_save_data_size: 200_000_000,
             default_journal_save_data_size: 200_000_000,
+            cache_storage_index_max: 0,
+            cache_storage_data_and_journal_size_max: 0,
         }
+    }
+
+    /// Sets the loaded title's NACP `CacheStorageIndexMax` and
+    /// `CacheStorageDataAndJournalSizeMax` returned by `GetCacheStorageMax` (cmd 29).
+    #[must_use]
+    pub const fn with_cache_storage_max(
+        mut self,
+        index_max: i32,
+        data_and_journal_size_max: i64,
+    ) -> Self {
+        self.cache_storage_index_max = index_max;
+        self.cache_storage_data_and_journal_size_max = data_and_journal_size_max;
+        self
     }
 
     /// `EnsureSaveData(nn::account::Uid) -> u64 requiredSize`: create the
@@ -630,13 +651,39 @@ impl ApplicationFunctions {
                 out.extend_from_slice(&self.default_journal_save_data_size.to_le_bytes());
                 ServiceReply::ok(out)
             }
-            // CreateCacheStorage(27): index(u64)@0, saveSize(i64)@8, journalSize(i64)@16
-            // -> (u64 storageTarget, i64 requiredSize). C# creates a real cache dir via
-            // LibHac; lacking that FS we report Nand(1) with the requested size.
+            // GetCacheStorageMax(29) (11.0.0+, Ryubing #217) ->
+            // (s32 index_max @ 0, 4-byte CMIF alignment pad @ 4,
+            //  s64 data_and_journal_size_max @ 8).
+            af_command::GET_CACHE_STORAGE_MAX => {
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(&self.cache_storage_index_max.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&self.cache_storage_data_and_journal_size_max.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // CreateCacheStorage(27): index(u16, padded to 8)@0, saveSize(i64)@8,
+            // journalSize(i64)@16 -> (u32 storageTarget @ 0, pad4, u64 requiredSize @ 8).
             27 => {
-                let required = read_i64(ctx.input, 8);
+                let index = ctx
+                    .input
+                    .get(0..2)
+                    .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                let save_size = read_i64(ctx.input, 8).max(0x4000);
+                let journal_size = read_i64(ctx.input, 16).max(0x4000);
+                let application_id = *self.program_id.lock() & !0xF;
+                if application_id != 0 {
+                    if let Err(e) = self.save_data.ensure_application_cache_storage_with_index(
+                        application_id,
+                        application_id,
+                        index,
+                        save_size,
+                        journal_size,
+                    ) {
+                        return ServiceReply::err(e);
+                    }
+                }
                 let mut out = 1u64.to_le_bytes().to_vec(); // CacheStorageTargetMedia.Nand
-                out.extend_from_slice(&required.to_le_bytes());
+                out.extend_from_slice(&0i64.to_le_bytes()); // requiredSize = 0 on success
                 ServiceReply::ok(out)
             }
             // InitializeApplicationCopyrightFrameBuffer(100): width(i32)@0, height(i32)@4,
@@ -791,10 +838,10 @@ impl IpcService for ApplicationFunctions {
                 self.pending_events.push(self.unknown_event.clone());
                 ServiceReply::ok(vec![])
             }
-            // The infra-adjacent command block (save-data sizing, home-button blocking,
-            // copyright framebuffer, play statistics, user channel, program execution,
-            // JIT) -- delegated to keep this dispatch small.
-            12 | 25..=28 | 30..=33 | 100..=102 | 110 | 111 | 120..=123 | 1001 => self.extended(ctx),
+            // The infra-adjacent command block (save-data sizing, cache storage max,
+            // home-button blocking, copyright framebuffer, play statistics, user channel,
+            // program execution, JIT) -- delegated to keep this dispatch small.
+            12 | 25..=33 | 100..=102 | 110 | 111 | 120..=123 | 1001 => self.extended(ctx),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -1285,12 +1332,13 @@ mod tests {
             0x2000_0000
         );
 
-        // CreateCacheStorage(27) -> (Nand=1, requiredSize = requested saveSize@8).
-        let mut cs = vec![0u8; 8]; // index(u64)
+        // CreateCacheStorage(27) -> (Nand=1, requiredSize = 0 on success).
+        let mut cs = vec![0u8; 8]; // index(u16, 8-byte aligned)
         cs.extend_from_slice(&0x1000i64.to_le_bytes()); // saveSize@8
+        cs.extend_from_slice(&0x1000i64.to_le_bytes()); // journalSize@16
         let out = call(&mut af, 27, &cs).output;
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 1);
-        assert_eq!(i64::from_le_bytes(out[8..16].try_into().unwrap()), 0x1000);
+        assert_eq!(i64::from_le_bytes(out[8..16].try_into().unwrap()), 0);
 
         // Success no-ops (host relaunch / copyright overlay / user channel / JIT).
         for id in [12u32, 30, 31, 32, 33, 101, 102, 120, 121, 122, 1001] {
@@ -1319,6 +1367,25 @@ mod tests {
         assert_eq!(
             i32::from_le_bytes(call(&mut af, 123, &[]).output[0..4].try_into().unwrap()),
             -1
+        );
+
+        // GetCacheStorageMax(29): returns (s32 index_max @ 0, pad4, s64 max_size @ 8).
+        let mut af_cache =
+            app_functions(None, 0, String::new()).with_cache_storage_max(4, 0x0400_0000);
+        let reply = call(&mut af_cache, af_command::GET_CACHE_STORAGE_MAX, &[]);
+        assert_eq!(reply.result, 0);
+        assert_eq!(reply.output.len(), 16);
+        assert_eq!(
+            i32::from_le_bytes(reply.output[0..4].try_into().unwrap()),
+            4
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply.output[4..8].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            i64::from_le_bytes(reply.output[8..16].try_into().unwrap()),
+            0x0400_0000
         );
     }
 }

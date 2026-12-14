@@ -27,6 +27,20 @@ fn create_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
         .set("opt_level", opt_level)
         .map_err(|e| e.to_string())?;
     flag_builder.enable("is_pic").map_err(|e| e.to_string())?;
+    // Emit self-contained inline 4 KiB stack probes when a JIT function's
+    // stack frame exceeds a single guard page. On Windows x64, skipping the
+    // single 4 KiB stack guard page without probing causes an immediate
+    // unrecoverable `0xC0000005` access violation in large SIMD/Tier-1 blocks,
+    // and outline probing (`__chkstk`) requires an external symbol relocation.
+    flag_builder
+        .enable("enable_probestack")
+        .map_err(|e| e.to_string())?;
+    flag_builder
+        .set("probestack_strategy", "inline")
+        .map_err(|e| e.to_string())?;
+    flag_builder
+        .set("probestack_size_log2", "12")
+        .map_err(|e| e.to_string())?;
 
     let isa_builder = cranelift_native::builder().map_err(std::string::ToString::to_string)?;
     isa_builder

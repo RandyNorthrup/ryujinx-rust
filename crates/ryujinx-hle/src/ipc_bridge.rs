@@ -8,11 +8,30 @@
 //! is that bridge; it ties Phase-6 execution (the JIT + guest address space) to
 //! the Phase-7 IPC framework ([`ryujinx_horizon::sf`]).
 
+use std::cell::RefCell;
+use std::sync::{Arc, RwLock};
+
 use armeilleure::memory::MemoryManager;
 use ryujinx_horizon::sf::hipc::HipcMessage;
 use ryujinx_horizon::sf::server::ServerManager;
 use ryujinx_horizon::sf::service::RequestMemory;
 use ryujinx_kernel::kernel::KernelContext;
+use ryujinx_kernel::memory::KMemoryPermission;
+
+/// Shared list of dynamically mapped executable code ranges `(start_va, end_va)`
+/// (populated by `ldr:ro` `LoadNro` and consulted by the JIT instruction reader).
+pub type DynamicCodeRanges = Arc<RwLock<Vec<(u64, u64)>>>;
+
+/// `NRO0` magic (`"NRO0"` little-endian).
+const NRO0_MAGIC: u32 = 0x304F_524E;
+/// Guard page size placed on both sides of mapped NRO modules.
+const NRO_GUARD_SIZE: u64 = 0x4000;
+/// `RoResult::InsufficientAddressSpace` (module 22, description 2).
+const RO_INSUFFICIENT_ADDRESS_SPACE: u32 = (2 << 9) | 22;
+/// `RoResult::InvalidSize` (module 22, description 1025).
+const RO_INVALID_SIZE: u32 = (1025 << 9) | 22;
+/// `RoResult::InvalidAddress` (module 22, description 1026).
+const RO_INVALID_ADDRESS: u32 = (1026 << 9) | 22;
 
 /// Size of the per-thread IPC message buffer (Switch TLS message region).
 pub const IPC_BUFFER_SIZE: usize = 0x100;
@@ -24,14 +43,149 @@ pub const IPC_BUFFER_SIZE: usize = 0x100;
 /// it through this; writes it produces flow back via `ServiceReply::guest_writes`,
 /// which the bridge applies with the writable `&mut M` after dispatch.
 struct BridgeMemory<'a, M: MemoryManager> {
-    memory: &'a M,
+    memory: RefCell<&'a mut M>,
+    kernel: RefCell<&'a mut KernelContext>,
+    pid: u64,
+    dynamic_code_ranges: Option<&'a DynamicCodeRanges>,
 }
 
 impl<M: MemoryManager> RequestMemory for BridgeMemory<'_, M> {
     fn read(&self, address: u64, size: usize) -> Vec<u8> {
+        let memory = self.memory.borrow();
         (0..size)
-            .map(|i| self.memory.read_u8(address.wrapping_add(i as u64)))
+            .map(|i| memory.read_u8(address.wrapping_add(i as u64)))
             .collect()
+    }
+
+    fn map_nro(
+        &self,
+        nro_addr: u64,
+        nro_size: u64,
+        bss_addr: u64,
+        bss_size: u64,
+    ) -> Result<u64, u32> {
+        if nro_size == 0 || (nro_size & 0xFFF) != 0 || (bss_size & 0xFFF) != 0 {
+            return Err(RO_INVALID_SIZE);
+        }
+        if (nro_addr & 0xFFF) != 0 || (bss_size != 0 && (bss_addr & 0xFFF) != 0) {
+            return Err(RO_INVALID_ADDRESS);
+        }
+        let total_size = nro_size.checked_add(bss_size).ok_or(RO_INVALID_SIZE)?;
+
+        // Inspect NRO0 header while `nro_addr` is still readable (before borrowing).
+        let (text_off, text_sz, ro_off, ro_sz, data_off, data_sz) = {
+            let mem = self.memory.borrow();
+            let magic = mem.read_u32(nro_addr + 0x10);
+            if magic == NRO0_MAGIC {
+                (
+                    u64::from(mem.read_u32(nro_addr + 0x20)),
+                    u64::from(mem.read_u32(nro_addr + 0x24)),
+                    u64::from(mem.read_u32(nro_addr + 0x28)),
+                    u64::from(mem.read_u32(nro_addr + 0x2C)),
+                    u64::from(mem.read_u32(nro_addr + 0x30)),
+                    u64::from(mem.read_u32(nro_addr + 0x34)),
+                )
+            } else {
+                (0, nro_size, nro_size, 0, nro_size, 0)
+            }
+        };
+
+        let mut kernel = self.kernel.borrow_mut();
+        let Some(proc) = kernel.process_mut(self.pid) else {
+            return Ok(nro_addr);
+        };
+        let mapped_addr = proc
+            .page_table
+            .find_free_code_region(total_size, NRO_GUARD_SIZE)
+            .ok_or(RO_INSUFFICIENT_ADDRESS_SPACE)?;
+
+        proc.page_table
+            .map_process_code_memory(mapped_addr, nro_addr, nro_size)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))?;
+
+        if bss_size > 0 {
+            if let Err(err) =
+                proc.page_table
+                    .map_process_code_memory(mapped_addr + nro_size, bss_addr, bss_size)
+            {
+                let _ = proc
+                    .page_table
+                    .unmap_process_code_memory(mapped_addr, nro_addr, nro_size);
+                return Err(u32::from_ne_bytes(err.error_code().to_ne_bytes()));
+            }
+            // Zero the newly mapped BSS region (mirrors C# `RoInterface.SetNroMemoryPermissions`).
+            let mut mem = self.memory.borrow_mut();
+            let bss_start = mapped_addr + nro_size;
+            for off in (0..bss_size).step_by(8) {
+                mem.write_u64(bss_start + off, 0);
+            }
+        }
+
+        if text_sz > 0 {
+            let _ = proc.page_table.set_process_memory_permission(
+                mapped_addr + text_off,
+                text_sz,
+                KMemoryPermission::READ_AND_EXECUTE,
+            );
+        }
+        if ro_sz > 0 {
+            let _ = proc.page_table.set_process_memory_permission(
+                mapped_addr + ro_off,
+                ro_sz,
+                KMemoryPermission::READ,
+            );
+        }
+        let rw_size = data_sz.saturating_add(bss_size);
+        if rw_size > 0 {
+            let _ = proc.page_table.set_process_memory_permission(
+                mapped_addr + data_off,
+                rw_size,
+                KMemoryPermission::READ_AND_WRITE,
+            );
+        }
+
+        if let Some(ranges) = self.dynamic_code_ranges {
+            let exec_start = mapped_addr + text_off;
+            let exec_end = exec_start.saturating_add(if text_sz > 0 { text_sz } else { nro_size });
+            if let Ok(mut guard) = ranges.write() {
+                guard.push((exec_start, exec_end));
+            }
+        }
+
+        Ok(mapped_addr)
+    }
+
+    fn unmap_nro(
+        &self,
+        mapped_addr: u64,
+        nro_addr: u64,
+        nro_size: u64,
+        bss_addr: u64,
+        bss_size: u64,
+    ) -> Result<(), u32> {
+        let end = mapped_addr.saturating_add(nro_size.saturating_add(bss_size));
+        if let Some(ranges) = self.dynamic_code_ranges {
+            if let Ok(mut guard) = ranges.write() {
+                guard.retain(|&(s, _)| s < mapped_addr || s >= end);
+            }
+        }
+        let mut kernel = self.kernel.borrow_mut();
+        let Some(proc) = kernel.process_mut(self.pid) else {
+            return Ok(());
+        };
+        if bss_size > 0 {
+            let _ = proc.page_table.unmap_process_code_memory(
+                mapped_addr + nro_size,
+                bss_addr,
+                bss_size,
+            );
+        }
+        if nro_size > 0 {
+            let _ = proc
+                .page_table
+                .unmap_process_code_memory(mapped_addr, nro_addr, nro_size);
+        }
+        Ok(())
     }
 }
 
@@ -84,6 +238,29 @@ pub fn dispatch_send_sync_request<M: MemoryManager>(
     ipc_buffer_addr: u64,
     handle: u32,
 ) -> u32 {
+    dispatch_send_sync_request_with_code_ranges(
+        server,
+        kernel,
+        pid,
+        memory,
+        ipc_buffer_addr,
+        handle,
+        None,
+    )
+}
+
+/// Variant of [`dispatch_send_sync_request`] that also updates
+/// `dynamic_code_ranges` when `ldr:ro` maps or unmaps an NRO module so the
+/// JIT instruction reader can immediately decode code inside the NRO.
+pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
+    server: &mut ServerManager,
+    kernel: &mut KernelContext,
+    pid: u64,
+    memory: &mut M,
+    ipc_buffer_addr: u64,
+    handle: u32,
+    dynamic_code_ranges: Option<&DynamicCodeRanges>,
+) -> u32 {
     let mut request = vec![0u8; IPC_BUFFER_SIZE];
     for (i, byte) in request.iter_mut().enumerate() {
         *byte = memory.read_u8(ipc_buffer_addr + i as u64);
@@ -118,7 +295,12 @@ pub fn dispatch_send_sync_request<M: MemoryManager>(
     // read-only view over this process's memory; the immutable borrow ends with
     // the call, freeing `memory` for the write-back below.
     let dispatched = {
-        let bridge_memory = BridgeMemory { memory: &*memory };
+        let bridge_memory = BridgeMemory {
+            memory: RefCell::new(&mut *memory),
+            kernel: RefCell::new(&mut *kernel),
+            pid,
+            dynamic_code_ranges,
+        };
         server.process_with_send_buffers(handle, &request, send_data, Some(&bridge_memory))
     };
     let Ok(out) = dispatched else {

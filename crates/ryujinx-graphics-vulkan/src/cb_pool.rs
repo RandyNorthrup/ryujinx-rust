@@ -139,6 +139,11 @@ struct ReservedSlot {
     cmd_count: u32,
     descriptor_pools: Vec<vk::DescriptorPool>,
     active_pool: usize,
+    uab_descriptor_pools: Vec<vk::DescriptorPool>,
+    active_uab_pool: usize,
+    /// Per-command-buffer cache of already-populated Set 4+ bindless array
+    /// descriptor sets keyed by `(layout, array_id, array_version)`.
+    cached_extra_sets: HashMap<(vk::DescriptorSetLayout, u64, u64), vk::DescriptorSet>,
     deferred: Vec<DeferredResource>,
     deferred_byte_weight: u64,
 }
@@ -230,6 +235,9 @@ impl CommandRecorder {
                 cmd_count: 0,
                 descriptor_pools: Vec::new(),
                 active_pool: 0,
+                uab_descriptor_pools: Vec::new(),
+                active_uab_pool: 0,
+                cached_extra_sets: HashMap::new(),
                 deferred: Vec::new(),
                 deferred_byte_weight: 0,
             });
@@ -348,6 +356,12 @@ impl CommandRecorder {
             unsafe { dev.reset_descriptor_pool(dp, vk::DescriptorPoolResetFlags::empty()) }?;
         }
         slot.active_pool = 0;
+        for &dp in &slot.uab_descriptor_pools {
+            // SAFETY: all command buffers referencing sets from `dp` have completed.
+            unsafe { dev.reset_descriptor_pool(dp, vk::DescriptorPoolResetFlags::empty()) }?;
+        }
+        slot.active_uab_pool = 0;
+        slot.cached_extra_sets.clear();
         slot.cmd_count = 0;
         slot.deferred_byte_weight = 0;
         let deferred = std::mem::take(&mut slot.deferred);
@@ -466,8 +480,33 @@ impl CommandRecorder {
         Ok(())
     }
 
+    /// Look up a cached Set 4+ descriptor set already allocated and updated in
+    /// the currently recording command buffer slot.
+    #[must_use]
+    pub fn get_cached_extra_set(
+        &self,
+        key: (vk::DescriptorSetLayout, u64, u64),
+    ) -> Option<vk::DescriptorSet> {
+        let idx = self.active_slot?;
+        self.slots[idx].cached_extra_sets.get(&key).copied()
+    }
+
+    /// Record a populated Set 4+ descriptor set in the active slot's cache.
+    pub fn insert_cached_extra_set(
+        &mut self,
+        key: (vk::DescriptorSetLayout, u64, u64),
+        set: vk::DescriptorSet,
+    ) {
+        if let Some(idx) = self.active_slot {
+            self.slots[idx].cached_extra_sets.insert(key, set);
+        }
+    }
+
     /// Allocate a descriptor set matching `layout` from the active slot's
-    /// recycled per-slot descriptor pool chain.
+    /// recycled per-slot descriptor pool chain. `min_descriptors` and
+    /// `required_counts` guarantee any newly allocated pool can fit a large
+    /// descriptor array (e.g. Set 4+) without over-allocating unrelated
+    /// descriptor types.
     ///
     /// # Errors
     ///
@@ -476,26 +515,45 @@ impl CommandRecorder {
         &mut self,
         device: &VulkanDevice,
         layout: vk::DescriptorSetLayout,
+        min_descriptors: u32,
+        update_after_bind: bool,
+        required_counts: &[(vk::DescriptorType, u32)],
     ) -> Result<vk::DescriptorSet, VulkanError> {
         let (slot_idx, _) = self.ensure_recording(device)?;
         let dev = device.device();
         let slot = &mut self.slots[slot_idx];
+        let (pools, active_pool) = if update_after_bind {
+            (&mut slot.uab_descriptor_pools, &mut slot.active_uab_pool)
+        } else {
+            (&mut slot.descriptor_pools, &mut slot.active_pool)
+        };
         let layouts = [layout];
+        let mut created_fresh = false;
 
         loop {
-            if slot.active_pool >= slot.descriptor_pools.len() {
-                let dp = create_descriptor_pool(dev)?;
-                slot.descriptor_pools.push(dp);
+            if *active_pool >= pools.len() {
+                let dp = create_descriptor_pool(
+                    dev,
+                    min_descriptors,
+                    update_after_bind,
+                    required_counts,
+                )?;
+                pools.push(dp);
+                created_fresh = true;
             }
-            let dp = slot.descriptor_pools[slot.active_pool];
+            let dp = pools[*active_pool];
             let alloc_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(dp)
                 .set_layouts(&layouts);
             // SAFETY: `dp` belongs to this device and `layout` is live.
             match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
                 Ok(sets) => return Ok(sets[0]),
-                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
-                    slot.active_pool += 1;
+                Err(
+                    vk::Result::ERROR_OUT_OF_POOL_MEMORY
+                    | vk::Result::ERROR_FRAGMENTED_POOL
+                    | vk::Result::ERROR_FRAGMENTATION,
+                ) if !created_fresh => {
+                    *active_pool += 1;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -511,6 +569,7 @@ impl CommandRecorder {
         resource: DeferredResource,
         byte_weight: u64,
     ) {
+        device.unregister_deferred_handle(&resource);
         if self.destroyed {
             resource.destroy(device);
             return;
@@ -640,6 +699,10 @@ impl CommandRecorder {
                 // SAFETY: all GPU work completed via `flush_and_wait`.
                 unsafe { dev.destroy_descriptor_pool(dp, None) };
             }
+            for dp in slot.uab_descriptor_pools.drain(..) {
+                // SAFETY: all GPU work completed via `flush_and_wait`.
+                unsafe { dev.destroy_descriptor_pool(dp, None) };
+            }
             // SAFETY: fence not in use.
             unsafe { dev.destroy_fence(slot.fence, None) };
         }
@@ -650,40 +713,99 @@ impl CommandRecorder {
 }
 
 /// Create a generous chunk `VkDescriptorPool` capable of serving many draws per
-/// command buffer without per-draw pool churn.
-fn create_descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool, VulkanError> {
+/// command buffer without per-draw pool churn, scaled up if `min_descriptors`
+/// exceeds the default per-type capacity (for large Set 4+ texture/image arrays).
+fn create_descriptor_pool(
+    device: &ash::Device,
+    min_descriptors: u32,
+    update_after_bind: bool,
+    required_counts: &[(vk::DescriptorType, u32)],
+) -> Result<vk::DescriptorPool, VulkanError> {
+    if update_after_bind {
+        if !required_counts.is_empty() && min_descriptors > 1024 {
+            let max_sets = if min_descriptors >= 16384 { 2 } else { 4 };
+            let mult = if min_descriptors >= 16384 { 1 } else { 2 };
+            let pool_sizes: Vec<vk::DescriptorPoolSize> = required_counts
+                .iter()
+                .map(|&(ty, count)| vk::DescriptorPoolSize {
+                    ty,
+                    descriptor_count: count.saturating_mul(mult).max(count),
+                })
+                .collect();
+            let info = vk::DescriptorPoolCreateInfo::default()
+                .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+                .max_sets(max_sets)
+                .pool_sizes(&pool_sizes);
+            // SAFETY: valid create info; pool destroyed in `CommandRecorder::destroy`.
+            return Ok(unsafe { device.create_descriptor_pool(&info, None) }?);
+        }
+        let floor = min_descriptors.saturating_mul(2).max(1024);
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: floor,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: floor,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                descriptor_count: floor,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                descriptor_count: floor,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: floor,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: floor,
+            },
+        ];
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+            .max_sets(32)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: valid create info; pool destroyed in `CommandRecorder::destroy`.
+        return Ok(unsafe { device.create_descriptor_pool(&info, None) }?);
+    }
+    let floor = min_descriptors.saturating_mul(2).max(1);
     let pool_sizes = [
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::UNIFORM_BUFFER,
-            descriptor_count: POOL_MAX_SETS * 8,
+            descriptor_count: (POOL_MAX_SETS * 8).max(floor),
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: POOL_MAX_SETS * 4,
+            descriptor_count: (POOL_MAX_SETS * 4).max(floor),
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: POOL_MAX_SETS * 8,
+            descriptor_count: (POOL_MAX_SETS * 8).max(floor),
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_IMAGE,
-            descriptor_count: POOL_MAX_SETS * 2,
+            descriptor_count: (POOL_MAX_SETS * 2).max(floor),
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-            descriptor_count: POOL_MAX_SETS * 2,
+            descriptor_count: (POOL_MAX_SETS * 2).max(floor),
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-            descriptor_count: POOL_MAX_SETS * 2,
+            descriptor_count: (POOL_MAX_SETS * 2).max(floor),
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::SAMPLER,
-            descriptor_count: POOL_MAX_SETS * 2,
+            descriptor_count: (POOL_MAX_SETS * 2).max(floor),
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::SAMPLED_IMAGE,
-            descriptor_count: POOL_MAX_SETS * 4,
+            descriptor_count: (POOL_MAX_SETS * 4).max(floor),
         },
     ];
     let info = vk::DescriptorPoolCreateInfo::default()

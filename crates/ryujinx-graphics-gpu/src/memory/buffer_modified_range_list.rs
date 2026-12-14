@@ -281,27 +281,41 @@ impl BufferModifiedRangeList {
     /// Calls `action` for sub-ranges of `[address, address+size)` that are
     /// NOT covered by any modified range. Used for loading unmodified data.
     pub fn exclude_modified_regions(&self, address: u64, size: u64, action: &dyn Fn(u64, u64)) {
-        let ranges = self.ranges.read();
-        let end = address + size;
+        // Compute uncovered sub-ranges under the read lock, then release it
+        // BEFORE invoking `action`: `action` (e.g. `Buffer::is_modified`) may
+        // read tracked guest pages, trigger a page-fault tracking signal, and
+        // re-entrantly call `wait_for_and_flush_ranges` (write lock) on this
+        // exact list.
+        let sub_ranges: Vec<(u64, u64)> = {
+            let ranges = self.ranges.read();
+            let end = address.saturating_add(size);
+            let mut out = Vec::new();
+            let mut current = address;
 
-        let mut current = address;
-        let mut remaining = size;
-
-        for r in ranges.iter() {
-            if !r.overlaps_with(address, end) {
-                continue;
+            for r in ranges.iter() {
+                if !r.overlaps_with(address, end) {
+                    continue;
+                }
+                if r.address > current {
+                    out.push((current, r.address - current));
+                }
+                let r_end = r.end_address();
+                if r_end > current {
+                    current = r_end;
+                }
+                if current >= end {
+                    break;
+                }
             }
 
-            if r.address > current {
-                action(current, r.address - current);
+            if current < end {
+                out.push((current, end - current));
             }
+            out
+        };
 
-            remaining = remaining.saturating_sub(r.end_address() - current);
-            current = r.end_address();
-        }
-
-        if remaining > 0 && (current as i64) < (end as i64) {
-            action(current, end - current);
+        for (addr, len) in sub_ranges {
+            action(addr, len);
         }
     }
 
@@ -313,16 +327,18 @@ impl BufferModifiedRangeList {
         sync_number: u64,
         action: &dyn Fn(u64, u64),
     ) {
-        let ranges = self.ranges.read();
-        let end = address + size;
+        let matched: Vec<(u64, u64)> = {
+            let ranges = self.ranges.read();
+            let end = address.saturating_add(size);
+            ranges
+                .iter()
+                .filter(|r| r.overlaps_with(address, end) && r.sync_number == sync_number)
+                .map(|r| (r.address, r.size))
+                .collect()
+        };
 
-        for r in ranges.iter() {
-            if !r.overlaps_with(address, end) {
-                continue;
-            }
-            if r.sync_number == sync_number {
-                action(r.address, r.size);
-            }
+        for (addr, sz) in matched {
+            action(addr, sz);
         }
     }
 
@@ -360,8 +376,8 @@ impl BufferModifiedRangeList {
         sync_number: u64,
         range_action: &dyn Fn(u64, u64, u64),
     ) {
-        let source = self.source.read();
-        if let Some(migration) = source.as_ref() {
+        let migration = self.source.read().clone();
+        if let Some(migration) = migration {
             migration.range_action_with_migration(offset, size, sync_number, range_action);
         } else {
             range_action(offset, size, sync_number);
@@ -378,78 +394,78 @@ impl BufferModifiedRangeList {
         current_sync: u64,
         wait_sync_fn: &dyn Fn(u64),
     ) {
-        // Check migration target -- forward if needed.
-        {
-            let target = self.migration_target.read();
-            if let Some(target_ptr) = *target {
-                // Safety: target outlives this list.
-                let target_ref = unsafe { &*target_ptr };
-                target_ref.wait_for_and_flush_ranges(address, size, current_sync, wait_sync_fn);
-                return;
-            }
-        }
-
-        let end_address = address + size;
-        let mut ranges = self.ranges.write();
-
-        let overlaps: Vec<(usize, u64, u64, u64)> = ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.overlaps_with(address, end_address))
-            .map(|(i, r)| (i, r.address, r.size, r.sync_number))
-            .collect();
-
-        if overlaps.is_empty() {
+        // Check migration target -- forward if needed (drop lock first).
+        if let Some(target_ptr) = *self.migration_target.read() {
+            // Safety: target outlives this list.
+            let target_ref = unsafe { &*target_ptr };
+            target_ref.wait_for_and_flush_ranges(address, size, current_sync, wait_sync_fn);
             return;
         }
 
-        // Find highest diff (most recent sync number that is in the past).
-        let mut highest_diff = i64::MIN;
-        for &(_, _, _, sync_num) in &overlaps {
-            let diff = sync_num as i64 - current_sync as i64;
-            if diff < 0 && diff > highest_diff {
-                highest_diff = diff;
+        let end_address = address.saturating_add(size);
+
+        // Phase 1: find the most recent past sync number without blocking
+        // other threads (or GPU.MainThread) while waiting for the GPU sync.
+        let highest_diff = {
+            let ranges = self.ranges.read();
+            let mut highest = i64::MIN;
+            for r in ranges.iter() {
+                if !r.overlaps_with(address, end_address) {
+                    continue;
+                }
+                let diff = r.sync_number as i64 - current_sync as i64;
+                if diff < 0 && diff > highest {
+                    highest = diff;
+                }
             }
-        }
+            highest
+        };
 
         if highest_diff == i64::MIN {
             return;
         }
 
+        // Phase 2: wait for GPU sync with NO locks held so GPU.MainThread can
+        // freely advance sync numbers and update ranges without deadlocking.
         let wait_sync = current_sync.wrapping_add(highest_diff as u64);
         wait_sync_fn(wait_sync);
 
-        // Flush and remove ranges.
-        // Process in reverse to maintain index validity.
-        let mut to_remove = Vec::new();
-        for &(idx, r_addr, r_size, sync_num) in &overlaps {
-            let diff = sync_num as i64 - current_sync as i64;
-            if diff <= highest_diff {
-                let clamp_addr = address.max(r_addr);
-                let clamp_end = end_address.min(r_addr + r_size);
-
-                // Partially or fully remove the range.
-                if clamp_addr == r_addr && clamp_end == r_addr + r_size {
-                    to_remove.push(idx);
-                } else {
-                    // Partial removal -- trim the range.
-                    Self::clear_part_inner(&mut ranges, idx, clamp_addr, clamp_end);
+        // Phase 3: trim/remove flushed ranges in reverse index order under the
+        // write lock, collecting the clamped flush spans to execute unlocked.
+        let mut to_flush: Vec<(u64, u64)> = {
+            let mut ranges = self.ranges.write();
+            let mut spans = Vec::new();
+            for idx in (0..ranges.len()).rev() {
+                let r_addr = ranges[idx].address;
+                let r_size = ranges[idx].size;
+                let r_end = r_addr + r_size;
+                if !(r_addr < end_address && address < r_end) {
+                    continue;
                 }
-
-                self.range_action_with_migration(
-                    clamp_addr,
-                    clamp_end - clamp_addr,
-                    wait_sync,
-                    &*self.flush_action,
-                );
+                let diff = ranges[idx].sync_number as i64 - current_sync as i64;
+                if diff <= highest_diff {
+                    let clamp_addr = address.max(r_addr);
+                    let clamp_end = end_address.min(r_end);
+                    if clamp_addr == r_addr && clamp_end == r_end {
+                        ranges.remove(idx);
+                    } else {
+                        Self::clear_part_inner(&mut ranges, idx, clamp_addr, clamp_end);
+                    }
+                    spans.push((clamp_addr, clamp_end - clamp_addr));
+                }
             }
-        }
+            spans
+        };
 
-        // Remove fully consumed ranges in reverse order.
-        for idx in to_remove.into_iter().rev() {
-            if idx < ranges.len() {
-                ranges.remove(idx);
-            }
+        // Phase 4: run flush actions in ascending address order with NO locks held.
+        to_flush.reverse();
+        for (clamp_addr, clamp_size) in to_flush {
+            self.range_action_with_migration(
+                clamp_addr,
+                clamp_size,
+                wait_sync,
+                &*self.flush_action,
+            );
         }
     }
 
@@ -485,16 +501,12 @@ impl BufferModifiedRangeList {
 
         {
             let mut source = self.source.write();
-            if source.is_none() {
+            if let Some(migration) = source.as_ref() {
+                migration.add_span_to_end(span);
+            } else {
                 let migration = Arc::new(BufferMigration::new(vec![span], current_sync));
                 register_migration_fn(migration.clone());
                 *source = Some(migration);
-            } else {
-                // Arc::get_mut is safe here because we hold the write lock
-                // and registration hasn't shared the Arc yet for this path.
-                Arc::get_mut(source.as_mut().unwrap())
-                    .expect("migration should not be shared yet")
-                    .add_span_to_end(span);
             }
         }
 
@@ -947,5 +959,81 @@ mod tests {
             let ranges = list.ranges.read();
             assert_eq!(ranges[0].sync_number, 5);
         }
+    }
+
+    #[test]
+    fn exclude_modified_regions_reentrant_flush_does_not_deadlock() {
+        let flush_log = Arc::new(StdMutex::new(Vec::new()));
+        let list = Arc::new(make_list_with_flush(5, flush_log.clone()));
+        list.signal_modified(0x1100, 0x100);
+
+        let list_cb = Arc::clone(&list);
+        let visited = Arc::new(StdMutex::new(Vec::new()));
+        let visited_cb = Arc::clone(&visited);
+
+        // Simulate `Buffer::is_modified` faulting on a tracked page inside
+        // `exclude_modified_regions` and re-entrantly triggering
+        // `wait_for_and_flush_ranges` on the same list.
+        list.exclude_modified_regions(0x1000, 0x300, &move |addr, sz| {
+            visited_cb.lock().unwrap().push((addr, sz));
+            list_cb.wait_for_and_flush_ranges(0x1000, 0x300, 10, &|_| {});
+        });
+
+        assert_eq!(
+            *visited.lock().unwrap(),
+            vec![(0x1000, 0x100), (0x1200, 0x100)]
+        );
+        assert_eq!(*flush_log.lock().unwrap(), vec![(0x1100, 0x100, 5)]);
+        assert_eq!(list.count(), 0);
+    }
+
+    #[test]
+    fn inherit_ranges_multiple_sources_into_same_target_after_registration() {
+        let flush_a = Arc::new(StdMutex::new(Vec::new()));
+        let flush_b = Arc::new(StdMutex::new(Vec::new()));
+        let registered = Arc::new(StdMutex::new(Vec::new()));
+
+        let src_a = make_list_with_flush(1, flush_a.clone());
+        let src_b = make_list_with_flush(1, flush_b.clone());
+        src_a.signal_modified(0x1000, 0x100);
+        src_b.signal_modified(0x2000, 0x100);
+
+        let target = make_list_with_flush(2, Arc::new(StdMutex::new(Vec::new())));
+
+        let reg_cb = registered.clone();
+        let flush_a_cb = flush_a.clone();
+        target.inherit_ranges(
+            &src_a,
+            0x1000,
+            0x1000,
+            Box::new(move |addr, sz, sync| flush_a_cb.lock().unwrap().push((addr, sz, sync))),
+            Box::new(|| {}),
+            &|_, _| {},
+            &move |m| reg_cb.lock().unwrap().push(m),
+            2,
+        );
+
+        // Merging a second source buffer while the migration Arc is already
+        // registered (strong_count > 1) must append to the shared migration
+        // instead of panicking.
+        let reg_cb2 = registered.clone();
+        let flush_b_cb = flush_b.clone();
+        target.inherit_ranges(
+            &src_b,
+            0x2000,
+            0x1000,
+            Box::new(move |addr, sz, sync| flush_b_cb.lock().unwrap().push((addr, sz, sync))),
+            Box::new(|| {}),
+            &|_, _| {},
+            &move |m| reg_cb2.lock().unwrap().push(m),
+            2,
+        );
+
+        assert_eq!(registered.lock().unwrap().len(), 1);
+        assert_eq!(target.count(), 2);
+
+        target.wait_for_and_flush_ranges(0x1000, 0x2000, 10, &|_| {});
+        assert_eq!(*flush_a.lock().unwrap(), vec![(0x1000, 0x100, 1)]);
+        assert_eq!(*flush_b.lock().unwrap(), vec![(0x2000, 0x100, 1)]);
     }
 }

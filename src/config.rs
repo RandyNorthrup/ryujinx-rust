@@ -180,6 +180,14 @@ impl EmulatorConfig {
                 .unwrap_or_else(|| PathBuf::from("."));
             return (exe_dir.join("portable"), LaunchMode::Portable);
         }
+        #[cfg(windows)]
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Ryujinx");
+        #[cfg(not(windows))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -421,6 +429,9 @@ pub fn install_keys(source: &Path, data_dir: &Path) -> Result<PathBuf> {
 /// copying fails.
 pub fn install_firmware(source: &Path, data_dir: &Path) -> Result<(PathBuf, usize)> {
     let dest_dir = data_dir.join("bis/system/Contents/registered");
+    if dest_dir.exists() {
+        std::fs::remove_dir_all(&dest_dir)?;
+    }
     std::fs::create_dir_all(&dest_dir)?;
     let mut count = 0usize;
 

@@ -464,8 +464,8 @@ impl TranslatorContext {
         let info = ShaderProgramInfo {
             c_buffers: resource_manager.get_constant_buffer_descriptors(),
             s_buffers: resource_manager.get_storage_buffer_descriptors(),
-            textures: resource_manager.get_texture_descriptors(false),
-            images: resource_manager.get_image_descriptors(false),
+            textures: resource_manager.get_texture_descriptors(true),
+            images: resource_manager.get_image_descriptors(true),
             stage: original_definitions.stage,
             geometry_vertices_per_primitive: geom_verts,
             geometry_max_output_vertices: original_definitions.max_output_vertices,

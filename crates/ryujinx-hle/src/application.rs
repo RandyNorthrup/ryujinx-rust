@@ -99,6 +99,9 @@ pub struct ApplicationImage {
     pub title_id: u64,
     /// Where the program's standard NCA `RomFS` lives in the package (for on-demand reading).
     pub romfs: Option<RomFsLocation>,
+    /// True when [`Self::romfs`] points into the update package rather than the base package
+    /// (for non-BKTR full-replacement update RomFS sections).
+    pub romfs_from_update: bool,
     /// Where an `.ncz`-compressed `RomFS` lives inside an `.nsz` package.
     pub ncz_romfs: Option<NczRomFsLocation>,
     /// Where a BKTR-patched `RomFS` lives across `(base_package, update_package)`.
@@ -125,6 +128,12 @@ impl ApplicationImage {
             .map_or_else(ApplicationControl::default, |nacp| ApplicationControl {
                 display_version: nacp.display_version().to_owned(),
                 user_account_switch_lock: nacp.user_account_switch_lock(),
+                cache_storage_index_max: i32::from(nacp.cache_storage_index_max()),
+                cache_storage_data_and_journal_size_max: i64::try_from(
+                    nacp.cache_storage_data_and_journal_size_max(),
+                )
+                .unwrap_or(i64::MAX),
+                supported_language_flag: nacp.supported_language_flag(),
             })
     }
 }
@@ -236,13 +245,20 @@ pub struct BktrRomFsLocation {
     base_nca_len: usize,
     patch_nca_offset: usize,
     patch_nca_len: usize,
+    /// Optional FW 14.0.0+ LZ4 compression table layered on top of the BKTR
+    /// `IndirectStorage` (matching HOS `CreateStorageByRawStorage`).
+    compressed: Option<CompressedSection>,
 }
 
 impl BktrRomFsLocation {
-    /// Size of the patched `RomFS` in bytes.
+    /// Size of the patched `RomFS` in bytes (logical uncompressed size when
+    /// `NcaCompressionInfo` is present).
     #[must_use]
     pub const fn size(&self) -> u64 {
-        self.bktr.fs_size()
+        match &self.compressed {
+            Some(comp) => comp.fs_size(),
+            None => self.bktr.fs_size(),
+        }
     }
 
     /// Number of relocation entries in the BKTR tree.
@@ -258,11 +274,13 @@ impl BktrRomFsLocation {
     }
 }
 
-/// On-demand BKTR-patched `RomFS` storage layering an update NCA over a base NCA.
+/// On-demand BKTR-patched `RomFS` storage layering an update NCA over a base NCA
+/// (plus optional FW 14.0.0+ LZ4 [`CompressedSection`] decompression on top).
 pub struct BktrRomFsStorage {
     location: BktrRomFsLocation,
     base_package: Arc<dyn AsRef<[u8]> + Send + Sync>,
     patch_package: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    block_cache: parking_lot::Mutex<CompressedBlockCache>,
 }
 
 impl BktrRomFsStorage {
@@ -277,13 +295,14 @@ impl BktrRomFsStorage {
             location,
             base_package,
             patch_package,
+            block_cache: parking_lot::Mutex::new(CompressedBlockCache::default()),
         }
     }
 }
 
 impl DataStorage for BktrRomFsStorage {
     fn size(&self) -> u64 {
-        self.location.bktr.fs_size()
+        self.location.size()
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
@@ -301,6 +320,16 @@ impl DataStorage for BktrRomFsStorage {
         ) else {
             return false;
         };
+        if let Some(comp) = &self.location.compressed {
+            let mut cache = self.block_cache.lock();
+            return comp
+                .read_range_with_reader(offset, buf, &mut cache, |off, out| {
+                    self.location
+                        .bktr
+                        .read_fs_range(base_nca, patch_nca, off, out)
+                })
+                .is_ok();
+        }
         self.location
             .bktr
             .read_fs_range(base_nca, patch_nca, offset, buf)
@@ -476,6 +505,7 @@ pub fn load_application_from_nsp(
         program,
         title_id,
         romfs,
+        romfs_from_update: false,
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs: None,
@@ -548,6 +578,7 @@ pub fn load_application_from_xci(
         program,
         title_id,
         romfs,
+        romfs_from_update: false,
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs: None,
@@ -610,6 +641,7 @@ pub fn load_application_from_nsz(
             program,
             title_id,
             romfs,
+            romfs_from_update: false,
             ncz_romfs: None,
             bktr_romfs: None,
             slice_romfs: None,
@@ -652,6 +684,7 @@ pub fn load_application_from_nsz(
         program,
         title_id,
         romfs: None,
+        romfs_from_update: false,
         ncz_romfs,
         bktr_romfs: None,
         slice_romfs: None,
@@ -684,6 +717,7 @@ pub fn load_application_from_nro(
         program,
         title_id: 0x0100_0000_0000_100D,
         romfs: None,
+        romfs_from_update: false,
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs,
@@ -707,6 +741,7 @@ pub fn load_application_from_nso(
         program,
         title_id: 0,
         romfs: None,
+        romfs_from_update: false,
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs: None,
@@ -778,15 +813,16 @@ pub fn load_application_with_update(
         base_app.program
     };
 
-    // 4. Pair BKTR RomFS over base RomFS (or use full update RomFS if CTR).
+    // 4. Pair BKTR RomFS over base RomFS (or use full update RomFS if non-BKTR CTR).
     let mut romfs = base_app.romfs.clone();
+    let mut romfs_from_update = false;
     let mut bktr_romfs = None;
     if let Some(patch_romfs_idx) = patch_prog_nca.romfs_section_index() {
         let patch_sec = patch_prog_nca
             .sections
             .iter()
             .find(|s| s.index == patch_romfs_idx);
-        if patch_sec.is_some_and(|s| s.encryption == EncryptionType::Bktr) {
+        if let Some(patch_sec) = patch_sec.filter(|s| s.encryption == EncryptionType::Bktr) {
             let base_loc = base_app.romfs.as_ref().ok_or_else(|| {
                 AppLoadError::Bktr("base application has no RomFS section to patch".to_owned())
             })?;
@@ -798,6 +834,18 @@ pub fn load_application_with_update(
                     base_loc.section_index,
                 )
                 .map_err(|e| AppLoadError::Bktr(e.to_string()))?;
+            let base_nca_bytes = base_data
+                .get(base_loc.nca_offset..base_loc.nca_offset + base_loc.nca_len)
+                .ok_or_else(|| AppLoadError::Bktr("base NCA slice out of range".to_owned()))?;
+            let compressed = patch_sec
+                .compression_info
+                .map(|info| {
+                    CompressedSection::open_with_reader(patch_romfs_idx, info, |off, out| {
+                        bktr.read_fs_range(base_nca_bytes, patch_prog_data, off, out)
+                    })
+                })
+                .transpose()
+                .map_err(|e| AppLoadError::Bktr(e.to_string()))?;
             let patch_nca_offset =
                 patch_prog_data.as_ptr().addr() - update_nsp_data.as_ptr().addr();
             bktr_romfs = Some(BktrRomFsLocation {
@@ -806,8 +854,16 @@ pub fn load_application_with_update(
                 base_nca_len: base_loc.nca_len,
                 patch_nca_offset,
                 patch_nca_len: patch_prog_data.len(),
+                compressed,
             });
             romfs = None;
+        } else if patch_sec.is_some() {
+            if let Some(loc) =
+                build_romfs_location(&patch_prog_nca, patch_prog_data, update_nsp_data)
+            {
+                romfs = Some(loc);
+                romfs_from_update = true;
+            }
         }
     }
 
@@ -823,6 +879,7 @@ pub fn load_application_with_update(
         program,
         title_id: base_app.title_id,
         romfs,
+        romfs_from_update,
         ncz_romfs: None,
         bktr_romfs,
         slice_romfs: None,
@@ -1338,6 +1395,8 @@ mod tests {
                 ),
                 device_save_data_size: to_i64(nacp.device_save_data_size()),
                 device_save_data_journal_size: to_i64(nacp.device_save_data_journal_size()),
+                bcat_delivery_cache_storage_size: to_i64(nacp.bcat_delivery_cache_storage_size()),
+                temporary_storage_size: to_i64(nacp.temporary_storage_size()),
                 cache_storage_size: to_i64(nacp.cache_storage_size()),
                 cache_storage_journal_size: to_i64(nacp.cache_storage_journal_size()),
             },

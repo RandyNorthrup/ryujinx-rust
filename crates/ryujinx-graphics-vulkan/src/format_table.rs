@@ -410,6 +410,10 @@ pub const fn vk_format_block_info(format: vk::Format) -> (u32, u32, u32) {
     }
 }
 
+/// Host linear row stride alignment in bytes, matching
+/// `ryujinx_graphics_texture::layout_converter::HOST_STRIDE_ALIGNMENT`.
+pub const HOST_STRIDE_ALIGNMENT: usize = 4;
+
 /// Compute the tightly packed byte size of a `width`x`height` image of `format`.
 #[must_use]
 pub const fn vk_format_image_byte_size(format: vk::Format, width: u32, height: u32) -> usize {
@@ -417,6 +421,72 @@ pub const fn vk_format_image_byte_size(format: vk::Format, width: u32, height: u
     let blocks_x = width.div_ceil(bw) as usize;
     let blocks_y = height.div_ceil(bh) as usize;
     blocks_x * blocks_y * (bpb as usize)
+}
+
+/// Compute the host-aligned row stride in bytes (`align_up(blocks_x * bpb, 4)`)
+/// matching `ryujinx-graphics-texture`'s linear texture layout.
+#[must_use]
+pub const fn vk_format_aligned_row_stride(format: vk::Format, width: u32) -> usize {
+    let (bw, _, bpb) = vk_format_block_info(format);
+    let blocks_x = width.div_ceil(bw) as usize;
+    let tight_row = blocks_x * (bpb as usize);
+    (tight_row + HOST_STRIDE_ALIGNMENT - 1) & !(HOST_STRIDE_ALIGNMENT - 1)
+}
+
+/// Compute the host-aligned byte size (`aligned_row_stride * blocks_y`) of a
+/// `width`x`height` image of `format`, matching `ryujinx-graphics-texture`.
+#[must_use]
+pub const fn vk_format_aligned_image_byte_size(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> usize {
+    let (_, bh, _) = vk_format_block_info(format);
+    let blocks_y = height.div_ceil(bh) as usize;
+    vk_format_aligned_row_stride(format, width) * blocks_y
+}
+
+/// Whether `format` is a block-compressed format (BC, ETC2, ASTC).
+#[must_use]
+pub const fn vk_format_is_compressed(format: vk::Format) -> bool {
+    let (bw, bh, _) = vk_format_block_info(format);
+    bw > 1 || bh > 1
+}
+
+/// Whether `format` is an integer color format (Vulkan forbids `Filter::LINEAR` blits on these).
+#[must_use]
+pub const fn vk_format_is_integer(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R8_UINT
+            | vk::Format::R8_SINT
+            | vk::Format::R16_UINT
+            | vk::Format::R16_SINT
+            | vk::Format::R32_UINT
+            | vk::Format::R32_SINT
+            | vk::Format::R8G8_UINT
+            | vk::Format::R8G8_SINT
+            | vk::Format::R16G16_UINT
+            | vk::Format::R16G16_SINT
+            | vk::Format::R32G32_UINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R8G8B8_UINT
+            | vk::Format::R8G8B8_SINT
+            | vk::Format::R16G16B16_UINT
+            | vk::Format::R16G16B16_SINT
+            | vk::Format::R32G32B32_UINT
+            | vk::Format::R32G32B32_SINT
+            | vk::Format::R8G8B8A8_UINT
+            | vk::Format::R8G8B8A8_SINT
+            | vk::Format::R16G16B16A16_UINT
+            | vk::Format::R16G16B16A16_SINT
+            | vk::Format::R32G32B32A32_UINT
+            | vk::Format::R32G32B32A32_SINT
+            | vk::Format::A2B10G10R10_UINT_PACK32
+            | vk::Format::A2B10G10R10_SINT_PACK32
+            | vk::Format::A8B8G8R8_UINT_PACK32
+            | vk::Format::A8B8G8R8_SINT_PACK32
+    )
 }
 
 #[cfg(test)]

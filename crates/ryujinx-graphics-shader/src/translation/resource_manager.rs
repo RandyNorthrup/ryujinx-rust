@@ -438,12 +438,14 @@ impl ResourceManager {
             dict.insert(info, merged);
             (si, bi)
         } else {
-            let (si, bi) = if array_length > 1 && {
-                let s = self.gpu_accessor.create_extra_set();
-                s >= 0
-            } {
+            let extra_set = if array_length > 1 {
+                self.gpu_accessor.create_extra_set()
+            } else {
+                -1
+            };
+            let (si, bi) = if extra_set >= 0 {
                 // Reserved extra set for the array; binding is always 0.
-                (self.gpu_accessor.create_extra_set(), 0)
+                (extra_set, 0)
             } else {
                 let is_buffer =
                     (sampler_type.bits() & SamplerType::MASK) == SamplerType::TEXTURE_BUFFER.bits();

@@ -119,10 +119,16 @@ mod command {
     pub const OPEN_SAVE_DATA_INFO_READER: u32 = 60;
     /// `OpenSaveDataInfoReaderBySaveDataSpaceId(u8) -> object<ISaveDataInfoReader>`.
     pub const OPEN_SAVE_DATA_INFO_READER_BY_SPACE_ID: u32 = 61;
+    /// `OpenSaveDataInfoReaderOnlyCacheStorage() -> object<ISaveDataInfoReader>`.
+    pub const OPEN_SAVE_DATA_INFO_READER_ONLY_CACHE_STORAGE: u32 = 62;
+    /// `UpdateSaveDataMacForDebug(u8 spaceId, u64 saveDataId)`.
+    pub const UPDATE_SAVE_DATA_MAC_FOR_DEBUG: u32 = 65;
     /// `WriteSaveDataFileSystemExtraDataWithMask(u64, u8, buffer data, buffer mask)`.
     pub const WRITE_EXTRA_DATA_WITH_MASK: u32 = 66;
     /// `FindSaveDataWithFilter(u8 spaceId, SaveDataFilter) -> (s64, buffer<0x60, 6>)`.
     pub const FIND_SAVE_DATA_WITH_FILTER: u32 = 67;
+    /// `OpenSaveDataInfoReaderWithFilter(u8 spaceId, SaveDataFilter) -> object<ISaveDataInfoReader>`.
+    pub const OPEN_SAVE_DATA_INFO_READER_WITH_FILTER: u32 = 68;
     /// `ReadSaveDataFileSystemExtraDataBySaveDataAttribute(u8, SaveDataAttribute) -> buffer`.
     pub const READ_EXTRA_DATA_BY_ATTRIBUTE: u32 = 69;
     /// `WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute(u8, attr, data, mask)`.
@@ -673,6 +679,26 @@ impl FileSystemProxy {
                 self.pending.push(Box::new(SaveDataInfoReader::new(infos)));
                 ServiceReply::ok(vec![])
             }
+            // OpenSaveDataInfoReaderOnlyCacheStorage() -> object<ISaveDataInfoReader>.
+            // Lists only `SaveDataType::Cache` entries belonging to the active
+            // program across User / SdUser spaces (matching LibHac).
+            command::OPEN_SAVE_DATA_INFO_READER_ONLY_CACHE_STORAGE => {
+                use crate::services::save_data::{save_data_type, space_id};
+                let program_id = *self.program_id.lock();
+                let app_id = program_id & !0xF;
+                let mut infos = self.save_data.list(Some(space_id::USER));
+                infos.extend(self.save_data.list(Some(space_id::SD_USER)));
+                infos.retain(|info| {
+                    info.attribute.ty == save_data_type::CACHE
+                        && (program_id == 0
+                            || info.attribute.program_id == program_id
+                            || info.attribute.program_id == app_id)
+                });
+                self.pending.push(Box::new(SaveDataInfoReader::new(infos)));
+                ServiceReply::ok(vec![])
+            }
+            // UpdateSaveDataMacForDebug(u8 spaceId, u64 saveDataId) -> ().
+            command::UPDATE_SAVE_DATA_MAC_FOR_DEBUG => ServiceReply::ok(vec![]),
             // FindSaveDataWithFilter(s64 space, SaveDataFilter) -> (s64 count,
             // buffer<SaveDataInfo, 6>): the first match; Success with count 0
             // when nothing matches.
@@ -706,6 +732,28 @@ impl FileSystemProxy {
                         ..ServiceReply::ok(1u64.to_le_bytes().to_vec())
                     },
                 )
+            }
+            // OpenSaveDataInfoReaderWithFilter(s64 space, SaveDataFilter)
+            // -> object<ISaveDataInfoReader>.
+            command::OPEN_SAVE_DATA_INFO_READER_WITH_FILTER => {
+                let Some(&space) = ctx.input.first() else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let Some(mut filter) = SaveDataFilter::parse(ctx.input.get(8..).unwrap_or(&[]))
+                else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                if filter.by_program_id && filter.attribute.program_id == 0 {
+                    filter.attribute.program_id = *self.program_id.lock();
+                }
+                let infos = self
+                    .save_data
+                    .list(Some(space))
+                    .into_iter()
+                    .filter(|info| filter.matches(info))
+                    .collect();
+                self.pending.push(Box::new(SaveDataInfoReader::new(infos)));
+                ServiceReply::ok(vec![])
             }
             // OpenMultiCommitManager() -> object<IMultiCommitManager>.
             command::OPEN_MULTI_COMMIT_MANAGER => {
@@ -841,7 +889,10 @@ impl IpcService for FileSystemProxy {
             | command::READ_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE => self.save_data_extra(ctx),
             command::OPEN_SAVE_DATA_INFO_READER
             | command::OPEN_SAVE_DATA_INFO_READER_BY_SPACE_ID
+            | command::OPEN_SAVE_DATA_INFO_READER_ONLY_CACHE_STORAGE
+            | command::UPDATE_SAVE_DATA_MAC_FOR_DEBUG
             | command::FIND_SAVE_DATA_WITH_FILTER
+            | command::OPEN_SAVE_DATA_INFO_READER_WITH_FILTER
             | command::OPEN_MULTI_COMMIT_MANAGER => self.save_data_discovery(ctx),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
@@ -1172,6 +1223,84 @@ mod tests {
         args[8..16].copy_from_slice(&0x0100_DEAD_BEEF_0000u64.to_le_bytes());
         let (rc_miss, _) = call(&mut svc, command::OPEN_DATA_STORAGE_BY_DATA_ID, &args);
         assert_eq!(rc_miss, super::fs_rc::TARGET_NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_save_data_info_reader_only_cache_storage_and_with_filter() {
+        let root = std::env::temp_dir().join(format!(
+            "ryujinx_fs_proxy_cache_reader_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(crate::services::save_data::SaveDataStore::new(root.clone()));
+        let program_id = 0x0100_F2C0_115B_6000u64;
+        // Create one Account save and one Cache save for this program, plus a
+        // Cache save for another program to verify filtering.
+        store
+            .ensure_application_save_data(program_id, (1, 2), 0x4000, 0x4000)
+            .expect("account save");
+        store
+            .ensure_application_cache_storage_with_index(program_id, program_id, 0, 0x4000, 0x4000)
+            .expect("cache save 0");
+        store
+            .ensure_application_cache_storage_with_index(
+                0x0100_0000_0001_0000,
+                0x0100_0000_0001_0000,
+                0,
+                0x4000,
+                0x4000,
+            )
+            .expect("other cache save");
+
+        let pid_slot = Arc::new(Mutex::new(program_id));
+        let mut svc = FileSystemProxy::new(DataStorageSlot::default(), store, pid_slot);
+
+        // Cmd 62: OpenSaveDataInfoReaderOnlyCacheStorage returns only our cache save.
+        let (rc, _) = call(
+            &mut svc,
+            command::OPEN_SAVE_DATA_INFO_READER_ONLY_CACHE_STORAGE,
+            &[],
+        );
+        assert_eq!(rc, 0);
+        let mut pending = svc.take_pending_objects();
+        assert_eq!(pending.len(), 1);
+        let mut reader = pending.pop().unwrap();
+        let read_req = HipcMessage {
+            kind: 4,
+            recv_buffers: vec![crate::sf::hipc::HipcBufferDescriptor {
+                address: 0x1000,
+                size: 0x60 * 4,
+                mode: 0,
+            }],
+            raw_data: cmif::build_request(0, &[]),
+            ..HipcMessage::default()
+        }
+        .encode();
+        let (_, reply) = dispatch_request(reader.as_mut(), &read_req).unwrap();
+        assert_eq!(reply.result, 0);
+        let count = i64::from_le_bytes(reply.output[0..8].try_into().unwrap());
+        assert_eq!(count, 1);
+
+        // Cmd 68: OpenSaveDataInfoReaderWithFilter (space=User, by_program_id=true, program=0 -> active).
+        let mut filter_args = [0u8; 8 + 0x48];
+        filter_args[0] = crate::services::save_data::space_id::USER;
+        filter_args[8] = 1; // by_program_id = true (program_id = 0 resolves to active)
+        let (rc68, _) = call(
+            &mut svc,
+            command::OPEN_SAVE_DATA_INFO_READER_WITH_FILTER,
+            &filter_args,
+        );
+        assert_eq!(rc68, 0);
+        let mut pending68 = svc.take_pending_objects();
+        assert_eq!(pending68.len(), 1);
+        let mut reader68 = pending68.pop().unwrap();
+        let (_, reply68) = dispatch_request(reader68.as_mut(), &read_req).unwrap();
+        assert_eq!(reply68.result, 0);
+        let count68 = i64::from_le_bytes(reply68.output[0..8].try_into().unwrap());
+        // Both Account and Cache saves for our program match.
+        assert_eq!(count68, 2);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

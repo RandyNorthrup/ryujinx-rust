@@ -17,10 +17,10 @@
 //! are documented but not yet implemented. Those types have a circular
 //! dependency with `Texture` that must be resolved together.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Weak};
 
-use parking_lot::{MappedRwLockReadGuard, RwLock, RwLockReadGuard};
+use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
 use ryujinx_graphics_gal::Texture as _;
 use ryujinx_graphics_gal::{Capabilities, Format, Renderer, Target, TextureCreateInfo};
 use ryujinx_graphics_texture::decoders::{astc, bc6, bc7, bcn, etc2};
@@ -44,7 +44,7 @@ use crate::image::{
     TextureInfo, TextureMatchQuality, TextureScaleMode, TextureSearchFlags,
     TextureViewCompatibility,
 };
-use crate::memory::PhysicalMemory;
+use crate::memory::{PTE_UNMAPPED, PhysicalMemory};
 
 // -- Constants --
 
@@ -263,6 +263,41 @@ struct TextureState<R: Renderer> {
     invalidated_sequence: i32,
 }
 
+/// A bidirectional copy-dependency link from one slice of this storage texture
+/// to a slice of another overlapping storage texture.
+struct SliceCopyLink<R: Renderer> {
+    self_layer: i32,
+    self_level: i32,
+    peer: Weak<Texture<R>>,
+    peer_layer: i32,
+    peer_level: i32,
+}
+
+/// A deferred GPU-to-GPU slice copy that must execute before this storage
+/// texture is next used.
+struct DeferredSliceCopy<R: Renderer> {
+    dst_layer: i32,
+    dst_level: i32,
+    src: Weak<Texture<R>>,
+    src_layer: i32,
+    src_level: i32,
+}
+
+/// Copy-dependency state owned by a storage texture.
+struct CopyDependencyState<R: Renderer> {
+    links: Vec<SliceCopyLink<R>>,
+    deferred: Vec<DeferredSliceCopy<R>>,
+}
+
+impl<R: Renderer> Default for CopyDependencyState<R> {
+    fn default() -> Self {
+        Self {
+            links: Vec::new(),
+            deferred: Vec::new(),
+        }
+    }
+}
+
 /// A cached GPU texture.
 ///
 /// Shared ownership via `Arc<Texture<R>>`. Call [`Texture::new`] or
@@ -290,6 +325,9 @@ pub struct Texture<R: Renderer> {
     reference_count: AtomicI32,
 
     // -- View hierarchy --
+    /// Self weak reference (set on construction so `&self` methods can hand out
+    /// weak handles to peers without raw pointers).
+    self_weak: RwLock<Weak<Self>>,
     /// The storage (root) texture for this view. Points to self if not a view.
     view_storage: RwLock<*const Self>,
     /// Strong reference to the root storage texture when this texture is a view,
@@ -308,6 +346,11 @@ pub struct Texture<R: Renderer> {
     /// texture cache after creation; remains `None` for view textures, which
     /// defer to their storage's group.
     group: RwLock<Option<Box<TextureGroup<R>>>>,
+    /// Active modifying bind count on this storage texture (render targets).
+    active_bind_count: AtomicI32,
+    /// Bidirectional copy links and pending deferred copies with overlapping
+    /// storage textures.
+    copy_deps: Mutex<CopyDependencyState<R>>,
     /// This texture's node in the `AutoDeleteCache` LRU list, if currently
     /// cached there (used for O(1) lift/removal).
     cache_node: RwLock<Option<NodeId>>,
@@ -376,16 +419,20 @@ impl<R: Renderer> Texture<R> {
                 invalidated_sequence: 0,
             }),
             reference_count: AtomicI32::new(0),
+            self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
             parent_storage: RwLock::new(None),
             views: RwLock::new(Vec::new()),
             pool_owners: RwLock::new(Vec::new()),
             had_pool_owner: RwLock::new(false),
             group: RwLock::new(None),
+            active_bind_count: AtomicI32::new(0),
+            copy_deps: Mutex::new(CopyDependencyState::default()),
             cache_node: RwLock::new(None),
         });
 
         // Self-referential: storage points to self.
+        *tex.self_weak.write() = Arc::downgrade(&tex);
         *tex.view_storage.write() = Arc::as_ptr(&tex);
 
         tex
@@ -441,15 +488,19 @@ impl<R: Renderer> Texture<R> {
                 invalidated_sequence: 0,
             }),
             reference_count: AtomicI32::new(0),
+            self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
             parent_storage: RwLock::new(None),
             views: RwLock::new(Vec::new()),
             pool_owners: RwLock::new(Vec::new()),
             had_pool_owner: RwLock::new(false),
             group: RwLock::new(None),
+            active_bind_count: AtomicI32::new(0),
+            copy_deps: Mutex::new(CopyDependencyState::default()),
             cache_node: RwLock::new(None),
         });
 
+        *tex.self_weak.write() = Arc::downgrade(&tex);
         *tex.view_storage.write() = Arc::as_ptr(&tex);
 
         tex
@@ -691,6 +742,11 @@ impl<R: Renderer> Texture<R> {
         if new_count <= 0 {
             self.release_host_textures();
             *self.group.write() = None;
+            {
+                let mut deps = self.copy_deps.lock();
+                deps.links.clear();
+                deps.deferred.clear();
+            }
             if let Some(parent) = self.parent_storage.write().take() {
                 parent
                     .views
@@ -782,15 +838,386 @@ impl<R: Renderer> Texture<R> {
     /// avoiding a pointless guest -> host upload). Mirrors C# `Texture.DiscardData`.
     pub fn discard_data(&self) {
         let info = self.info();
+        let slices = info.get_slices();
+        let levels = info.levels;
+        if let Some(storage) = self.storage_texture_from_ref() {
+            let mut deps = storage.copy_deps.lock();
+            deps.deferred.retain(|d| {
+                !(d.dst_layer >= self.first_layer
+                    && d.dst_layer < self.first_layer + slices
+                    && d.dst_level >= self.first_level
+                    && d.dst_level < self.first_level + levels)
+            });
+        }
         let _ = self.with_group(|g| {
-            g.check_dirty_range(
-                self.first_layer,
-                self.first_level,
-                info.get_slices(),
-                info.levels,
-                true,
-            )
+            g.check_dirty_range(self.first_layer, self.first_level, slices, levels, true)
         });
+    }
+
+    /// Returns the root storage texture backing this texture (either `self` or
+    /// its parent storage for views).
+    #[must_use]
+    pub fn storage_texture(self: &Arc<Self>) -> Arc<Self> {
+        self.parent_storage
+            .read()
+            .clone()
+            .unwrap_or_else(|| Arc::clone(self))
+    }
+
+    /// Returns the root storage texture from `&self` via the weak self-reference.
+    fn storage_texture_from_ref(&self) -> Option<Arc<Self>> {
+        self.parent_storage
+            .read()
+            .clone()
+            .or_else(|| self.self_weak.read().upgrade())
+    }
+
+    /// Whether any tracking handle in this texture's group is currently marked
+    /// GPU-modified.
+    #[must_use]
+    pub fn is_gpu_modified(&self) -> bool {
+        self.with_group(TextureGroup::any_modified).unwrap_or(false)
+    }
+
+    /// Whether this texture's storage is currently bound as a GPU write target.
+    #[must_use]
+    pub fn is_actively_bound(&self) -> bool {
+        self.storage_texture_from_ref()
+            .is_some_and(|s| s.active_bind_count.load(Ordering::Acquire) > 0)
+    }
+
+    /// Copies a single layer/level slice from `self`'s host texture to `dest`'s
+    /// host texture on the GPU. Returns `true` if both host textures existed.
+    pub fn copy_slice_to(
+        &self,
+        dest: &Self,
+        src_layer: i32,
+        dst_layer: i32,
+        src_level: i32,
+        dst_level: i32,
+    ) -> bool {
+        if std::ptr::eq(self, dest) {
+            return false;
+        }
+        self.with_host_texture(|src_host| {
+            let Some(src_host) = src_host else {
+                return false;
+            };
+            dest.with_host_texture(|dst_host| {
+                let Some(dst_host) = dst_host else {
+                    return false;
+                };
+                ryujinx_graphics_gal::Texture::copy_to_layer(
+                    src_host, dst_host, src_layer, dst_layer, src_level, dst_level,
+                );
+                true
+            })
+        })
+    }
+
+    /// Record a deferred copy from `src` onto `(dst_layer, dst_level)` of this
+    /// storage texture. Mirrors C# `TextureGroupHandle.DeferCopy`.
+    fn defer_slice_copy(
+        &self,
+        dst_layer: i32,
+        dst_level: i32,
+        src: Weak<Self>,
+        src_layer: i32,
+        src_level: i32,
+    ) {
+        self.with_group(|g| {
+            g.clear_modified_all();
+            g.reprotect_all();
+        });
+        {
+            let mut deps = self.copy_deps.lock();
+            deps.deferred.retain(|d| {
+                d.src.strong_count() > 0 && !(d.dst_layer == dst_layer && d.dst_level == dst_level)
+            });
+            deps.deferred.push(DeferredSliceCopy {
+                dst_layer,
+                dst_level,
+                src,
+                src_layer,
+                src_level,
+            });
+        }
+        self.signal_group_dirty();
+    }
+
+    /// Notify all copy-dependent peer textures whose linked slices overlap the
+    /// modified range of this texture.
+    fn notify_copy_dependents(&self, first_layer: i32, first_level: i32, slices: i32, levels: i32) {
+        let Some(storage) = self.storage_texture_from_ref() else {
+            return;
+        };
+        let end_layer = first_layer + slices;
+        let end_level = first_level + levels;
+        let targets: Vec<(Arc<Self>, i32, i32, i32, i32)> = {
+            let mut deps = storage.copy_deps.lock();
+            // Clear any obsolete deferred copy targeting the range we are now writing.
+            deps.deferred.retain(|d| {
+                !(d.dst_layer >= first_layer
+                    && d.dst_layer < end_layer
+                    && d.dst_level >= first_level
+                    && d.dst_level < end_level)
+            });
+            deps.links.retain(|l| l.peer.strong_count() > 0);
+            deps.links
+                .iter()
+                .filter_map(|l| {
+                    if l.self_layer >= first_layer
+                        && l.self_layer < end_layer
+                        && l.self_level >= first_level
+                        && l.self_level < end_level
+                    {
+                        l.peer
+                            .upgrade()
+                            .map(|p| (p, l.peer_layer, l.peer_level, l.self_layer, l.self_level))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let src_weak = Arc::downgrade(&storage);
+        for (peer, peer_layer, peer_level, self_layer, self_level) in targets {
+            peer.defer_slice_copy(
+                peer_layer,
+                peer_level,
+                Weak::clone(&src_weak),
+                self_layer,
+                self_level,
+            );
+        }
+    }
+
+    /// Add one side of a slice copy link if not already present. Returns `true`
+    /// if a new link was inserted.
+    fn insert_slice_link(
+        &self,
+        self_layer: i32,
+        self_level: i32,
+        peer: &Arc<Self>,
+        peer_layer: i32,
+        peer_level: i32,
+    ) -> bool {
+        let mut deps = self.copy_deps.lock();
+        deps.links.retain(|l| l.peer.strong_count() > 0);
+        let already = deps.links.iter().any(|l| {
+            l.self_layer == self_layer
+                && l.self_level == self_level
+                && l.peer_layer == peer_layer
+                && l.peer_level == peer_level
+                && l.peer.upgrade().is_some_and(|p| Arc::ptr_eq(&p, peer))
+        });
+        if already {
+            return false;
+        }
+        deps.links.push(SliceCopyLink {
+            self_layer,
+            self_level,
+            peer: Arc::downgrade(peer),
+            peer_layer,
+            peer_level,
+        });
+        true
+    }
+
+    /// Link a bidirectional slice copy dependency between `(a, a_layer, a_level)`
+    /// and `(b, b_layer, b_level)`, and execute the initial GPU-to-GPU copy in
+    /// the direction selected by `copy_a_to_b`. Returns `true` if an initial GPU
+    /// copy was performed. Mirrors C# `TextureGroupHandle.CreateCopyDependency` +
+    /// `Copy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn link_slice_copy_dependency(
+        a: &Arc<Self>,
+        a_layer: i32,
+        a_level: i32,
+        b: &Arc<Self>,
+        b_layer: i32,
+        b_level: i32,
+        copy_a_to_b: bool,
+    ) -> bool {
+        let sa = a.storage_texture();
+        let sb = b.storage_texture();
+        if Arc::ptr_eq(&sa, &sb) {
+            return false;
+        }
+        let la = a.first_layer + a_layer;
+        let lvla = a.first_level + a_level;
+        let lb = b.first_layer + b_layer;
+        let lvlb = b.first_level + b_level;
+
+        let inserted = sa.insert_slice_link(la, lvla, &sb, lb, lvlb);
+        sb.insert_slice_link(lb, lvlb, &sa, la, lvla);
+
+        if inserted {
+            // Propagate transitive dependencies so 3-way overlapping aliases stay coherent.
+            let a_peers: Vec<(Arc<Self>, i32, i32)> = sa
+                .copy_deps
+                .lock()
+                .links
+                .iter()
+                .filter(|l| l.self_layer == la && l.self_level == lvla)
+                .filter_map(|l| l.peer.upgrade().map(|p| (p, l.peer_layer, l.peer_level)))
+                .filter(|(p, _, _)| !Arc::ptr_eq(p, &sb))
+                .collect();
+            for (peer, pl, plvl) in a_peers {
+                peer.insert_slice_link(pl, plvl, &sb, lb, lvlb);
+                sb.insert_slice_link(lb, lvlb, &peer, pl, plvl);
+            }
+            let b_peers: Vec<(Arc<Self>, i32, i32)> = sb
+                .copy_deps
+                .lock()
+                .links
+                .iter()
+                .filter(|l| l.self_layer == lb && l.self_level == lvlb)
+                .filter_map(|l| l.peer.upgrade().map(|p| (p, l.peer_layer, l.peer_level)))
+                .filter(|(p, _, _)| !Arc::ptr_eq(p, &sa))
+                .collect();
+            for (peer, pl, plvl) in b_peers {
+                peer.insert_slice_link(pl, plvl, &sa, la, lvla);
+                sa.insert_slice_link(la, lvla, &peer, pl, plvl);
+                if copy_a_to_b && sa.is_gpu_modified() {
+                    peer.defer_slice_copy(pl, plvl, Arc::downgrade(&sa), la, lvla);
+                }
+            }
+        }
+
+        let (src, sl, slvl, dst, dl, dlvl) = if copy_a_to_b {
+            (&sa, la, lvla, &sb, lb, lvlb)
+        } else {
+            (&sb, lb, lvlb, &sa, la, lvla)
+        };
+
+        src.synchronize_memory();
+        let src_modified = src.is_gpu_modified();
+        let should_copy = !src.check_modified(false) && (src_modified || !dst.is_gpu_modified());
+        if should_copy && src.copy_slice_to(dst, sl, dl, slvl, dlvl) {
+            if src_modified {
+                dst.with_group(|g| g.signal_modified_range(dl, dlvl, 1, 1));
+            }
+            dst.state.write().has_data = true;
+            if src.is_actively_bound() {
+                let mut deps = dst.copy_deps.lock();
+                deps.deferred
+                    .retain(|d| !(d.dst_layer == dl && d.dst_level == dlvl));
+                deps.deferred.push(DeferredSliceCopy {
+                    dst_layer: dl,
+                    dst_level: dlvl,
+                    src: Arc::downgrade(src),
+                    src_layer: sl,
+                    src_level: slvl,
+                });
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Link all slices of `child` against `(first_layer, first_level)` inside
+    /// `parent`. Mirrors C# `TextureGroup.CreateCopyDependency(Texture, int, int, bool)`.
+    pub fn link_view_copy_dependency(
+        parent: &Arc<Self>,
+        child: &Arc<Self>,
+        first_layer: i32,
+        first_level: i32,
+        copy_parent_to_child: bool,
+    ) -> bool {
+        let child_info = child.info();
+        let slices = child_info.get_slices().max(1);
+        let levels = child_info.levels.max(1);
+        let mut any_copied = false;
+        for layer in 0..slices {
+            for level in 0..levels {
+                any_copied |= Self::link_slice_copy_dependency(
+                    parent,
+                    first_layer + layer,
+                    first_level + level,
+                    child,
+                    layer,
+                    level,
+                    copy_parent_to_child,
+                );
+            }
+        }
+        any_copied
+    }
+
+    /// Map a flat slice index (`0..size_info.all_offsets.len()`) to `(layer, level)`.
+    fn layer_level_for_slice(&self, index: i32) -> (i32, i32) {
+        let info = self.info();
+        if info.target == Target::Texture3D {
+            let mut base_level = 0;
+            let mut level_layers = info.get_slices().max(1);
+            let mut remaining = index;
+            while remaining >= level_layers {
+                remaining -= level_layers;
+                base_level += 1;
+                level_layers = 1.max(level_layers >> 1);
+            }
+            (remaining, base_level)
+        } else {
+            let levels = info.levels.max(1);
+            (index / levels, index % levels)
+        }
+    }
+
+    /// Scan all slices of `a` and `b` for matching physical base addresses with
+    /// copy-compatible layout and aligned dimensions (e.g. a `1280x768` GOB-aligned
+    /// render target overlapped by a `1280x720` swapchain presentation buffer) and
+    /// create bidirectional copy dependencies for every matching slice pair.
+    ///
+    /// Returns `(any_linked, any_copied)`. Mirrors C#
+    /// `TextureGroup.CreateCopyDependency(TextureGroup, bool)`.
+    pub fn link_layout_incompatible_copy_dependencies(
+        a: &Arc<Self>,
+        b: &Arc<Self>,
+        copy_a_to_b: bool,
+    ) -> (bool, bool) {
+        let sa = a.storage_texture();
+        let sb = b.storage_texture();
+        if Arc::ptr_eq(&sa, &sb) {
+            return (false, false);
+        }
+        let info_a = sa.info();
+        let info_b = sb.info();
+        let range_a = sa.range();
+        let range_b = sb.range();
+        let mut any_linked = false;
+        let mut any_copied = false;
+
+        for (i, &off_a) in sa.size_info.all_offsets.iter().enumerate() {
+            let (layer_a, level_a) = sa.layer_level_for_slice(i as i32);
+            let base_a = range_a.slice(off_a as u64, 1).base_address();
+            if base_a == PTE_UNMAPPED {
+                continue;
+            }
+            for (j, &off_b) in sb.size_info.all_offsets.iter().enumerate() {
+                let (layer_b, level_b) = sb.layer_level_for_slice(j as i32);
+                let base_b = range_b.slice(off_b as u64, 1).base_address();
+                if base_a != base_b {
+                    continue;
+                }
+                if texture_compatibility::view_layout_compatible_two_levels(
+                    &info_a, &info_b, level_a, level_b,
+                ) && texture_compatibility::copy_size_matches(&info_a, &info_b, level_a, level_b)
+                {
+                    any_linked = true;
+                    any_copied |= Self::link_slice_copy_dependency(
+                        &sa,
+                        layer_a,
+                        level_a,
+                        &sb,
+                        layer_b,
+                        level_b,
+                        copy_a_to_b,
+                    );
+                }
+            }
+        }
+        (any_linked, any_copied)
     }
 
     /// Flushes this texture back to guest memory if its tracking group records
@@ -814,23 +1241,90 @@ impl<R: Renderer> Texture<R> {
             .unwrap_or(false)
     }
 
-    /// Reload any dirty regions of this texture from guest memory (the CPU half
-    /// of C# `Texture.SynchronizeMemory`): the group flags which slices need
-    /// loading. The actual host upload is renderer-coupled and TODO. No-op if no
-    /// group is attached.
+    /// Reload any dirty regions of this texture from guest memory or fulfill
+    /// pending deferred GPU-to-GPU slice copies from overlapping alias textures.
+    /// Mirrors C# `Texture.SynchronizeMemory`. No-op if no group is attached.
     pub fn synchronize_memory(&self) {
         if let Some(storage) = self.parent_storage.read().clone() {
             storage.synchronize_memory();
             return;
         }
         let info = self.info();
+        let slices = info.get_slices();
+        let levels = info.levels;
+
+        // Check if a CPU write occurred since our last sync/defer.
+        let cpu_dirty = self
+            .with_group(|g| {
+                !g.any_modified()
+                    && g.check_dirty_range(
+                        self.first_layer,
+                        self.first_level,
+                        slices,
+                        levels,
+                        false,
+                    )
+            })
+            .unwrap_or(false);
+
+        if cpu_dirty {
+            // A fresh CPU write supersedes any earlier deferred GPU copy.
+            self.copy_deps.lock().deferred.clear();
+        } else {
+            let pending: Vec<(i32, i32, Arc<Self>, i32, i32)> = {
+                let mut deps = self.copy_deps.lock();
+                if deps.deferred.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut to_run = Vec::with_capacity(deps.deferred.len());
+                    let mut keep = Vec::new();
+                    for item in deps.deferred.drain(..) {
+                        if let Some(src) = item.src.upgrade() {
+                            if src.is_actively_bound() {
+                                keep.push(DeferredSliceCopy {
+                                    dst_layer: item.dst_layer,
+                                    dst_level: item.dst_level,
+                                    src: Arc::downgrade(&src),
+                                    src_layer: item.src_layer,
+                                    src_level: item.src_level,
+                                });
+                            }
+                            to_run.push((
+                                item.dst_layer,
+                                item.dst_level,
+                                src,
+                                item.src_layer,
+                                item.src_level,
+                            ));
+                        }
+                    }
+                    deps.deferred = keep;
+                    to_run
+                }
+            };
+
+            if !pending.is_empty() {
+                let mut any_copied = false;
+                for (dst_layer, dst_level, src, src_layer, src_level) in pending {
+                    if src.copy_slice_to(self, src_layer, dst_layer, src_level, dst_level) {
+                        any_copied = true;
+                        if src.is_gpu_modified() {
+                            self.with_group(|g| {
+                                g.signal_modified_range(dst_layer, dst_level, 1, 1);
+                            });
+                        }
+                    }
+                }
+                if any_copied {
+                    self.state.write().has_data = true;
+                    self.with_group(TextureGroup::reprotect_all);
+                    return;
+                }
+            }
+        }
+
         let needs_load = self.with_group(|g| {
-            g.synchronize_memory_range(
-                self.first_layer,
-                self.first_level,
-                info.get_slices(),
-                info.levels,
-            )
+            g.synchronize_memory_range(self.first_layer, self.first_level, slices, levels)
         });
         if needs_load.unwrap_or(false) {
             // The C# per-handle `SynchronizePartial` optimization is not yet
@@ -1063,29 +1557,35 @@ impl<R: Renderer> Texture<R> {
     /// `Texture.SignalModified`. No-op if no group is attached.
     pub fn signal_modified(&self) {
         let info = self.info();
+        let slices = info.get_slices();
+        let levels = info.levels;
         self.with_group(|g| {
-            g.signal_modified_range(
-                self.first_layer,
-                self.first_level,
-                info.get_slices(),
-                info.levels,
-            );
+            g.signal_modified_range(self.first_layer, self.first_level, slices, levels);
         });
+        self.notify_copy_dependents(self.first_layer, self.first_level, slices, levels);
     }
 
     /// Signal that this texture is being bound (or unbound) as a GPU write
     /// target. Mirrors C# `Texture.SignalModifying`. No-op if no group.
     pub fn signal_modifying(&self, bound: bool) {
         let info = self.info();
+        let slices = info.get_slices();
+        let levels = info.levels;
+        if let Some(storage) = self.storage_texture_from_ref() {
+            if bound {
+                storage.active_bind_count.fetch_add(1, Ordering::AcqRel);
+            } else {
+                let _ = storage.active_bind_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |c| Some((c - 1).max(0)),
+                );
+            }
+        }
         self.with_group(|g| {
-            g.signal_modifying_range(
-                self.first_layer,
-                self.first_level,
-                info.get_slices(),
-                info.levels,
-                bound,
-            );
+            g.signal_modifying_range(self.first_layer, self.first_level, slices, levels, bound);
         });
+        self.notify_copy_dependents(self.first_layer, self.first_level, slices, levels);
     }
 
     /// This texture's node in the `AutoDeleteCache` LRU list, if cached.

@@ -555,8 +555,8 @@ pub fn combine(a: &[FunctionCode], b: &[FunctionCode], a_start: usize) -> Vec<Fu
             if op.inst == Instruction::RETURN {
                 ops.push(IrNode::Op(Operation::with_dest(
                     Instruction::BRANCH,
-                    None,
-                    vec![lbl_b],
+                    Some(lbl_b),
+                    vec![],
                 )));
                 continue;
             }

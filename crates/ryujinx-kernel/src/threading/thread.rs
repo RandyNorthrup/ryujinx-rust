@@ -46,6 +46,13 @@ pub struct KThread {
     pub sync_cancelled: bool,
     /// `true` while suspended by `svcSetThreadActivity(handle, paused=true)`.
     pub activity_paused: bool,
+    /// Monotonic wait generation incremented on every block/wake transition so a
+    /// stale `KTimeManager` fire from a prior timed wait can never time out a
+    /// subsequent wait on the same thread.
+    pub wait_generation: u64,
+    /// `true` only when the thread's current blocked wait has a finite positive
+    /// timeout (`timeout > 0`). Infinite waits (`timeout < 0`) keep this `false`.
+    pub wait_has_timeout: bool,
 }
 
 impl KThread {
@@ -80,6 +87,8 @@ impl KThread {
             terminated: false,
             sync_cancelled: false,
             activity_paused: false,
+            wait_generation: 0,
+            wait_has_timeout: false,
         }
     }
 

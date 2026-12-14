@@ -105,6 +105,9 @@ pub struct PipelineLayoutEntry {
     pub key: PipelineLayoutKey,
     /// Per-set descriptor set layouts (index == set index).
     pub set_layouts: Vec<vk::DescriptorSetLayout>,
+    /// Whether each set layout was created with `UPDATE_AFTER_BIND_POOL` (so
+    /// descriptor sets for that set must come from an `UPDATE_AFTER_BIND` pool).
+    pub set_update_after_bind: Vec<bool>,
     /// The combined Vulkan pipeline layout.
     pub pipeline_layout: vk::PipelineLayout,
 }
@@ -126,13 +129,19 @@ impl PipelineLayoutCache {
         &mut self,
         device: &ash::Device,
         key: PipelineLayoutKey,
+        update_after_bind_supported: bool,
+        partially_bound_supported: bool,
     ) -> Result<Arc<PipelineLayoutEntry>, VulkanError> {
         if let Some(entry) = self.pipeline_layouts.get(&key) {
             return Ok(Arc::clone(entry));
         }
 
         let mut set_layouts = Vec::with_capacity(key.sets.len());
+        let mut set_update_after_bind = Vec::with_capacity(key.sets.len());
         for bindings in &key.sets {
+            let has_array = bindings.iter().any(|b| b.count > 1);
+            let use_uab = update_after_bind_supported && has_array;
+            set_update_after_bind.push(use_uab);
             let dsl = if let Some(&existing) = self.set_layouts.get(bindings) {
                 existing
             } else {
@@ -146,7 +155,33 @@ impl PipelineLayoutCache {
                             .stage_flags(b.stage_flags())
                     })
                     .collect();
-                let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+                let binding_flags: Vec<vk::DescriptorBindingFlags> = if use_uab {
+                    bindings
+                        .iter()
+                        .map(|b| {
+                            if b.count > 1 {
+                                let mut f = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+                                if partially_bound_supported {
+                                    f |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+                                }
+                                f
+                            } else {
+                                vk::DescriptorBindingFlags::empty()
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
+                    .binding_flags(&binding_flags);
+                let mut dsl_info =
+                    vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+                if use_uab {
+                    dsl_info = dsl_info
+                        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                        .push_next(&mut flags_info);
+                }
                 // SAFETY: valid create info; destroyed in `PipelineLayoutCache::destroy`.
                 let created = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }?;
                 self.set_layouts.insert(bindings.clone(), created);
@@ -162,6 +197,7 @@ impl PipelineLayoutCache {
         let entry = Arc::new(PipelineLayoutEntry {
             key: key.clone(),
             set_layouts,
+            set_update_after_bind,
             pipeline_layout,
         });
         self.pipeline_layouts.insert(key, Arc::clone(&entry));

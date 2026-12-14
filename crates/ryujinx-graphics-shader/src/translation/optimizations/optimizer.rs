@@ -56,10 +56,11 @@ pub fn run_pass(ctx: &mut TransformContext<'_>) {
     // Those passes are looking for specific patterns and only need to run once.
     for blk_index in 0..ctx.blocks.len() {
         if ctx.target_api == TargetApi::OpenGl {
-            bindless_to_array::run_pass_ogl(&mut ctx.blocks[blk_index], ctx.resource_manager);
+            bindless_to_array::run_pass_ogl(ctx.blocks, blk_index, ctx.resource_manager);
         } else {
             bindless_to_array::run_pass(
-                &mut ctx.blocks[blk_index],
+                ctx.blocks,
+                blk_index,
                 ctx.resource_manager,
                 ctx.gpu_accessor,
             );

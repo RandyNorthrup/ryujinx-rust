@@ -45,6 +45,9 @@ pub fn eliminate(arena: &mut AstArena, gotos: &mut [GotoStatement]) {
 
             move_outward(arena, &gotos[index], g_level, dr_level);
 
+            g_block = dr_block;
+            g_level = dr_level;
+
             // Check if the previous sibling is an else block.
             if let Some(prev) = arena.previous_sibling(gotos[index].goto_node) {
                 if arena.is_block(prev) && arena.block_type(prev) == AstBlockType::Else {
@@ -59,6 +62,7 @@ pub fn eliminate(arena: &mut AstArena, gotos: &mut [GotoStatement]) {
         }
 
         // Reload in case moved.
+        let _ = g_block;
         g_block = parent_block(arena, gotos[index].goto_node);
         let l_block = parent_block(arena, gotos[index].goto_temp_asg);
         g_level = level(arena, g_block);
@@ -302,23 +306,10 @@ fn move_inward(arena: &mut AstArena, stmt: &GotoStatement) {
         if arena.is_block(child) && arena.block_type(child) == AstBlockType::If {
             let cond = stmt.condition(arena);
             if !arena
-                .block_or_condition(child)
+                .block_condition(child)
                 .is_some_and(|c| contains_cond_comb(arena, c, Instruction::LOGICAL_OR, cond))
             {
-                let or_cond = arena.block_or_condition(child);
-                if let Some(old_or) = or_cond {
-                    let combined = arena.alloc_operation(
-                        Instruction::LOGICAL_OR,
-                        crate::ir::StorageKind::None,
-                        false,
-                        0,
-                        vec![old_or, cond],
-                        2,
-                    );
-                    arena.set_block_or_condition(child, Some(combined));
-                } else {
-                    arena.set_block_or_condition(child, Some(cond));
-                }
+                arena.or_block_condition(child, cond);
             }
         } else if arena.is_block(child) && arena.block_type(child) == AstBlockType::Else {
             if let Some(prev) = arena.previous_sibling(child) {
@@ -329,23 +320,10 @@ fn move_inward(arena: &mut AstArena, stmt: &GotoStatement) {
                 let cond = stmt.condition(arena);
                 let inv_cond = inverse_cond(arena, cond);
 
-                let existing_and = arena.block_and_condition(prev);
-                if !existing_and.is_some_and(|c| {
+                if !arena.block_condition(prev).is_some_and(|c| {
                     contains_cond_comb(arena, c, Instruction::LOGICAL_AND, inv_cond)
                 }) {
-                    if let Some(old_and) = arena.block_and_condition(prev) {
-                        let combined = arena.alloc_operation(
-                            Instruction::LOGICAL_AND,
-                            crate::ir::StorageKind::None,
-                            false,
-                            0,
-                            vec![old_and, inv_cond],
-                            2,
-                        );
-                        arena.set_block_and_condition(prev, Some(combined));
-                    } else {
-                        arena.set_block_and_condition(prev, Some(inv_cond));
-                    }
+                    arena.and_block_condition(prev, inv_cond);
                 }
                 last = prev;
             } else {
@@ -418,23 +396,10 @@ fn enclose_do_while(
 
                 // Extend the do-while condition.
                 let stmt_cond = stmt.condition(arena);
-                let or_cond = arena.block_or_condition(block);
-                if !or_cond.is_some_and(|c| {
+                if !arena.block_condition(block).is_some_and(|c| {
                     contains_cond_comb(arena, c, Instruction::LOGICAL_OR, stmt_cond)
                 }) {
-                    if let Some(old_or) = or_cond {
-                        let combined = arena.alloc_operation(
-                            Instruction::LOGICAL_OR,
-                            crate::ir::StorageKind::None,
-                            false,
-                            0,
-                            vec![old_or, stmt_cond],
-                            2,
-                        );
-                        arena.set_block_or_condition(block, Some(combined));
-                    } else {
-                        arena.set_block_or_condition(block, Some(stmt_cond));
-                    }
+                    arena.or_block_condition(block, stmt_cond);
                 }
 
                 return Some(block);
@@ -562,4 +527,51 @@ fn backwards_path(arena: &AstArena, top: NodeId, mut bottom: NodeId) -> Vec<Node
         bottom = arena.parent(bottom).expect("expected parent");
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::StorageKind;
+    use crate::translation::aggregate_type::AggregateType;
+
+    #[test]
+    fn move_inward_updates_if_block_condition_with_logical_or() {
+        let mut arena = AstArena::new();
+        let main_block = arena.alloc_block(AstBlockType::Main, None);
+        let orig_cond = arena.alloc_local(AggregateType::BOOL);
+        let goto_var = arena.alloc_local(AggregateType::BOOL);
+        let false_const = arena.alloc_operand(crate::ir::OperandType::Constant, 0);
+
+        // Place goto_node in main_block before if_block, and label inside if_block.
+        let goto_node = arena.alloc_operation(
+            Instruction::BRANCH_IF_TRUE,
+            StorageKind::None,
+            false,
+            0,
+            vec![],
+            0,
+        );
+        arena.block_add(main_block, goto_node);
+
+        let if_block = arena.alloc_block(AstBlockType::If, Some(orig_cond));
+        let label_asg = arena.alloc_assignment(goto_var, false_const);
+        arena.block_add(if_block, label_asg);
+        arena.block_add(main_block, if_block);
+
+        let mut gotos = vec![GotoStatement::new(goto_node, label_asg, false)];
+        eliminate(&mut arena, &mut gotos);
+
+        let cond = arena
+            .block_condition(if_block)
+            .expect("if_block must keep a condition");
+        match arena.get(cond) {
+            AstNodeData::Operation { inst, sources, .. } => {
+                assert_eq!(*inst, Instruction::LOGICAL_OR);
+                assert_eq!(sources[0], orig_cond);
+                assert_eq!(sources[1], goto_var);
+            }
+            other => panic!("expected LogicalOr condition, got {other:?}"),
+        }
+    }
 }

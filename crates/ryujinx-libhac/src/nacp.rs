@@ -20,6 +20,8 @@ const TITLE_NAME_SIZE: usize = 0x200;
 const OFF_STARTUP_USER_ACCOUNT: usize = 0x3025;
 /// Offset of `UserAccountSwitchLock`.
 const OFF_USER_ACCOUNT_SWITCH_LOCK: usize = 0x3026;
+/// Offset of `SupportedLanguageFlag` (u32 bitmask indexed by `TitleLanguage`).
+const OFF_SUPPORTED_LANGUAGE_FLAG: usize = 0x302C;
 /// Offset of the `DisplayVersion` string.
 const OFF_DISPLAY_VERSION: usize = 0x3060;
 /// Size of the `DisplayVersion` string field.
@@ -36,14 +38,23 @@ const OFF_DEVICE_SAVE_DATA_SIZE: usize = 0x3090;
 const OFF_DEVICE_SAVE_DATA_JOURNAL_SIZE: usize = 0x3098;
 /// Offset of `BcatDeliveryCacheStorageSize` (s64).
 const OFF_BCAT_DELIVERY_CACHE_STORAGE_SIZE: usize = 0x30A0;
+/// Offset of `TemporaryStorageSize` (s64, follows `DeviceSaveDataMaxJournalSize` at 0x3160).
+const OFF_TEMPORARY_STORAGE_SIZE: usize = 0x3168;
 /// Offset of `CacheStorageSize` (s64, cache-storage data area).
-const OFF_CACHE_STORAGE_SIZE: usize = 0x3108;
+const OFF_CACHE_STORAGE_SIZE: usize = 0x3170;
 /// Offset of `CacheStorageJournalSize` (s64).
-const OFF_CACHE_STORAGE_JOURNAL_SIZE: usize = 0x3110;
+const OFF_CACHE_STORAGE_JOURNAL_SIZE: usize = 0x3178;
 /// Offset of `CacheStorageDataAndJournalSizeMax` (s64).
-const OFF_CACHE_STORAGE_DATA_AND_JOURNAL_SIZE_MAX: usize = 0x3118;
+const OFF_CACHE_STORAGE_DATA_AND_JOURNAL_SIZE_MAX: usize = 0x3180;
 /// Offset of `CacheStorageIndexMax` (u16).
-const OFF_CACHE_STORAGE_INDEX_MAX: usize = 0x3120;
+const OFF_CACHE_STORAGE_INDEX_MAX: usize = 0x3188;
+
+/// Read a little-endian `u32` field at `off` (0 when out of range).
+fn read_u32(data: &[u8], off: usize) -> u32 {
+    data.get(off..off + 4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
 
 /// Read a little-endian `u64` field at `off` (0 when out of range).
 fn read_u64(data: &[u8], off: usize) -> u64 {
@@ -84,6 +95,8 @@ pub struct Nacp {
     /// The `StartupUserAccount` policy (0 = none, 1 = required, 2 = required with
     /// network-service account).
     startup_user_account: u8,
+    /// `SupportedLanguageFlag` bitmask (bit `i` = `TitleLanguage` `i` supported).
+    supported_language_flag: u32,
     /// `SaveDataOwnerId` (0 = the application's own program id).
     save_data_owner_id: u64,
     /// `UserAccountSaveDataSize` -- account-save data-area size (0 = none).
@@ -96,6 +109,8 @@ pub struct Nacp {
     device_save_data_journal_size: u64,
     /// `BcatDeliveryCacheStorageSize` (0 = no bcat storage).
     bcat_delivery_cache_storage_size: u64,
+    /// `TemporaryStorageSize` (0 = no temporary storage).
+    temporary_storage_size: u64,
     /// `CacheStorageSize` -- cache-storage data-area size (0 = no cache storage).
     cache_storage_size: u64,
     /// `CacheStorageJournalSize`.
@@ -139,6 +154,7 @@ impl Nacp {
             display_version,
             user_account_switch_lock: data[OFF_USER_ACCOUNT_SWITCH_LOCK] != 0,
             startup_user_account: data[OFF_STARTUP_USER_ACCOUNT],
+            supported_language_flag: read_u32(data, OFF_SUPPORTED_LANGUAGE_FLAG),
             save_data_owner_id: read_u64(data, OFF_SAVE_DATA_OWNER_ID),
             user_account_save_data_size: read_u64(data, OFF_USER_ACCOUNT_SAVE_DATA_SIZE),
             user_account_save_data_journal_size: read_u64(
@@ -148,6 +164,7 @@ impl Nacp {
             device_save_data_size: read_u64(data, OFF_DEVICE_SAVE_DATA_SIZE),
             device_save_data_journal_size: read_u64(data, OFF_DEVICE_SAVE_DATA_JOURNAL_SIZE),
             bcat_delivery_cache_storage_size: read_u64(data, OFF_BCAT_DELIVERY_CACHE_STORAGE_SIZE),
+            temporary_storage_size: read_u64(data, OFF_TEMPORARY_STORAGE_SIZE),
             cache_storage_size: read_u64(data, OFF_CACHE_STORAGE_SIZE),
             cache_storage_journal_size: read_u64(data, OFF_CACHE_STORAGE_JOURNAL_SIZE),
             cache_storage_data_and_journal_size_max: read_u64(
@@ -198,6 +215,12 @@ impl Nacp {
         self.bcat_delivery_cache_storage_size
     }
 
+    /// `TemporaryStorageSize` (0 = no temporary storage).
+    #[must_use]
+    pub const fn temporary_storage_size(&self) -> u64 {
+        self.temporary_storage_size
+    }
+
     /// `CacheStorageSize` -- cache-storage data-area size (0 = no cache storage).
     #[must_use]
     pub const fn cache_storage_size(&self) -> u64 {
@@ -241,6 +264,12 @@ impl Nacp {
         self.startup_user_account
     }
 
+    /// `SupportedLanguageFlag` bitmask (bit `i` corresponds to `TitleLanguage` `i`).
+    #[must_use]
+    pub const fn supported_language_flag(&self) -> u32 {
+        self.supported_language_flag
+    }
+
     /// The title entry for a given language index, if in range.
     #[must_use]
     pub fn title(&self, language: usize) -> Option<&NacpTitle> {
@@ -259,7 +288,8 @@ impl Nacp {
 mod tests {
     use super::{
         DISPLAY_VERSION_SIZE, NACP_SIZE, Nacp, NacpError, OFF_DISPLAY_VERSION,
-        OFF_STARTUP_USER_ACCOUNT, OFF_USER_ACCOUNT_SWITCH_LOCK, TITLE_NAME_SIZE, TITLE_SIZE,
+        OFF_STARTUP_USER_ACCOUNT, OFF_SUPPORTED_LANGUAGE_FLAG, OFF_USER_ACCOUNT_SWITCH_LOCK,
+        TITLE_NAME_SIZE, TITLE_SIZE,
     };
 
     /// Write a null-padded string into `buf` at `off` (up to `max` bytes).
@@ -283,7 +313,15 @@ mod tests {
         put_str(&mut buf, 2 * TITLE_SIZE, "テストゲーム", TITLE_NAME_SIZE);
         buf[OFF_STARTUP_USER_ACCOUNT] = 1; // Required
         buf[OFF_USER_ACCOUNT_SWITCH_LOCK] = 1; // Enabled
+        buf[OFF_SUPPORTED_LANGUAGE_FLAG..OFF_SUPPORTED_LANGUAGE_FLAG + 4]
+            .copy_from_slice(&0x0000_0006u32.to_le_bytes()); // BritishEnglish + Japanese
         put_str(&mut buf, OFF_DISPLAY_VERSION, "1.2.3", DISPLAY_VERSION_SIZE);
+        // Populate BcatPassphrase at 0x3100 to verify TemporaryStorage/CacheStorage offsets do not overlap it.
+        put_str(&mut buf, 0x3100, "0123456789abcdef0123456789abcdef", 0x41);
+        buf[0x3168..0x3170].copy_from_slice(&0x0100_0000u64.to_le_bytes()); // TemporaryStorageSize
+        buf[0x3170..0x3178].copy_from_slice(&0x0200_0000u64.to_le_bytes()); // CacheStorageSize
+        buf[0x3178..0x3180].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // CacheStorageJournalSize
+        buf[0x3188..0x318A].copy_from_slice(&4u16.to_le_bytes()); // CacheStorageIndexMax
         buf
     }
 
@@ -293,6 +331,11 @@ mod tests {
         assert_eq!(nacp.display_version(), "1.2.3");
         assert!(nacp.user_account_switch_lock());
         assert_eq!(nacp.startup_user_account(), 1);
+        assert_eq!(nacp.supported_language_flag(), 0x0000_0006);
+        assert_eq!(nacp.temporary_storage_size(), 0x0100_0000);
+        assert_eq!(nacp.cache_storage_size(), 0x0200_0000);
+        assert_eq!(nacp.cache_storage_journal_size(), 0x0040_0000);
+        assert_eq!(nacp.cache_storage_index_max(), 4);
 
         let title0 = nacp.title(0).expect("title 0");
         assert_eq!(title0.name, "Super Test Game");

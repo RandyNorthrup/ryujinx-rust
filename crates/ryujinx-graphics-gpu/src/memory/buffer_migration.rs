@@ -10,6 +10,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use parking_lot::RwLock;
+
 /// Delegate type for flushing a buffer range.
 ///
 /// `(address, size, sync_number)` -- flush guest memory for the given range,
@@ -23,7 +25,7 @@ pub type BufferFlushAction = Box<dyn Fn(u64, u64, u64) + Send + Sync>;
 /// Keeps source buffers alive for data flushes until migration completes.
 pub struct BufferMigration {
     /// Source spans for the migration, ordered by increasing base address.
-    pub spans: Vec<BufferMigrationSpan>,
+    pub spans: RwLock<Vec<BufferMigrationSpan>>,
     /// Sync number that must be reached for this migration to be removed.
     pub sync_number: u64,
     /// Number of active users traversing this migration's spans.
@@ -35,18 +37,27 @@ impl BufferMigration {
     #[must_use]
     pub const fn new(spans: Vec<BufferMigrationSpan>, sync_number: u64) -> Self {
         Self {
-            spans,
+            spans: RwLock::new(spans),
             sync_number,
             ref_count: AtomicI32::new(0),
         }
     }
 
-    /// Add a span to the end of the migration.
+    /// Add a span to the migration, preserving ascending base-address order.
     ///
-    /// The base address for the span is assumed to be higher than all existing
-    /// spans, keeping the array sorted.
-    pub fn add_span_to_end(&mut self, span: BufferMigrationSpan) {
-        self.spans.push(span);
+    /// Safe to call after the migration `Arc` has been registered with the GPU
+    /// context (for example when multiple source buffers merge into one target
+    /// buffer within the same sync window).
+    pub fn add_span_to_end(&self, span: BufferMigrationSpan) {
+        let mut spans = self.spans.write();
+        if spans.last().is_some_and(|last| last.address > span.address) {
+            let pos = spans
+                .binary_search_by_key(&span.address, |s| s.address)
+                .unwrap_or_else(|p| p);
+            spans.insert(pos, span);
+        } else {
+            spans.push(span);
+        }
     }
 
     /// Perform the given range action, or one from a migration that overlaps
@@ -69,7 +80,8 @@ impl BufferMigration {
             let mut prev_address = offset;
             let end_address = offset + size;
 
-            for span in &self.spans {
+            let spans = self.spans.read();
+            for span in spans.iter() {
                 if !span.overlaps(offset, size) {
                     continue;
                 }
@@ -83,6 +95,7 @@ impl BufferMigration {
 
                 prev_address = span.address + span.size;
             }
+            drop(spans);
 
             if end_address > prev_address {
                 // Gap at the end -- flush with parent action.
@@ -101,7 +114,8 @@ impl BufferMigration {
             std::hint::spin_loop();
         }
 
-        for span in &self.spans {
+        let spans = self.spans.read();
+        for span in spans.iter() {
             span.dispose();
         }
     }

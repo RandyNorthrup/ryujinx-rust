@@ -45,13 +45,22 @@ const fn min_filter_to_vk(filter: MinFilter) -> (vk::Filter, vk::SamplerMipmapMo
 /// `Convert(this AddressMode)`, including its documented approximations: legacy
 /// `Clamp` and `MirrorClamp` collapse to `CLAMP_TO_EDGE`, and `MirrorClampToBorder`
 /// to `CLAMP_TO_BORDER`).
-const fn address_mode_to_vk(mode: AddressMode) -> vk::SamplerAddressMode {
+const fn address_mode_to_vk(
+    mode: AddressMode,
+    mirror_clamp_to_edge_supported: bool,
+) -> vk::SamplerAddressMode {
     match mode {
         AddressMode::Clamp | AddressMode::MirrorClamp | AddressMode::ClampToEdge => {
             vk::SamplerAddressMode::CLAMP_TO_EDGE
         }
         AddressMode::Repeat => vk::SamplerAddressMode::REPEAT,
-        AddressMode::MirrorClampToEdge => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        AddressMode::MirrorClampToEdge => {
+            if mirror_clamp_to_edge_supported {
+                vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE
+            } else {
+                vk::SamplerAddressMode::CLAMP_TO_EDGE
+            }
+        }
         AddressMode::MirrorClampToBorder | AddressMode::ClampToBorder => {
             vk::SamplerAddressMode::CLAMP_TO_BORDER
         }
@@ -100,23 +109,31 @@ impl VulkanSampler {
             if matches!(info.min_filter, MinFilter::Nearest | MinFilter::Linear) {
                 (0.0, 0.25)
             } else {
-                (info.min_lod, info.max_lod)
+                let lo = info.min_lod;
+                let hi = info.max_lod.max(lo);
+                (lo, hi)
             };
+        let mirror_clamp = device.sampler_mirror_clamp_to_edge_supported();
+        let max_aniso = info
+            .max_anisotropy
+            .clamp(1.0, device.max_sampler_anisotropy());
+        let lod_limit = device.max_sampler_lod_bias();
+        let lod_bias = info.mip_lod_bias.clamp(-lod_limit, lod_limit);
         // `anisotropyEnable` is only valid when the device feature is enabled.
         // Exact `!= 1.0` matches the C# (`MaxAnisotropy != 1f`); compared by bits so
         // the float-equality lint does not require an approximate margin.
-        let anisotropy = info.max_anisotropy.to_bits() != 1.0f32.to_bits()
-            && device.sampler_anisotropy_supported();
+        let anisotropy =
+            max_aniso.to_bits() != 1.0f32.to_bits() && device.sampler_anisotropy_supported();
         let create_info = vk::SamplerCreateInfo::default()
             .mag_filter(mag_filter_to_vk(info.mag_filter))
             .min_filter(min)
             .mipmap_mode(mipmap)
-            .address_mode_u(address_mode_to_vk(info.address_u))
-            .address_mode_v(address_mode_to_vk(info.address_v))
-            .address_mode_w(address_mode_to_vk(info.address_p))
-            .mip_lod_bias(info.mip_lod_bias)
+            .address_mode_u(address_mode_to_vk(info.address_u, mirror_clamp))
+            .address_mode_v(address_mode_to_vk(info.address_v, mirror_clamp))
+            .address_mode_w(address_mode_to_vk(info.address_p, mirror_clamp))
+            .mip_lod_bias(lod_bias)
             .anisotropy_enable(anisotropy)
-            .max_anisotropy(info.max_anisotropy)
+            .max_anisotropy(max_aniso)
             .compare_enable(matches!(info.compare_mode, CompareMode::CompareRToTexture))
             .compare_op(compare_op_to_vk(info.compare_op))
             .min_lod(min_lod)

@@ -206,15 +206,32 @@ impl GpuAddressSpace {
         Ok(())
     }
 
-    /// Allocate space for and map a buffer in one step, returning its GPU VA.
-    /// Mirrors the auto-allocating form of `MapBufferEx`.
+    /// Allocate space for and map a buffer in one step using default 4 KiB
+    /// alignment, returning its GPU VA. Mirrors the auto-allocating form of
+    /// `MapBufferEx`.
     ///
     /// # Errors
     ///
     /// [`AddressSpaceError::OutOfSpace`] if no region fits.
     pub fn map_auto(&mut self, mapping: GpuMapping) -> Result<u64, AddressSpaceError> {
-        let alloc_size = align_up(mapping.size, GPU_PAGE_SIZE);
-        let va = self.alloc_space(alloc_size, GPU_PAGE_SIZE)?;
+        self.map_auto_aligned(mapping, GPU_PAGE_SIZE)
+    }
+
+    /// Allocate space for and map a buffer in one step with at least `align`
+    /// byte alignment (e.g., 64 KiB or 128 KiB big-page size from
+    /// `MapBufferEx`), returning its GPU VA.
+    ///
+    /// # Errors
+    ///
+    /// [`AddressSpaceError::OutOfSpace`] if no aligned region fits.
+    pub fn map_auto_aligned(
+        &mut self,
+        mapping: GpuMapping,
+        align: u64,
+    ) -> Result<u64, AddressSpaceError> {
+        let align = align.max(GPU_PAGE_SIZE);
+        let alloc_size = align_up(mapping.size, align);
+        let va = self.alloc_space(alloc_size, align)?;
         self.auto_allocs.insert(va, alloc_size);
         self.mappings.insert(va, mapping);
         Ok(va)
@@ -364,5 +381,46 @@ mod tests {
             assert_eq!(va, 0x1_0000_0000);
             space.unmap(va).unwrap();
         }
+    }
+
+    #[test]
+    fn map_auto_aligned_respects_big_page_alignment() {
+        let mut space = GpuAddressSpace::new(0x1_0000_0000, 0x100_0000);
+        // First map a single 4 KiB page, leaving free space starting at 0x1_0000_1000.
+        let small = space
+            .map_auto(GpuMapping {
+                nvmap_handle: 1,
+                buffer_offset: 0,
+                size: 0x1000,
+            })
+            .expect("small map");
+        assert_eq!(small, 0x1_0000_0000);
+
+        // Next map a 64 KiB big-page buffer (like deko3d): must align to 0x10000!
+        let big64 = space
+            .map_auto_aligned(
+                GpuMapping {
+                    nvmap_handle: 2,
+                    buffer_offset: 0,
+                    size: 0x87_0000,
+                },
+                0x10000,
+            )
+            .expect("64 KiB aligned map");
+        assert_eq!(big64 % 0x10000, 0);
+        assert!(big64 >= 0x1_0001_0000);
+
+        // Next map a 128 KiB big-page buffer: must align to 0x20000!
+        let big128 = space
+            .map_auto_aligned(
+                GpuMapping {
+                    nvmap_handle: 3,
+                    buffer_offset: 0,
+                    size: 0x20_0000,
+                },
+                0x20000,
+            )
+            .expect("128 KiB aligned map");
+        assert_eq!(big128 % 0x20000, 0);
     }
 }

@@ -698,6 +698,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         // Decode stages in reverse order, chaining next stage.
         let mut translator_contexts: Vec<Option<TranslatorContext>> =
             (0..=SHADER_STAGES).map(|_| None).collect();
+        let mut error_slots = Vec::new();
 
         for stage_index in (0..SHADER_STAGES).rev() {
             let shader_slot = stage_index + 1;
@@ -712,9 +713,14 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                     stage_index as i32,
                     has_cached_gs,
                 );
+                let error_slot = gpu_accessor.error_slot();
+                error_slots.push(Arc::clone(&error_slot));
 
                 let options = create_translation_options(api, DEFAULT_FLAGS);
                 let mut current = translator::create_context(0, Box::new(gpu_accessor), options);
+                if let Some(err) = error_slot.lock().take() {
+                    return Err(Box::new(err));
+                }
 
                 if let Some(Some(next)) = translator_contexts
                     .get(stage_index + 2)
@@ -736,12 +742,17 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                             0,
                             has_cached_gs,
                         );
+                        let error_slot_a = gpu_accessor_a.error_slot();
+                        error_slots.push(Arc::clone(&error_slot_a));
                         let options_a = create_translation_options(
                             api,
                             DEFAULT_FLAGS | TranslationFlags::VERTEX_A,
                         );
                         let ctx_a =
                             translator::create_context(0, Box::new(gpu_accessor_a), options_a);
+                        if let Some(err) = error_slot_a.lock().take() {
+                            return Err(Box::new(err));
+                        }
                         translator_contexts[0] = Some(ctx_a);
                     }
                 }
@@ -826,6 +837,12 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             }
         }
 
+        for slot in &error_slots {
+            if let Some(err) = slot.lock().take() {
+                return Err(Box::new(err));
+            }
+        }
+
         Ok(ProgramCompilation {
             translated_stages,
             shaders,
@@ -865,12 +882,19 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             0,
             false,
         );
+        let error_slot = gpu_accessor.error_slot();
 
         let options =
             create_translation_options(capabilities.api, DEFAULT_FLAGS | TranslationFlags::COMPUTE);
         let mut translator_context = translator::create_context(0, Box::new(gpu_accessor), options);
+        if let Some(err) = error_slot.lock().take() {
+            return Err(Box::new(err));
+        }
         let program = translator_context.translate(false);
         drop(translator_context);
+        if let Some(err) = error_slot.lock().take() {
+            return Err(Box::new(err));
+        }
 
         let shaders = vec![Some(CachedShaderStage::new(
             Some(program.info.clone()),

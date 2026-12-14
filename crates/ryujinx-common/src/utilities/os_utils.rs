@@ -50,6 +50,7 @@ pub fn set_environment_variable_no_caching(key: &str, value: &str) -> crate::Res
 /// Mark the current process as core-dumpable (Linux only).
 ///
 /// Uses `prctl(PR_SET_DUMPABLE, ...)`. On non-Linux platforms this is a no-op.
+#[allow(clippy::missing_const_for_fn)]
 pub fn set_core_dumpable(dumpable: bool) {
     #[cfg(target_os = "linux")]
     {
@@ -69,6 +70,7 @@ pub fn set_core_dumpable(dumpable: bool) {
 ///
 /// Returns `false` on non-Linux platforms.
 #[must_use]
+#[allow(clippy::missing_const_for_fn)]
 pub fn is_core_dumpable() -> bool {
     #[cfg(target_os = "linux")]
     {

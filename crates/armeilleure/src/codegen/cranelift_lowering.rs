@@ -215,6 +215,11 @@ struct CodeGenState {
     ctx_ptr: Option<Value>,
     /// Dedicated Cranelift entry block holding the function parameters.
     param_block: Option<cranelift_codegen::ir::Block>,
+    /// Reusable 16-byte stack slots for sequential `V128` helper/soft-fallback
+    /// calls (`[0]` = `sret`/out, `[1..]` = `V128` arguments). Reusing these
+    /// prevents SIMD-heavy Tier-1 functions from allocating multi-KiB dead
+    /// stack frames (which blow past Windows' 4 KiB guard page).
+    v128_call_slots: Vec<cranelift_codegen::ir::StackSlot>,
 }
 
 impl CodeGenState {
@@ -228,6 +233,7 @@ impl CodeGenState {
             written_promoted_indices: Vec::with_capacity(32),
             ctx_ptr: None,
             param_block: None,
+            v128_call_slots: Vec::with_capacity(4),
         }
     }
 
@@ -243,6 +249,25 @@ impl CodeGenState {
         self.written_promoted_indices.clear();
         self.ctx_ptr = None;
         self.param_block = None;
+        self.v128_call_slots.clear();
+    }
+
+    /// Returns a reusable 16-byte aligned stack slot at `index` for the
+    /// current function's `V128` helper / Win64 `sret`+by-ptr call arguments.
+    fn get_v128_call_slot(
+        &mut self,
+        index: usize,
+        builder: &mut FunctionBuilder,
+    ) -> cranelift_codegen::ir::StackSlot {
+        while self.v128_call_slots.len() <= index {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                16,
+                4,
+            ));
+            self.v128_call_slots.push(slot);
+        }
+        self.v128_call_slots[index]
     }
 
     fn set_block(&mut self, idx: u32, block: cranelift_codegen::ir::Block) {
@@ -1972,16 +1997,34 @@ fn lower_x86_shuffle(
     true
 }
 
+/// Emit an ASLR-independent host helper function pointer (`host_fn_base + delta`)
+/// when `ctx_ptr` is available, falling back to an immediate constant in unit tests
+/// that compile standalone functions without a `NativeContext`.
+fn emit_host_fn_addr(builder: &mut FunctionBuilder, state: &CodeGenState, fn_addr: u64) -> Value {
+    if let Some(ctx_ptr) = state.ctx_ptr {
+        let anchor = crate::instructions::native_interface::host_fn_anchor();
+        let delta = i64::from_ne_bytes(fn_addr.wrapping_sub(anchor).to_ne_bytes());
+        let off = i32::try_from(NativeContext::host_fn_base_offset()).unwrap_or(0);
+        let base = builder
+            .ins()
+            .load(types::I64, MemFlags::trusted(), ctx_ptr, off);
+        builder.ins().iadd_imm(base, delta)
+    } else {
+        #[allow(clippy::cast_possible_wrap)]
+        builder.ins().iconst(types::I64, fn_addr as i64)
+    }
+}
+
 /// Emit an ABI-safe indirect call to a `V128` helper function taking stack-slot
 /// byte pointers (`out: *mut u8, inputs..., [imm: u32]`).
 fn call_v128_helper(
     builder: &mut FunctionBuilder,
+    state: &mut CodeGenState,
     fn_addr: usize,
     inputs: &[Value],
     imm: Option<u64>,
 ) -> Value {
-    let out_slot =
-        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+    let out_slot = state.get_v128_call_slot(0, builder);
     let out_ptr = builder.ins().stack_addr(types::I64, out_slot, 0);
 
     let mut sig = builder.func.signature.clone();
@@ -1992,9 +2035,8 @@ fn call_v128_helper(
     let mut args = Vec::with_capacity(1 + inputs.len() + usize::from(imm.is_some()));
     args.push(out_ptr);
 
-    for &v in inputs {
-        let slot =
-            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+    for (arg_idx, &v) in inputs.iter().enumerate() {
+        let slot = state.get_v128_call_slot(1 + arg_idx, builder);
         builder.ins().stack_store(v, slot, 0);
         let ptr = builder.ins().stack_addr(types::I64, slot, 0);
         sig.params.push(AbiParam::new(types::I64));
@@ -2008,8 +2050,7 @@ fn call_v128_helper(
     }
 
     let sig_ref = builder.import_signature(sig);
-    #[allow(clippy::cast_possible_wrap)]
-    let callee = builder.ins().iconst(types::I64, fn_addr as i64);
+    let callee = emit_host_fn_addr(builder, state, fn_addr as u64);
     builder.ins().call_indirect(sig_ref, callee, &args);
     builder.ins().stack_load(types::I8X16, out_slot, 0)
 }
@@ -2030,6 +2071,7 @@ fn lower_helper_intrinsic(
             let k = resolve_operand(cfg, builder, state, op.get_source(1));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_aesenc as *const () as usize,
                 &[s, k],
                 None,
@@ -2040,6 +2082,7 @@ fn lower_helper_intrinsic(
             let k = resolve_operand(cfg, builder, state, op.get_source(1));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_aesenclast as *const () as usize,
                 &[s, k],
                 None,
@@ -2050,6 +2093,7 @@ fn lower_helper_intrinsic(
             let k = resolve_operand(cfg, builder, state, op.get_source(1));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_aesdec as *const () as usize,
                 &[s, k],
                 None,
@@ -2060,6 +2104,7 @@ fn lower_helper_intrinsic(
             let k = resolve_operand(cfg, builder, state, op.get_source(1));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_aesdeclast as *const () as usize,
                 &[s, k],
                 None,
@@ -2069,6 +2114,7 @@ fn lower_helper_intrinsic(
             let s = resolve_operand(cfg, builder, state, op.get_source(0));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_aesimc as *const () as usize,
                 &[s],
                 None,
@@ -2079,6 +2125,7 @@ fn lower_helper_intrinsic(
             let s = resolve_operand(cfg, builder, state, op.get_source(1));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_sha256_msg1 as *const () as usize,
                 &[d, s],
                 None,
@@ -2089,6 +2136,7 @@ fn lower_helper_intrinsic(
             let s = resolve_operand(cfg, builder, state, op.get_source(1));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_sha256_msg2 as *const () as usize,
                 &[d, s],
                 None,
@@ -2100,6 +2148,7 @@ fn lower_helper_intrinsic(
             let wk = resolve_operand(cfg, builder, state, op.get_source(2));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_sha256_rnds2 as *const () as usize,
                 &[s1, s2, wk],
                 None,
@@ -2111,6 +2160,7 @@ fn lower_helper_intrinsic(
             let imm = intrinsic_imm(cfg, op.get_source(2));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_pclmulqdq as *const () as usize,
                 &[a, b],
                 Some(imm),
@@ -2120,6 +2170,7 @@ fn lower_helper_intrinsic(
             let a = resolve_operand(cfg, builder, state, op.get_source(0));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_vcvtph2ps as *const () as usize,
                 &[a],
                 None,
@@ -2130,6 +2181,7 @@ fn lower_helper_intrinsic(
             let imm = intrinsic_imm(cfg, op.get_source(1));
             call_v128_helper(
                 builder,
+                state,
                 intrinsic_helpers::x86_vcvtps2ph as *const () as usize,
                 &[a],
                 Some(imm),
@@ -2173,8 +2225,7 @@ fn lower_helper_intrinsic(
             sig.params.push(AbiParam::new(ty));
             sig.returns.push(AbiParam::new(ty));
             let sig_ref = builder.import_signature(sig);
-            #[allow(clippy::cast_possible_wrap)]
-            let callee = builder.ins().iconst(types::I64, fn_addr as i64);
+            let callee = emit_host_fn_addr(builder, state, fn_addr as u64);
             let call = builder.ins().call_indirect(sig_ref, callee, &[crc, val]);
             builder.inst_results(call)[0]
         }
@@ -2951,27 +3002,57 @@ fn lower_call(
     sig.params.clear();
     sig.returns.clear();
 
+    // Determine return type first (needed before arguments on Win64 where a
+    // 16-byte `#[repr(C)]` `V128` return value injects a hidden `sret` pointer
+    // as the very first parameter in RCX).
+    let ret_is_v128 = !dest_id.is_none() && cfg.operand(dest_id).ty == OperandType::V128;
+
     // Resolve all argument values (skip source[0] which is the address).
     //
     // The callees are Rust `extern "C"` soft-fallback functions, and a `V128`
-    // there is a `#[repr(C)]` pair of `u64`s -- an INTEGER-class 16-byte struct
-    // that the System V C ABI passes in a *pair of general registers* (and
-    // returns in `rax:rdx`), not in an XMM register. Cranelift's `I8X16` uses the
-    // vector (XMM) ABI, which would mismatch (the callee would read garbage). So
-    // a `V128` argument is split into two `I64` params (low half `e0`, high half
-    // `e1`) and a `V128` return into a two-`I64` multi-value return -- which
-    // cranelift places in exactly the registers the C struct uses -- then
-    // reassembled into the IR's `I8X16` representation.
-    let mut arg_values = Vec::with_capacity(op.sources.len());
+    // there is a `#[repr(C)]` pair of `u64`s (16 bytes):
+    // - On System V x86_64 (Linux/macOS), an INTEGER-class 16-byte struct is
+    //   passed in a pair of general registers and returned in `rax:rdx`.
+    // - On Windows x86_64 (MSVC `win64` ABI), any struct larger than 8 bytes is
+    //   passed by pointer to a caller-allocated 16-byte stack copy and returned
+    //   via a hidden `sret` pointer passed as the first parameter (`RCX`, also
+    //   returned in `RAX`).
+    let mut arg_values = Vec::with_capacity(op.sources.len() + 1);
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let win64_ret_slot = if ret_is_v128 {
+        let slot = state.get_v128_call_slot(0, builder);
+        let sret_ptr = builder.ins().stack_addr(types::I64, slot, 0);
+        arg_values.push(sret_ptr);
+        sig.params.push(AbiParam::new(types::I64));
+        Some(slot)
+    } else {
+        None
+    };
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let mut win64_v128_arg_idx: usize = 0;
+
     for i in 1..op.sources.len() {
         let src = op.get_source(i);
         let val = resolve_operand(cfg, builder, state, src);
         if cfg.operand(src).ty == OperandType::V128 {
-            let halves = vec_bitcast(builder, types::I64X2, val);
-            arg_values.push(builder.ins().extractlane(halves, 0));
-            arg_values.push(builder.ins().extractlane(halves, 1));
-            sig.params.push(AbiParam::new(types::I64));
-            sig.params.push(AbiParam::new(types::I64));
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                let slot = state.get_v128_call_slot(1 + win64_v128_arg_idx, builder);
+                win64_v128_arg_idx += 1;
+                builder.ins().stack_store(val, slot, 0);
+                let ptr = builder.ins().stack_addr(types::I64, slot, 0);
+                arg_values.push(ptr);
+                sig.params.push(AbiParam::new(types::I64));
+            }
+            #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+            {
+                let halves = vec_bitcast(builder, types::I64X2, val);
+                arg_values.push(builder.ins().extractlane(halves, 0));
+                arg_values.push(builder.ins().extractlane(halves, 1));
+                sig.params.push(AbiParam::new(types::I64));
+                sig.params.push(AbiParam::new(types::I64));
+            }
         } else {
             arg_values.push(val);
             sig.params
@@ -2979,13 +3060,18 @@ fn lower_call(
         }
     }
 
-    // Determine return type (a `V128` return uses two `I64`s, per the ABI note).
-    let ret_is_v128 = !dest_id.is_none() && cfg.operand(dest_id).ty == OperandType::V128;
     if !dest_id.is_none() {
         let dest_ty = cfg.operand(dest_id).ty;
         if ret_is_v128 {
-            sig.returns.push(AbiParam::new(types::I64));
-            sig.returns.push(AbiParam::new(types::I64));
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                sig.returns.push(AbiParam::new(types::I64));
+            }
+            #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+            {
+                sig.returns.push(AbiParam::new(types::I64));
+                sig.returns.push(AbiParam::new(types::I64));
+            }
         } else if dest_ty != OperandType::None {
             sig.returns.push(AbiParam::new(to_cl_type(dest_ty)));
         }
@@ -3000,17 +3086,7 @@ fn lower_call(
     let addr_src = op.get_source(0);
     let addr_op = cfg.operand(addr_src);
     let addr_val = if addr_op.kind == OperandKind::Constant {
-        if let Some(ctx_ptr) = state.ctx_ptr {
-            let anchor = crate::instructions::native_interface::host_fn_anchor();
-            let delta = i64::from_ne_bytes(addr_op.value.wrapping_sub(anchor).to_ne_bytes());
-            let off = i32::try_from(NativeContext::host_fn_base_offset()).unwrap_or(0);
-            let base = builder
-                .ins()
-                .load(types::I64, MemFlags::trusted(), ctx_ptr, off);
-            builder.ins().iadd_imm(base, delta)
-        } else {
-            resolve_operand(cfg, builder, state, addr_src)
-        }
+        emit_host_fn_addr(builder, state, addr_op.value)
     } else {
         resolve_operand(cfg, builder, state, addr_src)
     };
@@ -3027,6 +3103,13 @@ fn lower_call(
 
     // Extract return value.
     if !dest_id.is_none() {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Some(slot) = win64_ret_slot {
+            let ret_val = builder.ins().stack_load(types::I8X16, slot, 0);
+            define_dest(cfg, builder, state, dest_id, ret_val);
+            _ = cctx;
+            return Ok(());
+        }
         let results = builder.inst_results(call_inst).to_vec();
         if ret_is_v128 && results.len() == 2 {
             let (e0, e1) = (results[0], results[1]);

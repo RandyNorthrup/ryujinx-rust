@@ -48,19 +48,31 @@ const fn map_err(err: AudioSessionResult) -> u32 {
     }
 }
 
-/// Writes a device name (NUL-padded to `DEVICE_NAME_SIZE`) into the guest
-/// receive buffer, if one is present.
-fn write_device_name(memory: &dyn AudioMemoryManager, ctx: &ServiceContext, name: &str) {
-    if let Some(desc) = ctx.request.recv_buffers.first() {
-        let len = usize::try_from(desc.size)
-            .unwrap_or(0)
-            .min(DEVICE_NAME_SIZE);
-        let mut buffer = vec![0u8; len];
-        let bytes = name.as_bytes();
-        let n = bytes.len().min(len);
-        buffer[..n].copy_from_slice(&bytes[..n]);
-        memory.write(desc.address, &buffer);
+/// Encodes a device name (NUL-padded to `len` bytes) and writes it into the
+/// first non-zero receive buffer in `memory` when invoked directly without the
+/// IPC bridge.
+fn encode_device_name(
+    memory: &dyn AudioMemoryManager,
+    ctx: &ServiceContext,
+    name: &str,
+) -> Vec<u8> {
+    let Some((addr, size)) = ctx.request.out_buffer(0) else {
+        return Vec::new();
+    };
+    let len = usize::try_from(size).unwrap_or(0).min(DEVICE_NAME_SIZE);
+    let mut buffer = vec![0u8; len];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(len);
+    buffer[..n].copy_from_slice(&bytes[..n]);
+    if ctx
+        .request
+        .recv_buffers
+        .first()
+        .is_some_and(|b| b.address != 0 && b.address == addr)
+    {
+        memory.write(addr, &buffer);
     }
+    buffer
 }
 
 /// `IAudioIn` -- a single opened capture session (a sub-object).
@@ -77,18 +89,30 @@ pub struct AudioIn {
 }
 
 impl AudioIn {
-    /// Command 3/7/8/10: queue a capture buffer (read its `AudioUserBuffer`).
+    /// Command 3/7/8/10: queue a capture buffer (read its `AudioUserBuffer`
+    /// from MapAlias `A` or AutoSelect `X` pointer).
     fn append_buffer(&mut self, ctx: &ServiceContext) -> ServiceReply {
         if ctx.input.len() < 8 {
             return ServiceReply::err(INVALID_REQUEST);
         }
         let tag = u64::from_le_bytes(ctx.input[0..8].try_into().expect("8 bytes"));
-        let Some(desc) = ctx.request.send_buffers.first() else {
-            return ServiceReply::err(INVALID_REQUEST);
-        };
-
         let mut user_buffer = [0u8; AUDIO_USER_BUFFER_SIZE];
-        self.memory.read(desc.address, &mut user_buffer);
+        if let Some(data) = ctx
+            .request
+            .send_data
+            .first()
+            .filter(|d| d.len() >= AUDIO_USER_BUFFER_SIZE)
+        {
+            user_buffer.copy_from_slice(&data[..AUDIO_USER_BUFFER_SIZE]);
+        } else if let Some((addr, size)) = ctx.request.in_buffer(0) {
+            if addr == 0 || size < AUDIO_USER_BUFFER_SIZE as u64 {
+                return ServiceReply::err(INVALID_REQUEST);
+            }
+            self.memory.read(addr, &mut user_buffer);
+        } else {
+            return ServiceReply::err(INVALID_REQUEST);
+        }
+
         let data_pointer = u64::from_le_bytes(
             user_buffer[USER_BUFFER_DATA_OFFSET..USER_BUFFER_DATA_OFFSET + 8]
                 .try_into()
@@ -110,18 +134,22 @@ impl AudioIn {
     }
 
     /// Command 5/9: pop released capture buffers, filling each with silence (no
-    /// real microphone), and write their tags to the guest receive buffer.
+    /// real microphone), and write their tags to the guest output buffer
+    /// (MapAlias `B` or AutoSelect `C` recv-list).
     fn get_released_buffers(&mut self, ctx: &ServiceContext) -> ServiceReply {
         // With no receive buffer the C# `GetReleasedBuffers` writes into an empty
         // span and reports a zero count (Success), so mirror that.
-        let Some(desc) = ctx.request.recv_buffers.first() else {
+        let Some((addr, size)) = ctx.request.out_buffer(0) else {
             return ServiceReply::ok(0u32.to_le_bytes().to_vec());
         };
-        self.system.update();
-        let max = usize::try_from(desc.size / 8).unwrap_or(0);
-        let tags = self.system.released_buffer_tags(max);
+        let max = usize::try_from(size / 8).unwrap_or(0);
+        let tags = self.system.update_and_released_buffer_tags(max);
 
-        let mut bytes = Vec::with_capacity(tags.len() * 8);
+        let mut bytes = if tags.is_empty() && max > 0 {
+            vec![0u8; 8]
+        } else {
+            Vec::with_capacity(tags.len() * 8)
+        };
         for tag in &tags {
             bytes.extend_from_slice(&tag.to_le_bytes());
             if let Some((data_pointer, data_size)) = self.pending.remove(tag) {
@@ -131,10 +159,20 @@ impl AudioIn {
                 }
             }
         }
-        self.memory.write(desc.address, &bytes);
+        if ctx
+            .request
+            .recv_buffers
+            .first()
+            .is_some_and(|b| b.address != 0 && b.address == addr)
+        {
+            self.memory.write(addr, &bytes);
+        }
 
         let count = u32::try_from(tags.len()).unwrap_or(0);
-        ServiceReply::ok(count.to_le_bytes().to_vec())
+        ServiceReply {
+            recv_data: bytes,
+            ..ServiceReply::ok(count.to_le_bytes().to_vec())
+        }
     }
 }
 
@@ -215,12 +253,15 @@ impl AudioInManager {
 
     /// Command 0/2/4: write the available input device names; report the count.
     fn list_audio_ins(&self, ctx: &ServiceContext) -> ServiceReply {
-        write_device_name(
+        let recv_data = encode_device_name(
             self.memory.as_ref(),
             ctx,
             AudioInputSystem::default_device_name(),
         );
-        ServiceReply::ok(1u32.to_le_bytes().to_vec())
+        ServiceReply {
+            recv_data,
+            ..ServiceReply::ok(1u32.to_le_bytes().to_vec())
+        }
     }
 
     /// Command 1/3/5: open a capture session and return its configuration plus
@@ -251,7 +292,7 @@ impl AudioInManager {
             Err(err) => return ServiceReply::err(map_err(err)),
         };
 
-        write_device_name(self.memory.as_ref(), ctx, system.device_name());
+        let recv_data = encode_device_name(self.memory.as_ref(), ctx, system.device_name());
 
         self.pending.push(Box::new(AudioIn {
             system,
@@ -269,7 +310,10 @@ impl AudioInManager {
         output.push(config.sample_format as u8);
         output.extend_from_slice(&[0u8; 3]);
         output.extend_from_slice(&(config.state as u32).to_le_bytes());
-        ServiceReply::ok(output)
+        ServiceReply {
+            recv_data,
+            ..ServiceReply::ok(output)
+        }
     }
 }
 

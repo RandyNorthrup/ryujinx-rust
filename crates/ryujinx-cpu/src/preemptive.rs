@@ -63,8 +63,11 @@ pub fn run_guest_threads(
     let time_manager = {
         let kernel = kernel.clone();
         let registry = registry.clone();
-        Arc::new(KTimeManager::new(move |tid| {
-            let timed_out = kernel.lock().expect("kernel").condvar_timeout(tid);
+        Arc::new(KTimeManager::new_with_generation(move |tid, generation| {
+            let timed_out = kernel
+                .lock()
+                .expect("kernel")
+                .condvar_timeout_for_generation(tid, generation);
             if timed_out {
                 if let Some(handle) = registry.lock().expect("registry").get(&tid) {
                     handle.unpark();
@@ -216,12 +219,13 @@ fn condvar_wait_and_park(
     {
         let mut k = kernel.lock().expect("kernel");
         k.condvar_wait(mutex, cond_var, tag, tid, timeout);
+        if timeout > 0 {
+            let wait_gen = k.current_wait_generation(tid);
+            let ns = u64::try_from(timeout).unwrap_or(u64::MAX);
+            time_manager.schedule_future_invocation_gen(tid, wait_gen, Duration::from_nanos(ns));
+        }
     }
     if timeout != 0 {
-        if timeout > 0 {
-            let ns = u64::try_from(timeout).unwrap_or(u64::MAX);
-            time_manager.schedule_future_invocation(tid, Duration::from_nanos(ns));
-        }
         park_until_runnable(kernel, tid);
         if timeout > 0 {
             time_manager.unschedule_future_invocation(tid);

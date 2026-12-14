@@ -34,6 +34,7 @@ const PAGE: usize = PAGE_SIZE as usize;
 /// Translates a kernel permission to an `mmap`/`mprotect` protection mask. Guest
 /// execute permission is not propagated to the host: the JIT translates guest
 /// code rather than executing these pages directly.
+#[cfg(unix)]
 const fn prot_of(permission: KMemoryPermission) -> libc::c_int {
     let mut prot = 0;
     if permission.contains(KMemoryPermission::READ) {
@@ -45,20 +46,77 @@ const fn prot_of(permission: KMemoryPermission) -> libc::c_int {
     if prot == 0 { libc::PROT_NONE } else { prot }
 }
 
+/// Translates a kernel permission to a Win32 `PAGE_*` protection constant.
+/// Guest execute permission is not propagated to the host: the JIT translates
+/// guest code rather than executing these pages directly.
+#[cfg(windows)]
+const fn win_prot_of(permission: KMemoryPermission) -> u32 {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+    if permission.contains(KMemoryPermission::WRITE) {
+        PAGE_READWRITE
+    } else if permission.contains(KMemoryPermission::READ) {
+        PAGE_READONLY
+    } else {
+        PAGE_NOACCESS
+    }
+}
+
+/// Translates a [`ryujinx_memory::MemoryPermission`] to a Win32 `PAGE_*`
+/// protection constant (never grants execute).
+#[cfg(windows)]
+const fn win_prot_of_mem_perm(permission: ryujinx_memory::MemoryPermission) -> u32 {
+    use ryujinx_memory::MemoryPermission;
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+    if permission.contains(MemoryPermission::WRITE) {
+        PAGE_READWRITE
+    } else if permission.contains(MemoryPermission::READ) {
+        PAGE_READONLY
+    } else {
+        PAGE_NOACCESS
+    }
+}
+
+/// Win32 `MEM_COALESCE_PLACEHOLDERS` flag for `VirtualFree`.
+#[cfg(windows)]
+const WIN_MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+
+/// One contiguous sub-region of a Windows placeholder reservation.
+///
+/// The map of `start -> WinSegment` partitions `[0, reservation.size)`:
+/// - `backing_pa: None` represents a `MEM_RESERVE_PLACEHOLDER` range (adjacent
+///   unmapped placeholders are always coalesced both in the map and in the OS).
+/// - `backing_pa: Some(pa)` represents a live `MapViewOfFile3` view at section
+///   offset `pa` with protection `prot`.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct WinSegment {
+    end: u64,
+    backing_pa: Option<u64>,
+    prot: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Host reservation + shared backing store
 // ---------------------------------------------------------------------------
 
-/// A host-virtual reservation backed by a shared `memfd`. The reservation spans
-/// the guest virtual range `[0, size)`; the backing object holds guest physical
-/// memory addressed by physical offset.
+/// A host-virtual reservation backed by a shared backing object (`memfd` on
+/// Unix, `SEC_RESERVE` pagefile-backed section on Windows). The reservation
+/// spans the guest virtual range `[0, size)`; the backing object holds guest
+/// physical memory addressed by physical offset.
 struct HostReservation {
     /// Host base of the reservation; guest VA `va` lives at `base + va`.
     base: *mut u8,
     /// Reservation size in bytes (covers the guest VA range used).
     size: usize,
     /// Shared backing object (anonymous `memfd`); physical address = file offset.
+    #[cfg(unix)]
     backing_fd: libc::c_int,
+    /// Shared backing section (`CreateFileMappingW` with `SEC_RESERVE`).
+    #[cfg(windows)]
+    backing_handle: windows_sys::Win32::Foundation::HANDLE,
+    /// Placeholder / view partition table covering `[0, size)`.
+    #[cfg(windows)]
+    win_segments: Mutex<BTreeMap<u64, WinSegment>>,
     /// Backing object size in bytes.
     backing_size: usize,
     /// Live `va_page -> pa` mappings (the authority for `is_mapped` and physical
@@ -72,6 +130,7 @@ struct HostReservation {
 unsafe impl Send for HostReservation {}
 unsafe impl Sync for HostReservation {}
 
+#[cfg(unix)]
 impl HostReservation {
     /// Reserves `size` bytes of host VA (`PROT_NONE` reserved hole) backed by a
     /// `backing_size`-byte shared `memfd`.
@@ -112,21 +171,6 @@ impl HostReservation {
             backing_size,
             mappings: Mutex::new(BTreeMap::new()),
         }
-    }
-
-    /// JIT `NativeContext` memory base: guest VA `va` is reached at `base + va`.
-    fn native_memory_base(&self) -> u64 {
-        self.base as u64
-    }
-
-    const fn contains(&self, va: u64) -> bool {
-        (va as usize) < self.size
-    }
-
-    /// Host pointer for guest address `va` (caller ensures it is mapped).
-    const fn host_ptr(&self, va: u64) -> *mut u8 {
-        // SAFETY: `va` is within the reservation.
-        unsafe { self.base.add(va as usize) }
     }
 
     /// Maps the physical pages of `page_list` at virtual address `va`, with the
@@ -226,6 +270,476 @@ impl HostReservation {
             libc::mprotect(self.base.add(start).cast(), end - start, prot);
         }
     }
+}
+
+#[cfg(windows)]
+impl HostReservation {
+    /// Reserves `size` bytes of host VA as a Win32 placeholder region
+    /// (`VirtualAlloc2` + `MEM_RESERVE_PLACEHOLDER`) backed by a sparse
+    /// `SEC_RESERVE` pagefile-backed section (`CreateFileMappingW`).
+    fn new(size: usize, backing_size: usize) -> Self {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+            PAGE_READWRITE, SEC_RESERVE, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        assert!(size % PAGE == 0 && size > 0, "size must be page-aligned");
+        assert!(backing_size % PAGE == 0 && backing_size > 0);
+
+        // SAFETY: reserves a placeholder-compatible VA range with zero commit.
+        let ptr = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(
+            !ptr.is_null(),
+            "VirtualAlloc2 placeholder reservation failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let backing_u64 = backing_size as u64;
+        // SAFETY: anonymous sparse pagefile-backed section (SEC_RESERVE); pages
+        // are committed lazily when mapped into guest views.
+        let backing_handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (backing_u64 >> 32) as u32,
+                backing_u64 as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            !backing_handle.is_null(),
+            "CreateFileMappingW(SEC_RESERVE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let mut segs = BTreeMap::new();
+        segs.insert(
+            0,
+            WinSegment {
+                end: size as u64,
+                backing_pa: None,
+                prot: PAGE_NOACCESS,
+            },
+        );
+
+        Self {
+            base: ptr.cast::<u8>(),
+            size,
+            backing_handle,
+            win_segments: Mutex::new(segs),
+            backing_size,
+            mappings: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Maps `[start, end)` into an already-unmapped placeholder segment at
+    /// physical section offset `pa` with protection `prot`.
+    fn map_into_placeholder_locked(
+        &self,
+        segs: &mut BTreeMap<u64, WinSegment>,
+        start: u64,
+        end: u64,
+        pa: u64,
+        prot: u32,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let (&ph_start, &ph_seg) = segs
+            .range(..=start)
+            .next_back()
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_MEM_RANGE)?;
+        debug_assert!(ph_seg.backing_pa.is_none() && ph_seg.end >= end);
+        let ph_end = ph_seg.end;
+        segs.remove(&ph_start);
+
+        let len = (end - start) as usize;
+        // Split the covering placeholder so `[start, end)` becomes an exact
+        // standalone placeholder ready for `MEM_REPLACE_PLACEHOLDER`.
+        if ph_start < start || ph_end > end {
+            // SAFETY: `[start, end)` lies strictly inside placeholder `[ph_start, ph_end)`.
+            let ok = unsafe {
+                VirtualFree(
+                    self.base.add(start as usize).cast(),
+                    len,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+            if ok == 0 {
+                // Restore map invariant on failure.
+                segs.insert(ph_start, ph_seg);
+                return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
+            }
+            if ph_start < start {
+                segs.insert(
+                    ph_start,
+                    WinSegment {
+                        end: start,
+                        backing_pa: None,
+                        prot: PAGE_NOACCESS,
+                    },
+                );
+            }
+            if ph_end > end {
+                segs.insert(
+                    end,
+                    WinSegment {
+                        end: ph_end,
+                        backing_pa: None,
+                        prot: PAGE_NOACCESS,
+                    },
+                );
+            }
+        }
+
+        // SAFETY: replaces the exact placeholder `[start, end)` with a shared
+        // view of `backing_handle` at offset `pa`.
+        let mapped = unsafe {
+            MapViewOfFile3(
+                self.backing_handle,
+                GetCurrentProcess(),
+                self.base.add(start as usize).cast(),
+                pa,
+                len,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if mapped.Value.is_null() {
+            segs.insert(
+                start,
+                WinSegment {
+                    end,
+                    backing_pa: None,
+                    prot: PAGE_NOACCESS,
+                },
+            );
+            self.coalesce_around_locked(segs, start, end);
+            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
+        }
+
+        // Commit the mapped pages in the `SEC_RESERVE` section, then apply the
+        // requested protection if narrower than RW.
+        // SAFETY: `[base + start, base + end)` is a live RW view of the section.
+        let committed = unsafe {
+            VirtualAlloc(
+                self.base.add(start as usize).cast(),
+                len,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if committed.is_null() {
+            use windows_sys::Win32::System::Memory::UnmapViewOfFile2;
+            unsafe {
+                UnmapViewOfFile2(GetCurrentProcess(), mapped, MEM_PRESERVE_PLACEHOLDER);
+            }
+            segs.insert(
+                start,
+                WinSegment {
+                    end,
+                    backing_pa: None,
+                    prot: PAGE_NOACCESS,
+                },
+            );
+            self.coalesce_around_locked(segs, start, end);
+            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
+        }
+
+        if prot != PAGE_READWRITE {
+            let mut old: u32 = 0;
+            // SAFETY: `[base + start, base + end)` is a single committed view.
+            unsafe {
+                VirtualProtect(
+                    self.base.add(start as usize).cast(),
+                    len,
+                    prot,
+                    &raw mut old,
+                );
+            }
+        }
+
+        segs.insert(
+            start,
+            WinSegment {
+                end,
+                backing_pa: Some(pa),
+                prot,
+            },
+        );
+        Ok(())
+    }
+
+    /// Coalesces all contiguous unmapped (`backing_pa == None`) placeholders
+    /// intersecting or immediately bordering `[span_start, span_end)`.
+    fn coalesce_around_locked(
+        &self,
+        segs: &mut BTreeMap<u64, WinSegment>,
+        span_start: u64,
+        span_end: u64,
+    ) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_NOACCESS, VirtualFree};
+
+        let mut coal_start = span_start;
+        let mut coal_end = span_end;
+
+        // Extend left through an adjacent unmapped placeholder, if any.
+        if let Some((&prev_s, &prev_seg)) = segs.range(..span_start).next_back() {
+            if prev_seg.backing_pa.is_none() && prev_seg.end == coal_start {
+                coal_start = prev_s;
+            }
+        }
+        // Extend right through an adjacent unmapped placeholder, if any.
+        if let Some((&next_s, &next_seg)) = segs.range(span_end..).next() {
+            if next_seg.backing_pa.is_none() && next_s == coal_end {
+                coal_end = next_seg.end;
+            }
+        }
+
+        let to_merge: Vec<u64> = segs
+            .range(coal_start..coal_end)
+            .filter_map(|(&s, seg)| seg.backing_pa.is_none().then_some(s))
+            .collect();
+        if to_merge.len() <= 1 {
+            return;
+        }
+        for s in to_merge {
+            segs.remove(&s);
+        }
+        // SAFETY: `[coal_start, coal_end)` consists solely of adjacent
+        // placeholders within the reservation.
+        unsafe {
+            VirtualFree(
+                self.base.add(coal_start as usize).cast(),
+                (coal_end - coal_start) as usize,
+                MEM_RELEASE | WIN_MEM_COALESCE_PLACEHOLDERS,
+            );
+        }
+        segs.insert(
+            coal_start,
+            WinSegment {
+                end: coal_end,
+                backing_pa: None,
+                prot: PAGE_NOACCESS,
+            },
+        );
+    }
+
+    /// Unmaps all views overlapping `[req_start, req_end)`, preserving any
+    /// surviving prefix/suffix of partially overlapped views.
+    fn unmap_range_locked(
+        &self,
+        segs: &mut BTreeMap<u64, WinSegment>,
+        req_start: u64,
+        req_end: u64,
+    ) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_NOACCESS, UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let first_key = segs
+            .range(..=req_start)
+            .next_back()
+            .map_or(req_start, |(&k, _)| k);
+        let overlapping: Vec<(u64, WinSegment)> = segs
+            .range(first_key..req_end)
+            .filter(|&(_, seg)| seg.end > req_start)
+            .map(|(&s, &seg)| (s, seg))
+            .collect();
+
+        let mut survivors: Vec<(u64, u64, u64, u32)> = Vec::new();
+        let mut min_touched = req_start;
+        let mut max_touched = req_end;
+        let mut unmapped_any = false;
+
+        for (s, seg) in overlapping {
+            let Some(pa) = seg.backing_pa else {
+                continue;
+            };
+            unmapped_any = true;
+            min_touched = min_touched.min(s);
+            max_touched = max_touched.max(seg.end);
+            segs.remove(&s);
+
+            // SAFETY: `base + s` is the exact base of a mapped view;
+            // `MEM_PRESERVE_PLACEHOLDER` converts it back into a placeholder.
+            unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.base.add(s as usize).cast(),
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                );
+            }
+            segs.insert(
+                s,
+                WinSegment {
+                    end: seg.end,
+                    backing_pa: None,
+                    prot: PAGE_NOACCESS,
+                },
+            );
+
+            if s < req_start {
+                survivors.push((s, req_start, pa, seg.prot));
+            }
+            if seg.end > req_end {
+                survivors.push((req_end, seg.end, pa + (req_end - s), seg.prot));
+            }
+        }
+
+        if unmapped_any {
+            self.coalesce_around_locked(segs, min_touched, max_touched);
+            for (s, e, pa, prot) in survivors {
+                let _ = self.map_into_placeholder_locked(segs, s, e, pa, prot);
+            }
+        }
+    }
+
+    /// Maps the physical pages of `page_list` at virtual address `va`, with the
+    /// given protection.
+    fn map(
+        &self,
+        va: u64,
+        page_list: &KPageList,
+        permission: KMemoryPermission,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        let prot = win_prot_of(permission);
+        let mut current_va = va;
+        let mut to_insert: Vec<(u64, u64)> = Vec::new();
+        {
+            let mut segs = self.win_segments.lock().expect("win_segments poisoned");
+            for node in page_list.nodes() {
+                let node_len = node.pages_count * PAGE_SIZE;
+                let node_end = current_va + node_len;
+                self.unmap_range_locked(&mut segs, current_va, node_end);
+                self.map_into_placeholder_locked(
+                    &mut segs,
+                    current_va,
+                    node_end,
+                    node.address,
+                    prot,
+                )?;
+                for i in 0..node.pages_count {
+                    to_insert.push((current_va + i * PAGE_SIZE, node.address + i * PAGE_SIZE));
+                }
+                current_va = node_end;
+            }
+        }
+        self.mappings
+            .lock()
+            .expect("mappings poisoned")
+            .extend(to_insert);
+        Ok(())
+    }
+
+    /// Unmaps `pages_count` pages at `va`, restoring placeholder holes and
+    /// returning the physical page runs that backed the range.
+    fn unmap(&self, va: u64, pages_count: u64) -> KPageList {
+        let mut freed = KPageList::new();
+        {
+            let mut mappings = self.mappings.lock().expect("mappings poisoned");
+            for i in 0..pages_count {
+                if let Some(pa) = mappings.remove(&(va + i * PAGE_SIZE)) {
+                    freed.add_range(pa, 1);
+                }
+            }
+        }
+        let end = va + pages_count * PAGE_SIZE;
+        let mut segs = self.win_segments.lock().expect("win_segments poisoned");
+        self.unmap_range_locked(&mut segs, va, end);
+        freed
+    }
+
+    /// Changes the protection of `pages_count` pages at `va`.
+    fn reprotect(&self, va: u64, pages_count: u64, permission: KMemoryPermission) {
+        self.reprotect_span(va, pages_count as usize * PAGE, win_prot_of(permission));
+    }
+
+    /// Changes the Win32 protection of all mapped views intersecting the
+    /// page-aligned span covering `[va, va + len)`.
+    fn reprotect_span(&self, va: u64, len: usize, prot: u32) {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+
+        if len == 0 {
+            return;
+        }
+        let req_start = va & !(PAGE_SIZE - 1);
+        let req_end = va
+            .saturating_add(len as u64)
+            .saturating_add(PAGE_SIZE - 1)
+            .min(self.size as u64)
+            & !(PAGE_SIZE - 1);
+        if req_start >= req_end {
+            return;
+        }
+
+        let mut segs = self.win_segments.lock().expect("win_segments poisoned");
+        let first_key = segs
+            .range(..=req_start)
+            .next_back()
+            .map_or(req_start, |(&k, _)| k);
+        for (&s, seg) in segs.range_mut(first_key..req_end) {
+            if seg.backing_pa.is_none() || seg.end <= req_start {
+                continue;
+            }
+            let sub_s = s.max(req_start);
+            let sub_e = seg.end.min(req_end);
+            if sub_s < sub_e {
+                let mut old: u32 = 0;
+                // SAFETY: `[sub_s, sub_e)` lies inside a single live view.
+                unsafe {
+                    VirtualProtect(
+                        self.base.add(sub_s as usize).cast(),
+                        (sub_e - sub_s) as usize,
+                        prot,
+                        &raw mut old,
+                    );
+                }
+                if sub_s == s && sub_e == seg.end {
+                    seg.prot = prot;
+                }
+            }
+        }
+    }
+}
+
+impl HostReservation {
+    /// JIT `NativeContext` memory base: guest VA `va` is reached at `base + va`.
+    fn native_memory_base(&self) -> u64 {
+        self.base as u64
+    }
+
+    const fn contains(&self, va: u64) -> bool {
+        (va as usize) < self.size
+    }
+
+    /// Host pointer for guest address `va` (caller ensures it is mapped).
+    const fn host_ptr(&self, va: u64) -> *mut u8 {
+        // SAFETY: `va` is within the reservation.
+        unsafe { self.base.add(va as usize) }
+    }
 
     /// Recovers the physical page runs backing `[va, va + pages_count * page)`.
     fn get_physical_regions(&self, va: u64, pages_count: u64) -> KPageList {
@@ -249,66 +763,124 @@ impl HostReservation {
 }
 
 impl HostReservation {
-    /// Copies `buf.len()` bytes at guest `va` into `buf`, page by page; unmapped
-    /// pages read as zeros. The mapping lock is held across the copy (the guard
-    /// temporary lives to the end of the statement), so a concurrent `unmap`
-    /// (which removes the entries under the same lock before restoring the
-    /// `PROT_NONE` hole) cannot pull a page out from under it.
-    fn read_bytes(&self, va: u64, buf: &mut [u8]) {
-        self.read_bytes_locked(&self.mappings.lock().expect("mappings poisoned"), va, buf);
-    }
-
-    /// The copy loop of [`Self::read_bytes`], running under the mapping lock.
-    fn read_bytes_locked(&self, mappings: &BTreeMap<u64, u64>, va: u64, buf: &mut [u8]) {
+    /// Snapshots mapped spans covering `[va, va + len)` under `self.mappings`,
+    /// releasing the lock before returning so subsequent memory copies never
+    /// hold `self.mappings` across a `MemoryTracking` page-fault handler
+    /// (which re-enters `is_mapped` via `MemoryTracking::virtual_memory_event`
+    /// and would otherwise self-deadlock or AB-BA deadlock).
+    ///
+    /// Returns `Ok(())` when every page in the range is mapped (zero-allocation
+    /// fast path) or `Err(runs)` with contiguous `(byte_offset, byte_len)`
+    /// mapped sub-ranges.
+    fn snapshot_mapped_runs(&self, va: u64, len: usize) -> Result<(), Vec<(usize, usize)>> {
+        if len == 0 {
+            return Ok(());
+        }
+        let mappings = self.mappings.lock().expect("mappings poisoned");
+        let mut all_mapped = true;
         let mut off = 0usize;
-        while off < buf.len() {
+        while off < len {
             let cur = va.wrapping_add(off as u64);
             let page_off = (cur % PAGE_SIZE) as usize;
-            let chunk = (PAGE - page_off).min(buf.len() - off);
-            if self.contains(cur) && mappings.contains_key(&(cur - cur % PAGE_SIZE)) {
-                // SAFETY: the page is mapped within the reservation (checked
-                // above under the mapping lock) and `chunk` does not cross its
-                // page boundary; the destination range lies within `buf`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.host_ptr(cur),
-                        buf.as_mut_ptr().add(off),
-                        chunk,
-                    );
-                }
-            } else {
-                buf[off..off + chunk].fill(0);
+            let chunk = (PAGE - page_off).min(len - off);
+            if !(self.contains(cur) && mappings.contains_key(&(cur - cur % PAGE_SIZE))) {
+                all_mapped = false;
+                break;
             }
             off += chunk;
         }
-    }
+        if all_mapped {
+            return Ok(());
+        }
 
-    /// Writes `data` at guest `va`, page by page; unmapped pages are skipped.
-    /// The mapping lock is held across the copy (see [`Self::read_bytes`]).
-    fn write_bytes(&self, va: u64, data: &[u8]) {
-        self.write_bytes_locked(&self.mappings.lock().expect("mappings poisoned"), va, data);
-    }
-
-    /// The copy loop of [`Self::write_bytes`], running under the mapping lock.
-    fn write_bytes_locked(&self, mappings: &BTreeMap<u64, u64>, va: u64, data: &[u8]) {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut off = 0usize;
-        while off < data.len() {
+        while off < len {
             let cur = va.wrapping_add(off as u64);
             let page_off = (cur % PAGE_SIZE) as usize;
-            let chunk = (PAGE - page_off).min(data.len() - off);
+            let chunk = (PAGE - page_off).min(len - off);
             if self.contains(cur) && mappings.contains_key(&(cur - cur % PAGE_SIZE)) {
-                // SAFETY: the page is mapped within the reservation (checked
-                // above under the mapping lock) and `chunk` does not cross its
-                // page boundary; the source range lies within `data`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(off),
-                        self.host_ptr(cur),
-                        chunk,
-                    );
+                if let Some(last) = runs.last_mut() {
+                    if last.0 + last.1 == off {
+                        last.1 += chunk;
+                    } else {
+                        runs.push((off, chunk));
+                    }
+                } else {
+                    runs.push((off, chunk));
                 }
             }
             off += chunk;
+        }
+        Err(runs)
+    }
+
+    /// Copies `buf.len()` bytes at guest `va` into `buf`; unmapped pages read
+    /// as zeros. `self.mappings` is released before copying so a fault on a
+    /// read-tracked (`PROT_NONE` / `PAGE_NOACCESS`) page can safely enter
+    /// `MemoryTracking::virtual_memory_event` without deadlocking.
+    fn read_bytes(&self, va: u64, buf: &mut [u8]) {
+        match self.snapshot_mapped_runs(va, buf.len()) {
+            Ok(()) => {
+                if !buf.is_empty() {
+                    // SAFETY: every page in `[va, va + buf.len())` is mapped
+                    // within the reservation and `buf` is disjoint.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.host_ptr(va),
+                            buf.as_mut_ptr(),
+                            buf.len(),
+                        );
+                    }
+                }
+            }
+            Err(runs) => {
+                buf.fill(0);
+                for (off, run_len) in runs {
+                    let cur = va.wrapping_add(off as u64);
+                    // SAFETY: every page in `[cur, cur + run_len)` is mapped
+                    // within the reservation and `buf[off..off + run_len]` is valid.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.host_ptr(cur),
+                            buf.as_mut_ptr().add(off),
+                            run_len,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes `data` at guest `va`; unmapped pages are skipped. `self.mappings`
+    /// is released before copying so a fault on a write-protected tracked page
+    /// can safely enter `MemoryTracking::virtual_memory_event` without
+    /// deadlocking.
+    fn write_bytes(&self, va: u64, data: &[u8]) {
+        match self.snapshot_mapped_runs(va, data.len()) {
+            Ok(()) => {
+                if !data.is_empty() {
+                    // SAFETY: every page in `[va, va + data.len())` is mapped
+                    // within the reservation and `data` is disjoint.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), self.host_ptr(va), data.len());
+                    }
+                }
+            }
+            Err(runs) => {
+                for (off, run_len) in runs {
+                    let cur = va.wrapping_add(off as u64);
+                    // SAFETY: every page in `[cur, cur + run_len)` is mapped
+                    // within the reservation and `data[off..off + run_len]` is valid.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(off),
+                            self.host_ptr(cur),
+                            run_len,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -394,28 +966,77 @@ impl GuestMemoryView {
     /// `MemoryBlock.Reprotect`. `EXECUTE` is never granted -- JIT-compiled code
     /// does not live in the guest reservation.
     pub fn reprotect(&self, va: u64, size: u64, permission: ryujinx_memory::MemoryPermission) {
-        use ryujinx_memory::MemoryPermission;
-        let mut prot = 0;
-        if permission.contains(MemoryPermission::READ) {
-            prot |= libc::PROT_READ;
+        #[cfg(unix)]
+        {
+            use ryujinx_memory::MemoryPermission;
+            let mut prot = 0;
+            if permission.contains(MemoryPermission::READ) {
+                prot |= libc::PROT_READ;
+            }
+            if permission.contains(MemoryPermission::WRITE) {
+                prot |= libc::PROT_WRITE;
+            }
+            if prot == 0 {
+                prot = libc::PROT_NONE;
+            }
+            self.reservation
+                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot);
         }
-        if permission.contains(MemoryPermission::WRITE) {
-            prot |= libc::PROT_WRITE;
+        #[cfg(windows)]
+        {
+            let prot = win_prot_of_mem_perm(permission);
+            self.reservation
+                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot);
         }
-        if prot == 0 {
-            prot = libc::PROT_NONE;
-        }
-        self.reservation
-            .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot);
     }
 }
 
 impl Drop for HostReservation {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: base/size came from a successful mmap; backing_fd from memfd.
         unsafe {
             libc::munmap(self.base.cast(), self.size);
             libc::close(self.backing_fd);
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{
+                MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEMORY_MAPPED_VIEW_ADDRESS,
+                UnmapViewOfFile2, VirtualFree,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+            let segs = self.win_segments.get_mut().expect("win_segments poisoned");
+            let had_multiple = segs.len() > 1;
+            for (&s, seg) in segs.iter() {
+                if seg.backing_pa.is_some() {
+                    // SAFETY: `base + s` is a live mapped view within the reservation.
+                    unsafe {
+                        UnmapViewOfFile2(
+                            GetCurrentProcess(),
+                            MEMORY_MAPPED_VIEW_ADDRESS {
+                                Value: self.base.add(s as usize).cast(),
+                            },
+                            MEM_PRESERVE_PLACEHOLDER,
+                        );
+                    }
+                }
+            }
+            // SAFETY: coalesce any split placeholders back to a single region
+            // before releasing the reservation and closing the backing section.
+            unsafe {
+                if had_multiple {
+                    VirtualFree(
+                        self.base.cast(),
+                        self.size,
+                        MEM_RELEASE | WIN_MEM_COALESCE_PLACEHOLDERS,
+                    );
+                }
+                VirtualFree(self.base.cast(), 0, MEM_RELEASE);
+                CloseHandle(self.backing_handle);
+            }
         }
     }
 }
@@ -489,6 +1110,8 @@ fn default_layout() -> ryujinx_kernel::memory::AddressSpaceLayout {
 /// directly in place while the guest mapping retains its requested protection
 /// (e.g. `PROT_READ`) with zero `mprotect` toggling or concurrent guest races.
 pub struct HostSharedMemoryView {
+    #[cfg(windows)]
+    view_base: *mut u8,
     ptr: *mut u8,
     len: usize,
 }
@@ -511,10 +1134,28 @@ impl HostSharedMemoryView {
 
 impl Drop for HostSharedMemoryView {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: `self.ptr` and `self.len` come from a successful `libc::mmap`
         // in `HostMappedAddressSpace::map_host_rw_alias`.
         unsafe {
             libc::munmap(self.ptr.cast(), self.len);
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{
+                MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // SAFETY: `self.view_base` came from `MapViewOfFile3` in `map_host_rw_alias`.
+            unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.view_base.cast(),
+                    },
+                    0,
+                );
+            }
         }
     }
 }
@@ -552,16 +1193,24 @@ impl HostMappedAddressSpace {
     /// Panics if the reservation cannot be created.
     #[must_use]
     pub fn with_layout(layout: AddressSpaceLayout) -> Self {
-        // The reservation (and its identity-offset backing object) spans the whole
-        // guest address space, not just up to the heap region: a guest can map
-        // shared memory (`svcMapSharedMemory`) anywhere outside heap/alias --
-        // Pokémon Scarlet maps the `time:u` block above the heap, ~195 GiB in --
-        // and that VA must be both reserved and backed. The reservation is
-        // `PROT_NONE` and the backing object is sparse, so the unused span costs no
+        // The reservation spans the whole guest virtual address space, while
+        // the backing object must be at least large enough for BOTH the virtual
+        // reservation (identity-backed code/stack/shared-memory regions) AND
+        // the kernel's full 8 GiB-arrangement physical application pool
+        // (`APPLICATION_POOL_BASE + APPLICATION_POOL_SIZE` = `0x8400_0000 +
+        // 6964 MiB` = `0x2_3740_0000`). A 32-bit guest (`Addr32Bit*`) has only
+        // a 4 GiB VA reservation (`0x1_0000_0000`), so sizing the backing
+        // store to `reservation_size` truncated the physical pool at 4 GiB and
+        // caused large 32-bit heaps (e.g. Pikmin 3 Deluxe's 0x7ce0_0000 heap
+        // starting at PA 0x8400_0000 -> end 0x1_00e0_0000) to fail
+        // `MapViewOfFile3` on Windows (and risk SIGBUS on Linux). Both the
+        // reservation and backing store are sparse, so unused space costs no
         // physical memory.
+        const MIN_BACKING_SIZE: usize = 0x2_4000_0000;
         let reservation_size = usize::try_from(layout.addr_space_end)
             .expect("guest address-space size fits the host address space");
-        let reservation = Arc::new(HostReservation::new(reservation_size, reservation_size));
+        let backing_size = reservation_size.max(MIN_BACKING_SIZE);
+        let reservation = Arc::new(HostReservation::new(reservation_size, backing_size));
         let backend = HostPageTableBackend {
             reservation: Arc::clone(&reservation),
         };
@@ -636,29 +1285,79 @@ impl HostMappedAddressSpace {
         if len == 0 || len % PAGE != 0 {
             return None;
         }
-        let offset = libc::off_t::try_from(guest_va).ok()?;
         if (guest_va as usize).saturating_add(len) > self.reservation.backing_size {
             return None;
         }
-        // SAFETY: `self.reservation.backing_fd` is a valid `memfd` sized to
-        // `backing_size`; mapping `[offset, offset + len)` with `MAP_SHARED`
-        // yields an independent host RW alias sharing the exact same physical
-        // pages as the guest mapping.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                self.reservation.backing_fd,
-                offset,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            None
-        } else {
+        #[cfg(unix)]
+        {
+            let offset = libc::off_t::try_from(guest_va).ok()?;
+            // SAFETY: `self.reservation.backing_fd` is a valid `memfd` sized to
+            // `backing_size`; mapping `[offset, offset + len)` with `MAP_SHARED`
+            // yields an independent host RW alias sharing the exact same physical
+            // pages as the guest mapping.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    self.reservation.backing_fd,
+                    offset,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                None
+            } else {
+                Some(HostSharedMemoryView {
+                    ptr: ptr.cast::<u8>(),
+                    len,
+                })
+            }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MapViewOfFile3, PAGE_READWRITE, UnmapViewOfFile2, VirtualAlloc,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+            // Without `MEM_REPLACE_PLACEHOLDER`, `MapViewOfFile3` requires
+            // 64 KiB section-offset alignment. Round down and slice from `lead`.
+            const GRANULARITY: u64 = 0x1_0000;
+            let aligned_off = guest_va & !(GRANULARITY - 1);
+            let lead = usize::try_from(guest_va - aligned_off).ok()?;
+            let map_len = len.checked_add(lead)?;
+            // SAFETY: maps an independent RW view over `backing_handle`.
+            let view = unsafe {
+                MapViewOfFile3(
+                    self.reservation.backing_handle,
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    aligned_off,
+                    map_len,
+                    0,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if view.Value.is_null() {
+                return None;
+            }
+            let view_base = view.Value.cast::<u8>();
+            // SAFETY: `lead + len == map_len` lies within the mapped view.
+            let ptr = unsafe { view_base.add(lead) };
+            // Commit the alias pages in case the guest hasn't committed them yet.
+            let committed = unsafe { VirtualAlloc(ptr.cast(), len, MEM_COMMIT, PAGE_READWRITE) };
+            if committed.is_null() {
+                unsafe {
+                    UnmapViewOfFile2(GetCurrentProcess(), view, 0);
+                }
+                return None;
+            }
             Some(HostSharedMemoryView {
-                ptr: ptr.cast::<u8>(),
+                view_base,
+                ptr,
                 len,
             })
         }
@@ -1083,5 +1782,279 @@ mod tests {
             .handle_svc(svc::UNMAP_MEMORY, &mut guest, tid)
             .expect("svcUnmapMemory");
         assert!(!space.is_mapped(stack_base));
+    }
+
+    #[test]
+    fn addr32_without_alias_supports_large_pool_heap_past_4gib_pa() {
+        use ryujinx_kernel::kernel::{GuestContext as _, KernelContext, svc};
+        use ryujinx_kernel::memory::{
+            AddressSpaceConfig, AddressSpaceType, create_user_address_space,
+        };
+        use ryujinx_kernel::process::KProcessCapabilities;
+
+        // Mirrors Pikmin 3 Deluxe (32-bit, Addr32BitWithoutAlias): 4 GiB VA
+        // space whose heap grows to ~2 GiB from APPLICATION_POOL_BASE
+        // (0x8400_0000 + 0x7ce0_0000 = 0x1_00e0_0000 > 4 GiB).
+        let layout = create_user_address_space(&AddressSpaceConfig {
+            as_type: AddressSpaceType::Addr32BitWithoutAlias,
+            addr_space_start: 0,
+            addr_space_end: 0x1_0000_0000,
+            code_address: 0x20_0000,
+            code_size: 0x10_0000,
+            memory_12gib: false,
+            reserved_address_space_size: u64::MAX,
+            enable_alias_region_extra_size: false,
+            aslr_offsets: [0; 4],
+        })
+        .expect("32-bit layout");
+        let space = HostMappedAddressSpace::with_layout(layout);
+        let mut kernel = KernelContext::new(1);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xff);
+        let pid = kernel
+            .create_process_with_backend_and_layout(
+                0x0100_f4c0_0932_2000,
+                "Pikmin3Test",
+                caps,
+                space.shared_backend(),
+                layout,
+            )
+            .expect("process");
+        let tid = kernel.create_thread(pid, "main", 0, 0, 0, 44, 0);
+        kernel.start_thread(tid);
+
+        let mut guest = RegGuest { regs: [0; 32] };
+        guest.write_register(1, 0x7ce0_0000);
+        kernel
+            .handle_svc(svc::SET_HEAP_SIZE, &mut guest, tid)
+            .expect("32-bit 0x7ce0_0000 heap must map past 4 GiB PA");
+        let heap_base = guest.read_register(1);
+        assert_eq!(heap_base, layout.heap_region_start);
+        // Probe the very last page of the heap (PA >= 0x1_0000_0000).
+        let last_page = heap_base + 0x7ce0_0000 - PAGE_SIZE;
+        assert!(space.is_mapped(last_page));
+        let view = space.memory_view();
+        view.write(last_page, &0xCAFE_BABEu32.to_le_bytes());
+        assert_eq!(view.read_vec(last_page, 4), 0xCAFE_BABEu32.to_le_bytes());
+    }
+
+    #[test]
+    fn maps_at_non_64k_page_aligned_va_and_pa() {
+        let mut space = HostMappedAddressSpace::new(32);
+        let base = space.guest_base();
+        // Map a single 4 KiB page at a 4 KiB-aligned (non-64 KiB-aligned) VA
+        // and PA, then alias it to another non-64 KiB-aligned VA.
+        let va1 = base + PAGE_SIZE;
+        space
+            .map_heap(va1, 1, KMemoryPermission::READ_AND_WRITE)
+            .expect("map at +0x1000");
+        space.write_u64(va1, 0x1122_3344_5566_7788);
+        assert_eq!(space.read_u64(va1), 0x1122_3344_5566_7788);
+
+        let stack_va = space.page_table().layout().stack_region_start + 3 * PAGE_SIZE;
+        space
+            .map_memory(stack_va, va1, PAGE_SIZE)
+            .expect("alias at +0x3000");
+        assert_eq!(space.read_u64(stack_va), 0x1122_3344_5566_7788);
+        space
+            .unmap_memory(stack_va, va1, PAGE_SIZE)
+            .expect("unmap alias at +0x3000");
+        assert_eq!(space.read_u64(va1), 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn jit_v128_soft_fallback_sha1_and_tbl_abi_round_trip() {
+        use armeilleure::state::{NativeContext, V128};
+        use armeilleure::translation::Translator;
+
+        // Regression test for Win64 x86_64 `V128` ABI (`sret` + stack-slot by-pointer)
+        // vs System V register-pair ABI across SHA-1 and TBL soft-fallbacks.
+        // Guest code:
+        //   0x00: SHA1C   Q0, S1, V2.4S            (0x5E02_0020)
+        //   0x04: SHA1SU0 V3.4S, V4.4S, V5.4S      (0x5E05_3083)
+        //   0x08: SHA1SU1 V3.4S, V6.4S             (0x5E28_18C3)
+        //   0x0c: TBL     V7.16B, {V8.16B}, V9.16B (0x4E09_0107)
+        //   0x10: RET                              (0xD65F_03C0)
+        const CODE: [u32; 5] = [
+            0x5E02_0020,
+            0x5E05_3083,
+            0x5E28_18C3,
+            0x4E09_0107,
+            0xD65F_03C0,
+        ];
+
+        let space = HostMappedAddressSpace::new(4);
+        let ctx = NativeContext::new();
+        ctx.set_memory_base(space.native_memory_base());
+        ctx.set_x(30, 0);
+
+        let v0 = V128::from_u32(0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476);
+        let v1 = V128::from_u32(0xC3D2_E1F0, 0, 0, 0);
+        let v2 = V128::from_u32(0x5A82_7999, 0x1122_3344, 0x5566_7788, 0x99AA_BBCC);
+        let v3 = V128::from_u64(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210);
+        let v4 = V128::from_u64(0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+        let v5 = V128::from_u64(0xAAAA_BBBB_CCCC_DDDD, 0xEEEE_FFFF_0000_1111);
+        let v6 = V128::from_u64(0x1357_9BDF_2468_ACE0, 0x0ECA_8642_FDB9_7531);
+        // Table bytes: [0, 1, 2, ..., 15]; indices: reverse [15, 14, ..., 0]
+        let v8 = V128::from_u64(0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908);
+        let v9 = V128::from_u64(0x0809_0A0B_0C0D_0E0F, 0x0001_0203_0405_0607);
+
+        ctx.set_v(0, v0);
+        ctx.set_v(1, v1);
+        ctx.set_v(2, v2);
+        ctx.set_v(3, v3);
+        ctx.set_v(4, v4);
+        ctx.set_v(5, v5);
+        ctx.set_v(6, v6);
+        ctx.set_v(8, v8);
+        ctx.set_v(9, v9);
+
+        let translator = Translator::new();
+        let func = translator
+            .translate(0x9000_0000, true, |a: u64| {
+                usize::try_from(a.checked_sub(0x9000_0000)? / 4)
+                    .ok()
+                    .and_then(|i| CODE.get(i).copied())
+            })
+            .expect("translate");
+        // SAFETY: matching guest ABI; no guest memory accesses occur.
+        unsafe { func.execute(ctx.base_ptr()) };
+
+        // Independent ARMv8 SHA1C reference calculation.
+        let mut abcd = [
+            v0.extract_u32(0),
+            v0.extract_u32(1),
+            v0.extract_u32(2),
+            v0.extract_u32(3),
+        ];
+        let mut e = v1.extract_u32(0);
+        for lane in 0..4 {
+            let choose = ((abcd[2] ^ abcd[3]) & abcd[1]) ^ abcd[3];
+            e = e
+                .wrapping_add(abcd[0].rotate_left(5))
+                .wrapping_add(choose)
+                .wrapping_add(v2.extract_u32(lane));
+            abcd[1] = abcd[1].rotate_left(30);
+            let old_d = abcd[3];
+            abcd = [e, abcd[0], abcd[1], abcd[2]];
+            e = old_d;
+        }
+        let expected_sha1c = V128::from_u32(abcd[0], abcd[1], abcd[2], abcd[3]);
+
+        // Independent ARMv8 SHA1SU0 + SHA1SU1 reference calculation.
+        let su0 = V128::from_u64(v3.extract_u64(1), v4.extract_u64(0)) ^ (v3 ^ v5);
+        let t = su0 ^ (v6 >> 32);
+        let te = [
+            t.extract_u32(0),
+            t.extract_u32(1),
+            t.extract_u32(2),
+            t.extract_u32(3),
+        ];
+        let expected_su1 = V128::from_u32(
+            te[0].rotate_left(1),
+            te[1].rotate_left(1),
+            te[2].rotate_left(1),
+            te[3].rotate_left(1) ^ te[0].rotate_left(2),
+        );
+
+        assert_eq!(ctx.get_v(0), expected_sha1c, "SHA1C V128 ABI mismatch");
+        assert_eq!(
+            ctx.get_v(3),
+            expected_su1,
+            "SHA1SU0+SHA1SU1 V128 ABI mismatch"
+        );
+        // TBL with identity table [0..15] and index vector v9 must return v9 verbatim.
+        assert_eq!(ctx.get_v(7), v9, "TBL1 V128 ABI mismatch");
+    }
+
+    /// Regression test for 2-register FP across-vector reductions (`FMINNMV`,
+    /// `FMAXNMV`, `FMINV`, `FMAXV`) whose `OpCodeSimd` has no `Rm` field.
+    #[test]
+    fn jit_fminnmv_fmaxnmv_across_vector_does_not_panic_and_computes_extrema() {
+        use armeilleure::state::{NativeContext, V128};
+        use armeilleure::translation::Translator;
+
+        // FMINNMV S0, V1.4S (0x6EB0_C820)
+        // FMAXNMV S2, V1.4S (0x6E30_C822)
+        // FMINV   S3, V1.4S (0x6EB0_F823)
+        // FMAXV   S4, V1.4S (0x6E30_F824)
+        // RET               (0xD65F_03C0)
+        const CODE: [u32; 5] = [
+            0x6EB0_C820,
+            0x6E30_C822,
+            0x6EB0_F823,
+            0x6E30_F824,
+            0xD65F_03C0,
+        ];
+
+        let space = HostMappedAddressSpace::new(4);
+        let ctx = NativeContext::new();
+        ctx.set_memory_base(space.native_memory_base());
+        ctx.set_x(30, 0);
+        ctx.set_v(
+            1,
+            V128::from_u32(
+                3.5_f32.to_bits(),
+                (-2.25_f32).to_bits(),
+                7.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+            ),
+        );
+
+        let translator = Translator::new();
+        let func = translator
+            .translate(0x9000_0000, true, |a: u64| {
+                usize::try_from(a.checked_sub(0x9000_0000)? / 4)
+                    .ok()
+                    .and_then(|i| CODE.get(i).copied())
+            })
+            .expect("translate FMINNMV/FMAXNMV/FMINV/FMAXV");
+        // SAFETY: matching guest ABI; no guest memory accesses occur.
+        unsafe { func.execute(ctx.base_ptr()) };
+
+        assert_eq!(f32::from_bits(ctx.get_v(0).extract_u32(0)), -2.25);
+        assert_eq!(f32::from_bits(ctx.get_v(2).extract_u32(0)), 7.0);
+        assert_eq!(f32::from_bits(ctx.get_v(3).extract_u32(0)), -2.25);
+        assert_eq!(f32::from_bits(ctx.get_v(4).extract_u32(0)), 7.0);
+    }
+
+    /// Regression test for Windows x64 stack-guard probing + `V128` call-slot
+    /// reuse: hundreds of sequential `V128` helper calls (`TBL`) in a single
+    /// JIT block must reuse scratch stack slots and never skip Windows' 4 KiB
+    /// stack guard page (`0xC0000005`).
+    #[test]
+    fn jit_many_sequential_v128_helper_calls_do_not_overflow_windows_guard_page() {
+        use armeilleure::state::{NativeContext, V128};
+        use armeilleure::translation::Translator;
+
+        // 320x `TBL V7.16B, {V8.16B}, V9.16B` (0x4E09_0107) + `RET` (0xD65F_03C0).
+        // Without call-slot reuse, 320 * 3 * 16 = 15,360 bytes of dead stack
+        // slots would skip past Windows' 4 KiB stack guard page.
+        let mut code = vec![0x4E09_0107u32; 320];
+        code.push(0xD65F_03C0);
+
+        let space = HostMappedAddressSpace::new(4);
+        let ctx = NativeContext::new();
+        ctx.set_memory_base(space.native_memory_base());
+        ctx.set_x(30, 0);
+        ctx.set_v(
+            8,
+            V128::from_u64(0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908),
+        );
+        let idx = V128::from_u64(0x0F0E_0D0C_0B0A_0908, 0x0706_0504_0302_0100);
+        ctx.set_v(9, idx);
+
+        let translator = Translator::new();
+        let func = translator
+            .translate(0xA000_0000, true, |a: u64| {
+                usize::try_from(a.checked_sub(0xA000_0000)? / 4)
+                    .ok()
+                    .and_then(|i| code.get(i).copied())
+            })
+            .expect("translate 320x TBL block");
+        // SAFETY: matching guest ABI; no guest memory accesses occur.
+        unsafe { func.execute(ctx.base_ptr()) };
+
+        assert_eq!(ctx.get_v(7), idx);
     }
 }

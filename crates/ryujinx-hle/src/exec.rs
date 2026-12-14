@@ -39,6 +39,7 @@ use armeilleure::instructions::{clear_supervisor_call_handler, set_supervisor_ca
 use armeilleure::memory::MemoryManager;
 use armeilleure::state::{NativeContext, PState};
 use armeilleure::translation::{GuestFunction, TranslatedFunction, Translator};
+use parking_lot::FairMutex;
 use ryujinx_cpu::{HostMappedAddressSpace, HostSharedMemoryView, NativeGuestContext};
 use ryujinx_horizon::sf::memory::ServiceMemory;
 use ryujinx_horizon::sf::server::ServerManager;
@@ -51,8 +52,8 @@ use ryujinx_kernel::process::KProcessCapabilities;
 use ryujinx_kernel::threading::{KThread, KTimeManager, ThreadId};
 
 use crate::ipc_bridge::{
-    SVC_CONNECT_TO_NAMED_PORT, SVC_SEND_SYNC_REQUEST, cmif_in_command,
-    dispatch_connect_to_named_port, dispatch_send_sync_request,
+    DynamicCodeRanges, SVC_CONNECT_TO_NAMED_PORT, SVC_SEND_SYNC_REQUEST, cmif_in_command,
+    dispatch_connect_to_named_port, dispatch_send_sync_request_with_code_ranges,
 };
 use crate::loader::{ProgramImage, SegmentKind};
 
@@ -494,6 +495,8 @@ struct SvcEnv<'a> {
     /// Live shared-memory mappings the coordinator refreshes each tick;
     /// `svcMapSharedMemory` records here and `svcUnmapSharedMemory` removes.
     shmem: &'a Mutex<Vec<ShmemMapping>>,
+    /// Dynamically mapped NRO executable ranges (`ldr:ro` `LoadNro`).
+    dynamic_code_ranges: &'a DynamicCodeRanges,
 }
 
 /// One live (non-static) guest `svcMapSharedMemory` mapping kept updated by the
@@ -583,13 +586,14 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
             let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
             let pid = env.kernel.thread(env.tid).map_or(0, |t| t.owner_process_id);
             maybe_dump_terminate_chain(env.ctx, env.space, env.ipc_buffer);
-            let result = dispatch_send_sync_request(
+            let result = dispatch_send_sync_request_with_code_ranges(
                 env.server,
                 env.kernel,
                 pid,
                 env.space,
                 env.ipc_buffer,
                 handle,
+                Some(env.dynamic_code_ranges),
             );
             if result == 0xF601 && std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
                 dump_unrouted_request(env.ctx, env.space, handle);
@@ -607,9 +611,12 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
             let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
             let pid = env.kernel.thread(env.tid).map_or(0, |t| t.owner_process_id);
             let closed_session = env.server.close_session_handle(handle);
-            let closed_kernel = env
-                .kernel
-                .close_handle(pid, i32::from_ne_bytes(handle.to_ne_bytes()));
+            let closed_kernel = if closed_session {
+                false
+            } else {
+                env.kernel
+                    .close_handle(pid, i32::from_ne_bytes(handle.to_ne_bytes()))
+            };
             let known_hle = closed_session
                 || closed_kernel
                 || env.server.memory(handle).is_some()
@@ -1117,7 +1124,10 @@ type JitL2Cache = Arc<RwLock<HashMap<(u64, bool), Arc<TranslatedFunction>>>>;
 /// (lock order: kernel -> server -> space -> exit; `kernel` is always taken first).
 #[derive(Clone)]
 struct ThreadedShared {
-    kernel: Arc<Mutex<KernelContext>>,
+    /// Strict FIFO mutex so a high-frequency polling guest thread (e.g.
+    /// `nifm:u` `Submit`/`GetRequestState` loops on Windows) cannot barge in
+    /// ahead of sibling guest threads waiting to execute SVCs or IPC.
+    kernel: Arc<FairMutex<KernelContext>>,
     server: Arc<Mutex<ServerManager>>,
     space: Arc<Mutex<HostMappedAddressSpace>>,
     exit: Arc<Mutex<ExitState>>,
@@ -1179,6 +1189,8 @@ struct ThreadedShared {
     /// `svcMapSharedMemory`, refreshed from their service sources every
     /// coordinator tick so the guest reads current bytes.
     shmem: Arc<Mutex<Vec<ShmemMapping>>>,
+    /// Dynamically mapped NRO executable code ranges (`ldr:ro` `LoadNro`).
+    dynamic_code_ranges: DynamicCodeRanges,
 }
 
 /// Everything one guest thread's host thread needs to start running.
@@ -1246,16 +1258,16 @@ impl GuestContext for SpaceOnlyGuest<'_> {
 /// Build the `KTimeManager` worker for a threaded run, respecting the global
 /// `kernel -> space` lock order on timeout wakeup.
 fn build_time_manager(
-    kernel: &Arc<Mutex<KernelContext>>,
+    kernel: &Arc<FairMutex<KernelContext>>,
     space: &Arc<Mutex<HostMappedAddressSpace>>,
     registry: &Arc<Mutex<HashMap<ThreadId, Thread>>>,
 ) -> Arc<KTimeManager> {
     let kernel = Arc::clone(kernel);
     let space = Arc::clone(space);
     let registry = Arc::clone(registry);
-    Arc::new(KTimeManager::new(move |tid| {
+    Arc::new(KTimeManager::new_with_generation(move |tid, generation| {
         let woke = {
-            let mut kernel_guard = kernel.lock().expect("kernel");
+            let mut kernel_guard = kernel.lock();
             let mut space_guard = space.lock().expect("space");
             let watch_on = SYNC_WATCH.get().is_some_and(|v| !v.is_empty());
             let before = if watch_on {
@@ -1264,7 +1276,8 @@ fn build_time_manager(
                 None
             };
             let mut guest = SpaceOnlyGuest(&mut space_guard);
-            let woke = kernel_guard.condvar_timeout_with_memory(&mut guest, tid);
+            let woke = kernel_guard
+                .condvar_timeout_with_memory_for_generation(&mut guest, tid, generation);
             if watch_on && before.is_some() {
                 let after = kernel_guard.describe_thread_wait(tid);
                 eprintln!(
@@ -1322,7 +1335,7 @@ impl SysmoduleExecutor {
         } = self;
         let memory_base = space.native_memory_base();
         let addr_space_size = space.address_space_size();
-        let kernel = Arc::new(Mutex::new(kernel));
+        let kernel = Arc::new(FairMutex::new(kernel));
         let space = Arc::new(Mutex::new(space));
         let registry: Arc<Mutex<HashMap<ThreadId, Thread>>> = Arc::new(Mutex::new(HashMap::new()));
         let time_manager = build_time_manager(&kernel, &space, &registry);
@@ -1355,6 +1368,7 @@ impl SysmoduleExecutor {
         }
         let (tier1_tx, tier1_rx) = mpsc::sync_channel::<(u64, bool)>(16_384);
         let tier1_queued = Arc::new(Mutex::new(HashSet::with_capacity(8192)));
+        let dynamic_code_ranges: DynamicCodeRanges = Arc::new(std::sync::RwLock::new(Vec::new()));
         let shared = ThreadedShared {
             kernel,
             server: Arc::new(Mutex::new(server)),
@@ -1382,9 +1396,16 @@ impl SysmoduleExecutor {
             is_64bit,
             title_id,
             shmem: Arc::new(Mutex::new(Vec::new())),
+            dynamic_code_ranges: Arc::clone(&dynamic_code_ranges),
         };
 
-        let read = make_image_instruction_reader(memory_base, image_base, image_end, is_64bit);
+        let read = make_image_instruction_reader(
+            memory_base,
+            image_base,
+            image_end,
+            is_64bit,
+            dynamic_code_ranges,
+        );
 
         // Background Tier-1 optimizing compiler pool (compiles hot functions
         // with `opt_level = "speed"` + SSA register promotion while guest
@@ -1659,32 +1680,51 @@ fn spawn_tier1_workers(
         .collect()
 }
 
-/// Build a **lock-free** instruction-fetch closure for JIT translation over
-/// `[image_base, image_end)`. The loaded code image is permanently mapped at
-/// `memory_base + a` for the lifetime of the run, so direct unaligned reads
-/// avoid taking `Mutex<HostMappedAddressSpace>` on every 4-byte instruction word.
+/// Build a fast instruction-fetch closure for JIT translation over
+/// `[image_base, image_end)` plus any dynamically mapped NRO ranges (`ldr:ro`).
+/// The main code image is permanently mapped at `memory_base + a` (zero locks
+/// on the hot path); addresses outside it consult `dynamic_code_ranges`.
 fn make_image_instruction_reader(
     memory_base: u64,
     image_base: u64,
     image_end: u64,
     is_64bit: bool,
+    dynamic_code_ranges: DynamicCodeRanges,
 ) -> impl Fn(u64) -> Option<u32> + Clone + Send + 'static {
     move |a: u64| {
-        if a < image_base || a >= image_end {
-            return None;
+        if a >= image_base && a < image_end {
+            return if a + 4 <= image_end {
+                // SAFETY: `[image_base, image_end)` is mapped readable inside the
+                // host reservation at `memory_base` for the entire `run_threaded` call.
+                Some(unsafe { ((memory_base + a) as *const u32).read_unaligned() })
+            } else if !is_64bit && a + 2 <= image_end {
+                // SAFETY: same mapped code range (final 16-bit Thumb halfword).
+                Some(u32::from(unsafe {
+                    ((memory_base + a) as *const u16).read_unaligned()
+                }))
+            } else {
+                None
+            };
         }
-        if a + 4 <= image_end {
-            // SAFETY: `[image_base, image_end)` is mapped readable inside the
-            // host reservation at `memory_base` for the entire `run_threaded` call.
-            Some(unsafe { ((memory_base + a) as *const u32).read_unaligned() })
-        } else if !is_64bit && a + 2 <= image_end {
-            // SAFETY: same mapped code range (final 16-bit Thumb halfword).
-            Some(u32::from(unsafe {
-                ((memory_base + a) as *const u16).read_unaligned()
-            }))
-        } else {
-            None
+        // Slow path: dynamically loaded NRO executable segments (`ldr:ro`).
+        if let Ok(ranges) = dynamic_code_ranges.read() {
+            for &(start, end) in ranges.iter() {
+                if a >= start && a < end {
+                    return if a + 4 <= end {
+                        // SAFETY: `[start, end)` is mapped readable inside `memory_base`
+                        // by `RoInterface` (`map_process_code_memory`).
+                        Some(unsafe { ((memory_base + a) as *const u32).read_unaligned() })
+                    } else if !is_64bit && a + 2 <= end {
+                        Some(u32::from(unsafe {
+                            ((memory_base + a) as *const u16).read_unaligned()
+                        }))
+                    } else {
+                        None
+                    };
+                }
+            }
         }
+        None
     }
 }
 
@@ -1754,7 +1794,7 @@ fn dump_threaded_state(shared: &ThreadedShared) {
         shared.blocks.load(Ordering::Relaxed)
     );
     let lines: Vec<String> = {
-        let kernel = shared.kernel.lock().expect("kernel");
+        let kernel = shared.kernel.lock();
         let pcs = shared.pcs.lock().expect("pcs");
         let registry = shared.registry.lock().expect("registry");
         let mut tids: Vec<ThreadId> = registry.keys().copied().collect();
@@ -1808,7 +1848,7 @@ fn dump_threaded_state(shared: &ThreadedShared) {
         eprintln!("[run_threaded] main regs: {}", shown.join(" "));
     }
     let runnable_others: Vec<(ThreadId, u64)> = {
-        let kernel = shared.kernel.lock().expect("kernel");
+        let kernel = shared.kernel.lock();
         let pcs = shared.pcs.lock().expect("pcs");
         let mut others: Vec<(ThreadId, u64)> = pcs
             .iter()
@@ -3048,8 +3088,10 @@ fn service_threaded_svc(
     // observation -- the basis for deciding to park and to finalise the wait result.
     let blocked_after_svc;
     let schedule_timeout;
+    let is_terminal;
+    let new_threads: Vec<ThreadId>;
     {
-        let mut kernel = shared.kernel.lock().expect("kernel");
+        let mut kernel = shared.kernel.lock();
         let mut server = shared.server.lock().expect("server");
         let mut space = shared.space.lock().expect("space");
         let mut exit = shared.exit.lock().expect("exit");
@@ -3065,10 +3107,12 @@ fn service_threaded_svc(
                 is_64bit: shared.is_64bit,
                 exit: &mut exit,
                 shmem: &shared.shmem,
+                dynamic_code_ranges: &shared.dynamic_code_ranges,
             };
             handle_svc(svc, &mut env);
         }
         watch_singleton_handle(&space, svc, tid);
+        is_terminal = exit.is_terminal();
         blocked_after_svc = kernel
             .thread(tid)
             .is_some_and(|t| !t.is_runnable() && !t.terminated);
@@ -3077,22 +3121,38 @@ fn service_threaded_svc(
         if schedule_timeout {
             // Schedule while holding `kernel` (matching C# `KAddressArbiter`:
             // `ScheduleFutureInvocation` inside `CriticalSection`) so a concurrent
-            // wake cannot race ahead of timer registration.
+            // wake cannot race ahead of timer registration, carrying `wait_gen` so
+            // a late timer firing can never time out a subsequent wait on `tid`.
+            let wait_gen = kernel.current_wait_generation(tid);
             let ns = u64::try_from(raw_wait_timeout).unwrap_or(u64::MAX);
-            shared
-                .time_manager
-                .schedule_future_invocation(tid, Duration::from_nanos(ns));
+            shared.time_manager.schedule_future_invocation_gen(
+                tid,
+                wait_gen,
+                Duration::from_nanos(ns),
+            );
         }
         drop(exit);
         drop(space);
         drop(server);
+        new_threads = if svc == ryujinx_kernel::kernel::svc::START_THREAD {
+            collect_new_threads_locked(&kernel, shared)
+        } else {
+            Vec::new()
+        };
+        reconcile_unpark_locked(&kernel, shared, tid);
         drop(kernel);
     }
-    if shared.exit.lock().expect("exit").is_terminal() {
+    if is_terminal {
         shared.stop.store(true, Ordering::Release);
     }
-    spawn_new_threads(shared, spawn_tx);
-    reconcile_unpark(shared, tid);
+    for new_tid in new_threads {
+        let _ = spawn_tx.send(new_tid);
+    }
+    // A cooperative guest yield (`svcSleepThread(<= 0)`) must actually yield
+    // the host thread so polling loops don't spin a core and starve siblings.
+    if svc == ryujinx_kernel::kernel::svc::SLEEP_THREAD && raw_wait_timeout <= 0 {
+        thread::yield_now();
+    }
 
     let did_block = !shared.stop.load(Ordering::Acquire) && blocked_after_svc;
     if did_block {
@@ -3113,23 +3173,15 @@ fn service_threaded_svc(
         shared.time_manager.unschedule_future_invocation(tid);
     }
     if is_condvar_wait {
-        let result = shared
-            .kernel
-            .lock()
-            .expect("kernel")
-            .take_condvar_result(tid);
+        let result = shared.kernel.lock().take_condvar_result(tid);
         ctx.set_x(0, u64::from(result));
         zero_a32_tail_regs(ctx, shared.is_64bit, 1);
     } else if is_arbiter_wait && did_block {
-        let result = shared
-            .kernel
-            .lock()
-            .expect("kernel")
-            .take_arbiter_result(tid);
+        let result = shared.kernel.lock().take_arbiter_result(tid);
         ctx.set_x(0, u64::from(result));
         zero_a32_tail_regs(ctx, shared.is_64bit, 1);
     } else if is_sync_wait && did_block {
-        let (result, index) = shared.kernel.lock().expect("kernel").take_sync_result(tid);
+        let (result, index) = shared.kernel.lock().take_sync_result(tid);
         ctx.set_x(0, u64::from(result));
         ctx.set_x(1, index);
         zero_a32_tail_regs(ctx, shared.is_64bit, 2);
@@ -3142,7 +3194,6 @@ fn service_threaded_svc(
             && shared
                 .kernel
                 .lock()
-                .expect("kernel")
                 .thread(tid)
                 .is_none_or(|t| t.terminated))
     {
@@ -3160,7 +3211,7 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
     let pause = (ctx.get_x(1) & 0xFFFF_FFFF) != 0;
 
     let outcome = {
-        let mut kernel = shared.kernel.lock().expect("kernel");
+        let mut kernel = shared.kernel.lock();
         let pid = kernel
             .thread(tid)
             .map_or(shared.pid, |t| t.owner_process_id);
@@ -3212,7 +3263,7 @@ fn handle_get_thread_context3_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
     let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
 
     let outcome = {
-        let kernel = shared.kernel.lock().expect("kernel");
+        let kernel = shared.kernel.lock();
         let pid = kernel
             .thread(tid)
             .map_or(shared.pid, |t| t.owner_process_id);
@@ -3810,32 +3861,23 @@ fn trace_guest_break_chain(ctx: &NativeContext, space: &HostMappedAddressSpace) 
     }
 }
 
-/// Send any newly-runnable, not-yet-spawned guest thread to the coordinator so it
-/// spawns a host thread for it.
-fn spawn_new_threads(shared: &ThreadedShared, spawn_tx: &mpsc::Sender<ThreadId>) {
-    let new: Vec<ThreadId> = {
-        let kernel = shared.kernel.lock().expect("kernel");
-        let tids = kernel
-            .process(shared.pid)
-            .map(|p| p.thread_ids.clone())
-            .unwrap_or_default();
-        let mut spawned = shared.spawned.lock().expect("spawned");
-        let new = tids
-            .into_iter()
-            .filter(|t| {
-                kernel
-                    .thread(*t)
-                    .is_some_and(ryujinx_kernel::threading::KThread::is_runnable)
-                    && spawned.insert(*t)
-            })
-            .collect();
-        drop(spawned);
-        drop(kernel);
-        new
-    };
-    for t in new {
-        let _ = spawn_tx.send(t);
-    }
+/// Collect any newly-runnable, not-yet-spawned guest threads under an already-held
+/// `kernel` lock so the caller can forward them to the coordinator without a second
+/// lock acquisition.
+fn collect_new_threads_locked(kernel: &KernelContext, shared: &ThreadedShared) -> Vec<ThreadId> {
+    let tids = kernel
+        .process(shared.pid)
+        .map(|p| p.thread_ids.clone())
+        .unwrap_or_default();
+    let mut spawned = shared.spawned.lock().expect("spawned");
+    tids.into_iter()
+        .filter(|t| {
+            kernel
+                .thread(*t)
+                .is_some_and(ryujinx_kernel::threading::KThread::is_runnable)
+                && spawned.insert(*t)
+        })
+        .collect()
 }
 
 /// One coordinator tick's host-side service work (the analogue of the C#
@@ -3846,7 +3888,7 @@ fn spawn_new_threads(shared: &ThreadedShared, spawn_tx: &mpsc::Sender<ThreadId>)
 /// toggling and zero static font re-copying.
 fn tick_services(shared: &ThreadedShared) {
     // Lock order: kernel -> server.
-    let mut kernel = shared.kernel.lock().expect("kernel");
+    let mut kernel = shared.kernel.lock();
     shared.server.lock().expect("server").tick();
     // Deliver host-side service-event signals (vsync, style-set updates) to
     // parked `svcWaitSynchronization` threads, then unpark newly runnable
@@ -3873,9 +3915,9 @@ fn tick_services(shared: &ThreadedShared) {
 }
 
 /// Unpark the host threads of any guest thread (other than `tid`) the kernel marks
-/// runnable -- reconciling park state after a wake (unlock / signal / event).
-fn reconcile_unpark(shared: &ThreadedShared, tid: ThreadId) {
-    let kernel = shared.kernel.lock().expect("kernel");
+/// runnable under an already-held `kernel` lock -- reconciling park state after a
+/// wake (unlock / signal / event).
+fn reconcile_unpark_locked(kernel: &KernelContext, shared: &ThreadedShared, tid: ThreadId) {
     let registry = shared.registry.lock().expect("registry");
     for (&other, handle) in registry.iter() {
         if other != tid
@@ -3899,7 +3941,6 @@ fn park_until_runnable_or_stop(shared: &ThreadedShared, tid: ThreadId) {
         if shared
             .kernel
             .lock()
-            .expect("kernel")
             .thread(tid)
             .is_none_or(|t| t.is_runnable() || t.terminated)
         {
@@ -3920,7 +3961,7 @@ fn build_worker_start(
     tls_region_end: u64,
 ) -> Option<ThreadStart> {
     let (entry, arg, stack, tag, tls) = {
-        let mut kernel = shared.kernel.lock().expect("kernel");
+        let mut kernel = shared.kernel.lock();
         let (entry, arg, stack) = {
             let kt = kernel.thread(tid)?;
             (kt.entrypoint, kt.argument, kt.stack_top)

@@ -477,6 +477,23 @@ impl BufferRegistry {
             if let Some((src_buf, dst_buf, copy_size)) = pair {
                 if copy_size > 0 {
                     let dev = device.device();
+                    let overlaps = src_buf == dst_buf
+                        && src_offset < dst_offset.saturating_add(copy_size)
+                        && dst_offset < src_offset.saturating_add(copy_size);
+                    // Vulkan forbids overlapping `vkCmdCopyBuffer` regions within
+                    // the same buffer; bounce through a deferred staging buffer.
+                    let bounce = if overlaps {
+                        device
+                            .create_host_buffer(
+                                copy_size,
+                                vk::BufferUsageFlags::TRANSFER_SRC
+                                    | vk::BufferUsageFlags::TRANSFER_DST,
+                                MemoryLocation::GpuOnly,
+                            )
+                            .ok()
+                    } else {
+                        None
+                    };
                     let region = vk::BufferCopy::default()
                         .src_offset(src_offset as u64)
                         .dst_offset(dst_offset as u64)
@@ -526,7 +543,37 @@ impl BufferRegistry {
                                 &pre,
                                 &[],
                             );
-                            dev.cmd_copy_buffer(cmd, src_buf, dst_buf, &[region]);
+                            if let Some((stg, _)) = bounce.as_ref() {
+                                let to_stg = vk::BufferCopy::default()
+                                    .src_offset(src_offset as u64)
+                                    .dst_offset(0)
+                                    .size(copy_size as u64);
+                                let from_stg = vk::BufferCopy::default()
+                                    .src_offset(0)
+                                    .dst_offset(dst_offset as u64)
+                                    .size(copy_size as u64);
+                                let mid = vk::BufferMemoryBarrier::default()
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .buffer(*stg)
+                                    .offset(0)
+                                    .size(copy_size as u64);
+                                dev.cmd_copy_buffer(cmd, src_buf, *stg, &[to_stg]);
+                                dev.cmd_pipeline_barrier(
+                                    cmd,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::DependencyFlags::empty(),
+                                    &[],
+                                    &[mid],
+                                    &[],
+                                );
+                                dev.cmd_copy_buffer(cmd, *stg, dst_buf, &[from_stg]);
+                            } else {
+                                dev.cmd_copy_buffer(cmd, src_buf, dst_buf, &[region]);
+                            }
                             dev.cmd_pipeline_barrier(
                                 cmd,
                                 vk::PipelineStageFlags::TRANSFER,
@@ -535,6 +582,13 @@ impl BufferRegistry {
                                 &[],
                                 &[post],
                                 &[],
+                            );
+                        }
+                        if let Some((stg, alloc)) = bounce {
+                            rec.defer_drop(
+                                &device,
+                                DeferredResource::Buffer(stg, Some(alloc)),
+                                copy_size as u64,
                             );
                         }
                         let _ = rec.note_command(&device);
@@ -666,6 +720,7 @@ mod tests {
 
         // copy_buffer: copy those 16 bytes into a second buffer at an offset.
         let b = registry.create(&device, 256).expect("create b");
+        registry.fill(b, 0, 256, 0);
         registry.copy(a, b, 0, 32, 16);
         assert_eq!(
             registry.get_data(b, 32, 16),

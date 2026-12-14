@@ -13,11 +13,12 @@
 //! controllers (see [`crate::services::am_controllers`]) and, on the application
 //! proxy, [`ApplicationFunctions`] (`GetApplicationFunctions`).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::applets::AppletContext;
+use crate::applets::{AppletContext, AppletId};
 use crate::services::UNKNOWN_COMMAND;
 use crate::services::am::{
     ApplicationFunctions, CommonStateGetter, SharedApplet, make_launch_params,
@@ -27,15 +28,68 @@ use crate::services::am_controllers::{
     IAudioController, IDebugFunctions, IDisplayController, ISelfController, IWindowController,
     applet_capture_buffer,
 };
+use crate::services::am_storage::IStorage;
 use crate::services::display::{DisplayManager, SharedDisplay};
 use crate::sf::event::ServiceEvent;
 use crate::sf::memory::ServiceMemory;
-use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
 /// Default desired language reported to applications: a packed
 /// `nn::settings::LanguageCode` for `en-US` (the host language settings feed this
 /// once they are wired through).
 const DEFAULT_LANGUAGE_CODE: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
+
+/// `TitleLanguage` bit index (`0..=17`) to packed `nn::settings::LanguageCode`.
+///
+/// Mirrors C# `Ryujinx.Horizon.Sdk.Ns.Types.TitleLanguage` mapped through
+/// `SystemStateMgr.LanguageCodes`. Bit 0 is `AmericanEnglish` (`en-US`), bit 1
+/// is `BritishEnglish` (`en-GB`), bit 2 is `Japanese` (`ja`), etc.
+const TITLE_LANGUAGE_CODES: [u64; 18] = [
+    u64::from_le_bytes(*b"en-US\0\0\0"),    // 0: AmericanEnglish
+    u64::from_le_bytes(*b"en-GB\0\0\0"),    // 1: BritishEnglish
+    u64::from_le_bytes(*b"ja\0\0\0\0\0\0"), // 2: Japanese
+    u64::from_le_bytes(*b"fr\0\0\0\0\0\0"), // 3: French
+    u64::from_le_bytes(*b"de\0\0\0\0\0\0"), // 4: German
+    u64::from_le_bytes(*b"es-419\0\0"),     // 5: LatinAmericanSpanish
+    u64::from_le_bytes(*b"es\0\0\0\0\0\0"), // 6: Spanish
+    u64::from_le_bytes(*b"it\0\0\0\0\0\0"), // 7: Italian
+    u64::from_le_bytes(*b"nl\0\0\0\0\0\0"), // 8: Dutch
+    u64::from_le_bytes(*b"fr-CA\0\0\0"),    // 9: CanadianFrench
+    u64::from_le_bytes(*b"pt\0\0\0\0\0\0"), // 10: Portuguese
+    u64::from_le_bytes(*b"ru\0\0\0\0\0\0"), // 11: Russian
+    u64::from_le_bytes(*b"ko\0\0\0\0\0\0"), // 12: Korean
+    u64::from_le_bytes(*b"zh-Hant\0"),      // 13: TraditionalChinese
+    u64::from_le_bytes(*b"zh-Hans\0"),      // 14: SimplifiedChinese
+    u64::from_le_bytes(*b"pt-BR\0\0\0"),    // 15: BrazilianPortuguese
+    u64::from_le_bytes(*b"pl\0\0\0\0\0\0"), // 16: Polish
+    u64::from_le_bytes(*b"th\0\0\0\0\0\0"), // 17: Thai
+];
+
+/// Bit index of the default system title language (`AmericanEnglish`).
+const DEFAULT_TITLE_LANGUAGE_BIT: u32 = 0;
+
+/// Resolve the packed `nn::settings::LanguageCode` returned by
+/// `IApplicationFunctions::GetDesiredLanguage` given an application's NACP
+/// `SupportedLanguageFlag` bitmask.
+///
+/// Mirrors Ryubing `ApplicationFunctions.GetDesiredLanguage`: if the system
+/// language (`en-US`, bit 0) is supported (or no NACP flag is present), return
+/// `en-US`; otherwise fall back to the first supported `TitleLanguage` bit
+/// (e.g. `en-GB` for titles that ship British English rather than US English).
+#[must_use]
+pub const fn resolve_desired_language(supported_language_flag: u32) -> u64 {
+    if supported_language_flag == 0
+        || (supported_language_flag & (1u32 << DEFAULT_TITLE_LANGUAGE_BIT)) != 0
+    {
+        return DEFAULT_LANGUAGE_CODE;
+    }
+    let first_supported = supported_language_flag.trailing_zeros() as usize;
+    if first_supported < TITLE_LANGUAGE_CODES.len() {
+        TITLE_LANGUAGE_CODES[first_supported]
+    } else {
+        DEFAULT_LANGUAGE_CODE
+    }
+}
 
 /// Default applet resource user id for the single headless applet (Horizon's id
 /// allocator hands out the first id as `1`); a real multi-process boot assigns
@@ -55,6 +109,10 @@ pub struct AppletProxyState {
     desired_language: u64,
     /// The loaded title's NACP `DisplayVersion` reported by `GetDisplayVersion`.
     display_version: String,
+    /// Loaded title's NACP `CacheStorageIndexMax`, reported by `GetCacheStorageMax`.
+    cache_storage_index_max: i32,
+    /// Loaded title's NACP `CacheStorageDataAndJournalSizeMax`, reported by `GetCacheStorageMax`.
+    cache_storage_data_and_journal_size_max: i64,
     applet_resource_user_id: u64,
     displays: SharedDisplay,
     /// The system-wide applet screenshot capture buffer, shared by every
@@ -80,6 +138,8 @@ impl AppletProxyState {
             launch_parameter: None,
             desired_language: DEFAULT_LANGUAGE_CODE,
             display_version: String::new(),
+            cache_storage_index_max: 0,
+            cache_storage_data_and_journal_size_max: 0,
             applet_resource_user_id: DEFAULT_APPLET_RESOURCE_USER_ID,
             // A standalone proxy gets its own compositor; a real boot shares one
             // with `vi` via `with_displays`.
@@ -134,6 +194,19 @@ impl AppletProxyState {
         self
     }
 
+    /// Set the NACP cache-storage limits reported by [`ApplicationFunctions`]'s
+    /// `GetCacheStorageMax` (cmd 29).
+    #[must_use]
+    pub const fn with_cache_storage_max(
+        mut self,
+        index_max: i32,
+        data_and_journal_size_max: i64,
+    ) -> Self {
+        self.cache_storage_index_max = index_max;
+        self.cache_storage_data_and_journal_size_max = data_and_journal_size_max;
+        self
+    }
+
     /// Set the applet resource user id reported by [`IWindowController`].
     #[must_use]
     pub const fn with_applet_resource_user_id(mut self, applet_resource_user_id: u64) -> Self {
@@ -157,13 +230,19 @@ impl AppletProxyState {
             .launch_parameter
             .clone()
             .or_else(|| self.context.selected_user.map(make_launch_params));
-        Box::new(ApplicationFunctions::new(
-            launch_parameter,
-            self.desired_language,
-            self.display_version.clone(),
-            Arc::clone(&self.save_data),
-            Arc::clone(&self.program_id),
-        ))
+        Box::new(
+            ApplicationFunctions::new(
+                launch_parameter,
+                self.desired_language,
+                self.display_version.clone(),
+                Arc::clone(&self.save_data),
+                Arc::clone(&self.program_id),
+            )
+            .with_cache_storage_max(
+                self.cache_storage_index_max,
+                self.cache_storage_data_and_journal_size_max,
+            ),
+        )
     }
 
     fn window_controller(&self) -> Box<dyn IpcService> {
@@ -518,15 +597,131 @@ impl IpcService for ILibraryAppletProxy {
             3 => vend(&mut self.pending, audio_controller()),
             4 => vend(&mut self.pending, self.state.display_controller()),
             11 => vend(&mut self.pending, self.state.library_applet_creator()),
+            // OpenLibraryAppletSelfAccessor (20): vends `ILibraryAppletSelfAccessor`
+            // (Ryubing #79 & #96: `PopInData`, `PushOutData`, `ExitProcessAndReturn`,
+            // `GetLibraryAppletInfo`, `GetCallerAppletIdentityInfo`).
+            20 => {
+                let program_id = *self.state.program_id.lock();
+                vend(
+                    &mut self.pending,
+                    Box::new(ILibraryAppletSelfAccessor::new(program_id)),
+                )
+            }
             // GetAppletCommonFunctions (21): the same interface the system-applet
             // proxy vends at command 23.
             21 => vend(&mut self.pending, Box::new(IAppletCommonFunctions::new())),
             1000 => vend(&mut self.pending, debug_functions()),
-            // GetProcessWindingController (10) and OpenLibraryAppletSelfAccessor
-            // (20) vend a library-applet *process's* own introspection interfaces.
-            // This HLE runs library applets in-process (`ILibraryAppletAccessor`),
-            // so no guest opens `ILibraryAppletProxy` as a standalone library-applet
-            // process and these are unreachable -- see FAITHFULNESS_AUDIT §7.
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `ILibraryAppletSelfAccessor` -- a library applet's self-accessor interface
+/// vended by [`ILibraryAppletProxy`] command 20.
+///
+/// Mirrors C# `LibraryAppletSelfAccessor` (including Ryubing Canary `#79`
+/// `PushOutData` and `#96` `ExitProcessAndReturn`).
+pub struct ILibraryAppletSelfAccessor {
+    applet_id: u32,
+    library_applet_mode: u32,
+    input_data: VecDeque<Vec<u8>>,
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl ILibraryAppletSelfAccessor {
+    /// `MiiEdit` system library applet program ID.
+    const MII_EDIT_PROGRAM_ID: u64 = 0x0100_0000_0000_1009;
+    /// `QLaunch` (Home Menu) system applet title ID.
+    const QLAUNCH_TITLE_ID: u64 = 0x0100_0000_0000_1000;
+    /// `AmResult::NotAvailable` (module 128, desc 2).
+    const RC_NOT_AVAILABLE: u32 = crate::services::result(128, 2);
+    /// `AmResult::NullObject` (module 128, desc 518).
+    const RC_NULL_OBJECT: u32 = crate::services::result(128, 518);
+
+    /// Creates a self-accessor for `program_id`.
+    ///
+    /// When `program_id` is `MiiEdit` (`0x0100000000001009`), seeds the standard
+    /// 0x100-byte `MiiEdit` startup input block just like upstream C#.
+    #[must_use]
+    pub fn new(program_id: u64) -> Self {
+        let mut input_data = VecDeque::new();
+        let (applet_id, library_applet_mode) = if program_id == Self::MII_EDIT_PROGRAM_ID {
+            let mut mii_edit_input = vec![0u8; 0x100];
+            mii_edit_input[0] = 0x03;
+            input_data.push_back(mii_edit_input);
+            (AppletId::MiiEdit as u32, 0u32) // LibraryAppletMode::AllForeground = 0
+        } else {
+            (0u32, 0u32)
+        };
+        Self {
+            applet_id,
+            library_applet_mode,
+            input_data,
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for ILibraryAppletSelfAccessor {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        self.dispatch_with_memory(ctx, &[], None)
+    }
+
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        in_objects: &[&dyn IpcService],
+        _memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        match ctx.command_id {
+            // PopInData(0) -> object<IStorage>
+            0 => {
+                let Some(data) = self.input_data.pop_front() else {
+                    return ServiceReply::err(Self::RC_NOT_AVAILABLE);
+                };
+                if data.is_empty() {
+                    return ServiceReply::err(Self::RC_NOT_AVAILABLE);
+                }
+                self.pending.push(Box::new(IStorage::new(data, true)));
+                ServiceReply::ok(vec![])
+            }
+            // PushOutData(1)(object<IStorage>) (Ryubing #79)
+            1 => {
+                let Some(data) = in_objects
+                    .first()
+                    .and_then(|obj| obj.as_any())
+                    .and_then(|any| any.downcast_ref::<IStorage>())
+                    .map(IStorage::data)
+                else {
+                    return ServiceReply::err(Self::RC_NULL_OBJECT);
+                };
+                if data.is_empty() {
+                    return ServiceReply::err(Self::RC_NULL_OBJECT);
+                }
+                self.input_data.push_back(data);
+                ServiceReply::ok(vec![])
+            }
+            // ExitProcessAndReturn(10) (Ryubing #96)
+            10 => ServiceReply::ok(vec![]),
+            // GetLibraryAppletInfo(11) -> LibraryAppletInfo { AppletId(u32), Mode(u32) }
+            11 => {
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&self.applet_id.to_le_bytes());
+                out.extend_from_slice(&self.library_applet_mode.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // GetCallerAppletIdentityInfo(14) -> AppletIdentifyInfo { AppletId(u32), pad(4), TitleId(u64) }
+            14 => {
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(&(AppletId::QLaunch as u32).to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&Self::QLAUNCH_TITLE_ID.to_le_bytes());
+                ServiceReply::ok(out)
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -819,5 +1014,117 @@ mod tests {
         assert_eq!(reply.result, 0);
         assert!(reply.output.is_empty(), "command 350 returns no output");
         assert_eq!(call(&mut acf, 999, &[]).result, super::UNKNOWN_COMMAND);
+    }
+
+    /// `ILibraryAppletProxy` command 20 vends `ILibraryAppletSelfAccessor`,
+    /// supporting `PopInData` (0), `PushOutData` (1), `ExitProcessAndReturn` (10),
+    /// `GetLibraryAppletInfo` (11), and `GetCallerAppletIdentityInfo` (14).
+    #[test]
+    fn library_applet_proxy_vends_self_accessor_with_canary_commands() {
+        let save = Arc::new(crate::services::save_data::SaveDataStore::new(
+            std::env::temp_dir().join(format!("ryujinx-amproxy-test-{}", std::process::id())),
+        ));
+        let pid = Arc::new(parking_lot::Mutex::new(0x0100_0000_0000_1009_u64));
+        let mut service = IAllSystemAppletProxiesService::new(state().with_save_data(save, pid));
+
+        // OpenLibraryAppletProxy (200) -> ILibraryAppletProxy.
+        assert_eq!(call(&mut service, 200, &[]).result, 0);
+        let mut proxy = service
+            .take_pending_objects()
+            .pop()
+            .expect("library applet proxy");
+
+        // OpenLibraryAppletSelfAccessor (20) -> ILibraryAppletSelfAccessor.
+        assert_eq!(call(proxy.as_mut(), 20, &[]).result, 0);
+        let mut self_acc = proxy
+            .take_pending_objects()
+            .pop()
+            .expect("library applet self accessor");
+
+        // PopInData (0) returns MiiEdit's initial 0x100-byte input block.
+        assert_eq!(call(self_acc.as_mut(), 0, &[]).result, 0);
+        let in_storage = self_acc.take_pending_objects().pop().expect("IStorage");
+        let bytes = in_storage
+            .as_any()
+            .and_then(|a| a.downcast_ref::<super::IStorage>())
+            .expect("downcast IStorage")
+            .data();
+        assert_eq!(bytes.len(), 0x100);
+        assert_eq!(bytes[0], 0x03);
+
+        // PushOutData (1) with null object returns NullObject, with non-empty IStorage succeeds.
+        let req = HipcMessage::default();
+        assert_eq!(
+            self_acc
+                .dispatch_with_memory(
+                    &ServiceContext {
+                        command_id: 1,
+                        input: &[],
+                        request: &req,
+                    },
+                    &[],
+                    None,
+                )
+                .result,
+            super::ILibraryAppletSelfAccessor::RC_NULL_OBJECT
+        );
+        let out_storage = super::IStorage::new(vec![0xAA, 0xBB, 0xCC], false);
+        assert_eq!(
+            self_acc
+                .dispatch_with_memory(
+                    &ServiceContext {
+                        command_id: 1,
+                        input: &[],
+                        request: &req,
+                    },
+                    &[&out_storage],
+                    None,
+                )
+                .result,
+            0
+        );
+
+        // ExitProcessAndReturn (10) succeeds cleanly.
+        assert_eq!(call(self_acc.as_mut(), 10, &[]).result, 0);
+
+        // GetLibraryAppletInfo (11) returns MiiEdit applet id + AllForeground (0).
+        let info = call(self_acc.as_mut(), 11, &[]);
+        assert_eq!(info.result, 0);
+        assert_eq!(
+            u32::from_le_bytes(info.output[0..4].try_into().unwrap()),
+            AppletId::MiiEdit as u32
+        );
+        assert_eq!(u32::from_le_bytes(info.output[4..8].try_into().unwrap()), 0);
+
+        // GetCallerAppletIdentityInfo (14) reports QLaunch + title id.
+        let caller = call(self_acc.as_mut(), 14, &[]);
+        assert_eq!(caller.result, 0);
+        assert_eq!(
+            u32::from_le_bytes(caller.output[0..4].try_into().unwrap()),
+            AppletId::QLaunch as u32
+        );
+        assert_eq!(
+            u64::from_le_bytes(caller.output[8..16].try_into().unwrap()),
+            0x0100_0000_0000_1000
+        );
+    }
+
+    #[test]
+    fn resolve_desired_language_respects_supported_flag() {
+        use super::resolve_desired_language;
+        let en_us = u64::from_le_bytes(*b"en-US\0\0\0");
+        let en_gb = u64::from_le_bytes(*b"en-GB\0\0\0");
+        let ja = u64::from_le_bytes(*b"ja\0\0\0\0\0\0");
+
+        // Zero / no NACP -> default en-US.
+        assert_eq!(resolve_desired_language(0), en_us);
+        // AmericanEnglish (bit 0) supported -> en-US.
+        assert_eq!(resolve_desired_language(0b111), en_us);
+        // BritishEnglish + Japanese (no AmericanEnglish, e.g. Xenoblade Chronicles 3) -> en-GB.
+        assert_eq!(resolve_desired_language(0b110), en_gb);
+        // Japanese-only title -> ja.
+        assert_eq!(resolve_desired_language(1 << 2), ja);
+        // Only out-of-range bits -> default en-US.
+        assert_eq!(resolve_desired_language(1 << 30), en_us);
     }
 }

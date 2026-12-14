@@ -12,12 +12,13 @@
 //! the system clocks so their `SteadyClockTimePoint`s compare.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
 
 use crate::services::time_zone;
 use crate::sf::event::ServiceEvent;
 use crate::sf::memory::{MemorySource, ServiceMemory};
-use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
 /// `time` result codes (module 116).
 mod rc {
@@ -28,6 +29,9 @@ mod rc {
     /// The supplied `SystemClockContext`'s clock-source id does not match the
     /// steady clock's (C# `ResultCode.TimeMismatch`).
     pub const TIME_MISMATCH: u32 = result(116, 102);
+    /// The span between two snapshots cannot be determined from either the
+    /// steady clock or the network clock (C# `TimeResult.TimeNotFound`).
+    pub const TIME_NOT_FOUND: u32 = result(116, 200);
     /// An unmodelled command on a time interface.
     pub const UNKNOWN_COMMAND: u32 = crate::services::UNKNOWN_COMMAND;
 }
@@ -61,16 +65,37 @@ pub mod permission {
     pub const REPAIR: u32 = STEADY_CLOCK_WRITABLE;
 }
 
-/// `time` command ids (the boot subset this HLE answers).
+/// `time` command ids (`IStaticService`).
 pub mod command {
     /// `GetStandardUserSystemClock() -> object<ISystemClock>`.
     pub const GET_STANDARD_USER_SYSTEM_CLOCK: u32 = 0;
+    /// `GetStandardNetworkSystemClock() -> object<ISystemClock>`.
+    pub const GET_STANDARD_NETWORK_SYSTEM_CLOCK: u32 = 1;
     /// `GetStandardSteadyClock() -> object<ISteadyClock>`.
     pub const GET_STANDARD_STEADY_CLOCK: u32 = 2;
     /// `GetTimeZoneService() -> object<ITimeZoneService>`.
     pub const GET_TIME_ZONE_SERVICE: u32 = 3;
+    /// `GetStandardLocalSystemClock() -> object<ISystemClock>`.
+    pub const GET_STANDARD_LOCAL_SYSTEM_CLOCK: u32 = 4;
+    /// `GetEphemeralNetworkSystemClock() -> object<ISystemClock>` (4.0.0+).
+    pub const GET_EPHEMERAL_NETWORK_SYSTEM_CLOCK: u32 = 5;
     /// `GetSharedMemoryNativeHandle() -> handle<copy>` (the time shared memory).
     pub const GET_SHARED_MEMORY_NATIVE_HANDLE: u32 = 20;
+    /// `SetStandardSteadyClockInternalOffset(nn::TimeSpanType)` (4.0.0+).
+    pub const SET_STANDARD_STEADY_CLOCK_INTERNAL_OFFSET: u32 = 50;
+    /// `GetStandardSteadyClockRtcValue() -> u64` (9.0.0+).
+    pub const GET_STANDARD_STEADY_CLOCK_RTC_VALUE: u32 = 51;
+    /// `IsStandardUserSystemClockAutomaticCorrectionEnabled() -> bool`.
+    pub const IS_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED: u32 = 100;
+    /// `SetStandardUserSystemClockAutomaticCorrectionEnabled(b8)`.
+    pub const SET_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED: u32 = 101;
+    /// `GetStandardUserSystemClockInitialYear() -> u32` (5.0.0+).
+    pub const GET_STANDARD_USER_SYSTEM_CLOCK_INITIAL_YEAR: u32 = 102;
+    /// `IsStandardNetworkSystemClockAccuracySufficient() -> bool` (3.0.0+).
+    pub const IS_STANDARD_NETWORK_SYSTEM_CLOCK_ACCURACY_SUFFICIENT: u32 = 200;
+    /// `GetStandardUserSystemClockAutomaticCorrectionUpdatedTime() ->
+    /// nn::time::SteadyClockTimePoint` (6.0.0+).
+    pub const GET_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_UPDATED_TIME: u32 = 201;
     /// `CalculateMonotonicSystemClockBaseTimePoint(nn::time::SystemClockContext)
     /// -> s64` (4.0.0+).
     pub const CALCULATE_MONOTONIC_SYSTEM_CLOCK_BASE_TIME_POINT: u32 = 300;
@@ -81,6 +106,12 @@ pub mod command {
     /// nn::time::SystemClockContext) -> buffer<nn::time::sf::ClockSnapshot,
     /// 0x1a>` (4.0.0+).
     pub const GET_CLOCK_SNAPSHOT_FROM_SYSTEM_CLOCK_CONTEXT: u32 = 401;
+    /// `CalculateStandardUserSystemClockDifferenceByUser(ClockSnapshot,
+    /// ClockSnapshot) -> nn::TimeSpanType` (4.0.0+).
+    pub const CALCULATE_STANDARD_USER_SYSTEM_CLOCK_DIFFERENCE_BY_USER: u32 = 500;
+    /// `CalculateSpanBetween(ClockSnapshot, ClockSnapshot) -> nn::TimeSpanType`
+    /// (4.0.0+).
+    pub const CALCULATE_SPAN_BETWEEN: u32 = 501;
 }
 
 /// Source of the current POSIX time.
@@ -115,10 +146,24 @@ impl Clock for HostClock {
 /// per boot; a fixed value is deterministic and equally valid).
 const CLOCK_SOURCE_ID: u128 = 0x5279_756A_696E_785F_436C_6B49_4400_0001;
 
+/// Default `time!standard_user_clock_initial_year` system setting (matches C#
+/// `NxSettings.Settings`).
+const STANDARD_USER_CLOCK_INITIAL_YEAR: u32 = 2019;
+/// Byte size of `nn::time::sf::ClockSnapshot`.
+const CLOCK_SNAPSHOT_SIZE: usize = 0xD0;
+/// Nanoseconds per second for `nn::TimeSpanType`.
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+
 /// The shared time state every `time` port and clock sub-object reads.
 pub struct TimeShared {
     clock: Box<dyn Clock>,
     steady_origin: Instant,
+    /// Whether automatic user-clock correction is enabled (defaults `false`,
+    /// toggled by `SetStandardUserSystemClockAutomaticCorrectionEnabled`).
+    automatic_correction_enabled: AtomicBool,
+    /// Steady-clock time point (seconds) at which automatic correction was last
+    /// updated.
+    automatic_correction_updated_time: AtomicI64,
     /// Device time-zone state (C# `TimeZoneManager` + the `TimeZoneContentManager`
     /// location cache).
     time_zone: parking_lot::Mutex<TimeZoneState>,
@@ -154,6 +199,8 @@ impl TimeShared {
         Self {
             clock,
             steady_origin: Instant::now(),
+            automatic_correction_enabled: AtomicBool::new(false),
+            automatic_correction_updated_time: AtomicI64::new(0),
             time_zone: parking_lot::Mutex::new(TimeZoneState::default()),
         }
     }
@@ -277,11 +324,76 @@ fn clock_snapshot(
     out.extend_from_slice(&network_calendar[8..32]); // 0x78 NetworkCalendarAdditionalInfo
     out.extend_from_slice(&steady_time_point(steady_now)); // 0x90 SteadyClockTimePoint
     out.extend_from_slice(&location_name(&location)); // 0xA8 LocationName
-    out.push(0); // 0xCC IsAutomaticCorrectionEnabled
+    out.push(u8::from(
+        shared.automatic_correction_enabled.load(Ordering::Relaxed),
+    )); // 0xCC IsAutomaticCorrectionEnabled
     out.push(snapshot_type); // 0xCD Type
     out.extend_from_slice(&0u16.to_le_bytes()); // 0xCE Unknown
-    debug_assert_eq!(out.len(), 0xD0);
+    debug_assert_eq!(out.len(), CLOCK_SNAPSHOT_SIZE);
     Ok(out)
+}
+
+/// Reads the two `ClockSnapshot` (`0xD0`-byte) pointer/send buffers for
+/// commands `500` and `501` from guest memory.
+fn read_two_clock_snapshots(
+    ctx: &ServiceContext,
+    memory: Option<&dyn RequestMemory>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mem = memory?;
+    let (addr1, addr2) = if ctx.request.send_statics.len() >= 2 {
+        (
+            ctx.request.send_statics[0].address,
+            ctx.request.send_statics[1].address,
+        )
+    } else if ctx.request.send_buffers.len() >= 2 {
+        (
+            ctx.request.send_buffers[0].address,
+            ctx.request.send_buffers[1].address,
+        )
+    } else {
+        return None;
+    };
+    let s1 = mem.read(addr1, CLOCK_SNAPSHOT_SIZE);
+    let s2 = mem.read(addr2, CLOCK_SNAPSHOT_SIZE);
+    if s1.len() < CLOCK_SNAPSHOT_SIZE || s2.len() < CLOCK_SNAPSHOT_SIZE {
+        return None;
+    }
+    Some((s1, s2))
+}
+
+/// Computes `CalculateStandardUserSystemClockDifferenceByUser` (command 500)
+/// from two `0xD0`-byte `ClockSnapshot` blobs (port of C# `StaticService`).
+fn calculate_user_clock_difference_by_user(snap1: &[u8], snap2: &[u8]) -> i64 {
+    let off1 = i64::from_le_bytes(snap1[0x00..0x08].try_into().expect("8-byte slice"));
+    let off2 = i64::from_le_bytes(snap2[0x00..0x08].try_into().expect("8-byte slice"));
+    let src1 = u128::from_le_bytes(snap1[0x10..0x20].try_into().expect("16-byte slice"));
+    let src2 = u128::from_le_bytes(snap2[0x10..0x20].try_into().expect("16-byte slice"));
+    let auto1 = snap1[0xCC] != 0;
+    let auto2 = snap2[0xCC] != 0;
+    if src1 != src2 || (auto1 && auto2) {
+        return 0;
+    }
+    off1.wrapping_sub(off2).wrapping_mul(NANOS_PER_SECOND)
+}
+
+/// Computes `CalculateSpanBetween` (command 501) from two `0xD0`-byte
+/// `ClockSnapshot` blobs (port of C# `StaticService`).
+fn calculate_span_between(snap1: &[u8], snap2: &[u8]) -> Result<i64, u32> {
+    let tp1 = i64::from_le_bytes(snap1[0x90..0x98].try_into().expect("8-byte slice"));
+    let src1 = u128::from_le_bytes(snap1[0x98..0xA8].try_into().expect("16-byte slice"));
+    let tp2 = i64::from_le_bytes(snap2[0x90..0x98].try_into().expect("8-byte slice"));
+    let src2 = u128::from_le_bytes(snap2[0x98..0xA8].try_into().expect("16-byte slice"));
+    if src1 == src2 {
+        if let Some(span_secs) = tp2.checked_sub(tp1) {
+            return Ok(span_secs.wrapping_mul(NANOS_PER_SECOND));
+        }
+    }
+    let net1 = i64::from_le_bytes(snap1[0x48..0x50].try_into().expect("8-byte slice"));
+    let net2 = i64::from_le_bytes(snap2[0x48..0x50].try_into().expect("8-byte slice"));
+    if net1 != 0 && net2 != 0 {
+        return Ok(net2.wrapping_sub(net1).wrapping_mul(NANOS_PER_SECOND));
+    }
+    Err(rc::TIME_NOT_FOUND)
 }
 
 /// The time shared memory size (C# `Horizon::TimeSize`).
@@ -338,8 +450,17 @@ impl MemorySource for TimeSharedMemory {
         write_slot0(&mut mem, shm::LOCAL_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
         write_slot0(&mut mem, shm::NETWORK_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
 
-        // AutomaticCorrectionEnabled (u8): disabled (no network time correction).
-        write_slot0(&mut mem, shm::AUTOMATIC_CORRECTION_ENABLED, 0, &[0]);
+        // AutomaticCorrectionEnabled (u8).
+        write_slot0(
+            &mut mem,
+            shm::AUTOMATIC_CORRECTION_ENABLED,
+            0,
+            &[u8::from(
+                self.shared
+                    .automatic_correction_enabled
+                    .load(Ordering::Relaxed),
+            )],
+        );
 
         // ContinuousAdjustmentTimePoint { u64 ClockOffset = 0, i64 Multiplier = 1,
         // i64 DivisorLog2 = 0, SystemClockContext }: an identity (1:1) adjustment
@@ -404,6 +525,59 @@ impl IpcService for TimeService {
         if ctx.command_id == command::GET_SHARED_MEMORY_NATIVE_HANDLE {
             self.pending_memories.push(self.shared_memory.clone());
             return ServiceReply::ok(vec![]);
+        }
+        // SetStandardSteadyClockInternalOffset (50, 4.0.0+).
+        if ctx.command_id == command::SET_STANDARD_STEADY_CLOCK_INTERNAL_OFFSET {
+            if !self.writable(permission::STEADY_CLOCK_WRITABLE) {
+                return ServiceReply::err(rc::PERMISSION_DENIED);
+            }
+            return ServiceReply::ok(vec![]);
+        }
+        // GetStandardSteadyClockRtcValue (51, 9.0.0+) -> u64.
+        if ctx.command_id == command::GET_STANDARD_STEADY_CLOCK_RTC_VALUE {
+            return ServiceReply::ok(self.shared.clock.posix().to_le_bytes().to_vec());
+        }
+        // IsStandardUserSystemClockAutomaticCorrectionEnabled (100) -> bool.
+        if ctx.command_id == command::IS_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED {
+            let enabled = self
+                .shared
+                .automatic_correction_enabled
+                .load(Ordering::Relaxed);
+            return ServiceReply::ok(vec![u8::from(enabled)]);
+        }
+        // SetStandardUserSystemClockAutomaticCorrectionEnabled (101) (b8).
+        if ctx.command_id == command::SET_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED {
+            if !self.writable(permission::USER_SYSTEM_CLOCK_WRITABLE) {
+                return ServiceReply::err(rc::PERMISSION_DENIED);
+            }
+            let enabled = ctx.input.first().copied().unwrap_or(0) != 0;
+            self.shared
+                .automatic_correction_enabled
+                .store(enabled, Ordering::Relaxed);
+            self.shared
+                .automatic_correction_updated_time
+                .store(self.shared.steady_seconds(), Ordering::Relaxed);
+            return ServiceReply::ok(vec![]);
+        }
+        // GetStandardUserSystemClockInitialYear (102, 5.0.0+) -> u32.
+        if ctx.command_id == command::GET_STANDARD_USER_SYSTEM_CLOCK_INITIAL_YEAR {
+            return ServiceReply::ok(STANDARD_USER_CLOCK_INITIAL_YEAR.to_le_bytes().to_vec());
+        }
+        // IsStandardNetworkSystemClockAccuracySufficient (200, 3.0.0+) -> bool.
+        // The host-backed network clock is always initialized and synced.
+        if ctx.command_id == command::IS_STANDARD_NETWORK_SYSTEM_CLOCK_ACCURACY_SUFFICIENT {
+            return ServiceReply::ok(vec![1u8]);
+        }
+        // GetStandardUserSystemClockAutomaticCorrectionUpdatedTime (201, 6.0.0+)
+        // -> nn::time::SteadyClockTimePoint.
+        if ctx.command_id
+            == command::GET_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_UPDATED_TIME
+        {
+            let tp = self
+                .shared
+                .automatic_correction_updated_time
+                .load(Ordering::Relaxed);
+            return ServiceReply::ok(steady_time_point(tp).to_vec());
         }
         // CalculateMonotonicSystemClockBaseTimePoint (300, 4.0.0+) -> s64. C#
         // `IStaticServiceForPsc`: read a `SystemClockContext`; if its clock-source
@@ -475,10 +649,11 @@ impl IpcService for TimeService {
         };
         let object: Box<dyn IpcService> = match ctx.command_id {
             // GetStandardUserSystemClock (0) / GetStandardNetworkSystemClock (1) /
-            // GetStandardLocalSystemClock (4): each vends an ISystemClock; only the
-            // matching writable mask permits SetCurrentTime.
+            // GetStandardLocalSystemClock (4) / GetEphemeralNetworkSystemClock (5):
+            // each vends an ISystemClock; only the matching writable mask permits
+            // SetCurrentTime.
             0 => system_clock(self, permission::USER_SYSTEM_CLOCK_WRITABLE),
-            1 => system_clock(self, permission::NETWORK_SYSTEM_CLOCK_WRITABLE),
+            1 | 5 => system_clock(self, permission::NETWORK_SYSTEM_CLOCK_WRITABLE),
             4 => system_clock(self, permission::LOCAL_SYSTEM_CLOCK_WRITABLE),
             // GetStandardSteadyClock (2) -> ISteadyClock.
             2 => Box::new(ISteadyClock::new(Arc::clone(&self.shared))),
@@ -490,6 +665,31 @@ impl IpcService for TimeService {
             _ => return ServiceReply::err(rc::UNKNOWN_COMMAND),
         };
         vend(&mut self.pending, object)
+    }
+
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        if ctx.command_id == command::CALCULATE_STANDARD_USER_SYSTEM_CLOCK_DIFFERENCE_BY_USER {
+            let Some((s1, s2)) = read_two_clock_snapshots(ctx, memory) else {
+                return ServiceReply::err(crate::services::INVALID_REQUEST);
+            };
+            let diff = calculate_user_clock_difference_by_user(&s1, &s2);
+            return ServiceReply::ok(diff.to_le_bytes().to_vec());
+        }
+        if ctx.command_id == command::CALCULATE_SPAN_BETWEEN {
+            let Some((s1, s2)) = read_two_clock_snapshots(ctx, memory) else {
+                return ServiceReply::err(crate::services::INVALID_REQUEST);
+            };
+            return match calculate_span_between(&s1, &s2) {
+                Ok(span) => ServiceReply::ok(span.to_le_bytes().to_vec()),
+                Err(code) => ServiceReply::err(code),
+            };
+        }
+        self.dispatch_with_in_objects(ctx, in_objects)
     }
 
     fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
@@ -1277,5 +1477,110 @@ mod tests {
             &[2u8; 40],
         );
         assert_eq!(reply.result, crate::services::INVALID_REQUEST);
+    }
+
+    #[test]
+    fn network_accuracy_and_additional_static_service_commands_succeed() {
+        let mut user_svc = TimeService::new(shared(), permission::USER);
+        let mut admin_svc = TimeService::new(shared(), permission::ADMIN);
+
+        // Command 200: IsStandardNetworkSystemClockAccuracySufficient -> true (Splatoon 3).
+        let acc = call(
+            &mut user_svc,
+            command::IS_STANDARD_NETWORK_SYSTEM_CLOCK_ACCURACY_SUFFICIENT,
+            &[],
+        );
+        assert_eq!(acc.result, 0);
+        assert_eq!(acc.output, vec![1]);
+
+        // Command 5: GetEphemeralNetworkSystemClock -> ISystemClock.
+        let eph = call(
+            &mut user_svc,
+            command::GET_EPHEMERAL_NETWORK_SYSTEM_CLOCK,
+            &[],
+        );
+        assert_eq!(eph.result, 0);
+        let _clock = resolve(&mut user_svc);
+
+        // Command 102: GetStandardUserSystemClockInitialYear -> 2019.
+        let year = call(
+            &mut user_svc,
+            command::GET_STANDARD_USER_SYSTEM_CLOCK_INITIAL_YEAR,
+            &[],
+        );
+        assert_eq!(year.result, 0);
+        assert_eq!(
+            u32::from_le_bytes(year.output[0..4].try_into().unwrap()),
+            2019
+        );
+
+        // Commands 100 / 101 / 201: automatic correction toggle + permission check.
+        assert_eq!(
+            call(
+                &mut user_svc,
+                command::IS_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED,
+                &[]
+            )
+            .output,
+            vec![0]
+        );
+        assert_eq!(
+            call(
+                &mut user_svc,
+                command::SET_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED,
+                &[1]
+            )
+            .result,
+            super::rc::PERMISSION_DENIED
+        );
+        assert_eq!(
+            call(
+                &mut admin_svc,
+                command::SET_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED,
+                &[1]
+            )
+            .result,
+            0
+        );
+        assert_eq!(
+            call(
+                &mut admin_svc,
+                command::IS_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED,
+                &[]
+            )
+            .output,
+            vec![1]
+        );
+        let upd = call(
+            &mut admin_svc,
+            command::GET_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_UPDATED_TIME,
+            &[],
+        );
+        assert_eq!(upd.result, 0);
+        assert_eq!(upd.output.len(), 24);
+    }
+
+    #[test]
+    fn calculate_clock_difference_and_span_between_snapshots() {
+        let mut s1 = vec![0u8; 0xD0];
+        let mut s2 = vec![0u8; 0xD0];
+        // Same clock source id for UserContext and SteadyClockTimePoint.
+        s1[0x00..0x08].copy_from_slice(&200i64.to_le_bytes());
+        s1[0x10..0x20].copy_from_slice(&super::CLOCK_SOURCE_ID.to_le_bytes());
+        s2[0x00..0x08].copy_from_slice(&150i64.to_le_bytes());
+        s2[0x10..0x20].copy_from_slice(&super::CLOCK_SOURCE_ID.to_le_bytes());
+        assert_eq!(
+            super::calculate_user_clock_difference_by_user(&s1, &s2),
+            50 * 1_000_000_000
+        );
+
+        s1[0x90..0x98].copy_from_slice(&10i64.to_le_bytes());
+        s1[0x98..0xA8].copy_from_slice(&super::CLOCK_SOURCE_ID.to_le_bytes());
+        s2[0x90..0x98].copy_from_slice(&42i64.to_le_bytes());
+        s2[0x98..0xA8].copy_from_slice(&super::CLOCK_SOURCE_ID.to_le_bytes());
+        assert_eq!(
+            super::calculate_span_between(&s1, &s2),
+            Ok(32 * 1_000_000_000)
+        );
     }
 }

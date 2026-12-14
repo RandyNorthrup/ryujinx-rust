@@ -58,11 +58,12 @@ pub fn run_pass(
             i = insert_coord_gather_bias(resource_manager, gpu_accessor, block, i);
             i = insert_const_offsets(resource_manager, gpu_accessor, block, stage, i);
 
-            let tex_op = block.operations[i].as_texture_op().unwrap();
-            if tex_op.sampler_type == SamplerType::TEXTURE_BUFFER
-                && !gpu_accessor.query_host_supports_snorm_buffer_texture_format()
-            {
-                i = insert_snorm_normalization(resource_manager, gpu_accessor, block, i);
+            if let Some(tex_op) = block.operations.get(i).and_then(IrNode::as_texture_op) {
+                if tex_op.sampler_type == SamplerType::TEXTURE_BUFFER
+                    && !gpu_accessor.query_host_supports_snorm_buffer_texture_format()
+                {
+                    i = insert_snorm_normalization(resource_manager, gpu_accessor, block, i);
+                }
             }
         }
 
@@ -306,6 +307,7 @@ fn insert_coord_normalization(
             tex_size_sources,
         )));
 
+        let query_idx = cur;
         block.operations.insert(cur, tex_size_op);
         cur += 1;
 
@@ -334,10 +336,11 @@ fn insert_coord_normalization(
         let tex_op = block.operations[cur].as_texture_op_mut().unwrap();
         tex_op.set_source(index, coord_normalized);
 
-        // Run unscale on the texture size query we just inserted.
-        // The query node is at cur - 2 (before i2f and divide).
-        let query_idx = cur - 2;
+        // Run unscale on the texture size query we just inserted at `query_idx`.
+        // Any CALL ops inserted immediately after `query_idx` shift `cur` forward.
+        let prev_len = block.operations.len();
         insert_texture_size_unscale(hfm, resource_manager, block, stage, query_idx);
+        cur += block.operations.len() - prev_len;
     }
 
     cur
@@ -1068,4 +1071,114 @@ const fn is_image_instruction_with_scale(inst: Instruction) -> bool {
 /// Returns `true` if the sampler type supports render scale.
 fn type_supports_scale(sampler_type: SamplerType) -> bool {
     SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK) == SamplerType::TEXTURE_2D
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::descriptors::SetBindingPair;
+
+    struct UnnormalizedGpuAccessor;
+
+    impl GpuAccessor for UnnormalizedGpuAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(0, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(1, 0)
+        }
+
+        fn query_texture_coord_normalized(&self, _handle: i32, _cbuf_slot: i32) -> bool {
+            false
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    #[test]
+    fn unnormalized_2d_texture_sample_inserts_query_and_unscale_without_panicking() {
+        let accessor = Arc::new(UnnormalizedGpuAccessor);
+        let stage = ShaderStage::Fragment;
+        let mut hfm = HelperFunctionManager::new(Vec::new(), stage);
+        let mut rm = ResourceManager::new(stage, accessor.clone(), None);
+
+        let pair = rm.get_texture_or_image_binding(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::NONE,
+            0,
+            8,
+            1,
+            false,
+        );
+
+        let dest = emitter_context::local();
+        let coord_u = emitter_context::local();
+        let coord_v = emitter_context::local();
+        let tex_op = TextureOperation::new(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::NONE,
+            pair.set_index,
+            pair.binding,
+            0,
+            vec![dest],
+            vec![coord_u, coord_v],
+        );
+
+        let mut block = BasicBlock::new();
+        block.operations.push(IrNode::TextureOp(Box::new(tex_op)));
+
+        run_pass(&mut hfm, &mut rm, accessor.as_ref(), &mut block, stage);
+
+        // Expect per-axis: TextureQuerySize, Call(TextureSizeUnscale), ConvertS32ToFP32, Divide (x2) + TextureSample.
+        assert_eq!(block.operations.len(), 9);
+        assert_eq!(
+            block.operations[0].as_texture_op().unwrap().op.inst,
+            Instruction::TEXTURE_QUERY_SIZE
+        );
+        assert!(matches!(
+            block.operations[1],
+            IrNode::Op(ref op) if op.inst == Instruction::CALL
+        ));
+        assert_eq!(
+            block.operations[4].as_texture_op().unwrap().op.inst,
+            Instruction::TEXTURE_QUERY_SIZE
+        );
+        assert!(matches!(
+            block.operations[5],
+            IrNode::Op(ref op) if op.inst == Instruction::CALL
+        ));
+        assert_eq!(
+            block.operations[8].as_texture_op().unwrap().op.inst,
+            Instruction::TEXTURE_SAMPLE
+        );
+    }
 }

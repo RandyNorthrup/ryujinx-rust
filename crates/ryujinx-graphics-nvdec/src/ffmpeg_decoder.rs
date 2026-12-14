@@ -164,8 +164,8 @@ impl FfmpegDecoder {
         if ret < 0 {
             return false;
         }
-        if frame.format() != Pixel::YUV420P {
-            return false; // only planar 4:2:0 is supported here
+        if !matches!(frame.format(), Pixel::YUV420P | Pixel::YUVJ420P) {
+            return false; // only planar 4:2:0 (limited or full range) is supported here
         }
         copy_frame(&frame, output);
         true

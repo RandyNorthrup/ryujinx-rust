@@ -22,6 +22,7 @@ use ryujinx_audio::integration::{
 use ryujinx_audio::renderer::interleave_pcm16;
 use ryujinx_audio::renderer::parameter::AudioRendererConfiguration;
 use ryujinx_audio::renderer::server::AudioRenderSystem;
+use ryujinx_audio::renderer::server::behaviour::BehaviourInfo;
 
 /// The output device channel count (the stereo jack the HLE renderer exposes).
 const OUTPUT_CHANNEL_COUNT: usize = 2;
@@ -35,26 +36,28 @@ mod rc {
     const MODULE: u32 = 153; // Audio.
     pub const OPERATION_FAILED: u32 = result(MODULE, 2);
     pub const INVALID_UPDATE_INFO: u32 = result(MODULE, 41);
+    pub const NOT_IMPLEMENTED: u32 = result(MODULE, 513);
 }
 
 /// Size in bytes of a `DeviceName` entry.
 const DEVICE_NAME_SIZE: usize = 0x100;
 
-/// Writes a NUL-padded device name into the first receive buffer, if present.
-fn write_device_name(memory: &dyn AudioMemoryManager, ctx: &ServiceContext, name: &str) {
-    if let Some(desc) = ctx.request.recv_buffers.first() {
-        let len = usize::try_from(desc.size)
-            .unwrap_or(0)
-            .min(DEVICE_NAME_SIZE);
-        if len == 0 {
-            return;
-        }
-        let mut buffer = vec![0u8; len];
-        let bytes = name.as_bytes();
-        let n = bytes.len().min(len.saturating_sub(1));
-        buffer[..n].copy_from_slice(&bytes[..n]);
-        memory.write(desc.address, &buffer);
+/// Encodes a single `DeviceName` (up to `len` bytes, NUL-padded).
+fn encode_device_name(name: &str, len: usize) -> Vec<u8> {
+    let mut buffer = vec![0u8; len];
+    if len == 0 {
+        return buffer;
     }
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(len.saturating_sub(1));
+    buffer[..n].copy_from_slice(&bytes[..n]);
+    buffer
+}
+
+/// Decodes a NUL-terminated `DeviceName` from an IPC send buffer.
+fn decode_device_name(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
 /// An `IAudioRenderer` instance: wraps an [`AudioRenderSystem`] and drives it
@@ -71,6 +74,7 @@ pub struct AudioRenderer {
     system_event: ServiceEvent,
     pending_events: Vec<ServiceEvent>,
     rendering_time_limit: u32,
+    voice_drop_parameter: f32,
 }
 
 impl AudioRenderer {
@@ -234,6 +238,16 @@ impl IpcService for AudioRenderer {
                 self.render_frame();
                 ServiceReply::ok(vec![])
             }
+            // SetVoiceDropParameter (15.0.0+).
+            12 => {
+                if ctx.input.len() >= 4 {
+                    self.voice_drop_parameter =
+                        f32::from_le_bytes(ctx.input[0..4].try_into().unwrap_or([0; 4]));
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetVoiceDropParameter (15.0.0+).
+            13 => ServiceReply::ok(self.voice_drop_parameter.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -243,41 +257,199 @@ impl IpcService for AudioRenderer {
     }
 }
 
-/// A minimal `IAudioDevice`: device enumeration + volume/event queries. Mirrors
-/// C# `IAudioDevice` (the common subset).
+/// A virtual output device entry exposed by [`AudioDevice`], mirroring C#
+/// `VirtualDevice` + per-session volume state.
+struct VirtualDeviceEntry {
+    name: &'static str,
+    is_external_output: bool,
+    is_usb: bool,
+    volume: f32,
+}
+
+impl VirtualDeviceEntry {
+    const fn output_device_name(&self) -> &'static str {
+        if self.is_external_output {
+            "AudioExternalOutput"
+        } else {
+            self.name
+        }
+    }
+}
+
+/// An `IAudioDevice` instance: device enumeration, volume tracking, and
+/// notification event queries. Mirrors C# `AudioDevice`.
 pub struct AudioDevice {
-    /// The device-change event handed to the guest by the device-event queries
-    /// (no device changes occur here, so it stays unsignalled).
-    device_event: ServiceEvent,
+    devices: [VirtualDeviceEntry; 5],
+    is_usb_device_supported: bool,
+    /// System / input / output device-change events handed to the guest.
+    audio_event: ServiceEvent,
+    audio_input_event: ServiceEvent,
+    audio_output_event: ServiceEvent,
     pending_events: Vec<ServiceEvent>,
 }
 
 impl AudioDevice {
-    /// The single output device this HLE renderer exposes.
-    const ACTIVE_DEVICE_NAME: &'static str = "AudioStereoJackOutput";
+    /// The active output device this HLE renderer exposes (mirrors C#
+    /// `VirtualDeviceSessionRegistry.ActiveDevice`).
+    const ACTIVE_DEVICE_NAME: &'static str = "AudioTvOutput";
+
+    fn new(revision: i32) -> Self {
+        let mut info = BehaviourInfo::new();
+        info.set_user_revision(revision);
+        Self {
+            devices: [
+                VirtualDeviceEntry {
+                    name: "AudioStereoJackOutput",
+                    is_external_output: true,
+                    is_usb: false,
+                    volume: 1.0,
+                },
+                VirtualDeviceEntry {
+                    name: "AudioBuiltInSpeakerOutput",
+                    is_external_output: false,
+                    is_usb: false,
+                    volume: 1.0,
+                },
+                VirtualDeviceEntry {
+                    name: "AudioTvOutput",
+                    is_external_output: false,
+                    is_usb: false,
+                    volume: 1.0,
+                },
+                VirtualDeviceEntry {
+                    name: "AudioUsbDeviceOutput",
+                    is_external_output: true,
+                    is_usb: true,
+                    volume: 1.0,
+                },
+                VirtualDeviceEntry {
+                    name: "AudioExternalOutput",
+                    is_external_output: true,
+                    is_usb: false,
+                    volume: 1.0,
+                },
+            ],
+            is_usb_device_supported: info.is_audio_usb_device_output_supported(),
+            audio_event: ServiceEvent::new(),
+            audio_input_event: ServiceEvent::new(),
+            audio_output_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    fn list_devices(&self, ctx: &ServiceContext, output_names: bool) -> ServiceReply {
+        let out_len = ctx
+            .request
+            .out_buffer(0)
+            .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
+        let max_count = out_len / DEVICE_NAME_SIZE;
+        let mut count = 0u32;
+        let mut recv_data = Vec::new();
+
+        for device in &self.devices {
+            if !self.is_usb_device_supported && device.is_usb {
+                continue;
+            }
+            if usize::try_from(count).unwrap_or(usize::MAX) >= max_count {
+                break;
+            }
+            let name = if output_names {
+                device.output_device_name()
+            } else {
+                device.name
+            };
+            recv_data.extend_from_slice(&encode_device_name(name, DEVICE_NAME_SIZE));
+            count += 1;
+        }
+
+        ServiceReply {
+            recv_data,
+            ..ServiceReply::ok(count.to_le_bytes().to_vec())
+        }
+    }
+
+    fn active_device_name(ctx: &ServiceContext) -> ServiceReply {
+        let out_len = ctx
+            .request
+            .out_buffer(0)
+            .map_or(0, |(_, size)| usize::try_from(size).unwrap_or(0));
+        let recv_data = encode_device_name(Self::ACTIVE_DEVICE_NAME, out_len.min(DEVICE_NAME_SIZE));
+        ServiceReply {
+            recv_data,
+            ..ServiceReply::ok(vec![])
+        }
+    }
+
+    fn find_device_index(&self, name: &str, ignore_rev_limitation: bool) -> Option<usize> {
+        self.devices.iter().position(|d| {
+            d.name == name && (ignore_rev_limitation || self.is_usb_device_supported || !d.is_usb)
+        })
+    }
+
+    fn set_volume(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        if ctx.input.len() >= 4 {
+            let volume = f32::from_le_bytes(ctx.input[0..4].try_into().unwrap_or([0; 4]));
+            if let Some(raw_name) = ctx.request.send_data.first() {
+                let name = decode_device_name(raw_name);
+                if let Some(mut idx) = self.find_device_index(name, true) {
+                    if !self.is_usb_device_supported && self.devices[idx].is_usb {
+                        idx = 0;
+                    }
+                    self.devices[idx].volume = volume;
+                }
+            }
+        }
+        ServiceReply::ok(vec![])
+    }
+
+    fn get_volume(&self, ctx: &ServiceContext) -> ServiceReply {
+        let volume = match ctx.request.send_data.first() {
+            Some(raw_name) => {
+                let name = decode_device_name(raw_name);
+                self.find_device_index(name, false)
+                    .map_or(0.0f32, |idx| self.devices[idx].volume)
+            }
+            None => 1.0f32,
+        };
+        ServiceReply::ok(volume.to_le_bytes().to_vec())
+    }
 }
 
 impl IpcService for AudioDevice {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
-        // A small mock memory-less reply set; names go to the recv buffer where
-        // one is provided. We do not have the renderer's memory manager here, so
-        // name writes use the request's receive buffer only when the framework
-        // exposes one (handled by the manager for device queries).
         match ctx.command_id {
-            // ListAudioDeviceName / *Auto and GetActiveAudioDeviceName / *Auto ->
-            // report one device (names written to the recv buffer is a follow-up).
-            0 | 3 | 6 | 10 => ServiceReply::ok(1u32.to_le_bytes().to_vec()),
-            // SetAudioDeviceOutputVolume / *Auto.
-            1 | 7 => ServiceReply::ok(vec![]),
-            // GetAudioDeviceOutputVolume / *Auto -> 1.0.
-            2 | 8 => ServiceReply::ok(1.0f32.to_le_bytes().to_vec()),
-            // QueryAudioDeviceSystemEvent / input / output event.
-            4 | 11 | 12 => {
-                self.pending_events.push(self.device_event.clone());
+            // ListAudioDeviceName / ListAudioDeviceNameAuto.
+            0 | 6 => self.list_devices(ctx, false),
+            // SetAudioDeviceOutputVolume / SetAudioDeviceOutputVolumeAuto.
+            1 | 7 => self.set_volume(ctx),
+            // GetAudioDeviceOutputVolume / GetAudioDeviceOutputVolumeAuto.
+            2 | 8 => self.get_volume(ctx),
+            // GetActiveAudioDeviceName / *Auto / GetActiveAudioOutputDeviceName (13.0.0+).
+            3 | 10 | 13 => Self::active_device_name(ctx),
+            // QueryAudioDeviceSystemEvent.
+            4 => {
+                self.pending_events.push(self.audio_event.clone());
                 ServiceReply::ok(vec![])
             }
             // GetActiveChannelCount -> stereo.
-            5 => ServiceReply::ok(2u32.to_le_bytes().to_vec()),
+            5 => {
+                let channels = u32::try_from(OUTPUT_CHANNEL_COUNT).unwrap_or(2);
+                ServiceReply::ok(channels.to_le_bytes().to_vec())
+            }
+            // QueryAudioDeviceInputEvent (3.0.0+).
+            11 => {
+                self.pending_events.push(self.audio_input_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // QueryAudioDeviceOutputEvent (3.0.0+).
+            12 => {
+                self.pending_events.push(self.audio_output_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // ListAudioOutputDeviceName (13.0.0+).
+            14 => self.list_devices(ctx, true),
+            // 17.0.0+ / 18.0.0+ notification & auto-tune commands (unimplemented upstream).
+            15..=20 => ServiceReply::err(rc::NOT_IMPLEMENTED),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -327,6 +499,7 @@ impl AudioRendererManager {
             system_event: ServiceEvent::new(),
             pending_events: Vec::new(),
             rendering_time_limit: 100,
+            voice_drop_parameter: 1.0,
         }));
         ServiceReply::ok(vec![])
     }
@@ -341,13 +514,15 @@ impl AudioRendererManager {
         ServiceReply::ok(size.to_le_bytes().to_vec())
     }
 
-    /// Command 2/4: `GetAudioDeviceService` -- create an `IAudioDevice`.
+    /// Command 2/4: `GetAudioDeviceService` / `GetAudioDeviceServiceWithRevisionInfo`
+    /// -- create an `IAudioDevice`.
     fn get_audio_device_service(&mut self, ctx: &ServiceContext) -> ServiceReply {
-        write_device_name(self.memory.as_ref(), ctx, AudioDevice::ACTIVE_DEVICE_NAME);
-        self.pending.push(Box::new(AudioDevice {
-            device_event: ServiceEvent::new(),
-            pending_events: Vec::new(),
-        }));
+        let revision = if ctx.command_id == 4 && ctx.input.len() >= 12 {
+            i32::from_le_bytes(ctx.input[8..12].try_into().unwrap_or([0; 4]))
+        } else {
+            BehaviourInfo::revision_magic(1)
+        };
+        self.pending.push(Box::new(AudioDevice::new(revision)));
         ServiceReply::ok(vec![])
     }
 }
@@ -355,7 +530,7 @@ impl AudioRendererManager {
 impl IpcService for AudioRendererManager {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            0 => self.open_audio_renderer(ctx),
+            0 | 3 => self.open_audio_renderer(ctx),
             1 => Self::get_work_buffer_size(ctx),
             2 | 4 => self.get_audio_device_service(ctx),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
@@ -731,7 +906,9 @@ mod tests {
         assert!(HipcMessage::parse(&reply).unwrap().move_handles.is_empty());
     }
 
-    /// `GetAudioDeviceService` returns an `IAudioDevice` that answers queries.
+    /// `GetAudioDeviceService` and `GetAudioDeviceServiceWithRevisionInfo`
+    /// return an `IAudioDevice` supporting FW 13.0.0+ output device listing,
+    /// active device queries, volume persistence, and voice-drop parameters.
     #[test]
     fn audio_device_service_answers_queries() {
         let memory: Arc<dyn AudioMemoryManager> =
@@ -746,9 +923,98 @@ mod tests {
             .unwrap()
             .move_handles[0];
 
-        let reply = server.process(audren, &req(2, &[])).unwrap();
+        // Open with REV10 (13.0.0+, USB supported).
+        let mut args = Vec::new();
+        args.extend_from_slice(&1u64.to_le_bytes());
+        args.extend_from_slice(&BehaviourInfo::revision_magic(10).to_le_bytes());
+        let reply = server.process(audren, &req(4, &args)).unwrap();
         let device = HipcMessage::parse(&reply).unwrap().move_handles[0];
         // GetActiveChannelCount -> 2.
         assert_eq!(out_u32(&server.process(device, &req(5, &[])).unwrap()), 2);
+
+        // cmd 14: ListAudioOutputDeviceName -> 5 entries written to recv_data.
+        let list_req = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(14, &[]),
+            recv_buffers: vec![buf(0x4000, 0x800)],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let list_reply = server
+            .process_with_send_buffers(device, &list_req, vec![], None)
+            .unwrap();
+        assert_eq!(out_result(&list_reply.reply), 0);
+        assert_eq!(out_u32(&list_reply.reply), 5);
+        assert_eq!(list_reply.recv_data.len(), 5 * 0x100);
+        assert!(list_reply.recv_data[..0x100].starts_with(b"AudioExternalOutput\0"));
+        assert!(list_reply.recv_data[0x200..0x300].starts_with(b"AudioTvOutput\0"));
+
+        // cmd 13: GetActiveAudioOutputDeviceName -> "AudioTvOutput".
+        let active_req = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(13, &[]),
+            recv_buffers: vec![buf(0x4000, 0x100)],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let active_reply = server
+            .process_with_send_buffers(device, &active_req, vec![], None)
+            .unwrap();
+        assert_eq!(out_result(&active_reply.reply), 0);
+        assert!(active_reply.recv_data.starts_with(b"AudioTvOutput\0"));
+
+        // Set / Get volume round-trip.
+        let mut dev_name = vec![0u8; 0x100];
+        dev_name[..13].copy_from_slice(b"AudioTvOutput");
+        let set_vol = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(7, &0.5f32.to_le_bytes()),
+            send_buffers: vec![buf(0x2000, 0x100)],
+            ..HipcMessage::default()
+        }
+        .encode();
+        assert_eq!(
+            out_result(
+                &server
+                    .process_with_send_buffers(device, &set_vol, vec![dev_name.clone()], None)
+                    .unwrap()
+                    .reply
+            ),
+            0
+        );
+        let get_vol = HipcMessage {
+            kind: 4,
+            raw_data: cmif::build_request(8, &[]),
+            send_buffers: vec![buf(0x2000, 0x100)],
+            ..HipcMessage::default()
+        }
+        .encode();
+        let vol_reply = server
+            .process_with_send_buffers(device, &get_vol, vec![dev_name], None)
+            .unwrap();
+        assert_eq!(out_result(&vol_reply.reply), 0);
+        assert_eq!(
+            f32::from_bits(out_u32(&vol_reply.reply)).to_bits(),
+            0.5f32.to_bits()
+        );
+
+        // Renderer cmd 12/13 (Set/GetVoiceDropParameter) + Manager cmd 3.
+        let manual = server
+            .process(audren, &req(3, &config().to_bytes()))
+            .unwrap();
+        assert_eq!(out_result(&manual), 0);
+        let renderer = HipcMessage::parse(&manual).unwrap().move_handles[0];
+        assert_eq!(
+            out_result(
+                &server
+                    .process(renderer, &req(12, &0.75f32.to_le_bytes()))
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            f32::from_bits(out_u32(&server.process(renderer, &req(13, &[])).unwrap())).to_bits(),
+            0.75f32.to_bits()
+        );
     }
 }

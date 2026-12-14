@@ -6,6 +6,9 @@
 
 use std::sync::Mutex;
 
+use ryujinx_memory::MemoryAllocationFlags;
+use ryujinx_memory::memory_block::MemoryBlock;
+
 use super::cache_entry::CacheEntry;
 use super::cache_memory_allocator::CacheMemoryAllocator;
 use crate::codegen::compiled_function::CompiledFunction;
@@ -16,48 +19,33 @@ const CACHE_SIZE: usize = 128 * 1024 * 1024;
 /// Code alignment in bytes.
 const CODE_ALIGNMENT: usize = 4;
 
-/// A single allocated cache region backed by mmap'd memory.
+/// A single allocated executable cache region backed by OS RWX memory.
 struct CacheRegion {
-    /// Base pointer of the mmap'd region.
+    /// Underlying platform executable allocation (`mmap` on Unix, `VirtualAlloc` on Windows).
+    block: MemoryBlock,
+    /// Base pointer of the region (cached from `block.pointer()`).
     ptr: *mut u8,
     /// Total size of the region in bytes.
     size: usize,
 }
 
-// SAFETY: The mmap'd memory is ours exclusively. Thread safety is provided
-// by the Mutex inside JitCache.
+// SAFETY: The underlying MemoryBlock is owned exclusively by this CacheRegion.
+// Thread safety is provided by the Mutex inside JitCache.
 unsafe impl Send for CacheRegion {}
 
 impl CacheRegion {
     /// Allocate a new executable memory region.
     fn new(size: usize) -> Self {
-        // SAFETY: mmap with MAP_ANONYMOUS | MAP_PRIVATE gives us a zero-filled
-        // region with no file backing. PROT_READ | PROT_WRITE | PROT_EXEC
-        // allows JIT code execution.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(ptr, libc::MAP_FAILED, "mmap failed for JIT cache region");
-        Self {
-            ptr: ptr.cast::<u8>(),
-            size,
-        }
+        let block = MemoryBlock::new(size, MemoryAllocationFlags::JIT)
+            .expect("executable memory allocation failed for JIT cache region");
+        let ptr = block.pointer();
+        Self { block, ptr, size }
     }
 }
 
 impl Drop for CacheRegion {
     fn drop(&mut self) {
-        // SAFETY: ptr and size came from a successful mmap call.
-        unsafe {
-            libc::munmap(self.ptr.cast(), self.size);
-        }
+        let _ = &self.block;
     }
 }
 

@@ -137,6 +137,20 @@ impl AudioDeviceSession {
         }
     }
 
+    /// Synchronizes `buffer_event` with whether any released buffers remain in
+    /// the ring: signaled iff `released_count > 0`, cleared otherwise.
+    ///
+    /// Prevents a stale-signaled event from waking `WaitSynchronization` when
+    /// the released queue is empty (which causes titles like *Super Smash Bros.
+    /// Ultimate* to dereference a null released buffer).
+    pub fn sync_buffer_event(&self) {
+        if self.released_count > 0 {
+            self.buffer_event.signal();
+        } else {
+            self.buffer_event.clear();
+        }
+    }
+
     /// Pops a buffer still registered with the driver (used while flushing).
     fn try_pop_playing_buffer(&mut self) -> Option<AudioBuffer> {
         if self.registered_count > 0 {

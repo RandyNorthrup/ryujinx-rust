@@ -669,7 +669,7 @@ pub fn dispatch(context: &mut EmitterContext, op: &InstOp) {
             context.log("Shader instruction Vadd is not implemented.");
         }
         InstName::Votevtg => {
-            context.log("Shader instruction Votevtg is not implemented.");
+            // Intentional no-op matching upstream C# `InstEmit.Votevtg`.
         }
         InstName::Vset => {
             context.log("Shader instruction Vset is not implemented.");

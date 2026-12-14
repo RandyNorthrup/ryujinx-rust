@@ -511,7 +511,15 @@ impl KernelContext {
                         self.sessions.remove(&id);
                     }
                     KObjectId::TransferMemory(id) => {
-                        self.transfer_memories.remove(&id);
+                        if let Some(tmem) = self.transfer_memories.remove(&id) {
+                            if !tmem.is_mapped() && tmem.size() > 0 {
+                                if let Some(creator) = self.processes.get_mut(&tmem.creator_pid()) {
+                                    let _ = creator
+                                        .page_table
+                                        .unborrow_transfer_memory(tmem.address(), tmem.size());
+                                }
+                            }
+                        }
                     }
                     KObjectId::Event(id) => {
                         self.service_events.remove(&id);
@@ -527,6 +535,13 @@ impl KernelContext {
     #[must_use]
     pub fn process(&self, pid: u64) -> Option<&KProcess> {
         self.processes.get(&pid)
+    }
+
+    /// Looks up a mutable process (used by HLE services such as `ldr:ro` to map
+    /// process code memory).
+    #[must_use]
+    pub fn process_mut(&mut self, pid: u64) -> Option<&mut KProcess> {
+        self.processes.get_mut(&pid)
     }
 
     /// Looks up a thread.
@@ -1011,9 +1026,16 @@ impl KernelContext {
         match number {
             svc::SET_HEAP_SIZE => {
                 let size = guest.read_register(1);
-                let base = self.set_heap_size(pid, size)?;
-                guest.write_register(0, 0);
-                guest.write_register(1, base);
+                match self.set_heap_size(pid, size) {
+                    Ok(base) => {
+                        guest.write_register(0, 0);
+                        guest.write_register(1, base);
+                    }
+                    Err(err) => {
+                        guest.write_register(0, result_code_x0(err));
+                        guest.write_register(1, 0);
+                    }
+                }
                 Ok(())
             }
             svc::SET_MEMORY_PERMISSION => {
@@ -1101,7 +1123,7 @@ impl KernelContext {
                 let timeout = guest.read_register(0) as i64;
                 if timeout > 0 {
                     self.sleeping_threads.insert(current_tid);
-                    self.block_thread(current_tid);
+                    self.block_thread_timed(current_tid, true);
                 } else {
                     let (prio, core) = self
                         .threads
@@ -1223,11 +1245,12 @@ impl KernelContext {
                 guest.write_register(0, 0);
                 Ok(())
             }
-            svc::CLEAR_EVENT | svc::RESET_SIGNAL => {
+            svc::CLEAR_EVENT => {
                 let handle = guest.read_register(0) as i32;
-                let id = self
-                    .resolve_event(pid, handle)
-                    .ok_or(SvcError::InvalidArgument)?;
+                let Some(id) = self.resolve_event(pid, handle) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    return Ok(());
+                };
                 // Both kernel-created and HLE service events clear: in C# every
                 // event is a `KEvent`, so `nn::os` clearing a service-vended
                 // system event (vsync, style-set updates) really un-latches it.
@@ -1237,6 +1260,38 @@ impl KernelContext {
                     event.lock().unwrap_or_else(PoisonError::into_inner).clear();
                 }
                 guest.write_register(0, 0);
+                Ok(())
+            }
+            svc::RESET_SIGNAL => {
+                // C# `Syscall.ResetSignal` -> `KReadableEvent.ClearIfSignaled`:
+                // returns `Success` only if the event was actually signalled
+                // (clearing it atomically), and `KernelResult.InvalidState`
+                // (0xFA01) when it was not signalled. `nn::os::TryWaitSystemEvent`
+                // relies on `InvalidState` to detect unsignalled events without
+                // spinning forever.
+                let handle = guest.read_register(0) as i32;
+                let Some(id) = self.resolve_event(pid, handle) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    return Ok(());
+                };
+                let was_signaled = if let Some(event) = self.events.get_mut(&id) {
+                    event.readable.clear_if_signaled()
+                } else if let Some(event) = self.service_events.get(&id) {
+                    event
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clear_if_signaled()
+                } else {
+                    false
+                };
+                if was_signaled {
+                    guest.write_register(0, 0);
+                } else {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_STATE),
+                    );
+                }
                 Ok(())
             }
             svc::WAIT_SYNCHRONIZATION => self.svc_wait_synchronization(guest, pid, current_tid),
@@ -1540,44 +1595,75 @@ impl KernelContext {
     // --- SVC implementations ---
 
     /// Grows or shrinks the process heap to `new_size`, allocating/freeing pages
-    /// and (un)mapping them as `Heap`. Returns the heap base address.
-    fn set_heap_size(&mut self, pid: u64, new_size: u64) -> Result<u64, SvcError> {
-        let (heap_base, current) = {
-            let process = self.processes.get(&pid).ok_or(SvcError::NoContext)?;
+    /// and (un)mapping them as `Heap`. Returns the heap base address, or an HOS
+    /// kernel [`ryujinx_horizon_common::Result`] written to `x0` on failure
+    /// (matching C# `Syscall.SetHeapSize` + `KPageTableBase.SetHeapSize`, so
+    /// games probing maximum available heap via binary search receive
+    /// `OutOfMemory` instead of aborting).
+    fn set_heap_size(
+        &mut self,
+        pid: u64,
+        new_size: u64,
+    ) -> Result<u64, ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+
+        if (new_size & (PAGE_SIZE - 1)) != 0 || new_size >= (1u64 << 34) {
+            return Err(kernel_result::INVALID_SIZE);
+        }
+
+        let (heap_base, heap_capacity, current) = {
+            let process = self
+                .processes
+                .get(&pid)
+                .ok_or(kernel_result::INVALID_STATE)?;
+            let layout = process.page_table.layout();
             (
-                process.page_table.layout().heap_region_start,
+                layout.heap_region_start,
+                layout
+                    .heap_region_end
+                    .saturating_sub(layout.heap_region_start),
                 process.heap_size,
             )
         };
+
+        if new_size > heap_capacity {
+            return Err(kernel_result::OUT_OF_MEMORY);
+        }
 
         if new_size > current {
             let pages = (new_size - current) / PAGE_SIZE;
             let list = self
                 .memory_manager
                 .region_mut(0)
-                .ok_or(SvcError::NoContext)?
+                .ok_or(kernel_result::OUT_OF_MEMORY)?
                 .allocate_pages(pages)
-                .map_err(|_| SvcError::InvalidArgument)?;
-            self.processes
+                .map_err(|_| kernel_result::OUT_OF_MEMORY)?;
+            let map_res = self
+                .processes
                 .get_mut(&pid)
-                .ok_or(SvcError::NoContext)?
+                .ok_or(kernel_result::INVALID_STATE)?
                 .page_table
                 .map_pages(
                     heap_base + current,
                     &list,
                     MemoryState::HEAP,
                     KMemoryPermission::READ_AND_WRITE,
-                )
-                .map_err(|_| SvcError::InvalidArgument)?;
+                );
+            if let Err(err) = map_res {
+                for node in list.nodes() {
+                    self.memory_manager
+                        .decrement_pages_reference_count(node.address, node.pages_count);
+                }
+                return Err(err);
+            }
         } else if new_size < current {
             let pages = (current - new_size) / PAGE_SIZE;
             let freed = self
                 .processes
                 .get_mut(&pid)
-                .ok_or(SvcError::NoContext)?
+                .ok_or(kernel_result::INVALID_STATE)?
                 .page_table
-                .unmap_pages(heap_base + new_size, pages, MemoryState::HEAP)
-                .map_err(|_| SvcError::InvalidArgument)?;
+                .unmap_pages(heap_base + new_size, pages, MemoryState::HEAP)?;
             // Return the freed physical pages to the pool (a real backend recovers
             // them; the bookkeeping-only backend yields an empty list).
             for node in freed.nodes() {
@@ -1588,7 +1674,7 @@ impl KernelContext {
 
         self.processes
             .get_mut(&pid)
-            .ok_or(SvcError::NoContext)?
+            .ok_or(kernel_result::INVALID_STATE)?
             .heap_size = new_size;
         Ok(heap_base)
     }
@@ -1798,47 +1884,96 @@ impl KernelContext {
     /// `svcCreateTransferMemory(out handle, address, size, permission)`: create a
     /// transfer-memory object over the calling process's own `[address, size)`
     /// range, borrowing those pages at `permission`, and return its handle.
-    /// Mirrors C# `Syscall.CreateTransferMemory`.
+    /// Mirrors C# `Syscall.CreateTransferMemory`, returning Horizon kernel
+    /// `Result` codes in `x0` rather than aborting on guest validation errors.
     fn svc_create_transfer_memory(
         &mut self,
         guest: &mut impl GuestContext,
         pid: u64,
     ) -> Result<(), SvcError> {
+        use ryujinx_horizon_common::kernel_result;
         let address = guest.read_register(1);
         let size = guest.read_register(2);
-        let permission = KMemoryPermission::from_bits_truncate(guest.read_register(3) as u32);
+        let raw_perm = guest.read_register(3) as u32;
+        let permission = KMemoryPermission::from_bits_truncate(raw_perm);
 
-        // Validate like the kernel: page-aligned address/size, non-zero, no
-        // overflow, and a permission of None / R / RW (Write-only is rejected).
-        if address % PAGE_SIZE != 0
-            || size == 0
-            || size % PAGE_SIZE != 0
-            || address.checked_add(size).is_none()
-            || permission.bits() & !KMemoryPermission::READ_AND_WRITE.bits() != 0
+        // Validate like C# `Syscall.CreateTransferMemory`.
+        if address % PAGE_SIZE != 0 {
+            guest.write_register(
+                0,
+                u64::from(kernel_result::INVALID_ADDRESS.error_code() as u32),
+            );
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(
+                0,
+                u64::from(kernel_result::INVALID_SIZE.error_code() as u32),
+            );
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+        if address.checked_add(size).is_none() {
+            guest.write_register(
+                0,
+                u64::from(kernel_result::INVALID_MEM_STATE.error_code() as u32),
+            );
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+        if raw_perm & !KMemoryPermission::READ_AND_WRITE.bits() != 0
             || permission == KMemoryPermission::WRITE
         {
-            return Err(SvcError::InvalidArgument);
+            guest.write_register(
+                0,
+                u64::from(kernel_result::INVALID_PERMISSION.error_code() as u32),
+            );
+            guest.write_register(1, 0);
+            return Ok(());
         }
 
-        let page_list = self
+        let page_list = match self
             .processes
             .get_mut(&pid)
             .ok_or(SvcError::NoContext)?
             .page_table
             .borrow_transfer_memory(address, size, permission)
-            .map_err(|_| SvcError::InvalidArgument)?;
+        {
+            Ok(pages) => pages,
+            Err(err) => {
+                guest.write_register(0, u64::from(err.error_code() as u32));
+                guest.write_register(1, 0);
+                return Ok(());
+            }
+        };
 
         let id = self.next_object_id;
         self.next_object_id += 1;
-        self.transfer_memories
-            .insert(id, KTransferMemory::new(pid, page_list, permission));
-        let handle = self
+        let handle = match self
             .processes
             .get_mut(&pid)
             .ok_or(SvcError::NoContext)?
             .handle_table
             .generate_handle(KObjectId::TransferMemory(id))
-            .map_err(|_| SvcError::InvalidArgument)?;
+        {
+            Ok(h) => h,
+            Err(_) => {
+                if let Some(process) = self.processes.get_mut(&pid) {
+                    let _ = process.page_table.unborrow_transfer_memory(address, size);
+                }
+                guest.write_register(
+                    0,
+                    u64::from(kernel_result::HANDLE_TABLE_FULL.error_code() as u32),
+                );
+                guest.write_register(1, 0);
+                return Ok(());
+            }
+        };
+        self.transfer_memories.insert(
+            id,
+            KTransferMemory::new_borrowed(pid, address, size, page_list, permission),
+        );
         guest.write_register(0, 0);
         guest.write_register(1, handle as u64);
         Ok(())
@@ -1971,7 +2106,8 @@ impl KernelContext {
 
         // A zero timeout polls: nothing is signalled, so report `TimedOut`
         // without parking (C# `KSynchronization.WaitFor`).
-        if guest.read_register(3) == 0 {
+        let timeout = i64::from_ne_bytes(guest.read_register(3).to_ne_bytes());
+        if timeout == 0 {
             guest.write_register(0, u64::from(timed_out_code()));
             return Ok(());
         }
@@ -2008,7 +2144,7 @@ impl KernelContext {
                 cancelled: false,
             },
         );
-        self.block_thread(current_tid);
+        self.block_thread_timed(current_tid, timeout > 0);
         Ok(())
     }
 
@@ -2365,6 +2501,8 @@ impl KernelContext {
                     continue;
                 }
                 thread.sched_state = ThreadSchedState::RUNNING;
+                thread.wait_generation = thread.wait_generation.wrapping_add(1);
+                thread.wait_has_timeout = false;
                 let (prio, core) = (thread.priority, thread.active_core);
                 self.scheduler.make_runnable(tid, prio, core);
             }
@@ -2526,7 +2664,7 @@ impl KernelContext {
             self.condvar_mutex_address.insert(tid, mutex);
             let prio = self.threads.get(&tid).map_or(0, |t| t.priority);
             self.arbiter.wait_condvar(cond_var, tid, prio);
-            self.block_thread(tid);
+            self.block_thread_timed(tid, timeout > 0);
         }
         mutex_value
     }
@@ -2631,6 +2769,41 @@ impl KernelContext {
         }
     }
 
+    /// Returns `tid`'s current monotonic wait generation (used to tag
+    /// `KTimeManager` future invocations so stale timer callbacks cannot time
+    /// out a subsequent wait on the same thread).
+    #[must_use]
+    pub fn current_wait_generation(&self, tid: ThreadId) -> u64 {
+        self.threads.get(&tid).map_or(0, |t| t.wait_generation)
+    }
+
+    /// Fire a wait timeout for `tid` (the `KTimeManager` worker's `TimeUp`)
+    /// only if `tid` is still blocked in the exact finite-timeout wait tagged
+    /// with `generation`.
+    pub fn condvar_timeout_with_memory_for_generation<G: GuestContext>(
+        &mut self,
+        _guest: &mut G,
+        tid: ThreadId,
+        generation: u64,
+    ) -> bool {
+        self.condvar_timeout_for_generation(tid, generation)
+    }
+
+    /// Fire a wait timeout for `tid` only if `tid` is still blocked in the
+    /// exact finite-timeout wait tagged with `generation`.
+    pub fn condvar_timeout_for_generation(&mut self, tid: ThreadId, generation: u64) -> bool {
+        let matches = self.threads.get(&tid).is_some_and(|t| {
+            !t.is_runnable()
+                && !t.terminated
+                && t.wait_has_timeout
+                && t.wait_generation == generation
+        });
+        if !matches {
+            return false;
+        }
+        self.condvar_timeout(tid)
+    }
+
     /// Fire a wait timeout for `tid` (the `KTimeManager` worker's `TimeUp`).
     ///
     /// Matches C# `KThread.TimeUp` + `KAddressArbiter.WaitProcessWideKeyAtomic`:
@@ -2648,8 +2821,16 @@ impl KernelContext {
 
     /// Fire a wait timeout for `tid` (C# `KThread.TimeUp`). Removes `tid` from
     /// any sleep, condvar, contended-condvar mutex wait, arbiter wait, or sync
-    /// wait and wakes it with `TimedOut`.
+    /// wait and wakes it with `TimedOut`. Refuses to wake an infinite wait
+    /// (`wait_has_timeout == false`).
     pub fn condvar_timeout(&mut self, tid: ThreadId) -> bool {
+        if !self
+            .threads
+            .get(&tid)
+            .is_some_and(|t| !t.is_runnable() && !t.terminated && t.wait_has_timeout)
+        {
+            return false;
+        }
         if self.sleeping_threads.remove(&tid) {
             self.wake_threads(&[tid]);
             return true;
@@ -2762,7 +2943,7 @@ impl KernelContext {
         let prio = self.threads.get(&tid).map_or(0, |t| t.priority);
         self.arbiter.register_arbiter_waiter(address, tid, prio);
         self.arbiter_timed_out.insert(tid);
-        self.block_thread(tid);
+        self.block_thread_timed(tid, timeout > 0);
         // `X0` is finalised by the CPU runtime via `take_arbiter_result` on wake.
     }
 
@@ -2875,8 +3056,14 @@ impl KernelContext {
     }
 
     fn block_thread(&mut self, tid: ThreadId) {
+        self.block_thread_timed(tid, false);
+    }
+
+    fn block_thread_timed(&mut self, tid: ThreadId, has_timeout: bool) {
         if let Some(thread) = self.threads.get_mut(&tid) {
             thread.sched_state = ThreadSchedState::PAUSED;
+            thread.wait_generation = thread.wait_generation.wrapping_add(1);
+            thread.wait_has_timeout = has_timeout;
             let (prio, core) = (thread.priority, thread.active_core);
             self.scheduler.make_unrunnable(tid, prio, core);
         }
@@ -3139,6 +3326,61 @@ mod tests {
             .unwrap();
         assert_eq!(guest.read_register(0), u64::from(invalid_handle_code()));
         assert_eq!(guest.read_register(1), 0);
+    }
+
+    #[test]
+    fn reset_signal_returns_invalid_state_when_event_unsignaled() {
+        // C# `KReadableEvent.ClearIfSignaled`: `svcResetSignal` succeeds once
+        // for a signalled event (clearing it) and returns `InvalidState`
+        // (0xFA01) when unsignalled, whereas `svcClearEvent` always succeeds.
+        let (mut kernel, _pid, main_tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+
+        kernel
+            .handle_svc(svc::CREATE_EVENT, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        let writable = guest.read_register(1);
+        let readable = guest.read_register(2);
+
+        // Initially unsignalled -> ResetSignal returns InvalidState.
+        guest.write_register(0, readable);
+        kernel
+            .handle_svc(svc::RESET_SIGNAL, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_STATE)
+        );
+
+        // Signal -> first ResetSignal succeeds and clears; second returns InvalidState.
+        guest.write_register(0, writable);
+        kernel
+            .handle_svc(svc::SIGNAL_EVENT, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        guest.write_register(0, readable);
+        kernel
+            .handle_svc(svc::RESET_SIGNAL, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        guest.write_register(0, readable);
+        kernel
+            .handle_svc(svc::RESET_SIGNAL, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_STATE)
+        );
+
+        // ClearEvent always succeeds even when unsignalled.
+        guest.write_register(0, readable);
+        kernel
+            .handle_svc(svc::CLEAR_EVENT, &mut guest, main_tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
     }
 
     #[test]
@@ -4244,6 +4486,29 @@ mod tests {
         let info = guest.read_memory(0x1000, 0x28);
         let state = u32::from_le_bytes(info[16..20].try_into().unwrap());
         assert_eq!(state, 0x0); // Unmapped again
+
+        // Oversized heap probe (e.g. binary-search memory sizing) must return
+        // OutOfMemory in X0 with X1=0 rather than aborting via SvcError.
+        guest.write_register(1, 0x1_C000_0000); // 7 GiB > 6964 MiB pool
+        kernel
+            .handle_svc(svc::SET_HEAP_SIZE, &mut guest, tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY)
+        );
+        assert_eq!(guest.read_register(1), 0);
+
+        // Unaligned heap size returns InvalidSize in X0.
+        guest.write_register(1, 0x123);
+        kernel
+            .handle_svc(svc::SET_HEAP_SIZE, &mut guest, tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_SIZE)
+        );
+        assert_eq!(guest.read_register(1), 0);
     }
 
     #[test]
@@ -4361,7 +4626,72 @@ mod tests {
 
     #[test]
     fn create_transfer_memory_validates_arguments() {
-        let (mut kernel, _pid, tid) = kernel_with_thread();
+        use std::collections::BTreeMap;
+
+        use ryujinx_horizon_common::kernel_result;
+
+        use crate::memory::{KPageList, PAGE_SIZE, PageTableBackend};
+
+        #[derive(Debug, Default)]
+        struct TestTrackingBackend {
+            map: BTreeMap<u64, u64>,
+        }
+        impl PageTableBackend for TestTrackingBackend {
+            fn map_pages(
+                &mut self,
+                va: u64,
+                page_list: &KPageList,
+                _permission: KMemoryPermission,
+            ) -> Result<(), ryujinx_horizon_common::Result> {
+                let mut cur = va;
+                for node in page_list.nodes() {
+                    for i in 0..node.pages_count {
+                        self.map.insert(cur, node.address + i * PAGE_SIZE);
+                        cur += PAGE_SIZE;
+                    }
+                }
+                Ok(())
+            }
+            fn unmap(
+                &mut self,
+                va: u64,
+                pages_count: u64,
+            ) -> Result<(), ryujinx_horizon_common::Result> {
+                for i in 0..pages_count {
+                    self.map.remove(&(va + i * PAGE_SIZE));
+                }
+                Ok(())
+            }
+            fn reprotect(
+                &mut self,
+                _va: u64,
+                _pages_count: u64,
+                _permission: KMemoryPermission,
+            ) -> Result<(), ryujinx_horizon_common::Result> {
+                Ok(())
+            }
+            fn get_physical_regions(&self, va: u64, pages_count: u64) -> KPageList {
+                let mut list = KPageList::new();
+                for i in 0..pages_count {
+                    if let Some(&pa) = self.map.get(&(va + i * PAGE_SIZE)) {
+                        list.add_range(pa, 1);
+                    }
+                }
+                list
+            }
+        }
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process_with_backend(
+                0x0100_0000_0000_8000,
+                "App",
+                all_svcs(),
+                Box::new(TestTrackingBackend::default()),
+            )
+            .unwrap();
+        let tid = kernel.create_thread(pid, "main", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(tid);
         let mut guest = MockGuest::new();
         let aligned = 0x8000_0000u64;
 
@@ -4369,24 +4699,67 @@ mod tests {
         guest.write_register(1, aligned);
         guest.write_register(2, 0x1000);
         guest.write_register(3, u64::from(KMemoryPermission::WRITE.bits()));
+        kernel
+            .handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid)
+            .unwrap();
         assert_eq!(
-            kernel.handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid),
-            Err(SvcError::InvalidArgument)
+            guest.read_register(0),
+            u64::from(kernel_result::INVALID_PERMISSION.error_code() as u32)
         );
 
-        // Unaligned address and zero/!page size are rejected.
+        // Unaligned address and zero/!page size return exact kernel Results.
         guest.write_register(3, u64::from(KMemoryPermission::READ.bits()));
         guest.write_register(1, aligned + 1);
+        kernel
+            .handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid)
+            .unwrap();
         assert_eq!(
-            kernel.handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid),
-            Err(SvcError::InvalidArgument)
+            guest.read_register(0),
+            u64::from(kernel_result::INVALID_ADDRESS.error_code() as u32)
         );
         guest.write_register(1, aligned);
         guest.write_register(2, 0);
+        kernel
+            .handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid)
+            .unwrap();
         assert_eq!(
-            kernel.handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid),
-            Err(SvcError::InvalidArgument)
+            guest.read_register(0),
+            u64::from(kernel_result::INVALID_SIZE.error_code() as u32)
         );
+
+        // Closing a transfer-memory handle unborrows the pages so the same heap
+        // range can be re-borrowed cleanly.
+        let heap = kernel
+            .process(pid)
+            .unwrap()
+            .page_table
+            .layout()
+            .heap_region_start;
+        guest.write_register(1, 0x2000);
+        kernel
+            .handle_svc(svc::SET_HEAP_SIZE, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        guest.write_register(1, heap);
+        guest.write_register(2, 0x2000);
+        guest.write_register(3, u64::from(KMemoryPermission::NONE.bits()));
+        kernel
+            .handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        let handle = guest.read_register(1) as i32;
+        assert_ne!(handle, 0);
+
+        // Closing the handle restores RW + NONE so a second CreateTransferMemory succeeds.
+        assert!(kernel.close_handle(pid, handle));
+        guest.write_register(1, heap);
+        guest.write_register(2, 0x2000);
+        guest.write_register(3, u64::from(KMemoryPermission::READ.bits()));
+        kernel
+            .handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
     }
 
     #[test]
@@ -4776,5 +5149,46 @@ mod tests {
         assert!(kernel.thread(waiter).unwrap().is_runnable());
         assert_eq!(kernel.take_condvar_result(waiter), timed_out_code());
         assert_eq!(kernel.arbiter.condvar_waiter_count(condvar_addr), 0);
+    }
+
+    #[test]
+    fn stale_timer_generation_cannot_timeout_subsequent_infinite_or_finite_wait() {
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel.create_process(1, "App", all_svcs()).unwrap();
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 0);
+        kernel.start_thread(waiter);
+
+        // Wait #1: finite condvar wait (1 ms).
+        kernel.condvar_wait(0x1000, 0x1004, 0x2000_0001, waiter, 1_000_000);
+        let gen1 = kernel.current_wait_generation(waiter);
+
+        // Woken early by signal (racing a `KTimeManager` timer already popped for `gen1`).
+        let (woken, _) = kernel.condvar_signal(0x1004, 1);
+        assert_eq!(woken, vec![waiter]);
+        assert_eq!(kernel.take_condvar_result(waiter), 0);
+
+        // Wait #2: infinite `nn::os::WaitEvent` condvar wait (`timeout = -1`).
+        kernel.condvar_wait(0x1000, 0x1008, 0x2000_0001, waiter, -1);
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        // Neither a stale `gen1` timer nor even an untagged `condvar_timeout` may wake an infinite wait!
+        assert!(!kernel.condvar_timeout_for_generation(waiter, gen1));
+        assert!(!kernel.condvar_timeout(waiter));
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+
+        // Wake Wait #2 by signal, then enter Wait #3 (a NEW finite wait).
+        let (woken2, _) = kernel.condvar_signal(0x1008, 1);
+        assert_eq!(woken2, vec![waiter]);
+        assert_eq!(kernel.take_condvar_result(waiter), 0);
+
+        kernel.condvar_wait(0x1000, 0x100C, 0x2000_0001, waiter, 5_000_000);
+        let gen3 = kernel.current_wait_generation(waiter);
+        assert_ne!(gen1, gen3);
+        // Stale timer from `gen1` must NOT prematurely time out `gen3`!
+        assert!(!kernel.condvar_timeout_for_generation(waiter, gen1));
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        // Matching timer for `gen3` DOES time out `gen3`.
+        assert!(kernel.condvar_timeout_for_generation(waiter, gen3));
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert_eq!(kernel.take_condvar_result(waiter), timed_out_code());
     }
 }

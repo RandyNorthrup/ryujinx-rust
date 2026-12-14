@@ -441,6 +441,29 @@ impl<R: Renderer> TextureGroup<R> {
         }
     }
 
+    /// Clear GPU-modified flags on all tracking handles in the group.
+    pub(crate) fn clear_modified_all(&self) {
+        for group in self.handles.lock().iter() {
+            group.set_modified(false);
+        }
+    }
+
+    /// Whether any tracking handle in the group is currently marked GPU-modified.
+    pub(crate) fn any_modified(&self) -> bool {
+        self.handles.lock().iter().any(|g| g.modified())
+    }
+
+    /// Reprotect all dirty CPU tracking handles in the group without uploading.
+    pub(crate) fn reprotect_all(&self) {
+        for group in self.handles.lock().iter() {
+            for handle in group.handles() {
+                if handle.dirty() {
+                    handle.reprotect(false);
+                }
+            }
+        }
+    }
+
     /// Whether any tracking handle relevant to the given view range is dirty.
     /// When `consume` is set, dirty handles are reprotected (their dirty flag is
     /// cleared) as they are observed. Mirrors C# `CheckDirty`.

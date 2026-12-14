@@ -4,7 +4,6 @@
 //! [`GpuAccessor`](ryujinx_graphics_shader::gpu_accessor::GpuAccessor) trait
 //! using cached data from disk instead of live GPU memory.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -45,7 +44,7 @@ pub struct DiskCacheGpuAccessor {
     /// First error encountered during a trait method. The trait returns plain
     /// values (no `Result`), so errors are stored here for the caller to check
     /// after shader translation completes.
-    error: RefCell<Option<DiskCacheLoadError>>,
+    error: Arc<Mutex<Option<DiskCacheLoadError>>>,
 }
 
 impl DiskCacheGpuAccessor {
@@ -101,19 +100,27 @@ impl DiskCacheGpuAccessor {
             is_vulkan,
             has_geometry_shader,
             supports_quads,
-            error: RefCell::new(None),
+            error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Returns a shared handle to the internal error slot so callers that box
+    /// this accessor into `Box<dyn GpuAccessor>` can inspect load failures
+    /// after decode/translation finishes.
+    #[must_use]
+    pub fn error_slot(&self) -> Arc<Mutex<Option<DiskCacheLoadError>>> {
+        Arc::clone(&self.error)
     }
 
     /// Takes the stored error, if any. Call after shader translation to check
     /// whether a cache load failure occurred.
     pub fn take_error(&self) -> Option<DiskCacheLoadError> {
-        self.error.borrow_mut().take()
+        self.error.lock().take()
     }
 
     /// Stores an error if none has been set yet.
     fn set_error(&self, result: DiskCacheLoadResult) {
-        let mut err = self.error.borrow_mut();
+        let mut err = self.error.lock();
         if err.is_none() {
             *err = Some(DiskCacheLoadError::from_result(result));
         }
@@ -591,6 +598,28 @@ mod tests {
         let val = accessor.constant_buffer_1_read(0);
         assert_eq!(val, 0);
         let err = accessor.take_error().expect("should have error");
+        assert_eq!(err.result, DiskCacheLoadResult::InvalidCb1DataLength);
+    }
+
+    #[test]
+    fn error_slot_observes_invalid_cb1_after_boxing() {
+        let accessor = DiskCacheGpuAccessor::new(
+            test_caps(),
+            vec![],
+            vec![],
+            test_old_spec_state_compute(),
+            new_spec_state(),
+            ResourceCounts::default(),
+            0,
+            false,
+        );
+        let error_slot = accessor.error_slot();
+        let boxed: Box<dyn GpuAccessorTrait> = Box::new(accessor);
+        assert_eq!(boxed.constant_buffer_1_read(0), 0);
+        let err = error_slot
+            .lock()
+            .take()
+            .expect("error_slot must capture InvalidCb1DataLength");
         assert_eq!(err.result, DiskCacheLoadResult::InvalidCb1DataLength);
     }
 

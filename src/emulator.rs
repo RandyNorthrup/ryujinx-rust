@@ -548,7 +548,7 @@ pub fn run_headless(
         }
         if !handle.is_finished() {
             stop.store(true, std::sync::atomic::Ordering::Release);
-            let grace = std::time::Instant::now() + Duration::from_secs(3);
+            let grace = std::time::Instant::now() + Duration::from_secs(15);
             while !handle.is_finished() && std::time::Instant::now() < grace {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -603,6 +603,8 @@ fn build_save_sizes(nacp: Option<&ryujinx_libhac::nacp::Nacp>) -> ApplicationSav
         user_account_save_data_journal_size: to_i64(n.user_account_save_data_journal_size()),
         device_save_data_size: to_i64(n.device_save_data_size()),
         device_save_data_journal_size: to_i64(n.device_save_data_journal_size()),
+        bcat_delivery_cache_storage_size: to_i64(n.bcat_delivery_cache_storage_size()),
+        temporary_storage_size: to_i64(n.temporary_storage_size()),
         cache_storage_size: to_i64(n.cache_storage_size()),
         cache_storage_journal_size: to_i64(n.cache_storage_journal_size()),
     })
@@ -658,17 +660,35 @@ fn load_rom_and_storage(
                     Arc::clone(&upd_map),
                 )))
             } else {
-                app.romfs.clone().map(|loc| {
-                    Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&base_map)))
-                        as Arc<dyn DataStorage>
-                })
+                let pkg_map = if app.romfs_from_update {
+                    Arc::clone(&upd_map)
+                } else {
+                    Arc::clone(&base_map)
+                };
+                app.romfs
+                    .clone()
+                    .map(|loc| Arc::new(NcaRomFsStorage::new(loc, pkg_map)) as Arc<dyn DataStorage>)
             };
             return Ok((app, vec![base_map, upd_map], storage));
         }
     }
 
-    let app = match ext.as_str() {
-        "nsp" => load_application_from_nsp(base_bytes, keys, 0)?,
+    let sniffed = if base_bytes.get(0x100..0x104) == Some(b"HEAD") {
+        "xci"
+    } else if base_bytes.get(0x10..0x14) == Some(b"NRO0") {
+        "nro"
+    } else if base_bytes.get(0x0..0x4) == Some(b"NSO0") {
+        "nso"
+    } else if base_bytes.get(0x0..0x4) == Some(b"PFS0") && ext != "nsz" {
+        "nsp"
+    } else {
+        ext.as_str()
+    };
+
+    let app = match sniffed {
+        "nsp" => load_application_from_nsp(base_bytes, keys, 0).or_else(|nsp_err| {
+            load_application_from_nsz(base_bytes, keys, 0).map_err(|_| nsp_err)
+        })?,
         "xci" => load_application_from_xci(base_bytes, keys, 0)?,
         "nsz" => load_application_from_nsz(base_bytes, keys, 0)?,
         "nro" => load_application_from_nro(base_bytes, 0)?,

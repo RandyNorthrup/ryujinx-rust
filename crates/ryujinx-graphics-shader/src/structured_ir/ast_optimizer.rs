@@ -2,6 +2,8 @@
 
 #![allow(clippy::missing_const_for_fn, clippy::missing_panics_doc)]
 
+use std::collections::VecDeque;
+
 use crate::ir::{Instruction, OperandType};
 
 use super::ast_node::{AstArena, AstBlockType, AstNodeData, NodeId};
@@ -13,14 +15,19 @@ use super::structured_function::StructuredFunction;
 ///
 /// When `debug_mode` is true, expression propagation is skipped to ease
 /// comparison with the disassembly.
-pub fn optimize(arena: &mut AstArena, function: &mut StructuredFunction, debug_mode: bool) {
+pub fn optimize(
+    arena: &mut AstArena,
+    function: &mut StructuredFunction,
+    debug_mode: bool,
+    collapse_else_if: bool,
+) {
     let main_block = function.main_block;
 
     if !debug_mode {
         propagate_expressions(arena, function, main_block);
     }
 
-    remove_empty_blocks(arena, main_block);
+    remove_empty_blocks(arena, main_block, collapse_else_if);
 }
 
 /// Propagates single-def/single-use expressions inline.
@@ -112,10 +119,19 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
                     arena.set_block_condition(use_node, Some(source));
                 }
             }
-            AstNodeData::Operation { sources, .. }
-            | AstNodeData::TextureOperation { sources, .. } => {
+            AstNodeData::Operation {
+                sources,
+                sources_count,
+                ..
+            }
+            | AstNodeData::TextureOperation {
+                sources,
+                sources_count,
+                ..
+            } => {
                 let mut new_sources = sources.clone();
-                for s in &mut new_sources {
+                let limit = sources_count.min(new_sources.len());
+                for s in &mut new_sources[..limit] {
                     if *s == prop_var {
                         *s = source;
                     }
@@ -145,15 +161,16 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
 }
 
 /// Removes empty blocks, converting empty if+else pairs as needed.
-fn remove_empty_blocks(arena: &mut AstArena, main_block: NodeId) {
-    let mut pending = vec![main_block];
+fn remove_empty_blocks(arena: &mut AstArena, main_block: NodeId, collapse_else_if: bool) {
+    let mut pending = VecDeque::new();
+    pending.push_back(main_block);
 
-    while let Some(block) = pending.pop() {
+    while let Some(block) = pending.pop_front() {
         let children = arena.block_children(block);
 
         for child in &children {
             if arena.is_block(*child) {
-                pending.push(*child);
+                pending.push_back(*child);
             }
         }
 
@@ -182,7 +199,8 @@ fn remove_empty_blocks(arena: &mut AstArena, main_block: NodeId) {
             } else if bt == AstBlockType::Else {
                 arena.block_remove(parent, block);
             }
-        } else if is_if
+        } else if collapse_else_if
+            && is_if
             && arena.block_type(parent) == AstBlockType::Else
             && arena.block_child_count(parent) == (if has_else { 2 } else { 1 })
         {
@@ -204,5 +222,65 @@ fn remove_empty_blocks(arena: &mut AstArena, main_block: NodeId) {
                 arena.turn_into_else_if(block, cond);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::StorageKind;
+    use crate::translation::aggregate_type::AggregateType;
+
+    fn build_if_else_if_ast() -> (AstArena, StructuredFunction) {
+        let mut arena = AstArena::new();
+        let main_block = arena.alloc_block(AstBlockType::Main, None);
+        let c1 = arena.alloc_local(AggregateType::BOOL);
+        let c2 = arena.alloc_local(AggregateType::BOOL);
+        let nop1 =
+            arena.alloc_operation(Instruction::RETURN, StorageKind::None, false, 0, vec![], 0);
+        let nop2 =
+            arena.alloc_operation(Instruction::RETURN, StorageKind::None, false, 0, vec![], 0);
+
+        let if1 = arena.alloc_block(AstBlockType::If, Some(c1));
+        arena.block_add(if1, nop1);
+        let else1 = arena.alloc_block(AstBlockType::Else, None);
+        let if2 = arena.alloc_block(AstBlockType::If, Some(c2));
+        arena.block_add(if2, nop2);
+        arena.block_add(else1, if2);
+
+        arena.block_add(main_block, if1);
+        arena.block_add(main_block, else1);
+
+        let func = StructuredFunction::new(
+            main_block,
+            "main".to_string(),
+            AggregateType::VOID,
+            vec![],
+            vec![],
+        );
+        (arena, func)
+    }
+
+    #[test]
+    fn spirv_mode_preserves_nested_else_if_without_collapsing() {
+        let (mut arena, mut func) = build_if_else_if_ast();
+        optimize(&mut arena, &mut func, true, false);
+        let children = arena.block_children(func.main_block);
+        assert_eq!(children.len(), 2);
+        assert_eq!(arena.block_type(children[0]), AstBlockType::If);
+        assert_eq!(arena.block_type(children[1]), AstBlockType::Else);
+        let inner = arena.block_children(children[1]);
+        assert_eq!(inner.len(), 1);
+        assert_eq!(arena.block_type(inner[0]), AstBlockType::If);
+    }
+
+    #[test]
+    fn glsl_mode_collapses_else_if() {
+        let (mut arena, mut func) = build_if_else_if_ast();
+        optimize(&mut arena, &mut func, true, true);
+        let children = arena.block_children(func.main_block);
+        assert_eq!(children.len(), 2);
+        assert_eq!(arena.block_type(children[0]), AstBlockType::If);
+        assert_eq!(arena.block_type(children[1]), AstBlockType::ElseIf);
     }
 }

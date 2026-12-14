@@ -256,4 +256,35 @@ mod tests {
             Some(AudioSessionResult::OperationFailed)
         );
     }
+
+    #[test]
+    fn update_and_released_buffer_tags_syncs_buffer_event() {
+        let manager = manager();
+        let memory: Arc<dyn AudioMemoryManager> = Arc::new(ZeroMemory);
+        let event = Arc::new(SignalCounter::new());
+        let (system, _) = manager
+            .open_audio_out(
+                memory,
+                Arc::clone(&event) as _,
+                "",
+                SampleFormat::PcmInt16,
+                48000,
+                2,
+            )
+            .expect("open audio out");
+
+        system.start().unwrap();
+        system.append_buffer(10, 0x1000, 1920).unwrap();
+        system.append_buffer(20, 0x2000, 1920).unwrap();
+
+        // Pop only 1 of 2 released buffers: event stays signaled because tag 20 remains.
+        assert_eq!(system.update_and_released_buffer_tags(1), vec![10]);
+        assert!(event.count() > 0);
+
+        // Pop the final released buffer: event is cleared atomically so waiters never
+        // observe a stale signal with 0 released buffers left.
+        assert_eq!(system.update_and_released_buffer_tags(4), vec![20]);
+        assert_eq!(event.count(), 0);
+        system.stop();
+    }
 }

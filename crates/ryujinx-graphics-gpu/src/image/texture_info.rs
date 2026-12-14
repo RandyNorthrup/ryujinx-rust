@@ -136,6 +136,61 @@ impl TextureInfo {
             ..*self
         }
     }
+
+    /// Creates texture information for a mipmap level view of `parent`.
+    ///
+    /// Mirrors C# `TextureInfo.CreateInfoForLevelView`.
+    #[must_use]
+    pub fn create_info_for_level_view(
+        &self,
+        parent: &Self,
+        first_level: i32,
+        parent_format: bool,
+    ) -> Self {
+        let mut width = (parent.width >> first_level).max(1);
+        let mut height = (parent.height >> first_level).max(1);
+
+        if parent.format_info.is_compressed() && !self.format_info.is_compressed() {
+            let bw = i32::from(parent.format_info.block_width);
+            let bh = i32::from(parent.format_info.block_height);
+            width = (width + bw - 1) / bw;
+            height = (height + bh - 1) / bh;
+        } else if !parent.format_info.is_compressed() && self.format_info.is_compressed() {
+            width *= i32::from(self.format_info.block_width);
+            height *= i32::from(self.format_info.block_height);
+        }
+
+        let depth_or_layers = if self.target == Target::Texture3D {
+            (parent.depth_or_layers >> first_level).max(1)
+        } else {
+            self.depth_or_layers
+        };
+
+        let mut target = self.target;
+        let mut samples_in_x = self.samples_in_x;
+        let mut samples_in_y = self.samples_in_y;
+
+        if target == Target::Texture2D && parent.target == Target::Texture2DMultisample {
+            target = Target::Texture2DMultisample;
+            samples_in_x = parent.samples_in_x;
+            samples_in_y = parent.samples_in_y;
+        }
+
+        Self {
+            width,
+            height,
+            depth_or_layers,
+            samples_in_x,
+            samples_in_y,
+            target,
+            format_info: if parent_format {
+                parent.format_info
+            } else {
+                self.format_info
+            },
+            ..*self
+        }
+    }
 }
 
 impl Default for TextureInfo {

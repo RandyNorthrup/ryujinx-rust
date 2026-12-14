@@ -523,7 +523,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     #[allow(clippy::too_many_arguments)]
     pub fn commit_compute_bindings(
         &mut self,
-        pipeline: &R::Pipeline,
+        renderer: &R,
         read_cbuf_word: impl Fn(usize, i32, i32) -> i32,
         memory_manager: &MemoryManager,
         physical_memory: &Arc<PhysicalMemory>,
@@ -537,7 +537,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         sampler_pool_cache.tick();
 
         self.compute.commit_bindings(
-            pipeline,
+            renderer,
             read_cbuf_word,
             memory_manager,
             physical_memory,
@@ -562,7 +562,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
     #[allow(clippy::too_many_arguments)]
     pub fn commit_graphics_bindings(
         &mut self,
-        pipeline: &R::Pipeline,
+        renderer: &R,
         read_cbuf_word: impl Fn(usize, i32, i32) -> i32,
         memory_manager: &MemoryManager,
         physical_memory: &Arc<PhysicalMemory>,
@@ -576,7 +576,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         sampler_pool_cache.tick();
 
         let commit = self.graphics.commit_bindings(
-            pipeline,
+            renderer,
             read_cbuf_word,
             memory_manager,
             physical_memory,
@@ -587,7 +587,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             support_buffer_updater,
         );
 
-        let scale_mismatch = self.update_render_targets(pipeline);
+        let scale_mismatch = self.update_render_targets(renderer.pipeline());
 
         GraphicsBindingsCommit {
             spec_state_matches: commit.spec_state_matches,
@@ -813,7 +813,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::TextureManager;
-    use crate::engine::test_utils::{MockPipeline, MockRenderer};
+    use crate::engine::test_utils::MockRenderer;
     use crate::engine::types::SamplerIndex;
     // The binding-table tests use the engine's record-nothing mock renderer;
     // the render-target tests build real `Texture`s, which need the
@@ -1214,7 +1214,7 @@ mod tests {
         mgr.set_graphics_sampler_pool(0x12000, 3, SamplerIndex::Independently);
 
         let commit = mgr.commit_graphics_bindings(
-            &MockPipeline,
+            &MockRenderer,
             |_, _, _| 0,
             &mm,
             &pm,

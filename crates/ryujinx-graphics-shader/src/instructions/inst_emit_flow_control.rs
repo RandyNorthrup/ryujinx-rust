@@ -22,7 +22,7 @@ use crate::ir::register_consts;
 use crate::ir::{Operand, RegisterType};
 use crate::translation::emitter_context::{self, EmitterContext};
 
-use super::inst_emit_condition_code::get_condition;
+use super::inst_emit_condition_code::{get_condition, get_condition_with_default};
 use super::inst_emit_helper::get_src_reg;
 
 // =======================================================================
@@ -190,7 +190,7 @@ pub fn exit(context: &mut EmitterContext) {
             context.return_void();
         }
     } else {
-        let cond = get_condition(context, op.ccc());
+        let cond = get_condition_with_default(context, op.ccc(), emitter_context::IR_FALSE);
 
         // Skip if condition is constant false.
         if cond == emitter_context::const_val(emitter_context::IR_FALSE) {

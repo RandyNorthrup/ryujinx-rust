@@ -386,6 +386,12 @@ mod vi_command {
     pub const SET_LAYER_SCALING_MODE: u32 = 2101;
     /// `ConvertScalingMode(u32 source) -> u64 destination` (5.0.0+).
     pub const CONVERT_SCALING_MODE: u32 = 2102;
+    /// `GetIndirectLayerImageMap(s64 w, s64 h, s64 handle, u64 aruid, pid) -> (s64 w, s64 h, buf)`.
+    pub const GET_INDIRECT_LAYER_IMAGE_MAP: u32 = 2450;
+    /// `GetIndirectLayerImageCropMap(...) -> (s64 w, s64 h, buf)`.
+    pub const GET_INDIRECT_LAYER_IMAGE_CROP_MAP: u32 = 2451;
+    /// `GetIndirectLayerImageRequiredMemoryInfo(u64 width, u64 height) -> (u64 size, u64 align)`.
+    pub const GET_INDIRECT_LAYER_IMAGE_REQUIRED_MEMORY_INFO: u32 = 2460;
     /// `GetDisplayVsyncEvent(u64 display_id) -> handle<copy, event>`.
     pub const GET_DISPLAY_VSYNC_EVENT: u32 = 5202;
 }
@@ -428,6 +434,8 @@ mod rc {
     /// An operation referenced an object that does not exist (`vi` module 114);
     /// also `vi` `InvalidArguments`.
     pub const ILLEGAL_OPERATION: u32 = result(114, 1);
+    /// `vi` `InvalidLayerSize`: negative layer width or height.
+    pub const INVALID_LAYER_SIZE: u32 = result(114, 4);
     /// `vi` `InvalidScalingMode`: a valid-but-unconvertible source scaling mode.
     pub const INVALID_SCALING_MODE: u32 = result(114, 6);
     /// `vi` `InvalidValue`: an unknown display name or id.
@@ -616,6 +624,47 @@ impl IpcService for ApplicationDisplayService {
                     _ => ServiceReply::err(rc::ILLEGAL_OPERATION),            // InvalidArguments
                 };
             }
+            // GetIndirectLayerImageRequiredMemoryInfo(u64 width, u64 height) -> (u64 size, u64 alignment).
+            // Matches C# `ApplicationDisplayService.GetIndirectLayerImageRequiredMemoryInfo`:
+            // linear A8B8G8R8 surface with 64-byte pitch alignment, 64-row height alignment,
+            // 0x1000 alignment, rounded up to a 0x20000-byte granularity.
+            vi_command::GET_INDIRECT_LAYER_IMAGE_REQUIRED_MEMORY_INFO => {
+                let Some(width) = ctx
+                    .input
+                    .get(0..8)
+                    .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+                else {
+                    return ServiceReply::err(rc::ILLEGAL_OPERATION);
+                };
+                let Some(height) = ctx
+                    .input
+                    .get(8..16)
+                    .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+                else {
+                    return ServiceReply::err(rc::ILLEGAL_OPERATION);
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                let (w, h) = (width as i32, height as i32);
+                if w < 0 || h < 0 {
+                    return ServiceReply::err(rc::INVALID_LAYER_SIZE);
+                }
+                let (size, alignment) = indirect_layer_a8b8g8r8_memory_info(w, h);
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&alignment.to_le_bytes());
+                return ServiceReply::ok(out);
+            }
+            // GetIndirectLayerImageMap(s64 w, s64 h, s64 handle, u64 aruid, pid) -> (s64 w, s64 h, buf)
+            // GetIndirectLayerImageCropMap(f32 x, f32 y, f32 cw, f32 ch, s64 w, s64 h, s64 handle, u64 aruid) -> (s64 w, s64 h, buf)
+            // When no library applet has drawn into the indirect layer, C# returns
+            // `ViResult.Success` with `(0, 0)` (or zeroed output buffer).
+            vi_command::GET_INDIRECT_LAYER_IMAGE_MAP
+            | vi_command::GET_INDIRECT_LAYER_IMAGE_CROP_MAP => {
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(&0i64.to_le_bytes());
+                out.extend_from_slice(&0i64.to_le_bytes());
+                return ServiceReply::ok(out);
+            }
             _ => {}
         }
         let read_u64 = |offset: usize| {
@@ -712,6 +761,23 @@ impl IpcService for ApplicationDisplayService {
     fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
         std::mem::take(&mut self.pending_events)
     }
+}
+
+/// Computes the `(size, alignment)` required for a linear `A8B8G8R8` indirect
+/// layer of dimensions `width x height`, mirroring C#
+/// `ApplicationDisplayService.GetA8B8G8R8LayerSize`.
+#[allow(clippy::cast_sign_loss)]
+const fn indirect_layer_a8b8g8r8_memory_info(width: i32, height: i32) -> (u64, u64) {
+    const DEFAULT_ALIGNMENT: u64 = 0x1000;
+    const DEFAULT_SIZE: u64 = 0x20000;
+
+    let row_bytes = (width as u64).saturating_mul(4);
+    let pitch = (row_bytes.saturating_add(63)) & !63;
+    let aligned_height = ((height as u64).saturating_add(63)) & !63;
+    let memory_size = pitch.saturating_mul(aligned_height);
+    let required = (memory_size.saturating_add(DEFAULT_ALIGNMENT - 1)) & !(DEFAULT_ALIGNMENT - 1);
+    let size = required.div_ceil(DEFAULT_SIZE).saturating_mul(DEFAULT_SIZE);
+    (size, DEFAULT_ALIGNMENT)
 }
 
 /// The `vi` manager display service (`IManagerDisplayService`).
@@ -1400,5 +1466,36 @@ mod tests {
         dm.close_layer(a).unwrap();
         dm.close_layer(b).unwrap();
         assert_eq!(dm.layer_count(), 0);
+    }
+
+    #[test]
+    fn indirect_layer_required_memory_info_matches_a8b8g8r8_layout() {
+        let mut svc = ApplicationDisplayService::new();
+        let req = crate::sf::hipc::HipcMessage::default();
+        let mut input = Vec::new();
+        input.extend_from_slice(&1280u64.to_le_bytes());
+        input.extend_from_slice(&720u64.to_le_bytes());
+        let ctx = crate::sf::service::ServiceContext {
+            command_id: super::vi_command::GET_INDIRECT_LAYER_IMAGE_REQUIRED_MEMORY_INFO,
+            input: &input,
+            request: &req,
+        };
+        let reply = svc.dispatch(&ctx);
+        assert_eq!(reply.result, 0);
+        assert_eq!(reply.output.len(), 16);
+        let size = u64::from_le_bytes(reply.output[0..8].try_into().unwrap());
+        let alignment = u64::from_le_bytes(reply.output[8..16].try_into().unwrap());
+        // 1280 * 4 = 5120 (64B aligned); 720 aligned up to 64 = 768; 5120 * 768 = 0x3C0000.
+        assert_eq!(size, 0x003C_0000);
+        assert_eq!(alignment, 0x1000);
+
+        let map_ctx = crate::sf::service::ServiceContext {
+            command_id: super::vi_command::GET_INDIRECT_LAYER_IMAGE_MAP,
+            input: &[],
+            request: &req,
+        };
+        let map_reply = svc.dispatch(&map_ctx);
+        assert_eq!(map_reply.result, 0);
+        assert_eq!(map_reply.output, [0u8; 16]);
     }
 }

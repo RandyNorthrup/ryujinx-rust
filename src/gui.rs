@@ -1671,7 +1671,7 @@ impl RyujinxGui {
                     text(format!("Master Volume ({:.0}%):", self.config.audio_volume * 100.0))
                         .width(180),
                     slider(0.0..=1.0, self.config.audio_volume, Message::VolumeChanged)
-                        .step(0.05)
+                        .step(0.05_f32)
                         .width(240),
                 ]
                 .spacing(10)

@@ -10,11 +10,12 @@ use std::collections::HashMap;
 use crate::enums::TextureHandleType;
 use crate::gpu_accessor::GpuAccessor;
 use crate::ir::{
-    BasicBlock, Instruction, IrNode, Operand, OperandType, Operation, StorageKind, TextureFlags,
-    TextureOperation,
+    BasicBlock, Instruction, IrNode, Operand, OperandType, Operation, PhiNode, StorageKind,
+    TextureFlags, TextureOperation,
 };
 use crate::texture_handle;
 use crate::translation::emitter_context;
+use crate::translation::optimizations::utils;
 use crate::translation::resource_manager::ResourceManager;
 
 /// NVN texture handle constant buffer index.
@@ -36,41 +37,48 @@ struct VkRewrite {
     ldc_elem_index: Operand,
 }
 
-/// Builds a map from `LocalVariable` id to the index of the operation
-/// in `block.operations` that defines it.
-fn build_def_map(block: &BasicBlock) -> HashMap<i32, usize> {
+/// Builds a map from `LocalVariable` id to `(block_index, op_index)` across
+/// the entire shader CFG (mirroring C#'s `operand.AsgOp` links).
+fn build_def_map(blocks: &[BasicBlock]) -> HashMap<i32, (usize, usize)> {
     let mut map = HashMap::new();
-    for (idx, node) in block.operations.iter().enumerate() {
-        if let Some(d) = node.dest() {
-            if d.op_type == OperandType::LocalVariable {
-                map.insert(d.value, idx);
+    for (blk_idx, block) in blocks.iter().enumerate() {
+        for (idx, node) in block.operations.iter().enumerate() {
+            if let Some(d) = node.dest() {
+                if d.op_type == OperandType::LocalVariable {
+                    map.insert(d.value, (blk_idx, idx));
+                }
             }
         }
     }
     map
 }
 
-/// Looks up the defining [`Operation`] for a `LocalVariable` operand.
+/// Looks up the defining [`Operation`] for a `LocalVariable` operand anywhere
+/// in `blocks`.
 fn find_def_op<'a>(
-    block: &'a BasicBlock,
-    def_map: &HashMap<i32, usize>,
+    blocks: &'a [BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
     operand: Operand,
 ) -> Option<&'a Operation> {
     if operand.op_type != OperandType::LocalVariable {
         return None;
     }
-    let &idx = def_map.get(&operand.value)?;
-    block.operations[idx].as_operation()
+    let &(blk_idx, idx) = def_map.get(&operand.value)?;
+    blocks[blk_idx].operations[idx].as_operation()
 }
 
-/// Runs the bindless-to-array lowering over `block` for OpenGL.
-pub fn run_pass_ogl(block: &mut BasicBlock, resource_manager: &mut ResourceManager) {
-    let def_map = build_def_map(block);
+/// Runs the bindless-to-array lowering over `blocks[block_index]` for OpenGL.
+pub fn run_pass_ogl(
+    blocks: &mut [BasicBlock],
+    block_index: usize,
+    resource_manager: &mut ResourceManager,
+) {
+    let def_map = build_def_map(blocks);
 
-    // Collect rewrites: (tex_op_index, insertion_index, cbuf_slot, base_offset, index_source_var)
+    // Collect rewrites: (tex_op_index, base_offset, index_source_var)
     let mut rewrites: Vec<(usize, i32, Operand)> = Vec::new();
 
-    for (node_idx, node) in block.operations.iter().enumerate() {
+    for (node_idx, node) in blocks[block_index].operations.iter().enumerate() {
         let IrNode::TextureOp(tex_op) = node else {
             continue;
         };
@@ -78,7 +86,7 @@ pub fn run_pass_ogl(block: &mut BasicBlock, resource_manager: &mut ResourceManag
             continue;
         }
         let handle_src = tex_op.op.sources[0];
-        let Some(handle_asg_op) = find_def_op(block, &def_map, handle_src) else {
+        let Some(handle_asg_op) = find_def_op(blocks, &def_map, handle_src) else {
             continue;
         };
 
@@ -106,21 +114,21 @@ pub fn run_pass_ogl(block: &mut BasicBlock, resource_manager: &mut ResourceManag
         let ldc_src2 = *handle_asg_op.source(2);
 
         // Walk: ldc_src2 -> ShiftRightU32 -> ShiftRightU32 -> Add
-        let Some(shr_op) = find_def_op(block, &def_map, ldc_src2) else {
+        let Some(shr_op) = find_def_op(blocks, &def_map, ldc_src2) else {
             continue;
         };
         if shr_op.inst != Instruction::SHIFT_RIGHT_U32 {
             continue;
         }
 
-        let Some(shr_op2) = find_def_op(block, &def_map, *shr_op.source(0)) else {
+        let Some(shr_op2) = find_def_op(blocks, &def_map, *shr_op.source(0)) else {
             continue;
         };
         if shr_op2.inst != Instruction::SHIFT_RIGHT_U32 {
             continue;
         }
 
-        let Some(add_op) = find_def_op(block, &def_map, *shr_op2.source(0)) else {
+        let Some(add_op) = find_def_op(blocks, &def_map, *shr_op2.source(0)) else {
             continue;
         };
         if add_op.inst != Instruction::ADD {
@@ -137,6 +145,8 @@ pub fn run_pass_ogl(block: &mut BasicBlock, resource_manager: &mut ResourceManag
 
         rewrites.push((node_idx, base_offset, source));
     }
+
+    let block = &mut blocks[block_index];
 
     // Apply rewrites in reverse order to preserve indices.
     for (node_idx, base_offset, source) in rewrites.into_iter().rev() {
@@ -168,28 +178,46 @@ pub fn run_pass_ogl(block: &mut BasicBlock, resource_manager: &mut ResourceManag
     }
 }
 
-/// Runs the bindless-to-array lowering over `block` for Vulkan.
+/// Runs the bindless-to-array lowering over `blocks[block_index]` for Vulkan.
 pub fn run_pass(
-    block: &mut BasicBlock,
+    blocks: &mut [BasicBlock],
+    block_index: usize,
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
 ) {
-    let def_map = build_def_map(block);
-    let rewrites = collect_vk_rewrites(block, &def_map, resource_manager, gpu_accessor);
-    apply_vk_rewrites(block, resource_manager, rewrites);
+    let phi_nodes: Vec<PhiNode> = blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter_map(|n| match n {
+            IrNode::Phi(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    let def_map = build_def_map(blocks);
+    let rewrites = collect_vk_rewrites(
+        blocks,
+        block_index,
+        &phi_nodes,
+        &def_map,
+        resource_manager,
+        gpu_accessor,
+    );
+    apply_vk_rewrites(&mut blocks[block_index], resource_manager, rewrites);
 }
 
 /// Scans for Vulkan bindless rewrite candidates.
 #[allow(clippy::too_many_lines)]
 fn collect_vk_rewrites(
-    block: &BasicBlock,
-    def_map: &HashMap<i32, usize>,
+    blocks: &[BasicBlock],
+    block_index: usize,
+    phi_nodes: &[PhiNode],
+    def_map: &HashMap<i32, (usize, usize)>,
     resource_manager: &ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
 ) -> Vec<VkRewrite> {
     let mut rewrites: Vec<VkRewrite> = Vec::new();
 
-    for (node_idx, node) in block.operations.iter().enumerate() {
+    for (node_idx, node) in blocks[block_index].operations.iter().enumerate() {
         let IrNode::TextureOp(tex_op) = node else {
             continue;
         };
@@ -197,10 +225,11 @@ fn collect_vk_rewrites(
             continue;
         }
 
-        let bindless_handle = tex_op.op.sources[0];
+        let bindless_handle =
+            utils::find_last_operation(tex_op.op.sources[0], blocks, block_index, phi_nodes, true);
 
         // Try to resolve through the def chain.
-        let Some(mut handle_asg_op) = find_def_op(block, def_map, bindless_handle) else {
+        let Some(mut handle_asg_op) = find_def_op(blocks, def_map, bindless_handle) else {
             continue;
         };
 
@@ -210,20 +239,32 @@ fn collect_vk_rewrites(
 
         // Check for BitwiseOr pattern (separate sampler handle).
         if handle_asg_op.inst == Instruction::BITWISE_OR {
-            let src0 = *handle_asg_op.source(0);
-            let src1 = *handle_asg_op.source(1);
+            let src0 = utils::find_last_operation(
+                *handle_asg_op.source(0),
+                blocks,
+                block_index,
+                phi_nodes,
+                true,
+            );
+            let src1 = utils::find_last_operation(
+                *handle_asg_op.source(1),
+                blocks,
+                block_index,
+                phi_nodes,
+                true,
+            );
 
             if src0.op_type == OperandType::ConstantBuffer
-                && find_def_op(block, def_map, src1).is_some()
+                && find_def_op(blocks, def_map, src1).is_some()
             {
-                handle_asg_op = find_def_op(block, def_map, src1).unwrap();
+                handle_asg_op = find_def_op(blocks, def_map, src1).unwrap();
                 secondary_cbuf_slot = src0.cbuf_slot();
                 secondary_cbuf_offset = src0.cbuf_offset();
                 has_secondary_handle = true;
-            } else if find_def_op(block, def_map, src0).is_some()
+            } else if find_def_op(blocks, def_map, src0).is_some()
                 && src1.op_type == OperandType::ConstantBuffer
             {
-                handle_asg_op = find_def_op(block, def_map, src0).unwrap();
+                handle_asg_op = find_def_op(blocks, def_map, src0).unwrap();
                 secondary_cbuf_slot = src1.cbuf_slot();
                 secondary_cbuf_offset = src1.cbuf_offset();
                 has_secondary_handle = true;
@@ -233,8 +274,6 @@ fn collect_vk_rewrites(
         }
 
         if let Some(rw) = try_build_vk_rewrite(
-            block,
-            def_map,
             resource_manager,
             gpu_accessor,
             handle_asg_op,
@@ -253,8 +292,6 @@ fn collect_vk_rewrites(
 /// Tries to build a Vulkan rewrite from a validated handle-assign operation.
 #[allow(clippy::too_many_arguments)]
 fn try_build_vk_rewrite(
-    block: &BasicBlock,
-    def_map: &HashMap<i32, usize>,
     resource_manager: &ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     handle_asg_op: &Operation,
@@ -289,10 +326,6 @@ fn try_build_vk_rewrite(
     {
         return None;
     }
-
-    // This triggers a use of def_map even though we don't further chain --
-    // suppress the unused parameter lint by referencing it.
-    let _ = find_def_op(block, def_map, ldc_vec_index);
 
     let (cbuf_slot, handle_index) = if has_secondary_handle {
         (

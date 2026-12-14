@@ -399,10 +399,42 @@ impl ServerManager {
         }
     }
 
+    /// Allocates a fresh HLE handle guaranteed disjoint from `KHandleTable`
+    /// kernel handles (`0x0000_8000..=0x3FFF_83FF`) and pseudo-handles
+    /// (`0xFFFF_8000`/`0xFFFF_8001`).
+    ///
+    /// Allocates `2..=0x7FFF` first, then jumps straight to
+    /// `0x4000_0000..=0x7FFF_FFFE` (bit 30 set, bit 31 clear), wrapping safely
+    /// while skipping any still-live session/event/memory handle.
+    fn alloc_handle(&mut self) -> u32 {
+        const KERNEL_RANGE_START: u32 = 0x8000;
+        const HIGH_START: u32 = 0x4000_0000;
+        const HIGH_END: u32 = 0x7FFF_FFFE;
+        loop {
+            let mut candidate = self.next_handle;
+            if (KERNEL_RANGE_START..HIGH_START).contains(&candidate)
+                || candidate > HIGH_END
+                || candidate <= SM_HANDLE
+            {
+                candidate = HIGH_START;
+            }
+            self.next_handle = if candidate == HIGH_END {
+                HIGH_START
+            } else {
+                candidate + 1
+            };
+            if !self.sessions.contains_key(&candidate)
+                && !self.events.contains_key(&candidate)
+                && !self.memories.contains_key(&candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
     /// Register a waitable event under a fresh handle, returning the handle.
     fn register_event(&mut self, event: ServiceEvent) -> u32 {
-        let handle = self.next_handle;
-        self.next_handle += 1;
+        let handle = self.alloc_handle();
         self.events.insert(handle, event);
         handle
     }
@@ -442,8 +474,7 @@ impl ServerManager {
 
     /// Register a memory region under a fresh handle, returning the handle.
     fn register_memory(&mut self, memory: ServiceMemory) -> u32 {
-        let handle = self.next_handle;
-        self.next_handle += 1;
+        let handle = self.alloc_handle();
         self.memories.insert(handle, memory);
         handle
     }
@@ -497,16 +528,14 @@ impl ServerManager {
         if let Some(factory) = self.factories.get(&name) {
             let service = factory();
             let slot_id = self.alloc_object_slot(service);
-            let handle = self.next_handle;
-            self.next_handle += 1;
+            let handle = self.alloc_handle();
             self.sessions.insert(handle, SessionRef::Object(slot_id));
             return Some(handle);
         }
         if !self.services.contains_key(&name) {
             return None;
         }
-        let handle = self.next_handle;
-        self.next_handle += 1;
+        let handle = self.alloc_handle();
         self.sessions.insert(handle, SessionRef::Named(name));
         Some(handle)
     }
@@ -514,8 +543,7 @@ impl ServerManager {
     /// Register a sub-object under a fresh session handle, returning the handle.
     fn register_object(&mut self, object: Box<dyn IpcService>) -> u32 {
         let slot_id = self.alloc_object_slot(object);
-        let handle = self.next_handle;
-        self.next_handle += 1;
+        let handle = self.alloc_handle();
         self.sessions.insert(handle, SessionRef::Object(slot_id));
         handle
     }
@@ -862,8 +890,7 @@ impl ServerManager {
                 SessionRef::Object(slot_id)
             }
         };
-        let new_handle = self.next_handle;
-        self.next_handle += 1;
+        let new_handle = self.alloc_handle();
         self.sessions.insert(new_handle, new_ref);
         encode_reply(
             kind,
@@ -892,8 +919,7 @@ impl ServerManager {
             SessionRef::Object(slot_id) => self.retain_object_slot(slot_id),
             SessionRef::Domain(domain_id) => self.retain_domain_slot(domain_id),
         }
-        let clone_handle = self.next_handle;
-        self.next_handle += 1;
+        let clone_handle = self.alloc_handle();
         self.sessions.insert(clone_handle, session_ref);
         encode_reply(
             kind,
@@ -2255,5 +2281,20 @@ mod tests {
             server.has_handle(copied_handle),
             "CopyFromCurrentDomain yields a live handle"
         );
+    }
+
+    #[test]
+    fn alloc_handle_skips_kernel_handle_table_range() {
+        let mut server = ServerManager::new();
+        server.next_handle = 0x7FFE;
+        assert_eq!(server.alloc_handle(), 0x7FFE);
+        assert_eq!(server.alloc_handle(), 0x7FFF);
+        // Must skip 0x8000..0x4000_0000 (KHandleTable range, including main thread 0x8000).
+        assert_eq!(server.alloc_handle(), 0x4000_0000);
+        assert_eq!(server.alloc_handle(), 0x4000_0001);
+        // Wraps cleanly at 0x7FFF_FFFE without entering kernel/pseudo-handle ranges.
+        server.next_handle = 0x7FFF_FFFE;
+        assert_eq!(server.alloc_handle(), 0x7FFF_FFFE);
+        assert_eq!(server.alloc_handle(), 0x4000_0000);
     }
 }

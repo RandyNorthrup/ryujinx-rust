@@ -25,7 +25,12 @@
 //! process/thread-local state through plain loads, formats into a stack buffer
 //! with no allocation, and emits with a single `write(2)`.
 
+#[cfg(windows)]
+use core::ffi::c_void;
+#[cfg(unix)]
 use core::ffi::{c_int, c_void};
+#[cfg(windows)]
+use core::sync::atomic::{AtomicBool, AtomicPtr};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::cell::Cell;
 use std::sync::{Once, RwLock, Weak};
@@ -35,8 +40,18 @@ use std::sync::{Once, RwLock, Weak};
 static GUEST_BASE: AtomicU64 = AtomicU64::new(0);
 /// Byte span of the guest address-space reservation.
 static GUEST_SPAN: AtomicU64 = AtomicU64::new(0);
-/// Installs the `sigaction`s exactly once per process.
+/// Installs the OS exception/signal handler exactly once per process.
 static INSTALL: Once = Once::new();
+/// Registered Windows Vectored Exception Handler handle (for one-shot removal
+/// before diagnostic dumps on fatal guest faults).
+#[cfg(windows)]
+static VEH_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+/// Re-entrancy guard for fatal guest-fault reporting on Windows (Windows
+/// keeps an in-flight VEH node referenced until the callback returns, so
+/// `RemoveVectoredExceptionHandler` alone cannot stop a nested fault inside the
+/// same handler from re-entering `veh_handler`).
+#[cfg(windows)]
+static FATAL_FAULT_REPORTING: AtomicBool = AtomicBool::new(false);
 /// Maximum guest ranges `RYUJINX_FAULT_DUMP` may watch.
 const FAULT_DUMP_SLOTS: usize = 4;
 /// Guest ranges to hex-dump when a guest fault is reported, packed as
@@ -149,12 +164,14 @@ fn record_window(base: u64, span: u64) {
 
 /// Install the guest-fault handler and record the guest address-space window.
 ///
-/// Idempotent: the `sigaction`s are installed once per process; later calls just
-/// refresh the window (each executor run rebases the reservation).
+/// Idempotent: the OS handler (`sigaction` on Unix, Vectored Exception Handler
+/// on Windows) is installed once per process; later calls just refresh the
+/// window (each executor run rebases the reservation).
 pub fn install(base: u64, span: u64) {
     record_window(base, span);
     parse_fault_dump_env();
     INSTALL.call_once(|| {
+        #[cfg(unix)]
         // SAFETY: `handler` is an `extern "C"` SA_SIGINFO handler that performs
         // only async-signal-safe work; `sigaction` for a valid signal with a
         // zeroed-then-populated struct cannot fail.
@@ -166,6 +183,13 @@ pub fn install(base: u64, span: u64) {
             for sig in [libc::SIGSEGV, libc::SIGBUS] {
                 libc::sigaction(sig, &raw const action, core::ptr::null_mut());
             }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+            // SAFETY: `veh_handler` is a valid `extern "system"` VEH callback.
+            let handle = unsafe { AddVectoredExceptionHandler(1, Some(veh_handler)) };
+            VEH_HANDLE.store(handle, Ordering::Release);
         }
     });
 }
@@ -245,6 +269,7 @@ pub fn classify_guest_fault(fault: u64, base: u64, span: u64) -> Option<u64> {
 /// default disposition and returns so the faulting instruction re-executes and
 /// terminates the process with the signal -- faithful for an unhandled guest
 /// data abort, and a host fault we never claimed crashes unchanged.
+#[cfg(unix)]
 extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut c_void) {
     let fault = if info.is_null() {
         0
@@ -267,7 +292,13 @@ extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut c_void) 
     if let Some(guest_va) = classify_guest_fault(fault, base, span) {
         let pc = CURRENT_GUEST_PC.try_with(Cell::get).unwrap_or(0);
         let ctx_base = CURRENT_GUEST_CTX.try_with(Cell::get).unwrap_or(0);
-        report(sig, guest_va, fault, pc, fault_is_write(ctx));
+        report(
+            sig == libc::SIGBUS,
+            guest_va,
+            fault,
+            pc,
+            fault_is_write(ctx),
+        );
         // Best-effort, async-signal-safe dump of the faulting instruction word
         // and the guest register file (so the null base register is identifiable).
         // Reset the disposition to default FIRST so a fault while reading a stale
@@ -291,10 +322,156 @@ extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut c_void) 
     }
 }
 
+/// Windows Vectored Exception Handler mirroring [`handler`] on Unix.
+///
+/// Handles `EXCEPTION_ACCESS_VIOLATION`: offers the fault to memory-tracking
+/// consultants first (returning `EXCEPTION_CONTINUE_EXECUTION` when consumed so
+/// the faulting guest store retries), and otherwise reports an unhandled guest
+/// window fault before chaining to the default crash handler.
+#[cfg(windows)]
+unsafe extern "system" fn veh_handler(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, RemoveVectoredExceptionHandler,
+    };
+
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: Windows passes a valid `EXCEPTION_POINTERS` to VEH callbacks.
+    let record = unsafe { (*info).ExceptionRecord };
+    if record.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: `record` was checked non-null.
+    let rec = unsafe { &*record };
+    if rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec.NumberParameters < 2 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let access_kind = rec.ExceptionInformation[0];
+    let is_write = match access_kind {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let fault = rec.ExceptionInformation[1] as u64;
+
+    if consult_tracking(fault, is_write.unwrap_or(true)) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    let base = GUEST_BASE.load(Ordering::Relaxed);
+    let span = GUEST_SPAN.load(Ordering::Relaxed);
+    if let Some(guest_va) = classify_guest_fault(fault, base, span) {
+        if FATAL_FAULT_REPORTING.swap(true, Ordering::AcqRel) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let pc = CURRENT_GUEST_PC.try_with(Cell::get).unwrap_or(0);
+        let ctx_base = CURRENT_GUEST_CTX.try_with(Cell::get).unwrap_or(0);
+        report(false, guest_va, fault, pc, is_write);
+        let handle = VEH_HANDLE.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !handle.is_null() {
+            // SAFETY: removes this one-shot handler before diagnostic reads.
+            unsafe {
+                RemoveVectoredExceptionHandler(handle);
+            }
+        }
+        report_faulting_insn(base, pc);
+        report_block_words(base, pc);
+        report_registers(ctx_base);
+        report_pointed_memory(base, span, ctx_base);
+        report_backtrace(base, span, ctx_base);
+        report_caller_code(base, ctx_base);
+        report_fault_dump(base, span);
+    } else if !FATAL_FAULT_REPORTING.swap(true, Ordering::AcqRel) {
+        let pc = CURRENT_GUEST_PC.try_with(Cell::get).unwrap_or(0);
+        let ctx_base = CURRENT_GUEST_CTX.try_with(Cell::get).unwrap_or(0);
+        let mut buf = SigBuf::new();
+        buf.push(b"\n[host-fault] AV addr=");
+        buf.push_hex(fault);
+        buf.push(b" ex_addr=");
+        buf.push_hex(rec.ExceptionAddress as u64);
+        buf.push(b" guest_base=");
+        buf.push_hex(base);
+        buf.push(b" guest_pc=");
+        buf.push_hex(pc);
+        buf.push(b"\n");
+        buf.flush();
+        report_registers(ctx_base);
+        report_backtrace(base, span, ctx_base);
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Checks whether `[addr, addr + len)` is backed by readable committed host
+/// memory so diagnostic dumps skip unmapped guest pointers (e.g. small integer
+/// registers like `x2 = 0x1448`) instead of aborting before printing the
+/// backtrace and caller code.
+#[cfg(windows)]
+fn is_host_readable(addr: u64, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOPY, VirtualQuery,
+    };
+
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len as u64) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        // SAFETY: `VirtualQuery` is read-only and never faults on arbitrary addresses.
+        let queried = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                &raw mut mbi,
+                core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 || mbi.State != MEM_COMMIT {
+            return false;
+        }
+        let prot = mbi.Protect;
+        if (prot & PAGE_GUARD) != 0 || prot == PAGE_NOACCESS {
+            return false;
+        }
+        let base_prot = prot & 0xFF;
+        let readable = matches!(
+            base_prot,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        if !readable {
+            return false;
+        }
+        let region_end = (mbi.BaseAddress as u64).saturating_add(mbi.RegionSize as u64);
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
+}
+
+#[cfg(not(windows))]
+const fn is_host_readable(_addr: u64, _len: usize) -> bool {
+    true
+}
+
 /// Dump the faulting instruction word (read from the executing guest code page
 /// at `base + pc`). Best-effort: only when a window base is known.
 fn report_faulting_insn(base: u64, pc: u64) {
-    if base == 0 || pc == 0 {
+    if base == 0 || pc == 0 || !is_host_readable(base + pc, 4) {
         return;
     }
     let mut buf = SigBuf::new();
@@ -311,7 +488,7 @@ fn report_faulting_insn(base: u64, pc: u64) {
 /// so the precise faulting instruction (the published PC is the block entry) can
 /// be decoded offline -- e.g. the `LDR Wt, [Xn, #imm]` whose `Xn` is null.
 fn report_block_words(base: u64, pc: u64) {
-    if base == 0 || pc == 0 {
+    if base == 0 || pc == 0 || !is_host_readable(base + pc, 64) {
         return;
     }
     let mut i: u64 = 0;
@@ -349,6 +526,9 @@ fn report_caller_code(base: u64, ctx_base: u64) {
         return;
     }
     let start = lr - 0x2c; // 11 words before the return address, then the BL site
+    if !is_host_readable(base + start, 48) {
+        return;
+    }
     let mut i: u64 = 0;
     while i < 12 {
         let mut buf = SigBuf::new();
@@ -386,7 +566,7 @@ fn report_backtrace(base: u64, span: u64, ctx_base: u64) {
     buf.push(b"[guest-fault] backtrace: lr=");
     buf.push_hex(lr);
     let mut depth = 0;
-    while depth < 16 && fp != 0 && fp < span && fp % 8 == 0 {
+    while depth < 16 && fp != 0 && fp < span && fp % 8 == 0 && is_host_readable(base + fp, 16) {
         // SAFETY: `base + fp` is an in-window, 8-aligned guest stack address; its
         // page is mapped (the faulting thread's live stack). Bounds checked above.
         let next_fp = unsafe { core::ptr::read_unaligned((base + fp) as *const u64) };
@@ -458,7 +638,11 @@ fn report_pointed_memory(base: u64, span: u64, ctx_base: u64) {
         reg += 1;
         // A plausible guest data pointer: inside the window, off the first page
         // (nulls), and 8-aligned enough to read u64s.
-        if value < 0x1000 || value.saturating_add(0x40) >= span || value % 8 != 0 {
+        if value < 0x1000
+            || value.saturating_add(0x40) >= span
+            || value % 8 != 0
+            || !is_host_readable(base + value, 0x40)
+        {
             continue;
         }
         let mut duplicate = false;
@@ -512,20 +696,16 @@ fn fault_is_write(ctx: *mut c_void) -> Option<bool> {
 
 /// Fallback when the machine context's fault direction is not decoded for this
 /// platform.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn fault_is_write(_ctx: *mut c_void) -> Option<bool> {
     None
 }
 
-/// Emit the guest-fault report with a single async-signal-safe `write(2)`.
-fn report(sig: c_int, guest_va: u64, host_addr: u64, pc: u64, write: Option<bool>) {
+/// Emit the guest-fault report with a single low-level stderr write.
+fn report(is_sigbus: bool, guest_va: u64, host_addr: u64, pc: u64, write: Option<bool>) {
     let mut buf = SigBuf::new();
     buf.push(b"\n[guest-fault] ");
-    buf.push(if sig == libc::SIGBUS {
-        b"SIGBUS "
-    } else {
-        b"SIGSEGV "
-    });
+    buf.push(if is_sigbus { b"SIGBUS " } else { b"SIGSEGV " });
     buf.push(match write {
         Some(true) => b"write",
         Some(false) => b"read",
@@ -595,10 +775,31 @@ impl SigBuf {
 
     /// Write the assembled bytes to stderr.
     fn flush(&self) {
+        #[cfg(unix)]
         // SAFETY: `write(2)` of a valid pointer/length to stderr (fd 2) is
         // async-signal-safe.
         unsafe {
             libc::write(2, self.bytes.as_ptr().cast(), self.len);
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::WriteFile;
+            use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+            // SAFETY: writes directly to the stderr Win32 handle with no heap allocation.
+            unsafe {
+                let handle = GetStdHandle(STD_ERROR_HANDLE);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    let mut written: u32 = 0;
+                    WriteFile(
+                        handle,
+                        self.bytes.as_ptr(),
+                        self.len as u32,
+                        &raw mut written,
+                        core::ptr::null_mut(),
+                    );
+                }
+            }
         }
     }
 }

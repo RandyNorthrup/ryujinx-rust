@@ -6,6 +6,7 @@
 //! no-op implementation here, the mock names used throughout the engine tests
 //! alias the `NullRenderer` family.
 
+#[allow(unused_imports)]
 pub use crate::null_renderer::{
     NullPipeline as MockPipeline, NullProgram as MockProgram, NullRenderer as MockRenderer,
 };

@@ -29,7 +29,7 @@ pub struct VulkanProgram {
     /// using set-0 embedded SPIR-V).
     layout_entry: Option<Arc<PipelineLayoutEntry>>,
     /// The SPIR-V each module was built from, retained for disk shader caching.
-    spirv: Vec<(ShaderStage, Vec<u8>)>,
+    spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
 }
 
 /// Stable on-disk ordinal for a shader stage.
@@ -165,7 +165,12 @@ impl VulkanProgram {
                 None
             } else {
                 let key = PipelineLayoutKey::from_resource_layout(&info.resource_layout);
-                Some(device.layout_cache().get_or_create(device.device(), key)?)
+                Some(device.layout_cache().get_or_create(
+                    device.device(),
+                    key,
+                    device.descriptor_update_after_bind_supported(),
+                    device.descriptor_partially_bound_supported(),
+                )?)
             }
         } else {
             None
@@ -177,7 +182,7 @@ impl VulkanProgram {
             device,
             modules,
             layout_entry,
-            spirv,
+            spirv: Arc::new(spirv),
         })
     }
 

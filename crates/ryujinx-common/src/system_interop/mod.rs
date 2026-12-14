@@ -79,9 +79,9 @@ pub fn host_volume_space(path: &std::path::Path, free: bool) -> Option<u64> {
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
-            &mut free_bytes_available,
-            &mut total_number_of_bytes,
-            &mut total_number_of_free_bytes,
+            &raw mut free_bytes_available,
+            &raw mut total_number_of_bytes,
+            &raw mut total_number_of_free_bytes,
         )
     };
     if ok == 0 {

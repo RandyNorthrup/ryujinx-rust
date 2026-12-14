@@ -121,10 +121,6 @@ pub enum AstNodeData {
         block_type: AstBlockType,
         /// Condition expression (operand or operation node).
         condition: Option<NodeId>,
-        /// Extra AND condition (used by goto elimination).
-        and_condition: Option<NodeId>,
-        /// Extra OR condition (used by goto elimination).
-        or_condition: Option<NodeId>,
         /// Ordered child nodes.
         children: Vec<NodeId>,
     },
@@ -223,8 +219,6 @@ impl AstArena {
         let id = self.alloc(AstNodeData::Block {
             block_type,
             condition,
-            and_condition: None,
-            or_condition: None,
             children: Vec::new(),
         });
         // A block is a use of its condition operand (mirrors the C#
@@ -537,36 +531,40 @@ impl AstArena {
         }
     }
 
-    /// Returns the AND condition of a block.
-    #[must_use]
-    pub fn block_and_condition(&self, block: NodeId) -> Option<NodeId> {
-        match &self.entries[block.0 as usize].data {
-            AstNodeData::Block { and_condition, .. } => *and_condition,
-            _ => None,
-        }
+    /// Combines the block's condition with `cond` via `LogicalAnd`
+    /// (mirrors C# `AstBlock.AndCondition`).
+    pub fn and_block_condition(&mut self, block: NodeId, cond: NodeId) {
+        let new_cond = if let Some(existing) = self.block_condition(block) {
+            self.alloc_operation(
+                Instruction::LOGICAL_AND,
+                StorageKind::None,
+                false,
+                0,
+                vec![existing, cond],
+                2,
+            )
+        } else {
+            cond
+        };
+        self.set_block_condition(block, Some(new_cond));
     }
 
-    /// Sets the AND condition.
-    pub fn set_block_and_condition(&mut self, block: NodeId, cond: Option<NodeId>) {
-        if let AstNodeData::Block { and_condition, .. } = &mut self.entries[block.0 as usize].data {
-            *and_condition = cond;
-        }
-    }
-
-    /// Returns the OR condition of a block.
-    #[must_use]
-    pub fn block_or_condition(&self, block: NodeId) -> Option<NodeId> {
-        match &self.entries[block.0 as usize].data {
-            AstNodeData::Block { or_condition, .. } => *or_condition,
-            _ => None,
-        }
-    }
-
-    /// Sets the OR condition.
-    pub fn set_block_or_condition(&mut self, block: NodeId, cond: Option<NodeId>) {
-        if let AstNodeData::Block { or_condition, .. } = &mut self.entries[block.0 as usize].data {
-            *or_condition = cond;
-        }
+    /// Combines the block's condition with `cond` via `LogicalOr`
+    /// (mirrors C# `AstBlock.OrCondition`).
+    pub fn or_block_condition(&mut self, block: NodeId, cond: NodeId) {
+        let new_cond = if let Some(existing) = self.block_condition(block) {
+            self.alloc_operation(
+                Instruction::LOGICAL_OR,
+                StorageKind::None,
+                false,
+                0,
+                vec![existing, cond],
+                2,
+            )
+        } else {
+            cond
+        };
+        self.set_block_condition(block, Some(new_cond));
     }
 
     /// Converts a block to `If` type (mirrors C# `TurnIntoIf`).

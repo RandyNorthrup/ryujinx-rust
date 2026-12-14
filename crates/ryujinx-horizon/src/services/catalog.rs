@@ -7,9 +7,20 @@
 //! handshakes during boot. Mirrors the corresponding C#
 //! `Ryujinx.HLE.HOS.Services.*` modules.
 
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::{Datelike as _, Local, Timelike as _};
+use image::ExtendedColorType;
+use image::codecs::jpeg::JpegEncoder;
+use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
+
 use crate::services::UNKNOWN_COMMAND;
+use crate::services::fs_proxy::ProgramIdSlot;
 use crate::sf::event::ServiceEvent;
-use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
 // ---------------------------------------------------------------------------
 // lbl -- backlight
@@ -71,32 +82,88 @@ impl IpcService for Lbl {
 // ptm -- thermal / temperature sensor
 // ---------------------------------------------------------------------------
 
-/// `ts` (temperature) command ids.
+/// `ts` (temperature, `IMeasurementServer` / `TsManager`) command ids.
 pub mod ptm_command {
-    /// `GetTemperature(location: u8) -> i32` (milli-degrees C).
+    /// `GetTemperatureRange(location: u8) -> (i32 min, i32 max)`.
+    pub const GET_TEMPERATURE_RANGE: u32 = 0;
+    /// `GetTemperature(location: u8) -> i32`.
     pub const GET_TEMPERATURE: u32 = 1;
+    /// `SetMeasurementMode(location: u8, mode: u8)`.
+    pub const SET_MEASUREMENT_MODE: u32 = 2;
+    /// `GetTemperatureMilliC(location: u8) -> i32`.
+    pub const GET_TEMPERATURE_MILLI_C: u32 = 3;
+    /// `OpenSession(device_code: u32) -> object<ISession>` (8.0.0+).
+    pub const OPEN_SESSION: u32 = 4;
+    /// `GetTemperature(location: u8) -> f32` (14.0.0+, used by `libnx`/`hbmenu`).
+    pub const GET_TEMPERATURE_F32: u32 = 7;
 }
 
-/// The thermal service: reports a fixed nominal temperature.
-#[derive(Debug, Clone, Copy)]
+/// The thermal service (`ts`): reports a fixed nominal temperature (35.0 C)
+/// across both legacy integer commands and FW 8.0.0+/14.0.0+ session/float APIs.
 pub struct Ptm {
     milli_celsius: i32,
+    pending: Vec<Box<dyn IpcService>>,
 }
 
 impl Default for Ptm {
     fn default() -> Self {
         Self {
-            milli_celsius: 35_000,
-        } // 35.0 C
+            milli_celsius: 35_000, // 35.0 C
+            pending: Vec::new(),
+        }
     }
 }
 
 impl IpcService for Ptm {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            ptm_command::GET_TEMPERATURE => {
+            ptm_command::GET_TEMPERATURE_RANGE => {
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&0i32.to_le_bytes());
+                out.extend_from_slice(&100i32.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            ptm_command::GET_TEMPERATURE | ptm_command::GET_TEMPERATURE_MILLI_C => {
                 ServiceReply::ok(self.milli_celsius.to_le_bytes().to_vec())
             }
+            ptm_command::SET_MEASUREMENT_MODE => ServiceReply::ok(vec![]),
+            ptm_command::OPEN_SESSION => {
+                let celsius = (f64::from(self.milli_celsius) / 1000.0) as f32;
+                self.pending.push(Box::new(TsSession { celsius }));
+                ServiceReply::ok(vec![])
+            }
+            ptm_command::GET_TEMPERATURE_F32 => {
+                let celsius = (f64::from(self.milli_celsius) / 1000.0) as f32;
+                ServiceReply::ok(celsius.to_le_bytes().to_vec())
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `ts` `ISession` sub-object vended by `OpenSession` (cmd 4).
+struct TsSession {
+    celsius: f32,
+}
+
+impl IpcService for TsSession {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetTemperatureRange(0) -> (f32 min, f32 max)
+            0 => {
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+                out.extend_from_slice(&100.0f32.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // SetMeasurementMode(2)
+            2 => ServiceReply::ok(vec![]),
+            // GetTemperature(4) -> f32
+            4 => ServiceReply::ok(self.celsius.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -200,24 +267,222 @@ pub mod caps_command {
     pub const SAVE_SCREENSHOT_EX2: u32 = 210;
 }
 
-/// The screenshot/album application service (`caps:su`).
+/// `caps` (`CaptureManager`) result codes (module 206).
+pub mod caps_rc {
+    use crate::services::result;
+    /// Invalid argument or auxiliary metadata buffer size (`CapsResult.InvalidArgument`).
+    pub const INVALID_ARGUMENT: u32 = result(206, 2);
+    /// Missing or undersized screenshot input buffer (`CapsResult.NullInputBuffer`).
+    pub const NULL_INPUT_BUFFER: u32 = result(206, 142);
+}
+
+/// Screenshot frame width in pixels (720p).
+const CAPS_SCREENSHOT_WIDTH: u32 = 1280;
+/// Screenshot frame height in pixels (720p).
+const CAPS_SCREENSHOT_HEIGHT: u32 = 720;
+/// Minimum valid RGBA8888 screenshot buffer size (`1280 * 720 * 4 = 0x384000`).
+const CAPS_SCREENSHOT_DATA_SIZE: usize =
+    (CAPS_SCREENSHOT_WIDTH as usize) * (CAPS_SCREENSHOT_HEIGHT as usize) * 4;
+/// Required `ApplicationData` buffer size for `SaveScreenShotEx1`.
+const CAPS_APPLICATION_DATA_SIZE: usize = 0x404;
+/// Required `UserIdList` buffer size for `SaveScreenShotEx2`.
+const CAPS_USER_ID_LIST_SIZE: usize = 0x88;
+
+/// The screenshot/album application service (`caps:su` and siblings).
 ///
-/// Games register their shim library version with it during init; the
-/// screenshot-save commands are host-inert (no album backing here) and return a
-/// zeroed `ApplicationAlbumEntry`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Caps;
+/// Matches real hardware buffer-size validation (Ryubing `#18` & `#44`):
+/// rejects screenshot buffers smaller than `0x384000` with `NullInputBuffer`,
+/// accepts buffers `>= 0x384000` (such as Tomodachi Life's padded `0x3C0000`
+/// buffers) while encoding only the first `0x384000` RGBA8888 bytes into a
+/// 1280x720 JPEG under `<sd_card>/Nintendo/Album/YYYY/MM/DD/`, and returns a
+/// populated 0x20-byte `ApplicationAlbumEntry`.
+#[derive(Debug, Clone)]
+pub struct Caps {
+    sd_card_root: Option<PathBuf>,
+    program_id: ProgramIdSlot,
+    shim_library_version: u64,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            sd_card_root: None,
+            program_id: Arc::new(Mutex::new(0)),
+            shim_library_version: 0,
+        }
+    }
+}
+
+impl Caps {
+    /// Creates a `caps` service backed by `sd_card_root` (when `Some`) and the
+    /// active application's `program_id` slot.
+    #[must_use]
+    pub const fn new(sd_card_root: Option<PathBuf>, program_id: ProgramIdSlot) -> Self {
+        Self {
+            sd_card_root,
+            program_id,
+            shim_library_version: 0,
+        }
+    }
+
+    /// Reads the length (and optionally up to `max_copy` bytes) of send buffer `index`.
+    fn inspect_send_buffer(
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+        index: usize,
+        max_copy: usize,
+    ) -> (usize, Vec<u8>) {
+        if let Some(inline) = ctx.request.send_data.get(index)
+            && !inline.is_empty()
+        {
+            let copy_len = inline.len().min(max_copy);
+            return (inline.len(), inline[..copy_len].to_vec());
+        }
+        if let Some(desc) = ctx.request.send_buffers.get(index) {
+            let len = usize::try_from(desc.size).unwrap_or(0);
+            let copy_len = len.min(max_copy);
+            let data = if copy_len == 0 {
+                Vec::new()
+            } else if let Some(mem) = memory {
+                mem.read(desc.address, copy_len)
+            } else {
+                vec![0u8; copy_len]
+            };
+            return (len, data);
+        }
+        (0, Vec::new())
+    }
+
+    /// Encodes `rgba` (at least `CAPS_SCREENSHOT_DATA_SIZE` bytes) as a 1280x720
+    /// JPEG under `<sd_card>/Nintendo/Album/YYYY/MM/DD/` and builds the
+    /// 0x20-byte `ApplicationAlbumEntry` response.
+    fn save_screenshot(&self, rgba: &[u8]) -> [u8; 0x20] {
+        let title_id = *self.program_id.lock();
+        let now = Local::now();
+        let year = u16::try_from(now.year()).unwrap_or(2026);
+        let month = u8::try_from(now.month()).unwrap_or(1);
+        let day = u8::try_from(now.day()).unwrap_or(1);
+        let hour = u8::try_from(now.hour()).unwrap_or(0);
+        let minute = u8::try_from(now.minute()).unwrap_or(0);
+        let second = u8::try_from(now.second()).unwrap_or(0);
+        let mut unique_id: u8 = 0;
+
+        if let Some(sd_root) = &self.sd_card_root {
+            let digest = Sha256::digest(title_id.to_le_bytes());
+            let mut hash = String::with_capacity(32);
+            for byte in &digest[..16] {
+                let _ = write!(&mut hash, "{byte:02X}");
+            }
+            let folder = sd_root
+                .join("Nintendo")
+                .join("Album")
+                .join(format!("{year:04}"))
+                .join(format!("{month:02}"))
+                .join(format!("{day:02}"));
+
+            let make_path = |uid: u8| {
+                folder.join(format!(
+                    "{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}{uid:02}-{hash}.jpg"
+                ))
+            };
+
+            let mut file_path = make_path(unique_id);
+            while file_path.exists() && unique_id < u8::MAX {
+                unique_id += 1;
+                file_path = make_path(unique_id);
+            }
+
+            if std::fs::create_dir_all(&folder).is_ok() && rgba.len() >= CAPS_SCREENSHOT_DATA_SIZE {
+                let mut rgb = Vec::with_capacity(
+                    (CAPS_SCREENSHOT_WIDTH as usize) * (CAPS_SCREENSHOT_HEIGHT as usize) * 3,
+                );
+                for px in rgba[..CAPS_SCREENSHOT_DATA_SIZE].chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                if let Ok(mut file) = std::fs::File::create(&file_path) {
+                    let mut encoder = JpegEncoder::new_with_quality(&mut file, 80);
+                    let _ = encoder.encode(
+                        &rgb,
+                        CAPS_SCREENSHOT_WIDTH,
+                        CAPS_SCREENSHOT_HEIGHT,
+                        ExtendedColorType::Rgb8,
+                    );
+                }
+            }
+        }
+
+        let mut entry = [0u8; 0x20];
+        entry[0x00..0x08].copy_from_slice(&0x20u64.to_le_bytes());
+        entry[0x08..0x10].copy_from_slice(&title_id.to_le_bytes());
+        entry[0x10..0x12].copy_from_slice(&year.to_le_bytes());
+        entry[0x12] = month;
+        entry[0x13] = day;
+        entry[0x14] = hour;
+        entry[0x15] = minute;
+        entry[0x16] = second;
+        entry[0x17] = unique_id;
+        entry[0x18] = 1; // AlbumStorage::Sd
+        entry[0x19] = 0; // ContentType::Screenshot
+        // 0x1A..0x1F: zero padding
+        entry[0x1F] = 1; // Unknown0x1f (always 1)
+        entry
+    }
+}
 
 impl IpcService for Caps {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        self.dispatch_with_memory(ctx, &[], None)
+    }
+
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        _in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
         match ctx.command_id {
-            // SetShimLibraryVersion: the boot-time handshake; host-inert.
-            caps_command::SET_SHIM_LIBRARY_VERSION => ServiceReply::ok(vec![]),
-            // SaveScreenShotEx0/1/2 -> a 0x20-byte ApplicationAlbumEntry (zeroed:
-            // no real album storage here).
-            caps_command::SAVE_SCREENSHOT_EX0
-            | caps_command::SAVE_SCREENSHOT_EX1
-            | caps_command::SAVE_SCREENSHOT_EX2 => ServiceReply::ok(vec![0u8; 0x20]),
+            // SetShimLibraryVersion(pid, u64 version, aruid)
+            caps_command::SET_SHIM_LIBRARY_VERSION => {
+                if let Some(bytes) = ctx.input.get(0..8).and_then(|b| b.try_into().ok()) {
+                    self.shim_library_version = u64::from_le_bytes(bytes);
+                }
+                ServiceReply::ok(vec![])
+            }
+            // SaveScreenShotEx0: send_buf[0] = ScreenshotData (>= 0x384000)
+            caps_command::SAVE_SCREENSHOT_EX0 => {
+                let (size, data) =
+                    Self::inspect_send_buffer(ctx, memory, 0, CAPS_SCREENSHOT_DATA_SIZE);
+                if size < CAPS_SCREENSHOT_DATA_SIZE {
+                    return ServiceReply::err(caps_rc::NULL_INPUT_BUFFER);
+                }
+                ServiceReply::ok(self.save_screenshot(&data).to_vec())
+            }
+            // SaveScreenShotEx1: send_buf[0] = ApplicationData (0x404), send_buf[1] = ScreenshotData (>= 0x384000)
+            caps_command::SAVE_SCREENSHOT_EX1 => {
+                let (app_size, _) = Self::inspect_send_buffer(ctx, memory, 0, 0);
+                if app_size != CAPS_APPLICATION_DATA_SIZE {
+                    return ServiceReply::err(caps_rc::INVALID_ARGUMENT);
+                }
+                let (size, data) =
+                    Self::inspect_send_buffer(ctx, memory, 1, CAPS_SCREENSHOT_DATA_SIZE);
+                if size < CAPS_SCREENSHOT_DATA_SIZE {
+                    return ServiceReply::err(caps_rc::NULL_INPUT_BUFFER);
+                }
+                ServiceReply::ok(self.save_screenshot(&data).to_vec())
+            }
+            // SaveScreenShotEx2: send_buf[0] = UserIdList (0x88), send_buf[1] = ScreenshotData (>= 0x384000)
+            caps_command::SAVE_SCREENSHOT_EX2 => {
+                let (uid_size, _) = Self::inspect_send_buffer(ctx, memory, 0, 0);
+                if uid_size != CAPS_USER_ID_LIST_SIZE {
+                    return ServiceReply::err(caps_rc::INVALID_ARGUMENT);
+                }
+                let (size, data) =
+                    Self::inspect_send_buffer(ctx, memory, 1, CAPS_SCREENSHOT_DATA_SIZE);
+                if size < CAPS_SCREENSHOT_DATA_SIZE {
+                    return ServiceReply::err(caps_rc::NULL_INPUT_BUFFER);
+                }
+                ServiceReply::ok(self.save_screenshot(&data).to_vec())
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -510,7 +775,12 @@ mod tests {
 
     #[test]
     fn caps_handshake_and_screenshot_save() {
-        let mut caps = Caps;
+        let temp_sd =
+            std::env::temp_dir().join(format!("ryujinx-caps-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_sd);
+        let pid = std::sync::Arc::new(parking_lot::Mutex::new(0x0100_0000_0000_1000_u64));
+        let mut caps = Caps::new(Some(temp_sd.clone()), pid);
+
         // SetShimLibraryVersion acks the init handshake.
         let h = call(
             &mut caps,
@@ -519,10 +789,99 @@ mod tests {
         );
         assert_eq!(h.result, 0);
         assert!(h.output.is_empty());
-        // SaveScreenShotEx0 returns a 0x20-byte ApplicationAlbumEntry.
-        let s = call(&mut caps, caps_command::SAVE_SCREENSHOT_EX0, &[0u8; 0x48]);
-        assert_eq!(s.result, 0);
-        assert_eq!(s.output.len(), 0x20);
+
+        // Rejects buffers smaller than 0x384000 with NullInputBuffer.
+        let mut small_req = HipcMessage::default();
+        small_req
+            .send_data
+            .push(vec![0u8; super::CAPS_SCREENSHOT_DATA_SIZE - 1]);
+        let small = caps.dispatch(&ServiceContext {
+            command_id: caps_command::SAVE_SCREENSHOT_EX0,
+            input: &[0u8; 0x48],
+            request: &small_req,
+        });
+        assert_eq!(small.result, super::caps_rc::NULL_INPUT_BUFFER);
+
+        // Accepts exact 720p (0x384000) and padded (0x3C0000, Tomodachi Life) buffers,
+        // writes distinct 1280x720 JPEGs, and populates ApplicationAlbumEntry.
+        let mut padded_req = HipcMessage::default();
+        padded_req.send_data.push(vec![0x7Fu8; 0x3C_0000]);
+        let first = caps.dispatch(&ServiceContext {
+            command_id: caps_command::SAVE_SCREENSHOT_EX0,
+            input: &[0u8; 0x48],
+            request: &padded_req,
+        });
+        assert_eq!(first.result, 0);
+        assert_eq!(first.output.len(), 0x20);
+        assert_eq!(
+            u64::from_le_bytes(first.output[0..8].try_into().unwrap()),
+            0x20
+        );
+        assert_eq!(
+            u64::from_le_bytes(first.output[8..16].try_into().unwrap()),
+            0x0100_0000_0000_1000
+        );
+        assert_eq!(first.output[0x18], 1); // AlbumStorage::Sd
+        assert_eq!(first.output[0x19], 0); // ContentType::Screenshot
+        assert_eq!(first.output[0x1F], 1); // Unknown0x1f
+
+        // Second save succeeds and writes a second distinct JPEG (either incrementing
+        // `unique_id` within the same second or starting a new second timestamp).
+        let second = caps.dispatch(&ServiceContext {
+            command_id: caps_command::SAVE_SCREENSHOT_EX0,
+            input: &[0u8; 0x48],
+            request: &padded_req,
+        });
+        assert_eq!(second.result, 0);
+        let mut jpg_count = 0usize;
+        let mut stack = vec![temp_sd.join("Nintendo").join("Album")];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().and_then(|e| e.to_str()) == Some("jpg") {
+                        jpg_count += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(jpg_count, 2);
+
+        // Ex1 rejects invalid ApplicationData size (!= 0x404) with InvalidArgument.
+        let mut ex1_bad = HipcMessage::default();
+        ex1_bad.send_data.push(vec![0u8; 0x400]);
+        ex1_bad
+            .send_data
+            .push(vec![0u8; super::CAPS_SCREENSHOT_DATA_SIZE]);
+        assert_eq!(
+            caps.dispatch(&ServiceContext {
+                command_id: caps_command::SAVE_SCREENSHOT_EX1,
+                input: &[],
+                request: &ex1_bad,
+            })
+            .result,
+            super::caps_rc::INVALID_ARGUMENT
+        );
+
+        // Ex2 rejects invalid UserIdList size (!= 0x88) with InvalidArgument.
+        let mut ex2_bad = HipcMessage::default();
+        ex2_bad.send_data.push(vec![0u8; 0x80]);
+        ex2_bad
+            .send_data
+            .push(vec![0u8; super::CAPS_SCREENSHOT_DATA_SIZE]);
+        assert_eq!(
+            caps.dispatch(&ServiceContext {
+                command_id: caps_command::SAVE_SCREENSHOT_EX2,
+                input: &[],
+                request: &ex2_bad,
+            })
+            .result,
+            super::caps_rc::INVALID_ARGUMENT
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_sd);
     }
 
     #[test]

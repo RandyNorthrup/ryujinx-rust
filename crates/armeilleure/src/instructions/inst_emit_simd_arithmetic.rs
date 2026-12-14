@@ -151,7 +151,7 @@ fn emit_add_long_pairwise(ctx: &mut ArmEmitterContext, signed: bool, accumulate:
     let rd = op.simd_rd();
     let rn = op.simd_rn();
     let size = op.simd_size();
-    let pairs = op.get_pairs_count() >> size;
+    let pairs = op.get_pairs_count();
 
     let mut res = ctx.ctx.vector_zero();
     for index in 0..pairs {

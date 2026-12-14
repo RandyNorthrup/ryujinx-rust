@@ -221,8 +221,12 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
         config: GraphicsConfig,
     ) -> Arc<Self> {
         let context = Arc::new(GpuContext::new(renderer, config, DirtyHacks::default()));
-        let host1x = Host1xExecutor::new(view.clone(), context.synchronization_arc());
-        context.register_process(GUEST_PID, Box::new(GuestCpuMemory::new(view)));
+        context.register_process(GUEST_PID, Box::new(GuestCpuMemory::new(view.clone())));
+        let host1x = Host1xExecutor::new_with_physical_memory(
+            view,
+            context.physical_memory(GUEST_PID),
+            context.synchronization_arc(),
+        );
 
         let device = Arc::new(GPFifoDevice::new());
         let presented_frames = Arc::new(AtomicU64::new(0));

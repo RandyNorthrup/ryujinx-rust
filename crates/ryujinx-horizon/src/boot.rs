@@ -26,7 +26,7 @@ use crate::services::audio_renderer::AudioRendererManager;
 use crate::services::bluetooth::{
     BluetoothDriver, BluetoothUser, Btm, BtmDebug, BtmSystem, BtmUser, SharedBleEvents,
 };
-use crate::services::catalog::{Caps, Fatal, InitAckService, Lbl, Prepo, Psm, Ptm};
+use crate::services::catalog::{Caps, Fatal, Lbl, Prepo, Psm, Ptm};
 use crate::services::display::{DisplayManager, SharedDisplay, ViPort, ViService};
 use crate::services::dmnt::CheatManager;
 use crate::services::ectx::ErrorContextWriter;
@@ -35,7 +35,7 @@ use crate::services::fs_proxy::{
     DataStorage, DataStorageSlot, FileSystemProxy, ProgramIdSlot, SystemDataStorageLoader,
     SystemDataStorageSlot,
 };
-use crate::services::hid::{HidServer, HidState};
+use crate::services::hid::{HidServer, HidState, HidSystemServer};
 use crate::services::hwopus::HardwareOpusDecoderManager;
 use crate::services::lm::{LogManager, LogSink};
 use crate::services::mmnv::MmRequestService;
@@ -68,6 +68,14 @@ pub struct ApplicationControl {
     pub display_version: String,
     /// `UserAccountSwitchLock` reported by `acc`'s `IsUserAccountSwitchLocked`.
     pub user_account_switch_lock: bool,
+    /// `CacheStorageIndexMax` reported by `am`'s `GetCacheStorageMax` (cmd 29).
+    pub cache_storage_index_max: i32,
+    /// `CacheStorageDataAndJournalSizeMax` reported by `am`'s `GetCacheStorageMax` (cmd 29).
+    pub cache_storage_data_and_journal_size_max: i64,
+    /// `SupportedLanguageFlag` bitmask from `control.nacp`, used by `am`'s
+    /// `GetDesiredLanguage` to fall back to a supported language when `en-US`
+    /// is absent (e.g. `en-GB` in Xenoblade Chronicles 3).
+    pub supported_language_flag: u32,
 }
 
 /// The control-property (NACP) save sizing [`ServiceHost::bind_application`]
@@ -85,6 +93,10 @@ pub struct ApplicationSaveSizes {
     pub device_save_data_size: i64,
     /// `DeviceSaveDataJournalSize`.
     pub device_save_data_journal_size: i64,
+    /// `BcatDeliveryCacheStorageSize` (0 = no BCAT save).
+    pub bcat_delivery_cache_storage_size: i64,
+    /// `TemporaryStorageSize` (0 = no temporary storage).
+    pub temporary_storage_size: i64,
     /// `CacheStorageSize` (0 = no cache storage).
     pub cache_storage_size: i64,
     /// `CacheStorageJournalSize`.
@@ -102,6 +114,8 @@ impl Default for ApplicationSaveSizes {
             user_account_save_data_journal_size: 0x4000,
             device_save_data_size: 0,
             device_save_data_journal_size: 0,
+            bcat_delivery_cache_storage_size: 0,
+            temporary_storage_size: 0,
             cache_storage_size: 0,
             cache_storage_journal_size: 0,
         }
@@ -323,7 +337,14 @@ impl ServiceHost {
         let default_user = config.users.first().copied().unwrap_or(0);
         let applet_proxy_state = AppletProxyState::new(applet.clone(), applet_context)
             .with_displays(Arc::clone(&displays))
+            .with_desired_language(crate::services::am_proxy::resolve_desired_language(
+                config.app_control.supported_language_flag,
+            ))
             .with_display_version(config.app_control.display_version.clone())
+            .with_cache_storage_max(
+                config.app_control.cache_storage_index_max,
+                config.app_control.cache_storage_data_and_journal_size_max,
+            )
             .with_save_data(Arc::clone(&save_data), Arc::clone(&program_id));
 
         register(
@@ -508,6 +529,7 @@ impl ServiceHost {
         register(&mut server, &mut boot_order, "lbl", Box::<Lbl>::default());
         register(&mut server, &mut boot_order, "ts", Box::<Ptm>::default());
         register(&mut server, &mut boot_order, "psm", Box::<Psm>::default());
+        let sd_card_root = config.data_root.join("sdcard");
         for caps_port in [
             "caps:su", "caps:a", "caps:c", "caps:sc", "caps:ss", "caps:u",
         ] {
@@ -515,7 +537,10 @@ impl ServiceHost {
                 &mut server,
                 &mut boot_order,
                 caps_port,
-                Box::<Caps>::default(),
+                Box::new(Caps::new(
+                    Some(sd_card_root.clone()),
+                    Arc::clone(&program_id),
+                )),
             );
         }
         for prepo_port in ["prepo:a", "prepo:a2", "prepo:m", "prepo:s", "prepo:u"] {
@@ -533,34 +558,34 @@ impl ServiceHost {
             Box::<Fatal>::default(),
         );
         for bcat_port in ["bcat:u", "bcat:a", "bcat:m", "bcat:s"] {
-            register(
+            register_factory(
                 &mut server,
                 &mut boot_order,
                 bcat_port,
-                Box::new(InitAckService::bcat()),
+                Box::new(|| Box::new(crate::services::extra::BcatServiceCreator::default())),
             );
         }
         for friend_port in ["friend:u", "friend:a", "friend:m", "friend:s", "friend:v"] {
-            register(
+            register_factory(
                 &mut server,
                 &mut boot_order,
                 friend_port,
-                Box::new(InitAckService::friends()),
+                Box::new(|| Box::new(crate::services::extra::FriendsServiceCreator::default())),
             );
         }
         for psc_port in ["psc:m", "psc:c", "psc:l"] {
-            register(
+            register_factory(
                 &mut server,
                 &mut boot_order,
                 psc_port,
-                Box::new(InitAckService::psc()),
+                Box::new(|| Box::new(crate::services::extra::PscService::default())),
             );
         }
-        register(
+        register_factory(
             &mut server,
             &mut boot_order,
             "ovln:rcv",
-            Box::new(InitAckService::ovln()),
+            Box::new(|| Box::new(crate::services::extra::OvlnService::default())),
         );
         register_bluetooth(&mut server, &mut boot_order);
         // The shared-font manager (pl:u/pl:s), over a font block the loader fills.
@@ -757,6 +782,20 @@ impl ServiceHost {
                 control.device_save_data_journal_size,
             )?;
         }
+        if control.bcat_delivery_cache_storage_size > 0 {
+            self.save_data.ensure_application_bcat_storage(
+                title_id,
+                control.save_data_owner_id,
+                control.bcat_delivery_cache_storage_size,
+            )?;
+        }
+        if control.temporary_storage_size > 0 {
+            self.save_data.ensure_application_temporary_storage(
+                title_id,
+                control.save_data_owner_id,
+                control.temporary_storage_size,
+            )?;
+        }
         Ok(())
     }
 
@@ -794,8 +833,9 @@ impl ServiceHost {
 fn register_networking_and_extra(server: &mut ServerManager, order: &mut Vec<String>) {
     use crate::services::bsd::{BsdClient, BsdSocketTable};
     use crate::services::extra::{
-        EsService, LrLocationResolverManager, MiiStaticService, NcmContentManager, NfpManager,
-        NimService, OlscService, RoInterface, UsbHsService, WlanInfService,
+        EsService, LrLocationResolverManager, MiiDatabaseState, MiiStaticService,
+        NcmContentManager, NfpManager, NgcService, NgctService, NimService, NotificationServices,
+        NotificationServicesForApplication, OlscService, RoInterface, UsbHsService, WlanInfService,
     };
     use crate::services::ldn::{LdnLanConfig, LdnUserServiceCreator};
     use crate::services::nifm::NifmStaticService;
@@ -860,14 +900,28 @@ fn register_networking_and_extra(server: &mut ServerManager, order: &mut Vec<Str
         );
     }
 
+    let mii_db = Arc::new(parking_lot::Mutex::new(MiiDatabaseState::default()));
     for port in ["mii:u", "mii:e"] {
+        let db = Arc::clone(&mii_db);
         register_factory(
             server,
             order,
             port,
-            Box::new(|| Box::<MiiStaticService>::default()),
+            Box::new(move || Box::new(MiiStaticService::with_database(Arc::clone(&db)))),
         );
     }
+    register_factory(
+        server,
+        order,
+        "notif:a",
+        Box::new(|| Box::<NotificationServicesForApplication>::default()),
+    );
+    register_factory(
+        server,
+        order,
+        "notif:s",
+        Box::new(|| Box::<NotificationServices>::default()),
+    );
     for port in ["ldr:ro", "ro:1"] {
         register_factory(
             server,
@@ -929,6 +983,18 @@ fn register_networking_and_extra(server: &mut ServerManager, order: &mut Vec<Str
         order,
         "es",
         Box::new(|| Box::<EsService>::default()),
+    );
+    register_factory(
+        server,
+        order,
+        "ngc:u",
+        Box::new(|| Box::<NgcService>::default()),
+    );
+    register_factory(
+        server,
+        order,
+        "ngct",
+        Box::new(|| Box::<NgctService>::default()),
     );
 }
 
@@ -1106,6 +1172,10 @@ fn register_audio_and_input(
         }
     }
     reg("hid", Box::new(HidServer::new(Arc::clone(&hid_state))));
+    reg(
+        "hid:sys",
+        Box::new(HidSystemServer::new(Arc::clone(&hid_state))),
+    );
     // The per-tick host input update (C# `AppHost.UpdateFrame` ->
     // `NpadManager.Update`), driven by the executor through
     // `ServerManager::tick`.
@@ -1223,7 +1293,21 @@ mod tests {
             "missing service prepo:a2"
         );
         assert!(order.iter().any(|n| n == "mm:u"), "missing service mm:u");
-        assert_eq!(order.len(), 115);
+        assert!(
+            order.iter().any(|n| n == "notif:a"),
+            "missing service notif:a"
+        );
+        assert!(
+            order.iter().any(|n| n == "notif:s"),
+            "missing service notif:s"
+        );
+        assert!(
+            order.iter().any(|n| n == "hid:sys"),
+            "missing service hid:sys"
+        );
+        assert!(order.iter().any(|n| n == "ngc:u"), "missing service ngc:u");
+        assert!(order.iter().any(|n| n == "ngct"), "missing service ngct");
+        assert_eq!(order.len(), 120);
     }
 
     #[test]
@@ -1284,7 +1368,7 @@ mod tests {
         use crate::services::pm::command as pm_cmd;
 
         let mut host = headless_boot();
-        assert_eq!(host.boot_order().len(), 115, "all system services booted");
+        assert_eq!(host.boot_order().len(), 120, "all system services booted");
 
         // ns reports the qlaunch application record.
         let (r, out) = call(

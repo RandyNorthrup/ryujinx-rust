@@ -101,6 +101,7 @@ pub fn make_structured_program(
             &mut ctx.arena,
             ctx.current_function.as_mut().expect("function set"),
             ctx.debug_mode,
+            target_language != TargetLanguage::Spirv,
         );
         ctx.leave_function();
     }

@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 
 use super::ThreadId;
 
-/// A scheduled wake: fire for `thread` at `time_point`. Mirrors the original's
-/// private `WaitingObject`.
+/// A scheduled wake: fire for `thread` (at `generation`) at `time_point`.
+/// Mirrors the original's private `WaitingObject`.
 struct WaitingObject {
     time_point: Instant,
     thread: ThreadId,
+    generation: u64,
 }
 
 struct TimerState {
@@ -55,6 +56,19 @@ impl KTimeManager {
     /// Panics if the worker thread cannot be spawned.
     #[must_use]
     pub fn new(on_time_up: impl Fn(ThreadId) + Send + 'static) -> Self {
+        Self::new_with_generation(move |tid, _| on_time_up(tid))
+    }
+
+    /// Creates a time manager whose worker calls `on_time_up(tid, generation)`
+    /// once `tid`'s scheduled deadline elapses. Carrying the wait generation
+    /// lets the kernel discard stale firings that raced with an early wake and
+    /// a subsequent wait on the same thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the worker thread cannot be spawned.
+    #[must_use]
+    pub fn new_with_generation(on_time_up: impl Fn(ThreadId, u64) + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(TimerState {
                 waiters: Vec::new(),
@@ -81,15 +95,32 @@ impl KTimeManager {
     ///
     /// Panics if the timer state lock is poisoned (a worker-thread panic).
     pub fn schedule_future_invocation(&self, tid: ThreadId, timeout: Duration) {
+        self.schedule_future_invocation_gen(tid, 0, timeout);
+    }
+
+    /// Schedule `tid` (for a specific kernel `generation`) to be woken `timeout`
+    /// from now, replacing any stale pending timer for the same thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the timer state lock is poisoned (a worker-thread panic).
+    pub fn schedule_future_invocation_gen(
+        &self,
+        tid: ThreadId,
+        generation: u64,
+        timeout: Duration,
+    ) {
         let now = Instant::now();
         let time_point = now
             .checked_add(timeout)
             .unwrap_or_else(|| now + Duration::from_secs(60 * 60 * 24));
         {
             let mut state = self.shared.state.lock().expect("timer state");
+            state.waiters.retain(|w| w.thread != tid);
             state.waiters.push(WaitingObject {
                 time_point,
                 thread: tid,
+                generation,
             });
         }
         // Wake the worker so it re-computes the nearest deadline.
@@ -123,7 +154,7 @@ fn next_deadline(state: &TimerState) -> Option<(usize, Instant)> {
 
 /// The worker loop: sleep until the nearest deadline, then fire its callback
 /// (mirrors `WaitAndCheckScheduledObjects`).
-fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId)) {
+fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
     let mut state = shared.state.lock().expect("timer state");
     loop {
         if !state.keep_running {
@@ -147,7 +178,7 @@ fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId)) {
                     // Fire with the lock released: the callback may take the kernel
                     // lock / unpark, and must not contend the timer's own state.
                     drop(state);
-                    on_time_up(waiter.thread);
+                    on_time_up(waiter.thread, waiter.generation);
                     state = shared.state.lock().expect("timer state");
                 }
             }

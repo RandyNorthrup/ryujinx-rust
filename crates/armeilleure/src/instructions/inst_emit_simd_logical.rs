@@ -83,8 +83,8 @@ pub fn emit_bic_vi(ctx: &mut ArmEmitterContext) {
     let d = get_vec(ctx, rd as i32);
     let imm = match e_size {
         16 => {
-            let val = !(immediate as i16);
-            let wide = i64::from(val) * 0x0001_0001_0001_0001;
+            let val = !(immediate as u16);
+            let wide = i64::from(val).wrapping_mul(0x0001_0001_0001_0001);
             x86_get_all_elements_i64(ctx, wide)
         }
         32 => {
@@ -283,8 +283,8 @@ pub fn emit_orr_vi(ctx: &mut ArmEmitterContext) {
     let d = get_vec(ctx, rd as i32);
     let imm = match e_size {
         16 => {
-            let val = immediate as i16;
-            let wide = i64::from(val) * 0x0001_0001_0001_0001;
+            let val = immediate as u16;
+            let wide = i64::from(val).wrapping_mul(0x0001_0001_0001_0001);
             x86_get_all_elements_i64(ctx, wide)
         }
         32 => {

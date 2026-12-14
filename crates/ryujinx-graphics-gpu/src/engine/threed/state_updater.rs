@@ -760,7 +760,7 @@ where
         };
 
         deps.texture_manager.commit_graphics_bindings(
-            deps.context.renderer().pipeline(),
+            deps.context.renderer(),
             read_cbuf_word,
             memory_manager,
             deps.physical_memory,
