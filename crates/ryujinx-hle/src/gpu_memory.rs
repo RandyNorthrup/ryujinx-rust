@@ -29,7 +29,8 @@
 //!   events reach handle dirty flags -- see `tracking_surface_is_live` below,
 //!   which pins the delivered contract end to end.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ryujinx_cpu::GuestMemoryView;
 use ryujinx_graphics_gpu::memory::physical_memory::CpuMemoryBackend;
@@ -43,20 +44,181 @@ use ryujinx_memory::{MemoryPermission, WritableBlock};
 
 /// Guest page size (the tracking granularity, as in C# `MemoryBlock.GetPageSize`).
 const PAGE_SIZE: u64 = 0x1000;
+/// Log2 of [`PAGE_SIZE`].
+const PAGE_BITS: u32 = 12;
 /// [`PAGE_SIZE`] as a `usize` (for APIs taking host sizes).
 const PAGE_USIZE: usize = 0x1000;
 
-/// Shared state: the guest-memory window plus the tracking manager over it.
+/// Two-level sparse atomic page-protection table mirroring C#
+/// `Ryujinx.Cpu.ManagedPageFlags`.
+///
+/// Each 4 KiB page gets 2 bits in an `AtomicU64` (32 pages per `u64`):
+/// - `0b00`: untracked (`READ_WRITE`) — fast-path skips `MemoryTracking` completely;
+/// - `0b10`: write-tracked (`READ` only) — writes trigger `virtual_memory_event`;
+/// - `0b11`: read+write-tracked (`NONE`) — both reads and writes trigger `virtual_memory_event`.
+///
+/// Covers a 40-bit guest virtual address space (`1 TiB`) with 8192 lazy L2
+/// chunks of `1024 * 8 = 8 KiB` each (`128 MiB` per chunk). Unprotected chunks
+/// stay `None` and are skipped in a single atomic load.
+struct TrackingPageFlags {
+    chunks: Box<[OnceLock<Box<[AtomicU64; Self::L2_WORDS]>>]>,
+}
+
+impl TrackingPageFlags {
+    const PAGE_TO_WORD_SHIFT: u32 = 5; // 32 pages (2 bits each) per u64
+    const L2_BITS: u32 = 10;
+    const L2_WORDS: usize = 1 << Self::L2_BITS; // 1024 words = 32,768 pages = 128 MiB
+    const L1_CHUNKS: usize = 8192; // 8192 * 128 MiB = 1 TiB (40-bit VA)
+
+    const LOW_BIT_MASK: u64 = 0x5555_5555_5555_5555;
+    const HIGH_BIT_MASK: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+
+    fn new() -> Self {
+        let mut chunks = Vec::with_capacity(Self::L1_CHUNKS);
+        chunks.resize_with(Self::L1_CHUNKS, OnceLock::new);
+        Self {
+            chunks: chunks.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    const fn page_range(va: u64, size: u64) -> (u64, u64) {
+        let start_page = va >> PAGE_BITS;
+        let eff_size = if size == 0 { 1 } else { size };
+        let end_va = va.saturating_add(eff_size);
+        let end_page = end_va.saturating_add(PAGE_SIZE - 1) >> PAGE_BITS;
+        let min_end = start_page + 1;
+        let end_page = if end_page > min_end {
+            end_page
+        } else {
+            min_end
+        };
+        (start_page, end_page)
+    }
+
+    #[inline]
+    const fn word_masks(start_page: u64, end_page: u64) -> (u64, u64, usize, usize) {
+        let start_shift = ((start_page & 31) << 1) as u32;
+        let start_mask = u64::MAX << start_shift;
+        let end_rem = ((end_page & 31) << 1) as u32;
+        let end_mask = if end_rem == 0 {
+            u64::MAX
+        } else {
+            u64::MAX >> (64 - end_rem)
+        };
+        let first_word = (start_page >> Self::PAGE_TO_WORD_SHIFT) as usize;
+        let last_word = ((end_page - 1) >> Self::PAGE_TO_WORD_SHIFT) as usize;
+        (start_mask, end_mask, first_word, last_word)
+    }
+
+    fn set_protection(&self, va: u64, size: u64, permission: MemoryPermission) {
+        let replicated_tag: u64 = if permission.contains(MemoryPermission::READ_WRITE) {
+            0
+        } else if permission.contains(MemoryPermission::READ) {
+            Self::HIGH_BIT_MASK // 0b10 per page (write-tracked)
+        } else {
+            u64::MAX // 0b11 per page (read+write-tracked)
+        };
+
+        let (start_page, end_page) = Self::page_range(va, size);
+        let (start_mask, end_mask, mut word_idx, last_word) =
+            Self::word_masks(start_page, end_page);
+        let max_words = Self::L1_CHUNKS * Self::L2_WORDS;
+        if word_idx >= max_words {
+            return;
+        }
+        let last_word = last_word.min(max_words - 1);
+
+        let mut mask = start_mask;
+        while word_idx <= last_word {
+            let l1 = word_idx >> Self::L2_BITS;
+            let l2 = word_idx & (Self::L2_WORDS - 1);
+
+            if replicated_tag == 0 && self.chunks[l1].get().is_none() {
+                // Entire 128 MiB chunk is already untracked; jump past it.
+                word_idx = (l1 + 1) << Self::L2_BITS;
+                mask = u64::MAX;
+                continue;
+            }
+
+            if word_idx == last_word {
+                mask &= end_mask;
+            }
+
+            let chunk = self.chunks[l1]
+                .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
+            let entry = &chunk[l2];
+            let new_bits = replicated_tag & mask;
+            let keep_mask = !mask;
+            let mut old = entry.load(Ordering::Acquire);
+            loop {
+                let next = (old & keep_mask) | new_bits;
+                match entry.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(cur) => old = cur,
+                }
+            }
+
+            word_idx += 1;
+            mask = u64::MAX;
+        }
+    }
+
+    #[inline]
+    fn needs_signal(&self, va: u64, size: u64, write: bool) -> bool {
+        let (start_page, end_page) = Self::page_range(va, size);
+        let (start_mask, end_mask, mut word_idx, last_word) =
+            Self::word_masks(start_page, end_page);
+        let max_words = Self::L1_CHUNKS * Self::L2_WORDS;
+        if word_idx >= max_words {
+            return false;
+        }
+        let last_word = last_word.min(max_words - 1);
+
+        let mut mask = start_mask;
+        while word_idx <= last_word {
+            let l1 = word_idx >> Self::L2_BITS;
+            let Some(chunk) = self.chunks[l1].get() else {
+                word_idx = (l1 + 1) << Self::L2_BITS;
+                mask = u64::MAX;
+                continue;
+            };
+            let chunk_end = (((l1 + 1) << Self::L2_BITS) - 1).min(last_word);
+            while word_idx <= chunk_end {
+                if word_idx == last_word {
+                    mask &= end_mask;
+                }
+                let pte = chunk[word_idx & (Self::L2_WORDS - 1)].load(Ordering::Acquire) & mask;
+                if (pte & Self::HIGH_BIT_MASK) != 0
+                    && (write || (pte & (pte >> 1) & Self::LOW_BIT_MASK) != 0)
+                {
+                    return true;
+                }
+                word_idx += 1;
+                mask = u64::MAX;
+            }
+        }
+        false
+    }
+}
+
+/// Shared state: the guest-memory window plus the tracking manager and its
+/// fast per-page protection bitmaps.
 struct Inner {
     view: GuestMemoryView,
     tracking: MemoryTracking,
+    host_flags: Arc<TrackingPageFlags>,
+    guest_flags: Arc<TrackingPageFlags>,
 }
 
 /// [`TrackableMemory`] over a [`GuestMemoryView`]: answers mapped-range queries
 /// for [`MemoryTracking`] and applies protection changes to the host-mapped
-/// guest pages (C# `MemoryBlock.Reprotect` through `MemoryTracking`).
+/// guest pages (C# `MemoryBlock.Reprotect` through `MemoryTracking`) and the
+/// software page-flag table (C# `ManagedPageFlags.TrackingReprotect`).
 struct ViewTrackable {
     view: GuestMemoryView,
+    host_flags: Arc<TrackingPageFlags>,
+    guest_flags: Arc<TrackingPageFlags>,
 }
 
 impl TrackableMemory for ViewTrackable {
@@ -74,11 +236,13 @@ impl TrackableMemory for ViewTrackable {
     fn tracking_reprotect(&self, va: u64, size: u64, permission: MemoryPermission, guest: bool) {
         // Mirrors C# `MemoryManagerHostMapped.TrackingReprotect`: only the
         // guest-side virtual regions own OS `mprotect` page protections; the
-        // host-side virtual regions track software `signal_memory_tracking`
-        // notifications so the two lists never fight over `last_permission` on
-        // the shared flat mapping.
+        // host-side virtual regions update the software page-flag bitmap so
+        // `signal()` skips untracked ranges in O(1) without locking.
         if guest {
+            self.guest_flags.set_protection(va, size, permission);
             self.view.reprotect(va, size, permission);
+        } else {
+            self.host_flags.set_protection(va, size, permission);
         }
     }
 }
@@ -103,16 +267,24 @@ impl WritableBlock for GuestWritableBlock {
 
 /// Raise a tracking event (C# `MemoryManagerHostMapped.SignalMemoryTracking`).
 fn signal(inner: &Inner, va: u64, size: u64, write: bool, precise: bool, exempt_id: Option<i32>) {
-    // Signal host-side tracking handles first, then refresh guest-side page
-    // protections on our single flat mapping so an immediately following
-    // host-side write does not take a redundant SIGSEGV on a still-PROT_READ page.
-    let _ = inner
-        .tracking
-        .virtual_memory_event(va, size, write, precise, exempt_id, false);
-    if write && !precise {
+    if precise {
         let _ = inner
             .tracking
-            .virtual_memory_event(va, size, write, false, exempt_id, true);
+            .virtual_memory_event(va, size, write, true, exempt_id, false);
+        return;
+    }
+    // Check the lock-free software page-flag bitmaps first so reads/writes to
+    // untracked pages (pushbuffers, semaphores, command rings) return in a few
+    // nanoseconds without acquiring `tracking_lock` or calling `VirtualProtect`.
+    if inner.host_flags.needs_signal(va, size, write) {
+        let _ = inner
+            .tracking
+            .virtual_memory_event(va, size, write, false, exempt_id, false);
+    }
+    if write && inner.guest_flags.needs_signal(va, size, true) {
+        let _ = inner
+            .tracking
+            .virtual_memory_event(va, size, true, false, exempt_id, true);
     }
 }
 
@@ -143,12 +315,23 @@ impl GuestCpuMemory {
     /// store retries.
     #[must_use]
     pub fn new(view: GuestMemoryView) -> Self {
+        let host_flags = Arc::new(TrackingPageFlags::new());
+        let guest_flags = Arc::new(TrackingPageFlags::new());
         let tracking = MemoryTracking::new(
-            Box::new(ViewTrackable { view: view.clone() }),
+            Box::new(ViewTrackable {
+                view: view.clone(),
+                host_flags: Arc::clone(&host_flags),
+                guest_flags: Arc::clone(&guest_flags),
+            }),
             PAGE_USIZE,
             false,
         );
-        let inner = Arc::new(Inner { view, tracking });
+        let inner = Arc::new(Inner {
+            view,
+            tracking,
+            host_flags,
+            guest_flags,
+        });
         let consult_inner = Arc::clone(&inner);
         let consult: Arc<ryujinx_cpu::guest_fault::TrackingConsult> =
             Arc::new(move |va, size, write| {

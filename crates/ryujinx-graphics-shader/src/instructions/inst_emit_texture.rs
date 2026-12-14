@@ -59,10 +59,9 @@ enum TexsType {
 
 pub fn tex(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstTex>() };
-    let flags = get_tex_flags(op.lod(), op.aoffi(), op.dc());
     emit_tex(
         context,
-        flags,
+        TextureFlags::NONE,
         op.dim(),
         op.lod(),
         op.tid_b() as i32,
@@ -78,10 +77,9 @@ pub fn tex(context: &mut EmitterContext) {
 
 pub fn tex_b(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstTexB>() };
-    let flags = get_tex_flags(op.lodb(), op.aoffib(), op.dc()) | TextureFlags::BINDLESS;
     emit_tex(
         context,
-        flags,
+        TextureFlags::BINDLESS,
         op.dim(),
         op.lodb(),
         0,
@@ -128,10 +126,9 @@ pub fn texs_f16(context: &mut EmitterContext) {
 pub fn tld(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstTld>() };
     let lod_mode = if op.lod() { Lod::Ll } else { Lod::Lz };
-    let flags = get_tex_flags(lod_mode, op.toff(), false) | TextureFlags::INT_COORDS;
     emit_tex(
         context,
-        flags,
+        TextureFlags::INT_COORDS,
         op.dim(),
         lod_mode,
         op.tid_b() as i32,
@@ -148,12 +145,9 @@ pub fn tld(context: &mut EmitterContext) {
 pub fn tld_b(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstTldB>() };
     let lod_mode = if op.lod() { Lod::Ll } else { Lod::Lz };
-    let flags = get_tex_flags(lod_mode, op.toff(), false)
-        | TextureFlags::INT_COORDS
-        | TextureFlags::BINDLESS;
     emit_tex(
         context,
-        flags,
+        TextureFlags::INT_COORDS | TextureFlags::BINDLESS,
         op.dim(),
         lod_mode,
         0,
@@ -1418,19 +1412,6 @@ const fn convert_texture_flags_tlds(target: TldsTarget) -> TextureFlags {
 
 /// Build initial `TextureFlags` for a TEX/TLD instruction from the LOD mode
 /// and other boolean fields.
-const fn get_tex_flags(lod: Lod, has_offset: bool, _has_dc: bool) -> TextureFlags {
-    let mut bits = 0u32;
-    match lod {
-        Lod::Lb | Lod::Lba => bits |= TextureFlags::LOD_BIAS.bits(),
-        Lod::Ll | Lod::Lla | Lod::Lz => bits |= TextureFlags::LOD_LEVEL.bits(),
-        Lod::Unknown(_) => {}
-    }
-    if has_offset {
-        bits |= TextureFlags::OFFSET.bits();
-    }
-    TextureFlags::from_bits_truncate(bits)
-}
-
 // NOTE: `InstTex.ms()` and `InstTldB.ms()` are not generated in operand_enums
 // but the C# decoder has them. They are decoded from the `lod == Lz` + `ms`
 // path in the original code. The TLD instruction type has `ms()` directly.
@@ -1478,5 +1459,133 @@ mod tests {
         assert_eq!(MASK_LUT[1][5], 0);
         assert_eq!(MASK_LUT[1][6], 0);
         assert_eq!(MASK_LUT[1][7], 0);
+    }
+
+    /// 1D `TLD` / `TLD.B` with `Lod::Lz` must promote to `SamplerType::TEXTURE_BUFFER`
+    /// (and NOT pre-set `TextureFlags::LOD_LEVEL` before checking `flags == INT_COORDS`).
+    #[test]
+    fn tld_1d_lz_promotes_to_texture_buffer() {
+        use super::emit_tex;
+        use crate::decoders::operand_enums::{Lod, TexDim};
+        use crate::descriptors::SetBindingPair;
+        use crate::enums::{SamplerType, ShaderStage};
+        use crate::gpu_accessor::GpuAccessor;
+        use crate::ir::texture_flags::TextureFlags;
+        use crate::translation::emitter_context::EmitterContext;
+        use crate::translation::resource_manager::ResourceManager;
+        use std::sync::Arc;
+
+        struct BufferTexAccessor;
+        impl GpuAccessor for BufferTexAccessor {
+            fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+                &[]
+            }
+            fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+                SetBindingPair::new(0, index)
+            }
+            fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+                SetBindingPair::new(0, 0)
+            }
+            fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+                SetBindingPair::new(0, index)
+            }
+            fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+                SetBindingPair::new(0, 0)
+            }
+            fn query_sampler_array_length_from_pool(&self) -> i32 {
+                0
+            }
+            fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+                0
+            }
+            fn query_texture_array_length_from_pool(&self) -> i32 {
+                0
+            }
+            fn query_sampler_type(&self, _handle: i32, _cbuf_slot: i32) -> SamplerType {
+                SamplerType::TEXTURE_BUFFER
+            }
+        }
+
+        let make_ctx = || {
+            let acc: Arc<dyn GpuAccessor> = Arc::new(BufferTexAccessor);
+            let mut ctx = EmitterContext::new();
+            ctx.set_gpu_accessor(Arc::clone(&acc));
+            ctx.set_resource_manager(ResourceManager::new(ShaderStage::Vertex, acc, None));
+            ctx
+        };
+
+        // Bindless `TLD.B` 1D LZ -> always `TEXTURE_BUFFER`, no `LOD_LEVEL`.
+        let mut ctx_b = make_ctx();
+        emit_tex(
+            &mut ctx_b,
+            TextureFlags::INT_COORDS | TextureFlags::BINDLESS,
+            TexDim::Dim1d,
+            Lod::Lz,
+            0,
+            0b1111,
+            0,
+            2,
+            4,
+            false,
+            false,
+            false,
+        );
+        let ops_b = ctx_b.get_operations();
+        let tex_op_b = ops_b
+            .iter()
+            .find_map(|n| n.as_texture_op())
+            .expect("TLD.B emitted texture operation");
+        assert_eq!(tex_op_b.sampler_type, SamplerType::TEXTURE_BUFFER);
+        assert!(tex_op_b.flags.contains(TextureFlags::INT_COORDS));
+        assert!(tex_op_b.flags.contains(TextureFlags::BINDLESS));
+        assert!(!tex_op_b.flags.contains(TextureFlags::LOD_LEVEL));
+
+        // Bound `TLD` 1D LZ querying `TEXTURE_BUFFER` -> `TEXTURE_BUFFER`, no `LOD_LEVEL`.
+        let mut ctx = make_ctx();
+        emit_tex(
+            &mut ctx,
+            TextureFlags::INT_COORDS,
+            TexDim::Dim1d,
+            Lod::Lz,
+            0x10,
+            0b1111,
+            0,
+            2,
+            4,
+            false,
+            false,
+            false,
+        );
+        let ops = ctx.get_operations();
+        let tex_op = ops
+            .iter()
+            .find_map(|n| n.as_texture_op())
+            .expect("TLD emitted texture operation");
+        assert_eq!(tex_op.sampler_type, SamplerType::TEXTURE_BUFFER);
+        assert!(!tex_op.flags.contains(TextureFlags::LOD_LEVEL));
+
+        // 2D `TLD` LZ keeps `TEXTURE_2D` and adds `LOD_LEVEL`.
+        let mut ctx_2d = make_ctx();
+        emit_tex(
+            &mut ctx_2d,
+            TextureFlags::INT_COORDS,
+            TexDim::Dim2d,
+            Lod::Lz,
+            0x10,
+            0b1111,
+            0,
+            2,
+            4,
+            false,
+            false,
+            false,
+        );
+        let ops_2d = ctx_2d.get_operations();
+        let tex_op_2d = ops_2d
+            .iter()
+            .find_map(|n| n.as_texture_op())
+            .expect("2D TLD emitted texture operation");
+        assert_eq!(tex_op_2d.sampler_type, SamplerType::TEXTURE_2D);
+        assert!(tex_op_2d.flags.contains(TextureFlags::LOD_LEVEL));
     }
 }

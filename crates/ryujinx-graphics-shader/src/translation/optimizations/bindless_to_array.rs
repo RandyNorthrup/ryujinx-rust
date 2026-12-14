@@ -67,13 +67,39 @@ fn find_def_op<'a>(
     blocks[blk_idx].operations[idx].as_operation()
 }
 
+/// Returns `true` if `block` contains any bindless texture operation.
+fn block_has_bindless(block: &BasicBlock) -> bool {
+    block.operations.iter().any(|n| {
+        n.as_texture_op()
+            .is_some_and(|t| t.flags.contains(TextureFlags::BINDLESS))
+    })
+}
+
 /// Runs the bindless-to-array lowering over `blocks[block_index]` for OpenGL.
 pub fn run_pass_ogl(
     blocks: &mut [BasicBlock],
     block_index: usize,
     resource_manager: &mut ResourceManager,
 ) {
+    if !block_has_bindless(&blocks[block_index]) {
+        return;
+    }
     let def_map = build_def_map(blocks);
+    run_pass_ogl_with_maps(blocks, block_index, &def_map, resource_manager);
+}
+
+/// Runs the bindless-to-array lowering over `blocks[block_index]` for OpenGL
+/// using a prebuilt global `def_map`. Returns `true` if `blocks[block_index]`
+/// was modified (requiring a per-block `def_map` refresh).
+pub(crate) fn run_pass_ogl_with_maps(
+    blocks: &mut [BasicBlock],
+    block_index: usize,
+    def_map: &HashMap<i32, (usize, usize)>,
+    resource_manager: &mut ResourceManager,
+) -> bool {
+    if !block_has_bindless(&blocks[block_index]) {
+        return false;
+    }
 
     // Collect rewrites: (tex_op_index, base_offset, index_source_var)
     let mut rewrites: Vec<(usize, i32, Operand)> = Vec::new();
@@ -86,7 +112,7 @@ pub fn run_pass_ogl(
             continue;
         }
         let handle_src = tex_op.op.sources[0];
-        let Some(handle_asg_op) = find_def_op(blocks, &def_map, handle_src) else {
+        let Some(handle_asg_op) = find_def_op(blocks, def_map, handle_src) else {
             continue;
         };
 
@@ -114,7 +140,7 @@ pub fn run_pass_ogl(
         let ldc_src2 = *handle_asg_op.source(2);
 
         // Walk: ldc_src2 -> ShiftRightU32 -> ShiftRightU32 -> Add
-        let Some(shr_op) = find_def_op(blocks, &def_map, ldc_src2) else {
+        let Some(shr_op) = find_def_op(blocks, def_map, ldc_src2) else {
             continue;
         };
         if shr_op.inst != Instruction::SHIFT_RIGHT_U32 {
@@ -176,6 +202,7 @@ pub fn run_pass_ogl(
             }
         }
     }
+    true
 }
 
 /// Runs the bindless-to-array lowering over `blocks[block_index]` for Vulkan.
@@ -185,6 +212,9 @@ pub fn run_pass(
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
 ) {
+    if !block_has_bindless(&blocks[block_index]) {
+        return;
+    }
     let phi_nodes: Vec<PhiNode> = blocks
         .iter()
         .flat_map(|b| b.operations.iter())
@@ -194,7 +224,7 @@ pub fn run_pass(
         })
         .collect();
     let def_map = build_def_map(blocks);
-    let rewrites = collect_vk_rewrites(
+    let _ = run_pass_with_maps(
         blocks,
         block_index,
         &phi_nodes,
@@ -202,7 +232,35 @@ pub fn run_pass(
         resource_manager,
         gpu_accessor,
     );
+}
+
+/// Runs the bindless-to-array lowering over `blocks[block_index]` for Vulkan
+/// using prebuilt global `phi_nodes` and `def_map`. Returns `true` if
+/// `blocks[block_index]` was modified.
+pub(crate) fn run_pass_with_maps(
+    blocks: &mut [BasicBlock],
+    block_index: usize,
+    phi_nodes: &[PhiNode],
+    def_map: &HashMap<i32, (usize, usize)>,
+    resource_manager: &mut ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+) -> bool {
+    if !block_has_bindless(&blocks[block_index]) {
+        return false;
+    }
+    let rewrites = collect_vk_rewrites(
+        blocks,
+        block_index,
+        phi_nodes,
+        def_map,
+        resource_manager,
+        gpu_accessor,
+    );
+    if rewrites.is_empty() {
+        return false;
+    }
     apply_vk_rewrites(&mut blocks[block_index], resource_manager, rewrites);
+    true
 }
 
 /// Scans for Vulkan bindless rewrite candidates.

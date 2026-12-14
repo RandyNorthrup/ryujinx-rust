@@ -76,8 +76,8 @@ enum DrawKind {
 struct PipelineState {
     /// The bound program's GL name.
     program: u32,
-    /// Bound colour render targets (up to `MAX_RENDER_TARGETS`).
-    color_targets: Vec<BoundColorTarget>,
+    /// Bound colour render targets (up to `MAX_RENDER_TARGETS`), preserving sparse `None` slots.
+    color_targets: Vec<Option<BoundColorTarget>>,
     /// Bound depth/stencil target (if any).
     depth_target: BoundDepthTarget,
     /// Sampled-texture bindings (texture unit + texture + sampler) applied on the
@@ -265,7 +265,9 @@ impl GlPipeline {
         }
 
         let (fb_width, fb_height) = color_targets
-            .first()
+            .iter()
+            .flatten()
+            .next()
             .map_or((depth_target.width, depth_target.height), |c| {
                 (c.width, c.height)
             });
@@ -309,10 +311,12 @@ impl GlPipeline {
             gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
 
             let mut draw_bufs = [gl::NONE; MAX_RENDER_TARGETS];
-            for (i, ct) in color_targets.iter().take(MAX_RENDER_TARGETS).enumerate() {
-                let attachment = gl::COLOR_ATTACHMENT0 + u32::try_from(i).unwrap_or(0);
-                gl::FramebufferTexture2D(gl::FRAMEBUFFER, attachment, gl::TEXTURE_2D, ct.id, 0);
-                draw_bufs[i] = attachment;
+            for (i, slot) in color_targets.iter().take(MAX_RENDER_TARGETS).enumerate() {
+                if let Some(ct) = slot {
+                    let attachment = gl::COLOR_ATTACHMENT0 + u32::try_from(i).unwrap_or(0);
+                    gl::FramebufferTexture2D(gl::FRAMEBUFFER, attachment, gl::TEXTURE_2D, ct.id, 0);
+                    draw_bufs[i] = attachment;
+                }
             }
             if color_targets.is_empty() {
                 gl::DrawBuffer(gl::NONE);
@@ -856,15 +860,22 @@ impl Pipeline for GlPipeline {
         self.state.lock().expect("pipeline state").program = program.id();
     }
 
-    fn set_render_targets(&self, colors: &[&Self::Texture], depth_stencil: Option<&Self::Texture>) {
+    fn set_render_targets(
+        &self,
+        colors: &[Option<&Self::Texture>],
+        depth_stencil: Option<&Self::Texture>,
+    ) {
         let mut state = self.state.lock().expect("pipeline state");
         state.color_targets.clear();
-        for rt in colors.iter().take(MAX_RENDER_TARGETS) {
-            state.color_targets.push(BoundColorTarget {
+        for slot in colors.iter().take(MAX_RENDER_TARGETS) {
+            state.color_targets.push(slot.map(|rt| BoundColorTarget {
                 id: rt.id(),
                 width: rt.width_px(),
                 height: rt.height_px(),
-            });
+            }));
+        }
+        while state.color_targets.last().is_some_and(Option::is_none) {
+            state.color_targets.pop();
         }
         if let Some(ds) = depth_stencil {
             state.depth_target = BoundDepthTarget {
@@ -893,7 +904,7 @@ impl Pipeline for GlPipeline {
             let Ok(idx) = usize::try_from(index) else {
                 return;
             };
-            let Some(ct) = state.color_targets.get(idx) else {
+            let Some(ct) = state.color_targets.get(idx).and_then(Option::as_ref) else {
                 return;
             };
             (ct.id, state.scissor)
@@ -932,7 +943,9 @@ impl Pipeline for GlPipeline {
             state.tf_active.then(|| {
                 let (rt, width, height) = state
                     .color_targets
-                    .first()
+                    .iter()
+                    .flatten()
+                    .next()
                     .map_or((0, 0, 0), |c| (c.id, c.width, c.height));
                 (
                     state.program,
@@ -1204,7 +1217,7 @@ impl Pipeline for GlPipeline {
         _stage: ShaderStage,
         binding: i32,
         texture: &Self::Texture,
-        sampler: &Self::Sampler,
+        sampler: Option<&Self::Sampler>,
     ) {
         // Record a sampled-texture binding for the next draw. `binding` is the
         // GLSL `layout(binding = N)` slot the translator assigned, which we use
@@ -1216,7 +1229,7 @@ impl Pipeline for GlPipeline {
             unit,
             target: texture.gl_target(),
             texture: texture.id(),
-            sampler: sampler.id(),
+            sampler: sampler.map_or(0, GlSampler::id),
         };
         let mut state = self.state.lock().expect("pipeline state");
         if let Some(slot) = state.texture_bindings.iter_mut().find(|b| b.unit == unit) {
@@ -1513,6 +1526,7 @@ impl Pipeline for GlPipeline {
             .expect("pipeline state")
             .color_targets
             .first()
+            .and_then(Option::as_ref)
             .map_or(0, |c| c.id);
         if rt == 0 {
             return;
@@ -1704,7 +1718,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -1783,7 +1797,7 @@ mod tests {
             MagFilter::Linear,
         ));
 
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         let full = Extents2DF {
             x1: 0.0,
             y1: 0.0,
@@ -1900,9 +1914,9 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(4, 4);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
-        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &src, &sampler);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &src, Some(&sampler));
         pipeline.draw(3, 1, 0, 0);
 
         let data = rt.download();
@@ -1967,7 +1981,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
 
         // Sample the texel just right of centre (pixel x=4 -> uv.x ~= 1.125, outside
@@ -1986,7 +2000,7 @@ mod tests {
             address_p: AddressMode::ClampToEdge,
             ..SamplerCreateInfo::create(MinFilter::Nearest, MagFilter::Nearest)
         });
-        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &src, &clamp);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &src, Some(&clamp));
         pipeline.draw(3, 1, 0, 0);
         assert_eq!(
             pixel_4_4(&rt),
@@ -2001,7 +2015,7 @@ mod tests {
             address_p: AddressMode::Repeat,
             ..SamplerCreateInfo::create(MinFilter::Nearest, MagFilter::Nearest)
         });
-        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &src, &repeat);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &src, Some(&repeat));
         pipeline.draw(3, 1, 0, 0);
         assert_eq!(
             pixel_4_4(&rt),
@@ -2049,7 +2063,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         let black = ColorF {
             red: 0.0,
@@ -2152,7 +2166,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         let red = ColorF {
             red: 1.0,
@@ -2316,7 +2330,7 @@ mod tests {
 
         let rt = GlTexture::new(8, 8);
         let ds = GlTexture::new_depth(8, 8, Format::D24UnormS8Uint);
-        pipeline.set_render_targets(&[&rt], Some(&ds));
+        pipeline.set_render_targets(&[Some(&rt)], Some(&ds));
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -2463,7 +2477,7 @@ mod tests {
 
         let rt = GlTexture::new(8, 8);
         let ds = GlTexture::new_depth(8, 8, Format::D24UnormS8Uint);
-        pipeline.set_render_targets(&[&rt], Some(&ds));
+        pipeline.set_render_targets(&[Some(&rt)], Some(&ds));
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -2622,7 +2636,7 @@ mod tests {
 
         let rt = GlTexture::new(8, 8);
         let ds = GlTexture::new_depth(8, 8, Format::D24UnormS8Uint);
-        pipeline.set_render_targets(&[&rt], Some(&ds));
+        pipeline.set_render_targets(&[Some(&rt)], Some(&ds));
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -2772,7 +2786,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -2901,7 +2915,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -3029,7 +3043,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -3179,7 +3193,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(16, 16);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -3326,7 +3340,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -3462,7 +3476,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(16, 16);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -3603,7 +3617,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(16, 16);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[VertexBufferDescriptor {
             buffer: BufferRange {
@@ -3729,7 +3743,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         let black = ColorF {
             red: 0.0,
@@ -3838,7 +3852,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(16, 16);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         let black = ColorF {
             red: 0.0,
@@ -3967,7 +3981,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         let red = ColorF {
             red: 1.0,
@@ -4063,9 +4077,9 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(4, 4);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
-        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &tex, &sampler);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &tex, Some(&sampler));
         pipeline.draw(3, 1, 0, 0);
 
         let data = rt.download();
@@ -4121,7 +4135,7 @@ mod tests {
         assert!(program.is_linked());
 
         let rt = GlTexture::new(4, 4);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_uniform_buffers(&[BufferAssignment {
             binding: 0,
@@ -4186,7 +4200,7 @@ mod tests {
         ]);
         assert!(program.is_linked());
 
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.set_program(&program);
         pipeline.set_image(ShaderStage::Fragment, 0, &img);
         pipeline.draw(3, 1, 0, 0);
@@ -4315,7 +4329,7 @@ mod tests {
         assert!(prog_red.is_linked() && prog_green.is_linked());
 
         let rt = GlTexture::new(8, 8);
-        pipeline.set_render_targets(&[&rt], None);
+        pipeline.set_render_targets(&[Some(&rt)], None);
         pipeline.clear_render_target_color(
             0,
             0,
@@ -4404,7 +4418,7 @@ mod tests {
             blue: 0.0,
             alpha: 1.0,
         };
-        pipeline.set_render_targets(&[&rt0, &rt1], None);
+        pipeline.set_render_targets(&[Some(&rt0), Some(&rt1)], None);
         pipeline.clear_render_target_color(0, 0, 1, 0xF, black);
         pipeline.clear_render_target_color(1, 0, 1, 0xF, black);
         pipeline.set_program(&program);
@@ -4490,7 +4504,7 @@ mod tests {
 
         let rt = GlTexture::new(4, 4);
         let ds = GlTexture::new_depth(4, 4, Format::D32Float);
-        pipeline.set_render_targets(&[&rt], Some(&ds));
+        pipeline.set_render_targets(&[Some(&rt)], Some(&ds));
         pipeline.set_program(&program);
         pipeline.set_vertex_buffers(&[
             VertexBufferDescriptor {

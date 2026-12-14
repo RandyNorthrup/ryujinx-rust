@@ -501,7 +501,7 @@ impl NvDrv {
                     (ok, size)
                 };
                 if ok {
-                    if std::env::var_os("RYUJINX_NV_TRACE").is_some() {
+                    if nv_trace_enabled() {
                         eprintln!(
                             "[nvmap-alloc] handle={handle} cpu={address:#x}..{:#x} size={size:#x}",
                             address + u64::from(size),
@@ -1771,11 +1771,16 @@ impl NvDrv {
     }
 }
 
+fn nv_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_NV_TRACE").is_some())
+}
+
 /// Env-gated (`RYUJINX_NV_TRACE`) trace of one nvdrv ioctl: device, ioctl number,
 /// raw code, the first four words of the (in/out) buffer, and the result code. A
 /// bring-up aid for following the guest's GPU setup; off (zero cost) by default.
 fn nv_trace(device: NvDevice, nr: u32, code: u32, data: &[u8], result: u32) {
-    if std::env::var_os("RYUJINX_NV_TRACE").is_none() {
+    if !nv_trace_enabled() {
         return;
     }
     eprintln!(
@@ -1795,7 +1800,7 @@ fn nv_trace(device: NvDevice, nr: u32, code: u32, data: &[u8], result: u32) {
 /// that then polls a value only those methods would write reveals the renderer /
 /// engine-semaphore gap. Off (zero cost) by default.
 fn nv_gpfifo_trace(num_entries: usize, pushbuffers: &[Vec<i32>], effects: &[Host1xEffect]) {
-    if std::env::var_os("RYUJINX_NV_TRACE").is_none() {
+    if !nv_trace_enabled() {
         return;
     }
     let words: Vec<usize> = pushbuffers.iter().map(Vec::len).collect();
@@ -1811,7 +1816,7 @@ fn nv_gpfifo_trace(num_entries: usize, pushbuffers: &[Vec<i32>], effects: &[Host
 /// so the exact nvdrv command sequence -- not just the ioctls -- is visible while
 /// following the guest's GPU setup. Off (zero cost) by default.
 fn nv_cmd_trace(ctx: &ServiceContext) {
-    if std::env::var_os("RYUJINX_NV_TRACE").is_none() {
+    if !nv_trace_enabled() {
         return;
     }
     let name = match ctx.command_id {

@@ -288,6 +288,26 @@ pub fn emit_shader(
         context.set_call_targets(call_targets.clone());
         context.set_resource_manager(resource_manager);
 
+        // Mirrors C# `EmitterContext.EmitStart()`:
+        // Vulkan requires the point size to be always written on the shader if
+        // the primitive topology is points; OpenGL requires it if
+        // PROGRAM_POINT_SIZE is set.
+        if index == 0
+            && !params
+                .options
+                .flags
+                .contains(crate::translation::target::TranslationFlags::VERTEX_A)
+            && params.definitions.stage == crate::enums::ShaderStage::Vertex
+        {
+            let point_size = context.definitions.point_size();
+            context.store_io(
+                StorageKind::Output,
+                crate::ir::IoVariable::PointSize as i32,
+                None,
+                const_f(point_size),
+            );
+        }
+
         if initialize_outputs && index == 0 {
             emit_outputs_initialization(
                 &mut context,

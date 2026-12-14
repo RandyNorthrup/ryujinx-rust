@@ -164,8 +164,10 @@ pub(crate) const fn comparison_from_i32(val: i32) -> Comparison {
 const TOTAL_GUEST_REG_SLOTS: usize = 128;
 
 /// Maximum CFG block count for promoting guest registers during Tier-0 (`opt_level = none`)
-/// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally.
-const TIER0_PROMOTE_MAX_BLOCKS: usize = 64;
+/// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally. Skipping SSA register promotion
+/// on one-shot Tier-0 boot blocks keeps cold-boot compilation ultra-fast while hot blocks
+/// immediately upgrade to full SSA Tier-1.
+const TIER0_PROMOTE_MAX_BLOCKS: usize = 0;
 
 /// A guest architectural register promoted to a Cranelift SSA `Variable`.
 #[derive(Clone, Copy)]

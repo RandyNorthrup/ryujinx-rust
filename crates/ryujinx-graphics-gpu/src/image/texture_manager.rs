@@ -29,7 +29,7 @@ use super::texture_pool_cache::TexturePoolCache;
 use crate::constants::TOTAL_RENDER_TARGETS;
 use crate::engine::types::SamplerIndex;
 use crate::memory::support_buffer_updater::SupportBufferUpdater;
-use crate::memory::{MemoryManager, PhysicalMemory};
+use crate::memory::{BufferCache, MemoryManager, PhysicalMemory};
 use crate::shader::{CachedShaderBindings, ShaderSpecializationState};
 
 /// Identity of a host texture bound to the host framebuffer: the owning cached
@@ -530,6 +530,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         texture_pool_cache: &mut TexturePoolCache<R>,
         sampler_pool_cache: &mut SamplerPoolCache<R>,
         texture_cache: &mut TextureCache<R>,
+        buffer_cache: Option<&mut BufferCache>,
         spec_state: &ShaderSpecializationState,
         support_buffer_updater: Option<&mut SupportBufferUpdater>,
     ) -> BindingsCommit {
@@ -544,6 +545,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             texture_pool_cache,
             sampler_pool_cache,
             texture_cache,
+            buffer_cache,
             spec_state,
             support_buffer_updater,
         )
@@ -569,6 +571,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         texture_pool_cache: &mut TexturePoolCache<R>,
         sampler_pool_cache: &mut SamplerPoolCache<R>,
         texture_cache: &mut TextureCache<R>,
+        buffer_cache: Option<&mut BufferCache>,
         spec_state: &ShaderSpecializationState,
         support_buffer_updater: Option<&mut SupportBufferUpdater>,
     ) -> GraphicsBindingsCommit {
@@ -583,6 +586,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             texture_pool_cache,
             sampler_pool_cache,
             texture_cache,
+            buffer_cache,
             spec_state,
             support_buffer_updater,
         );
@@ -701,17 +705,21 @@ impl<R: Renderer + 'static> TextureManager<R> {
     }
 
     /// Pass the currently tracked host render targets to the backend pipeline
-    /// -- the `SetRenderTargets(_rtHostColors, _rtHostDs)` calls in C#. The GAL
-    /// `set_render_targets` takes the bound color attachments as a dense slice,
-    /// so unbound slots are skipped where C# passes `null` entries.
+    /// -- the `SetRenderTargets(_rtHostColors, _rtHostDs)` calls in C#. Preserves
+    /// sparse `None` slots so MRT attachment indices stay aligned with fragment
+    /// shader `layout(location = N)` outputs, blend states, and color masks.
     fn bind_host_render_targets(&self, pipeline: &R::Pipeline) {
-        let mut color_guards = Vec::with_capacity(TOTAL_RENDER_TARGETS);
+        let mut color_guards: Vec<Option<_>> = Vec::with_capacity(TOTAL_RENDER_TARGETS);
         for (index, texture) in self.rt_colors.iter().enumerate() {
-            if self.rt_host_colors[index].is_some() {
-                if let Some(guard) = texture.as_ref().and_then(|t| t.host_texture_guard()) {
-                    color_guards.push(guard);
-                }
-            }
+            let guard = if self.rt_host_colors[index].is_some() {
+                texture.as_ref().and_then(|t| t.host_texture_guard())
+            } else {
+                None
+            };
+            color_guards.push(guard);
+        }
+        while color_guards.last().is_some_and(Option::is_none) {
+            color_guards.pop();
         }
 
         let ds_guard = if self.rt_host_ds.is_some() {
@@ -722,7 +730,8 @@ impl<R: Renderer + 'static> TextureManager<R> {
             None
         };
 
-        let colors: Vec<&R::Texture> = color_guards.iter().map(|guard| &**guard).collect();
+        let colors: Vec<Option<&R::Texture>> =
+            color_guards.iter().map(|guard| guard.as_deref()).collect();
         pipeline.set_render_targets(&colors, ds_guard.as_deref());
     }
 
@@ -1221,6 +1230,7 @@ mod tests {
             &mut texture_pool_cache,
             &mut sampler_pool_cache,
             &mut cache,
+            None,
             &spec_state,
             None,
         );

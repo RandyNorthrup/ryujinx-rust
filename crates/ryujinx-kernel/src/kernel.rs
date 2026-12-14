@@ -348,8 +348,6 @@ pub struct KernelContext {
     next_pid: u64,
     next_tid: ThreadId,
     next_object_id: u64,
-    /// Monotonic boot instant for 19.2 MHz `svcGetSystemTick` (`CNTFREQ_EL0`).
-    boot_instant: std::time::Instant,
     /// Last reported system tick (guarantees strict monotonicity even across
     /// sub-52ns back-to-back reads).
     system_tick: u64,
@@ -475,19 +473,17 @@ impl KernelContext {
             next_pid: 1,
             next_tid: 1,
             next_object_id: 1,
-            boot_instant: std::time::Instant::now(),
             system_tick: 0,
         }
     }
 
     /// Current monotonic 19.2 MHz Switch system tick (`CNTFREQ_EL0`).
+    ///
+    /// Shares the exact same epoch and JIT-stall compensation as
+    /// `MRS CNTPCT_EL0` via [`ryujinx_common::performance_counter::PerformanceCounter::guest_system_tick`].
     fn current_system_tick(&mut self) -> u64 {
-        const SWITCH_CNTFRQ_HZ: u128 = 19_200_000;
-        const NANOS_PER_SEC: u128 = 1_000_000_000;
-        let elapsed_ns = self.boot_instant.elapsed().as_nanos();
         let now_ticks =
-            u64::try_from((elapsed_ns.saturating_mul(SWITCH_CNTFRQ_HZ)) / NANOS_PER_SEC)
-                .unwrap_or(u64::MAX);
+            ryujinx_common::performance_counter::PerformanceCounter::guest_system_tick();
         self.system_tick = now_ticks.max(self.system_tick.saturating_add(1));
         self.system_tick
     }
@@ -1809,7 +1805,8 @@ impl KernelContext {
             .page_table
             .query_memory(address);
 
-        if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
             eprintln!(
                 "[querymem] addr={:#x} -> base={:#x} size={:#x} state={} perm={:#x}",
                 address,
@@ -1839,7 +1836,8 @@ impl KernelContext {
         let bytes = guest.read_memory(ptr, len);
         let text = String::from_utf8_lossy(&bytes).into_owned();
         // The guest's diagnostic channel; surface it like C# `Logger` does.
-        if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
             eprintln!("[guest] {text}");
         }
         self.debug_output.push(text);
@@ -2082,7 +2080,8 @@ impl KernelContext {
             targets.push(target);
         }
 
-        if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
             for (chunk, target) in bytes.chunks_exact(4).zip(&targets) {
                 let handle = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let kind = match target {
@@ -2394,16 +2393,19 @@ impl KernelContext {
                     }
                 });
 
+        static GETINFO_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let getinfo_trace =
+            *GETINFO_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GETINFO_TRACE").is_some());
         match outcome {
             Ok(value) => {
-                if std::env::var_os("RYUJINX_GETINFO_TRACE").is_some() {
+                if getinfo_trace {
                     eprintln!("[getinfo] info={info_id:#x} subid={sub_id:#x} -> value={value:#x}");
                 }
                 guest.write_register(0, 0);
                 guest.write_register(1, value);
             }
             Err(err) => {
-                if std::env::var_os("RYUJINX_GETINFO_TRACE").is_some() {
+                if getinfo_trace {
                     eprintln!(
                         "[getinfo] info={info_id:#x} subid={sub_id:#x} -> err={:#x}",
                         err.error_code()
@@ -2911,11 +2913,16 @@ impl KernelContext {
             }
         };
         let current = if kind == ArbitrationType::DecrementAndWaitIfLessThan {
-            // Atomic read-modify-write (`Interlocked.Decrement` in C#): returns
-            // the pre-decrement value used for the comparison.
+            // Horizon OS / Mesosphere `DecrementIfLessThan`: atomically
+            // decrement `*address` ONLY when `cur < value`, returning the
+            // pre-decrement value. When `cur >= value`, leave `*address`
+            // untouched and return `InvalidState`.
             loop {
                 let raw = read_lock_word(guest, address);
                 let cur = i32::from_ne_bytes(raw.to_ne_bytes());
+                if cur >= value {
+                    break cur;
+                }
                 let dec = cur.wrapping_sub(1);
                 let next_raw = u32::from_ne_bytes(dec.to_ne_bytes());
                 match guest.atomic_compare_exchange_u32(address, raw, next_raw) {
@@ -2993,7 +3000,7 @@ impl KernelContext {
                 let addend = if waiting > 0 {
                     if count <= 0 {
                         -2
-                    } else if waiting < count {
+                    } else if waiting <= count {
                         -1
                     } else {
                         0
@@ -4286,16 +4293,35 @@ mod tests {
         assert_ne!(guest.read_register(0), 0, "zero timeout returns TimedOut");
     }
 
-    /// `DecrementAndWaitIfLessThan` decrements the guest word unconditionally
-    /// (before the comparison), then parks when the pre-decrement value was `<`.
+    /// `DecrementAndWaitIfLessThan` decrements the guest word and parks only
+    /// when the pre-decrement value is `< value`; when `cur >= value` it leaves
+    /// memory untouched and returns `InvalidState` (Horizon OS / Mesosphere
+    /// `DecrementIfLessThan`).
     #[test]
     fn wait_for_address_decrement_modifies_memory_and_blocks() {
         let (mut kernel, _pid, tid) = kernel_with_thread();
         let addr = 0x1000u64;
-        let mut guest = MockGuest::new(); // word = 0
+        let mut guest = MockGuest::new();
+        guest.write_memory(addr, &1i32.to_le_bytes());
         guest.write_register(0, addr);
         guest.write_register(1, 1); // DecrementAndWaitIfLessThan
-        guest.write_register(2, 1); // value: 0 < 1 -> blocks
+        guest.write_register(2, 1); // 1 < 1 is false -> InvalidState, no decrement
+        guest.write_register(3, 1_000_000);
+        kernel
+            .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), invalid_state_x0());
+        assert_eq!(
+            read_i32(&guest, addr),
+            1,
+            "word unchanged when cur >= value"
+        );
+        assert!(kernel.thread(tid).unwrap().is_runnable(), "did not park");
+
+        guest.write_memory(addr, &0i32.to_le_bytes());
+        guest.write_register(0, addr);
+        guest.write_register(1, 1); // DecrementAndWaitIfLessThan
+        guest.write_register(2, 1); // value: 0 < 1 -> decrements and blocks
         guest.write_register(3, 1_000_000);
         kernel
             .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, tid)
@@ -4305,6 +4331,86 @@ mod tests {
             !kernel.thread(tid).unwrap().is_runnable(),
             "0 < 1 parks the waiter"
         );
+    }
+
+    /// `SignalAndModifyByWaitingCountIfEqual` uses `-1` when `waiting <= count`
+    /// (all waiters drained), `0` when waiters remain, `-2` when `count <= 0`
+    /// (waking all waiters, including `count == 0`), and `+1` when none wait.
+    #[test]
+    fn signal_and_modify_by_waiting_count_and_zero_count_wakes_all() {
+        let (mut kernel, pid, t1) = kernel_with_thread();
+        let t2 = kernel.create_thread(pid, "t2", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        let sig = kernel.create_thread(pid, "sig", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(t2);
+        kernel.start_thread(sig);
+
+        let addr = 0x1000u64;
+        let mut guest = MockGuest::new();
+        guest.write_memory(addr, &2i32.to_le_bytes());
+
+        // Park t1 and t2 on `addr` (`*addr == 2`).
+        for t in [t1, t2] {
+            guest.write_register(0, addr);
+            guest.write_register(1, 2); // WaitIfEqual
+            guest.write_register(2, 2);
+            guest.write_register(3, -1i64 as u64);
+            kernel
+                .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, t)
+                .unwrap();
+        }
+        assert!(!kernel.thread(t1).unwrap().is_runnable());
+        assert!(!kernel.thread(t2).unwrap().is_runnable());
+
+        // Signal 1 of 2 (`waiting=2 > count=1`): addend=0, wakes 1.
+        guest.write_register(0, addr);
+        guest.write_register(1, 2); // SignalAndModifyIfEqual
+        guest.write_register(2, 2);
+        guest.write_register(3, 1);
+        kernel
+            .handle_svc(svc::SIGNAL_TO_ADDRESS, &mut guest, sig)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(read_i32(&guest, addr), 2, "waiters remain -> addend 0");
+        assert!(kernel.thread(t1).unwrap().is_runnable());
+        assert!(!kernel.thread(t2).unwrap().is_runnable());
+
+        // Signal 1 of 1 (`waiting=1 <= count=1`): addend=-1, wakes last waiter.
+        guest.write_register(0, addr);
+        guest.write_register(1, 2);
+        guest.write_register(2, 2);
+        guest.write_register(3, 1);
+        kernel
+            .handle_svc(svc::SIGNAL_TO_ADDRESS, &mut guest, sig)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(
+            read_i32(&guest, addr),
+            1,
+            "all waiters drained -> addend -1"
+        );
+        assert!(kernel.thread(t2).unwrap().is_runnable());
+
+        // Re-park both on `*addr == 1` and broadcast with `count == 0`: addend=-2, wakes both.
+        for t in [t1, t2] {
+            guest.write_register(0, addr);
+            guest.write_register(1, 2);
+            guest.write_register(2, 1);
+            guest.write_register(3, -1i64 as u64);
+            kernel
+                .handle_svc(svc::WAIT_FOR_ADDRESS, &mut guest, t)
+                .unwrap();
+        }
+        guest.write_register(0, addr);
+        guest.write_register(1, 2);
+        guest.write_register(2, 1);
+        guest.write_register(3, 0); // count == 0 -> wake all!
+        kernel
+            .handle_svc(svc::SIGNAL_TO_ADDRESS, &mut guest, sig)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(read_i32(&guest, addr), -1, "count <= 0 -> addend -2");
+        assert!(kernel.thread(t1).unwrap().is_runnable());
+        assert!(kernel.thread(t2).unwrap().is_runnable());
     }
 
     /// `SignalAndIncrementIfEqual` increments the guest word when it matches and

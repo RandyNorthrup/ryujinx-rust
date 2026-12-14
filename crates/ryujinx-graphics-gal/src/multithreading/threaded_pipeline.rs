@@ -199,12 +199,19 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         self.thread.run(move |r| r.pipeline().set_program(&inner));
     }
 
-    fn set_render_targets(&self, colors: &[&Self::Texture], depth_stencil: Option<&Self::Texture>) {
-        let color_inners: Vec<Arc<R::Texture>> =
-            colors.iter().map(|t| Arc::clone(t.inner())).collect();
+    fn set_render_targets(
+        &self,
+        colors: &[Option<&Self::Texture>],
+        depth_stencil: Option<&Self::Texture>,
+    ) {
+        let color_inners: Vec<Option<Arc<R::Texture>>> = colors
+            .iter()
+            .map(|slot| slot.map(|t| Arc::clone(t.inner())))
+            .collect();
         let depth_inner = depth_stencil.map(|t| Arc::clone(t.inner()));
         self.thread.run(move |r| {
-            let refs: Vec<&R::Texture> = color_inners.iter().map(AsRef::as_ref).collect();
+            let refs: Vec<Option<&R::Texture>> =
+                color_inners.iter().map(|slot| slot.as_deref()).collect();
             r.pipeline()
                 .set_render_targets(&refs, depth_inner.as_deref());
         });
@@ -240,13 +247,19 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         stage: ShaderStage,
         binding: i32,
         texture: &Self::Texture,
-        sampler: &Self::Sampler,
+        sampler: Option<&Self::Sampler>,
     ) {
         let tex = Arc::clone(texture.inner());
-        let smp = Arc::clone(sampler.inner());
+        let smp = sampler.map(|s| Arc::clone(s.inner()));
         self.thread.run(move |r| {
             r.pipeline()
-                .set_texture_and_sampler(stage, binding, &tex, &smp);
+                .set_texture_and_sampler(stage, binding, &tex, smp.as_deref());
+        });
+    }
+
+    fn unbind_texture(&self, stage: ShaderStage, binding: i32) {
+        self.thread.run(move |r| {
+            r.pipeline().unbind_texture(stage, binding);
         });
     }
 

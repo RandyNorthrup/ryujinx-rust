@@ -1050,8 +1050,9 @@ otherwise); RYUJINX_EXEC_TRACE (block progress); RYUJINX_SVC_TRACE (SVCs); RYUJI
         // `SurfaceFlinger` compositor analogue), so a guest blocked on
         // `GetDisplayVsyncEvent` is woken each frame. The guard stops the thread
         // when this scope ends.
-        let _vsync =
-            ryujinx_horizon::services::display::VsyncCompositor::start(host.display_vsync_event());
+        let _vsync = ryujinx_horizon::services::display::VsyncCompositor::start_for_displays(
+            host.displays(),
+        );
         // Run on the faithful host-thread execution model: each guest thread on its
         // own OS thread (no cooperative `BudgetExhausted` deadlock). Reaching this
         // line (no panic in the JIT/executor) is the assertion.

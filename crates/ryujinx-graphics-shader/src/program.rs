@@ -65,7 +65,7 @@ impl Default for GpuGraphicsState {
             viewport_transform_disable: false,
             depth_mode: false,
             program_point_size_enable: false,
-            point_size: 0.0,
+            point_size: 1.0,
             alpha_test_compare: AlphaTestOp::default(),
             alpha_test_reference: 0.0,
             attribute_types: [AttributeType::default(); 32],

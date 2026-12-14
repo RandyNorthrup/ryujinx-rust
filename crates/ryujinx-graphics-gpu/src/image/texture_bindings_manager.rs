@@ -13,7 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use ryujinx_graphics_gal::{ImageArray, Pipeline, Renderer, ShaderStage, Target, TextureArray};
+use ryujinx_graphics_gal::{
+    ImageArray, Pipeline, Renderer, ShaderStage, Target, Texture as _, TextureArray,
+};
 use ryujinx_graphics_shader::constants::RENDER_SCALE_MAX_COUNT;
 use ryujinx_graphics_shader::enums::{TextureHandleType, TextureUsageFlags};
 use ryujinx_graphics_shader::texture_handle;
@@ -31,7 +33,7 @@ use super::texture_pool_cache::TexturePoolCache;
 use crate::engine::types::SamplerIndex;
 use crate::memory::memory_manager::PTE_UNMAPPED;
 use crate::memory::support_buffer_updater::SupportBufferUpdater;
-use crate::memory::{MemoryManager, PhysicalMemory};
+use crate::memory::{BufferCache, BufferStage, MemoryManager, PhysicalMemory};
 use crate::shader::ShaderSpecializationState;
 
 /// Number of shader stages tracked (`Compute` .. `Fragment`).
@@ -482,6 +484,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         texture_pool_cache: &mut TexturePoolCache<R>,
         sampler_pool_cache: &mut SamplerPoolCache<R>,
         texture_cache: &mut TextureCache<R>,
+        mut buffer_cache: Option<&mut BufferCache>,
         spec_state: &ShaderSpecializationState,
         mut support_buffer_updater: Option<&mut SupportBufferUpdater>,
     ) -> BindingsCommit {
@@ -506,7 +509,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         let mut pool_modified = false;
 
         if let Some(pool) = texture_pool.as_deref_mut() {
-            let texture_pool_sequence = pool.check_modified();
+            let texture_pool_sequence = pool.check_modified(texture_cache);
             if self.texture_pool_sequence != texture_pool_sequence {
                 pool_modified = true;
                 self.texture_pool_sequence = texture_pool_sequence;
@@ -609,7 +612,8 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             || entry.sampler_pool_address != sampler_pool_address
                             || entry.texture_pool_seq != self.texture_pool_sequence
                             || entry.sampler_pool_seq != self.sampler_pool_sequence
-                            || entry.elem_count != elem_count;
+                            || entry.elem_count != elem_count
+                            || is_buffer;
                         let handles_changed = !is_direct && entry.handles != new_handles;
                         let textures_valid = entry
                             .textures
@@ -660,8 +664,30 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             ));
                                         }
                                         if !slot_unchanged {
+                                            let tex_buf_range = (texture.info().target
+                                                == Target::TextureBuffer)
+                                                .then(|| texture.range());
                                             texture.with_target_host_texture(info.target, |host| {
                                                 if let Some(host) = host {
+                                                    if let Some(range) = tex_buf_range.as_ref() {
+                                                        if let Some(bc) =
+                                                            buffer_cache.as_deref_mut()
+                                                        {
+                                                            let buf_stage =
+                                                                BufferStage::from_u8(stage as u8);
+                                                            bc.create_buffer_from_range(
+                                                                range, buf_stage,
+                                                            );
+                                                            bc.synchronize_buffer_range_from_multi(
+                                                                range,
+                                                            );
+                                                            let br = bc
+                                                                .get_buffer_range_from_multi(
+                                                                    range, buf_stage, false,
+                                                                );
+                                                            host.set_storage(br);
+                                                        }
+                                                    }
                                                     entry.array.set_textures(slot_idx, &[host]);
                                                 }
                                             });
@@ -720,6 +746,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                     };
 
                     let Some(texture) = pool.get(texture_id, memory_manager, texture_cache) else {
+                        pipeline.unbind_texture(stage, info.binding);
                         continue;
                     };
                     texture.synchronize_memory();
@@ -738,16 +765,28 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         }
                     }
 
-                    let Some(sampler) = sampler_pool
+                    // Sampler is optional (matches C# `TextureBindingsManager`:
+                    // `texelFetch`/`TLD` and buffer textures may have no valid
+                    // sampler entry; the backend binds a default/dummy sampler).
+                    let host_sampler = sampler_pool
                         .as_deref_mut()
                         .and_then(|sp| sp.get(sampler_id))
-                    else {
-                        continue;
-                    };
-                    let host_sampler = sampler.get_host_sampler(false);
+                        .map(|s| s.get_host_sampler(false));
 
+                    let tex_buf_range =
+                        (texture.info().target == Target::TextureBuffer).then(|| texture.range());
                     let did_bind = texture.with_target_host_texture(info.target, |host| {
                         if let Some(host) = host {
+                            if let Some(range) = tex_buf_range.as_ref() {
+                                if let Some(bc) = buffer_cache.as_deref_mut() {
+                                    let buf_stage = BufferStage::from_u8(stage as u8);
+                                    bc.create_buffer_from_range(range, buf_stage);
+                                    bc.synchronize_buffer_range_from_multi(range);
+                                    let br =
+                                        bc.get_buffer_range_from_multi(range, buf_stage, false);
+                                    host.set_storage(br);
+                                }
+                            }
                             pipeline.set_texture_and_sampler(
                                 stage,
                                 info.binding,
@@ -756,6 +795,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             );
                             true
                         } else {
+                            pipeline.unbind_texture(stage, info.binding);
                             false
                         }
                     });
@@ -824,7 +864,8 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         });
                         let pools_changed = entry.texture_pool_address != texture_pool_address
                             || entry.texture_pool_seq != self.texture_pool_sequence
-                            || entry.elem_count != elem_count;
+                            || entry.elem_count != elem_count
+                            || is_buffer;
                         let handles_changed = !is_direct && entry.handles != new_handles;
                         let textures_valid = entry
                             .textures
@@ -860,8 +901,27 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         ));
                                     }
                                     if !slot_unchanged {
+                                        let tex_buf_range = (texture.info().target
+                                            == Target::TextureBuffer)
+                                            .then(|| texture.range());
                                         texture.with_target_host_texture(info.target, |host| {
                                             if let Some(host) = host {
+                                                if let Some(range) = tex_buf_range.as_ref() {
+                                                    if let Some(bc) = buffer_cache.as_deref_mut() {
+                                                        let buf_stage =
+                                                            BufferStage::from_u8(stage as u8);
+                                                        bc.create_buffer_from_range(
+                                                            range, buf_stage,
+                                                        );
+                                                        bc.synchronize_buffer_range_from_multi(
+                                                            range,
+                                                        );
+                                                        let br = bc.get_buffer_range_from_multi(
+                                                            range, buf_stage, is_store,
+                                                        );
+                                                        host.set_storage(br);
+                                                    }
+                                                }
                                                 entry.array.set_images(slot_idx, &[host]);
                                             }
                                         });
@@ -919,8 +979,21 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         }
                     }
 
+                    let is_store = info.flags.contains(TextureUsageFlags::IMAGE_STORE);
+                    let tex_buf_range =
+                        (texture.info().target == Target::TextureBuffer).then(|| texture.range());
                     let did_bind = texture.with_target_host_texture(info.target, |host| {
                         if let Some(host) = host {
+                            if let Some(range) = tex_buf_range.as_ref() {
+                                if let Some(bc) = buffer_cache.as_deref_mut() {
+                                    let buf_stage = BufferStage::from_u8(stage as u8);
+                                    bc.create_buffer_from_range(range, buf_stage);
+                                    bc.synchronize_buffer_range_from_multi(range);
+                                    let br =
+                                        bc.get_buffer_range_from_multi(range, buf_stage, is_store);
+                                    host.set_storage(br);
+                                }
+                            }
                             pipeline.set_image(stage, info.binding, host);
                             true
                         } else {
@@ -1126,6 +1199,7 @@ mod tests {
             &mut fx.texture_pool_cache,
             &mut fx.sampler_pool_cache,
             &mut fx.texture_cache,
+            None,
             &fx.spec_state,
             None,
         );
@@ -1169,6 +1243,7 @@ mod tests {
                 &mut fx.texture_pool_cache,
                 &mut fx.sampler_pool_cache,
                 &mut fx.texture_cache,
+                None,
                 &fx.spec_state,
                 None,
             )
@@ -1250,6 +1325,7 @@ mod tests {
             &mut fx.texture_pool_cache,
             &mut fx.sampler_pool_cache,
             &mut fx.texture_cache,
+            None,
             &fx.spec_state,
             None,
         );
@@ -1316,5 +1392,78 @@ mod tests {
         assert!(sampler.is_some(), "in-range sampler id resolves");
         assert_eq!(fx.texture_pool_cache.pool_count(), 1);
         assert_eq!(fx.sampler_pool_cache.pool_count(), 1);
+    }
+
+    #[test]
+    fn commit_binds_texture_buffer_without_sampler_and_attaches_storage() {
+        use crate::engine::types::SamplerIndex;
+        use crate::memory::BufferCache;
+
+        let mut fx = CommitFx::new();
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+
+        // Write a valid Maxwell 1D TextureBuffer descriptor at texture pool id 0:
+        // format 0 (defaults to RGBA8) with target = TextureBuffer (word4 bits 23..27 = 6)
+        // and address = VA_BASE + 0x4000.
+        let buf_va = CommitFx::VA_BASE + 0x4000;
+        let tex_desc: [u32; 8] = [
+            0,
+            buf_va as u32,
+            ((buf_va >> 32) as u32) & 0xFFFF, // header_version = 0 (OneDBuffer)
+            0,
+            63 | (6 << 23), // width-1 = 63 => 64 texels, target = 6 (TextureBuffer)
+            0,
+            0,
+            0,
+        ];
+        let mut desc_bytes = [0u8; 32];
+        for (i, w) in tex_desc.iter().enumerate() {
+            desc_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        fx.mm.write(CommitFx::VA_BASE + 0x1000, &desc_bytes);
+
+        let binding = TextureBindingInfo::new(
+            Target::TextureBuffer,
+            FormatInfo::INVALID,
+            0,
+            0,
+            1,
+            0,
+            0,
+            TextureUsageFlags::empty(),
+        );
+        mgr.set_texture_bindings(1, vec![binding]);
+        mgr.set_texture_pool(CommitFx::VA_BASE + 0x1000, 3);
+        // Sampler pool intentionally left unmapped (sampler_id lookup yields None):
+        // TextureBuffer / TLD bindings must STILL bind with `sampler = None`.
+        mgr.set_sampler_pool(0, 0, SamplerIndex::Independently);
+
+        let mut buffer_cache = BufferCache::new(
+            std::sync::Arc::new(crate::memory::buffer::tests_support::MockRendererOps::new()),
+            std::sync::Arc::clone(&fx.phys),
+            std::sync::Arc::new(crate::memory::buffer::tests_support::MockContextOps::new()),
+        );
+
+        let commit = mgr.commit_bindings(
+            &MockRenderer,
+            |_, _, _| 0, // texture_id = 0, sampler_id = 0 (missing)
+            &fx.mm,
+            &fx.phys,
+            &mut fx.texture_pool_cache,
+            &mut fx.sampler_pool_cache,
+            &mut fx.texture_cache,
+            Some(&mut buffer_cache),
+            &fx.spec_state,
+            None,
+        );
+
+        assert_eq!(
+            commit.bound, 1,
+            "TextureBuffer must bind even when sampler pool is missing"
+        );
+        assert!(
+            buffer_cache.buffer_count() >= 1,
+            "TextureBuffer commit must populate backing storage in BufferCache"
+        );
     }
 }

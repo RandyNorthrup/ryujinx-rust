@@ -583,10 +583,11 @@ impl HosBinderDriver {
     /// Create a binder relay over the shared display compositor.
     #[must_use]
     pub fn new(displays: SharedDisplay) -> Self {
+        let buffer_event = displays.lock().buffer_event();
         Self {
             displays,
             binders: HashMap::new(),
-            buffer_event: ServiceEvent::new(),
+            buffer_event,
             pending_events: Vec::new(),
         }
     }
@@ -604,17 +605,64 @@ impl HosBinderDriver {
         let binder = self.binders.entry(binder_id).or_default();
         // The reply parcel (empty if there is no such producer); the compositor
         // lock is held only for the transaction.
-        let reply = {
+        let (reply, buffer_event_signal) = {
             let mut displays = self.displays.lock();
-            displays
-                .layer_queue_mut(layer_id)
-                .map_or_else(Vec::new, |queue| binder.transact(queue, code, parcel))
+            displays.layer_queue_mut(layer_id).map_or_else(
+                || (Vec::new(), None),
+                |queue| {
+                    let reply = binder.transact(queue, code, parcel);
+                    let signal = match code {
+                        // Mirrors C# `BufferQueueCore.CheckSystemEventsLocked`
+                        // called at the end of `DequeueBuffer` and `QueueBuffer`:
+                        // keep the buffer-free event clear whenever no free
+                        // slots remain so a guest waiting on `GetNativeHandle`
+                        // blocks until a slot becomes free again.
+                        transaction::DEQUEUE_BUFFER | transaction::QUEUE_BUFFER => {
+                            Some(queue.has_free_slot())
+                        }
+                        // Mirrors C# `BufferQueueProducer`: `SetBufferCount`,
+                        // `CancelBuffer`, `Disconnect`, `SetPreallocatedBuffer`,
+                        // and detach operations make buffer slots free and must
+                        // re-signal `WaitBufferFreeEvent` (otherwise a producer
+                        // that previously exhausted all slots and then tears
+                        // down / re-preallocates its swapchain deadlocks on
+                        // `WaitSynchronization`).
+                        transaction::SET_BUFFER_COUNT
+                        | transaction::CANCEL_BUFFER
+                        | transaction::DISCONNECT
+                        | transaction::SET_PREALLOCATED_BUFFER
+                        | transaction::DETACH_BUFFER
+                        | transaction::DETACH_NEXT_BUFFER => Some(true),
+                        _ => None,
+                    };
+                    (reply, signal)
+                },
+            )
         };
-        // The consumer's scan-out runs after the transaction, with the
-        // compositor lock released -- registering a fence callback can fire it
-        // inline (already-expired fence), and the callback re-takes the lock.
+        if let Some(signaled) = buffer_event_signal {
+            if signaled {
+                self.buffer_event.signal();
+            } else {
+                self.buffer_event.clear();
+            }
+        }
+        // When `VsyncCompositor` is driving `SurfaceFlinger` at 60 Hz /
+        // `swap_interval`, defer scan-out to the compositor thread (waking it
+        // immediately only in `swap_interval == 0` mode). Without a running
+        // compositor (unit tests), fall back to immediate scan-out.
         if code == transaction::QUEUE_BUFFER {
-            self.compose(layer_id);
+            let compositor_active = {
+                let displays = self.displays.lock();
+                if displays.is_compositor_active() {
+                    displays.notify_buffer_queued();
+                    true
+                } else {
+                    false
+                }
+            };
+            if !compositor_active {
+                self.compose(layer_id);
+            }
         }
         // C# builds the reply in a ZERO-INITIALISED buffer of the full
         // receive-buffer size and writes the whole thing back; the guest parcel
@@ -633,80 +681,14 @@ impl HosBinderDriver {
         }
     }
 
-    /// The consumer's scan-out of `layer_id`, run after each `QueueBuffer`:
-    /// acquire every queued buffer, resolve its `NvGraphicBuffer` backing via
-    /// the shared `nvmap`, enqueue it onto the host GPU presentation window,
-    /// and gate frame readiness (or slot release on headless/no-GPU boots) on
-    /// the producer's attached `AndroidFence`.
+    /// The consumer's scan-out of `layer_id`, draining every queued buffer
+    /// immediately (used when no `VsyncCompositor` thread is active, e.g. in
+    /// unit tests).
     ///
     /// Mirrors C# `SurfaceFlinger.Compose` + `PostFrameBuffer`
     /// (`SurfaceFlinger.cs:359-487`).
     fn compose(&self, layer_id: u64) {
-        loop {
-            // Take one queued buffer and the GPU handles under the compositor
-            // lock, then gate outside it.
-            let mut displays = self.displays.lock();
-            let syncpoints = displays.gpu_syncpoints();
-            let backend = displays.gpu_backend();
-            let nvmap = displays.nvmap();
-            let Some(queue) = displays.layer_queue_mut(layer_id) else {
-                return;
-            };
-            let Ok((slot, _frame)) = queue.acquire() else {
-                return;
-            };
-            let meta = queue.queue_metadata(slot);
-            let buffer_info = queue.graphic_buffer_info(slot);
-            drop(displays);
-
-            let release: Arc<dyn Fn() + Send + Sync> = {
-                // Weak refs break the Arc cycle:
-                // GpuExecutor -> SynchronizationManager / Window ->
-                // release closure -> DisplayManager / GpuChannelBackend -> GpuExecutor.
-                let displays = Arc::downgrade(&self.displays);
-                let buffer_event = self.buffer_event.clone();
-                let backend_weak = backend.as_ref().map(Arc::downgrade);
-                Arc::new(move || {
-                    if let Some(displays) = displays.upgrade() {
-                        let mut displays = displays.lock();
-                        if let Some(queue) = displays.layer_queue_mut(layer_id) {
-                            let _ = queue.release(slot);
-                        }
-                    }
-                    buffer_event.signal();
-                    if let Some(backend) = backend_weak.as_ref().and_then(std::sync::Weak::upgrade)
-                    {
-                        backend.interrupt();
-                    }
-                })
-            };
-
-            let enqueued = buffer_info.is_some_and(|info| {
-                Self::try_enqueue_display_frame(
-                    backend.as_ref(),
-                    nvmap.as_ref(),
-                    syncpoints.as_ref(),
-                    info,
-                    meta,
-                    &release,
-                )
-            });
-
-            if !enqueued {
-                // Headless / no-GPU / unbacked buffer fallback: gate slot
-                // release directly on the attached GPU fence.
-                match (syncpoints, meta.fence.last()) {
-                    (Some(syncpoints), Some(last)) if last.is_valid() => {
-                        let _ = syncpoints.register_callback(
-                            last.id as usize,
-                            last.value,
-                            Box::new(move || release()),
-                        );
-                    }
-                    _ => release(),
-                }
-            }
-        }
+        while compose_layer_once(&self.displays, layer_id, &self.buffer_event).is_some() {}
     }
 
     fn try_enqueue_display_frame(
@@ -776,6 +758,91 @@ impl HosBinderDriver {
         }
         true
     }
+}
+
+/// Acquire and post at most one queued buffer from `layer_id`, returning its
+/// requested `swap_interval` if a buffer was acquired.
+pub(crate) fn compose_layer_once(
+    displays: &SharedDisplay,
+    layer_id: u64,
+    buffer_event: &ServiceEvent,
+) -> Option<i32> {
+    let mut guard = displays.lock();
+    let syncpoints = guard.gpu_syncpoints();
+    let backend = guard.gpu_backend();
+    let nvmap = guard.nvmap();
+    let queue = guard.layer_queue_mut(layer_id)?;
+    let (slot, _frame) = queue.acquire().ok()?;
+    let meta = queue.queue_metadata(slot);
+    let buffer_info = queue.graphic_buffer_info(slot);
+    drop(guard);
+
+    let release: Arc<dyn Fn() + Send + Sync> = {
+        // Weak refs break the Arc cycle:
+        // GpuExecutor -> SynchronizationManager / Window ->
+        // release closure -> DisplayManager / GpuChannelBackend -> GpuExecutor.
+        let displays_weak = Arc::downgrade(displays);
+        let buffer_event = buffer_event.clone();
+        let backend_weak = backend.as_ref().map(Arc::downgrade);
+        Arc::new(move || {
+            if let Some(displays) = displays_weak.upgrade() {
+                let mut displays = displays.lock();
+                if let Some(queue) = displays.layer_queue_mut(layer_id) {
+                    let _ = queue.release(slot);
+                }
+            }
+            buffer_event.signal();
+            if let Some(backend) = backend_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                backend.interrupt();
+            }
+        })
+    };
+
+    let enqueued = buffer_info.is_some_and(|info| {
+        HosBinderDriver::try_enqueue_display_frame(
+            backend.as_ref(),
+            nvmap.as_ref(),
+            syncpoints.as_ref(),
+            info,
+            meta,
+            &release,
+        )
+    });
+
+    if !enqueued {
+        // Headless / no-GPU / unbacked buffer fallback: gate slot
+        // release directly on the attached GPU fence.
+        match (syncpoints, meta.fence.last()) {
+            (Some(syncpoints), Some(last)) if last.is_valid() => {
+                let _ = syncpoints.register_callback(
+                    last.id as usize,
+                    last.value,
+                    Box::new(move || release()),
+                );
+            }
+            _ => release(),
+        }
+    }
+
+    Some(meta.swap_interval)
+}
+
+/// Acquire and post at most one queued buffer across the open layers in
+/// `displays` (newest layer first), returning the buffer's `swap_interval`.
+///
+/// Called on each VSync cadence tick by [`VsyncCompositor`](super::display::VsyncCompositor)
+/// to mirror C# `SurfaceFlinger.Compose` (`SurfaceFlinger.cs:403`).
+pub(crate) fn compose_one_frame(displays: &SharedDisplay) -> Option<i32> {
+    let (layer_ids, buffer_event) = {
+        let guard = displays.lock();
+        (guard.layer_ids_newest_first(), guard.buffer_event())
+    };
+    for layer_id in layer_ids {
+        if let Some(swap_interval) = compose_layer_once(displays, layer_id, &buffer_event) {
+            return Some(swap_interval);
+        }
+    }
+    None
 }
 
 impl IpcService for HosBinderDriver {
@@ -1541,5 +1608,123 @@ mod tests {
         let detach_out = binder.transact(&mut queue, transaction::DETACH_BUFFER, &request(&[slot]));
         let mut r = Parcel::from_flattened(&detach_out);
         assert_eq!(r.read_i32(), status::OK);
+    }
+
+    #[test]
+    fn swapchain_reinit_transactions_resignal_buffer_event() {
+        use crate::sf::hipc::HipcMessage;
+        use crate::sf::service::ServiceContext;
+
+        let call_parcel = |driver: &mut super::HosBinderDriver,
+                           binder_id: i32,
+                           code: u32,
+                           parcel: Vec<u8>|
+         -> Vec<u8> {
+            let mut input = Vec::with_capacity(12);
+            input.extend_from_slice(&binder_id.to_le_bytes());
+            input.extend_from_slice(&code.to_le_bytes());
+            input.extend_from_slice(&0u32.to_le_bytes());
+            let mut req = HipcMessage::default();
+            req.send_data.push(parcel);
+            let ctx = ServiceContext {
+                command_id: 0,
+                input: &input,
+                request: &req,
+            };
+            let reply = driver.transact_parcel(&ctx);
+            reply.recv_data
+        };
+
+        let (displays, layer_id) = display_with_layer();
+        let mut driver = super::HosBinderDriver::new(std::sync::Arc::clone(&displays));
+        let binder_id = i32::try_from(layer_id).unwrap();
+
+        // Connect and preallocate one slot via transact_parcel.
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::CONNECT,
+            request(&[0, 2, 1]),
+        );
+        driver.buffer_event.clear();
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::SET_PREALLOCATED_BUFFER,
+            request(&[0, 0]),
+        );
+        assert!(
+            driver.buffer_event.is_signaled(),
+            "SetPreallocatedBuffer must signal buffer_event when a free slot is registered"
+        );
+
+        // Exhaust the single preallocated slot; next dequeue returns WOULD_BLOCK
+        // and clears buffer_event.
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::DEQUEUE_BUFFER,
+            request(&[]),
+        );
+        driver.buffer_event.clear();
+        let blocked = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::DEQUEUE_BUFFER,
+            request(&[]),
+        );
+        let mut r = Parcel::from_flattened(&blocked);
+        assert_eq!(r.read_i32(), -1);
+        skip_fence(&mut r);
+        assert_eq!(r.read_i32(), status::WOULD_BLOCK);
+        assert!(!driver.buffer_event.is_signaled());
+
+        // CancelBuffer returns slot 0 to Free and must re-signal buffer_event.
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::CANCEL_BUFFER,
+            request(&[0]),
+        );
+        assert!(
+            driver.buffer_event.is_signaled(),
+            "CancelBuffer must re-signal buffer_event"
+        );
+
+        // Exhaust again, then Disconnect + SetBufferCount must re-signal buffer_event.
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::DEQUEUE_BUFFER,
+            request(&[]),
+        );
+        driver.buffer_event.clear();
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::DISCONNECT,
+            request(&[2]),
+        );
+        assert!(
+            driver.buffer_event.is_signaled(),
+            "Disconnect must re-signal buffer_event so swapchain re-init never deadlocks"
+        );
+        driver.buffer_event.clear();
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::CONNECT,
+            request(&[0, 2, 1]),
+        );
+        let _ = call_parcel(
+            &mut driver,
+            binder_id,
+            transaction::SET_BUFFER_COUNT,
+            request(&[2]),
+        );
+        assert!(
+            driver.buffer_event.is_signaled(),
+            "SetBufferCount must re-signal buffer_event"
+        );
     }
 }

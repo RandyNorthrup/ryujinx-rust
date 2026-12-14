@@ -169,6 +169,9 @@ where
 
         // C#: "This defaults to 'always', even without any register write."
         *state.field_mut::<u32>(RENDER_ENABLE_CONDITION) = Condition::Always as u32;
+        // Maxwell hardware resets PointSize to 1.0 so POINT_LIST draws before an
+        // explicit PointSize register write do not rasterize zero-area points.
+        *state.field_mut::<f32>(offset_of!(ThreedClassState, point_size)) = 1.0;
 
         Self {
             draw_state: DrawState::new(),

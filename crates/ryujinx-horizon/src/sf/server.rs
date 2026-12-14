@@ -95,7 +95,8 @@ pub const TIPC_COMMAND_BASE: u16 = 16;
 /// service name and whether it resolved. A bring-up aid for spotting a service a
 /// stuck boot needs but that is not registered; off (zero cost) by default.
 fn sm_trace(name: u64, handle: Option<u32>) {
-    if std::env::var_os("RYUJINX_IPC_TRACE").is_none() {
+    static IPC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*IPC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_IPC_TRACE").is_some()) {
         return;
     }
     let bytes = name.to_le_bytes();

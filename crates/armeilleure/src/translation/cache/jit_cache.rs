@@ -126,9 +126,13 @@ impl JitCache {
             unwind_info,
         );
 
-        // Insert sorted by offset.
-        let pos = inner.entries.binary_search(&entry).unwrap_or_else(|i| i);
-        inner.entries.insert(pos, entry);
+        // Insert sorted by offset (fast-path O(1) append on monotonic bump allocations).
+        if inner.entries.last().is_none_or(|last| *last <= entry) {
+            inner.entries.push(entry);
+        } else {
+            let pos = inner.entries.binary_search(&entry).unwrap_or_else(|i| i);
+            inner.entries.insert(pos, entry);
+        }
 
         // SAFETY: valid offset within the region.
         unsafe { inner.regions[region_index].ptr.add(offset as usize) }

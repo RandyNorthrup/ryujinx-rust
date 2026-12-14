@@ -37,9 +37,10 @@ pub struct GpuAccessor {
     is_vulkan: bool,
     has_geometry_shader: bool,
     supports_quads: bool,
-    /// Cached code buffer for `get_code`. Interior-mutable because the
-    /// trait method takes `&self`.
-    code_cache: RefCell<Vec<u64>>,
+    /// Cached `(base_va, words)` for `get_code` so per-instruction fetches
+    /// within the same 4 KiB page reuse the decoded slice without re-reading
+    /// guest memory. Interior-mutable because the trait method takes `&self`.
+    code_cache: RefCell<(u64, Vec<u64>)>,
 }
 
 impl GpuAccessor {
@@ -76,7 +77,7 @@ impl GpuAccessor {
             is_vulkan,
             has_geometry_shader,
             supports_quads,
-            code_cache: RefCell::new(Vec::new()),
+            code_cache: RefCell::new((0, Vec::new())),
         }
     }
 
@@ -103,7 +104,7 @@ impl GpuAccessor {
             is_vulkan: false,
             has_geometry_shader: false,
             supports_quads: false,
-            code_cache: RefCell::new(Vec::new()),
+            code_cache: RefCell::new((0, Vec::new())),
         }
     }
     /// Reads a 32-bit word from a uniform buffer at physical address `base + word_offset * 4`.
@@ -231,8 +232,34 @@ impl GpuAccessorTrait for GpuAccessor {
     }
 
     fn get_code(&self, address: u64, minimum_size: i32) -> &[u64] {
-        let size = (minimum_size as usize).max(0x1000 - (address as usize & 0xfff));
-        let bytes = self.memory_manager.get_span(address, size, true);
+        let min_bytes = usize::try_from(minimum_size.max(0)).unwrap_or(0);
+        let mut cache = self.code_cache.borrow_mut();
+        let (cached_base, ref mut cached_words) = *cache;
+        let cached_end = cached_base.saturating_add((cached_words.len() * 8) as u64);
+        if !cached_words.is_empty()
+            && address >= cached_base
+            && (address - cached_base).is_multiple_of(8)
+            && address.saturating_add(min_bytes as u64) <= cached_end
+        {
+            let word_off = ((address - cached_base) / 8) as usize;
+            // SAFETY: Returned slice borrows from `self.code_cache` until the
+            // next `get_code` call (unchanged lifetime contract).
+            return unsafe { &*std::ptr::from_ref::<[u64]>(&cached_words[word_off..]) };
+        }
+
+        // Fetch at least the remainder of the current 4 KiB page (page-aligned
+        // when `address` is 8-byte aligned so backward/forward instruction
+        // accesses within the page hit the cache).
+        let fetch_base = if address.is_multiple_of(8) {
+            address & !0xfff
+        } else {
+            address
+        };
+        let end_needed = address.saturating_add(min_bytes as u64);
+        let page_end = (fetch_base & !0xfff).saturating_add(0x1000);
+        let fetch_end = end_needed.max(page_end);
+        let size = (fetch_end - fetch_base) as usize;
+        let bytes = self.memory_manager.get_span(fetch_base, size, true);
         let words: Vec<u64> = bytes
             .chunks(8)
             .map(|chunk| {
@@ -243,14 +270,16 @@ impl GpuAccessorTrait for GpuAccessor {
             })
             .collect();
 
-        let mut cache = self.code_cache.borrow_mut();
-        *cache = words;
+        cache.0 = fetch_base;
+        cache.1 = words;
+        let word_off = ((address - fetch_base) / 8) as usize;
+        let slice = cache.1.get(word_off..).unwrap_or(&[]);
 
         // SAFETY: The returned reference borrows from self.code_cache which
         // lives as long as self. The RefCell will not be borrowed mutably again
         // until this reference is no longer in use (the shader translator
         // processes each code chunk before requesting the next).
-        unsafe { &*std::ptr::from_ref::<[u64]>(cache.as_slice()) }
+        unsafe { &*std::ptr::from_ref::<[u64]>(slice) }
     }
 
     fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {

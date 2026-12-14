@@ -71,10 +71,11 @@ pub struct VulkanTexture {
     /// The image's full aspect mask (`COLOR`, `DEPTH`, `STENCIL`, or `DEPTH | STENCIL`).
     aspect: vk::ImageAspectFlags,
     /// For a **buffer texture** (no image): the texel format its `VkBufferView`
-    /// is created with, and the current view (`set_storage` points it at a
-    /// buffer). `texel_format` is `UNDEFINED` for ordinary image textures.
+    /// is created with, and the current `(view, vk_buffer, offset, range)` cache
+    /// (`set_storage` points it at a buffer). `texel_format` is `UNDEFINED` for
+    /// ordinary image textures.
     texel_format: vk::Format,
-    buffer_view: Mutex<vk::BufferView>,
+    buffer_view: Mutex<(vk::BufferView, vk::Buffer, u64, u64)>,
 }
 
 /// Whether `m` is an identity component swizzle (`IDENTITY` or `R/G/B/A`).
@@ -240,6 +241,17 @@ impl VulkanTexture {
         } else {
             flags
         };
+        // Vulkan forbids binding a `VK_IMAGE_VIEW_TYPE_3D` view directly as a
+        // framebuffer attachment (or creating 2D/2D_ARRAY slice views of a 3D
+        // image) unless the image carries `VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT`.
+        let flags = if image_type == vk::ImageType::TYPE_3D
+            && aspect == vk::ImageAspectFlags::COLOR
+            && !vk_format_is_compressed(vk_format)
+        {
+            flags | vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE
+        } else {
+            flags
+        };
         // Sampled view of a combined depth+stencil texture selects ONLY the
         // requested aspect (Vulkan forbids sampling DEPTH | STENCIL together).
         let sampled_aspect =
@@ -345,6 +357,27 @@ impl VulkanTexture {
                 0,
                 layers,
             )?
+        } else if image_type == vk::ImageType::TYPE_3D
+            && flags.contains(vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE)
+        {
+            // Render-target / layered attachment view over all Z slices of a 3D
+            // image (e.g. UE4's 32x32x32 color-grading LUT rendered via `gl_Layer`).
+            let att_view_type = if depth > 1 {
+                vk::ImageViewType::TYPE_2D_ARRAY
+            } else {
+                vk::ImageViewType::TYPE_2D
+            };
+            device.create_image_view(
+                image,
+                att_view_type,
+                vk_format,
+                aspect,
+                identity,
+                0,
+                1,
+                0,
+                depth,
+            )?
         } else {
             sampled_view
         };
@@ -390,7 +423,7 @@ impl VulkanTexture {
             buffers: None,
             aspect,
             texel_format: vk::Format::UNDEFINED,
-            buffer_view: Mutex::new(vk::BufferView::null()),
+            buffer_view: Mutex::new((vk::BufferView::null(), vk::Buffer::null(), 0, 0)),
         })
     }
 
@@ -421,7 +454,7 @@ impl VulkanTexture {
             buffers: None,
             aspect: vk::ImageAspectFlags::COLOR,
             texel_format: texel_vk_format(format),
-            buffer_view: Mutex::new(vk::BufferView::null()),
+            buffer_view: Mutex::new((vk::BufferView::null(), vk::Buffer::null(), 0, 0)),
         }
     }
 
@@ -507,6 +540,18 @@ impl VulkanTexture {
         self.layers
     }
 
+    /// Number of framebuffer layers covered by `attachment_view` (`depth` for 3D
+    /// textures whose attachment view is a `2D_ARRAY` over Z slices; `layers`
+    /// otherwise).
+    #[must_use]
+    pub(crate) const fn attachment_layers(&self) -> u32 {
+        if self.depth > 1 {
+            self.depth
+        } else {
+            self.layers
+        }
+    }
+
     /// Underlying Vulkan format of this texture.
     #[must_use]
     pub const fn vk_format(&self) -> vk::Format {
@@ -557,7 +602,7 @@ impl VulkanTexture {
     /// Panics if the buffer-view lock is poisoned.
     #[must_use]
     pub(crate) fn buffer_view(&self) -> vk::BufferView {
-        *self.buffer_view.lock().expect("buffer-view lock")
+        self.buffer_view.lock().expect("buffer-view lock").0
     }
 
     /// The image's current tracked layout.
@@ -950,19 +995,28 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
     }
 
     fn create_view(&self, info: TextureCreateInfo, first_layer: i32, first_level: i32) -> Self {
-        let rel_layer = u32::try_from(first_layer)
-            .unwrap_or(0)
-            .min(self.layers.saturating_sub(1));
         let rel_level = u32::try_from(first_level)
             .unwrap_or(0)
             .min(self.levels.saturating_sub(1));
-        let base_layer = self.base_layer + rel_layer;
         let base_level = self.base_level + rel_level;
         let avail_levels = self.levels.saturating_sub(rel_level).max(1);
-        let avail_layers = self.layers.saturating_sub(rel_layer).max(1);
         let view_levels = u32::try_from(info.levels)
             .unwrap_or(1)
             .clamp(1, avail_levels);
+        let mip_w = (self.width >> rel_level).max(1);
+        let mip_h = (self.height >> rel_level).max(1);
+        let mip_d = (self.depth >> rel_level).max(1);
+        let is_3d_parent = self.depth > 1;
+        let parent_slices = if is_3d_parent { mip_d } else { self.layers };
+        let rel_layer = u32::try_from(first_layer)
+            .unwrap_or(0)
+            .min(parent_slices.saturating_sub(1));
+        let base_layer = if is_3d_parent && info.target == Target::Texture3D {
+            0
+        } else {
+            self.base_layer + rel_layer
+        };
+        let avail_layers = parent_slices.saturating_sub(rel_layer).max(1);
         let (view_type, view_layers) = match info.target {
             Target::Texture1D => (vk::ImageViewType::TYPE_1D, 1),
             Target::Texture1DArray => (
@@ -1018,6 +1072,11 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         } else {
             self.vk_format
         };
+        let view_depth = if view_type == vk::ImageViewType::TYPE_3D {
+            u32::try_from(info.depth).unwrap_or(mip_d).clamp(1, mip_d)
+        } else {
+            1
+        };
         let (sampled_view, attachment_view, distinct) = if self.image == vk::Image::null() {
             (vk::ImageView::null(), vk::ImageView::null(), false)
         } else {
@@ -1058,7 +1117,12 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                         | vk::ImageViewType::CUBE_ARRAY
                 );
             let av = if needs_distinct_att {
-                let att_ty = if view_layers > 1 {
+                let att_layers = if view_type == vk::ImageViewType::TYPE_3D {
+                    view_depth
+                } else {
+                    view_layers
+                };
+                let att_ty = if att_layers > 1 {
                     vk::ImageViewType::TYPE_2D_ARRAY
                 } else {
                     vk::ImageViewType::TYPE_2D
@@ -1073,7 +1137,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                         base_level,
                         1,
                         base_layer,
-                        view_layers,
+                        att_layers,
                     )
                     .or_else(|_| {
                         self.device.create_image_view(
@@ -1085,7 +1149,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                             base_level,
                             1,
                             base_layer,
-                            view_layers,
+                            att_layers,
                         )
                     })
                     .unwrap_or(sv)
@@ -1094,9 +1158,6 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             };
             (sv, av, av != sv)
         };
-        let mip_w = (self.width >> rel_level).max(1);
-        let mip_h = (self.height >> rel_level).max(1);
-        let mip_d = (self.depth >> rel_level).max(1);
         Self {
             device: Arc::clone(&self.device),
             backing: self.backing.clone(),
@@ -1106,11 +1167,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             distinct_attachment_view: distinct,
             width: u32::try_from(info.width).unwrap_or(mip_w).clamp(1, mip_w),
             height: u32::try_from(info.height).unwrap_or(mip_h).clamp(1, mip_h),
-            depth: if view_type == vk::ImageViewType::TYPE_3D {
-                u32::try_from(info.depth).unwrap_or(mip_d).clamp(1, mip_d)
-            } else {
-                1
-            },
+            depth: view_depth,
             base_level,
             base_layer,
             levels: view_levels,
@@ -1122,7 +1179,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             buffers: self.buffers.clone(),
             aspect: self.aspect,
             texel_format: vk::Format::UNDEFINED,
-            buffer_view: Mutex::new(vk::BufferView::null()),
+            buffer_view: Mutex::new((vk::BufferView::null(), vk::Buffer::null(), 0, 0)),
         }
     }
 
@@ -1189,19 +1246,37 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let Some(registry) = self.buffers.as_ref() else {
             return;
         };
-        let Some(vk_buffer) = registry.vk_buffer(buffer.handle) else {
+        let sub_id = self.device.recorder().current_submission_id();
+        let Some((vk_buffer, buf_size)) = registry.vk_buffer_marked(buffer.handle, sub_id) else {
             return;
         };
         let offset = u64::try_from(buffer.offset).unwrap_or(0);
-        let size = u64::try_from(buffer.size).unwrap_or(0);
-        let range = if size == 0 { vk::WHOLE_SIZE } else { size };
+        if offset >= buf_size as u64 {
+            return;
+        }
+        let avail = (buf_size as u64) - offset;
+        let req = u64::try_from(buffer.size).unwrap_or(0);
+        let range = if req == 0 { avail } else { req.min(avail) };
+        if range == 0 {
+            return;
+        }
+        {
+            let guard = self.buffer_view.lock().expect("buffer-view lock");
+            if guard.0 != vk::BufferView::null()
+                && guard.1 == vk_buffer
+                && guard.2 == offset
+                && guard.3 == range
+            {
+                return;
+            }
+        }
         if let Ok(view) =
             self.device
                 .create_buffer_view(vk_buffer, self.texel_format, offset, range)
         {
             let old = {
                 let mut slot = self.buffer_view.lock().expect("buffer-view lock");
-                std::mem::replace(&mut *slot, view)
+                std::mem::replace(&mut *slot, (view, vk_buffer, offset, range)).0
             };
             if old != vk::BufferView::null() {
                 self.device.defer_drop(DeferredResource::BufferView(old), 0);
@@ -1212,7 +1287,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
 
 impl Drop for VulkanTexture {
     fn drop(&mut self) {
-        let view = *self.buffer_view.get_mut().expect("buffer-view lock");
+        let view = self.buffer_view.get_mut().expect("buffer-view lock").0;
         if view != vk::BufferView::null() {
             self.device
                 .defer_drop(DeferredResource::BufferView(view), 0);

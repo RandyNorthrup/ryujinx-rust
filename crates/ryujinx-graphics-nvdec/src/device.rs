@@ -20,7 +20,7 @@ use crate::surface_writer;
 use crate::vp8::FfmpegVp8Decoder;
 use crate::vp8_picture_info::{self, PictureInfo as Vp8PictureSetup};
 use crate::vp9::FfmpegVp9Decoder;
-use crate::vp9_picture_info::{self, Vp9PictureSetup};
+use crate::vp9_picture_info::{self, Vp9EntropyProbs, Vp9PictureSetup};
 use ryujinx_graphics_device::IDeviceState;
 use ryujinx_graphics_video::h264::H264Decoder;
 use ryujinx_graphics_video::surface::{FrameBuffer, FrameField, Surface};
@@ -48,6 +48,9 @@ mod offset {
     pub const SET_PICTURE_LUMA_OFFSET: usize = 0x430;
     /// `SetPictureChromaOffset[0]` -- the output-surface chroma offsets (17).
     pub const SET_PICTURE_CHROMA_OFFSET: usize = 0x474;
+    /// `Vp9SetProbTabBufOffset` -- guest address (>>8) of the `0xEA0`-byte VP9
+    /// `EntropyProbs` table (`NvdecRegisters.cs` offset `0x5C0`).
+    pub const VP9_SET_PROB_TAB_BUF_OFFSET: usize = 0x5C0;
 }
 
 /// The number of output-surface offset slots (`Array17`).
@@ -138,6 +141,13 @@ impl NvdecRegisters {
     #[must_use]
     pub fn picture_chroma_address(&self, index: usize) -> u64 {
         extend_offset(self.picture_chroma_offset_raw(index))
+    }
+
+    /// Guest address of the VP9 `EntropyProbs` table (`Vp9SetProbTabBufOffset`),
+    /// or `0` if unset.
+    #[must_use]
+    pub fn vp9_prob_tab_address(&self) -> u64 {
+        extend_offset(self.read(offset::VP9_SET_PROB_TAB_BUF_OFFSET))
     }
 }
 
@@ -357,17 +367,43 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             }
         }
 
+        let entropy = {
+            let prob_addr = self.registers.vp9_prob_tab_address();
+            if prob_addr != 0 {
+                let mut raw = vec![0u8; vp9_picture_info::ENTROPY_PROBS_SIZE];
+                self.memory.read(prob_addr, &mut raw);
+                Vp9EntropyProbs::parse_nvdec(&raw)
+            } else {
+                None
+            }
+        };
+        let luma_addrs = [
+            self.registers.picture_luma_address(0),
+            self.registers.picture_luma_address(1),
+            self.registers.picture_luma_address(2),
+            self.registers.picture_luma_address(VP9_SURFACE_SLOT),
+        ];
+
         let mut frame = FrameBuffer::new(width, height);
         let produced = self
             .vp9
             .as_mut()
             .expect("decoder opened above")
-            .decode(&pic, &mut frame, &bitstream);
+            .decode_with_state(&pic, entropy.as_ref(), luma_addrs, &mut frame, &bitstream);
         if !produced || frame.field() != FrameField::Progressive {
+            tracing::debug!(
+                width,
+                height,
+                flags = pic.flags,
+                bitstream_size,
+                prob_addr = self.registers.vp9_prob_tab_address(),
+                ?luma_addrs,
+                "NVDEC VP9 decode produced no frame"
+            );
             return false;
         }
 
-        let luma_address = self.registers.picture_luma_address(VP9_SURFACE_SLOT);
+        let luma_address = luma_addrs[VP9_SURFACE_SLOT];
         let chroma_address = self.registers.picture_chroma_address(VP9_SURFACE_SLOT);
         surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
         true

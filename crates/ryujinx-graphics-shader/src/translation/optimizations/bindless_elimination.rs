@@ -44,6 +44,12 @@ pub fn run_pass(
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
 ) {
+    if !blocks[block_index].operations.iter().any(|n| {
+        n.as_texture_op()
+            .is_some_and(|t| t.flags.contains(TextureFlags::BINDLESS))
+    }) {
+        return;
+    }
     // Collect phi nodes and SSA definitions across ALL basic blocks (mirroring
     // C#'s global `operand.AsgOp` pointers), because bindless handles are often
     // computed in a dominating entry block and sampled inside a conditional
@@ -58,6 +64,32 @@ pub fn run_pass(
         .collect();
 
     let mut def_map = build_def_map(blocks);
+    run_pass_with_maps(
+        blocks,
+        block_index,
+        &phi_nodes,
+        &mut def_map,
+        resource_manager,
+        gpu_accessor,
+    );
+}
+
+/// Runs bindless elimination over `blocks[block_index]` reusing prebuilt
+/// global `phi_nodes` and `def_map` (refreshing only `block_index` on edits).
+pub(crate) fn run_pass_with_maps(
+    blocks: &mut [BasicBlock],
+    block_index: usize,
+    phi_nodes: &[PhiNode],
+    def_map: &mut HashMap<i32, (usize, usize)>,
+    resource_manager: &mut ResourceManager,
+    gpu_accessor: &dyn GpuAccessor,
+) {
+    if !blocks[block_index].operations.iter().any(|n| {
+        n.as_texture_op()
+            .is_some_and(|t| t.flags.contains(TextureFlags::BINDLESS))
+    }) {
+        return;
+    }
 
     let mut i = 0;
     while i < blocks[block_index].operations.len() {
@@ -73,8 +105,8 @@ pub fn run_pass(
         if try_convert_bindless(
             blocks,
             block_index,
-            &phi_nodes,
-            &def_map,
+            phi_nodes,
+            def_map,
             resource_manager,
             gpu_accessor,
             i,
@@ -86,13 +118,13 @@ pub fn run_pass(
         if let Some(inserted) = generate_bindless_access(
             blocks,
             block_index,
-            &phi_nodes,
-            &def_map,
+            phi_nodes,
+            def_map,
             resource_manager,
             gpu_accessor,
             i,
         ) {
-            def_map = build_def_map(blocks);
+            update_def_map_block(def_map, blocks, block_index);
             i += inserted + 1;
             continue;
         }
@@ -130,9 +162,24 @@ pub fn run_pass(
 
         // Remove the now-shifted texture op.
         blocks[block_index].operations.remove(i + n_dests);
-        def_map = build_def_map(blocks);
+        update_def_map_block(def_map, blocks, block_index);
         // Advance past the inserted copies.
         i += n_dests;
+    }
+}
+
+/// Refreshes `def_map` entries for `blocks[block_index]` after in-block edits.
+pub(crate) fn update_def_map_block(
+    def_map: &mut HashMap<i32, (usize, usize)>,
+    blocks: &[BasicBlock],
+    block_index: usize,
+) {
+    for (op_idx, node) in blocks[block_index].operations.iter().enumerate() {
+        if let Some(d) = node.dest() {
+            if d.op_type == OperandType::LocalVariable {
+                def_map.insert(d.value, (block_index, op_idx));
+            }
+        }
     }
 }
 
@@ -142,7 +189,7 @@ pub fn run_pass(
 
 /// Map `LocalVariable` id -> `(block_index, op_index)` of the defining node
 /// across the entire shader CFG.
-fn build_def_map(blocks: &[BasicBlock]) -> HashMap<i32, (usize, usize)> {
+pub(crate) fn build_def_map(blocks: &[BasicBlock]) -> HashMap<i32, (usize, usize)> {
     let mut map = HashMap::new();
     for (blk_idx, block) in blocks.iter().enumerate() {
         for (op_idx, node) in block.operations.iter().enumerate() {

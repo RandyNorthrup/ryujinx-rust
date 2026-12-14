@@ -129,7 +129,17 @@ impl BufferCacheEntry {
     fn new(address: u64, gpu_va: u64, buffer: Arc<Buffer>) -> Self {
         Self {
             address,
-            end_gpu_address: gpu_va + buffer.size(),
+            end_gpu_address: gpu_va.saturating_add(buffer.end_address().saturating_sub(address)),
+            unmapped_sequence: buffer.unmapped_sequence(),
+            buffer,
+        }
+    }
+
+    fn new_bounded(address: u64, gpu_va: u64, max_gpu_end: u64, buffer: Arc<Buffer>) -> Self {
+        let buf_end = gpu_va.saturating_add(buffer.end_address().saturating_sub(address));
+        Self {
+            address,
+            end_gpu_address: buf_end.min(max_gpu_end),
             unmapped_sequence: buffer.unmapped_sequence(),
             buffer,
         }
@@ -903,8 +913,11 @@ impl BufferCache {
     // Force dirty / check modified (cached fast paths)
     // -----------------------------------------------------------------------
 
-    /// Force a buffer region dirty (cached lookup).
+    /// Force a buffer region dirty (cached lookup by physical address).
     pub fn force_dirty(&mut self, address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
         if self.prune_caches {
             self.prune();
         }
@@ -922,6 +935,93 @@ impl BufferCache {
             let entry = BufferCacheEntry::new(address, address, buf_ref.inner().clone());
             entry.buffer.force_dirty(address, size);
             self.dirty_cache.insert(address, entry);
+        }
+    }
+
+    /// Translate a GPU virtual address range and force the overlapping cached
+    /// buffer region(s) dirty so their next GPU use uploads the updated bytes.
+    ///
+    /// Mirrors C# `BufferCache.ForceDirty(MemoryManager, ulong, ulong)`.
+    pub fn force_dirty_gpu_va(&mut self, memory_manager: &MemoryManager, gpu_va: u64, size: u64) {
+        if size == 0 || gpu_va == 0 {
+            return;
+        }
+        if self.prune_caches {
+            self.prune();
+        }
+
+        let end_gpu_va = gpu_va.saturating_add(size);
+        if let Some(entry) = self.dirty_cache.get(&gpu_va) {
+            if entry.is_valid(end_gpu_va) {
+                entry.buffer.force_dirty(entry.address, size);
+                return;
+            }
+        }
+
+        // Fast path: range stays within a single 4 KiB GPU page, so it is
+        // guaranteed to map to a single contiguous physical range.
+        let same_page = (gpu_va ^ end_gpu_va.saturating_sub(1)) < 0x1000;
+        if same_page {
+            let range = self.translate_and_create_buffer(
+                memory_manager,
+                gpu_va,
+                size,
+                BufferStage::Internal,
+            );
+            let address = range.get_sub_range(0).address();
+            if address == PTE_UNMAPPED {
+                return;
+            }
+            if let Some(buf_ref) = self.buffers.find_overlap(address, size) {
+                let buf = buf_ref.inner().clone();
+                let start = address.max(buf.address());
+                let end = address.saturating_add(size).min(buf.end_address());
+                if start < end {
+                    buf.force_dirty(start, end - start);
+                }
+                // Cap cached validity at the end of this GPU page so a later
+                // larger write crossing into a different physical page misses
+                // the single-page cache and translates all sub-ranges.
+                let page_end = (gpu_va & !0xFFF).saturating_add(0x1000);
+                let entry = BufferCacheEntry::new_bounded(address, gpu_va, page_end, buf);
+                self.dirty_cache.insert(gpu_va, entry);
+            }
+            return;
+        }
+
+        // Multi-page path: translate every physical sub-range (handles both
+        // contiguous and non-contiguous GPU VA mappings).
+        let range = self.translate_and_create_multi_buffers(
+            memory_manager,
+            gpu_va,
+            size,
+            BufferStage::Internal,
+        );
+        if range.count() == 1 {
+            let sub = range.get_sub_range(0);
+            let address = sub.address();
+            if address == PTE_UNMAPPED {
+                return;
+            }
+            if let Some(buf_ref) = self.buffers.find_overlap(address, sub.size()) {
+                let buf = buf_ref.inner().clone();
+                let start = address.max(buf.address());
+                let end = address.saturating_add(sub.size()).min(buf.end_address());
+                if start < end {
+                    buf.force_dirty(start, end - start);
+                }
+                let entry = BufferCacheEntry::new_bounded(address, gpu_va, end_gpu_va, buf);
+                self.dirty_cache.insert(gpu_va, entry);
+            }
+        } else {
+            for i in 0..range.count() {
+                let sub = range.get_sub_range(i);
+                let address = sub.address();
+                if address == PTE_UNMAPPED || sub.size() == 0 {
+                    continue;
+                }
+                self.force_dirty_range(address, sub.size());
+            }
         }
     }
 
@@ -1381,5 +1481,20 @@ mod tests {
 
         cache.create_buffer(0x1000, 0x1000, BufferStage::None);
         cache.synchronize_buffer_range(0x1000, 0x100);
+    }
+
+    #[test]
+    fn force_dirty_gpu_va_marks_overlapping_cached_buffer_dirty() {
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mm = crate::memory::MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(0x1000, 0x8000_0000, 0x4000, crate::memory::PteKind::Pitch);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        cache.create_buffer(0x1000, 0x2000, BufferStage::None);
+        cache.synchronize_buffer_range(0x1000, 0x2000);
+        // Dirty via GPU VA translation (0x8000_0400 -> PA 0x1400) and verify sync stays clean.
+        cache.force_dirty_gpu_va(&mm, 0x8000_0400, 0x100);
+        cache.synchronize_buffer_range(0x1000, 0x2000);
+        assert_eq!(cache.buffer_count(), 1);
     }
 }

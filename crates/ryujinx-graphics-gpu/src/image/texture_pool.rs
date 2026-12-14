@@ -302,6 +302,21 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.pool.get_descriptor(id)
     }
 
+    /// Synchronize the pool against guest memory and decrement reference
+    /// counts on any replaced cached textures, removing disposed entries from
+    /// `cache`.
+    fn sync_with_cache(&mut self, cache: &mut TextureCache<R>) {
+        let removed: std::cell::RefCell<Vec<Arc<Texture<R>>>> = std::cell::RefCell::new(Vec::new());
+        self.pool.synchronize_memory(&|pool, addr, size| {
+            Self::invalidate_range_impl(pool, addr, size, &mut removed.borrow_mut());
+        });
+        for old in removed.into_inner() {
+            if !old.is_disposed() && old.decrement_reference_count() {
+                cache.remove_texture_from_cache(&old);
+            }
+        }
+    }
+
     /// Resolve descriptor `id` to its cached texture, creating it through
     /// `cache` on a miss (translating the descriptor's GPU address via
     /// `memory_manager`). Synchronizes the pool with guest memory once per
@@ -319,10 +334,20 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let ctx_seq = self.pool.context().sequence_number();
         if self.pool.sequence_number() != ctx_seq {
             self.pool.set_sequence_number(ctx_seq);
-            self.pool.synchronize_memory(&Self::invalidate_range_impl);
+            self.sync_with_cache(cache);
         }
 
         let idx = id as usize;
+        // Never return a previously disposed texture whose host allocation was
+        // released (e.g. if evicted outside the pool); clear the slot and
+        // re-resolve from the cache.
+        if self.pool.items()[idx]
+            .as_ref()
+            .is_some_and(|t| t.is_disposed())
+        {
+            self.pool.items_mut()[idx] = None;
+        }
+
         if self.pool.items()[idx].is_none() {
             let descriptor = self.pool.get_descriptor(id);
             // A pool index may point at an uninitialized guest heap slot;
@@ -341,7 +366,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
             let range =
                 memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
             // Pool-owned textures use `ForSampler` so the auto-delete cache does
-            // not also take ownership (the pool keeps them alive).
+            // not also take ownership (the pool keeps them alive via its own
+            // reference count, mirroring C# `TexturePool.GetInternal`).
             let texture = cache.find_or_create_texture(
                 address,
                 info,
@@ -349,6 +375,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 Some(range),
                 layer_size,
             )?;
+            texture.increment_reference_count();
             self.pool.items_mut()[idx] = Some(texture);
             self.pool.descriptor_cache_mut()[idx] = descriptor;
         }
@@ -360,12 +387,12 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// where a modification was detected (a number that increments each time
     /// a modification is detected). Synchronizes with guest memory on first
     /// access per frame. Mirrors C# `TexturePool.CheckModified`.
-    pub fn check_modified(&mut self) -> i32 {
+    pub fn check_modified(&mut self, cache: &mut TextureCache<R>) -> i32 {
         let ctx_seq = self.pool.context().sequence_number();
 
         if self.pool.sequence_number() != ctx_seq {
             self.pool.set_sequence_number(ctx_seq);
-            self.pool.synchronize_memory(&Self::invalidate_range_impl);
+            self.sync_with_cache(cache);
         }
 
         self.pool.modified_sequence_number()
@@ -378,6 +405,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         pool: &mut Pool<R, Arc<Texture<R>>, TextureDescriptor>,
         address: u64,
         size: u64,
+        removed: &mut Vec<Arc<Texture<R>>>,
     ) {
         let pool_address = pool.address();
         let end_address = address + size;
@@ -390,9 +418,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 let descriptor = pool.get_descriptor(id as i32);
                 if descriptor != pool.descriptor_cache()[id] {
                     // The descriptor changed: drop the stale texture so the next
-                    // `get` recreates it. (The texture stays alive via the cache
-                    // index until it is otherwise released.)
-                    pool.items_mut()[id] = None;
+                    // `get` recreates it and release the pool's reference.
+                    if let Some(old) = pool.items_mut()[id].take() {
+                        removed.push(old);
+                    }
                 }
             }
 
@@ -402,9 +431,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
     /// Release all pooled texture references.
     pub fn dispose(&mut self) {
-        self.pool.dispose(&|_texture: &mut Arc<Texture<R>>| {
-            // Dropping the pool's `Arc` releases its reference; host disposal
-            // happens when the texture's reference count reaches zero.
+        self.pool.dispose(&|texture: &mut Arc<Texture<R>>| {
+            if !texture.is_disposed() {
+                let _ = texture.decrement_reference_count();
+            }
         });
     }
 }

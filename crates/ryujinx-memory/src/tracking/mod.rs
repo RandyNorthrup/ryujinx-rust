@@ -71,22 +71,36 @@ impl VirtualRegionList {
     /// Find all regions overlapping `[address, address + size)`.
     ///
     /// Mirrors C# `FindOverlapsAsArray` (the result is an owned snapshot so
-    /// no list lock is held while regions are signalled).
+    /// no list lock is held while regions are signalled). `self.regions` is
+    /// maintained sorted and non-overlapping, so binary search locates the
+    /// first potential overlap in O(log N).
     fn find_overlaps(&self, address: u64, size: u64) -> Vec<Arc<VirtualRegion>> {
-        let end = address + size;
-        self.regions
-            .iter()
-            .filter(|r| r.address() < end && address < r.end_address())
-            .cloned()
-            .collect()
+        let end = address.saturating_add(size);
+        let start = self.regions.partition_point(|r| r.end_address() <= address);
+        let mut result = Vec::new();
+        for region in &self.regions[start..] {
+            if region.address() >= end {
+                break;
+            }
+            if address < region.end_address() {
+                result.push(Arc::clone(region));
+            }
+        }
+        result
     }
 
     /// Remove a region from the list.
     ///
     /// Mirrors C# `NonOverlappingRangeList.Remove`. Regions in one list are
-    /// non-overlapping, so the base address identifies the entry.
+    /// sorted and non-overlapping, so binary search by base address locates
+    /// the entry in O(log N).
     fn remove(&mut self, region: &VirtualRegion) {
-        self.regions.retain(|r| r.address() != region.address());
+        if let Ok(idx) = self
+            .regions
+            .binary_search_by_key(&region.address(), |r| r.address())
+        {
+            self.regions.remove(idx);
+        }
     }
 
     /// Find the regions covering `[address, address + size)`, creating and

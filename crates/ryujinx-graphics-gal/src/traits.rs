@@ -408,22 +408,30 @@ pub trait Pipeline: Send + Sync {
     fn set_rasterizer_discard(&self, discard: bool);
     /// Set render target color masks.
     fn set_render_target_color_masks(&self, component_mask: &[u32]);
-    /// Set render targets.
-    fn set_render_targets(&self, colors: &[&Self::Texture], depth_stencil: Option<&Self::Texture>);
+    /// Set render targets (preserving sparse `None` slots for MRT `VK_ATTACHMENT_UNUSED` / `GL_NONE`).
+    fn set_render_targets(
+        &self,
+        colors: &[Option<&Self::Texture>],
+        depth_stencil: Option<&Self::Texture>,
+    );
     /// Set scissor regions.
     fn set_scissors(&self, regions: &[Rectangle<i32>]);
     /// Set stencil test.
     fn set_stencil_test(&self, stencil_test: StencilTestDescriptor);
     /// Set storage buffers.
     fn set_storage_buffers(&self, buffers: &[BufferAssignment]);
-    /// Bind a texture and sampler.
+    /// Bind a texture and optional sampler (null/dummy sampler when `None`,
+    /// e.g. for `texelFetch`/`TLD` or buffer textures).
     fn set_texture_and_sampler(
         &self,
         stage: ShaderStage,
         binding: i32,
         texture: &Self::Texture,
-        sampler: &Self::Sampler,
+        sampler: Option<&Self::Sampler>,
     );
+    /// Clear a texture/sampler binding so draws sample the backend null/dummy
+    /// texture rather than a stale texture from a previous draw.
+    fn unbind_texture(&self, _stage: ShaderStage, _binding: i32) {}
     /// Bind a texture array.
     fn set_texture_array(&self, stage: ShaderStage, binding: i32, array: &Self::TextureArray);
     /// Bind a texture array (separate set).

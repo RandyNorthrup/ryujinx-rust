@@ -767,6 +767,7 @@ where
             deps.texture_pool_cache,
             deps.sampler_pool_cache,
             deps.texture_cache,
+            Some(deps.buffer_cache),
             spec_state,
             Some(deps.support_buffer_updater),
         )
@@ -2744,15 +2745,25 @@ fn read_packed_texture_id(
         return 0;
     }
 
-    let address = buffer_manager.get_graphics_uniform_buffer_address(stage, cbuf_slot as usize);
-    if address == crate::memory::memory_manager::PTE_UNMAPPED {
+    use ryujinx_memory::range::AddressRange as _;
+    let bounds = buffer_manager.get_uniform_buffer_bounds(false, stage, cbuf_slot as usize);
+    let byte_off = u64::from(word_offset as u32) * 4;
+    let mut rem = byte_off;
+    let mut phys_addr = crate::memory::memory_manager::PTE_UNMAPPED;
+    for i in 0..bounds.range.count() {
+        let sub = bounds.range.get_sub_range(i);
+        if rem < sub.size() {
+            if sub.address() != crate::memory::memory_manager::PTE_UNMAPPED {
+                phys_addr = sub.address().wrapping_add(rem);
+            }
+            break;
+        }
+        rem -= sub.size();
+    }
+    if phys_addr == crate::memory::memory_manager::PTE_UNMAPPED {
         return 0;
     }
-    let bytes = memory_manager.physical().get_span(
-        address.wrapping_add(u64::from(word_offset as u32) * 4),
-        4,
-        false,
-    );
+    let bytes = memory_manager.physical().get_span(phys_addr, 4, false);
     if bytes.len() >= 4 {
         i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     } else {

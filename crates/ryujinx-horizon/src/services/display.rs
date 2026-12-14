@@ -26,21 +26,97 @@ use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
 /// `am` share one `SurfaceFlinger` on hardware).
 pub type SharedDisplay = Arc<Mutex<DisplayManager>>;
 
-/// Drives the display vsync at 60 Hz on a dedicated thread.
+/// Drives `SurfaceFlinger` display composition and vsync at 60 Hz on a
+/// dedicated thread.
 ///
-/// The analogue of C# `SurfaceFlinger.HandleComposition`, which pulses the one
-/// `Horizon.VsyncEvent` once per frame. A guest blocked on `GetDisplayVsyncEvent`
-/// wakes each pulse and clears the event before waiting again, so its frame loop
-/// paces at ~60 Hz instead of spinning. Dropping the compositor stops and joins
-/// the thread, so it lives exactly as long as the guest run it backs.
+/// The analogue of C# `SurfaceFlinger.HandleComposition`, which composes at
+/// most one queued buffer per `swap_interval` VSyncs and pulses the one
+/// `Horizon.VsyncEvent` once per 60 Hz refresh. A guest blocked on
+/// `GetDisplayVsyncEvent` or `IHOSBinderDriver`'s buffer-free event paces at
+/// the console's native refresh cadence (`60 Hz / swap_interval`) instead of
+/// spinning unboundedly. Dropping the compositor stops and joins the thread, so
+/// it lives exactly as long as the guest run it backs.
 pub struct VsyncCompositor {
     stop: Arc<AtomicBool>,
+    displays: Option<SharedDisplay>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl VsyncCompositor {
     /// The Switch display refreshes at 60 Hz (16.666 ms per frame).
-    const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+    const FRAME_INTERVAL_NS: u64 = 16_666_667;
+    const FRAME_INTERVAL: Duration = Duration::from_nanos(Self::FRAME_INTERVAL_NS);
+    /// Maximum wall-clock duration a single VSync pulse may be deferred during
+    /// continuous cold-boot JIT compilation so games waiting on VSync always
+    /// make forward progress.
+    const MAX_JIT_DEFER: Duration = Duration::from_millis(500);
+    /// Polling granularity while accumulating JIT-free guest execution time.
+    const DEFER_POLL: Duration = Duration::from_millis(2);
+
+    /// Wait until one 60 Hz frame interval of non-JIT guest execution time has
+    /// elapsed (capped at [`Self::MAX_JIT_DEFER`]), or until `stop` is raised.
+    fn wait_next_vsync(stop: &AtomicBool) {
+        use ryujinx_common::performance_counter::PerformanceCounter;
+        let frame_start = std::time::Instant::now();
+        let mut prev_jit_ns = PerformanceCounter::jit_compile_total_ns();
+        // Guard against spurious `unpark` wakeups so a single frame interval
+        // never terminates early while `stop` is false.
+        while !stop.load(Ordering::Acquire) {
+            let Some(remaining) = Self::FRAME_INTERVAL.checked_sub(frame_start.elapsed()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            thread::park_timeout(remaining);
+        }
+
+        // Subtract exact host time spent in foreground Tier-0 JIT compilation
+        // during this frame interval. If little or no JIT occurred, return
+        // immediately at full 60 Hz cadence.
+        let mut prev_tick = std::time::Instant::now();
+        let first_wall_ns =
+            u64::try_from(prev_tick.saturating_duration_since(frame_start).as_nanos())
+                .unwrap_or(u64::MAX);
+        let cur_jit_ns = PerformanceCounter::jit_compile_total_ns();
+        let first_jit_ns = cur_jit_ns.saturating_sub(prev_jit_ns).min(first_wall_ns);
+        prev_jit_ns = cur_jit_ns;
+        let mut guest_ns = first_wall_ns.saturating_sub(first_jit_ns);
+
+        if PerformanceCounter::active_jit_compiles() == 0 && guest_ns >= Self::FRAME_INTERVAL_NS {
+            return;
+        }
+
+        // Slow path (cold boot / scene-load JIT bursts): compensate only for
+        // the exact JIT compile time incurred during the frame (capped at
+        // `MAX_JIT_DEFER`) so isolated 0.2 ms compiles barely perturb 60 Hz
+        // while 100+ ms cold-boot bursts hold VSync until async loaders finish.
+        while !stop.load(Ordering::Acquire)
+            && (guest_ns < Self::FRAME_INTERVAL_NS || PerformanceCounter::active_jit_compiles() > 0)
+            && frame_start.elapsed() < Self::MAX_JIT_DEFER
+        {
+            let wait = if PerformanceCounter::active_jit_compiles() > 0 {
+                Self::DEFER_POLL
+            } else {
+                Duration::from_nanos(
+                    Self::FRAME_INTERVAL_NS
+                        .saturating_sub(guest_ns)
+                        .clamp(1_000_000, Self::FRAME_INTERVAL_NS),
+                )
+            };
+            thread::park_timeout(wait);
+            let now = std::time::Instant::now();
+            let dt_ns = u64::try_from(now.saturating_duration_since(prev_tick).as_nanos())
+                .unwrap_or(u64::MAX);
+            prev_tick = now;
+            let cur_jit_ns = PerformanceCounter::jit_compile_total_ns();
+            let jit_step_ns = cur_jit_ns.saturating_sub(prev_jit_ns).min(dt_ns);
+            prev_jit_ns = cur_jit_ns;
+            if PerformanceCounter::active_jit_compiles() == 0 {
+                guest_ns = guest_ns.saturating_add(dt_ns.saturating_sub(jit_step_ns));
+            }
+        }
+    }
 
     /// Start a thread that pulses `vsync` once per frame until the returned
     /// guard is dropped.
@@ -57,12 +133,80 @@ impl VsyncCompositor {
             .spawn(move || {
                 while !stop_thread.load(Ordering::Acquire) {
                     vsync.signal();
-                    thread::park_timeout(Self::FRAME_INTERVAL);
+                    Self::wait_next_vsync(&stop_thread);
                 }
             })
             .expect("spawn vsync compositor thread");
         Self {
             stop,
+            displays: None,
+            handle: Some(handle),
+        }
+    }
+
+    /// Start the `SurfaceFlinger` compositor thread bound to `displays`,
+    /// composing queued layer buffers in lockstep with 60 Hz VSync and each
+    /// buffer's `swap_interval` (`1` = 60 FPS, `2` = 30 FPS, `0` = unbounded)
+    /// while pulsing `displays`'s VSync event every refresh.
+    ///
+    /// Mirrors C# `SurfaceFlinger.HandleComposition` (`SurfaceFlinger.cs:342`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host cannot spawn the compositor thread.
+    #[must_use]
+    pub fn start_for_displays(displays: SharedDisplay) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let displays_thread = Arc::clone(&displays);
+        let vsync = displays.lock().vsync_event();
+        displays.lock().set_compositor_active(true);
+
+        let handle = thread::Builder::new()
+            .name("vsync-compositor".to_owned())
+            .spawn(move || {
+                displays_thread
+                    .lock()
+                    .set_compositor_thread(Some(thread::current()));
+                let mut swap_interval: i32 = 1;
+                let mut swap_interval_delay: i32 = 0;
+
+                while !stop_thread.load(Ordering::Acquire) {
+                    if swap_interval == 0 {
+                        // Game disabled VSync (`swap_interval == 0`): compose
+                        // immediately as buffers arrive, waking on QueueBuffer.
+                        if let Some(next_si) = super::binder::compose_one_frame(&displays_thread) {
+                            swap_interval = next_si.max(0);
+                            swap_interval_delay = (swap_interval - 1).max(0);
+                        }
+                        vsync.signal();
+                        if swap_interval == 0 {
+                            displays_thread.lock().set_unpark_on_queue(true);
+                            thread::park_timeout(Self::FRAME_INTERVAL);
+                            displays_thread.lock().set_unpark_on_queue(false);
+                        }
+                        continue;
+                    }
+
+                    if swap_interval_delay <= 0 {
+                        if let Some(next_si) = super::binder::compose_one_frame(&displays_thread) {
+                            swap_interval = next_si.max(0);
+                            swap_interval_delay = (swap_interval - 1).max(0);
+                        }
+                    } else {
+                        swap_interval_delay -= 1;
+                    }
+
+                    vsync.signal();
+                    Self::wait_next_vsync(&stop_thread);
+                }
+
+                displays_thread.lock().set_compositor_thread(None);
+            })
+            .expect("spawn vsync compositor thread");
+        Self {
+            stop,
+            displays: Some(displays),
             handle: Some(handle),
         }
     }
@@ -75,6 +219,11 @@ impl Drop for VsyncCompositor {
             // Wake the thread immediately if it is mid-`park_timeout`.
             handle.thread().unpark();
             let _ = handle.join();
+        }
+        if let Some(displays) = self.displays.take() {
+            let mut d = displays.lock();
+            d.set_compositor_active(false);
+            d.set_compositor_thread(None);
         }
     }
 }
@@ -133,6 +282,19 @@ pub struct DisplayManager {
     /// `Horizon.VsyncEvent` that `SurfaceFlinger` signals). The guest clears it
     /// after each wait, so a periodic signal paces its frame loop at ~60 Hz.
     vsync_event: ServiceEvent,
+    /// Shared buffer-free event handed out by `IHOSBinderDriver::GetNativeHandle`
+    /// and signaled whenever `SurfaceFlinger` releases a buffer slot back to
+    /// the producer (mirrors C# `BufferQueueCore.WaitBufferFreeEvent`).
+    buffer_event: ServiceEvent,
+    /// Whether a [`VsyncCompositor`] bound to this display manager is actively
+    /// driving `SurfaceFlinger` composition at 60 Hz / `swap_interval`.
+    compositor_active: bool,
+    /// Thread handle of the active [`VsyncCompositor`] so `QueueBuffer` can
+    /// wake it promptly when `swap_interval == 0`.
+    compositor_thread: Option<thread::Thread>,
+    /// Whether `QueueBuffer` should immediately unpark `compositor_thread`
+    /// (`true` only while the compositor is waiting in `swap_interval == 0` mode).
+    unpark_on_queue: bool,
     /// The GPU syncpoint surface the consumer's fence gating reads (C#
     /// `SurfaceFlinger` reaching `_device.Gpu.Synchronization` through the
     /// device it was built with). `None` on the headless/no-GPU boot, where
@@ -218,6 +380,55 @@ impl DisplayManager {
     #[must_use]
     pub fn vsync_event(&self) -> ServiceEvent {
         self.vsync_event.clone()
+    }
+
+    /// A clone of the shared `SurfaceFlinger` buffer-free event handed out by
+    /// `IHOSBinderDriver::GetNativeHandle` and signaled on buffer release.
+    #[must_use]
+    pub fn buffer_event(&self) -> ServiceEvent {
+        self.buffer_event.clone()
+    }
+
+    /// Whether a [`VsyncCompositor`] is currently driving `SurfaceFlinger`
+    /// composition for this display manager.
+    #[must_use]
+    pub const fn is_compositor_active(&self) -> bool {
+        self.compositor_active
+    }
+
+    /// Record whether a [`VsyncCompositor`] is actively composing layers.
+    pub(crate) const fn set_compositor_active(&mut self, active: bool) {
+        self.compositor_active = active;
+    }
+
+    /// Store or clear the active [`VsyncCompositor`] thread handle.
+    pub(crate) fn set_compositor_thread(&mut self, thread: Option<thread::Thread>) {
+        self.compositor_thread = thread;
+    }
+
+    /// Enable or disable immediate unpark on `QueueBuffer` (only enabled when
+    /// the compositor is parked in `swap_interval == 0` unbounded mode).
+    pub(crate) const fn set_unpark_on_queue(&mut self, enable: bool) {
+        self.unpark_on_queue = enable;
+    }
+
+    /// Wake the active [`VsyncCompositor`] thread if it is parked in
+    /// `swap_interval == 0` unbounded mode.
+    pub(crate) fn notify_buffer_queued(&self) {
+        if self.unpark_on_queue
+            && let Some(thread) = &self.compositor_thread
+        {
+            thread.unpark();
+        }
+    }
+
+    /// Open layer IDs sorted newest-first so the compositor prioritizes the
+    /// active render layer (matching C# `SurfaceFlinger.RenderLayerId`).
+    #[must_use]
+    pub fn layer_ids_newest_first(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.layers.keys().copied().collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids
     }
 
     /// Pulse the vsync event -- the compositor's once-per-frame

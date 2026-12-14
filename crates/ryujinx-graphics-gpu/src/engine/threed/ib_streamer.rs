@@ -302,7 +302,7 @@ mod tests {
         fn set_program(&self, _: &MockProgram) {}
         fn set_rasterizer_discard(&self, _: bool) {}
         fn set_render_target_color_masks(&self, _: &[u32]) {}
-        fn set_render_targets(&self, _: &[&MockTexture], _: Option<&MockTexture>) {}
+        fn set_render_targets(&self, _: &[Option<&MockTexture>], _: Option<&MockTexture>) {}
         fn set_scissors(&self, _: &[Rectangle<i32>]) {}
         fn set_stencil_test(&self, _: StencilTestDescriptor) {}
         fn set_storage_buffers(&self, _: &[BufferAssignment]) {}
@@ -311,7 +311,7 @@ mod tests {
             _: ShaderStage,
             _: i32,
             _: &MockTexture,
-            _: &MockSampler,
+            _: Option<&MockSampler>,
         ) {
         }
         fn set_texture_array(&self, _: ShaderStage, _: i32, _: &MockTextureArray) {}

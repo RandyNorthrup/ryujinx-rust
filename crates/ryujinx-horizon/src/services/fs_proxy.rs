@@ -210,7 +210,8 @@ impl StorageObject {
         };
         let mut buf = vec![0u8; len];
         if self.data.read(offset, &mut buf) {
-            if std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+            static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
                 use std::fmt::Write as _;
                 let mut head = String::new();
                 for b in buf.iter().take(16) {
@@ -225,7 +226,8 @@ impl StorageObject {
             // sequence number + head and tail bytes, so a compressed chunk fed to
             // the guest's Oodle decoder can be recognized (a valid OodleLZ stream
             // has a structured header) and correlated against the failing decode.
-            if std::env::var_os("RYUJINX_FS_TRACE").is_some() {
+            static FS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *FS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_FS_TRACE").is_some()) {
                 use std::fmt::Write as _;
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -363,7 +365,8 @@ impl FileSystemProxy {
             self.resolve_attribute(attribute)
         };
         let opened = self.save_data.open(space, &attribute);
-        if std::env::var_os("RYUJINX_FS_TRACE").is_some() {
+        static FS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_FS_TRACE").is_some()) {
             // The save-data frontier needs the exact identity of each open: which
             // attribute the game asked for and how the store answered, so a failing
             // open (e.g. TargetNotFound on a save no one created) names the save.

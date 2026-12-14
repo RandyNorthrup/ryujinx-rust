@@ -304,7 +304,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
         server.process_with_send_buffers(handle, &request, send_data, Some(&bridge_memory))
     };
     let Ok(out) = dispatched else {
-        if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+        if ipc_trace_enabled() {
             let parsed = HipcMessage::parse(&request);
             let (obj, cmd) = parsed
                 .as_ref()
@@ -316,7 +316,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
         }
         return 0xF601;
     };
-    if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+    if ipc_trace_enabled() {
         if let Ok(m) = HipcMessage::parse(&out.reply) {
             if !m.move_handles.is_empty() || !m.copy_handles.is_empty() {
                 let (obj, cmd) = HipcMessage::parse(&request)
@@ -353,7 +353,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
                 continue;
             };
             let limit = usize::try_from(size).unwrap_or(data.len());
-            if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+            if ipc_trace_enabled() {
                 use std::fmt::Write as _;
                 let head = data.iter().take(16).fold(String::new(), |mut acc, b| {
                     let _ = write!(acc, "{b:02x}");
@@ -409,7 +409,7 @@ fn bridge_event_handles(
         };
         let sig = readable.lock().map(|e| e.is_signaled()).unwrap_or(false);
         if let Ok(kernel_handle) = kernel.register_service_event(pid, readable) {
-            if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+            if ipc_trace_enabled() {
                 eprintln!(
                     "[bridge] event from obj={obj:?} cmd={cmd:#x}: copy handle {:#x} -> kernel handle {kernel_handle:#x} signaled={sig}",
                     *handle
@@ -426,13 +426,18 @@ fn bridge_event_handles(
     }
 }
 
+fn ipc_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_IPC_TRACE").is_some())
+}
+
 /// Env-gated (`RYUJINX_IPC_TRACE`) trace of one `svcSendSyncRequest`: the session
 /// handle, the HIPC message type, the CMIF command id (from the request), and the
 /// CMIF result (from the reply). A bring-up aid for following which service a stuck
 /// boot is calling and what it returns; off (zero cost) by default.
 fn ipc_trace(handle: u32, request: &[u8], reply: &[u8]) {
     use ryujinx_horizon::sf::hipc::HipcMessage;
-    if std::env::var_os("RYUJINX_IPC_TRACE").is_none() {
+    if !ipc_trace_enabled() {
         return;
     }
     let (kind, object, cmd) = HipcMessage::parse(request).map_or((0, None, 0xFFFF_FFFF), |m| {

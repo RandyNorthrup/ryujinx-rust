@@ -243,7 +243,9 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                 .spawn(move || {
                     // C# gpuLoop: claim the GPU thread (populates renderer
                     // capabilities), then wait-dispatch-present until stopped.
-                    let trace = std::env::var_os("RYUJINX_GPU_TRACE").is_some();
+                    static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let trace =
+                        *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some());
                     context.set_gpu_thread();
                     let _ = ready_tx.send(());
                     while running.load(Ordering::Acquire) {
@@ -433,7 +435,8 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             eprintln!("[gpu-exec] push_entries on unbound channel {channel}; entries dropped");
             return;
         };
-        if std::env::var_os("RYUJINX_GPU_TRACE").is_some() {
+        static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
             let mm = processor.memory_manager();
             for &raw in entries {
                 // GpEntry: word0 bits 2..32 = va low (4-byte units), word1

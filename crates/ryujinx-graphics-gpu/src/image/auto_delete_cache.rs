@@ -134,8 +134,12 @@ impl<R: Renderer> AutoDeleteCache<R> {
 
         self.total_size -= oldest.size();
 
-        // Flush GPU-modified data back to guest memory before disposal.
-        oldest.flush_if_modified();
+        // Execute any deferred GPU-to-GPU copies sourced from this texture and
+        // flush GPU-modified data back to guest memory before disposal.
+        if !oldest.check_modified(false) {
+            oldest.synchronize_dependents();
+            oldest.flush_if_modified();
+        }
 
         self.textures.pop_front();
         oldest.set_cache_node(None);
@@ -155,8 +159,11 @@ impl<R: Renderer> AutoDeleteCache<R> {
             return false;
         };
 
-        if flush {
-            texture.flush_if_modified();
+        if !texture.check_modified(false) {
+            texture.synchronize_dependents();
+            if flush {
+                texture.flush_if_modified();
+            }
         }
 
         self.textures.unlink(node);

@@ -145,6 +145,7 @@ impl<R: Renderer> TextureCache<R> {
             .find_overlaps_multi(range)
             .into_iter()
             .map(|c| c.texture)
+            .filter(|t| !t.is_disposed())
             .collect()
     }
 
@@ -185,6 +186,10 @@ impl<R: Renderer> TextureCache<R> {
 
         for candidate in self.textures.find_overlaps_range(address, 1) {
             let overlap = candidate.texture;
+
+            if overlap.is_disposed() {
+                continue;
+            }
 
             if overlap.is_exact_match(info, flags) == TextureMatchQuality::NoMatch {
                 continue;
@@ -441,11 +446,36 @@ impl<R: Renderer> TextureCache<R> {
                             && overlap.info().get_slices() >= texture.info().get_slices()
                     });
 
-            if discard || full_cover_gpu_overlap {
+            let mut set_data =
+                is_sampler || overlaps.is_empty() || flags.contains(TextureSearchFlags::FOR_COPY);
+            let mut to_evict: Vec<usize> = Vec::new();
+            for (idx, (overlap, &(rev_compat, _, _))) in
+                overlaps.iter().zip(rev_info.iter()).enumerate()
+            {
+                if rev_compat > TextureViewCompatibility::LayoutIncompatible {
+                    continue;
+                }
+                if !texture.data_overlaps(overlap, rev_compat) {
+                    continue;
+                }
+                let overlap_in_cache = overlap.cache_node().is_some();
+                let cpu_modified = overlap.check_modified(false);
+                if overlap_in_cache || !set_data {
+                    let flush =
+                        overlap_in_cache && !cpu_modified && overlap.always_flush_on_overlap();
+                    set_data |= cpu_modified || flush;
+                    if overlap_in_cache && !overlap.is_actively_bound() {
+                        to_evict.push(idx);
+                    }
+                }
+            }
+
+            if discard || full_cover_gpu_overlap || !set_data {
                 texture.discard_data();
             } else {
-                for (overlap, (rc, _, _)) in overlaps.iter().zip(rev_info.iter()) {
-                    if *rc == TextureViewCompatibility::Incompatible {
+                for &idx in &to_evict {
+                    let overlap = &overlaps[idx];
+                    if !overlap.check_modified(false) && overlap.always_flush_on_overlap() {
                         overlap.flush_if_modified();
                     }
                 }
@@ -453,8 +483,10 @@ impl<R: Renderer> TextureCache<R> {
             }
 
             let mut any_copied = false;
-            let mut flushed_after_skip = false;
-            for (overlap, &(rev_compat, fl, flv)) in overlaps.iter().zip(rev_info.iter()) {
+            let mut linked_indices: Vec<usize> = Vec::new();
+            for (idx, (overlap, &(rev_compat, fl, flv))) in
+                overlaps.iter().zip(rev_info.iter()).enumerate()
+            {
                 if rev_compat > TextureViewCompatibility::LayoutIncompatible {
                     overlap.synchronize_memory();
                     any_copied |=
@@ -463,24 +495,32 @@ impl<R: Renderer> TextureCache<R> {
                     && !overlap.is_view()
                     && texture.data_overlaps(overlap, rev_compat)
                 {
-                    overlap.synchronize_memory();
                     let (linked, copied) = Texture::link_layout_incompatible_copy_dependencies(
                         &texture, overlap, false,
                     );
                     any_copied |= copied;
-                    if !linked {
-                        overlap.flush_if_modified();
-                        flushed_after_skip = true;
+                    if linked {
+                        linked_indices.push(idx);
                     }
-                } else if rev_compat == TextureViewCompatibility::Incompatible
-                    && full_cover_gpu_overlap
-                {
-                    overlap.flush_if_modified();
-                    flushed_after_skip = true;
                 }
             }
 
-            if !discard && ((full_cover_gpu_overlap && !any_copied) || flushed_after_skip) {
+            // Evict dead incompatible/unlinked overlaps from the auto-delete
+            // cache so transient VRAM pools (e.g. reused render targets) do not
+            // accumulate unboundedly in the overlap index (mirrors C#
+            // `TextureCache.FindOrCreateTexture` lines 1030-1044).
+            for idx in to_evict {
+                if linked_indices.contains(&idx) {
+                    continue;
+                }
+                let overlap = &overlaps[idx];
+                let flush = !overlap.check_modified(false) && overlap.always_flush_on_overlap();
+                if self.cache.remove(overlap, flush) {
+                    self.remove_texture_from_cache(overlap);
+                }
+            }
+
+            if !discard && set_data && full_cover_gpu_overlap && !any_copied {
                 texture.synchronize_full();
             }
 
@@ -1318,5 +1358,107 @@ mod tests {
             &[0, 255, 0, 255],
             "deferred GPU copy on frame 2"
         );
+    }
+
+    #[test]
+    fn disposal_sets_disposed_flag_and_synchronizes_dependents() {
+        use crate::gpu_context::GpuContext;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::image::TextureSearchFlags;
+        use ryujinx_common::configuration::DirtyHacks;
+        use ryujinx_graphics_gal::Texture as _;
+        use ryujinx_graphics_vulkan::VulkanRenderer;
+
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+
+        let ctx = Arc::new(GpuContext::new(
+            renderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x20000));
+        let mut cache = TextureCache::new(ctx, pm);
+
+        let mut rt_info = info(64, 128, 1, Target::Texture2D, rgba8());
+        rt_info.gob_blocks_in_y = 16;
+        let rt_size = rt_info.calculate_size_info(0);
+        let range = MultiRange::single(0x1000, rt_size.total_size as u64);
+
+        let rt = cache
+            .find_or_create_texture(
+                0x1000,
+                rt_info,
+                TextureSearchFlags::WITH_UPSCALE,
+                Some(range.clone()),
+                0,
+            )
+            .expect("rt created");
+        let mut present_info = rt_info;
+        present_info.height = 96;
+        let present = cache
+            .find_or_create_texture(
+                0x1000,
+                present_info,
+                TextureSearchFlags::WITH_UPSCALE,
+                Some(range),
+                0,
+            )
+            .expect("present created");
+
+        // Write blue to RT, mark modified, then dispose RT before `present`
+        // syncs: `decrement_reference_count` must call `synchronize_dependents`
+        // so `present` receives the blue pixels before `rt`'s host image drops.
+        let blue_rt: Vec<u8> = [0u8, 0, 255, 255].repeat(64 * 128);
+        rt.with_host_texture(|h| h.expect("host").set_data(blue_rt));
+        rt.signal_modifying(true);
+        rt.signal_modifying(false);
+
+        assert!(!rt.is_disposed());
+        // `find_or_create_texture` lifted `rt` into the AutoDeleteCache with refcount = 1.
+        assert!(
+            rt.decrement_reference_count(),
+            "decrementing the cache refcount to 0 disposes the texture"
+        );
+        assert!(rt.is_disposed(), "refcount 0 marks texture disposed");
+
+        let px = present.with_host_texture(|h| h.expect("host").get_data());
+        assert_eq!(
+            &px[0..4],
+            &[0, 0, 255, 255],
+            "dependent texture synced before source disposal"
+        );
+    }
+
+    #[test]
+    fn with_target_host_texture_lazy_array_view_does_not_deadlock_on_info_read() {
+        use crate::image::TextureSearchFlags;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let mut cache = TextureCache::new(ctx, pm);
+        let tex_info = info(32, 32, 1, Target::Texture2D, rgba8());
+        let tex = cache
+            .find_or_create_texture(
+                0x1000,
+                tex_info,
+                TextureSearchFlags::NONE,
+                Some(MultiRange::single(0x1000, 0x1000)),
+                0,
+            )
+            .expect("2d texture created");
+
+        // Requesting a Texture2DArray view over a Texture2D takes the write-lock
+        // lazy-view creation path; downgrading before invoking the closure ensures
+        // reading `tex.info()` inside the closure never self-deadlocks.
+        let saw_target = tex.with_target_host_texture(Target::Texture2DArray, |host| {
+            assert!(host.is_some(), "lazy 2DArray view must be created");
+            tex.info().target
+        });
+        assert_eq!(saw_target, Target::Texture2D);
     }
 }

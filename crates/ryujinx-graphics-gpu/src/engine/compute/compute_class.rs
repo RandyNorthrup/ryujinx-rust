@@ -400,6 +400,7 @@ impl<R: Renderer> ComputeClass<R> {
                 deps.texture_pool_cache,
                 deps.sampler_pool_cache,
                 deps.texture_cache,
+                Some(deps.buffer_cache),
                 &cs.specialization_state,
                 Some(deps.support_buffer_updater),
             );

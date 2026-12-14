@@ -27,6 +27,22 @@ fn create_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
         .set("opt_level", opt_level)
         .map_err(|e| e.to_string())?;
     flag_builder.enable("is_pic").map_err(|e| e.to_string())?;
+    // JIT frames do not register Windows/ELF unwind tables (`UnwindInfo::default()`),
+    // so skip generating per-function unwind records.
+    flag_builder
+        .set("unwind_info", "false")
+        .map_err(|e| e.to_string())?;
+    // Skip redundant double IR verification in release builds for fast Tier-0 boot
+    // compilation while keeping full verifier checks active in debug/test builds.
+    #[cfg(not(debug_assertions))]
+    flag_builder
+        .set("enable_verifier", "false")
+        .map_err(|e| e.to_string())?;
+    if opt_level == "none" {
+        flag_builder
+            .set("enable_alias_analysis", "false")
+            .map_err(|e| e.to_string())?;
+    }
     // Emit self-contained inline 4 KiB stack probes when a JIT function's
     // stack frame exceeds a single guard page. On Windows x64, skipping the
     // single 4 KiB stack guard page without probing causes an immediate

@@ -594,7 +594,7 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
             ShaderStage::Compute,
             reservations.get_vertex_buffer_texture_binding(index as i32),
             buffer_texture,
-            sampler,
+            Some(sampler),
         );
     }
 
@@ -627,7 +627,7 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
             ShaderStage::Compute,
             reservations.get_vertex_buffer_texture_binding(index as i32),
             buffer_texture,
-            sampler,
+            Some(sampler),
         );
     }
 
@@ -700,7 +700,7 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
             ShaderStage::Compute,
             reservations.index_buffer_texture_binding,
             buffer_texture,
-            sampler,
+            Some(sampler),
         );
     }
 
@@ -726,7 +726,7 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
             ShaderStage::Compute,
             reservations.topology_remap_buffer_texture_binding,
             buffer_texture,
-            sampler,
+            Some(sampler),
         );
     }
 
@@ -755,7 +755,7 @@ impl<'a, R: Renderer> VtgAsComputeState<'a, R> {
             ShaderStage::Compute,
             reservations.index_buffer_texture_binding,
             buffer_texture,
-            sampler,
+            Some(sampler),
         );
     }
 

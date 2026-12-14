@@ -9,11 +9,13 @@
 //! as method arguments instead. Callers read `UniformBufferState` from
 //! state before calling, and write back offset changes after.
 
+use ryujinx_memory::range::AddressRange;
+
 use crate::engine::threed::ShaderType;
 use crate::engine::threed::state_structs::UniformBufferState;
-use crate::memory::MemoryManager;
 use crate::memory::buffer_cache::BufferCache;
 use crate::memory::buffer_manager::BufferManager;
+use crate::memory::{MemoryManager, PTE_UNMAPPED};
 
 /// Maximum number of 32-bit words cached before a flush is forced.
 const UNIFORM_DATA_CACHE_SIZE: usize = 512;
@@ -168,7 +170,7 @@ impl ConstantBufferUpdater {
                 shader_type as usize,
                 index,
                 address,
-                uniform_buffer.size as u64,
+                u64::from(uniform_buffer.size as u32),
             );
         } else {
             buffer_manager.set_graphics_uniform_buffer(
@@ -189,6 +191,7 @@ impl ConstantBufferUpdater {
         buffer_cache: &mut BufferCache,
     ) {
         if self.ub_follow_up_address != 0 {
+            let start_gpu_va = self.ub_follow_up_address - self.ub_byte_count;
             let data = unsafe {
                 std::slice::from_raw_parts(
                     self.ub_data.as_ptr().cast::<u8>(),
@@ -196,14 +199,45 @@ impl ConstantBufferUpdater {
                 )
             };
 
-            if memory_manager
-                .physical()
-                .write_with_redundancy_check(self.ub_begin_cpu_address, data)
-            {
-                buffer_cache.force_dirty(
-                    self.ub_follow_up_address - self.ub_byte_count,
-                    self.ub_byte_count,
-                );
+            let same_page = (start_gpu_va ^ self.ub_follow_up_address.saturating_sub(1)) < 0x1000;
+            if same_page {
+                if self.ub_begin_cpu_address != PTE_UNMAPPED
+                    && memory_manager
+                        .physical()
+                        .write_with_redundancy_check(self.ub_begin_cpu_address, data)
+                {
+                    buffer_cache.force_dirty_gpu_va(
+                        memory_manager,
+                        start_gpu_va,
+                        self.ub_byte_count,
+                    );
+                }
+            } else {
+                // Multi-page inline UBO write: write each physical sub-range
+                // independently in case adjacent GPU pages are non-contiguous.
+                let regions = memory_manager.get_physical_regions(start_gpu_va, self.ub_byte_count);
+                let mut offset = 0usize;
+                let mut any_changed = false;
+                for i in 0..regions.count() {
+                    let sub = regions.get_sub_range(i);
+                    let len = sub.size() as usize;
+                    if sub.address() != PTE_UNMAPPED && len > 0 {
+                        if memory_manager
+                            .physical()
+                            .write_with_redundancy_check(sub.address(), &data[offset..offset + len])
+                        {
+                            any_changed = true;
+                        }
+                    }
+                    offset += len;
+                }
+                if any_changed {
+                    buffer_cache.force_dirty_gpu_va(
+                        memory_manager,
+                        start_gpu_va,
+                        self.ub_byte_count,
+                    );
+                }
             }
 
             self.ub_follow_up_address = 0;
@@ -222,7 +256,7 @@ impl ConstantBufferUpdater {
         memory_manager: &MemoryManager,
         buffer_cache: &mut BufferCache,
     ) -> i32 {
-        let address = uniform_buffer.address.pack() + uniform_buffer.offset as u64;
+        let address = uniform_buffer.address.pack() + u64::from(uniform_buffer.offset as u32);
 
         if self.ub_follow_up_address != address || self.ub_index == self.ub_data.len() {
             self.flush_ubo_dirty(memory_manager, buffer_cache);
@@ -251,21 +285,32 @@ impl ConstantBufferUpdater {
         memory_manager: &MemoryManager,
         buffer_cache: &mut BufferCache,
     ) -> i32 {
-        let address = uniform_buffer.address.pack() + uniform_buffer.offset as u64;
-        let size = (data.len() as u64) * 4;
+        let mut address = uniform_buffer.address.pack() + u64::from(uniform_buffer.offset as u32);
+        let mut remaining = data;
 
-        if self.ub_follow_up_address != address || self.ub_index + data.len() > self.ub_data.len() {
-            self.flush_ubo_dirty(memory_manager, buffer_cache);
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(self.ub_data.len());
+            let chunk = &remaining[..chunk_len];
+            let size = (chunk_len as u64) * 4;
 
-            self.ub_byte_count = 0;
-            self.ub_begin_cpu_address = memory_manager.translate(address);
+            if self.ub_follow_up_address != address
+                || self.ub_index + chunk_len > self.ub_data.len()
+            {
+                self.flush_ubo_dirty(memory_manager, buffer_cache);
+
+                self.ub_byte_count = 0;
+                self.ub_begin_cpu_address = memory_manager.translate(address);
+            }
+
+            self.ub_data[self.ub_index..self.ub_index + chunk_len].copy_from_slice(chunk);
+            self.ub_index += chunk_len;
+
+            self.ub_follow_up_address = address + size;
+            self.ub_byte_count += size;
+
+            address += size;
+            remaining = &remaining[chunk_len..];
         }
-
-        self.ub_data[self.ub_index..self.ub_index + data.len()].copy_from_slice(data);
-        self.ub_index += data.len();
-
-        self.ub_follow_up_address = address + size;
-        self.ub_byte_count += size;
 
         (data.len() as i32) * 4
     }

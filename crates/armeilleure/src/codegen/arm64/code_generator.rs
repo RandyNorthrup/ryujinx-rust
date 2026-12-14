@@ -21,6 +21,18 @@ fn create_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
         .set("opt_level", opt_level)
         .map_err(|e| e.to_string())?;
     flag_builder.enable("is_pic").map_err(|e| e.to_string())?;
+    flag_builder
+        .set("unwind_info", "false")
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(debug_assertions))]
+    flag_builder
+        .set("enable_verifier", "false")
+        .map_err(|e| e.to_string())?;
+    if opt_level == "none" {
+        flag_builder
+            .set("enable_alias_analysis", "false")
+            .map_err(|e| e.to_string())?;
+    }
 
     #[cfg(target_arch = "aarch64")]
     let isa_builder = cranelift_native::builder().map_err(std::string::ToString::to_string)?;

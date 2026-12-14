@@ -303,10 +303,11 @@ impl IMacroEE for MacroInterpreter {
 
         self.fetch_op_code(code);
 
-        // Env-gated bring-up trace (off = zero cost): the first steps plus a
+        // Env-gated bring-up trace (cached once): the first steps plus a
         // periodic heartbeat, so a macro that never terminates shows its loop
         // shape (pc/opcode/gprs) instead of a silent hot thread.
-        if std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some() {
+        static METHOD_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *METHOD_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some()) {
             let mut steps = 0u64;
             loop {
                 if steps < 48 || steps % 1_000_000 == 0 {

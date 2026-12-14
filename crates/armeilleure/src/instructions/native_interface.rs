@@ -283,17 +283,12 @@ pub const extern "C" fn get_cntfrq_el0() -> u64 {
 }
 
 /// Read `CNTPCT_EL0` (physical counter): a monotonically-increasing count at
-/// [`CNTFRQ_HZ`], derived from a process-start baseline. This is the system
-/// tick source the guest sees through `MRS CNTPCT_EL0`.
+/// [`CNTFRQ_HZ`], derived from the shared emulator guest clock. This matches
+/// `svcGetSystemTick` so guest code comparing the two sees a single epoch and
+/// does not experience multi-hundred-millisecond wall-clock jumps during cold
+/// Tier-0 JIT translation.
 pub extern "C" fn get_cntpct_el0() -> u64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static START: OnceLock<Instant> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    // ticks = elapsed_ns * 19_200_000 / 1_000_000_000 = elapsed_ns * 192 / 10_000.
-    #[allow(clippy::cast_possible_truncation)]
-    let ns = start.elapsed().as_nanos() as u64;
-    ns.wrapping_mul(192) / 10_000
+    ryujinx_common::performance_counter::PerformanceCounter::guest_system_tick()
 }
 
 /// Read `CNTVCT_EL0` (virtual counter). Same as CNTPCT since EL2 is not

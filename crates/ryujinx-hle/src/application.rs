@@ -1406,8 +1406,9 @@ mod tests {
         // Drive the display vsync at 60 Hz for the duration of the run (the
         // SurfaceFlinger compositor analogue), so a guest that clears and then
         // waits on the vsync event is re-signalled each frame.
-        let _vsync =
-            ryujinx_horizon::services::display::VsyncCompositor::start(host.display_vsync_event());
+        let _vsync = ryujinx_horizon::services::display::VsyncCompositor::start_for_displays(
+            host.displays(),
+        );
         let (reason, _space) = exec.run_threaded(host.into_server());
         // Join `GPU.MainThread` explicitly before unwinding device-owned
         // resources and the guest memory mapping.

@@ -835,7 +835,8 @@ fn register_networking_and_extra(server: &mut ServerManager, order: &mut Vec<Str
     use crate::services::extra::{
         EsService, LrLocationResolverManager, MiiDatabaseState, MiiStaticService,
         NcmContentManager, NfpManager, NgcService, NgctService, NimService, NotificationServices,
-        NotificationServicesForApplication, OlscService, RoInterface, UsbHsService, WlanInfService,
+        NotificationServicesForApplication, NtcStaticService, OlscService, RoInterface,
+        UsbHsService, WlanInfService,
     };
     use crate::services::ldn::{LdnLanConfig, LdnUserServiceCreator};
     use crate::services::nifm::NifmStaticService;
@@ -958,6 +959,12 @@ fn register_networking_and_extra(server: &mut ServerManager, order: &mut Vec<Str
             Box::new(|| Box::<NimService>::default()),
         );
     }
+    register_factory(
+        server,
+        order,
+        "ntc",
+        Box::new(|| Box::<NtcStaticService>::default()),
+    );
     for port in ["olsc:u", "olsc:s"] {
         register_factory(
             server,
@@ -1147,13 +1154,9 @@ fn register_audio_and_input(
         "audin:u",
         Box::new(AudioInManager::new(Arc::clone(driver), Arc::clone(memory))),
     );
-    reg(
-        "audren:u",
-        Box::new(AudioRendererManager::new(
-            Arc::clone(driver),
-            Arc::clone(memory),
-        )),
-    );
+    let audren = AudioRendererManager::new(Arc::clone(driver), Arc::clone(memory));
+    let audren_tick = audren.tick_hook();
+    reg("audren:u", Box::new(audren));
     reg(
         "hwopus",
         Box::new(HardwareOpusDecoderManager::new(Arc::clone(memory))),
@@ -1181,6 +1184,7 @@ fn register_audio_and_input(
     // `ServerManager::tick`.
     let tick_hid = Arc::clone(&hid_state);
     server.register_tick_hook(Box::new(move || tick_hid.lock().tick_input()));
+    server.register_tick_hook(audren_tick);
     hid_state
 }
 
@@ -1307,7 +1311,8 @@ mod tests {
         );
         assert!(order.iter().any(|n| n == "ngc:u"), "missing service ngc:u");
         assert!(order.iter().any(|n| n == "ngct"), "missing service ngct");
-        assert_eq!(order.len(), 120);
+        assert!(order.iter().any(|n| n == "ntc"), "missing service ntc");
+        assert_eq!(order.len(), 121);
     }
 
     #[test]
@@ -1368,7 +1373,7 @@ mod tests {
         use crate::services::pm::command as pm_cmd;
 
         let mut host = headless_boot();
-        assert_eq!(host.boot_order().len(), 120, "all system services booted");
+        assert_eq!(host.boot_order().len(), 121, "all system services booted");
 
         // ns reports the qlaunch application record.
         let (r, out) = call(

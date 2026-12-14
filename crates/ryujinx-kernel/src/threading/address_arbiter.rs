@@ -43,7 +43,8 @@ pub struct KAddressArbiter {
 }
 
 /// Wakes up to `count` highest-priority waiters on `address` from `queue`
-/// (`count < 0` wakes all), removing and returning them in wake order.
+/// (`count <= 0` wakes all, matching Horizon OS / C# `KAddressArbiter`),
+/// removing and returning them in wake order.
 fn wake(queue: &mut Vec<Waiter>, address: u64, count: i32) -> Vec<ThreadId> {
     let mut matching: Vec<usize> = (0..queue.len())
         .filter(|&i| queue[i].address == address)
@@ -51,7 +52,7 @@ fn wake(queue: &mut Vec<Waiter>, address: u64, count: i32) -> Vec<ThreadId> {
     // Stable sort by priority keeps FIFO order within a priority.
     matching.sort_by_key(|&i| queue[i].priority);
 
-    let take = if count < 0 {
+    let take = if count <= 0 {
         matching.len()
     } else {
         usize::try_from(count).unwrap_or(0).min(matching.len())
@@ -112,11 +113,9 @@ impl KAddressArbiter {
         Ok(decrement)
     }
 
-    /// Register `thread` as an arbiter waiter on `address` (after the SVC handler
-    /// has itself checked the comparison condition and applied any decrement, so
-    /// the unconditional-decrement semantics of `DecrementAndWaitIfLessThan` are
-    /// honoured -- unlike [`wait_for_address`](Self::wait_for_address), which only
-    /// reports a decrement when the condition holds).
+    /// Register `thread` as an arbiter waiter on `address` after the SVC handler
+    /// has verified the comparison condition (and applied any conditional
+    /// decrement) against guest memory.
     pub fn register_arbiter_waiter(&mut self, address: u64, thread: ThreadId, priority: usize) {
         self.arbiter_waiters.push(Waiter {
             address,
@@ -134,7 +133,7 @@ impl KAddressArbiter {
         self.arbiter_waiters.len() != before
     }
 
-    /// Wakes up to `count` waiters on an arbiter `address` (`count < 0` = all).
+    /// Wakes up to `count` waiters on an arbiter `address` (`count <= 0` = all).
     pub fn signal(&mut self, address: u64, count: i32) -> Vec<ThreadId> {
         wake(&mut self.arbiter_waiters, address, count)
     }
@@ -177,7 +176,7 @@ impl KAddressArbiter {
     }
 
     /// Wakes up to `count` waiters on a condition-variable `address`
-    /// (`svcSignalProcessWideKey`; `count < 0` = all).
+    /// (`svcSignalProcessWideKey`; `count <= 0` = all).
     pub fn signal_condvar(&mut self, address: u64, count: i32) -> Vec<ThreadId> {
         wake(&mut self.condvar_waiters, address, count)
     }
@@ -257,6 +256,23 @@ mod tests {
         assert_eq!(arb.signal(0x3000, 2), vec![200, 300]);
         assert_eq!(arb.arbiter_waiter_count(0x3000), 1);
         assert_eq!(arb.signal(0x3000, -1), vec![100]); // wake all remaining
+    }
+
+    #[test]
+    fn signal_zero_count_wakes_all_waiters() {
+        let mut arb = KAddressArbiter::new();
+        arb.wait_for_address(0x3000, ArbitrationType::WaitIfEqual, 0, 0, 10, 40)
+            .unwrap();
+        arb.wait_for_address(0x3000, ArbitrationType::WaitIfEqual, 0, 0, 20, 20)
+            .unwrap();
+        // Horizon OS / C# `KAddressArbiter`: `count <= 0` (including 0) wakes all.
+        assert_eq!(arb.signal(0x3000, 0), vec![20, 10]);
+        assert_eq!(arb.arbiter_waiter_count(0x3000), 0);
+
+        arb.wait_condvar(0x4000, 1, 40);
+        arb.wait_condvar(0x4000, 2, 20);
+        assert_eq!(arb.signal_condvar(0x4000, 0), vec![2, 1]);
+        assert_eq!(arb.condvar_waiter_count(0x4000), 0);
     }
 
     #[test]

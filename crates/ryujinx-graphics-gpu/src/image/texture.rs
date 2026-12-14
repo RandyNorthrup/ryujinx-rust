@@ -17,7 +17,7 @@
 //! are documented but not yet implemented. Those types have a circular
 //! dependency with `Texture` that must be resolved together.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
@@ -323,6 +323,9 @@ pub struct Texture<R: Renderer> {
 
     // -- Reference counting --
     reference_count: AtomicI32,
+    /// Set once `decrement_reference_count` reaches zero and releases host
+    /// resources so stale cache/pool lookups never hand back a dead texture.
+    disposed: AtomicBool,
 
     // -- View hierarchy --
     /// Self weak reference (set on construction so `&self` methods can hand out
@@ -419,6 +422,7 @@ impl<R: Renderer> Texture<R> {
                 invalidated_sequence: 0,
             }),
             reference_count: AtomicI32::new(0),
+            disposed: AtomicBool::new(false),
             self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
             parent_storage: RwLock::new(None),
@@ -488,6 +492,7 @@ impl<R: Renderer> Texture<R> {
                 invalidated_sequence: 0,
             }),
             reference_count: AtomicI32::new(0),
+            disposed: AtomicBool::new(false),
             self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
             parent_storage: RwLock::new(None),
@@ -658,9 +663,11 @@ impl<R: Renderer> Texture<R> {
 
         let mut state = self.state.write();
         if state.target == target {
+            let state = parking_lot::RwLockWriteGuard::downgrade(state);
             return f(state.host_texture.as_ref());
         }
         if state.array_view_texture.is_some() && state.array_view_target == target {
+            let state = parking_lot::RwLockWriteGuard::downgrade(state);
             return f(state.array_view_texture.as_ref());
         }
         if state.array_view_texture.is_none()
@@ -674,9 +681,13 @@ impl<R: Renderer> Texture<R> {
                 let view = ryujinx_graphics_gal::Texture::create_view(host, create_info, 0, 0);
                 state.array_view_texture = Some(view);
                 state.array_view_target = target;
+                // Downgrade before invoking `f` so closures that read `texture.info()`
+                // or `texture.range()` can never self-deadlock on `self.state`.
+                let state = parking_lot::RwLockWriteGuard::downgrade(state);
                 return f(state.array_view_texture.as_ref());
             }
         }
+        drop(state);
         f(None)
     }
 
@@ -704,6 +715,12 @@ impl<R: Renderer> Texture<R> {
     /// Returns the current reference count.
     pub fn reference_count(&self) -> i32 {
         self.reference_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if this texture has been disposed (its reference count
+    /// reached zero and host resources were released).
+    pub fn is_disposed(&self) -> bool {
+        self.disposed.load(Ordering::Acquire)
     }
 
     /// Releases all owned host texture handles (main, array-view, flush, set).
@@ -740,6 +757,10 @@ impl<R: Renderer> Texture<R> {
         let new_count = self.reference_count.fetch_sub(1, Ordering::AcqRel) - 1;
         debug_assert!(new_count >= 0, "texture reference count underflow");
         if new_count <= 0 {
+            if !self.is_view() && !self.check_modified(false) {
+                self.synchronize_dependents();
+            }
+            self.disposed.store(true, Ordering::Release);
             self.release_host_textures();
             *self.group.write() = None;
             {
@@ -1218,6 +1239,43 @@ impl<R: Renderer> Texture<R> {
             }
         }
         (any_linked, any_copied)
+    }
+
+    /// Synchronize any peer textures that have pending deferred GPU-to-GPU
+    /// slice copies sourced from this texture before this texture is evicted or
+    /// disposed. Mirrors C# `TextureGroup.SynchronizeDependents` /
+    /// `TextureGroupHandle.SynchronizeDependents`.
+    pub fn synchronize_dependents(&self) {
+        let Some(storage) = self.storage_texture_from_ref() else {
+            return;
+        };
+        let peers: Vec<Arc<Self>> = {
+            let mut deps = storage.copy_deps.lock();
+            deps.links.retain(|l| l.peer.strong_count() > 0);
+            let mut unique: Vec<Arc<Self>> = Vec::new();
+            for l in &deps.links {
+                if let Some(p) = l.peer.upgrade() {
+                    if !Arc::ptr_eq(&p, &storage)
+                        && !p.is_disposed()
+                        && !unique.iter().any(|u| Arc::ptr_eq(u, &p))
+                    {
+                        unique.push(p);
+                    }
+                }
+            }
+            unique
+        };
+        for peer in peers {
+            let has_pending_from_self = {
+                let deps = peer.copy_deps.lock();
+                deps.deferred
+                    .iter()
+                    .any(|d| d.src.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &storage)))
+            };
+            if has_pending_from_self {
+                peer.synchronize_memory();
+            }
+        }
     }
 
     /// Flushes this texture back to guest memory if its tracking group records

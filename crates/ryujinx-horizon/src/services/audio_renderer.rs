@@ -10,11 +10,14 @@
 //! renderer opens an output session on the host driver, and each render tick
 //! interleaves the final mix to PCM16 and queues it for playback. The per-frame
 //! `QuerySystemEvent` hands the guest a real waitable event that is signalled on
-//! every `RequestUpdate`, so a thread blocking on it is woken each frame (there
-//! is no separate periodic timer thread; the event is driven by the update call).
+//! `Start` and on every 5 ms host renderer tick while started (matching C#
+//! `AudioRendererManager.Worker`), so guest audio threads waiting on the event
+//! before issuing `RequestUpdate` wake cleanly and pace at 200 Hz.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use parking_lot::Mutex;
 use ryujinx_audio::common::{AudioBuffer, SampleFormat};
 use ryujinx_audio::integration::{
     AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
@@ -69,12 +72,24 @@ pub struct AudioRenderer {
     /// The output session, opened lazily on the first `Start`.
     session: Option<Arc<dyn HardwareDeviceSession>>,
     next_buffer_tag: u64,
-    /// The per-frame event signalled after each `RequestUpdate`; handed to the
-    /// guest (as a real handle) by `QuerySystemEvent`.
+    /// The per-frame event signalled on `Start` and every audio-renderer tick
+    /// while active (matching C# `AudioRendererManager.SendCommands`); handed
+    /// to the guest (as a real handle) by `QuerySystemEvent`.
     system_event: ServiceEvent,
+    /// Shared with [`AudioRendererManager`]'s tick hook so the coordinator can
+    /// drive `system_event` at the 5 ms audio-frame cadence whenever the
+    /// renderer is started, even if the guest audio thread waits on
+    /// `QuerySystemEvent` before issuing its first `RequestUpdate`.
+    active_flag: Arc<AtomicBool>,
     pending_events: Vec<ServiceEvent>,
     rendering_time_limit: u32,
     voice_drop_parameter: f32,
+}
+
+impl Drop for AudioRenderer {
+    fn drop(&mut self) {
+        self.active_flag.store(false, Ordering::Release);
+    }
 }
 
 impl AudioRenderer {
@@ -97,10 +112,10 @@ impl AudioRenderer {
         match self.system.update(input, &mut output) {
             Ok(()) => {
                 self.render_frame();
-                // The frame is ready: wake any thread waiting on the system event.
-                self.system_event.signal();
                 // The reply blob goes back through the bridge into the guest's
-                // receive buffer.
+                // receive buffer. The system event is driven on `Start` and on
+                // each 5 ms renderer tick so guest audio threads pace properly
+                // instead of spinning at 0 ms.
                 ServiceReply {
                     recv_data: output,
                     ..ServiceReply::ok(vec![])
@@ -152,11 +167,13 @@ impl AudioRenderer {
         session.queue_buffer(buffer);
     }
 
-    /// Command 5: `Start` -- mark the renderer active and open the output session
-    /// on the first start. A driver with no host device fails gracefully (the
-    /// render still advances; there is just no audio output).
+    /// Command 5: `Start` -- mark the renderer active, open the output session
+    /// on the first start, and signal the system event immediately so any
+    /// audio worker thread waiting on `QuerySystemEvent` before its first
+    /// `RequestUpdate` wakes up (matching C# `AudioRenderSystem.SendCommands`).
     fn start(&mut self) {
         self.system.set_active(true);
+        self.active_flag.store(true, Ordering::Release);
         if self.session.is_none() {
             let channels = u32::try_from(OUTPUT_CHANNEL_COUNT).unwrap_or(2);
             let output_rate = if matches!(self.system.sample_count(), 40 | 80 | 160) {
@@ -175,10 +192,12 @@ impl AudioRenderer {
                 self.session = Some(session);
             }
         }
+        self.system_event.signal();
     }
 
     /// Command 6: `Stop` -- mark the renderer inactive and stop the session.
     fn stop(&mut self) {
+        self.active_flag.store(false, Ordering::Release);
         self.system.set_active(false);
         if let Some(session) = &self.session {
             session.stop();
@@ -459,11 +478,16 @@ impl IpcService for AudioDevice {
     }
 }
 
+/// Shared table of live `AudioRenderer` sessions for the host tick hook to
+/// signal their `QuerySystemEvent` handles every audio frame (~5 ms).
+type RendererEventTable = Arc<Mutex<Vec<(Arc<AtomicBool>, ServiceEvent)>>>;
+
 /// The `audren:u` service: `IAudioRendererManager`. Mirrors C#
 /// `IAudioRendererManager`.
 pub struct AudioRendererManager {
     driver: Arc<dyn HardwareDeviceDriver>,
     memory: Arc<dyn AudioMemoryManager>,
+    active_renderers: RendererEventTable,
     pending: Vec<Box<dyn IpcService>>,
 }
 
@@ -476,8 +500,26 @@ impl AudioRendererManager {
         Self {
             driver,
             memory,
+            active_renderers: Arc::new(Mutex::new(Vec::new())),
             pending: Vec::new(),
         }
+    }
+
+    /// Returns a host-side per-tick callback (for [`ServerManager::register_tick_hook`])
+    /// that signals `QuerySystemEvent` for every started [`AudioRenderer`] and
+    /// prunes closed sessions (mirrors C# `AudioRendererManager.Worker`).
+    #[must_use]
+    pub fn tick_hook(&self) -> Box<dyn FnMut() + Send> {
+        let renderers = Arc::clone(&self.active_renderers);
+        Box::new(move || {
+            let mut list = renderers.lock();
+            list.retain(|(active, _)| Arc::strong_count(active) > 1);
+            for (active, event) in list.iter() {
+                if active.load(Ordering::Acquire) {
+                    event.signal();
+                }
+            }
+        })
     }
 
     /// Command 0: `OpenAudioRenderer` -- create an `IAudioRenderer` for the
@@ -490,13 +532,19 @@ impl AudioRendererManager {
         if !config.is_sample_rate_valid() {
             return ServiceReply::err(rc::OPERATION_FAILED);
         }
+        let system_event = ServiceEvent::new();
+        let active_flag = Arc::new(AtomicBool::new(false));
+        self.active_renderers
+            .lock()
+            .push((Arc::clone(&active_flag), system_event.clone()));
         self.pending.push(Box::new(AudioRenderer {
             system: AudioRenderSystem::new(&config),
             memory: Arc::clone(&self.memory),
             driver: Arc::clone(&self.driver),
             session: None,
             next_buffer_tag: 0,
-            system_event: ServiceEvent::new(),
+            system_event,
+            active_flag,
             pending_events: Vec::new(),
             rendering_time_limit: 100,
             voice_drop_parameter: 1.0,
@@ -1016,5 +1064,58 @@ mod tests {
             f32::from_bits(out_u32(&server.process(renderer, &req(13, &[])).unwrap())).to_bits(),
             0.75f32.to_bits()
         );
+    }
+
+    /// `Start` immediately signals the `QuerySystemEvent` handle, and the
+    /// manager's tick hook keeps signaling it while started (stopping once
+    /// `Stop` is called) so guest audio threads waiting on the event before
+    /// issuing their first `RequestUpdate` never deadlock.
+    #[test]
+    fn start_and_tick_hook_signal_system_event_until_stopped() {
+        let memory: Arc<dyn AudioMemoryManager> =
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x1000])));
+        let audren = AudioRendererManager::new(dummy_driver(), memory);
+        let tick = audren.tick_hook();
+        let mut server = ServerManager::new();
+        server.register_service("audren:u", Box::new(audren));
+        server.register_tick_hook(tick);
+
+        let get = req(1, &service_name("audren:u").to_le_bytes());
+        let mgr = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+        let renderer =
+            HipcMessage::parse(&server.process(mgr, &req(0, &config().to_bytes())).unwrap())
+                .unwrap()
+                .move_handles[0];
+        let ev = HipcMessage::parse(&server.process(renderer, &req(7, &[])).unwrap())
+            .unwrap()
+            .copy_handles[0];
+
+        // Before Start: not signaled, even after ticks.
+        server.tick();
+        assert_eq!(server.event_is_signaled(ev), Some(false));
+
+        // Start signals immediately so a parked audio thread wakes right away.
+        assert_eq!(
+            out_result(&server.process(renderer, &req(5, &[])).unwrap()),
+            0
+        );
+        assert_eq!(server.event_is_signaled(ev), Some(true));
+
+        // After guest clears the event, the next host tick signals it again.
+        assert!(server.clear_event(ev));
+        assert_eq!(server.event_is_signaled(ev), Some(false));
+        server.tick();
+        assert_eq!(server.event_is_signaled(ev), Some(true));
+
+        // After Stop, ticks no longer signal the event.
+        assert_eq!(
+            out_result(&server.process(renderer, &req(6, &[])).unwrap()),
+            0
+        );
+        assert!(server.clear_event(ev));
+        server.tick();
+        assert_eq!(server.event_is_signaled(ev), Some(false));
     }
 }

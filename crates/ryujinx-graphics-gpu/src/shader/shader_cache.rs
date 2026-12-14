@@ -1366,7 +1366,7 @@ mod tests {
         fn set_render_target_color_masks(&self, _masks: &[u32]) {}
         fn set_render_targets(
             &self,
-            _colors: &[&Self::Texture],
+            _colors: &[Option<&Self::Texture>],
             _depth_stencil: Option<&Self::Texture>,
         ) {
         }
@@ -1378,7 +1378,7 @@ mod tests {
             _stage: ryujinx_graphics_gal::ShaderStage,
             _binding: i32,
             _texture: &Self::Texture,
-            _sampler: &Self::Sampler,
+            _sampler: Option<&Self::Sampler>,
         ) {
         }
         fn set_texture_array(

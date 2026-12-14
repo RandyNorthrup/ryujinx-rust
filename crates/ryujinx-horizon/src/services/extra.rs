@@ -3,7 +3,7 @@
 //! - `ldr:ro` / `ro:1` (dynamic NRO/NRR loader interface)
 //! - `ncm` & `lr` (content manager & location resolver)
 //! - `nfp:user` / `nfp:sys` / `nfc:user` (Amiibo / NFC tag interface)
-//! - `nim` / `nim:eca`, `olsc:u`, `usb:hs`, `wlan:inf`, `es`
+//! - `nim` / `nim:eca`, `ntc`, `olsc:u`, `usb:hs`, `wlan:inf`, `es`
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1649,6 +1649,91 @@ impl IpcService for NgctService {
     }
 }
 
+/// `ntc` network time client result codes (Horizon `Timesrv` module 116).
+pub mod ntc_rc {
+    use crate::services::result;
+
+    /// Network time is unavailable (`TimeResult.NetworkTimeNotAvailable`, module 116 desc 1000).
+    pub const NETWORK_TIME_NOT_AVAILABLE: u32 = result(116, 1000);
+    /// Network time availability task was canceled (`TimeResult.NetworkTimeTaskCanceled`, module 116 desc 1003).
+    pub const NETWORK_TIME_TASK_CANCELED: u32 = result(116, 1003);
+}
+
+/// `ntc` root static service (`nn::ntc::detail::service::IStaticService`).
+///
+/// Mirrors C# `Ryujinx.Horizon.Services.Nim.Ntc.Ipc.StaticService`.
+#[derive(Default)]
+pub struct NtcStaticService {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for NtcStaticService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // OpenEnsureNetworkClockAvailabilityService(u64) -> object<IEnsureNetworkClockAvailabilityService>
+            0 => {
+                self.pending
+                    .push(Box::new(EnsureNetworkClockAvailabilityService::default()));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::ntc::detail::service::IEnsureNetworkClockAvailabilityService`.
+///
+/// Mirrors C# `Ryujinx.Horizon.Services.Nim.Ntc.Ipc.EnsureNetworkClockAvailabilityService`:
+/// exposes a manual-clear completion event, completes `StartTask` immediately
+/// (matching the online host clock path), and tracks `Cancel` via
+/// `TimeResult.NetworkTimeTaskCanceled`.
+#[derive(Default)]
+pub struct EnsureNetworkClockAvailabilityService {
+    finish_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+    task_result: u32,
+}
+
+impl IpcService for EnsureNetworkClockAvailabilityService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // StartTask()
+            0 => {
+                self.finish_event.signal();
+                ServiceReply::ok(vec![])
+            }
+            // GetFinishNotificationEvent() -> handle<copy>
+            1 => {
+                self.pending_events.push(self.finish_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // GetResult()
+            2 => {
+                if self.task_result == 0 {
+                    ServiceReply::ok(vec![])
+                } else {
+                    ServiceReply::err(self.task_result)
+                }
+            }
+            // Cancel()
+            3 => {
+                self.finish_event.signal();
+                self.task_result = ntc_rc::NETWORK_TIME_TASK_CANCELED;
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1881,5 +1966,25 @@ mod tests {
         assert_eq!(call(&mut ngc, 3, &[]).result, 0);
         let mut ngct = NgctService;
         assert_eq!(call(&mut ngct, 0, &[]).output, vec![0]);
+
+        // ntc -> IEnsureNetworkClockAvailabilityService
+        let mut ntc = NtcStaticService::default();
+        assert_eq!(call(&mut ntc, 0, &0u64.to_le_bytes()).result, 0);
+        let mut ensure = ntc
+            .take_pending_objects()
+            .pop()
+            .expect("IEnsureNetworkClockAvailabilityService");
+        assert_eq!(call(ensure.as_mut(), 1, &[]).result, 0);
+        let evs = ensure.take_pending_events();
+        assert_eq!(evs.len(), 1);
+        assert!(!evs[0].is_signaled());
+        assert_eq!(call(ensure.as_mut(), 0, &[]).result, 0);
+        assert!(evs[0].is_signaled());
+        assert_eq!(call(ensure.as_mut(), 2, &[]).result, 0);
+        assert_eq!(call(ensure.as_mut(), 3, &[]).result, 0);
+        assert_eq!(
+            call(ensure.as_mut(), 2, &[]).result,
+            ntc_rc::NETWORK_TIME_TASK_CANCELED
+        );
     }
 }

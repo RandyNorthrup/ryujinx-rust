@@ -1749,7 +1749,7 @@ fn run_coordinator(
     let started = Instant::now();
     let mut last_log = started;
     loop {
-        match spawn_rx.recv_timeout(Duration::from_millis(10)) {
+        match spawn_rx.recv_timeout(Duration::from_millis(5)) {
             Ok(tid) => {
                 if let Some(start) =
                     build_worker_start(shared, shared.pid, tid, next_tls, tls_region_end)
@@ -2510,7 +2510,11 @@ fn lookup_l2_or_compile(
         return Some((found.func(), found.guest_size()));
     }
     // 2. Compile Tier-0 outside the L2 lock so other threads compile/execute freely.
-    let compiled = translate_catching_panic(&shared.translator, pc, is_thumb, read, shared)?;
+    let compiled = {
+        let _jit_guard =
+            ryujinx_common::performance_counter::PerformanceCounter::enter_jit_compile();
+        translate_catching_panic(&shared.translator, pc, is_thumb, read, shared)?
+    };
     let entry = {
         let mut l2 = shared.jit_l2.write().expect("jit_l2");
         Arc::clone(
@@ -3433,11 +3437,16 @@ fn sync_watch(svc: u32, ctx: &NativeContext, tid: ThreadId, space: &HostMappedAd
     }
 }
 
+fn svc_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some())
+}
+
 /// Env-gated (`RYUJINX_SVC_TRACE`) trace of one guest SVC: thread, number, and the
 /// first argument registers. A bring-up aid for following a stuck boot's syscalls;
 /// off (zero cost) by default.
 fn svc_trace(svc: u32, ctx: &NativeContext, tid: ThreadId) {
-    if std::env::var_os("RYUJINX_SVC_TRACE").is_none() {
+    if !svc_trace_enabled() {
         return;
     }
     eprintln!(
@@ -3456,7 +3465,7 @@ fn svc_trace(svc: u32, ctx: &NativeContext, tid: ThreadId) {
 fn trace_guest_break(reason: u64, info_addr: u64, size: u64, space: &HostMappedAddressSpace) {
     use std::fmt::Write as _;
     let terminating = reason & BREAK_NOTIFICATION_FLAG == 0;
-    if !terminating && std::env::var_os("RYUJINX_SVC_TRACE").is_none() {
+    if !terminating && !svc_trace_enabled() {
         return;
     }
     let count = size.min(64);
@@ -3499,19 +3508,18 @@ fn trace_guest_break(reason: u64, info_addr: u64, size: u64, space: &HostMappedA
 /// it first becomes non-zero. Localises which service interaction established the
 /// session whose handle a later `svcSendSyncRequest` finds unrouted.
 fn watch_singleton_handle(space: &HostMappedAddressSpace, svc: u32, tid: ThreadId) {
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU32, Ordering};
     static LAST: AtomicU32 = AtomicU32::new(0);
-    let Some(spec) = std::env::var_os("RYUJINX_WATCH_HANDLE_AT") else {
-        return;
-    };
-    let spec = spec.to_string_lossy();
-    let Some((g, o)) = spec.split_once(':') else {
-        return;
-    };
-    let (Ok(global), Ok(offset)) = (
-        u64::from_str_radix(g.trim().trim_start_matches("0x"), 16),
-        u64::from_str_radix(o.trim().trim_start_matches("0x"), 16),
-    ) else {
+    static SPEC: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    let Some((global, offset)) = *SPEC.get_or_init(|| {
+        let spec = std::env::var_os("RYUJINX_WATCH_HANDLE_AT")?;
+        let spec = spec.to_string_lossy();
+        let (g, o) = spec.split_once(':')?;
+        let global = u64::from_str_radix(g.trim().trim_start_matches("0x"), 16).ok()?;
+        let offset = u64::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok()?;
+        Some((global, offset))
+    }) else {
         return;
     };
     if !space.is_mapped(global) {

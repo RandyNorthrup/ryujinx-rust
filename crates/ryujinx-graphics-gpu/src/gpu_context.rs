@@ -365,7 +365,8 @@ impl<R: Renderer> GpuContext<R> {
             }
             let texture_cache = self.get_or_create_texture_cache(&physical_memory);
             let addr = pt.range.base_address();
-            let trace = std::env::var_os("RYUJINX_GPU_TRACE").is_some();
+            static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let trace = *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some());
             let before_count = if trace {
                 texture_cache.lock().indexed_count()
             } else {
@@ -819,7 +820,7 @@ pub(crate) mod tests {
         fn set_render_target_color_masks(&self, _component_mask: &[u32]) {}
         fn set_render_targets(
             &self,
-            _colors: &[&Self::Texture],
+            _colors: &[Option<&Self::Texture>],
             _depth_stencil: Option<&Self::Texture>,
         ) {
         }
@@ -831,7 +832,7 @@ pub(crate) mod tests {
             _stage: ShaderStage,
             _binding: i32,
             _texture: &Self::Texture,
-            _sampler: &Self::Sampler,
+            _sampler: Option<&Self::Sampler>,
         ) {
         }
         fn set_texture_array(

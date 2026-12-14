@@ -19,7 +19,8 @@ use std::collections::HashMap;
 
 use crate::enums::ShaderStage;
 use crate::ir::{
-    BasicBlock, Instruction, IoVariable, IrNode, Operand, OperandType, Operation, StorageKind,
+    BasicBlock, Instruction, IoVariable, IrNode, Operand, OperandType, Operation, PhiNode,
+    StorageKind, TextureFlags,
 };
 use crate::translation::optimizations::{
     bindless_elimination, bindless_to_array, branch_elimination, constant_folding, double_to_float,
@@ -53,25 +54,63 @@ pub fn run_pass(ctx: &mut TransformContext<'_>) {
 
     let host_supports_float64 = ctx.gpu_accessor.query_host_supports_shader_float64();
 
+    // Build global phi/def maps ONCE if any block contains a bindless texture
+    // operation (avoiding O(blocks * ops) rebuilds on large ubershaders).
+    let has_any_bindless = ctx.blocks.iter().any(|b| {
+        b.operations.iter().any(|n| {
+            n.as_texture_op()
+                .is_some_and(|t| t.flags.contains(TextureFlags::BINDLESS))
+        })
+    });
+    let (phi_nodes, mut def_map) = if has_any_bindless {
+        let phis: Vec<PhiNode> = ctx
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter_map(|n| match n {
+                IrNode::Phi(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        let defs = bindless_elimination::build_def_map(ctx.blocks);
+        (phis, defs)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
+
     // Those passes are looking for specific patterns and only need to run once.
     for blk_index in 0..ctx.blocks.len() {
-        if ctx.target_api == TargetApi::OpenGl {
-            bindless_to_array::run_pass_ogl(ctx.blocks, blk_index, ctx.resource_manager);
-        } else {
-            bindless_to_array::run_pass(
+        if has_any_bindless {
+            let changed = if ctx.target_api == TargetApi::OpenGl {
+                bindless_to_array::run_pass_ogl_with_maps(
+                    ctx.blocks,
+                    blk_index,
+                    &def_map,
+                    ctx.resource_manager,
+                )
+            } else {
+                bindless_to_array::run_pass_with_maps(
+                    ctx.blocks,
+                    blk_index,
+                    &phi_nodes,
+                    &def_map,
+                    ctx.resource_manager,
+                    ctx.gpu_accessor,
+                )
+            };
+            if changed {
+                bindless_elimination::update_def_map_block(&mut def_map, ctx.blocks, blk_index);
+            }
+
+            bindless_elimination::run_pass_with_maps(
                 ctx.blocks,
                 blk_index,
+                &phi_nodes,
+                &mut def_map,
                 ctx.resource_manager,
                 ctx.gpu_accessor,
             );
         }
-
-        bindless_elimination::run_pass(
-            ctx.blocks,
-            blk_index,
-            ctx.resource_manager,
-            ctx.gpu_accessor,
-        );
 
         // FragmentCoord only exists on fragment shaders.
         if ctx.stage == ShaderStage::Fragment {
@@ -133,14 +172,10 @@ fn run_optimization_passes(blocks: &mut [BasicBlock], resource_manager: &Resourc
 
         for blk_index in 0..blocks.len() {
             let block = &mut blocks[blk_index];
-            let mut i = 0;
-            while i < block.operations.len() {
-                let node = &block.operations[i];
-
+            block.operations.retain(|node| {
                 if is_unused(node, &uses) {
-                    block.operations.remove(i);
                     modified = true;
-                    continue;
+                    return false;
                 }
 
                 match node {
@@ -152,9 +187,8 @@ fn run_optimization_passes(blocks: &mut [BasicBlock], resource_manager: &Resourc
                             if let Some(dest) = phi.dest {
                                 subst.insert(dest.value, first);
                             }
-                            block.operations.remove(i);
                             modified = true;
-                            continue;
+                            return false;
                         }
                     }
                     _ => {
@@ -168,9 +202,8 @@ fn run_optimization_passes(blocks: &mut [BasicBlock], resource_manager: &Resourc
                                     // Propagate copy source operand to all
                                     // uses of the destination operand.
                                     subst.insert(dest.value, *op.source(0));
-                                    block.operations.remove(i);
                                     modified = true;
-                                    continue;
+                                    return false;
                                 }
                             } else if op.inst.opcode() == Instruction::PACK_HALF_2X16.opcode() {
                                 if let Some(dest) = dest_local {
@@ -203,8 +236,8 @@ fn run_optimization_passes(blocks: &mut [BasicBlock], resource_manager: &Resourc
                     }
                 }
 
-                i += 1;
-            }
+                true
+            });
 
             if branch_elimination::run_pass(blocks, blk_index) {
                 blocks[blk_index].operations.pop();
@@ -410,6 +443,16 @@ fn apply_substitutions(blocks: &mut [BasicBlock], subst: &HashMap<i32, Operand>)
 /// C# `EliminateMultiplyByFragmentCoordW`: rewrites the perspective-correction
 /// pattern `v = (x * gl_FragCoord.w) * (1.0 / gl_FragCoord.w)` into `v = x`.
 fn eliminate_multiply_by_fragment_coord_w(block: &mut BasicBlock) {
+    let fp_multiply = Instruction::FP32 | Instruction::MULTIPLY;
+    let fp_divide = Instruction::FP32 | Instruction::DIVIDE;
+    if !block
+        .operations
+        .iter()
+        .any(|n| n.as_operation().is_some_and(|op| op.inst == fp_multiply))
+    {
+        return;
+    }
+
     // The def snapshot serves as the C# `AsgOp` back-reference. A rewrite
     // turns the outer multiply into a copy, which cannot invalidate other
     // matches (the pattern never chains through another match's output
@@ -431,9 +474,6 @@ fn eliminate_multiply_by_fragment_coord_w(block: &mut BasicBlock) {
         }
         defs.get(&operand.value).cloned()
     };
-
-    let fp_multiply = Instruction::FP32 | Instruction::MULTIPLY;
-    let fp_divide = Instruction::FP32 | Instruction::DIVIDE;
 
     for node in &mut block.operations {
         let Some(op) = node.as_operation_mut() else {

@@ -489,8 +489,9 @@ where
         argument: i32,
         fifo_class: &mut GPFifoClass,
     ) {
-        // Env-gated bring-up trace of every engine method (off = zero cost).
-        if std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some() {
+        // Env-gated bring-up trace of every engine method (cached once).
+        static METHOD_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *METHOD_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some()) {
             eprintln!("[gpu-method] sub={subchannel} offset={byte_offset:#x} arg={argument:#x}");
         }
         // C# `GPFifoProcessor.Send` subchannel switch (hardcoded NVN binding;
@@ -620,9 +621,10 @@ where
     }
 
     fn execute_macro(&self, subchannel: i32, macro_index: usize, fifo_class: &mut GPFifoClass) {
-        // Env-gated bring-up trace (off = zero cost): a macro that never
+        // Env-gated bring-up trace (cached once): a macro that never
         // returns shows as this line with no following `[gpu-method]` output.
-        if std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some() {
+        static METHOD_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *METHOD_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some()) {
             let snapshot = fifo_class.macro_snapshot(macro_index, 8);
             eprintln!("[gpu-macro] sub={subchannel} index={macro_index:#x} snapshot={snapshot:x?}");
         }

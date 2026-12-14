@@ -174,9 +174,12 @@ impl ShaderHeader {
 
         let shader_local_memory_crs_size = extract(cw3, 0, 24);
 
+        // Maxwell SPH CommonWord3 bits 24..28 match `OutputTopology` discriminants
+        // directly (PointList = 1, LineStrip = 6, TriangleStrip = 7); mirrors C#
+        // `ShaderHeader.cs`: `(OutputTopology)commonWord3.Extract(24, 4)`.
         let output_topology = match extract(cw3, 24, 4) {
-            1 => OutputTopology::LineStrip,
-            2 | 3 => OutputTopology::TriangleStrip,
+            6 => OutputTopology::LineStrip,
+            7 => OutputTopology::TriangleStrip,
             _ => OutputTopology::PointList,
         };
 
@@ -245,4 +248,65 @@ const fn extract(value: i32, lsb: u32, length: u32) -> u32 {
 /// Extracts a single bit as a boolean.
 const fn extract_bit(value: i32, bit: u32) -> bool {
     extract(value, bit, 1) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShaderHeader;
+    use crate::descriptors::SetBindingPair;
+    use crate::enums::{OutputTopology, ShaderStage};
+    use crate::gpu_accessor::GpuAccessor;
+
+    struct HeaderAccessor {
+        qwords: [u64; 10],
+    }
+
+    impl GpuAccessor for HeaderAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &self.qwords
+        }
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(0, 0)
+        }
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(0, 0)
+        }
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            0
+        }
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            0
+        }
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            0
+        }
+    }
+
+    #[test]
+    fn decodes_maxwell_sph_output_topology_discriminants() {
+        let decode_topo = |topo_bits: u32| {
+            let mut qwords = [0u64; 10];
+            // Geometry stage = 4 at cw0 bits 10..14 (lo 32 bits of qword 0).
+            qwords[0] = 4u64 << 10;
+            // OutputTopology at cw3 bits 24..28 (hi 32 bits of qword 1).
+            qwords[1] = u64::from(topo_bits << 24) << 32;
+            let hdr = ShaderHeader::new(&HeaderAccessor { qwords }, 0);
+            assert_eq!(hdr.stage, ShaderStage::Geometry);
+            hdr.output_topology
+        };
+
+        assert_eq!(decode_topo(1), OutputTopology::PointList);
+        assert_eq!(decode_topo(6), OutputTopology::LineStrip);
+        assert_eq!(decode_topo(7), OutputTopology::TriangleStrip);
+        // Unknown / unset values default to PointList.
+        assert_eq!(decode_topo(0), OutputTopology::PointList);
+        assert_eq!(decode_topo(2), OutputTopology::PointList);
+        assert_eq!(decode_topo(3), OutputTopology::PointList);
+    }
 }

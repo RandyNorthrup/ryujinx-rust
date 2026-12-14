@@ -404,6 +404,15 @@ impl BufferQueue {
         self.slots.get(index).map(|s| s.state)
     }
 
+    /// Whether at least one slot can currently be dequeued without blocking.
+    #[must_use]
+    pub fn has_free_slot(&self) -> bool {
+        let gated = self.slots.iter().any(|s| s.preallocated);
+        self.slots
+            .iter()
+            .any(|s| s.state == BufferState::Free && (!gated || s.preallocated))
+    }
+
     /// Producer: take ownership of a free slot to render into. Returns the slot
     /// index. Mirrors `DequeueBuffer`.
     ///
@@ -438,6 +447,9 @@ impl BufferQueue {
     ) -> Result<(), BufferQueueError> {
         if index >= self.slots.len() {
             return Err(BufferQueueError::BadSlot);
+        }
+        if self.slots[index].state == BufferState::Queued {
+            self.queued.retain(|&s| s != index);
         }
         self.slots[index].state = BufferState::Free;
         self.slots[index].frame_number = 0;
