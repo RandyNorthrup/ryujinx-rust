@@ -15,7 +15,7 @@ use ryujinx_graphics_gal::{
 };
 
 use crate::VulkanError;
-use crate::device::VulkanDevice;
+use crate::device::{SamplerCacheKey, VulkanDevice};
 use crate::pipeline::compare_op_to_vk;
 
 /// Map a GAL [`MagFilter`] to its Vulkan filter (mirrors the C# `Convert`).
@@ -94,10 +94,11 @@ fn constrained_border_color(c: ColorF) -> (vk::BorderColor, bool) {
     (fallback, true)
 }
 
-/// A GAL sampler backed by a `vk::Sampler`.
+/// A GAL sampler backed by a deduplicated `vk::Sampler`.
 pub struct VulkanSampler {
     device: Arc<VulkanDevice>,
     sampler: vk::Sampler,
+    cache_key: SamplerCacheKey,
 }
 
 impl VulkanSampler {
@@ -140,30 +141,63 @@ impl VulkanSampler {
                     info.border_color.alpha,
                 ],
             });
+        let mag_vk = mag_filter_to_vk(info.mag_filter);
+        let addr_u = address_mode_to_vk(info.address_u, mirror_clamp);
+        let addr_v = address_mode_to_vk(info.address_v, mirror_clamp);
+        let addr_w = address_mode_to_vk(info.address_p, mirror_clamp);
+        let compare_enable = matches!(info.compare_mode, CompareMode::CompareRToTexture);
+        let compare_op = compare_op_to_vk(info.compare_op);
+        let border_color = if use_custom_border {
+            vk::BorderColor::FLOAT_CUSTOM_EXT
+        } else {
+            constrained_border
+        };
+        let cache_key = SamplerCacheKey {
+            mag_filter: mag_vk.as_raw(),
+            min_filter: min.as_raw(),
+            mipmap_mode: mipmap.as_raw(),
+            address_u: addr_u.as_raw(),
+            address_v: addr_v.as_raw(),
+            address_w: addr_w.as_raw(),
+            mip_lod_bias_bits: lod_bias.to_bits(),
+            anisotropy_enable: anisotropy,
+            max_anisotropy_bits: max_aniso.to_bits(),
+            compare_enable,
+            compare_op: compare_op.as_raw(),
+            min_lod_bits: min_lod.to_bits(),
+            max_lod_bits: max_lod.to_bits(),
+            border_color: border_color.as_raw(),
+            custom_border_bits: use_custom_border.then_some([
+                info.border_color.red.to_bits(),
+                info.border_color.green.to_bits(),
+                info.border_color.blue.to_bits(),
+                info.border_color.alpha.to_bits(),
+            ]),
+        };
         let mut create_info = vk::SamplerCreateInfo::default()
-            .mag_filter(mag_filter_to_vk(info.mag_filter))
+            .mag_filter(mag_vk)
             .min_filter(min)
             .mipmap_mode(mipmap)
-            .address_mode_u(address_mode_to_vk(info.address_u, mirror_clamp))
-            .address_mode_v(address_mode_to_vk(info.address_v, mirror_clamp))
-            .address_mode_w(address_mode_to_vk(info.address_p, mirror_clamp))
+            .address_mode_u(addr_u)
+            .address_mode_v(addr_v)
+            .address_mode_w(addr_w)
             .mip_lod_bias(lod_bias)
             .anisotropy_enable(anisotropy)
             .max_anisotropy(max_aniso)
-            .compare_enable(matches!(info.compare_mode, CompareMode::CompareRToTexture))
-            .compare_op(compare_op_to_vk(info.compare_op))
+            .compare_enable(compare_enable)
+            .compare_op(compare_op)
             .min_lod(min_lod)
             .max_lod(max_lod)
-            .border_color(if use_custom_border {
-                vk::BorderColor::FLOAT_CUSTOM_EXT
-            } else {
-                constrained_border
-            });
+            .border_color(border_color);
         if use_custom_border {
             create_info = create_info.push_next(&mut custom_border);
         }
-        let sampler = device.create_sampler_from(&create_info)?;
-        Ok(Self { device, sampler })
+        let sampler = device.acquire_cached_sampler(cache_key, &create_info)?;
+        Ok(Self {
+            device,
+            sampler,
+            cache_key,
+        })
     }
 
     /// The underlying Vulkan sampler handle.
@@ -177,8 +211,7 @@ impl ryujinx_graphics_gal::Sampler for VulkanSampler {}
 
 impl Drop for VulkanSampler {
     fn drop(&mut self) {
-        self.device
-            .defer_drop(crate::cb_pool::DeferredResource::Sampler(self.sampler), 0);
+        self.device.release_cached_sampler(self.cache_key);
     }
 }
 
@@ -248,5 +281,22 @@ mod tests {
         };
         let sampler = VulkanSampler::new(Arc::new(device), &info).expect("custom border sampler");
         assert_ne!(sampler.handle(), ash::vk::Sampler::null());
+    }
+
+    #[test]
+    fn identical_samplers_share_cached_vk_handle() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let info = SamplerCreateInfo::create(MinFilter::Linear, MagFilter::Linear);
+        let s1 = VulkanSampler::new(Arc::clone(&device), &info).expect("s1");
+        let s2 = VulkanSampler::new(Arc::clone(&device), &info).expect("s2");
+        assert_eq!(
+            s1.handle(),
+            s2.handle(),
+            "identical sampler state must deduplicate onto one VkSampler handle"
+        );
     }
 }

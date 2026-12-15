@@ -119,6 +119,44 @@ pub struct PipelineLayoutCache {
     pipeline_layouts: HashMap<PipelineLayoutKey, Arc<PipelineLayoutEntry>>,
 }
 
+/// Returns `true` if `bindings` exceed conservative non-`UPDATE_AFTER_BIND`
+/// per-stage descriptor limits, so the layout must use an `UPDATE_AFTER_BIND`
+/// descriptor pool. Small arrays stay in regular pools to preserve the finite
+/// device-global `maxUpdateAfterBindDescriptorsInAllPools` heap (1M on Intel).
+fn bindings_exceed_non_uab_limits(bindings: &[BindingSpec]) -> bool {
+    let mut samplers = 0u32;
+    let mut sampled_images = 0u32;
+    let mut storage_images = 0u32;
+    let mut ubos = 0u32;
+    let mut ssbos = 0u32;
+    for b in bindings {
+        let c = b.count.max(1);
+        match b.descriptor_type() {
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
+                samplers = samplers.saturating_add(c);
+                sampled_images = sampled_images.saturating_add(c);
+            }
+            vk::DescriptorType::SAMPLER => {
+                samplers = samplers.saturating_add(c);
+            }
+            vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
+                sampled_images = sampled_images.saturating_add(c);
+            }
+            vk::DescriptorType::STORAGE_IMAGE | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                storage_images = storage_images.saturating_add(c);
+            }
+            vk::DescriptorType::UNIFORM_BUFFER => {
+                ubos = ubos.saturating_add(c);
+            }
+            vk::DescriptorType::STORAGE_BUFFER => {
+                ssbos = ssbos.saturating_add(c);
+            }
+            _ => {}
+        }
+    }
+    samplers > 16 || sampled_images > 16 || storage_images > 8 || ubos > 12 || ssbos > 8
+}
+
 impl PipelineLayoutCache {
     /// Get or create a [`PipelineLayoutEntry`] for `key`.
     ///
@@ -140,7 +178,9 @@ impl PipelineLayoutCache {
         let mut set_update_after_bind = Vec::with_capacity(key.sets.len());
         for bindings in &key.sets {
             let has_array = bindings.iter().any(|b| b.count > 1);
-            let use_uab = update_after_bind_supported && has_array;
+            let use_uab = update_after_bind_supported
+                && has_array
+                && bindings_exceed_non_uab_limits(bindings);
             set_update_after_bind.push(use_uab);
             let dsl = if let Some(&existing) = self.set_layouts.get(bindings) {
                 existing
@@ -155,12 +195,27 @@ impl PipelineLayoutCache {
                             .stage_flags(b.stage_flags())
                     })
                     .collect();
-                let binding_flags: Vec<vk::DescriptorBindingFlags> = if use_uab {
+                let need_binding_flags = use_uab || (has_array && partially_bound_supported);
+                let binding_flags: Vec<vk::DescriptorBindingFlags> = if need_binding_flags {
                     bindings
                         .iter()
                         .map(|b| {
                             if b.count > 1 {
-                                let mut f = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+                                let mut f = if use_uab {
+                                    match b.descriptor_type() {
+                                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                                        | vk::DescriptorType::SAMPLED_IMAGE
+                                        | vk::DescriptorType::SAMPLER
+                                        | vk::DescriptorType::STORAGE_IMAGE
+                                        | vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                                        | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                                            vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                                        }
+                                        _ => vk::DescriptorBindingFlags::empty(),
+                                    }
+                                } else {
+                                    vk::DescriptorBindingFlags::empty()
+                                };
                                 if partially_bound_supported {
                                     f |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
                                 }
@@ -178,9 +233,11 @@ impl PipelineLayoutCache {
                 let mut dsl_info =
                     vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
                 if use_uab {
-                    dsl_info = dsl_info
-                        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-                        .push_next(&mut flags_info);
+                    dsl_info =
+                        dsl_info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
+                }
+                if need_binding_flags {
+                    dsl_info = dsl_info.push_next(&mut flags_info);
                 }
                 // SAFETY: valid create info; destroyed in `PipelineLayoutCache::destroy`.
                 let created = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }?;
@@ -644,10 +701,17 @@ impl PipelineCacheStore {
             return Ok(pipe);
         }
 
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let mut subgroup_size_info = device.compute_required_subgroup_size().map(|sz| {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(sz)
+        });
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main");
+        if let Some(ref mut sg_info) = subgroup_size_info {
+            stage = stage.push_next(sg_info);
+        }
         let info = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(key.pipeline_layout)];

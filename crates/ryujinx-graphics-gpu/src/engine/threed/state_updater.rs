@@ -1534,7 +1534,12 @@ where
 
             draw_state.is_any_vb_instanced |= divisor != 0;
 
-            let vb_size = end_address.pack().wrapping_sub(address).wrapping_add(1);
+            let end_va = end_address.pack();
+            let vb_size = if end_va >= address {
+                end_va - address + 1
+            } else {
+                0
+            };
             let size = compute_vertex_buffer_size(
                 deps.memory_manager,
                 address,
@@ -2650,14 +2655,22 @@ fn compute_vertex_buffer_size(
         size
     } else {
         // For non-indexed draws, we can guess the size from the vertex count
-        // and stride. (The count arithmetic wraps in 32 bits and then
-        // sign-extends, matching the C# unchecked int math + ulong cast.)
+        // and stride. Guard against negative/overflowing counts and huge
+        // unbounded `vb_size` values (e.g. `end_address = 0xFFFF_FFFF_FFFF`).
         let count = (first_instance as i32)
             .wrapping_add(draw_state.draw_first_vertex)
             .wrapping_add(draw_state.draw_vertex_count)
             .wrapping_mul(stride);
 
-        vb_size.min(i64::from(count) as u64)
+        let mut size = if count <= 0 {
+            vb_size
+        } else {
+            vb_size.min(count as u64)
+        };
+        if size > VERTEX_BUFFER_SIZE_TO_MAPPED_SIZE_THRESHOLD {
+            size = memory_manager.get_mapped_size(address, size);
+        }
+        size
     }
 }
 

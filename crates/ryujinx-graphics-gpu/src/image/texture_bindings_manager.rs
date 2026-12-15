@@ -91,8 +91,15 @@ pub struct BindingsCommit {
 }
 
 /// Key identifying a cached bindless texture or image array slot.
+///
+/// For direct-from-pool arrays (`is_direct == true`), `stage_index`, `set`,
+/// `binding`, `handle`, and `cbuf_slot` are normalized to `0` so all shaders
+/// sampling the same direct pool with the same `(target, array_length,
+/// is_sampler_only)` share a single backend array and Vulkan descriptor set
+/// (mirroring C# `TextureBindingsArrayCache.CacheEntryFromPoolKey`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ArrayCacheKey {
+    is_direct: bool,
     stage_index: usize,
     set: i32,
     binding: i32,
@@ -111,10 +118,12 @@ struct CachedArrayEntry<R: Renderer + 'static, A> {
     sampler_pool_seq: i32,
     elem_count: i32,
     handles: Vec<i32>,
-    /// Populated textures and their `invalidated_sequence` at population time,
-    /// mirroring C# `TextureBindingsArrayCache.CacheEntry.Textures` so cache-hit
-    /// draws detect texture invalidations and run `synchronize_memory()`.
-    textures: Vec<(Arc<Texture<R>>, i32)>,
+    /// Populated `(slot_idx, texture, invalidated_sequence)` entries,
+    /// mirroring C# `TextureBindingsArrayCache.CacheEntry.Textures` so
+    /// cache-hit draws detect texture invalidations, run `synchronize_memory()`,
+    /// and refresh `Target::TextureBuffer` backing storage without rescanning
+    /// the entire bindless pool.
+    textures: Vec<(i32, Arc<Texture<R>>, i32)>,
     array: A,
 }
 
@@ -531,13 +540,47 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         let mut extra_set_caps = self.extra_set_caps;
         let mut cached_tex_arrays = std::mem::take(&mut self.cached_texture_arrays);
         let mut cached_img_arrays = std::mem::take(&mut self.cached_image_arrays);
-        if cached_tex_arrays.len() > 64 {
+        if cached_tex_arrays.len() > 512 {
             cached_tex_arrays.clear();
         }
-        if cached_img_arrays.len() > 64 {
+        if cached_img_arrays.len() > 512 {
             cached_img_arrays.clear();
         }
         let words_per_handle = (TEXTURE_HANDLE_SIZE_IN_BYTES / 4) as i32;
+        // Two-phase `Target::TextureBuffer` binding (mirrors Ryubing C#
+        // `BufferManager.CommitBufferTextureBindings`): Phase 1 calls
+        // `bc.create_buffer_from_range` for every buffer texture across all
+        // stages/arrays so all `BufferCache` merges settle first; Phase 2 then
+        // resolves every `BufferRange`, updates `host.set_storage`, and binds
+        // live `VkBufferView`s so no binding ever holds a deleted pre-merge handle.
+        let mut pending_single_buf_tex: Vec<(
+            ShaderStage,
+            i32,
+            Target,
+            bool,
+            bool,
+            ryujinx_memory::range::MultiRange,
+            Arc<Texture<R>>,
+        )> = Vec::new();
+        let mut pending_tex_array_bufs: Vec<(
+            ArrayCacheKey,
+            ShaderStage,
+            Target,
+            i32,
+            ryujinx_memory::range::MultiRange,
+            Arc<Texture<R>>,
+        )> = Vec::new();
+        let mut pending_tex_array_commits: Vec<(ArrayCacheKey, ShaderStage, i32, i32)> = Vec::new();
+        let mut pending_img_array_bufs: Vec<(
+            ArrayCacheKey,
+            ShaderStage,
+            Target,
+            bool,
+            i32,
+            ryujinx_memory::range::MultiRange,
+            Arc<Texture<R>>,
+        )> = Vec::new();
+        let mut pending_img_array_commits: Vec<(ArrayCacheKey, ShaderStage, i32, i32)> = Vec::new();
 
         for stage_index in 0..STAGE_COUNT {
             let stage = stage_from_index(stage_index);
@@ -560,11 +603,12 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         let is_direct = handle_type == TextureHandleType::Direct;
                         let is_buffer = info.target == Target::TextureBuffer;
                         let cache_key = ArrayCacheKey {
-                            stage_index,
-                            set: info.set,
-                            binding: info.binding,
-                            handle: info.handle,
-                            cbuf_slot: info.cbuf_slot,
+                            is_direct,
+                            stage_index: if is_direct { 0 } else { stage_index },
+                            set: if is_direct { 0 } else { info.set },
+                            binding: if is_direct { 0 } else { info.binding },
+                            handle: if is_direct { 0 } else { info.handle },
+                            cbuf_slot: if is_direct { 0 } else { info.cbuf_slot },
                             target: info.target,
                             array_length: info.array_length,
                             is_sampler_only: info.is_sampler_only,
@@ -608,17 +652,26 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             }
                         });
 
-                        let pools_changed = entry.texture_pool_address != texture_pool_address
-                            || entry.sampler_pool_address != sampler_pool_address
-                            || entry.texture_pool_seq != self.texture_pool_sequence
-                            || entry.sampler_pool_seq != self.sampler_pool_sequence
-                            || entry.elem_count != elem_count
-                            || is_buffer;
+                        let pools_changed = if is_direct && info.is_sampler_only {
+                            entry.sampler_pool_address != sampler_pool_address
+                                || entry.sampler_pool_seq != self.sampler_pool_sequence
+                                || entry.elem_count != elem_count
+                        } else if is_direct {
+                            entry.texture_pool_address != texture_pool_address
+                                || entry.texture_pool_seq != self.texture_pool_sequence
+                                || entry.elem_count != elem_count
+                        } else {
+                            entry.texture_pool_address != texture_pool_address
+                                || entry.sampler_pool_address != sampler_pool_address
+                                || entry.texture_pool_seq != self.texture_pool_sequence
+                                || entry.sampler_pool_seq != self.sampler_pool_sequence
+                                || entry.elem_count != elem_count
+                        };
                         let handles_changed = !is_direct && entry.handles != new_handles;
                         let textures_valid = entry
                             .textures
                             .iter()
-                            .all(|(tex, seq)| tex.invalidated_sequence() == *seq);
+                            .all(|(_, tex, seq)| tex.invalidated_sequence() == *seq);
 
                         if pools_changed || handles_changed || !textures_valid {
                             entry.textures.clear();
@@ -632,69 +685,93 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         }
                                     }
                                 }
+                            } else if is_direct {
+                                if let Some(pool) = texture_pool.as_deref_mut() {
+                                    let populated = pool.scan_populated_direct(
+                                        elem_count,
+                                        memory_manager,
+                                        texture_cache,
+                                    );
+                                    for (slot_idx, texture) in populated {
+                                        texture.synchronize_memory();
+                                        entry.textures.push((
+                                            slot_idx,
+                                            Arc::clone(&texture),
+                                            texture.invalidated_sequence(),
+                                        ));
+                                        if texture.info().target == Target::TextureBuffer {
+                                            let range = texture.range();
+                                            if let Some(bc) = buffer_cache.as_deref_mut() {
+                                                let buf_stage = BufferStage::from_u8(stage as u8);
+                                                bc.create_buffer_from_range(&range, buf_stage);
+                                            }
+                                            pending_tex_array_bufs.push((
+                                                cache_key,
+                                                stage,
+                                                info.target,
+                                                slot_idx,
+                                                range,
+                                                Arc::clone(&texture),
+                                            ));
+                                        } else {
+                                            texture.with_target_host_texture(info.target, |host| {
+                                                if let Some(host) = host {
+                                                    entry.array.set_textures(slot_idx, &[host]);
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
                             } else if let Some(pool) = texture_pool.as_deref_mut() {
                                 for slot_idx in 0..elem_count {
-                                    let (texture_id, sampler_id) = if is_direct {
-                                        (slot_idx, slot_idx)
-                                    } else {
-                                        let packed = new_handles[slot_idx as usize];
-                                        let tid = unpack_texture_id(packed);
-                                        let sid =
-                                            if self.sampler_index == SamplerIndex::ViaHeaderIndex {
-                                                tid
-                                            } else {
-                                                unpack_sampler_id(packed)
-                                            };
-                                        (tid, sid)
-                                    };
-                                    let slot_unchanged = !is_direct
-                                        && !pools_changed
+                                    let packed = new_handles[slot_idx as usize];
+                                    let texture_id = unpack_texture_id(packed);
+                                    let sampler_id =
+                                        if self.sampler_index == SamplerIndex::ViaHeaderIndex {
+                                            texture_id
+                                        } else {
+                                            unpack_sampler_id(packed)
+                                        };
+                                    let slot_unchanged = !pools_changed
                                         && textures_valid
                                         && entry.handles.get(slot_idx as usize).copied()
-                                            == Some(new_handles[slot_idx as usize]);
+                                            == Some(packed);
 
                                     if let Some(texture) =
                                         pool.get(texture_id, memory_manager, texture_cache)
                                     {
                                         if synced_textures.insert(texture_id) {
                                             texture.synchronize_memory();
-                                            entry.textures.push((
-                                                Arc::clone(&texture),
-                                                texture.invalidated_sequence(),
-                                            ));
                                         }
-                                        if !slot_unchanged {
-                                            let tex_buf_range = (texture.info().target
-                                                == Target::TextureBuffer)
-                                                .then(|| texture.range());
+                                        entry.textures.push((
+                                            slot_idx,
+                                            Arc::clone(&texture),
+                                            texture.invalidated_sequence(),
+                                        ));
+                                        if texture.info().target == Target::TextureBuffer {
+                                            let range = texture.range();
+                                            if let Some(bc) = buffer_cache.as_deref_mut() {
+                                                let buf_stage = BufferStage::from_u8(stage as u8);
+                                                bc.create_buffer_from_range(&range, buf_stage);
+                                            }
+                                            pending_tex_array_bufs.push((
+                                                cache_key,
+                                                stage,
+                                                info.target,
+                                                slot_idx,
+                                                range,
+                                                Arc::clone(&texture),
+                                            ));
+                                        } else if !slot_unchanged {
                                             texture.with_target_host_texture(info.target, |host| {
                                                 if let Some(host) = host {
-                                                    if let Some(range) = tex_buf_range.as_ref() {
-                                                        if let Some(bc) =
-                                                            buffer_cache.as_deref_mut()
-                                                        {
-                                                            let buf_stage =
-                                                                BufferStage::from_u8(stage as u8);
-                                                            bc.create_buffer_from_range(
-                                                                range, buf_stage,
-                                                            );
-                                                            bc.synchronize_buffer_range_from_multi(
-                                                                range,
-                                                            );
-                                                            let br = bc
-                                                                .get_buffer_range_from_multi(
-                                                                    range, buf_stage, false,
-                                                                );
-                                                            host.set_storage(br);
-                                                        }
-                                                    }
                                                     entry.array.set_textures(slot_idx, &[host]);
                                                 }
                                             });
                                         }
                                     }
 
-                                    if !is_direct && !is_buffer && !slot_unchanged {
+                                    if !is_buffer && !slot_unchanged {
                                         if let Some(sampler) = sampler_pool
                                             .as_deref_mut()
                                             .and_then(|sp| sp.get(sampler_id))
@@ -713,20 +790,27 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             entry.elem_count = elem_count;
                             entry.handles = new_handles;
                         } else {
-                            for (tex, _) in &entry.textures {
+                            for (slot_idx, tex, _) in &entry.textures {
                                 tex.synchronize_memory();
+                                if tex.info().target == Target::TextureBuffer {
+                                    let range = tex.range();
+                                    if let Some(bc) = buffer_cache.as_deref_mut() {
+                                        let buf_stage = BufferStage::from_u8(stage as u8);
+                                        bc.create_buffer_from_range(&range, buf_stage);
+                                    }
+                                    pending_tex_array_bufs.push((
+                                        cache_key,
+                                        stage,
+                                        info.target,
+                                        *slot_idx,
+                                        range,
+                                        Arc::clone(tex),
+                                    ));
+                                }
                             }
                         }
 
-                        let (extra_base, max_extra) = *extra_set_caps.get_or_insert_with(|| {
-                            let caps = renderer.get_capabilities();
-                            (caps.extra_set_base_index, caps.maximum_extra_sets)
-                        });
-                        if max_extra != 0 && info.set >= extra_base {
-                            pipeline.set_texture_array_separate(stage, info.set, &entry.array);
-                        } else {
-                            pipeline.set_texture_array(stage, info.binding, &entry.array);
-                        }
+                        pending_tex_array_commits.push((cache_key, stage, info.set, info.binding));
                         bound += 1;
                         continue;
                     }
@@ -765,6 +849,24 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         }
                     }
 
+                    if texture.info().target == Target::TextureBuffer {
+                        let range = texture.range();
+                        if let Some(bc) = buffer_cache.as_deref_mut() {
+                            let buf_stage = BufferStage::from_u8(stage as u8);
+                            bc.create_buffer_from_range(&range, buf_stage);
+                        }
+                        pending_single_buf_tex.push((
+                            stage,
+                            info.binding,
+                            info.target,
+                            false,
+                            false,
+                            range,
+                            Arc::clone(&texture),
+                        ));
+                        continue;
+                    }
+
                     // Sampler is optional (matches C# `TextureBindingsManager`:
                     // `texelFetch`/`TLD` and buffer textures may have no valid
                     // sampler entry; the backend binds a default/dummy sampler).
@@ -773,20 +875,8 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         .and_then(|sp| sp.get(sampler_id))
                         .map(|s| s.get_host_sampler(false));
 
-                    let tex_buf_range =
-                        (texture.info().target == Target::TextureBuffer).then(|| texture.range());
                     let did_bind = texture.with_target_host_texture(info.target, |host| {
                         if let Some(host) = host {
-                            if let Some(range) = tex_buf_range.as_ref() {
-                                if let Some(bc) = buffer_cache.as_deref_mut() {
-                                    let buf_stage = BufferStage::from_u8(stage as u8);
-                                    bc.create_buffer_from_range(range, buf_stage);
-                                    bc.synchronize_buffer_range_from_multi(range);
-                                    let br =
-                                        bc.get_buffer_range_from_multi(range, buf_stage, false);
-                                    host.set_storage(br);
-                                }
-                            }
                             pipeline.set_texture_and_sampler(
                                 stage,
                                 info.binding,
@@ -820,11 +910,12 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         let is_direct = handle_type == TextureHandleType::Direct;
                         let is_buffer = info.target == Target::TextureBuffer;
                         let cache_key = ArrayCacheKey {
-                            stage_index,
-                            set: info.set,
-                            binding: info.binding,
-                            handle: info.handle,
-                            cbuf_slot: info.cbuf_slot,
+                            is_direct,
+                            stage_index: if is_direct { 0 } else { stage_index },
+                            set: if is_direct { 0 } else { info.set },
+                            binding: if is_direct { 0 } else { info.binding },
+                            handle: if is_direct { 0 } else { info.handle },
+                            cbuf_slot: if is_direct { 0 } else { info.cbuf_slot },
                             target: info.target,
                             array_length: info.array_length,
                             is_sampler_only: false,
@@ -864,67 +955,100 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         });
                         let pools_changed = entry.texture_pool_address != texture_pool_address
                             || entry.texture_pool_seq != self.texture_pool_sequence
-                            || entry.elem_count != elem_count
-                            || is_buffer;
+                            || entry.elem_count != elem_count;
                         let handles_changed = !is_direct && entry.handles != new_handles;
                         let textures_valid = entry
                             .textures
                             .iter()
-                            .all(|(tex, seq)| tex.invalidated_sequence() == *seq);
+                            .all(|(_, tex, seq)| tex.invalidated_sequence() == *seq);
                         let is_store = info.flags.contains(TextureUsageFlags::IMAGE_STORE);
 
                         if pools_changed || handles_changed || !textures_valid {
                             entry.textures.clear();
                             let mut synced_textures: HashSet<i32> = HashSet::new();
-                            for slot_idx in 0..elem_count {
-                                let texture_id = if is_direct {
-                                    slot_idx
-                                } else {
-                                    unpack_texture_id(new_handles[slot_idx as usize])
-                                };
-                                let slot_unchanged = !is_direct
-                                    && !pools_changed
-                                    && textures_valid
-                                    && entry.handles.get(slot_idx as usize).copied()
-                                        == Some(new_handles[slot_idx as usize]);
-                                if let Some(texture) =
-                                    pool.get(texture_id, memory_manager, texture_cache)
-                                {
-                                    if synced_textures.insert(texture_id) {
-                                        texture.synchronize_memory();
-                                        if is_store {
-                                            texture.signal_modified();
-                                        }
-                                        entry.textures.push((
-                                            Arc::clone(&texture),
-                                            texture.invalidated_sequence(),
-                                        ));
+                            if is_direct {
+                                let populated = pool.scan_populated_direct(
+                                    elem_count,
+                                    memory_manager,
+                                    texture_cache,
+                                );
+                                for (slot_idx, texture) in populated {
+                                    texture.synchronize_memory();
+                                    if is_store {
+                                        texture.signal_modified();
                                     }
-                                    if !slot_unchanged {
-                                        let tex_buf_range = (texture.info().target
-                                            == Target::TextureBuffer)
-                                            .then(|| texture.range());
+                                    entry.textures.push((
+                                        slot_idx,
+                                        Arc::clone(&texture),
+                                        texture.invalidated_sequence(),
+                                    ));
+                                    if texture.info().target == Target::TextureBuffer {
+                                        let range = texture.range();
+                                        if let Some(bc) = buffer_cache.as_deref_mut() {
+                                            let buf_stage = BufferStage::from_u8(stage as u8);
+                                            bc.create_buffer_from_range(&range, buf_stage);
+                                        }
+                                        pending_img_array_bufs.push((
+                                            cache_key,
+                                            stage,
+                                            info.target,
+                                            is_store,
+                                            slot_idx,
+                                            range,
+                                            Arc::clone(&texture),
+                                        ));
+                                    } else {
                                         texture.with_target_host_texture(info.target, |host| {
                                             if let Some(host) = host {
-                                                if let Some(range) = tex_buf_range.as_ref() {
-                                                    if let Some(bc) = buffer_cache.as_deref_mut() {
-                                                        let buf_stage =
-                                                            BufferStage::from_u8(stage as u8);
-                                                        bc.create_buffer_from_range(
-                                                            range, buf_stage,
-                                                        );
-                                                        bc.synchronize_buffer_range_from_multi(
-                                                            range,
-                                                        );
-                                                        let br = bc.get_buffer_range_from_multi(
-                                                            range, buf_stage, is_store,
-                                                        );
-                                                        host.set_storage(br);
-                                                    }
-                                                }
                                                 entry.array.set_images(slot_idx, &[host]);
                                             }
                                         });
+                                    }
+                                }
+                            } else {
+                                for slot_idx in 0..elem_count {
+                                    let texture_id =
+                                        unpack_texture_id(new_handles[slot_idx as usize]);
+                                    let slot_unchanged = !pools_changed
+                                        && textures_valid
+                                        && entry.handles.get(slot_idx as usize).copied()
+                                            == Some(new_handles[slot_idx as usize]);
+                                    if let Some(texture) =
+                                        pool.get(texture_id, memory_manager, texture_cache)
+                                    {
+                                        if synced_textures.insert(texture_id) {
+                                            texture.synchronize_memory();
+                                            if is_store {
+                                                texture.signal_modified();
+                                            }
+                                        }
+                                        entry.textures.push((
+                                            slot_idx,
+                                            Arc::clone(&texture),
+                                            texture.invalidated_sequence(),
+                                        ));
+                                        if texture.info().target == Target::TextureBuffer {
+                                            let range = texture.range();
+                                            if let Some(bc) = buffer_cache.as_deref_mut() {
+                                                let buf_stage = BufferStage::from_u8(stage as u8);
+                                                bc.create_buffer_from_range(&range, buf_stage);
+                                            }
+                                            pending_img_array_bufs.push((
+                                                cache_key,
+                                                stage,
+                                                info.target,
+                                                is_store,
+                                                slot_idx,
+                                                range,
+                                                Arc::clone(&texture),
+                                            ));
+                                        } else if !slot_unchanged {
+                                            texture.with_target_host_texture(info.target, |host| {
+                                                if let Some(host) = host {
+                                                    entry.array.set_images(slot_idx, &[host]);
+                                                }
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -933,22 +1057,30 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             entry.elem_count = elem_count;
                             entry.handles = new_handles;
                         } else {
-                            for (tex, _) in &entry.textures {
+                            for (slot_idx, tex, _) in &entry.textures {
                                 tex.synchronize_memory();
                                 if is_store {
                                     tex.signal_modified();
                                 }
+                                if tex.info().target == Target::TextureBuffer {
+                                    let range = tex.range();
+                                    if let Some(bc) = buffer_cache.as_deref_mut() {
+                                        let buf_stage = BufferStage::from_u8(stage as u8);
+                                        bc.create_buffer_from_range(&range, buf_stage);
+                                    }
+                                    pending_img_array_bufs.push((
+                                        cache_key,
+                                        stage,
+                                        info.target,
+                                        is_store,
+                                        *slot_idx,
+                                        range,
+                                        Arc::clone(tex),
+                                    ));
+                                }
                             }
                         }
-                        let (extra_base, max_extra) = *extra_set_caps.get_or_insert_with(|| {
-                            let caps = renderer.get_capabilities();
-                            (caps.extra_set_base_index, caps.maximum_extra_sets)
-                        });
-                        if max_extra != 0 && info.set >= extra_base {
-                            pipeline.set_image_array_separate(stage, info.set, &entry.array);
-                        } else {
-                            pipeline.set_image_array(stage, info.binding, &entry.array);
-                        }
+                        pending_img_array_commits.push((cache_key, stage, info.set, info.binding));
                         bound += 1;
                         continue;
                     }
@@ -980,20 +1112,26 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                     }
 
                     let is_store = info.flags.contains(TextureUsageFlags::IMAGE_STORE);
-                    let tex_buf_range =
-                        (texture.info().target == Target::TextureBuffer).then(|| texture.range());
+                    if texture.info().target == Target::TextureBuffer {
+                        let range = texture.range();
+                        if let Some(bc) = buffer_cache.as_deref_mut() {
+                            let buf_stage = BufferStage::from_u8(stage as u8);
+                            bc.create_buffer_from_range(&range, buf_stage);
+                        }
+                        pending_single_buf_tex.push((
+                            stage,
+                            info.binding,
+                            info.target,
+                            true,
+                            is_store,
+                            range,
+                            Arc::clone(&texture),
+                        ));
+                        continue;
+                    }
+
                     let did_bind = texture.with_target_host_texture(info.target, |host| {
                         if let Some(host) = host {
-                            if let Some(range) = tex_buf_range.as_ref() {
-                                if let Some(bc) = buffer_cache.as_deref_mut() {
-                                    let buf_stage = BufferStage::from_u8(stage as u8);
-                                    bc.create_buffer_from_range(range, buf_stage);
-                                    bc.synchronize_buffer_range_from_multi(range);
-                                    let br =
-                                        bc.get_buffer_range_from_multi(range, buf_stage, is_store);
-                                    host.set_storage(br);
-                                }
-                            }
                             pipeline.set_image(stage, info.binding, host);
                             true
                         } else {
@@ -1003,6 +1141,96 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                     if did_bind {
                         bound += 1;
                     }
+                }
+            }
+        }
+
+        // Phase 2: All `BufferCache::create_buffer_from_range` merges for this
+        // commit have finished; now resolve live `BufferRange`s, update
+        // `VkBufferView`s via `set_storage`, and bind all deferred buffer
+        // textures and texture/image arrays.
+        for (stage, binding, target, is_image, is_store, range, texture) in pending_single_buf_tex {
+            let did_bind = texture.with_target_host_texture(target, |host| {
+                if let Some(host) = host {
+                    if let Some(bc) = buffer_cache.as_deref_mut() {
+                        let buf_stage = BufferStage::from_u8(stage as u8);
+                        bc.synchronize_buffer_range_from_multi(&range);
+                        let br = bc.get_buffer_range_from_multi(&range, buf_stage, is_store);
+                        host.set_storage(br);
+                    }
+                    if is_image {
+                        pipeline.set_image(stage, binding, host);
+                    } else {
+                        pipeline.set_texture_and_sampler(stage, binding, host, None);
+                    }
+                    true
+                } else {
+                    if !is_image {
+                        pipeline.unbind_texture(stage, binding);
+                    }
+                    false
+                }
+            });
+            if did_bind {
+                bound += 1;
+            }
+        }
+
+        for (cache_key, stage, target, slot_idx, range, texture) in pending_tex_array_bufs {
+            if let Some(entry) = cached_tex_arrays.get(&cache_key) {
+                texture.with_target_host_texture(target, |host| {
+                    if let Some(host) = host {
+                        if let Some(bc) = buffer_cache.as_deref_mut() {
+                            let buf_stage = BufferStage::from_u8(stage as u8);
+                            bc.synchronize_buffer_range_from_multi(&range);
+                            let br = bc.get_buffer_range_from_multi(&range, buf_stage, false);
+                            host.set_storage(br);
+                        }
+                        entry.array.set_textures(slot_idx, &[host]);
+                    }
+                });
+            }
+        }
+        for (cache_key, stage, set, binding) in pending_tex_array_commits {
+            if let Some(entry) = cached_tex_arrays.get(&cache_key) {
+                let (extra_base, max_extra) = *extra_set_caps.get_or_insert_with(|| {
+                    let caps = renderer.get_capabilities();
+                    (caps.extra_set_base_index, caps.maximum_extra_sets)
+                });
+                if max_extra != 0 && set >= extra_base {
+                    pipeline.set_texture_array_separate(stage, set, &entry.array);
+                } else {
+                    pipeline.set_texture_array(stage, binding, &entry.array);
+                }
+            }
+        }
+
+        for (cache_key, stage, target, is_store, slot_idx, range, texture) in pending_img_array_bufs
+        {
+            if let Some(entry) = cached_img_arrays.get(&cache_key) {
+                texture.with_target_host_texture(target, |host| {
+                    if let Some(host) = host {
+                        if let Some(bc) = buffer_cache.as_deref_mut() {
+                            let buf_stage = BufferStage::from_u8(stage as u8);
+                            bc.synchronize_buffer_range_from_multi(&range);
+                            let br = bc.get_buffer_range_from_multi(&range, buf_stage, is_store);
+                            host.set_storage(br);
+                        }
+                        entry.array.set_images(slot_idx, &[host]);
+                    }
+                });
+            }
+        }
+        for (cache_key, stage, set, binding) in pending_img_array_commits {
+            if let Some(entry) = cached_img_arrays.get(&cache_key) {
+                let (extra_base, max_extra) = *extra_set_caps.get_or_insert_with(|| {
+                    let caps = renderer.get_capabilities();
+                    (caps.extra_set_base_index, caps.maximum_extra_sets)
+                });
+                if max_extra != 0 && set >= extra_base {
+                    pipeline.set_image_array_separate(stage, set, &entry.array);
+                } else {
+                    pipeline.set_image_array(stage, binding, &entry.array);
                 }
             }
         }
@@ -1465,5 +1693,103 @@ mod tests {
             buffer_cache.buffer_count() >= 1,
             "TextureBuffer commit must populate backing storage in BufferCache"
         );
+    }
+
+    #[test]
+    fn direct_texture_buffer_array_caches_and_shares_across_shaders() {
+        use crate::engine::types::SamplerIndex;
+        use crate::memory::BufferCache;
+        use ryujinx_graphics_shader::enums::TextureHandleType;
+
+        let mut fx = CommitFx::new();
+        let mut mgr = TextureBindingsManager::<MockRenderer>::new();
+
+        let buf_va = CommitFx::VA_BASE + 0x4000;
+        let tex_desc: [u32; 8] = [
+            0,
+            buf_va as u32,
+            ((buf_va >> 32) as u32) & 0xFFFF,
+            0,
+            63 | (6 << 23), // 64 texels, TextureBuffer
+            0,
+            0,
+            0,
+        ];
+        let mut desc_bytes = [0u8; 32];
+        for (i, w) in tex_desc.iter().enumerate() {
+            desc_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        fx.mm
+            .write(CommitFx::VA_BASE + 0x1000 + 3 * 0x20, &desc_bytes);
+
+        let direct_handle =
+            ryujinx_graphics_shader::texture_handle::pack_offsets(0, 0, TextureHandleType::Direct);
+        // Two different stages/sets binding the same direct TextureBuffer array share one entry.
+        let binding_compute = TextureBindingInfo::new(
+            Target::TextureBuffer,
+            FormatInfo::INVALID,
+            4,
+            0,
+            256,
+            0,
+            direct_handle,
+            TextureUsageFlags::empty(),
+        );
+        let binding_frag = TextureBindingInfo::new(
+            Target::TextureBuffer,
+            FormatInfo::INVALID,
+            5,
+            1,
+            256,
+            0,
+            direct_handle,
+            TextureUsageFlags::empty(),
+        );
+        mgr.set_texture_bindings(0, vec![binding_compute]);
+        mgr.set_texture_bindings(5, vec![binding_frag]);
+        mgr.set_texture_pool(CommitFx::VA_BASE + 0x1000, 255);
+        mgr.set_sampler_pool(0, 0, SamplerIndex::Independently);
+
+        let mut buffer_cache = BufferCache::new(
+            std::sync::Arc::new(crate::memory::buffer::tests_support::MockRendererOps::new()),
+            std::sync::Arc::clone(&fx.phys),
+            std::sync::Arc::new(crate::memory::buffer::tests_support::MockContextOps::new()),
+        );
+
+        let commit1 = mgr.commit_bindings(
+            &MockRenderer,
+            |_, _, _| 0,
+            &fx.mm,
+            &fx.phys,
+            &mut fx.texture_pool_cache,
+            &mut fx.sampler_pool_cache,
+            &mut fx.texture_cache,
+            Some(&mut buffer_cache),
+            &fx.spec_state,
+            None,
+        );
+        assert_eq!(commit1.bound, 2);
+        assert_eq!(
+            mgr.cached_texture_arrays.len(),
+            1,
+            "Direct arrays with identical (target, array_length, is_sampler_only) must share one cached array"
+        );
+
+        // Second commit hits the fast path without rescanning and keeps buffer storage live.
+        let commit2 = mgr.commit_bindings(
+            &MockRenderer,
+            |_, _, _| 0,
+            &fx.mm,
+            &fx.phys,
+            &mut fx.texture_pool_cache,
+            &mut fx.sampler_pool_cache,
+            &mut fx.texture_cache,
+            Some(&mut buffer_cache),
+            &fx.spec_state,
+            None,
+        );
+        assert_eq!(commit2.bound, 2);
+        assert_eq!(mgr.cached_texture_arrays.len(), 1);
+        assert!(buffer_cache.buffer_count() >= 1);
     }
 }

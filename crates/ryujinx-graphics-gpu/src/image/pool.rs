@@ -17,6 +17,13 @@ use ryujinx_memory::tracking::RegionFlags;
 /// Descriptor size in bytes (0x20 = 32).
 pub const DESCRIPTOR_SIZE: u64 = 0x20;
 
+/// Tracking granularity for GPU descriptor pools (4 KiB host page size,
+/// matching C# `Pool<T1, T2>` -> `BeginGranularTracking(..., PageSize)`).
+/// Using `DESCRIPTOR_SIZE` (32B) creates 128 redundant handles per 4 KiB page
+/// (524,288 handles for a 16 MiB bindless pool) because OS page protection is
+/// 4 KiB granular.
+const POOL_TRACKING_GRANULARITY: u64 = 0x1000;
+
 /// Shared sequence state accessed by the precise-action callback and the pool.
 struct SequenceState {
     /// Current sequence number (mirrors `GpuContext.sequence_number` at sync time).
@@ -81,7 +88,7 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
             ResourceKind::Pool,
             RegionFlags::NONE,
             None,
-            DESCRIPTOR_SIZE,
+            POOL_TRACKING_GRANULARITY,
         );
 
         let seq = Arc::new(SequenceState {
@@ -177,10 +184,11 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
     // Descriptor access
     // -----------------------------------------------------------------------
 
-    /// Read descriptor for `id` from physical memory.
+    /// Read descriptor for `id` from physical memory without heap allocation
+    /// or redundant read-tracking signals (the pool region is write-tracked).
     pub fn get_descriptor(&self, id: i32) -> T2 {
         self.physical_memory
-            .read_struct::<T2>(self.address + id as u64 * DESCRIPTOR_SIZE)
+            .read_struct_untracked::<T2>(self.address + id as u64 * DESCRIPTOR_SIZE)
     }
 
     // -----------------------------------------------------------------------

@@ -637,21 +637,24 @@ impl MemoryManager {
     /// Returns the number of contiguously mapped bytes starting at `va`.
     #[must_use]
     pub fn get_mapped_size(&self, va: u64, max_size: u64) -> u64 {
-        if !self.validate_address(va) {
+        if !self.validate_address(va) || max_size == 0 {
             return 0;
         }
 
         let start_va = va;
-        let end_va = va + max_size;
+        let end_va = va.saturating_add(max_size).min(1u64 << ADDRESS_SPACE_BITS);
         let mut cur = va;
         let mut pte = self.get_pte(cur);
 
         while pte != PTE_UNMAPPED && cur < end_va {
             cur += PAGE_SIZE - (cur & PAGE_MASK);
+            if cur >= end_va || !self.validate_address(cur) {
+                break;
+            }
             pte = self.get_pte(cur);
         }
 
-        max_size.min(cur - start_va)
+        max_size.min(cur.saturating_sub(start_va))
     }
 
     /// Gets the [`PteKind`] for a given GPU virtual address.

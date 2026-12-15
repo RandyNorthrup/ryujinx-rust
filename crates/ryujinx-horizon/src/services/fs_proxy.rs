@@ -103,6 +103,16 @@ mod command {
     pub const DELETE_SAVE_DATA_BY_SPACE_ID: u32 = 25;
     /// `IsExFatSupported() -> u8`.
     pub const IS_EX_FAT_SUPPORTED: u32 = 27;
+    /// `DeleteSaveDataFileSystemBySaveDataAttribute(u8 spaceId, SaveDataAttribute)`.
+    pub const DELETE_SAVE_DATA_BY_ATTRIBUTE: u32 = 28;
+    /// `ExtendSaveDataFileSystem(u8 spaceId, u64 saveDataId, s64 dataSize, s64 journalSize)`.
+    pub const EXTEND_SAVE_DATA: u32 = 32;
+    /// `DeleteCacheStorage(u16 index)`.
+    pub const DELETE_CACHE_STORAGE: u32 = 33;
+    /// `GetCacheStorageSize(u16 index) -> (s64 dataSize, s64 journalSize)`.
+    pub const GET_CACHE_STORAGE_SIZE: u32 = 34;
+    /// `CreateSaveDataFileSystemWithHashSalt(SaveDataAttribute, SaveDataCreationInfo, SaveDataMetaInfo, HashSalt)`.
+    pub const CREATE_SAVE_DATA_WITH_HASH_SALT: u32 = 35;
     /// `OpenSaveDataFileSystem(u8 spaceId, SaveDataAttribute) -> object<IFileSystem>`.
     pub const OPEN_SAVE_DATA: u32 = 51;
     /// `OpenSaveDataFileSystemBySystemSaveDataId(u8 spaceId, SaveDataAttribute) -> object<IFileSystem>`.
@@ -481,7 +491,29 @@ impl FileSystemProxy {
         self.save_data.find_id(space, &attribute)
     }
 
-    /// The save-data create/open/delete commands (fsp-srv 21/22/23/25/51/52/53).
+    /// Find the cache-storage save (`SaveDataType::Cache`) belonging to the
+    /// active program at `index` across `User` and `SdUser` spaces.
+    fn find_cache_storage(&self, index: u16) -> Option<(u8, u64)> {
+        use crate::services::save_data::{save_data_type, space_id};
+        let program_id = *self.program_id.lock();
+        let app_id = program_id & !0xF;
+        for space in [space_id::USER, space_id::SD_USER] {
+            for info in self.save_data.list(Some(space)) {
+                if info.attribute.ty == save_data_type::CACHE
+                    && info.attribute.index == index
+                    && (program_id == 0
+                        || info.attribute.program_id == program_id
+                        || info.attribute.program_id == app_id)
+                {
+                    return Some((info.space_id, info.save_data_id));
+                }
+            }
+        }
+        None
+    }
+
+    /// The save-data create/open/delete/extend/cache commands
+    /// (fsp-srv 21/22/23/25/28/32/33/34/35/51/52/53).
     fn save_data_management(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
             // DeleteSaveDataFileSystem(u64 saveDataId).
@@ -506,7 +538,76 @@ impl FileSystemProxy {
                     Err(e) => ServiceReply::err(e),
                 }
             }
-            command::CREATE_SAVE_DATA => self.create_save_data(ctx, false),
+            // DeleteSaveDataFileSystemBySaveDataAttribute(u8 spaceId, SaveDataAttribute).
+            command::DELETE_SAVE_DATA_BY_ATTRIBUTE => {
+                let (space, attribute) = match Self::space_and_attribute(ctx.input) {
+                    Ok(v) => v,
+                    Err(e) => return ServiceReply::err(e),
+                };
+                let attribute = self.resolve_attribute(attribute);
+                match self
+                    .save_data
+                    .find_id(space, &attribute)
+                    .and_then(|id| self.save_data.delete(Some(space), id))
+                {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // ExtendSaveDataFileSystem(u8 spaceId, u64 saveDataId, s64 dataSize, s64 journalSize).
+            command::EXTEND_SAVE_DATA => {
+                let (Some(&space), Some(id), Some(data_sz), Some(journal_sz)) = (
+                    ctx.input.first(),
+                    ctx.input.get(8..16),
+                    ctx.input.get(16..24),
+                    ctx.input.get(24..32),
+                ) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
+                let data_size = i64::from_le_bytes(data_sz.try_into().expect("8 bytes"));
+                let journal_size = i64::from_le_bytes(journal_sz.try_into().expect("8 bytes"));
+                match self.save_data.extend(space, id, data_size, journal_size) {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // DeleteCacheStorage(u16 index) -> ().
+            command::DELETE_CACHE_STORAGE => {
+                let Some(idx_bytes) = ctx.input.get(0..2) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let index = u16::from_le_bytes([idx_bytes[0], idx_bytes[1]]);
+                let Some((space, id)) = self.find_cache_storage(index) else {
+                    return ServiceReply::err(fs_rc::TARGET_NOT_FOUND);
+                };
+                match self.save_data.delete(Some(space), id) {
+                    Ok(()) => ServiceReply::ok(vec![]),
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            // GetCacheStorageSize(u16 index) -> (s64 dataSize, s64 journalSize).
+            command::GET_CACHE_STORAGE_SIZE => {
+                let Some(idx_bytes) = ctx.input.get(0..2) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let index = u16::from_le_bytes([idx_bytes[0], idx_bytes[1]]);
+                let Some((space, id)) = self.find_cache_storage(index) else {
+                    return ServiceReply::err(fs_rc::TARGET_NOT_FOUND);
+                };
+                match self.save_data.read_extra_data(Some(space), id) {
+                    Ok(extra) => {
+                        let mut out = Vec::with_capacity(16);
+                        out.extend_from_slice(&extra.data_size.to_le_bytes());
+                        out.extend_from_slice(&extra.journal_size.to_le_bytes());
+                        ServiceReply::ok(out)
+                    }
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            command::CREATE_SAVE_DATA | command::CREATE_SAVE_DATA_WITH_HASH_SALT => {
+                self.create_save_data(ctx, false)
+            }
             command::CREATE_SYSTEM_SAVE_DATA => self.create_save_data(ctx, true),
             command::OPEN_SAVE_DATA => self.open_save_data(ctx, false, false),
             command::OPEN_SYSTEM_SAVE_DATA => self.open_save_data(ctx, true, false),
@@ -878,7 +979,12 @@ impl IpcService for FileSystemProxy {
             // `save_data_extra` / `save_data_discovery`) ----------------------
             command::DELETE_SAVE_DATA
             | command::DELETE_SAVE_DATA_BY_SPACE_ID
+            | command::DELETE_SAVE_DATA_BY_ATTRIBUTE
+            | command::EXTEND_SAVE_DATA
+            | command::DELETE_CACHE_STORAGE
+            | command::GET_CACHE_STORAGE_SIZE
             | command::CREATE_SAVE_DATA
+            | command::CREATE_SAVE_DATA_WITH_HASH_SALT
             | command::CREATE_SYSTEM_SAVE_DATA
             | command::OPEN_SAVE_DATA
             | command::OPEN_SYSTEM_SAVE_DATA
@@ -1303,6 +1409,98 @@ mod tests {
         let count68 = i64::from_le_bytes(reply68.output[0..8].try_into().unwrap());
         // Both Account and Cache saves for our program match.
         assert_eq!(count68, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_storage_size_delete_and_extend_save_data() {
+        let root = std::env::temp_dir().join(format!(
+            "ryujinx_fs_proxy_cache_size_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(crate::services::save_data::SaveDataStore::new(root.clone()));
+        let program_id = 0x0100_6560_184E_6000u64;
+        store
+            .ensure_application_cache_storage_with_index(
+                program_id,
+                program_id,
+                0,
+                0x0010_0000,
+                0x0002_0000,
+            )
+            .expect("cache storage 0");
+        let pid_slot = Arc::new(Mutex::new(program_id));
+        let mut svc = FileSystemProxy::new(DataStorageSlot::default(), store.clone(), pid_slot);
+
+        // Cmd 34: GetCacheStorageSize(0) returns (dataSize, journalSize).
+        let (rc, out) = call(
+            &mut svc,
+            command::GET_CACHE_STORAGE_SIZE,
+            &0u16.to_le_bytes(),
+        );
+        assert_eq!(rc, 0);
+        assert!(out.len() >= 16);
+        assert_eq!(
+            i64::from_le_bytes(out[0..8].try_into().unwrap()),
+            0x0010_0000
+        );
+        assert_eq!(
+            i64::from_le_bytes(out[8..16].try_into().unwrap()),
+            0x0002_0000
+        );
+
+        // Missing index returns TargetNotFound.
+        let (rc_miss, _) = call(
+            &mut svc,
+            command::GET_CACHE_STORAGE_SIZE,
+            &7u16.to_le_bytes(),
+        );
+        assert_eq!(rc_miss, super::fs_rc::TARGET_NOT_FOUND);
+
+        // Cmd 32: ExtendSaveDataFileSystem updates sizes visible to GetCacheStorageSize.
+        let save_id = store.list(Some(crate::services::save_data::space_id::USER))[0].save_data_id;
+        let mut extend_args = Vec::with_capacity(32);
+        extend_args.extend_from_slice(&[
+            crate::services::save_data::space_id::USER,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        extend_args.extend_from_slice(&save_id.to_le_bytes());
+        extend_args.extend_from_slice(&0x0020_0000i64.to_le_bytes());
+        extend_args.extend_from_slice(&0x0004_0000i64.to_le_bytes());
+        let (rc_ext, _) = call(&mut svc, command::EXTEND_SAVE_DATA, &extend_args);
+        assert_eq!(rc_ext, 0);
+        let (rc2, out2) = call(
+            &mut svc,
+            command::GET_CACHE_STORAGE_SIZE,
+            &0u16.to_le_bytes(),
+        );
+        assert_eq!(rc2, 0);
+        assert_eq!(
+            i64::from_le_bytes(out2[0..8].try_into().unwrap()),
+            0x0020_0000
+        );
+        assert_eq!(
+            i64::from_le_bytes(out2[8..16].try_into().unwrap()),
+            0x0004_0000
+        );
+
+        // Cmd 33: DeleteCacheStorage(0) removes the cache storage.
+        let (rc_del, _) = call(&mut svc, command::DELETE_CACHE_STORAGE, &0u16.to_le_bytes());
+        assert_eq!(rc_del, 0);
+        let (rc_after, _) = call(
+            &mut svc,
+            command::GET_CACHE_STORAGE_SIZE,
+            &0u16.to_le_bytes(),
+        );
+        assert_eq!(rc_after, super::fs_rc::TARGET_NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&root);
     }

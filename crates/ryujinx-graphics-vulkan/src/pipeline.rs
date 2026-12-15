@@ -10,7 +10,7 @@
 
 #![allow(clippy::wildcard_imports)] // The GAL Pipeline trait references many types.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -75,11 +75,11 @@ struct PipelineState {
     /// Buffer-image (`STORAGE_TEXEL_BUFFER`) bindings keyed by binding index.
     image_buffers: HashMap<u32, vk::BufferView>,
     /// Separate-set (`set >= 4`) texture/sampler/texel-buffer arrays keyed by
-    /// descriptor set index as `(array_id, version, shared_slots)`.
-    separate_texture_arrays: HashMap<u32, (u64, u64, Arc<Vec<TextureArraySlot>>)>,
+    /// descriptor set index as `(array_id, version, sparse_slots)`.
+    separate_texture_arrays: HashMap<u32, (u64, u64, Arc<BTreeMap<usize, TextureArraySlot>>)>,
     /// Separate-set (`set >= 4`) storage-image/buffer-image arrays keyed by
-    /// descriptor set index as `(array_id, version, shared_slots)`.
-    separate_image_arrays: HashMap<u32, (u64, u64, Arc<Vec<ImageArraySlot>>)>,
+    /// descriptor set index as `(array_id, version, sparse_slots)`.
+    separate_image_arrays: HashMap<u32, (u64, u64, Arc<BTreeMap<usize, ImageArraySlot>>)>,
     /// Uniform-buffer bindings keyed by descriptor binding index.
     uniform_buffers: HashMap<u32, BufferRange>,
     /// Storage-buffer bindings keyed by descriptor binding index.
@@ -1110,9 +1110,74 @@ impl VulkanPipeline {
         )
     }
 
+    /// Compute the per-command-buffer cache key for descriptor set `set_idx`
+    /// if the set is eligible for reuse within the active command buffer.
+    fn descriptor_set_cache_key(
+        layout_entry: &PipelineLayoutEntry,
+        state: &PipelineState,
+        resolved: &ResolvedBindings,
+        set_idx: usize,
+    ) -> Option<(vk::DescriptorSetLayout, u64, u64)> {
+        let set_u32 = u32::try_from(set_idx).unwrap_or(0);
+        if set_idx >= 4 {
+            let (arr_id, arr_ver) =
+                if let Some(&(id, ver, _)) = state.separate_texture_arrays.get(&set_u32) {
+                    (id, ver)
+                } else if let Some(&(id, ver, _)) = state.separate_image_arrays.get(&set_u32) {
+                    (id, ver)
+                } else {
+                    (0, 0)
+                };
+            Some((layout_entry.set_layouts[set_idx], arr_id, arr_ver))
+        } else {
+            let is_all_dummy = match set_idx {
+                0 => resolved.ubos.is_empty(),
+                1 => resolved.ssbos.is_empty(),
+                2 => state.textures.is_empty() && state.texel_buffers.is_empty(),
+                3 => {
+                    state.images.is_empty()
+                        && state.image_buffers.is_empty()
+                        && state.texel_buffers.is_empty()
+                }
+                _ => false,
+            };
+            is_all_dummy.then_some((layout_entry.set_layouts[set_idx], u64::MAX, set_idx as u64))
+        }
+    }
+
+    /// Estimate the uncached `UPDATE_AFTER_BIND` descriptors needed to bind
+    /// all sets in `layout_entry`. Sets already cached in `rec` need zero new
+    /// descriptors so repeated dispatches never spuriously flush the CB.
+    fn estimated_uab_descriptors(
+        rec: &crate::cb_pool::CommandRecorder,
+        layout_entry: &PipelineLayoutEntry,
+        state: &PipelineState,
+        resolved: &ResolvedBindings,
+    ) -> u64 {
+        layout_entry
+            .key
+            .sets
+            .iter()
+            .enumerate()
+            .filter(|(idx, specs)| {
+                !specs.is_empty()
+                    && layout_entry
+                        .set_update_after_bind
+                        .get(*idx)
+                        .copied()
+                        .unwrap_or(false)
+                    && Self::descriptor_set_cache_key(layout_entry, state, resolved, *idx)
+                        .is_none_or(|key| rec.get_cached_extra_set(key).is_none())
+            })
+            .flat_map(|(_, specs)| specs.iter())
+            .map(|s| u64::from(s.count.max(1)))
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Allocate, update, and bind descriptor sets for every non-empty set in
     /// `layout_entry`. Unbound shader slots receive dummy zero/black handles so
-    /// Vulkan validation layers stay clean.
+    /// Vulkan validation layers stay clean; large `PARTIALLY_BOUND` separate
+    /// sets write only populated sparse array ranges.
     #[allow(clippy::too_many_lines)]
     fn bind_descriptor_sets(
         &self,
@@ -1128,6 +1193,7 @@ impl VulkanPipeline {
         let dummy_view = self.device.dummy_image_view();
         let dummy_sampler = self.device.dummy_sampler();
         let dummy_bv = self.device.dummy_buffer_view();
+        let partially_bound = self.device.descriptor_partially_bound_supported();
         let live = self.device.lock_live_handles();
 
         for (set_idx, specs) in layout_entry.key.sets.iter().enumerate() {
@@ -1136,49 +1202,24 @@ impl VulkanPipeline {
             }
             let set_u32 = u32::try_from(set_idx).unwrap_or(0);
             let is_extra_set = set_idx >= 4;
-            let sep_tex_entry = if is_extra_set {
-                state.separate_texture_arrays.get(&set_u32)
+            let sep_tex = if is_extra_set {
+                state
+                    .separate_texture_arrays
+                    .get(&set_u32)
+                    .map(|(_, _, m)| m.as_ref())
             } else {
                 None
             };
-            let sep_img_entry = if is_extra_set {
-                state.separate_image_arrays.get(&set_u32)
+            let sep_img = if is_extra_set {
+                state
+                    .separate_image_arrays
+                    .get(&set_u32)
+                    .map(|(_, _, m)| m.as_ref())
             } else {
                 None
             };
-            let sep_tex = sep_tex_entry.map(|(_, _, s)| s.as_slice());
-            let sep_img = sep_img_entry.map(|(_, _, s)| s.as_slice());
 
-            let cache_key = if is_extra_set {
-                let (arr_id, arr_ver) = if let Some(&(id, ver, _)) = sep_tex_entry {
-                    (id, ver)
-                } else if let Some(&(id, ver, _)) = sep_img_entry {
-                    (id, ver)
-                } else {
-                    (0, 0)
-                };
-                Some((layout_entry.set_layouts[set_idx], arr_id, arr_ver))
-            } else {
-                // Reuse an all-dummy descriptor set within this command buffer
-                // when a standard set (e.g. Set 1 SSBOs or Set 3 Images) has no
-                // bound resources for this draw.
-                let is_all_dummy = match set_idx {
-                    0 => resolved.ubos.is_empty(),
-                    1 => resolved.ssbos.is_empty(),
-                    2 => state.textures.is_empty() && state.texel_buffers.is_empty(),
-                    3 => {
-                        state.images.is_empty()
-                            && state.image_buffers.is_empty()
-                            && state.texel_buffers.is_empty()
-                    }
-                    _ => false,
-                };
-                is_all_dummy.then_some((
-                    layout_entry.set_layouts[set_idx],
-                    u64::MAX,
-                    set_idx as u64,
-                ))
-            };
+            let cache_key = Self::descriptor_set_cache_key(layout_entry, state, resolved, set_idx);
 
             if let Some(key) = cache_key {
                 if let Some(cached_set) = rec.get_cached_extra_set(key) {
@@ -1206,16 +1247,13 @@ impl VulkanPipeline {
                 .copied()
                 .unwrap_or(false);
             let mut required_counts: Vec<(vk::DescriptorType, u32)> = Vec::new();
-            if update_after_bind {
-                for spec in specs {
-                    let ty = spec.descriptor_type();
-                    let cnt = spec.count.max(1);
-                    if let Some((_, existing)) = required_counts.iter_mut().find(|(t, _)| *t == ty)
-                    {
-                        *existing = existing.saturating_add(cnt);
-                    } else {
-                        required_counts.push((ty, cnt));
-                    }
+            for spec in specs {
+                let ty = spec.descriptor_type();
+                let cnt = spec.count.max(1);
+                if let Some((_, existing)) = required_counts.iter_mut().find(|(t, _)| *t == ty) {
+                    *existing = existing.saturating_add(cnt);
+                } else {
+                    required_counts.push((ty, cnt));
                 }
             }
             let set = rec.allocate_descriptor_set(
@@ -1226,54 +1264,93 @@ impl VulkanPipeline {
                 &required_counts,
             )?;
 
-            // Flat backing arrays (zero per-binding Vec allocations) and
-            // coalesced contiguous `VkWriteDescriptorSet` runs.
-            let total_descs: usize = specs.iter().map(|s| s.count.max(1) as usize).sum();
+            // Flat backing arrays and coalesced contiguous `VkWriteDescriptorSet` runs.
+            let sparse_extra = is_extra_set && partially_bound;
+            let total_descs: usize = if sparse_extra {
+                sep_tex.map_or(0, BTreeMap::len) + sep_img.map_or(0, BTreeMap::len) + specs.len()
+            } else {
+                specs.iter().map(|s| s.count.max(1) as usize).sum()
+            };
             let mut buf_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
             let mut img_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
             let mut texel_views: Vec<vk::BufferView> = Vec::new();
-            // (start_binding, next_binding, ty, stage_flags_raw, kind, slice_start, slice_len, can_coalesce)
-            let mut write_runs: Vec<(u32, u32, vk::DescriptorType, u32, u8, usize, usize, bool)> =
-                Vec::with_capacity(8);
+            // (start_binding, next_binding, dst_array_element, ty, stage_flags_raw, kind, slice_start, slice_len, can_coalesce)
+            let mut write_runs: Vec<(
+                u32,
+                u32,
+                u32,
+                vk::DescriptorType,
+                u32,
+                u8,
+                usize,
+                usize,
+                bool,
+            )> = Vec::with_capacity(8);
 
-            let push_run =
-                |runs: &mut Vec<(u32, u32, vk::DescriptorType, u32, u8, usize, usize, bool)>,
-                 binding: u32,
-                 ty: vk::DescriptorType,
-                 stage_flags_raw: u32,
-                 kind: u8,
-                 start: usize,
-                 count: usize| {
-                    if count == 0 {
-                        return;
-                    }
-                    let single = count == 1;
-                    if single {
-                        if let Some(last) = runs.last_mut() {
-                            if last.7
-                                && last.1 == binding
-                                && last.2 == ty
-                                && last.3 == stage_flags_raw
-                                && last.4 == kind
-                                && last.5 + last.6 == start
-                            {
-                                last.1 = binding + 1;
-                                last.6 += 1;
-                                return;
-                            }
+            let push_run = |runs: &mut Vec<(
+                u32,
+                u32,
+                u32,
+                vk::DescriptorType,
+                u32,
+                u8,
+                usize,
+                usize,
+                bool,
+            )>,
+                            binding: u32,
+                            dst_array_element: u32,
+                            ty: vk::DescriptorType,
+                            stage_flags_raw: u32,
+                            kind: u8,
+                            start: usize,
+                            count: usize| {
+                if count == 0 {
+                    return;
+                }
+                let single = count == 1 && dst_array_element == 0;
+                if single {
+                    if let Some(last) = runs.last_mut() {
+                        if last.8
+                            && last.1 == binding
+                            && last.2 == 0
+                            && last.3 == ty
+                            && last.4 == stage_flags_raw
+                            && last.5 == kind
+                            && last.6 + last.7 == start
+                        {
+                            last.1 = binding + 1;
+                            last.7 += 1;
+                            return;
                         }
                     }
-                    runs.push((
-                        binding,
-                        binding + 1,
-                        ty,
-                        stage_flags_raw,
-                        kind,
-                        start,
-                        count,
-                        single,
-                    ));
-                };
+                } else if let Some(last) = runs.last_mut() {
+                    if last.0 == binding
+                        && last.3 == ty
+                        && last.5 == kind
+                        && last.6 + last.7 == start
+                        && last
+                            .2
+                            .saturating_add(u32::try_from(last.7).unwrap_or(u32::MAX))
+                            == dst_array_element
+                    {
+                        last.7 += count;
+                        last.8 = false;
+                        return;
+                    }
+                }
+                runs.push((
+                    binding,
+                    binding + 1,
+                    dst_array_element,
+                    ty,
+                    stage_flags_raw,
+                    kind,
+                    start,
+                    count,
+                    single,
+                ));
+            };
 
             for spec in specs {
                 let ty = spec.descriptor_type();
@@ -1301,6 +1378,7 @@ impl VulkanPipeline {
                         push_run(
                             &mut write_runs,
                             spec.binding,
+                            0,
                             ty,
                             spec.stage_flags_raw,
                             0,
@@ -1330,6 +1408,7 @@ impl VulkanPipeline {
                         push_run(
                             &mut write_runs,
                             spec.binding,
+                            0,
                             ty,
                             spec.stage_flags_raw,
                             0,
@@ -1341,216 +1420,555 @@ impl VulkanPipeline {
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
-                        let start = img_infos.len();
-                        for i in 0..count {
-                            let (raw_view, raw_sampler) = if is_extra_set {
-                                sep_tex
-                                    .and_then(|slots| slots.get(i as usize))
-                                    .map_or((dummy_view, dummy_sampler), |slot| {
-                                        (slot.image_view, slot.sampler)
-                                    })
-                            } else {
-                                let b = spec.binding + i;
-                                state
-                                    .textures
-                                    .get(&b)
-                                    .copied()
-                                    .unwrap_or((dummy_view, dummy_sampler))
-                            };
-                            let view = if raw_view == dummy_view {
-                                dummy_view
-                            } else {
-                                live.image_view_or_dummy(raw_view)
-                            };
-                            let sampler = if raw_sampler == dummy_sampler {
-                                dummy_sampler
-                            } else {
-                                live.sampler_or_dummy(raw_sampler)
-                            };
-                            img_infos.push(
-                                vk::DescriptorImageInfo::default()
-                                    .sampler(sampler)
-                                    .image_view(view)
-                                    .image_layout(vk::ImageLayout::GENERAL),
+                        if sparse_extra && count > 1 {
+                            let mut wrote_zero = false;
+                            if let Some(slots) = sep_tex {
+                                for (&idx, slot) in slots.range(..(count as usize)) {
+                                    let Some(elem) = u32::try_from(idx).ok() else {
+                                        continue;
+                                    };
+                                    if elem == 0 {
+                                        wrote_zero = true;
+                                    }
+                                    let view = if slot.image_view == vk::ImageView::null()
+                                        || slot.image_view == dummy_view
+                                    {
+                                        dummy_view
+                                    } else {
+                                        live.image_view_or_dummy(slot.image_view)
+                                    };
+                                    let sampler = if slot.sampler == vk::Sampler::null()
+                                        || slot.sampler == dummy_sampler
+                                    {
+                                        dummy_sampler
+                                    } else {
+                                        live.sampler_or_dummy(slot.sampler)
+                                    };
+                                    let pos = img_infos.len();
+                                    img_infos.push(
+                                        vk::DescriptorImageInfo::default()
+                                            .sampler(sampler)
+                                            .image_view(view)
+                                            .image_layout(vk::ImageLayout::GENERAL),
+                                    );
+                                    push_run(
+                                        &mut write_runs,
+                                        spec.binding,
+                                        elem,
+                                        ty,
+                                        spec.stage_flags_raw,
+                                        1,
+                                        pos,
+                                        1,
+                                    );
+                                }
+                            }
+                            if !wrote_zero {
+                                let pos = img_infos.len();
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .sampler(dummy_sampler)
+                                        .image_view(dummy_view)
+                                        .image_layout(vk::ImageLayout::GENERAL),
+                                );
+                                push_run(
+                                    &mut write_runs,
+                                    spec.binding,
+                                    0,
+                                    ty,
+                                    spec.stage_flags_raw,
+                                    1,
+                                    pos,
+                                    1,
+                                );
+                            }
+                        } else {
+                            let start = img_infos.len();
+                            for i in 0..count {
+                                let (raw_view, raw_sampler) = if is_extra_set {
+                                    sep_tex
+                                        .and_then(|slots| slots.get(&(i as usize)))
+                                        .map_or((dummy_view, dummy_sampler), |slot| {
+                                            (slot.image_view, slot.sampler)
+                                        })
+                                } else {
+                                    let b = spec.binding + i;
+                                    state
+                                        .textures
+                                        .get(&b)
+                                        .copied()
+                                        .unwrap_or((dummy_view, dummy_sampler))
+                                };
+                                let view = if raw_view == vk::ImageView::null()
+                                    || raw_view == dummy_view
+                                {
+                                    dummy_view
+                                } else {
+                                    live.image_view_or_dummy(raw_view)
+                                };
+                                let sampler = if raw_sampler == vk::Sampler::null()
+                                    || raw_sampler == dummy_sampler
+                                {
+                                    dummy_sampler
+                                } else {
+                                    live.sampler_or_dummy(raw_sampler)
+                                };
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .sampler(sampler)
+                                        .image_view(view)
+                                        .image_layout(vk::ImageLayout::GENERAL),
+                                );
+                            }
+                            push_run(
+                                &mut write_runs,
+                                spec.binding,
+                                0,
+                                ty,
+                                spec.stage_flags_raw,
+                                1,
+                                start,
+                                count as usize,
                             );
                         }
-                        push_run(
-                            &mut write_runs,
-                            spec.binding,
-                            ty,
-                            spec.stage_flags_raw,
-                            1,
-                            start,
-                            count as usize,
-                        );
                     }
                     vk::DescriptorType::SAMPLED_IMAGE => {
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
-                        let start = img_infos.len();
-                        for i in 0..count {
-                            let raw_view = if is_extra_set {
-                                sep_tex
-                                    .and_then(|slots| slots.get(i as usize))
-                                    .map_or(dummy_view, |slot| slot.image_view)
-                            } else {
-                                let b = spec.binding + i;
-                                state.textures.get(&b).map_or(dummy_view, |&(v, _)| v)
-                            };
-                            let view = if raw_view == dummy_view {
-                                dummy_view
-                            } else {
-                                live.image_view_or_dummy(raw_view)
-                            };
-                            img_infos.push(
-                                vk::DescriptorImageInfo::default()
-                                    .image_view(view)
-                                    .image_layout(vk::ImageLayout::GENERAL),
+                        if sparse_extra && count > 1 {
+                            let mut wrote_zero = false;
+                            if let Some(slots) = sep_tex {
+                                for (&idx, slot) in slots.range(..(count as usize)) {
+                                    if slot.image_view == vk::ImageView::null() {
+                                        continue;
+                                    }
+                                    let Some(elem) = u32::try_from(idx).ok() else {
+                                        continue;
+                                    };
+                                    if elem == 0 {
+                                        wrote_zero = true;
+                                    }
+                                    let view = if slot.image_view == dummy_view {
+                                        dummy_view
+                                    } else {
+                                        live.image_view_or_dummy(slot.image_view)
+                                    };
+                                    let pos = img_infos.len();
+                                    img_infos.push(
+                                        vk::DescriptorImageInfo::default()
+                                            .image_view(view)
+                                            .image_layout(vk::ImageLayout::GENERAL),
+                                    );
+                                    push_run(
+                                        &mut write_runs,
+                                        spec.binding,
+                                        elem,
+                                        ty,
+                                        spec.stage_flags_raw,
+                                        1,
+                                        pos,
+                                        1,
+                                    );
+                                }
+                            }
+                            if !wrote_zero {
+                                let pos = img_infos.len();
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_view(dummy_view)
+                                        .image_layout(vk::ImageLayout::GENERAL),
+                                );
+                                push_run(
+                                    &mut write_runs,
+                                    spec.binding,
+                                    0,
+                                    ty,
+                                    spec.stage_flags_raw,
+                                    1,
+                                    pos,
+                                    1,
+                                );
+                            }
+                        } else {
+                            let start = img_infos.len();
+                            for i in 0..count {
+                                let raw_view = if is_extra_set {
+                                    sep_tex
+                                        .and_then(|slots| slots.get(&(i as usize)))
+                                        .map_or(dummy_view, |slot| slot.image_view)
+                                } else {
+                                    let b = spec.binding + i;
+                                    state.textures.get(&b).map_or(dummy_view, |&(v, _)| v)
+                                };
+                                let view = if raw_view == vk::ImageView::null()
+                                    || raw_view == dummy_view
+                                {
+                                    dummy_view
+                                } else {
+                                    live.image_view_or_dummy(raw_view)
+                                };
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_view(view)
+                                        .image_layout(vk::ImageLayout::GENERAL),
+                                );
+                            }
+                            push_run(
+                                &mut write_runs,
+                                spec.binding,
+                                0,
+                                ty,
+                                spec.stage_flags_raw,
+                                1,
+                                start,
+                                count as usize,
                             );
                         }
-                        push_run(
-                            &mut write_runs,
-                            spec.binding,
-                            ty,
-                            spec.stage_flags_raw,
-                            1,
-                            start,
-                            count as usize,
-                        );
                     }
                     vk::DescriptorType::SAMPLER => {
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
-                        let start = img_infos.len();
-                        for i in 0..count {
-                            let raw_sampler = if is_extra_set {
-                                sep_tex
-                                    .and_then(|slots| slots.get(i as usize))
-                                    .map_or(dummy_sampler, |slot| slot.sampler)
-                            } else {
-                                let b = spec.binding + i;
-                                state.textures.get(&b).map_or(dummy_sampler, |&(_, s)| s)
-                            };
-                            let sampler = if raw_sampler == dummy_sampler {
-                                dummy_sampler
-                            } else {
-                                live.sampler_or_dummy(raw_sampler)
-                            };
-                            img_infos.push(vk::DescriptorImageInfo::default().sampler(sampler));
+                        if sparse_extra && count > 1 {
+                            let mut wrote_zero = false;
+                            if let Some(slots) = sep_tex {
+                                for (&idx, slot) in slots.range(..(count as usize)) {
+                                    if slot.sampler == vk::Sampler::null() {
+                                        continue;
+                                    }
+                                    let Some(elem) = u32::try_from(idx).ok() else {
+                                        continue;
+                                    };
+                                    if elem == 0 {
+                                        wrote_zero = true;
+                                    }
+                                    let sampler = if slot.sampler == dummy_sampler {
+                                        dummy_sampler
+                                    } else {
+                                        live.sampler_or_dummy(slot.sampler)
+                                    };
+                                    let pos = img_infos.len();
+                                    img_infos
+                                        .push(vk::DescriptorImageInfo::default().sampler(sampler));
+                                    push_run(
+                                        &mut write_runs,
+                                        spec.binding,
+                                        elem,
+                                        ty,
+                                        spec.stage_flags_raw,
+                                        1,
+                                        pos,
+                                        1,
+                                    );
+                                }
+                            }
+                            if !wrote_zero {
+                                let pos = img_infos.len();
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default().sampler(dummy_sampler),
+                                );
+                                push_run(
+                                    &mut write_runs,
+                                    spec.binding,
+                                    0,
+                                    ty,
+                                    spec.stage_flags_raw,
+                                    1,
+                                    pos,
+                                    1,
+                                );
+                            }
+                        } else {
+                            let start = img_infos.len();
+                            for i in 0..count {
+                                let raw_sampler = if is_extra_set {
+                                    sep_tex
+                                        .and_then(|slots| slots.get(&(i as usize)))
+                                        .map_or(dummy_sampler, |slot| slot.sampler)
+                                } else {
+                                    let b = spec.binding + i;
+                                    state.textures.get(&b).map_or(dummy_sampler, |&(_, s)| s)
+                                };
+                                let sampler = if raw_sampler == vk::Sampler::null()
+                                    || raw_sampler == dummy_sampler
+                                {
+                                    dummy_sampler
+                                } else {
+                                    live.sampler_or_dummy(raw_sampler)
+                                };
+                                img_infos.push(vk::DescriptorImageInfo::default().sampler(sampler));
+                            }
+                            push_run(
+                                &mut write_runs,
+                                spec.binding,
+                                0,
+                                ty,
+                                spec.stage_flags_raw,
+                                1,
+                                start,
+                                count as usize,
+                            );
                         }
-                        push_run(
-                            &mut write_runs,
-                            spec.binding,
-                            ty,
-                            spec.stage_flags_raw,
-                            1,
-                            start,
-                            count as usize,
-                        );
                     }
                     vk::DescriptorType::STORAGE_IMAGE => {
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
-                        let start = img_infos.len();
-                        for i in 0..count {
-                            let raw_view = if is_extra_set {
-                                sep_img
-                                    .and_then(|slots| slots.get(i as usize))
-                                    .map_or(dummy_view, |slot| slot.image_view)
-                            } else {
-                                let b = spec.binding + i;
-                                state.images.get(&b).copied().unwrap_or(dummy_view)
-                            };
-                            let view = if raw_view == dummy_view {
-                                dummy_view
-                            } else {
-                                live.image_view_or_dummy(raw_view)
-                            };
-                            img_infos.push(
-                                vk::DescriptorImageInfo::default()
-                                    .image_view(view)
-                                    .image_layout(vk::ImageLayout::GENERAL),
+                        if sparse_extra && count > 1 {
+                            let mut wrote_zero = false;
+                            if let Some(slots) = sep_img {
+                                for (&idx, slot) in slots.range(..(count as usize)) {
+                                    if slot.image_view == vk::ImageView::null() {
+                                        continue;
+                                    }
+                                    let Some(elem) = u32::try_from(idx).ok() else {
+                                        continue;
+                                    };
+                                    if elem == 0 {
+                                        wrote_zero = true;
+                                    }
+                                    let view = if slot.image_view == dummy_view {
+                                        dummy_view
+                                    } else {
+                                        live.image_view_or_dummy(slot.image_view)
+                                    };
+                                    let pos = img_infos.len();
+                                    img_infos.push(
+                                        vk::DescriptorImageInfo::default()
+                                            .image_view(view)
+                                            .image_layout(vk::ImageLayout::GENERAL),
+                                    );
+                                    push_run(
+                                        &mut write_runs,
+                                        spec.binding,
+                                        elem,
+                                        ty,
+                                        spec.stage_flags_raw,
+                                        1,
+                                        pos,
+                                        1,
+                                    );
+                                }
+                            }
+                            if !wrote_zero {
+                                let pos = img_infos.len();
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_view(dummy_view)
+                                        .image_layout(vk::ImageLayout::GENERAL),
+                                );
+                                push_run(
+                                    &mut write_runs,
+                                    spec.binding,
+                                    0,
+                                    ty,
+                                    spec.stage_flags_raw,
+                                    1,
+                                    pos,
+                                    1,
+                                );
+                            }
+                        } else {
+                            let start = img_infos.len();
+                            for i in 0..count {
+                                let raw_view = if is_extra_set {
+                                    sep_img
+                                        .and_then(|slots| slots.get(&(i as usize)))
+                                        .map_or(dummy_view, |slot| slot.image_view)
+                                } else {
+                                    let b = spec.binding + i;
+                                    state.images.get(&b).copied().unwrap_or(dummy_view)
+                                };
+                                let view = if raw_view == vk::ImageView::null()
+                                    || raw_view == dummy_view
+                                {
+                                    dummy_view
+                                } else {
+                                    live.image_view_or_dummy(raw_view)
+                                };
+                                img_infos.push(
+                                    vk::DescriptorImageInfo::default()
+                                        .image_view(view)
+                                        .image_layout(vk::ImageLayout::GENERAL),
+                                );
+                            }
+                            push_run(
+                                &mut write_runs,
+                                spec.binding,
+                                0,
+                                ty,
+                                spec.stage_flags_raw,
+                                1,
+                                start,
+                                count as usize,
                             );
                         }
-                        push_run(
-                            &mut write_runs,
-                            spec.binding,
-                            ty,
-                            spec.stage_flags_raw,
-                            1,
-                            start,
-                            count as usize,
-                        );
                     }
                     vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
                         if texel_views.capacity() == 0 {
                             texel_views.reserve(total_descs);
                         }
-                        let start = texel_views.len();
-                        for i in 0..count {
-                            let raw_bv = if is_extra_set {
-                                sep_tex
-                                    .and_then(|slots| slots.get(i as usize))
-                                    .map_or(dummy_bv, |slot| slot.buffer_view)
-                            } else {
-                                let b = spec.binding + i;
-                                state.texel_buffers.get(&b).copied().unwrap_or(dummy_bv)
-                            };
-                            let bv = if raw_bv == dummy_bv {
-                                dummy_bv
-                            } else {
-                                live.buffer_view_or_dummy(raw_bv)
-                            };
-                            texel_views.push(bv);
+                        if sparse_extra && count > 1 {
+                            let mut wrote_zero = false;
+                            if let Some(slots) = sep_tex {
+                                for (&idx, slot) in slots.range(..(count as usize)) {
+                                    if slot.buffer_view == vk::BufferView::null() {
+                                        continue;
+                                    }
+                                    let Some(elem) = u32::try_from(idx).ok() else {
+                                        continue;
+                                    };
+                                    if elem == 0 {
+                                        wrote_zero = true;
+                                    }
+                                    let bv = if slot.buffer_view == dummy_bv {
+                                        dummy_bv
+                                    } else {
+                                        live.buffer_view_or_dummy(slot.buffer_view)
+                                    };
+                                    let pos = texel_views.len();
+                                    texel_views.push(bv);
+                                    push_run(
+                                        &mut write_runs,
+                                        spec.binding,
+                                        elem,
+                                        ty,
+                                        spec.stage_flags_raw,
+                                        2,
+                                        pos,
+                                        1,
+                                    );
+                                }
+                            }
+                            if !wrote_zero {
+                                let pos = texel_views.len();
+                                texel_views.push(dummy_bv);
+                                push_run(
+                                    &mut write_runs,
+                                    spec.binding,
+                                    0,
+                                    ty,
+                                    spec.stage_flags_raw,
+                                    2,
+                                    pos,
+                                    1,
+                                );
+                            }
+                        } else {
+                            let start = texel_views.len();
+                            for i in 0..count {
+                                let raw_bv = if is_extra_set {
+                                    sep_tex
+                                        .and_then(|slots| slots.get(&(i as usize)))
+                                        .map_or(dummy_bv, |slot| slot.buffer_view)
+                                } else {
+                                    let b = spec.binding + i;
+                                    state.texel_buffers.get(&b).copied().unwrap_or(dummy_bv)
+                                };
+                                let bv = if raw_bv == vk::BufferView::null() || raw_bv == dummy_bv {
+                                    dummy_bv
+                                } else {
+                                    live.buffer_view_or_dummy(raw_bv)
+                                };
+                                texel_views.push(bv);
+                            }
+                            push_run(
+                                &mut write_runs,
+                                spec.binding,
+                                0,
+                                ty,
+                                spec.stage_flags_raw,
+                                2,
+                                start,
+                                count as usize,
+                            );
                         }
-                        push_run(
-                            &mut write_runs,
-                            spec.binding,
-                            ty,
-                            spec.stage_flags_raw,
-                            2,
-                            start,
-                            count as usize,
-                        );
                     }
                     vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
                         if texel_views.capacity() == 0 {
                             texel_views.reserve(total_descs);
                         }
-                        let start = texel_views.len();
-                        for i in 0..count {
-                            let raw_bv = if is_extra_set {
-                                sep_img
-                                    .and_then(|slots| slots.get(i as usize))
-                                    .map_or(dummy_bv, |slot| slot.buffer_view)
-                            } else {
-                                let b = spec.binding + i;
-                                state
-                                    .image_buffers
-                                    .get(&b)
-                                    .or_else(|| state.texel_buffers.get(&b))
-                                    .copied()
-                                    .unwrap_or(dummy_bv)
-                            };
-                            let bv = if raw_bv == dummy_bv {
-                                dummy_bv
-                            } else {
-                                live.buffer_view_or_dummy(raw_bv)
-                            };
-                            texel_views.push(bv);
+                        if sparse_extra && count > 1 {
+                            let mut wrote_zero = false;
+                            if let Some(slots) = sep_img {
+                                for (&idx, slot) in slots.range(..(count as usize)) {
+                                    if slot.buffer_view == vk::BufferView::null() {
+                                        continue;
+                                    }
+                                    let Some(elem) = u32::try_from(idx).ok() else {
+                                        continue;
+                                    };
+                                    if elem == 0 {
+                                        wrote_zero = true;
+                                    }
+                                    let bv = if slot.buffer_view == dummy_bv {
+                                        dummy_bv
+                                    } else {
+                                        live.buffer_view_or_dummy(slot.buffer_view)
+                                    };
+                                    let pos = texel_views.len();
+                                    texel_views.push(bv);
+                                    push_run(
+                                        &mut write_runs,
+                                        spec.binding,
+                                        elem,
+                                        ty,
+                                        spec.stage_flags_raw,
+                                        2,
+                                        pos,
+                                        1,
+                                    );
+                                }
+                            }
+                            if !wrote_zero {
+                                let pos = texel_views.len();
+                                texel_views.push(dummy_bv);
+                                push_run(
+                                    &mut write_runs,
+                                    spec.binding,
+                                    0,
+                                    ty,
+                                    spec.stage_flags_raw,
+                                    2,
+                                    pos,
+                                    1,
+                                );
+                            }
+                        } else {
+                            let start = texel_views.len();
+                            for i in 0..count {
+                                let raw_bv = if is_extra_set {
+                                    sep_img
+                                        .and_then(|slots| slots.get(&(i as usize)))
+                                        .map_or(dummy_bv, |slot| slot.buffer_view)
+                                } else {
+                                    let b = spec.binding + i;
+                                    state
+                                        .image_buffers
+                                        .get(&b)
+                                        .or_else(|| state.texel_buffers.get(&b))
+                                        .copied()
+                                        .unwrap_or(dummy_bv)
+                                };
+                                let bv = if raw_bv == vk::BufferView::null() || raw_bv == dummy_bv {
+                                    dummy_bv
+                                } else {
+                                    live.buffer_view_or_dummy(raw_bv)
+                                };
+                                texel_views.push(bv);
+                            }
+                            push_run(
+                                &mut write_runs,
+                                spec.binding,
+                                0,
+                                ty,
+                                spec.stage_flags_raw,
+                                2,
+                                start,
+                                count as usize,
+                            );
                         }
-                        push_run(
-                            &mut write_runs,
-                            spec.binding,
-                            ty,
-                            spec.stage_flags_raw,
-                            2,
-                            start,
-                            count as usize,
-                        );
                     }
                     _ => {}
                 }
@@ -1558,10 +1976,11 @@ impl VulkanPipeline {
 
             let writes: Vec<vk::WriteDescriptorSet> = write_runs
                 .iter()
-                .map(|&(binding, _, ty, _, kind, start, len, _)| {
+                .map(|&(binding, _, dst_elem, ty, _, kind, start, len, _)| {
                     let base = vk::WriteDescriptorSet::default()
                         .dst_set(set)
                         .dst_binding(binding)
+                        .dst_array_element(dst_elem)
                         .descriptor_type(ty);
                     match kind {
                         0 => base.buffer_info(&buf_infos[start..start + len]),
@@ -1651,28 +2070,27 @@ impl VulkanPipeline {
         let (resolved, vertex_bindings, vertex_attribs) =
             self.resolve_buffers_for_draw(&state, kind, sub_id);
 
-        // Bail cleanly if an indexed/indirect draw lacks its required buffer.
-        match &kind {
-            DrawKind::Indexed { .. } if resolved.index_buffer.is_none() => return,
-            DrawKind::Indirect { .. } if resolved.indirect_buffer.is_none() => return,
-            DrawKind::IndexedIndirect { .. }
-                if resolved.index_buffer.is_none() || resolved.indirect_buffer.is_none() =>
-            {
-                return;
+        // Bail cleanly if an indexed/indirect draw lacks its required buffer,
+        // rolling back the reserved query slots so no unwritten slot is waited on.
+        let missing_buf = match &kind {
+            DrawKind::Indexed { .. } => resolved.index_buffer.is_none(),
+            DrawKind::Indirect { .. } => resolved.indirect_buffer.is_none(),
+            DrawKind::IndexedIndirect { .. } => {
+                resolved.index_buffer.is_none() || resolved.indirect_buffer.is_none()
             }
-            DrawKind::IndirectCount { .. }
-                if resolved.indirect_buffer.is_none() || resolved.count_buffer.is_none() =>
-            {
-                return;
+            DrawKind::IndirectCount { .. } => {
+                resolved.indirect_buffer.is_none() || resolved.count_buffer.is_none()
             }
-            DrawKind::IndexedIndirectCount { .. }
-                if resolved.index_buffer.is_none()
+            DrawKind::IndexedIndirectCount { .. } => {
+                resolved.index_buffer.is_none()
                     || resolved.indirect_buffer.is_none()
-                    || resolved.count_buffer.is_none() =>
-            {
-                return;
+                    || resolved.count_buffer.is_none()
             }
-            _ => {}
+            DrawKind::Direct { .. } => false,
+        };
+        if missing_buf {
+            self.counters.cancel_batched_draw(&resets, &queries);
+            return;
         }
 
         // 4b. Pre-build quad-to-triangle index buffer (outside recorder lock)
@@ -1793,6 +2211,12 @@ impl VulkanPipeline {
         let dev = self.device.device();
         let tf_ext = self.device.transform_feedback_loader();
         let mut rec = self.device.recorder();
+
+        let est_uab = Self::estimated_uab_descriptors(&rec, &layout_entry, &state, &resolved);
+        if est_uab > 0 {
+            rec.ensure_uab_headroom(&self.device, est_uab)
+                .expect("ensure UAB descriptor heap headroom");
+        }
 
         if !resets.is_empty() {
             rec.end_render_pass(&self.device);
@@ -2880,6 +3304,11 @@ impl Pipeline for VulkanPipeline {
         let dev = self.device.device();
         let mut rec = self.device.recorder();
         rec.end_render_pass(&self.device);
+        let est_uab = Self::estimated_uab_descriptors(&rec, &layout_entry, &state, &resolved);
+        if est_uab > 0 {
+            rec.ensure_uab_headroom(&self.device, est_uab)
+                .expect("ensure UAB descriptor heap headroom");
+        }
         let (_, cmd) = rec
             .ensure_recording(&self.device)
             .expect("ensure recording");

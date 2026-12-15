@@ -747,6 +747,44 @@ impl SaveDataStore {
         Ok(())
     }
 
+    /// Extend a save's data and journal sizes (`fsp-srv` `ExtendSaveDataFileSystem`,
+    /// cmd 32). Updates both extra-data blobs and the in-memory index entry.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSize` if either size is negative; `TargetNotFound` if no save
+    /// with `save_data_id` exists in `space`; `DataCorrupted` on host I/O error.
+    pub fn extend(
+        &self,
+        space: u8,
+        save_data_id: u64,
+        data_size: i64,
+        journal_size: i64,
+    ) -> Result<(), u32> {
+        if data_size < 0 || journal_size < 0 {
+            return Err(rc::INVALID_SIZE);
+        }
+        let mut extra = self.read_extra_data(Some(space), save_data_id)?;
+        extra.data_size = data_size;
+        extra.journal_size = journal_size;
+        let encoded = extra.encode();
+        let dir = {
+            let mut state = locked(&self.state);
+            self.ensure_loaded(&mut state);
+            let target_space = real_space_id(space);
+            let entry = state
+                .entries
+                .iter_mut()
+                .find(|e| e.save_data_id == save_data_id && e.space_id == target_space)
+                .ok_or(rc::TARGET_NOT_FOUND)?;
+            entry.size = data_size;
+            self.save_dir(entry.space_id, entry.attribute.ty, save_data_id)?
+        };
+        std::fs::write(dir.join("ExtraData1"), encoded).map_err(|_| rc::DATA_CORRUPTED)?;
+        std::fs::write(dir.join("ExtraData0"), encoded).map_err(|_| rc::DATA_CORRUPTED)?;
+        Ok(())
+    }
+
     /// All saves of a space, ordered by save-data id (the indexer enumeration
     /// order of the info readers).
     #[must_use]

@@ -188,6 +188,10 @@ pub struct BufferCache {
 
     /// Callback invoked when buffers are modified (rebind needed).
     buffers_modified_callback: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Monotonic counter incremented whenever an existing host buffer is
+    /// replaced/merged/recreated, so channel `BufferManager`s automatically
+    /// rebind to live handles instead of keeping stale deleted handles.
+    generation: u64,
 }
 
 impl BufferCache {
@@ -208,7 +212,15 @@ impl BufferCache {
             modified_cache: HashMap::new(),
             prune_caches: false,
             buffers_modified_callback: None,
+            generation: 0,
         }
+    }
+
+    /// Current buffer-backing generation (bumped whenever an existing buffer is
+    /// merged or replaced).
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Set callback for when buffers are modified and rebind is needed.
@@ -790,6 +802,7 @@ impl BufferCache {
         new_buffer.synchronize_memory(address, size);
 
         // Notify rebind needed.
+        self.generation = self.generation.wrapping_add(1);
         if let Some(ref cb) = self.buffers_modified_callback {
             cb();
         }
@@ -1238,6 +1251,7 @@ impl BufferCache {
     /// Notify that a buffer's backing handle changed (rebind required) and
     /// recreate any overlapping multi-range virtual buffers.
     pub fn buffer_backing_changed(&mut self, buffer: &Buffer) {
+        self.generation = self.generation.wrapping_add(1);
         if let Some(ref cb) = self.buffers_modified_callback {
             cb();
         }
@@ -1467,11 +1481,16 @@ mod tests {
         cache.create_buffer(0x5000, 0x1000, BufferStage::None);
 
         assert_eq!(cache.buffer_count(), 3);
+        let gen_before = cache.generation();
 
         // Create a buffer spanning all three.
         cache.create_buffer(0x1000, 0x5000, BufferStage::None);
 
         assert_eq!(cache.buffer_count(), 1);
+        assert!(
+            cache.generation() > gen_before,
+            "buffer merge must bump generation so BufferManagers rebind"
+        );
     }
 
     #[test]

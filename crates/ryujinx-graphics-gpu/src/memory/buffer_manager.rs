@@ -135,6 +135,9 @@ pub struct BufferManager {
     vertex_buffers_enable_mask: u32,
     transform_feedback_buffers_dirty: bool,
     rebind: bool,
+    /// Last observed [`BufferCache::generation`] so buffer merges/replacements
+    /// automatically force a full rebind across all stages.
+    last_cache_generation: u64,
 }
 
 impl BufferManager {
@@ -188,6 +191,7 @@ impl BufferManager {
             vertex_buffers_enable_mask: 0,
             transform_feedback_buffers_dirty: false,
             rebind: false,
+            last_cache_generation: 0,
         }
     }
 
@@ -583,6 +587,7 @@ impl BufferManager {
         buffer_cache: &BufferCache,
         support_buffer_updater: &mut super::support_buffer_updater::SupportBufferUpdater,
     ) {
+        self.last_cache_generation = buffer_cache.generation();
         let pipeline = renderer.pipeline();
         self.bind_buffers_single(pipeline, buffer_cache, &self.cp_storage_buffers, true);
         self.bind_buffers_single(pipeline, buffer_cache, &self.cp_uniform_buffers, false);
@@ -607,6 +612,11 @@ impl BufferManager {
         indexed: bool,
         support_buffer_updater: &mut super::support_buffer_updater::SupportBufferUpdater,
     ) {
+        let cache_gen = buffer_cache.generation();
+        if self.last_cache_generation != cache_gen {
+            self.rebind = true;
+            self.last_cache_generation = cache_gen;
+        }
         let pipeline = renderer.pipeline();
         // -- Index buffer --
         if indexed {

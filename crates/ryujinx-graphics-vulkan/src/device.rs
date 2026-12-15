@@ -241,6 +241,7 @@ struct OptionalDeviceExtensions {
     robustness2: bool,
     custom_border_color: bool,
     primitive_topology_list_restart: bool,
+    subgroup_size_control: bool,
 }
 
 /// Lock guard over [`VulkanDevice`]'s live descriptor/attachment handle sets,
@@ -290,6 +291,28 @@ impl LiveHandlesGuard<'_> {
     }
 }
 
+/// Hashable value key for deduplicating identical `vk::Sampler` objects so
+/// bindless sampler pools (up to 4,096 direct entries) never exceed Vulkan's
+/// `maxSamplerAllocationCount` limit (4,000 on Intel GPUs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SamplerCacheKey {
+    pub(crate) mag_filter: i32,
+    pub(crate) min_filter: i32,
+    pub(crate) mipmap_mode: i32,
+    pub(crate) address_u: i32,
+    pub(crate) address_v: i32,
+    pub(crate) address_w: i32,
+    pub(crate) mip_lod_bias_bits: u32,
+    pub(crate) anisotropy_enable: bool,
+    pub(crate) max_anisotropy_bits: u32,
+    pub(crate) compare_enable: bool,
+    pub(crate) compare_op: i32,
+    pub(crate) min_lod_bits: u32,
+    pub(crate) max_lod_bits: u32,
+    pub(crate) border_color: i32,
+    pub(crate) custom_border_bits: Option<[u32; 4]>,
+}
+
 /// A live Vulkan context: instance, chosen device, queue, allocator, batched
 /// command recorder, and pipeline/render-pass/layout caches.
 ///
@@ -300,6 +323,9 @@ pub struct VulkanDevice {
     recorder: parking_lot::Mutex<crate::cb_pool::CommandRecorder>,
     /// Live `VkImageView`/`VkBufferView`/`VkSampler` registry (leaf lock).
     live_handles: parking_lot::Mutex<LiveDescriptorHandles>,
+    /// Refcounted deduplication cache for `vk::Sampler` objects.
+    sampler_cache:
+        parking_lot::Mutex<std::collections::HashMap<SamplerCacheKey, (vk::Sampler, usize)>>,
     /// Cached render passes and framebuffers (with O(1) view invalidation).
     rp_cache: parking_lot::Mutex<crate::render_pass::RenderPassCache>,
     /// Cached descriptor set layouts and pipeline layouts.
@@ -344,6 +370,13 @@ pub struct VulkanDevice {
     /// Clamped physical-device sampler limits (`maxSamplerAnisotropy`, `maxSamplerLodBias`).
     max_sampler_anisotropy: f32,
     max_sampler_lod_bias: f32,
+    /// Global `UPDATE_AFTER_BIND` descriptor pool budget (`maxUpdateAfterBindDescriptorsInAllPools`).
+    max_uab_descriptors_in_all_pools: u64,
+    /// Native physical-device subgroup size (`VkPhysicalDeviceSubgroupProperties::subgroupSize`).
+    subgroup_size: u32,
+    /// Required subgroup size pinned on compute pipelines via `VK_EXT_subgroup_size_control`
+    /// (`Some(32)` to match Maxwell's 32-lane warp on variable-width GPUs like Intel Gen12+).
+    compute_required_subgroup_size: Option<u32>,
     /// Vulkan instance.
     instance: Instance,
     /// The Vulkan loader entry (kept alive for the instance's lifetime).
@@ -588,6 +621,7 @@ impl VulkanDevice {
         let robustness2_supported = exts.robustness2;
         let custom_border_ext = exts.custom_border_color;
         let list_restart_ext = exts.primitive_topology_list_restart;
+        let subgroup_size_control_ext = exts.subgroup_size_control;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -610,6 +644,8 @@ impl VulkanDevice {
         let mut custom_border_query = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
         let mut list_restart_query =
             vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
+        let mut subgroup_size_ctrl_query =
+            vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT::default();
         let mut feats2_query = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut vk11_supported)
             .push_next(&mut vk12_supported);
@@ -622,8 +658,36 @@ impl VulkanDevice {
         if list_restart_ext {
             feats2_query = feats2_query.push_next(&mut list_restart_query);
         }
+        if subgroup_size_control_ext {
+            feats2_query = feats2_query.push_next(&mut subgroup_size_ctrl_query);
+        }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_features2(physical_device, &mut feats2_query) };
+        // Query subgroup properties & optional subgroup-size-control properties
+        // up front so we can pin compute shaders to 32-lane warps (Maxwell warp
+        // width) on variable-SIMD GPUs (e.g. Intel Xe SIMD8/16/32) when legal.
+        let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut subgroup_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT::default();
+        let mut vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut props2_pre = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut vk12_props)
+            .push_next(&mut subgroup_props);
+        if subgroup_size_control_ext {
+            props2_pre = props2_pre.push_next(&mut subgroup_ctrl_props);
+        }
+        // SAFETY: `physical_device` came from `instance`.
+        unsafe { instance.get_physical_device_properties2(physical_device, &mut props2_pre) };
+        let subgroup_size = subgroup_props.subgroup_size.max(1);
+        let compute_required_subgroup_size = (subgroup_size_control_ext
+            && subgroup_size_ctrl_query.subgroup_size_control != 0
+            && subgroup_ctrl_props.min_subgroup_size <= 32
+            && subgroup_ctrl_props.max_subgroup_size >= 32
+            && subgroup_ctrl_props
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && u64::from(subgroup_ctrl_props.max_compute_workgroup_subgroups) * 32 >= 1024)
+            .then_some(32u32);
+        let subgroup_size_ctrl_supported = compute_required_subgroup_size.is_some();
         let custom_border_color = custom_border_ext
             && custom_border_query.custom_border_colors != 0
             && custom_border_query.custom_border_color_without_format != 0;
@@ -645,6 +709,8 @@ impl VulkanDevice {
         let shader_non_uniform_indexing = sampled_non_uniform && storage_non_uniform;
         let sampler_mirror_clamp_to_edge = vk12_supported.sampler_mirror_clamp_to_edge != 0;
         let descriptor_indexing = vk12_supported.descriptor_indexing != 0;
+        let ubo_uab = vk12_supported.descriptor_binding_uniform_buffer_update_after_bind != 0;
+        let ssbo_uab = vk12_supported.descriptor_binding_storage_buffer_update_after_bind != 0;
         let sampled_uab = vk12_supported.descriptor_binding_sampled_image_update_after_bind != 0;
         let storage_uab = vk12_supported.descriptor_binding_storage_image_update_after_bind != 0;
         let uniform_tb_uab =
@@ -669,6 +735,8 @@ impl VulkanDevice {
                 vk12_supported.shader_storage_texel_buffer_array_non_uniform_indexing != 0,
             )
             .runtime_descriptor_array(vk12_supported.runtime_descriptor_array != 0)
+            .descriptor_binding_uniform_buffer_update_after_bind(ubo_uab)
+            .descriptor_binding_storage_buffer_update_after_bind(ssbo_uab)
             .descriptor_binding_sampled_image_update_after_bind(sampled_uab)
             .descriptor_binding_storage_image_update_after_bind(storage_uab)
             .descriptor_binding_uniform_texel_buffer_update_after_bind(uniform_tb_uab)
@@ -690,6 +758,13 @@ impl VulkanDevice {
             vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
                 .primitive_topology_list_restart(list_restart_supported)
                 .primitive_topology_patch_list_restart(patch_list_restart_supported);
+        let mut subgroup_size_ctrl_enabled =
+            vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT::default()
+                .subgroup_size_control(subgroup_size_ctrl_supported)
+                .compute_full_subgroups(
+                    subgroup_size_ctrl_supported
+                        && subgroup_size_ctrl_query.compute_full_subgroups != 0,
+                );
 
         // Counter-query + core graphics features gated on device support.
         let (enabled_features, counter_caps) =
@@ -717,6 +792,9 @@ impl VulkanDevice {
         }
         if list_restart_supported || patch_list_restart_supported {
             device_info = device_info.push_next(&mut list_restart_enabled);
+        }
+        if subgroup_size_ctrl_supported {
+            device_info = device_info.push_next(&mut subgroup_size_ctrl_enabled);
         }
 
         // SAFETY: the create info is valid and outlives the call; the device is
@@ -756,12 +834,19 @@ impl VulkanDevice {
 
         // SAFETY: `physical_device` came from `instance`.
         let phys_props = unsafe { instance.get_physical_device_properties(physical_device) };
+        let max_uab_descriptors_in_all_pools =
+            if vk12_props.max_update_after_bind_descriptors_in_all_pools > 0 {
+                u64::from(vk12_props.max_update_after_bind_descriptors_in_all_pools)
+            } else {
+                1_048_576
+            };
         let max_sampler_anisotropy = phys_props.limits.max_sampler_anisotropy.max(1.0);
         let max_sampler_lod_bias = phys_props.limits.max_sampler_lod_bias.max(0.0);
 
         let result = Self {
             recorder: parking_lot::Mutex::new(recorder),
             live_handles: parking_lot::Mutex::new(initial_live),
+            sampler_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
             rp_cache: parking_lot::Mutex::new(crate::render_pass::RenderPassCache::default()),
             layout_cache: parking_lot::Mutex::new(
                 crate::pipeline_cache::PipelineLayoutCache::default(),
@@ -795,6 +880,9 @@ impl VulkanDevice {
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
+            max_uab_descriptors_in_all_pools,
+            subgroup_size,
+            compute_required_subgroup_size,
             instance,
             entry,
         };
@@ -852,6 +940,8 @@ impl VulkanDevice {
             &device_exts,
             ash::ext::primitive_topology_list_restart::NAME,
         );
+        let subgroup_size_control =
+            has_extension(&device_exts, ash::ext::subgroup_size_control::NAME);
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -874,6 +964,9 @@ impl VulkanDevice {
         if primitive_topology_list_restart {
             ptrs.push(ash::ext::primitive_topology_list_restart::NAME.as_ptr());
         }
+        if subgroup_size_control {
+            ptrs.push(ash::ext::subgroup_size_control::NAME.as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -883,6 +976,7 @@ impl VulkanDevice {
             robustness2,
             custom_border_color,
             primitive_topology_list_restart,
+            subgroup_size_control,
         }
     }
 
@@ -1212,6 +1306,18 @@ impl VulkanDevice {
     pub(crate) const fn descriptor_update_after_bind_supported(&self) -> bool {
         self.features
             .contains(DeviceFeatures::DESCRIPTOR_UPDATE_AFTER_BIND)
+    }
+
+    /// Global `UPDATE_AFTER_BIND` descriptor budget across all live pools.
+    pub(crate) const fn max_uab_descriptors_in_all_pools(&self) -> u64 {
+        self.max_uab_descriptors_in_all_pools
+    }
+
+    /// Required subgroup size pinned on compute pipelines (`Some(32)` when
+    /// `VK_EXT_subgroup_size_control` supports 32-lane compute subgroups).
+    #[must_use]
+    pub(crate) const fn compute_required_subgroup_size(&self) -> Option<u32> {
+        self.compute_required_subgroup_size
     }
 
     /// Whether Vulkan 1.2 `descriptorBindingPartiallyBound` is enabled.
@@ -1731,6 +1837,11 @@ impl VulkanDevice {
                 .max(1);
         caps.maximum_compute_shared_memory_size =
             i32::try_from(limits.max_compute_shared_memory_size).unwrap_or(i32::MAX);
+        caps.shader_subgroup_size = i32::try_from(
+            self.compute_required_subgroup_size
+                .unwrap_or(self.subgroup_size),
+        )
+        .unwrap_or(32);
         caps.maximum_supported_anisotropy = limits.max_sampler_anisotropy;
         caps.maximum_gpu_memory = device_local_memory;
         caps
@@ -5370,6 +5481,44 @@ impl VulkanDevice {
         self.create_sampler_from(&info)
     }
 
+    /// Create or share a refcounted `vk::Sampler` keyed by its exact state so
+    /// thousands of identical guest sampler descriptors share one Vulkan object.
+    pub(crate) fn acquire_cached_sampler(
+        &self,
+        key: SamplerCacheKey,
+        info: &vk::SamplerCreateInfo,
+    ) -> Result<vk::Sampler, VulkanError> {
+        let mut cache = self.sampler_cache.lock();
+        if let Some((sampler, ref_count)) = cache.get_mut(&key) {
+            *ref_count += 1;
+            return Ok(*sampler);
+        }
+        let sampler = self.create_sampler_from(info)?;
+        cache.insert(key, (sampler, 1));
+        Ok(sampler)
+    }
+
+    /// Decrement the refcount for a cached `vk::Sampler`, deferring its Vulkan
+    /// destruction once the last [`crate::VulkanSampler`] referencing it drops.
+    pub(crate) fn release_cached_sampler(&self, key: SamplerCacheKey) {
+        let destroy = {
+            let mut cache = self.sampler_cache.lock();
+            if let Some((_, ref_count)) = cache.get_mut(&key) {
+                if *ref_count > 1 {
+                    *ref_count -= 1;
+                    None
+                } else {
+                    cache.remove(&key).map(|(sampler, _)| sampler)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(sampler) = destroy {
+            self.defer_drop(crate::cb_pool::DeferredResource::Sampler(sampler), 0);
+        }
+    }
+
     /// Create a host sampler from a fully-built `vk::SamplerCreateInfo` (the GAL
     /// `Sampler` maps the whole `SamplerCreateInfo` and calls this).
     pub(crate) fn create_sampler_from(
@@ -5566,10 +5715,13 @@ impl Drop for VulkanDevice {
     fn drop(&mut self) {
         // 1. Drain all in-flight command buffers and reclaim deferred drops.
         self.recorder.lock().destroy(self);
-        // 2. Destroy cached pipelines, layouts, framebuffers, and render passes.
+        // 2. Destroy cached pipelines, layouts, framebuffers, render passes, and samplers.
         self.pso_cache.lock().destroy(self);
         self.layout_cache.lock().destroy(self);
         self.rp_cache.lock().destroy(self);
+        for (_, (sampler, _)) in self.sampler_cache.lock().drain() {
+            self.destroy_sampler(sampler);
+        }
         // 3. Destroy fallback dummy resources while the allocator is still live.
         if let Some(allocator) = self.allocator.as_ref() {
             self.dummy.destroy(&self.device, allocator);
@@ -6399,5 +6551,30 @@ mod tests {
         dev2.set_pipeline_cache_path(path.clone());
         drop(dev2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subgroup_capabilities_and_compute_warp_size_control() {
+        let Ok(dev) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let caps = dev.query_capabilities();
+        assert!(
+            caps.shader_subgroup_size >= 4
+                && u32::try_from(caps.shader_subgroup_size).is_ok_and(u32::is_power_of_two),
+            "shader_subgroup_size must be a valid power of two, got {}",
+            caps.shader_subgroup_size
+        );
+        if let Some(req) = dev.compute_required_subgroup_size() {
+            assert_eq!(
+                req, 32,
+                "compute required subgroup size must match Maxwell 32-lane warp"
+            );
+            assert_eq!(
+                caps.shader_subgroup_size, 32,
+                "reported shader_subgroup_size must match required compute warp size"
+            );
+        }
     }
 }

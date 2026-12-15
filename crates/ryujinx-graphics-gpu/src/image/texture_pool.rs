@@ -264,6 +264,11 @@ const fn is_rg(component: SwizzleComponent) -> bool {
 /// `TexturePool` (the cache-integrated half).
 pub struct TexturePool<R: Renderer> {
     pool: Pool<R, Arc<Texture<R>>, TextureDescriptor>,
+    /// Bitset of slots known to hold empty/unmapped/invalid descriptors so
+    /// bindless direct pool scans skip them in O(1) without reading guest RAM.
+    /// Cleared for modified IDs inside [`Self::invalidate_range_impl`]
+    /// (mirrors C# `TexturePool._invalidMap`).
+    invalid_map: Vec<u64>,
     /// Linked-list timestamp for the pool cache (`IPool` equivalent).
     pub cache_timestamp: u64,
 }
@@ -276,9 +281,57 @@ impl<R: Renderer + 'static> TexturePool<R> {
         address: u64,
         maximum_id: i32,
     ) -> Self {
+        let count = (maximum_id.max(-1) + 1) as usize;
+        let words = count.div_ceil(64);
         Self {
             pool: Pool::new(context, physical_memory, address, maximum_id),
+            invalid_map: vec![0u64; words],
             cache_timestamp: 0,
+        }
+    }
+
+    #[inline]
+    fn is_invalid_slot(&self, idx: usize) -> bool {
+        let word = idx >> 6;
+        word < self.invalid_map.len() && ((self.invalid_map[word] >> (idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn set_invalid_slot(&mut self, idx: usize) {
+        let word = idx >> 6;
+        if let Some(bits) = self.invalid_map.get_mut(word) {
+            *bits |= 1u64 << (idx & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_invalid_slot(invalid_map: &mut [u64], idx: usize) {
+        let word = idx >> 6;
+        if let Some(bits) = invalid_map.get_mut(word) {
+            *bits &= !(1u64 << (idx & 63));
+        }
+    }
+
+    /// Decode a 32-byte little-endian descriptor slice into a [`TextureDescriptor`].
+    #[inline]
+    fn decode_descriptor_bytes(bytes: &[u8]) -> TextureDescriptor {
+        let w = |i: usize| -> u32 {
+            u32::from_le_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ])
+        };
+        TextureDescriptor {
+            word0: w(0),
+            word1: w(1),
+            word2: w(2),
+            word3: w(3),
+            word4: w(4),
+            word5: w(5),
+            word6: w(6),
+            word7: w(7),
         }
     }
 
@@ -307,14 +360,76 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// `cache`.
     fn sync_with_cache(&mut self, cache: &mut TextureCache<R>) {
         let removed: std::cell::RefCell<Vec<Arc<Texture<R>>>> = std::cell::RefCell::new(Vec::new());
+        let invalid_map = std::cell::RefCell::new(std::mem::take(&mut self.invalid_map));
         self.pool.synchronize_memory(&|pool, addr, size| {
-            Self::invalidate_range_impl(pool, addr, size, &mut removed.borrow_mut());
+            Self::invalidate_range_impl(
+                pool,
+                &mut invalid_map.borrow_mut(),
+                addr,
+                size,
+                &mut removed.borrow_mut(),
+            );
         });
+        self.invalid_map = invalid_map.into_inner();
         for old in removed.into_inner() {
             if !old.is_disposed() && old.decrement_reference_count() {
                 cache.remove_texture_from_cache(&old);
             }
         }
+    }
+
+    #[inline]
+    fn sync_if_needed(&mut self, cache: &mut TextureCache<R>) {
+        let ctx_seq = self.pool.context().sequence_number();
+        if self.pool.sequence_number() != ctx_seq {
+            self.pool.set_sequence_number(ctx_seq);
+            self.sync_with_cache(cache);
+        }
+    }
+
+    /// Resolve a non-cached slot from its already-read [`TextureDescriptor`],
+    /// recording empty/unmapped slots in `invalid_map`.
+    fn resolve_slot_from_descriptor(
+        &mut self,
+        idx: usize,
+        descriptor: TextureDescriptor,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Option<Arc<Texture<R>>> {
+        // A pool index may point at an uninitialized guest heap slot;
+        // validate the descriptor address before decoding format,
+        // dimensions, or layout fields (mirrors Ryubing 1.4.8 TexturePool.cs).
+        let raw_gpu_va = descriptor.unpack_address();
+        if raw_gpu_va == 0 || !memory_manager.is_mapped(raw_gpu_va) {
+            self.set_invalid_slot(idx);
+            return None;
+        }
+        let (info, layer_size) = get_info(&descriptor);
+        let address = memory_manager.translate(info.gpu_address);
+        if address == crate::memory::PTE_UNMAPPED {
+            self.set_invalid_slot(idx);
+            return None;
+        }
+        let size_info = info.calculate_size_info(layer_size);
+        let range =
+            memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
+        // Pool-owned textures use `ForSampler` so the auto-delete cache does
+        // not also take ownership (the pool keeps them alive via its own
+        // reference count, mirroring C# `TexturePool.GetInternal`).
+        let Some(texture) = cache.find_or_create_texture(
+            address,
+            info,
+            TextureSearchFlags::FOR_SAMPLER,
+            Some(range),
+            layer_size,
+        ) else {
+            self.set_invalid_slot(idx);
+            return None;
+        };
+        texture.increment_reference_count();
+        self.pool.items_mut()[idx] = Some(Arc::clone(&texture));
+        self.pool.descriptor_cache_mut()[idx] = descriptor;
+        Some(texture)
     }
 
     /// Resolve descriptor `id` to its cached texture, creating it through
@@ -331,56 +446,132 @@ impl<R: Renderer + 'static> TexturePool<R> {
             return None;
         }
 
-        let ctx_seq = self.pool.context().sequence_number();
-        if self.pool.sequence_number() != ctx_seq {
-            self.pool.set_sequence_number(ctx_seq);
-            self.sync_with_cache(cache);
-        }
+        self.sync_if_needed(cache);
 
         let idx = id as usize;
         // Never return a previously disposed texture whose host allocation was
         // released (e.g. if evicted outside the pool); clear the slot and
         // re-resolve from the cache.
-        if self.pool.items()[idx]
-            .as_ref()
-            .is_some_and(|t| t.is_disposed())
-        {
+        if let Some(tex) = &self.pool.items()[idx] {
+            if !tex.is_disposed() {
+                return Some(Arc::clone(tex));
+            }
             self.pool.items_mut()[idx] = None;
         }
 
-        if self.pool.items()[idx].is_none() {
-            let descriptor = self.pool.get_descriptor(id);
-            // A pool index may point at an uninitialized guest heap slot;
-            // validate the descriptor address before decoding format,
-            // dimensions, or layout fields (mirrors Ryubing 1.4.8 TexturePool.cs).
-            let raw_gpu_va = descriptor.unpack_address();
-            if raw_gpu_va == 0 || !memory_manager.is_mapped(raw_gpu_va) {
-                return None;
-            }
-            let (info, layer_size) = get_info(&descriptor);
-            let address = memory_manager.translate(info.gpu_address);
-            if address == crate::memory::PTE_UNMAPPED {
-                return None;
-            }
-            let size_info = info.calculate_size_info(layer_size);
-            let range =
-                memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
-            // Pool-owned textures use `ForSampler` so the auto-delete cache does
-            // not also take ownership (the pool keeps them alive via its own
-            // reference count, mirroring C# `TexturePool.GetInternal`).
-            let texture = cache.find_or_create_texture(
-                address,
-                info,
-                TextureSearchFlags::FOR_SAMPLER,
-                Some(range),
-                layer_size,
-            )?;
-            texture.increment_reference_count();
-            self.pool.items_mut()[idx] = Some(texture);
-            self.pool.descriptor_cache_mut()[idx] = descriptor;
+        if self.is_invalid_slot(idx) {
+            return None;
         }
 
-        self.pool.items()[idx].clone()
+        let descriptor = self.pool.get_descriptor(id);
+        self.resolve_slot_from_descriptor(idx, descriptor, memory_manager, cache)
+    }
+
+    /// Bulk-scan `[0, count)` for a direct-from-pool bindless texture/image
+    /// array, returning only populated `(slot_idx, texture)` pairs.
+    ///
+    /// Uses `invalid_map` bitmask skipping (64 slots per `u64` check) and
+    /// 32 KiB contiguous physical-memory chunk reads instead of per-slot
+    /// `get_descriptor` calls, making 524,288-slot bindless pool scans run in
+    /// milliseconds on first touch and sub-millisecond on incremental updates.
+    pub fn scan_populated_direct(
+        &mut self,
+        count: i32,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Vec<(i32, Arc<Texture<R>>)> {
+        let limit = (count.max(0) as usize).min(self.pool.items().len());
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        self.sync_if_needed(cache);
+
+        const CHUNK_SLOTS: usize = 1024; // 1024 * 32B = 32 KiB per bulk read
+        const DESC_BYTES: usize = DESCRIPTOR_SIZE as usize;
+
+        let mut populated = Vec::new();
+        let mut chunk_buf: Vec<u8> = Vec::new();
+        let pool_base = self.pool.address();
+
+        let mut chunk_start = 0usize;
+        while chunk_start < limit {
+            let chunk_end = (chunk_start + CHUNK_SLOTS).min(limit);
+
+            // Fast check: skip 64-slot words where every slot is already marked
+            // invalid, and determine whether any slot in this chunk requires a
+            // guest memory read.
+            let mut needs_read = false;
+            let mut has_any_valid = false;
+            let mut idx = chunk_start;
+            while idx < chunk_end {
+                if (idx & 63) == 0 && idx + 64 <= chunk_end {
+                    let word = idx >> 6;
+                    if self.invalid_map[word] == u64::MAX {
+                        idx += 64;
+                        continue;
+                    }
+                }
+                if let Some(tex) = &self.pool.items()[idx] {
+                    if tex.is_disposed() {
+                        self.pool.items_mut()[idx] = None;
+                        needs_read = true;
+                    } else {
+                        has_any_valid = true;
+                    }
+                } else if !self.is_invalid_slot(idx) {
+                    needs_read = true;
+                }
+                idx += 1;
+            }
+
+            if !needs_read {
+                if has_any_valid {
+                    let items = self.pool.items();
+                    for (slot, item) in items[chunk_start..chunk_end].iter().enumerate() {
+                        if let Some(tex) = item {
+                            populated.push(((chunk_start + slot) as i32, Arc::clone(tex)));
+                        }
+                    }
+                }
+                chunk_start = chunk_end;
+                continue;
+            }
+
+            // Bulk-read the chunk's guest descriptors in a single call.
+            let byte_len = (chunk_end - chunk_start) * DESC_BYTES;
+            if chunk_buf.len() < byte_len {
+                chunk_buf.resize(byte_len, 0);
+            }
+            let chunk_addr = pool_base + (chunk_start as u64) * DESCRIPTOR_SIZE;
+            self.pool
+                .physical_memory()
+                .read_bytes(chunk_addr, &mut chunk_buf[..byte_len]);
+
+            for slot in chunk_start..chunk_end {
+                if let Some(tex) = &self.pool.items()[slot] {
+                    if !tex.is_disposed() {
+                        populated.push((slot as i32, Arc::clone(tex)));
+                        continue;
+                    }
+                    self.pool.items_mut()[slot] = None;
+                }
+                if self.is_invalid_slot(slot) {
+                    continue;
+                }
+                let off = (slot - chunk_start) * DESC_BYTES;
+                let desc = Self::decode_descriptor_bytes(&chunk_buf[off..off + DESC_BYTES]);
+                if let Some(tex) =
+                    self.resolve_slot_from_descriptor(slot, desc, memory_manager, cache)
+                {
+                    populated.push((slot as i32, tex));
+                }
+            }
+
+            chunk_start = chunk_end;
+        }
+
+        populated
     }
 
     /// Check if the pool was modified, returning the last sequence number
@@ -388,13 +579,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// a modification is detected). Synchronizes with guest memory on first
     /// access per frame. Mirrors C# `TexturePool.CheckModified`.
     pub fn check_modified(&mut self, cache: &mut TextureCache<R>) -> i32 {
-        let ctx_seq = self.pool.context().sequence_number();
-
-        if self.pool.sequence_number() != ctx_seq {
-            self.pool.set_sequence_number(ctx_seq);
-            self.sync_with_cache(cache);
-        }
-
+        self.sync_if_needed(cache);
         self.pool.modified_sequence_number()
     }
 
@@ -403,6 +588,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
     /// pool's `InvalidateRangeImpl`.
     fn invalidate_range_impl(
         pool: &mut Pool<R, Arc<Texture<R>>, TextureDescriptor>,
+        invalid_map: &mut [u64],
         address: u64,
         size: u64,
         removed: &mut Vec<Arc<Texture<R>>>,
@@ -425,6 +611,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 }
             }
 
+            Self::clear_invalid_slot(invalid_map, id);
             addr += DESCRIPTOR_SIZE;
         }
     }
@@ -533,6 +720,60 @@ mod tests {
 
         // An out-of-range descriptor id resolves to nothing.
         assert!(pool.get(99, &mm, &mut cache).is_none());
+    }
+
+    #[test]
+    fn texture_pool_invalid_map_caches_empty_slots_and_clears_on_modification() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::MemoryManager;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use std::sync::Arc;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x40000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let va_base: u64 = 0x0010_0000;
+        mm.map(0x0, va_base, 0x40000, crate::memory::PteKind::Pitch);
+
+        // Pool of 256 descriptors (8 KiB = two 4 KiB pages) at physical offset 0x1000.
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), 0x1000, 255);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Initial sync + bulk scan over all-zero descriptors yields nothing and marks every slot invalid.
+        ctx.advance_sequence();
+        let initial = pool.scan_populated_direct(256, &mm, &mut cache);
+        assert!(initial.is_empty());
+        assert!(pool.is_invalid_slot(0));
+        assert!(pool.is_invalid_slot(130));
+        assert!(pool.is_invalid_slot(255));
+
+        // Write a valid 2D descriptor at slot 130 (second 4 KiB page) via tracked write.
+        let tex_va = va_base + 0x10000;
+        let tex_desc: [u32; 8] = [
+            0,
+            tex_va as u32,
+            ((tex_va >> 32) as u32) & 0xFFFF,
+            0,
+            63 | (1 << 23),
+            31,
+            0,
+            0,
+        ];
+        let mut bytes = [0u8; 32];
+        for (i, w) in tex_desc.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        pm.write(0x1000 + 130 * 0x20, &bytes);
+        ctx.advance_sequence();
+
+        let populated = pool.scan_populated_direct(256, &mm, &mut cache);
+        assert_eq!(populated.len(), 1);
+        assert_eq!(populated[0].0, 130);
+        assert!(!pool.is_invalid_slot(130));
+        // Unmodified first 4 KiB page (slot 0) remains cached as invalid.
+        assert!(pool.is_invalid_slot(0));
     }
 
     #[test]

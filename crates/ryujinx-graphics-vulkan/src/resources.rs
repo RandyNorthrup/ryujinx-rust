@@ -10,6 +10,7 @@
 //!   filters (Bilinear, Nearest, Area, FSR 1.0), crop/flip/letterbox blit, and
 //!   screenshot capture.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -80,7 +81,7 @@ impl CounterEvent for VulkanCounterEvent {
 static NEXT_ARRAY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One bound entry in a [`VulkanImageArray`].
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ImageArraySlot {
     pub(crate) image_view: vk::ImageView,
     pub(crate) buffer_view: vk::BufferView,
@@ -88,10 +89,14 @@ pub(crate) struct ImageArraySlot {
 }
 
 /// Bindable array of storage images or storage texel buffers (`IImageArray`).
+///
+/// Backed by a sparse `BTreeMap` of populated slots so huge bindless pools
+/// (e.g. 524,288 entries) allocate O(populated) memory and never `memcpy`
+/// megabytes on single-slot updates.
 pub struct VulkanImageArray {
     id: u64,
     is_buffer: bool,
-    slots: Mutex<(u64, Arc<Vec<ImageArraySlot>>)>,
+    slots: Mutex<(u64, usize, Arc<BTreeMap<usize, ImageArraySlot>>)>,
 }
 
 impl Default for VulkanImageArray {
@@ -101,14 +106,14 @@ impl Default for VulkanImageArray {
 }
 
 impl VulkanImageArray {
-    /// Create a new image array of `size` slots.
+    /// Create a new image array of `size` logical slots.
     #[must_use]
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
             id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new((1, Arc::new(vec![ImageArraySlot::default(); len]))),
+            slots: Mutex::new((1, len, Arc::new(BTreeMap::new()))),
         }
     }
 
@@ -118,36 +123,39 @@ impl VulkanImageArray {
         self.is_buffer
     }
 
-    /// Number of slots in this array.
+    /// Logical number of slots in this array.
     ///
     /// # Panics
     ///
     /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.lock().expect("image array lock").1.len()
+        self.slots.lock().expect("image array lock").1
     }
 
-    /// Whether the array has zero slots.
+    /// Whether the array has zero logical slots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(id, version, slots)` for descriptor updates and caching.
-    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<Vec<ImageArraySlot>>) {
+    /// O(1) shared snapshot `(id, version, sparse_slots)` for descriptor updates and caching.
+    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<BTreeMap<usize, ImageArraySlot>>) {
         let guard = self.slots.lock().expect("image array lock");
-        (self.id, guard.0, Arc::clone(&guard.1))
+        (self.id, guard.0, Arc::clone(&guard.2))
     }
 
-    /// Snapshot the current array slots for descriptor updates.
+    /// Materialize a dense snapshot of the current array slots (used for small
+    /// inline arrays and tests).
     pub(crate) fn snapshot(&self) -> Vec<ImageArraySlot> {
-        self.slots
-            .lock()
-            .expect("image array lock")
-            .1
-            .as_ref()
-            .clone()
+        let guard = self.slots.lock().expect("image array lock");
+        let mut out = vec![ImageArraySlot::default(); guard.1];
+        for (&idx, &slot) in guard.2.as_ref() {
+            if let Some(dst) = out.get_mut(idx) {
+                *dst = slot;
+            }
+        }
+        out
     }
 }
 
@@ -158,33 +166,60 @@ impl ImageArray for VulkanImageArray {
         let Ok(start) = usize::try_from(index) else {
             return;
         };
+        let updates: Vec<ImageArraySlot> = images
+            .iter()
+            .map(|tex| {
+                let bv = tex.buffer_view();
+                if bv != vk::BufferView::null() || self.is_buffer {
+                    ImageArraySlot {
+                        image_view: vk::ImageView::null(),
+                        buffer_view: bv,
+                        is_buffer: true,
+                    }
+                } else {
+                    ImageArraySlot {
+                        image_view: tex.sampled_view(),
+                        buffer_view: vk::BufferView::null(),
+                        is_buffer: false,
+                    }
+                }
+            })
+            .collect();
         let mut guard = self.slots.lock().expect("image array lock");
-        let slots = Arc::make_mut(&mut guard.1);
-        if start + images.len() > slots.len() {
-            slots.resize(start + images.len(), ImageArraySlot::default());
+        let grows = start + updates.len() > guard.1;
+        let changed = grows
+            || updates.iter().enumerate().any(|(offset, slot)| {
+                let idx = start + offset;
+                let is_empty = slot.image_view == vk::ImageView::null()
+                    && slot.buffer_view == vk::BufferView::null();
+                match guard.2.get(&idx) {
+                    Some(prev) => is_empty || prev != slot,
+                    None => !is_empty,
+                }
+            });
+        if !changed {
+            return;
         }
-        for (offset, tex) in images.iter().enumerate() {
-            let bv = tex.buffer_view();
-            slots[start + offset] = if bv != vk::BufferView::null() || self.is_buffer {
-                ImageArraySlot {
-                    image_view: vk::ImageView::null(),
-                    buffer_view: bv,
-                    is_buffer: true,
-                }
+        if grows {
+            guard.1 = start + updates.len();
+        }
+        let slots = Arc::make_mut(&mut guard.2);
+        for (offset, slot) in updates.into_iter().enumerate() {
+            let idx = start + offset;
+            if slot.image_view == vk::ImageView::null()
+                && slot.buffer_view == vk::BufferView::null()
+            {
+                slots.remove(&idx);
             } else {
-                ImageArraySlot {
-                    image_view: tex.sampled_view(),
-                    buffer_view: vk::BufferView::null(),
-                    is_buffer: false,
-                }
-            };
+                slots.insert(idx, slot);
+            }
         }
         guard.0 = guard.0.wrapping_add(1);
     }
 }
 
 /// One bound entry in a [`VulkanTextureArray`].
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TextureArraySlot {
     pub(crate) image_view: vk::ImageView,
     pub(crate) buffer_view: vk::BufferView,
@@ -193,10 +228,14 @@ pub(crate) struct TextureArraySlot {
 }
 
 /// Bindable array of sampled textures + samplers (`ITextureArray`).
+///
+/// Backed by a sparse `BTreeMap` of populated slots so huge bindless pools
+/// (e.g. 524,288 entries) allocate O(populated) memory and never `memcpy`
+/// megabytes on single-slot updates.
 pub struct VulkanTextureArray {
     id: u64,
     is_buffer: bool,
-    slots: Mutex<(u64, Arc<Vec<TextureArraySlot>>)>,
+    slots: Mutex<(u64, usize, Arc<BTreeMap<usize, TextureArraySlot>>)>,
 }
 
 impl Default for VulkanTextureArray {
@@ -206,14 +245,14 @@ impl Default for VulkanTextureArray {
 }
 
 impl VulkanTextureArray {
-    /// Create a new texture+sampler array of `size` slots.
+    /// Create a new texture+sampler array of `size` logical slots.
     #[must_use]
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
             id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new((1, Arc::new(vec![TextureArraySlot::default(); len]))),
+            slots: Mutex::new((1, len, Arc::new(BTreeMap::new()))),
         }
     }
 
@@ -223,36 +262,39 @@ impl VulkanTextureArray {
         self.is_buffer
     }
 
-    /// Number of slots in this array.
+    /// Logical number of slots in this array.
     ///
     /// # Panics
     ///
     /// Panics if the internal mutex is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.lock().expect("texture array lock").1.len()
+        self.slots.lock().expect("texture array lock").1
     }
 
-    /// Whether the array has zero slots.
+    /// Whether the array has zero logical slots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(id, version, slots)` for descriptor updates and caching.
-    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<Vec<TextureArraySlot>>) {
+    /// O(1) shared snapshot `(id, version, sparse_slots)` for descriptor updates and caching.
+    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<BTreeMap<usize, TextureArraySlot>>) {
         let guard = self.slots.lock().expect("texture array lock");
-        (self.id, guard.0, Arc::clone(&guard.1))
+        (self.id, guard.0, Arc::clone(&guard.2))
     }
 
-    /// Snapshot the current array slots for descriptor updates.
+    /// Materialize a dense snapshot of the current array slots (used for small
+    /// inline arrays and tests).
     pub(crate) fn snapshot(&self) -> Vec<TextureArraySlot> {
-        self.slots
-            .lock()
-            .expect("texture array lock")
-            .1
-            .as_ref()
-            .clone()
+        let guard = self.slots.lock().expect("texture array lock");
+        let mut out = vec![TextureArraySlot::default(); guard.1];
+        for (&idx, &slot) in guard.2.as_ref() {
+            if let Some(dst) = out.get_mut(idx) {
+                *dst = slot;
+            }
+        }
+        out
     }
 }
 
@@ -270,12 +312,34 @@ impl TextureArray for VulkanTextureArray {
             return;
         };
         let mut guard = self.slots.lock().expect("texture array lock");
-        let slots = Arc::make_mut(&mut guard.1);
-        if start + samplers.len() > slots.len() {
-            slots.resize(start + samplers.len(), TextureArraySlot::default());
+        let grows = start + samplers.len() > guard.1;
+        let changed = grows
+            || samplers.iter().enumerate().any(|(offset, sampler)| {
+                let idx = start + offset;
+                let handle = sampler.handle();
+                match guard.2.get(&idx) {
+                    Some(prev) => prev.sampler != handle,
+                    None => handle != vk::Sampler::null(),
+                }
+            });
+        if !changed {
+            return;
         }
+        if grows {
+            guard.1 = start + samplers.len();
+        }
+        let slots = Arc::make_mut(&mut guard.2);
         for (offset, sampler) in samplers.iter().enumerate() {
-            slots[start + offset].sampler = sampler.handle();
+            let idx = start + offset;
+            let handle = sampler.handle();
+            let entry = slots.entry(idx).or_default();
+            entry.sampler = handle;
+            if entry.image_view == vk::ImageView::null()
+                && entry.buffer_view == vk::BufferView::null()
+                && entry.sampler == vk::Sampler::null()
+            {
+                slots.remove(&idx);
+            }
         }
         guard.0 = guard.0.wrapping_add(1);
     }
@@ -296,18 +360,52 @@ impl TextureArray for VulkanTextureArray {
             })
             .collect();
         let mut guard = self.slots.lock().expect("texture array lock");
-        let slots = Arc::make_mut(&mut guard.1);
-        if start + updates.len() > slots.len() {
-            slots.resize(start + updates.len(), TextureArraySlot::default());
+        let grows = start + updates.len() > guard.1;
+        let changed = grows
+            || updates
+                .iter()
+                .enumerate()
+                .any(|(offset, &(iv, bv, is_buf))| {
+                    let idx = start + offset;
+                    match guard.2.get(&idx) {
+                        Some(prev) => {
+                            let next_empty = iv == vk::ImageView::null()
+                                && bv == vk::BufferView::null()
+                                && prev.sampler == vk::Sampler::null();
+                            next_empty
+                                || prev.image_view != iv
+                                || prev.buffer_view != bv
+                                || prev.is_buffer != is_buf
+                        }
+                        None => iv != vk::ImageView::null() || bv != vk::BufferView::null(),
+                    }
+                });
+        if !changed {
+            return;
         }
+        if grows {
+            guard.1 = start + updates.len();
+        }
+        let slots = Arc::make_mut(&mut guard.2);
         for (offset, (iv, bv, is_buf)) in updates.into_iter().enumerate() {
-            let sampler = slots[start + offset].sampler;
-            slots[start + offset] = TextureArraySlot {
-                image_view: iv,
-                buffer_view: bv,
-                sampler,
-                is_buffer: is_buf,
-            };
+            let idx = start + offset;
+            let sampler = slots.get(&idx).map_or(vk::Sampler::null(), |s| s.sampler);
+            if iv == vk::ImageView::null()
+                && bv == vk::BufferView::null()
+                && sampler == vk::Sampler::null()
+            {
+                slots.remove(&idx);
+            } else {
+                slots.insert(
+                    idx,
+                    TextureArraySlot {
+                        image_view: iv,
+                        buffer_view: bv,
+                        sampler,
+                        is_buffer: is_buf,
+                    },
+                );
+            }
         }
         guard.0 = guard.0.wrapping_add(1);
         drop(guard);
@@ -995,6 +1093,19 @@ mod tests {
         assert_eq!(tex_snap.len(), 4);
         assert_eq!(tex_snap[2].image_view, tex.sampled_view());
         assert_eq!(tex_snap[2].sampler, sampler.handle());
+
+        // Large bindless pools (e.g. 524,288 entries) remain sparse in `snapshot_arc`.
+        let big = VulkanTextureArray::new(524_288, false);
+        assert_eq!(big.len(), 524_288);
+        big.set_textures(500_000, &[&tex]);
+        let (_id, ver1, sparse) = big.snapshot_arc();
+        assert_eq!(sparse.len(), 1);
+        assert_eq!(sparse[&500_000].image_view, tex.sampled_view());
+
+        // Re-binding identical handles must be a no-op so descriptor set caches stay hot.
+        big.set_textures(500_000, &[&tex]);
+        let (_id, ver2, _) = big.snapshot_arc();
+        assert_eq!(ver1, ver2, "identical set_textures must not bump version");
     }
 
     #[test]

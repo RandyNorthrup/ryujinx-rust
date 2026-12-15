@@ -409,6 +409,31 @@ impl VulkanCounters {
         (resets, queries)
     }
 
+    /// Roll back query slots reserved by [`Self::begin_batched_draw`] when the
+    /// caller bails out before recording resets/begin/end into the command buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the counter lock is poisoned.
+    pub fn cancel_batched_draw(&self, resets: &[(vk::QueryPool, u32)], queries: &[DrawQuery]) {
+        let mut inner = self.inner.lock().expect("counter lock");
+        let rollback = |counter: &mut RegularCounter| {
+            let Some(pool) = counter.pool.as_ref() else {
+                return;
+            };
+            let handle = pool.handle();
+            if queries.iter().any(|q| q.pool == handle) {
+                counter.used_slots = counter.used_slots.saturating_sub(1);
+            }
+            if resets.iter().any(|&(p, _)| p == handle) {
+                counter.needs_reset = true;
+            }
+        };
+        rollback(&mut inner.occlusion);
+        rollback(&mut inner.primitives);
+        rollback(&mut inner.transform_feedback);
+    }
+
     /// Flush all pending GPU work, fold any recorded query slots into the
     /// current span, and return the divisor-scaled running total.
     ///

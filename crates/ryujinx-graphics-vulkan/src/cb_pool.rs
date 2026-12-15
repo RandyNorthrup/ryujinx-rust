@@ -141,6 +141,7 @@ struct ReservedSlot {
     active_pool: usize,
     uab_descriptor_pools: Vec<vk::DescriptorPool>,
     active_uab_pool: usize,
+    uab_reserved_descriptors: u64,
     /// Per-command-buffer cache of already-populated Set 4+ bindless array
     /// descriptor sets keyed by `(layout, array_id, array_version)`.
     cached_extra_sets: HashMap<(vk::DescriptorSetLayout, u64, u64), vk::DescriptorSet>,
@@ -237,6 +238,7 @@ impl CommandRecorder {
                 active_pool: 0,
                 uab_descriptor_pools: Vec::new(),
                 active_uab_pool: 0,
+                uab_reserved_descriptors: 0,
                 cached_extra_sets: HashMap::new(),
                 deferred: Vec::new(),
                 deferred_byte_weight: 0,
@@ -351,16 +353,31 @@ impl CommandRecorder {
         }
         // SAFETY: fence is signaled and not referenced by any submit.
         unsafe { dev.reset_fences(&[slot.fence]) }?;
-        for &dp in &slot.descriptor_pools {
+        if let Some(&first_dp) = slot.descriptor_pools.first() {
+            // SAFETY: all command buffers referencing sets from `first_dp` have completed.
+            unsafe { dev.reset_descriptor_pool(first_dp, vk::DescriptorPoolResetFlags::empty()) }?;
+        }
+        // Destroy any overflow standard pools beyond the primary reusable pool
+        // so transient spikes do not retain excess descriptor pools across slots.
+        for dp in slot
+            .descriptor_pools
+            .drain(1.min(slot.descriptor_pools.len())..)
+        {
             // SAFETY: all command buffers referencing sets from `dp` have completed.
-            unsafe { dev.reset_descriptor_pool(dp, vk::DescriptorPoolResetFlags::empty()) }?;
+            unsafe { dev.destroy_descriptor_pool(dp, None) };
         }
         slot.active_pool = 0;
-        for &dp in &slot.uab_descriptor_pools {
+        // Destroy `UPDATE_AFTER_BIND` pools on slot retirement (matching C#
+        // `DescriptorPoolHolder.DestroyIfDone`): drivers such as Intel Vulkan
+        // allocate UAB pools out of a finite device-global bindless heap, so
+        // keeping UAB pools permanently alive across all 16 CB slots exhausts
+        // and fragments the global heap (`VK_ERROR_FRAGMENTATION`).
+        for dp in slot.uab_descriptor_pools.drain(..) {
             // SAFETY: all command buffers referencing sets from `dp` have completed.
-            unsafe { dev.reset_descriptor_pool(dp, vk::DescriptorPoolResetFlags::empty()) }?;
+            unsafe { dev.destroy_descriptor_pool(dp, None) };
         }
         slot.active_uab_pool = 0;
+        slot.uab_reserved_descriptors = 0;
         slot.cached_extra_sets.clear();
         slot.cmd_count = 0;
         slot.deferred_byte_weight = 0;
@@ -468,14 +485,74 @@ impl CommandRecorder {
     ///
     /// Returns [`VulkanError`] if an auto-flush fails.
     pub fn note_command(&mut self, device: &VulkanDevice) -> Result<(), VulkanError> {
+        let uab_slot_cap =
+            (device.max_uab_descriptors_in_all_pools().saturating_mul(3) / 4).max(65_536);
         let should_flush = if let Some(idx) = self.active_slot {
             self.slots[idx].cmd_count += 1;
             self.slots[idx].cmd_count >= MAX_COMMANDS_PER_CB
+                || self.slots[idx].uab_reserved_descriptors >= uab_slot_cap
         } else {
             false
         };
         if should_flush {
             self.flush(device)?;
+        }
+        Ok(())
+    }
+
+    /// Total `UPDATE_AFTER_BIND` descriptors currently reserved across all
+    /// live pools in all slots.
+    #[must_use]
+    pub fn total_uab_reserved_descriptors(&self) -> u64 {
+        self.slots
+            .iter()
+            .map(|s| s.uab_reserved_descriptors)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Ensure sufficient device-global `UPDATE_AFTER_BIND` descriptor heap
+    /// headroom before beginning a draw or compute dispatch (must be called
+    /// outside an active render pass if a flush is needed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if flushing or reclaiming in-flight slots fails.
+    pub fn ensure_uab_headroom(
+        &mut self,
+        device: &VulkanDevice,
+        needed: u64,
+    ) -> Result<(), VulkanError> {
+        if needed == 0 {
+            return Ok(());
+        }
+        let max_uab = device.max_uab_descriptors_in_all_pools().max(65_536);
+        let safe_cap = (max_uab.saturating_mul(7) / 8).max(65_536);
+
+        // Non-blocking reclaim of already finished submissions first.
+        self.reclaim(device, false)?;
+
+        // Wait on oldest in-flight submissions first before flushing the active
+        // command buffer (so cached Set 4+ bindless sets stay warm when other
+        // retired slots free enough room).
+        while self.total_uab_reserved_descriptors().saturating_add(needed) > safe_cap
+            && !self.queued.is_empty()
+        {
+            self.reclaim(device, true)?;
+        }
+
+        // Only flush the active command buffer if it itself still leaves too
+        // little headroom for `needed`.
+        if let Some(idx) = self.active_slot {
+            let active_uab = self.slots[idx].uab_reserved_descriptors;
+            let total_uab = self.total_uab_reserved_descriptors();
+            if active_uab > 0 && total_uab.saturating_add(needed) > safe_cap {
+                self.flush(device)?;
+                while self.total_uab_reserved_descriptors().saturating_add(needed) > safe_cap
+                    && !self.queued.is_empty()
+                {
+                    self.reclaim(device, true)?;
+                }
+            }
         }
         Ok(())
     }
@@ -521,27 +598,22 @@ impl CommandRecorder {
     ) -> Result<vk::DescriptorSet, VulkanError> {
         let (slot_idx, _) = self.ensure_recording(device)?;
         let dev = device.device();
-        let slot = &mut self.slots[slot_idx];
-        let (pools, active_pool) = if update_after_bind {
-            (&mut slot.uab_descriptor_pools, &mut slot.active_uab_pool)
-        } else {
-            (&mut slot.descriptor_pools, &mut slot.active_pool)
-        };
         let layouts = [layout];
-        let mut created_fresh = false;
 
+        // First try any existing pools already attached to the active slot.
         loop {
-            if *active_pool >= pools.len() {
-                let dp = create_descriptor_pool(
-                    dev,
-                    min_descriptors,
-                    update_after_bind,
-                    required_counts,
-                )?;
-                pools.push(dp);
-                created_fresh = true;
-            }
-            let dp = pools[*active_pool];
+            let dp = {
+                let slot = &self.slots[slot_idx];
+                let (pools, active_pool) = if update_after_bind {
+                    (&slot.uab_descriptor_pools, slot.active_uab_pool)
+                } else {
+                    (&slot.descriptor_pools, slot.active_pool)
+                };
+                pools.get(active_pool).copied()
+            };
+            let Some(dp) = dp else {
+                break;
+            };
             let alloc_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(dp)
                 .set_layouts(&layouts);
@@ -552,12 +624,157 @@ impl CommandRecorder {
                     vk::Result::ERROR_OUT_OF_POOL_MEMORY
                     | vk::Result::ERROR_FRAGMENTED_POOL
                     | vk::Result::ERROR_FRAGMENTATION,
-                ) if !created_fresh => {
-                    *active_pool += 1;
+                ) => {
+                    let slot = &mut self.slots[slot_idx];
+                    if update_after_bind {
+                        slot.active_uab_pool += 1;
+                    } else {
+                        slot.active_pool += 1;
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
         }
+
+        // No existing pool fit: create a fresh pool sized to `required_counts`.
+        // On `UPDATE_AFTER_BIND` heap fragmentation (`VK_ERROR_FRAGMENTATION` /
+        // `VK_ERROR_OUT_OF_POOL_MEMORY`), fall back to an exact single-set pool
+        // and reclaim retired/in-flight slots to return their UAB pools to the
+        // driver's global bindless descriptor heap before retrying.
+        let mut exact_single = false;
+        loop {
+            match create_descriptor_pool(
+                dev,
+                min_descriptors,
+                update_after_bind,
+                required_counts,
+                exact_single,
+            ) {
+                Ok((dp, reserved_descs)) => {
+                    let alloc_info = vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(dp)
+                        .set_layouts(&layouts);
+                    // SAFETY: `dp` belongs to this device and `layout` is live.
+                    match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
+                        Ok(sets) => {
+                            let slot = &mut self.slots[slot_idx];
+                            if update_after_bind {
+                                slot.active_uab_pool = slot.uab_descriptor_pools.len();
+                                slot.uab_descriptor_pools.push(dp);
+                                slot.uab_reserved_descriptors =
+                                    slot.uab_reserved_descriptors.saturating_add(reserved_descs);
+                            } else {
+                                slot.active_pool = slot.descriptor_pools.len();
+                                slot.descriptor_pools.push(dp);
+                            }
+                            return Ok(sets[0]);
+                        }
+                        Err(
+                            e @ (vk::Result::ERROR_OUT_OF_POOL_MEMORY
+                            | vk::Result::ERROR_FRAGMENTED_POOL
+                            | vk::Result::ERROR_FRAGMENTATION),
+                        ) => {
+                            // Do not leak a freshly created pool that failed allocation.
+                            // SAFETY: `dp` has zero allocated sets and is unused.
+                            unsafe { dev.destroy_descriptor_pool(dp, None) };
+                            if !self.recover_descriptor_heap(
+                                device,
+                                slot_idx,
+                                update_after_bind,
+                                &mut exact_single,
+                            )? {
+                                eprintln!(
+                                    "[vk-desc] allocate_descriptor_sets failed uab={update_after_bind} \
+                                     err={e:?} req={required_counts:?} slot_uab={} total_uab={} \
+                                     max_uab={} queued={}",
+                                    self.slots[slot_idx].uab_reserved_descriptors,
+                                    self.total_uab_reserved_descriptors(),
+                                    device.max_uab_descriptors_in_all_pools(),
+                                    self.queued.len(),
+                                );
+                                return Err(e.into());
+                            }
+                        }
+                        Err(e) => {
+                            // SAFETY: `dp` has zero allocated sets and is unused.
+                            unsafe { dev.destroy_descriptor_pool(dp, None) };
+                            return Err(e.into());
+                        }
+                    }
+                }
+                Err(VulkanError::Vk(
+                    e @ (vk::Result::ERROR_OUT_OF_POOL_MEMORY
+                    | vk::Result::ERROR_FRAGMENTED_POOL
+                    | vk::Result::ERROR_FRAGMENTATION),
+                )) => {
+                    if !self.recover_descriptor_heap(
+                        device,
+                        slot_idx,
+                        update_after_bind,
+                        &mut exact_single,
+                    )? {
+                        eprintln!(
+                            "[vk-desc] create_descriptor_pool failed uab={update_after_bind} \
+                             err={e:?} req={required_counts:?} slot_uab={} total_uab={} \
+                             max_uab={} queued={}",
+                            self.slots[slot_idx].uab_reserved_descriptors,
+                            self.total_uab_reserved_descriptors(),
+                            device.max_uab_descriptors_in_all_pools(),
+                            self.queued.len(),
+                        );
+                        return Err(VulkanError::Vk(e));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Attempt to free descriptor-heap space after a pool creation/allocation
+    /// fragmentation error. Returns `Ok(true)` if the caller should retry.
+    fn recover_descriptor_heap(
+        &mut self,
+        device: &VulkanDevice,
+        active_slot_idx: usize,
+        update_after_bind: bool,
+        exact_single: &mut bool,
+    ) -> Result<bool, VulkanError> {
+        // First retry with an exact 1-set pool so we minimize contiguous heap
+        // reservation before stalling on the GPU queue.
+        if update_after_bind && !*exact_single {
+            *exact_single = true;
+            return Ok(true);
+        }
+        // Destroy any pools left on idle (non-active, non-in-flight) slots.
+        let dev = device.device();
+        let mut freed_any = false;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if idx == active_slot_idx || slot.in_use || slot.in_flight {
+                continue;
+            }
+            for dp in slot.uab_descriptor_pools.drain(..) {
+                // SAFETY: slot is idle and not referenced by any GPU work.
+                unsafe { dev.destroy_descriptor_pool(dp, None) };
+                freed_any = true;
+            }
+            slot.active_uab_pool = 0;
+            slot.uab_reserved_descriptors = 0;
+        }
+        if freed_any {
+            return Ok(true);
+        }
+        // Reclaim completed in-flight slots, or wait for the oldest in-flight
+        // slot to finish so its `reset_slot` destroys its UAB pools.
+        let before = self.queued.len();
+        self.reclaim(device, false)?;
+        if self.queued.len() < before {
+            return Ok(true);
+        }
+        if !self.queued.is_empty() {
+            self.reclaim(device, true)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Defer destruction of `resource` until the current (or latest in-flight)
@@ -579,7 +796,11 @@ impl CommandRecorder {
             self.slots[idx].deferred_byte_weight = self.slots[idx]
                 .deferred_byte_weight
                 .saturating_add(byte_weight);
-            if self.slots[idx].deferred_byte_weight >= MIN_BYTE_WEIGHT_FOR_FLUSH {
+            // Never auto-flush while a render pass is open: the caller is still
+            // recording commands into the active command buffer.
+            if self.active_render_pass.is_none()
+                && self.slots[idx].deferred_byte_weight >= MIN_BYTE_WEIGHT_FOR_FLUSH
+            {
                 let _ = self.flush(device);
             }
         } else if let Some(&idx) = self.queued.back() {
@@ -712,35 +933,59 @@ impl CommandRecorder {
     }
 }
 
-/// Create a generous chunk `VkDescriptorPool` capable of serving many draws per
-/// command buffer without per-draw pool churn, scaled up if `min_descriptors`
-/// exceeds the default per-type capacity (for large Set 4+ texture/image arrays).
-fn create_descriptor_pool(
-    device: &ash::Device,
+/// Compute `(max_sets, pool_sizes)` for a chunked or `UPDATE_AFTER_BIND`
+/// `VkDescriptorPool`, guaranteeing every `(DescriptorType, count)` in
+/// `required_counts` fits while avoiding excessive descriptor reservations on
+/// drivers with a finite device-global `UPDATE_AFTER_BIND` descriptor heap.
+fn compute_descriptor_pool_sizes(
     min_descriptors: u32,
     update_after_bind: bool,
     required_counts: &[(vk::DescriptorType, u32)],
-) -> Result<vk::DescriptorPool, VulkanError> {
+    exact_single: bool,
+) -> (u32, Vec<vk::DescriptorPoolSize>) {
     if update_after_bind {
-        if !required_counts.is_empty() && min_descriptors > 1024 {
-            let max_sets = if min_descriptors >= 16384 { 2 } else { 4 };
-            let mult = if min_descriptors >= 16384 { 1 } else { 2 };
-            let pool_sizes: Vec<vk::DescriptorPoolSize> = required_counts
+        if !required_counts.is_empty() {
+            let total_required: u32 = required_counts
+                .iter()
+                .map(|&(_, c)| c.max(1))
+                .fold(0u32, u32::saturating_add);
+            let max_single = required_counts
+                .iter()
+                .map(|&(_, c)| c.max(1))
+                .max()
+                .unwrap_or(1)
+                .max(min_descriptors);
+            let max_sets = if exact_single || total_required >= 16_384 || max_single >= 16_384 {
+                1
+            } else if total_required >= 4_096 {
+                2
+            } else if total_required >= 1_024 {
+                4
+            } else if total_required >= 256 {
+                8
+            } else {
+                16
+            };
+            let pool_sizes = required_counts
                 .iter()
                 .map(|&(ty, count)| vk::DescriptorPoolSize {
                     ty,
-                    descriptor_count: count.saturating_mul(mult).max(count),
+                    descriptor_count: count.max(1).saturating_mul(max_sets),
                 })
                 .collect();
-            let info = vk::DescriptorPoolCreateInfo::default()
-                .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
-                .max_sets(max_sets)
-                .pool_sizes(&pool_sizes);
-            // SAFETY: valid create info; pool destroyed in `CommandRecorder::destroy`.
-            return Ok(unsafe { device.create_descriptor_pool(&info, None) }?);
+            return (max_sets, pool_sizes);
         }
-        let floor = min_descriptors.saturating_mul(2).max(1024);
-        let pool_sizes = [
+        let max_sets = if exact_single { 1 } else { 8 };
+        let floor = min_descriptors.max(1).saturating_mul(max_sets).max(64);
+        let pool_sizes = vec![
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: floor,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: floor,
+            },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 descriptor_count: floor,
@@ -766,15 +1011,11 @@ fn create_descriptor_pool(
                 descriptor_count: floor,
             },
         ];
-        let info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
-            .max_sets(32)
-            .pool_sizes(&pool_sizes);
-        // SAFETY: valid create info; pool destroyed in `CommandRecorder::destroy`.
-        return Ok(unsafe { device.create_descriptor_pool(&info, None) }?);
+        return (max_sets, pool_sizes);
     }
+
     let floor = min_descriptors.saturating_mul(2).max(1);
-    let pool_sizes = [
+    let mut pool_sizes = vec![
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::UNIFORM_BUFFER,
             descriptor_count: (POOL_MAX_SETS * 8).max(floor),
@@ -808,9 +1049,98 @@ fn create_descriptor_pool(
             descriptor_count: (POOL_MAX_SETS * 4).max(floor),
         },
     ];
+    for &(ty, count) in required_counts {
+        let needed = count.max(1).saturating_mul(2);
+        if let Some(entry) = pool_sizes.iter_mut().find(|p| p.ty == ty) {
+            entry.descriptor_count = entry.descriptor_count.max(needed);
+        } else {
+            pool_sizes.push(vk::DescriptorPoolSize {
+                ty,
+                descriptor_count: needed,
+            });
+        }
+    }
+    (POOL_MAX_SETS, pool_sizes)
+}
+
+/// Create a chunked or `UPDATE_AFTER_BIND` `VkDescriptorPool` sized to fit
+/// `required_counts`, returning `(pool, total_reserved_descriptors)`.
+fn create_descriptor_pool(
+    device: &ash::Device,
+    min_descriptors: u32,
+    update_after_bind: bool,
+    required_counts: &[(vk::DescriptorType, u32)],
+    exact_single: bool,
+) -> Result<(vk::DescriptorPool, u64), VulkanError> {
+    let (max_sets, pool_sizes) = compute_descriptor_pool_sizes(
+        min_descriptors,
+        update_after_bind,
+        required_counts,
+        exact_single,
+    );
+    let reserved: u64 = pool_sizes
+        .iter()
+        .map(|ps| u64::from(ps.descriptor_count))
+        .fold(0u64, u64::saturating_add);
+    let flags = if update_after_bind {
+        vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND
+    } else {
+        vk::DescriptorPoolCreateFlags::empty()
+    };
     let info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(POOL_MAX_SETS)
+        .flags(flags)
+        .max_sets(max_sets)
         .pool_sizes(&pool_sizes);
-    // SAFETY: valid create info; pool destroyed in `CommandRecorder::destroy`.
-    Ok(unsafe { device.create_descriptor_pool(&info, None) }?)
+    // SAFETY: valid create info; pool destroyed in `reset_slot` or `CommandRecorder::destroy`.
+    Ok((
+        unsafe { device.create_descriptor_pool(&info, None) }?,
+        reserved,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk;
+
+    use super::compute_descriptor_pool_sizes;
+
+    #[test]
+    fn uab_pool_sizes_fit_multi_binding_sums_and_buffer_types() {
+        let req = [
+            (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 3072),
+            (vk::DescriptorType::UNIFORM_BUFFER, 4),
+        ];
+        let (max_sets, sizes) = compute_descriptor_pool_sizes(1024, true, &req, false);
+        assert!(max_sets >= 1);
+        let cis = sizes
+            .iter()
+            .find(|s| s.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .expect("COMBINED_IMAGE_SAMPLER present");
+        assert!(cis.descriptor_count >= 3072);
+        let ubo = sizes
+            .iter()
+            .find(|s| s.ty == vk::DescriptorType::UNIFORM_BUFFER)
+            .expect("UNIFORM_BUFFER present");
+        assert!(ubo.descriptor_count >= 4);
+    }
+
+    #[test]
+    fn uab_exact_single_fallback_minimizes_heap_footprint() {
+        let req = [(vk::DescriptorType::SAMPLED_IMAGE, 512)];
+        let (max_sets, sizes) = compute_descriptor_pool_sizes(512, true, &req, true);
+        assert_eq!(max_sets, 1);
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[0].descriptor_count, 512);
+    }
+
+    #[test]
+    fn regular_pool_sizes_grow_for_large_required_counts() {
+        let req = [(vk::DescriptorType::STORAGE_IMAGE, 4096)];
+        let (_max_sets, sizes) = compute_descriptor_pool_sizes(512, false, &req, false);
+        let si = sizes
+            .iter()
+            .find(|s| s.ty == vk::DescriptorType::STORAGE_IMAGE)
+            .expect("STORAGE_IMAGE present");
+        assert!(si.descriptor_count >= 8192);
+    }
 }

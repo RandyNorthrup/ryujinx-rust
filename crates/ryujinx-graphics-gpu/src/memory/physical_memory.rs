@@ -230,6 +230,32 @@ impl PhysicalMemory {
     // Read operations
     // -----------------------------------------------------------------------
 
+    /// Reads raw bytes from physical memory into `data` without triggering
+    /// read tracking or allocating a temporary buffer.
+    pub fn read_bytes(&self, address: u64, data: &mut [u8]) {
+        self.cpu_memory.read(address, data);
+    }
+
+    /// Reads a `Copy` struct from physical memory without triggering read
+    /// tracking or allocating a temporary `Vec<u8>`.
+    ///
+    /// Used by descriptor pools (`Pool::get_descriptor`), whose memory is
+    /// already write-tracked by `MultiRegionHandle` (mirrors Ryubing C#
+    /// `Pool.GetDescriptorRef` calling `PhysicalMemory.GetSpan(..., tracked: false)`).
+    pub fn read_struct_untracked<T: Copy>(&self, address: u64) -> T {
+        let mut result = MaybeUninit::<T>::uninit();
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                result.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of::<T>(),
+            )
+        };
+        self.cpu_memory.read(address, bytes);
+        // SAFETY: `cpu_memory.read` initializes every byte of `bytes`
+        // (zero-filling any unmapped pages), and `T` is a POD `Copy` struct.
+        unsafe { result.assume_init() }
+    }
+
     /// Reads a `Copy` struct from physical memory at the given address.
     ///
     /// # Safety
@@ -628,14 +654,16 @@ pub(crate) mod tests {
 
     impl MockCpuMemory {
         fn new(size: usize) -> Self {
+            let tracking = ryujinx_memory::tracking::MemoryTracking::new(
+                Box::new(NoopTrackableMemory),
+                4096,
+                false,
+            );
+            tracking.map(0, size as u64);
             Self {
                 data: Mutex::new(vec![0u8; size]),
                 tracking_signals: Mutex::new(Vec::new()),
-                tracking: ryujinx_memory::tracking::MemoryTracking::new(
-                    Box::new(NoopTrackableMemory),
-                    4096,
-                    false,
-                ),
+                tracking,
             }
         }
     }
@@ -647,12 +675,19 @@ pub(crate) mod tests {
             data.copy_from_slice(&mem[s..s + data.len()]);
         }
         fn write(&self, va: u64, data: &[u8]) {
+            {
+                let mut mem = self.data.lock().unwrap();
+                let s = va as usize;
+                mem[s..s + data.len()].copy_from_slice(data);
+            }
+            let _ =
+                self.tracking
+                    .virtual_memory_event(va, data.len() as u64, true, false, None, false);
+        }
+        fn write_untracked(&self, va: u64, data: &[u8]) {
             let mut mem = self.data.lock().unwrap();
             let s = va as usize;
             mem[s..s + data.len()].copy_from_slice(data);
-        }
-        fn write_untracked(&self, va: u64, data: &[u8]) {
-            self.write(va, data);
         }
         fn get_span(&self, va: u64, size: usize, _tracked: bool) -> Vec<u8> {
             let mem = self.data.lock().unwrap();

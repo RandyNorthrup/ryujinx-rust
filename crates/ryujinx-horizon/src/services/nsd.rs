@@ -33,6 +33,14 @@ pub mod command {
     pub const GET_NAS_API_FQDN: u32 = 42;
     /// `GetNasApiFqdnEx`.
     pub const GET_NAS_API_FQDN_EX: u32 = 43;
+    /// `IsChangeEnvironmentIdentifierDisabled() -> bool`.
+    pub const IS_CHANGE_ENV_DISABLED: u32 = 63;
+    /// `GetApplicationServerEnvironmentType() -> u8` (10.0.0+).
+    pub const GET_APPLICATION_SERVER_ENVIRONMENT_TYPE: u32 = 100;
+    /// `SetApplicationServerEnvironmentType(u8)` (10.0.0+).
+    pub const SET_APPLICATION_SERVER_ENVIRONMENT_TYPE: u32 = 101;
+    /// `DeleteApplicationServerEnvironmentType()` (10.0.0+).
+    pub const DELETE_APPLICATION_SERVER_ENVIRONMENT_TYPE: u32 = 102;
 }
 
 /// `nsd:u` / `nsd:a` (`IManager`) IPC service.
@@ -40,6 +48,7 @@ pub mod command {
 pub struct NsdManager {
     environment: String,
     change_disabled: bool,
+    app_server_env_override: Option<u8>,
 }
 
 impl Default for NsdManager {
@@ -55,6 +64,20 @@ impl NsdManager {
         Self {
             environment: "lp1".to_owned(),
             change_disabled: false,
+            app_server_env_override: None,
+        }
+    }
+
+    fn application_server_environment_type(&self) -> u8 {
+        if let Some(overridden) = self.app_server_env_override {
+            return overridden;
+        }
+        match self.environment.get(..2) {
+            Some("lp") => 1, // ApplicationServerEnvironmentType::Lp
+            Some("sd") => 2, // ApplicationServerEnvironmentType::Sd
+            Some("sp") => 3, // ApplicationServerEnvironmentType::Sp
+            Some("dp") => 4, // ApplicationServerEnvironmentType::Dp
+            _ => 0,          // ApplicationServerEnvironmentType::None
         }
     }
 
@@ -154,6 +177,23 @@ impl IpcService for NsdManager {
                 reply.recv_data = Self::fixed_cstr(&fqdn, 0x100);
                 reply
             }
+            command::IS_CHANGE_ENV_DISABLED => {
+                ServiceReply::ok(u32::from(self.change_disabled).to_le_bytes().to_vec())
+            }
+            command::GET_APPLICATION_SERVER_ENVIRONMENT_TYPE => {
+                let env_ty = self.application_server_environment_type();
+                ServiceReply::ok(u32::from(env_ty).to_le_bytes().to_vec())
+            }
+            command::SET_APPLICATION_SERVER_ENVIRONMENT_TYPE => {
+                if let Some(&b) = ctx.input.first() {
+                    self.app_server_env_override = Some(b);
+                }
+                ServiceReply::ok(vec![])
+            }
+            command::DELETE_APPLICATION_SERVER_ENVIRONMENT_TYPE => {
+                self.app_server_env_override = None;
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -187,5 +227,60 @@ mod tests {
         assert_eq!(reply.result, 0);
         let text = String::from_utf8_lossy(&reply.recv_data);
         assert!(text.starts_with("e0d67c509fb203858ebcb2fe3f88c2aa-lp1.baas.nintendo.com"));
+    }
+
+    #[test]
+    fn application_server_environment_type_and_change_disabled_round_trip() {
+        let mut nsd = NsdManager::new();
+        let req = HipcMessage::default();
+
+        // Default "lp1" maps to ApplicationServerEnvironmentType::Lp (1).
+        let env_ty = nsd.dispatch(&ServiceContext {
+            command_id: command::GET_APPLICATION_SERVER_ENVIRONMENT_TYPE,
+            input: &[],
+            request: &req,
+        });
+        assert_eq!(env_ty.result, 0);
+        assert_eq!(env_ty.output.first().copied(), Some(1));
+
+        // Override to Sp (3), verify, then delete override back to Lp (1).
+        let set_reply = nsd.dispatch(&ServiceContext {
+            command_id: command::SET_APPLICATION_SERVER_ENVIRONMENT_TYPE,
+            input: &[3],
+            request: &req,
+        });
+        assert_eq!(set_reply.result, 0);
+        let env_ty2 = nsd.dispatch(&ServiceContext {
+            command_id: command::GET_APPLICATION_SERVER_ENVIRONMENT_TYPE,
+            input: &[],
+            request: &req,
+        });
+        assert_eq!(env_ty2.output.first().copied(), Some(3));
+        let del_reply = nsd.dispatch(&ServiceContext {
+            command_id: command::DELETE_APPLICATION_SERVER_ENVIRONMENT_TYPE,
+            input: &[],
+            request: &req,
+        });
+        assert_eq!(del_reply.result, 0);
+        let env_ty3 = nsd.dispatch(&ServiceContext {
+            command_id: command::GET_APPLICATION_SERVER_ENVIRONMENT_TYPE,
+            input: &[],
+            request: &req,
+        });
+        assert_eq!(env_ty3.output.first().copied(), Some(1));
+
+        // SetChangeEnvironmentIdentifierDisabled / IsChangeEnvironmentIdentifierDisabled.
+        let _ = nsd.dispatch(&ServiceContext {
+            command_id: command::SET_CHANGE_ENV_DISABLED,
+            input: &[1],
+            request: &req,
+        });
+        let disabled = nsd.dispatch(&ServiceContext {
+            command_id: command::IS_CHANGE_ENV_DISABLED,
+            input: &[],
+            request: &req,
+        });
+        assert_eq!(disabled.result, 0);
+        assert_eq!(disabled.output.first().copied(), Some(1));
     }
 }
