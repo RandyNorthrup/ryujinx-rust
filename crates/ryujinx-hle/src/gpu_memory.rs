@@ -257,13 +257,13 @@ struct GuestWritableBlock {
 impl WritableBlock for GuestWritableBlock {
     fn write(&self, va: u64, data: &[u8]) {
         signal(&self.inner, va, data.len() as u64, true, false, None);
-        self.inner.view.write(va, data);
+        self.inner.view.write_backing(va, data);
         // Re-signal if the async GPU thread reprotected this range mid-copy.
         signal(&self.inner, va, data.len() as u64, true, false, None);
     }
 
     fn write_untracked(&self, va: u64, data: &[u8]) {
-        self.inner.view.write(va, data);
+        self.inner.view.write_backing(va, data);
     }
 }
 
@@ -377,25 +377,25 @@ impl GuestCpuMemory {
 
 impl CpuMemoryBackend for GuestCpuMemory {
     fn read(&self, va: u64, data: &mut [u8]) {
-        self.inner.view.read(va, data);
+        self.inner.view.read_backing(va, data);
     }
 
     fn write(&self, va: u64, data: &[u8]) {
         signal(&self.inner, va, data.len() as u64, true, false, None);
-        self.inner.view.write(va, data);
+        self.inner.view.write_backing(va, data);
         // Re-signal if the async GPU thread reprotected this range mid-copy.
         signal(&self.inner, va, data.len() as u64, true, false, None);
     }
 
     fn write_untracked(&self, va: u64, data: &[u8]) {
-        self.inner.view.write(va, data);
+        self.inner.view.write_backing(va, data);
     }
 
     fn get_span(&self, va: u64, size: usize, tracked: bool) -> Vec<u8> {
         if tracked {
             signal(&self.inner, va, size as u64, false, false, None);
         }
-        self.inner.view.read_vec(va, size)
+        self.inner.view.read_vec_backing(va, size)
     }
 
     fn get_host_regions(&self, va: u64, size: u64) -> Vec<HostMemoryRange> {
@@ -451,7 +451,7 @@ impl CpuMemoryBackend for GuestCpuMemory {
                 inner: Arc::clone(&self.inner),
             }),
             va,
-            self.inner.view.read_vec(va, size),
+            self.inner.view.read_vec_backing(va, size),
             tracked,
         )
     }
@@ -460,11 +460,11 @@ impl CpuMemoryBackend for GuestCpuMemory {
         // C# `MemoryManagerHostMapped.WriteWithRedundancyCheck`: signal a READ
         // (the data flows CPU -> GPU; no invalidation), compare, copy on change.
         signal(&self.inner, va, data.len() as u64, false, false, None);
-        let current = self.inner.view.read_vec(va, data.len());
+        let current = self.inner.view.read_vec_backing(va, data.len());
         if current == data {
             return false;
         }
-        self.inner.view.write(va, data);
+        self.inner.view.write_backing(va, data);
         true
     }
 
@@ -621,10 +621,10 @@ mod tests {
         handle.reprotect(false);
         assert!(!handle.dirty());
 
-        // An untracked write skips `signal_memory_tracking`, so it must fault
-        // into the tracking consultant and recover -- the store retries once
-        // the protection is lifted.
-        mem.write_untracked(base + 16, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        // A guest-view store (emulating a JIT guest write) faults on the
+        // write-protected page, enters the tracking consultant, recovers, and
+        // retries once write protection is lifted.
+        mem.inner.view.write(base + 16, &[0xAA, 0xBB, 0xCC, 0xDD]);
 
         assert!(handle.dirty(), "fault-driven event dirties the handle");
         assert_eq!(
@@ -656,7 +656,7 @@ mod tests {
 
         for i in 0..200u8 {
             handle.reprotect(false);
-            mem.write_untracked(
+            mem.inner.view.write(
                 base + 32,
                 &[i, i.wrapping_add(1), i.wrapping_add(2), i.wrapping_add(3)],
             );
@@ -725,9 +725,11 @@ mod tests {
         new_handle.reprotect(false);
         assert!(!new_handle.dirty());
 
-        // An unsignalled write (emulating a JIT guest store) must fault on
+        // A guest-view store (emulating a JIT guest store) must fault on
         // `PAGE_READONLY` and mark both handles dirty.
-        mem.write_untracked(alias_va + 24, &[0x11, 0x22, 0x33, 0x44]);
+        mem.inner
+            .view
+            .write(alias_va + 24, &[0x11, 0x22, 0x33, 0x44]);
         assert!(
             new_handle.dirty(),
             "guest store after unmap+remap must fault and dirty new handle"
@@ -746,7 +748,7 @@ mod tests {
             .page_table_mut()
             .set_memory_permission(src_va, PAGE_SIZE, KMemoryPermission::READ_AND_WRITE)
             .expect("set_memory_permission");
-        mem.write_untracked(src_va + 32, &[0x55, 0x66, 0x77, 0x88]);
+        mem.inner.view.write(src_va + 32, &[0x55, 0x66, 0x77, 0x88]);
         assert!(
             heap_handle.dirty(),
             "guest store after KPageTable reprotect must still fault and dirty handle"
@@ -793,12 +795,45 @@ mod tests {
             )
             .expect("partially unmap upper half");
 
-        // An unsignalled guest write to the surviving tracked page must STILL
-        // fault on `PAGE_READONLY` and mark `handle` dirty.
-        mem.write_untracked(tracked_va + 16, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        // A guest-view store to the surviving tracked page must STILL fault on
+        // `PAGE_READONLY` and mark `handle` dirty.
+        mem.inner
+            .view
+            .write(tracked_va + 16, &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert!(
             handle.dirty(),
             "surviving tracked page must keep PAGE_READONLY across partial unmap"
         );
+    }
+
+    #[test]
+    fn write_untracked_and_read_bypass_noaccess_inside_external_flush() {
+        use ryujinx_memory::tracking::RegionFlags;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mem, base) = mapped_backend(2);
+        let mem = Arc::new(mem);
+        let handle = mem.begin_tracking(base, PAGE_SIZE, 0, RegionFlags::NONE);
+        handle.reprotect(false);
+
+        let flushed = Arc::new(AtomicBool::new(false));
+        let flushed_cb = Arc::clone(&flushed);
+        let mem_cb = Arc::clone(&mem);
+        // Register a read-tracking action (protects guest page as PAGE_NOACCESS)
+        // that calls `write_untracked` from inside the VEH handler — mirroring
+        // `Buffer::external_flush`.
+        handle.register_action(Box::new(move |addr, _size| {
+            mem_cb.write_untracked(addr, &[0x42, 0x43, 0x44, 0x45]);
+            flushed_cb.store(true, Ordering::Release);
+        }));
+
+        // A guest-view read must fault on PAGE_NOACCESS, run the action
+        // (which uses the unprotected backing alias without nested faulting),
+        // lift protection, and observe the flushed bytes.
+        let mut guest_read = [0u8; 4];
+        mem.inner.view.read(base, &mut guest_read);
+        assert!(flushed.load(Ordering::Acquire));
+        assert_eq!(guest_read, [0x42, 0x43, 0x44, 0x45]);
     }
 }

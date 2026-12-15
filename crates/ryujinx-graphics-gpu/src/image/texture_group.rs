@@ -448,6 +448,34 @@ impl<R: Renderer> TextureGroup<R> {
         }
     }
 
+    /// Clear GPU-modified flags on tracking handles whose guest physical
+    /// regions overlap `unmap_range` and force them dirty so subsequent writes
+    /// into recycled physical pages re-upload from guest memory. Mirrors C#
+    /// `TextureGroup.ClearModified(MultiRange)`.
+    pub(crate) fn clear_modified_range(&self, unmap_range: &MultiRange) {
+        let storage_range = self.storage_range.lock();
+        if !storage_range.overlaps_with(unmap_range) {
+            return;
+        }
+        let handles = self.handles.lock();
+        for group in handles.iter() {
+            let mut overlaps = false;
+            for handle in group.handles() {
+                let h_range = MultiRange::single(handle.real_address(), handle.real_size());
+                if h_range.overlaps_with(unmap_range) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if overlaps {
+                group.set_modified(false);
+                for handle in group.handles() {
+                    handle.force_dirty();
+                }
+            }
+        }
+    }
+
     /// Whether any tracking handle in the group is currently marked GPU-modified.
     pub(crate) fn any_modified(&self) -> bool {
         self.handles.lock().iter().any(|g| g.modified())

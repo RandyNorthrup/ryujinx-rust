@@ -449,6 +449,10 @@ pub struct GraphicsPipelineKey {
     pub logic_op_enable: bool,
     /// Raw `VkLogicOp`.
     pub logic_op_raw: i32,
+    /// Alpha-to-coverage multisample enable (`set_multisample_state`).
+    pub alpha_to_coverage_enable: bool,
+    /// Alpha-to-one multisample enable (`set_multisample_state`).
+    pub alpha_to_one_enable: bool,
     /// Per-color-attachment blend keys (`0..render_pass_key.color_count`).
     pub color_blends: [ColorBlendAttachmentKey; MAX_COLOR_ATTACHMENTS],
     /// Number of viewports/scissors (typically 1).
@@ -597,7 +601,9 @@ impl PipelineCacheStore {
             });
 
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(key.render_pass_key.samples);
+            .rasterization_samples(key.render_pass_key.samples)
+            .alpha_to_coverage_enable(key.alpha_to_coverage_enable)
+            .alpha_to_one_enable(key.alpha_to_one_enable && device.alpha_to_one_supported());
 
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(key.depth_test && key.render_pass_key.has_depth_stencil())
@@ -854,6 +860,8 @@ pub(crate) const fn make_graphics_pipeline_key(
     depth_stencil: &DepthStencilState,
     logic_op_enable: bool,
     logic_op: vk::LogicOp,
+    alpha_to_coverage_enable: bool,
+    alpha_to_one_enable: bool,
     color_blends: [ColorBlendAttachmentKey; MAX_COLOR_ATTACHMENTS],
     viewport_count: u32,
 ) -> GraphicsPipelineKey {
@@ -882,6 +890,8 @@ pub(crate) const fn make_graphics_pipeline_key(
         stencil_back: StencilOpKey::from_vk(depth_stencil.stencil_back),
         logic_op_enable,
         logic_op_raw: logic_op.as_raw(),
+        alpha_to_coverage_enable,
+        alpha_to_one_enable,
         color_blends,
         viewport_count,
     }

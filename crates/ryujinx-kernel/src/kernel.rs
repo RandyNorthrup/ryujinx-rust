@@ -1353,14 +1353,6 @@ impl KernelContext {
         self.block_thread_timed(current_tid, true);
     }
 
-    /// Rotate `current_tid` to the tail of its active core's priority queue
-    /// (identical to `svcSleepThread(0)`), modeling Horizon's IPC block-and-reenqueue
-    /// so a thread looping on non-blocking `svcSendSyncRequest` cannot starve
-    /// equal-priority peers on the same core.
-    pub fn yield_same_priority_on_core(&mut self, current_tid: ThreadId) {
-        self.yield_thread_with_mode(current_tid, 0);
-    }
-
     /// Execute Horizon `svcSleepThread(timeout <= 0)` cooperative yields:
     /// `0` = `Yield`, `-1` = `YieldWithLoadBalancing`, `-2` = `YieldToAnyThread`
     /// (mirrors C# `KScheduler.Yield*`).
@@ -2718,7 +2710,12 @@ impl KernelContext {
     /// the CPU runtime calls this periodically to deliver those signals. (In
     /// C# every event is a kernel `KEvent` whose `Signal()` runs the
     /// scheduler directly; this reconciliation is the HLE-host equivalent.)
-    pub fn reconcile_sync_waits(&mut self) {
+    ///
+    /// Returns `true` if at least one waiting thread was woken.
+    pub fn reconcile_sync_waits(&mut self) -> bool {
+        if self.sync_waits.is_empty() {
+            return false;
+        }
         let ready: Vec<(ThreadId, WaitTarget)> = self
             .sync_waits
             .iter()
@@ -2730,10 +2727,14 @@ impl KernelContext {
                     .map(|t| (*tid, *t))
             })
             .collect();
+        if ready.is_empty() {
+            return false;
+        }
         for (tid, target) in &ready {
             self.complete_sync_wait(*tid, *target);
         }
         self.wake_threads(&ready.iter().map(|(tid, _)| *tid).collect::<Vec<_>>());
+        true
     }
 
     /// Reads-and-clears the completed `svcWaitSynchronization` result for `tid`
@@ -6084,5 +6085,35 @@ mod tests {
             "PI de-boost on svcArbitrateUnlock must prepend current thread ahead of same-prio sibling"
         );
         assert_eq!(sel[1], Some(audio));
+    }
+
+    #[test]
+    fn reconcile_sync_waits_reports_woke_and_beats_timeout() {
+        let (mut kernel, pid, waiter) = kernel_with_thread();
+        let event = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::threading::KReadableEvent::new(),
+        ));
+        let handle = kernel
+            .register_service_event(pid, std::sync::Arc::clone(&event))
+            .unwrap();
+        let mut guest = MockGuest::new();
+        guest.write_memory(0x1000, &handle.to_le_bytes());
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, 1);
+        guest.write_register(3, 5_000_000); // 5 ms finite timeout
+        kernel
+            .handle_svc(svc::WAIT_SYNCHRONIZATION, &mut guest, waiter)
+            .unwrap();
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        assert!(!kernel.reconcile_sync_waits());
+
+        // Host signals the service event right as the timer races:
+        // calling `reconcile_sync_waits` first delivers `Success` (0) instead of `TimedOut`.
+        let wait_gen = kernel.current_wait_generation(waiter);
+        event.lock().unwrap().signal();
+        assert!(kernel.reconcile_sync_waits());
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+        assert!(!kernel.condvar_timeout_for_generation(waiter, wait_gen));
+        assert_eq!(kernel.take_sync_result(waiter), (0, 0));
     }
 }

@@ -151,6 +151,25 @@ impl AudioOutputSystem {
         tags
     }
 
+    /// Pops up to `max` already-released buffer tags and synchronizes
+    /// `buffer_event` under a single session lock without forcing an immediate
+    /// backend `update()`. Mirrors C# `AudioOutputSystem.GetReleasedBuffer`:
+    /// buffer release pacing is driven by the periodic 5 ms update worker,
+    /// preventing instant-consuming dummy backends from spinning guest audio
+    /// threads at tens of thousands of buffers per second.
+    pub fn released_buffer_tags_and_sync_event(&self, max: usize) -> Vec<u64> {
+        let mut session = self.session.lock();
+        let mut tags = Vec::new();
+        for _ in 0..max {
+            match session.try_pop_released_buffer() {
+                Some(buffer) => tags.push(buffer.buffer_tag),
+                None => break,
+            }
+        }
+        session.sync_buffer_event();
+        tags
+    }
+
     /// Atomically updates completed buffers, pops up to `max` released buffer
     /// tags, and synchronizes `buffer_event` under a single session lock.
     pub fn update_and_released_buffer_tags(&self, max: usize) -> Vec<u64> {

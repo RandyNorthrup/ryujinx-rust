@@ -13,7 +13,7 @@
 // classification logic below is exercised (by tests).
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ryujinx_common::utilities::bit_utils::{align_down_i32, align_up_i32};
 use ryujinx_graphics_gal::Renderer;
@@ -89,6 +89,10 @@ pub struct TextureCache<R: Renderer> {
     physical_memory: Arc<PhysicalMemory>,
     /// Textures indexed by guest range, for overlap lookups.
     textures: MultiRangeList<CachedTexture<R>>,
+    /// Textures whose GPU VA mappings have been unmapped/partially mapped at
+    /// least once, so subsequent remaps refresh their pool references (mirrors
+    /// C# `TextureCache._partiallyMappedTextures`).
+    partially_mapped_textures: Vec<Weak<Texture<R>>>,
     /// The automatic-deletion (LRU) cache governing texture lifetime.
     cache: AutoDeleteCache<R>,
 }
@@ -101,8 +105,46 @@ impl<R: Renderer> TextureCache<R> {
             context,
             physical_memory,
             textures: MultiRangeList::new(),
+            partially_mapped_textures: Vec::new(),
             cache: AutoDeleteCache::new(),
         }
+    }
+
+    /// Handle GPU virtual address unmap/remap events on `unmapped` physical
+    /// regions (mirrors C# `TextureCache.MemoryUnmappedHandler`).
+    ///
+    /// Marks every overlapping cached texture as unmapped (clearing GPU-modified
+    /// flags on the unmapped slices) and returns the list of live textures
+    /// whose pool mappings must be refreshed after the page-table update
+    /// finishes.
+    pub fn memory_unmapped_handler(&mut self, unmapped: &MultiRange) -> Vec<Arc<Texture<R>>> {
+        let overlaps = self.find_overlaps(unmapped);
+        for tex in &overlaps {
+            tex.unmapped(unmapped);
+        }
+        if overlaps.is_empty() && self.partially_mapped_textures.is_empty() {
+            return Vec::new();
+        }
+        for tex in &overlaps {
+            let already = self
+                .partially_mapped_textures
+                .iter()
+                .any(|w| w.upgrade().is_some_and(|e| Arc::ptr_eq(&e, tex)));
+            if !already {
+                self.partially_mapped_textures.push(Arc::downgrade(tex));
+            }
+        }
+        let mut live = Vec::with_capacity(self.partially_mapped_textures.len());
+        self.partially_mapped_textures.retain(|w| {
+            if let Some(t) = w.upgrade() {
+                if !t.is_disposed() {
+                    live.push(t);
+                    return true;
+                }
+            }
+            false
+        });
+        live
     }
 
     /// Configure the `AutoDeleteCache`'s memory budget from the host CPU memory
@@ -440,6 +482,7 @@ impl<R: Renderer> TextureCache<R> {
                     .any(|(overlap, (rc, _, _))| {
                         *rc >= TextureViewCompatibility::LayoutIncompatible
                             && overlap.is_gpu_modified()
+                            && !overlap.check_modified(false)
                             && overlap.width() >= texture.width()
                             && overlap.height() >= texture.height()
                             && overlap.info().levels >= texture.info().levels
@@ -449,6 +492,7 @@ impl<R: Renderer> TextureCache<R> {
             let mut set_data =
                 is_sampler || overlaps.is_empty() || flags.contains(TextureSearchFlags::FOR_COPY);
             let mut to_evict: Vec<usize> = Vec::new();
+            let mut to_remove_from_pools: Vec<usize> = Vec::new();
             for (idx, (overlap, &(rev_compat, _, _))) in
                 overlaps.iter().zip(rev_info.iter()).enumerate()
             {
@@ -467,6 +511,13 @@ impl<R: Renderer> TextureCache<R> {
                     if overlap_in_cache && !overlap.is_actively_bound() {
                         to_evict.push(idx);
                     }
+                }
+                // Mirrors C# `TextureCache.FindOrCreateTexture` lines 1045-1057:
+                // if an incompatible overlapping texture's memory was modified
+                // by the CPU, that data belongs to the new texture and the old
+                // texture should be removed from any texture pools.
+                if cpu_modified && overlap.info().target != Target::TextureBuffer {
+                    to_remove_from_pools.push(idx);
                 }
             }
 
@@ -517,6 +568,11 @@ impl<R: Renderer> TextureCache<R> {
                 let flush = !overlap.check_modified(false) && overlap.always_flush_on_overlap();
                 if self.cache.remove(overlap, flush) {
                     self.remove_texture_from_cache(overlap);
+                }
+            }
+            for idx in to_remove_from_pools {
+                if !linked_indices.contains(&idx) {
+                    overlaps[idx].remove_from_pools();
                 }
             }
 
@@ -623,6 +679,9 @@ impl<R: Renderer> TextureCache<R> {
 
         for candidate in self.textures.find_overlaps_range(address, 1) {
             let tex = candidate.texture;
+            if tex.is_disposed() {
+                continue;
+            }
             let info = tex.info();
             let format = info.format_info;
 
@@ -1519,5 +1578,93 @@ mod tests {
             &[0, 0, 255, 255],
             "invalidate_overlapping_range must allow synchronize_memory to re-upload guest writes"
         );
+    }
+
+    #[test]
+    fn memory_unmapped_handler_evicts_pool_slot_and_clears_gpu_modified() {
+        use crate::image::TextureDescriptor;
+        use crate::image::texture_pool::TexturePool;
+        use crate::memory::{MemoryManager, PteKind};
+        use ryujinx_graphics_gal::Texture as _;
+        use ryujinx_memory::range::AddressRange;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x20000));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        // Map GPU VA 0x10_0000 -> PA 0x2000 (initial texture backing).
+        mm.map(0x2000, 0x10_0000, 0x2000, PteKind::Pitch);
+
+        // Write a valid linear 4x4 RGBA8 descriptor into pool slot 0 at PA 0x0000.
+        // word0: format 0 (default RGBA8), swizzles 0; word1: addr low = 0x10_0000;
+        // word2: addr high = 0 | TextureDescriptorType::Linear (0 << 29? check: Linear=0 or 1).
+        // Use simple block-linear 4x4 texture (word2 = 0, word3 = 0, word4 = 3 | (1 << 23), word5 = 3).
+        let desc = TextureDescriptor {
+            word0: 0,
+            word1: 0x10_0000,
+            word2: 0,
+            word3: 0,
+            word4: 3 | (1 << 23),
+            word5: 3,
+            word6: 0,
+            word7: 0,
+        };
+        let desc_bytes: [u8; 32] = [
+            desc.word0.to_le_bytes(),
+            desc.word1.to_le_bytes(),
+            desc.word2.to_le_bytes(),
+            desc.word3.to_le_bytes(),
+            desc.word4.to_le_bytes(),
+            desc.word5.to_le_bytes(),
+            desc.word6.to_le_bytes(),
+            desc.word7.to_le_bytes(),
+        ]
+        .concat()
+        .try_into()
+        .expect("32-byte descriptor");
+        pm.write(0x0000, &desc_bytes);
+
+        let mut pool = TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), 0x0000, 8);
+        let first = pool.get(0, &mm, &mut cache).expect("slot 0 resolved");
+        first.signal_modified();
+        assert!(
+            first.with_group(|g| g.any_modified()).unwrap_or(false),
+            "texture group should be marked GPU-modified"
+        );
+        let seq_before = pool.check_modified(&mut cache);
+
+        // Simulate unmapping/remapping GPU VA 0x10_0000 to a fresh physical page PA 0x6000.
+        let unmap_range = MultiRange::single(0x2000, 0x2000);
+        let affected = cache.memory_unmapped_handler(&unmap_range);
+        assert_eq!(affected.len(), 1);
+        assert!(
+            !first.with_group(|g| g.any_modified()).unwrap_or(true),
+            "unmapping must clear GPU-modified flags on the unmapped range"
+        );
+        mm.map(0x6000, 0x10_0000, 0x2000, PteKind::Pitch);
+        for tex in affected {
+            tex.update_pool_mappings();
+        }
+
+        // Next lookup in slot 0 must drain the invalidation queue, bump pool
+        // modified_sequence, and resolve a fresh texture backed by PA 0x6000.
+        let second = pool
+            .get(0, &mm, &mut cache)
+            .expect("slot 0 re-resolved after remap");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "remapped GPU VA must evict the stale cached texture from TexturePool"
+        );
+        assert!(
+            pool.check_modified(&mut cache) > seq_before,
+            "pool modified_sequence must advance when unmap invalidates a slot"
+        );
+        assert_eq!(second.range().get_sub_range(0).address(), 0x6000);
+        // Ensure the replaced old texture had its host image released cleanly.
+        assert!(first.is_disposed());
+        // Verify fresh texture has a live host image.
+        assert!(second.with_host_texture(|h| h.map(|t| t.width())).is_some());
     }
 }

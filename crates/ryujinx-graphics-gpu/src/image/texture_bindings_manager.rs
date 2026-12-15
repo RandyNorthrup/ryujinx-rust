@@ -668,10 +668,9 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 || entry.elem_count != elem_count
                         };
                         let handles_changed = !is_direct && entry.handles != new_handles;
-                        let textures_valid = entry
-                            .textures
-                            .iter()
-                            .all(|(_, tex, seq)| tex.invalidated_sequence() == *seq);
+                        let textures_valid = entry.textures.iter().all(|(_, tex, seq)| {
+                            !tex.is_disposed() && tex.invalidated_sequence() == *seq
+                        });
 
                         if pools_changed || handles_changed || !textures_valid {
                             entry.textures.clear();
@@ -957,10 +956,9 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             || entry.texture_pool_seq != self.texture_pool_sequence
                             || entry.elem_count != elem_count;
                         let handles_changed = !is_direct && entry.handles != new_handles;
-                        let textures_valid = entry
-                            .textures
-                            .iter()
-                            .all(|(_, tex, seq)| tex.invalidated_sequence() == *seq);
+                        let textures_valid = entry.textures.iter().all(|(_, tex, seq)| {
+                            !tex.is_disposed() && tex.invalidated_sequence() == *seq
+                        });
                         let is_store = info.flags.contains(TextureUsageFlags::IMAGE_STORE);
 
                         if pools_changed || handles_changed || !textures_valid {

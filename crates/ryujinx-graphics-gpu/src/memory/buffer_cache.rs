@@ -219,8 +219,9 @@ impl BufferCache {
     /// Current buffer-backing generation (bumped whenever an existing buffer is
     /// merged or replaced).
     #[must_use]
-    pub const fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
+            .wrapping_add(self.context.buffer_generation())
     }
 
     /// Set callback for when buffers are modified and rebind is needed.

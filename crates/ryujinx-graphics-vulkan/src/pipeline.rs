@@ -69,11 +69,11 @@ struct PipelineState {
     /// Sampled-texture bindings keyed by descriptor binding index.
     textures: HashMap<u32, (vk::ImageView, vk::Sampler)>,
     /// Buffer-texture (`UNIFORM_TEXEL_BUFFER`) bindings keyed by binding index.
-    texel_buffers: HashMap<u32, vk::BufferView>,
+    texel_buffers: HashMap<u32, (vk::BufferView, BufferHandle)>,
     /// Storage-image (`STORAGE_IMAGE`) bindings keyed by binding index.
     images: HashMap<u32, vk::ImageView>,
     /// Buffer-image (`STORAGE_TEXEL_BUFFER`) bindings keyed by binding index.
-    image_buffers: HashMap<u32, vk::BufferView>,
+    image_buffers: HashMap<u32, (vk::BufferView, BufferHandle)>,
     /// Separate-set (`set >= 4`) texture/sampler/texel-buffer arrays keyed by
     /// descriptor set index as `(array_id, version, sparse_slots)`.
     separate_texture_arrays: HashMap<u32, (u64, u64, Arc<BTreeMap<usize, TextureArraySlot>>)>,
@@ -103,6 +103,9 @@ struct PipelineState {
     /// Global colour-blend logic-op enable + op.
     logic_op_enable: bool,
     logic_op: vk::LogicOp,
+    /// Multisample alpha-to-coverage / alpha-to-one state (`set_multisample_state`).
+    alpha_to_coverage_enable: bool,
+    alpha_to_one_enable: bool,
     /// Fixed-function depth/stencil test state.
     depth_stencil: DepthStencilState,
     /// Active viewports (empty -> full framebuffer).
@@ -148,6 +151,8 @@ impl Default for PipelineState {
             blend_constant: [0.0; 4],
             logic_op_enable: false,
             logic_op: vk::LogicOp::COPY,
+            alpha_to_coverage_enable: false,
+            alpha_to_one_enable: false,
             depth_stencil: DepthStencilState::default(),
             viewports: Vec::new(),
             scissors: Vec::new(),
@@ -351,6 +356,10 @@ struct ResolvedBindings {
     count_buffer: Option<(vk::Buffer, u64)>,
     /// Transform-feedback buffers (`(vk::Buffer, offset, size)`).
     tf_buffers: Vec<(vk::Buffer, u64, u64)>,
+    /// Every `BufferHandle` referenced by this draw/dispatch (including texel
+    /// buffer backing stores) so submission ids can be refreshed if a flush
+    /// occurs between pre-resolution and command recording.
+    used_handles: Vec<BufferHandle>,
 }
 
 /// Component interpretation for masked color clear fragment shader selection.
@@ -874,11 +883,20 @@ impl VulkanPipeline {
         Vec<VertexAttribKey>,
     ) {
         let dummy_buf = self.device.dummy_buffer();
+        let mut used_handles: Vec<BufferHandle> = Vec::with_capacity(
+            state.uniform_buffers.len()
+                + state.storage_buffers.len()
+                + state.vertex_buffers.len()
+                + state.texel_buffers.len()
+                + state.image_buffers.len()
+                + 4,
+        );
 
         // 1. Uniform & storage buffers.
         let mut ubos = HashMap::with_capacity(state.uniform_buffers.len());
         for (&binding, range) in &state.uniform_buffers {
             if let Some((buf, buf_size)) = self.buffers.vk_buffer_marked(range.handle, sub_id) {
+                used_handles.push(range.handle);
                 let off = u64::try_from(range.offset).unwrap_or(0);
                 if off < buf_size as u64 {
                     let avail = (buf_size as u64) - off;
@@ -893,6 +911,7 @@ impl VulkanPipeline {
         let mut ssbos = HashMap::with_capacity(state.storage_buffers.len());
         for (&binding, range) in &state.storage_buffers {
             if let Some((buf, buf_size)) = self.buffers.vk_buffer_marked(range.handle, sub_id) {
+                used_handles.push(range.handle);
                 let off = u64::try_from(range.offset).unwrap_or(0);
                 if off < buf_size as u64 {
                     let avail = (buf_size as u64) - off;
@@ -903,6 +922,40 @@ impl VulkanPipeline {
                     }
                 }
             }
+        }
+
+        // 1b. Texel-buffer & storage-texel-buffer backing stores (inline and
+        //     separate Set 4+ arrays). Marking them here guarantees `set_data`
+        //     never overwrites mapped buffer memory via CPU memcpy while active
+        //     or in-flight draws still sample the `VkBufferView`.
+        let texel_start = used_handles.len();
+        for &(_, bh) in state.texel_buffers.values() {
+            if bh != BufferHandle::NULL {
+                used_handles.push(bh);
+            }
+        }
+        for &(_, bh) in state.image_buffers.values() {
+            if bh != BufferHandle::NULL {
+                used_handles.push(bh);
+            }
+        }
+        for (_, _, slots) in state.separate_texture_arrays.values() {
+            for slot in slots.values() {
+                if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+                    used_handles.push(slot.buffer_handle);
+                }
+            }
+        }
+        for (_, _, slots) in state.separate_image_arrays.values() {
+            for slot in slots.values() {
+                if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+                    used_handles.push(slot.buffer_handle);
+                }
+            }
+        }
+        if used_handles.len() > texel_start {
+            self.buffers
+                .mark_handles_used(&used_handles[texel_start..], sub_id);
         }
 
         // 2. Vertex buffers & attributes (C# PipelineBase convention: binding 0
@@ -919,6 +972,7 @@ impl VulkanPipeline {
                 if let Some((buf, buf_size)) =
                     self.buffers.vk_buffer_marked(vb.buffer.handle, sub_id)
                 {
+                    used_handles.push(vb.buffer.handle);
                     let off = u64::try_from(vb.buffer.offset).unwrap_or(0);
                     let (bound_buf, bound_off) = if off < buf_size as u64 {
                         (buf, off)
@@ -1004,6 +1058,7 @@ impl VulkanPipeline {
         let index_buffer = if is_indexed {
             state.index_buffer.and_then(|(range, idx_ty)| {
                 let (buf, buf_size) = self.buffers.vk_buffer_marked(range.handle, sub_id)?;
+                used_handles.push(range.handle);
                 let off = u64::try_from(range.offset).unwrap_or(0);
                 if off >= buf_size as u64 {
                     return None;
@@ -1062,7 +1117,10 @@ impl VulkanPipeline {
             | DrawKind::IndexedIndirectCount { buffer, .. } => self
                 .buffers
                 .vk_buffer_marked(buffer.handle, sub_id)
-                .map(|(b, _)| (b, u64::try_from(buffer.offset).unwrap_or(0))),
+                .map(|(b, _)| {
+                    used_handles.push(buffer.handle);
+                    (b, u64::try_from(buffer.offset).unwrap_or(0))
+                }),
             DrawKind::Direct { .. } | DrawKind::Indexed { .. } => None,
         };
         let count_buffer = match kind {
@@ -1070,7 +1128,10 @@ impl VulkanPipeline {
             | DrawKind::IndexedIndirectCount { count_buffer, .. } => self
                 .buffers
                 .vk_buffer_marked(count_buffer.handle, sub_id)
-                .map(|(b, _)| (b, u64::try_from(count_buffer.offset).unwrap_or(0))),
+                .map(|(b, _)| {
+                    used_handles.push(count_buffer.handle);
+                    (b, u64::try_from(count_buffer.offset).unwrap_or(0))
+                }),
             _ => None,
         };
 
@@ -1083,6 +1144,7 @@ impl VulkanPipeline {
                     self.buffers
                         .vk_buffer_marked(r.handle, sub_id)
                         .map(|(b, _)| {
+                            used_handles.push(r.handle);
                             (
                                 b,
                                 u64::try_from(r.offset).unwrap_or(0),
@@ -1104,6 +1166,7 @@ impl VulkanPipeline {
                 indirect_buffer,
                 count_buffer,
                 tf_buffers,
+                used_handles,
             },
             vb_bindings,
             attrib_keys,
@@ -1864,7 +1927,7 @@ impl VulkanPipeline {
                                         .map_or(dummy_bv, |slot| slot.buffer_view)
                                 } else {
                                     let b = spec.binding + i;
-                                    state.texel_buffers.get(&b).copied().unwrap_or(dummy_bv)
+                                    state.texel_buffers.get(&b).map_or(dummy_bv, |&(bv, _)| bv)
                                 };
                                 let bv = if raw_bv == vk::BufferView::null() || raw_bv == dummy_bv {
                                     dummy_bv
@@ -1948,8 +2011,7 @@ impl VulkanPipeline {
                                         .image_buffers
                                         .get(&b)
                                         .or_else(|| state.texel_buffers.get(&b))
-                                        .copied()
-                                        .unwrap_or(dummy_bv)
+                                        .map_or(dummy_bv, |&(bv, _)| bv)
                                 };
                                 let bv = if raw_bv == vk::BufferView::null() || raw_bv == dummy_bv {
                                     dummy_bv
@@ -2191,6 +2253,8 @@ impl VulkanPipeline {
             &state.depth_stencil,
             state.logic_op_enable,
             state.logic_op,
+            state.alpha_to_coverage_enable,
+            state.alpha_to_one_enable,
             color_blends,
             u32::try_from(vp_count).unwrap_or(1),
         );
@@ -2508,6 +2572,7 @@ impl VulkanPipeline {
             }
         }
 
+        let actual_sub_id = rec.current_submission_id();
         if let Err(err) = rec.note_command(&self.device) {
             eprintln!(
                 "[vk-draw-err] note_command failed: {err:?} prog={} kind={kind:?} rp={rp_key:?} ext={extent:?} topo={topology:?} raw_topo={:?} restart={primitive_restart} sets={:?} ubos={} ssbos={} tex={} img={} tb={} ib={} vbs={} vattrs={} idx={:?}",
@@ -2527,6 +2592,16 @@ impl VulkanPipeline {
             panic!("note graphics draw: {err:?}");
         }
         drop(rec);
+
+        if actual_sub_id != sub_id {
+            self.buffers
+                .mark_handles_used(&resolved.used_handles, actual_sub_id);
+            if direct_quad_ib.is_some() {
+                if let Some((_, handle)) = *self.quad_ib.lock().expect("quad_ib lock") {
+                    self.buffers.mark_handles_used(&[handle], actual_sub_id);
+                }
+            }
+        }
 
         // Keep tracked attachment layouts in sync (`GENERAL`).
         for att in state.colors.iter().flatten() {
@@ -3329,26 +3404,45 @@ impl Pipeline for VulkanPipeline {
         )
         .expect("bind compute descriptor sets");
 
-        let barrier = vk::MemoryBarrier::default()
+        let pre_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::UNIFORM_READ,
+            );
+        let post_barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(
                 vk::AccessFlags::MEMORY_READ
                     | vk::AccessFlags::MEMORY_WRITE
                     | vk::AccessFlags::HOST_READ,
             );
-        // SAFETY: compute pipeline and descriptors are bound; barrier orders SSBO/image writes.
+        // SAFETY: compute pipeline and descriptors are bound; pre-barrier flushes
+        // prior render-pass/transfer/compute writes to compute reads, and post-barrier
+        // orders SSBO/image writes for subsequent graphics/compute/host consumers.
         unsafe {
+            dev.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[pre_barrier],
+                &[],
+                &[],
+            );
             dev.cmd_dispatch(cmd, gx, gy, gz);
             dev.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
-                &[barrier],
+                &[post_barrier],
                 &[],
                 &[],
             );
         }
+        let actual_sub_id = rec.current_submission_id();
         if let Err(err) = rec.note_command(&self.device) {
             eprintln!(
                 "[vk-compute-err] note_command failed: {err:?} prog={} groups=({gx},{gy},{gz}) sets={:?}",
@@ -3357,6 +3451,11 @@ impl Pipeline for VulkanPipeline {
             panic!("note compute dispatch: {err:?}");
         }
         drop(rec);
+
+        if actual_sub_id != sub_id {
+            self.buffers
+                .mark_handles_used(&resolved.used_handles, actual_sub_id);
+        }
     }
 
     fn set_primitive_topology(&self, topology: PrimitiveTopology) {
@@ -3450,7 +3549,11 @@ impl Pipeline for VulkanPipeline {
         state.logic_op = logic_op_to_vk(op);
     }
 
-    fn set_multisample_state(&self, _multisample: MultisampleDescriptor) {}
+    fn set_multisample_state(&self, multisample: MultisampleDescriptor) {
+        let mut state = self.state.lock().expect("pipeline state");
+        state.alpha_to_coverage_enable = multisample.alpha_to_coverage_enable;
+        state.alpha_to_one_enable = multisample.alpha_to_one_enable;
+    }
 
     fn set_patch_parameters(&self, vertices: i32, _outer_level: &[f32], _inner_level: &[f32]) {
         self.state
@@ -3594,13 +3697,13 @@ impl Pipeline for VulkanPipeline {
             return;
         };
         let mut state = self.state.lock().expect("pipeline state");
-        let bv = texture.buffer_view();
+        let (bv, bh) = texture.buffer_view_and_handle();
         if bv == vk::BufferView::null() {
             state.image_buffers.remove(&binding);
             state.images.insert(binding, texture.sampled_view());
         } else {
             state.images.remove(&binding);
-            state.image_buffers.insert(binding, bv);
+            state.image_buffers.insert(binding, (bv, bh));
         }
     }
 
@@ -3615,7 +3718,9 @@ impl Pipeline for VulkanPipeline {
                 if slot.buffer_view == vk::BufferView::null() {
                     state.image_buffers.remove(&b);
                 } else {
-                    state.image_buffers.insert(b, slot.buffer_view);
+                    state
+                        .image_buffers
+                        .insert(b, (slot.buffer_view, slot.buffer_handle));
                 }
             } else if slot.image_view == vk::ImageView::null() {
                 state.images.remove(&b);
@@ -3647,7 +3752,7 @@ impl Pipeline for VulkanPipeline {
             return;
         };
         let mut state = self.state.lock().expect("pipeline state");
-        let bv = texture.buffer_view();
+        let (bv, bh) = texture.buffer_view_and_handle();
         if bv == vk::BufferView::null() {
             state.texel_buffers.remove(&binding);
             let sampler_handle =
@@ -3657,7 +3762,7 @@ impl Pipeline for VulkanPipeline {
                 .insert(binding, (texture.sampled_view(), sampler_handle));
         } else {
             state.textures.remove(&binding);
-            state.texel_buffers.insert(binding, bv);
+            state.texel_buffers.insert(binding, (bv, bh));
         }
     }
 
@@ -3681,7 +3786,9 @@ impl Pipeline for VulkanPipeline {
                 if slot.buffer_view == vk::BufferView::null() {
                     state.texel_buffers.remove(&b);
                 } else {
-                    state.texel_buffers.insert(b, slot.buffer_view);
+                    state
+                        .texel_buffers
+                        .insert(b, (slot.buffer_view, slot.buffer_handle));
                 }
             } else if slot.image_view == vk::ImageView::null()
                 && slot.sampler == vk::Sampler::null()
@@ -3771,14 +3878,18 @@ impl Pipeline for VulkanPipeline {
             .src_access_mask(
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                    | vk::AccessFlags::SHADER_WRITE,
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_WRITE,
             )
             .dst_access_mask(
                 vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
                     | vk::AccessFlags::COLOR_ATTACHMENT_READ
                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
             );
         let dev = self.device.device();
         let _ = self.device.record_batched(|cmd| {
@@ -3786,8 +3897,8 @@ impl Pipeline for VulkanPipeline {
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_GRAPHICS | vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::ALL_GRAPHICS | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
                     vk::DependencyFlags::empty(),
                     &[barrier],
                     &[],
@@ -6831,7 +6942,7 @@ mod tests {
                 .unwrap()
                 .texel_buffers
                 .get(&2)
-                .copied(),
+                .map(|&(bv, _)| bv),
             Some(bv1)
         );
         pipeline.unbind_texture(ShaderStage::Vertex, 2);

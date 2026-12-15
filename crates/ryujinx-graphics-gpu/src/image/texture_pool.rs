@@ -19,7 +19,7 @@ use ryujinx_graphics_texture::size_calculator;
 use crate::gpu_context::GpuContext;
 use crate::image::format_table;
 use crate::image::pool::{DESCRIPTOR_SIZE, Pool};
-use crate::image::texture::Texture;
+use crate::image::texture::{Texture, TexturePoolInvalidator};
 use crate::image::texture_cache::TextureCache;
 use crate::image::{
     FormatInfo, ITextureDescriptor, TextureComponentConverter, TextureDescriptor,
@@ -269,6 +269,9 @@ pub struct TexturePool<R: Renderer> {
     /// Cleared for modified IDs inside [`Self::invalidate_range_impl`]
     /// (mirrors C# `TexturePool._invalidMap`).
     invalid_map: Vec<u64>,
+    /// Cross-thread slot invalidation queue populated when a cached texture's
+    /// GPU virtual address is unmapped/remapped or overlapped by fresh CPU data.
+    invalidator: Arc<TexturePoolInvalidator>,
     /// Linked-list timestamp for the pool cache (`IPool` equivalent).
     pub cache_timestamp: u64,
 }
@@ -286,6 +289,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         Self {
             pool: Pool::new(context, physical_memory, address, maximum_id),
             invalid_map: vec![0u64; words],
+            invalidator: Arc::new(TexturePoolInvalidator::default()),
             cache_timestamp: 0,
         }
     }
@@ -355,11 +359,43 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.pool.get_descriptor(id)
     }
 
+    /// Drain any cross-thread unmap/remap or overlap slot invalidations queued
+    /// against this pool (mirrors C# `TexturePool.ProcessDereferenceQueue`).
+    fn process_invalidations(&mut self, cache: &mut TextureCache<R>) {
+        if !self.invalidator.has_pending() {
+            return;
+        }
+        let ids = self.invalidator.take_pending();
+        if ids.is_empty() {
+            return;
+        }
+        let pool_addr = self.pool.address();
+        let mut any_changed = false;
+        for id in ids {
+            if !self.pool.is_valid_id(id) {
+                continue;
+            }
+            let idx = id as usize;
+            Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            if let Some(old) = self.pool.items_mut()[idx].take() {
+                any_changed = true;
+                if !old.is_disposed() && old.decrement_pool_reference(pool_addr, id) {
+                    cache.remove_texture_from_cache(&old);
+                }
+            }
+        }
+        if any_changed {
+            self.pool.bump_modified_sequence();
+        }
+    }
+
     /// Synchronize the pool against guest memory and decrement reference
     /// counts on any replaced cached textures, removing disposed entries from
     /// `cache`.
     fn sync_with_cache(&mut self, cache: &mut TextureCache<R>) {
-        let removed: std::cell::RefCell<Vec<Arc<Texture<R>>>> = std::cell::RefCell::new(Vec::new());
+        self.process_invalidations(cache);
+        let removed: std::cell::RefCell<Vec<(i32, Arc<Texture<R>>)>> =
+            std::cell::RefCell::new(Vec::new());
         let invalid_map = std::cell::RefCell::new(std::mem::take(&mut self.invalid_map));
         self.pool.synchronize_memory(&|pool, addr, size| {
             Self::invalidate_range_impl(
@@ -371,8 +407,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
             );
         });
         self.invalid_map = invalid_map.into_inner();
-        for old in removed.into_inner() {
-            if !old.is_disposed() && old.decrement_reference_count() {
+        let pool_addr = self.pool.address();
+        for (id, old) in removed.into_inner() {
+            if !old.is_disposed() && old.decrement_pool_reference(pool_addr, id) {
                 cache.remove_texture_from_cache(&old);
             }
         }
@@ -380,6 +417,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
     #[inline]
     fn sync_if_needed(&mut self, cache: &mut TextureCache<R>) {
+        self.process_invalidations(cache);
         let ctx_seq = self.pool.context().sequence_number();
         if self.pool.sequence_number() != ctx_seq {
             self.pool.set_sequence_number(ctx_seq);
@@ -426,7 +464,12 @@ impl<R: Renderer + 'static> TexturePool<R> {
             self.set_invalid_slot(idx);
             return None;
         };
-        texture.increment_reference_count();
+        texture.increment_pool_reference(
+            self.pool.address(),
+            idx as i32,
+            raw_gpu_va,
+            Arc::downgrade(&self.invalidator),
+        );
         self.pool.items_mut()[idx] = Some(Arc::clone(&texture));
         self.pool.descriptor_cache_mut()[idx] = descriptor;
         Some(texture)
@@ -591,7 +634,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         invalid_map: &mut [u64],
         address: u64,
         size: u64,
-        removed: &mut Vec<Arc<Texture<R>>>,
+        removed: &mut Vec<(i32, Arc<Texture<R>>)>,
     ) {
         let pool_address = pool.address();
         let end_address = address + size;
@@ -606,7 +649,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     // The descriptor changed: drop the stale texture so the next
                     // `get` recreates it and release the pool's reference.
                     if let Some(old) = pool.items_mut()[id].take() {
-                        removed.push(old);
+                        removed.push((id as i32, old));
                     }
                 }
             }

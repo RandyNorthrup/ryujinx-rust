@@ -114,6 +114,10 @@ pub struct GpuContext<R: Renderer> {
     // -- Buffer migrations --
     /// Pending buffer migrations waiting for sync completion.
     buffer_migrations: Mutex<Vec<Arc<BufferMigration>>>,
+    /// Monotonic counter bumped whenever any host buffer replaces its backing
+    /// handle in-place (e.g. `Buffer::change_backing`), forcing channel
+    /// `BufferManager`s to rebind live handles.
+    buffer_generation: AtomicU64,
 
     // -- Shared support buffer & per-process GPU caches --
     /// Support buffer UBO updater shared by all channels (C# `GpuContext.SupportBufferUpdater`).
@@ -155,6 +159,7 @@ impl<R: Renderer> GpuContext<R> {
             capabilities: Mutex::new(None),
             dirty_hacks,
             buffer_migrations: Mutex::new(Vec::new()),
+            buffer_generation: AtomicU64::new(0),
             support_buffer_updater: Mutex::new(SupportBufferUpdater::new()),
             texture_caches: Mutex::new(HashMap::new()),
             process_caches: Mutex::new(HashMap::new()),
@@ -208,6 +213,18 @@ impl<R: Renderer> GpuContext<R> {
     /// Returns the current sync number.
     pub fn sync_number(&self) -> u64 {
         self.sync_number.load(Ordering::Acquire)
+    }
+
+    /// Bumps the shared buffer-backing generation so all channel `BufferManager`s
+    /// rebind host buffer handles after a backing replacement.
+    pub fn bump_buffer_generation(&self) {
+        self.buffer_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Current shared buffer-backing generation.
+    #[must_use]
+    pub fn buffer_generation(&self) -> u64 {
+        self.buffer_generation.load(Ordering::Acquire)
     }
 
     /// Returns a reference to the graphics configuration.

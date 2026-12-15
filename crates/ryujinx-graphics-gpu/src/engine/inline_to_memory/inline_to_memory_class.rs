@@ -307,30 +307,42 @@ impl<R: Renderer> InlineToMemoryClass<R> {
                         self.dst_gob_blocks_in_y,
                         self.dst_gob_blocks_in_z,
                     ) {
-                        let bpp = i32::from(target.info().format_info.bytes_per_pixel).max(1);
-                        target.synchronize_memory();
-                        let uploaded = target.with_host_texture(|host| {
-                            if let Some(h) = host {
-                                h.set_data_region(
-                                    data.to_vec(),
-                                    0,
-                                    0,
-                                    Rectangle::new(
-                                        self.dst_x,
-                                        self.dst_y,
-                                        self.line_length_in / bpp,
-                                        self.line_count,
-                                    ),
-                                );
-                                true
-                            } else {
-                                false
+                        let target_info = target.info();
+                        let bpp = i32::from(target_info.format_info.bytes_per_pixel).max(1);
+                        let host_compatible =
+                            !crate::image::texture_compatibility::is_format_host_incompatible(
+                                &target_info,
+                                &self.context.capabilities(),
+                                false,
+                            );
+                        if host_compatible
+                            && self.dst_x % bpp == 0
+                            && self.line_length_in % bpp == 0
+                        {
+                            target.synchronize_memory();
+                            let uploaded = target.with_host_texture(|host| {
+                                if let Some(h) = host {
+                                    h.set_data_region(
+                                        data.to_vec(),
+                                        0,
+                                        0,
+                                        Rectangle::new(
+                                            self.dst_x / bpp,
+                                            self.dst_y,
+                                            self.line_length_in / bpp,
+                                            self.line_count,
+                                        ),
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if uploaded {
+                                target.signal_modified();
+                                self.finished = true;
+                                return;
                             }
-                        });
-                        if uploaded {
-                            target.signal_modified();
-                            self.finished = true;
-                            return;
                         }
                     }
                 }

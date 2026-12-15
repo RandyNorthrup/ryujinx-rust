@@ -176,6 +176,10 @@ pub struct CommandRecorder {
     cb_generation: u64,
     /// Guest sync id -> submission id mapping (`create_sync` / `wait_sync`).
     syncs: HashMap<u64, u64>,
+    /// Highest guest sync id whose submission has been confirmed retired on
+    /// the GPU (returned by [`Self::current_sync`], mirroring C#
+    /// `SyncManager.GetCurrent`).
+    highest_retired_sync: u64,
     /// Whether `destroy` has already run.
     destroyed: bool,
 }
@@ -257,6 +261,7 @@ impl CommandRecorder {
             retired_submission_id: 0,
             cb_generation: 1,
             syncs: HashMap::new(),
+            highest_retired_sync: 0,
             destroyed: false,
         })
     }
@@ -385,6 +390,7 @@ impl CommandRecorder {
         for res in deferred {
             res.destroy(device);
         }
+        self.prune_retired_syncs();
         Ok(())
     }
 
@@ -875,15 +881,31 @@ impl CommandRecorder {
             self.current_submission_id.saturating_sub(1)
         };
         self.syncs.insert(id, sub_id);
+        self.prune_retired_syncs();
+    }
+
+    /// Prune guest sync points whose backing submission has already completed,
+    /// advancing `highest_retired_sync` to the latest confirmed guest sync id.
+    fn prune_retired_syncs(&mut self) {
+        prune_retired_syncs_map(
+            &mut self.syncs,
+            self.retired_submission_id,
+            &mut self.highest_retired_sync,
+        );
     }
 
     /// Wait until all commands prior to guest sync `id` have completed on the GPU
     /// (`Renderer::wait_sync`).
+    ///
+    /// Keeps `id` registered until its submission actually retires (instead of
+    /// removing it on the first wait) so multiple buffers sharing the same
+    /// guest sync point all wait for GPU completion.
     pub fn wait_sync(&mut self, device: &VulkanDevice, id: u64) {
-        let Some(target_sub) = self.syncs.remove(&id) else {
+        let Some(target_sub) = self.syncs.get(&id).copied() else {
             return;
         };
         if target_sub <= self.retired_submission_id {
+            self.prune_retired_syncs();
             return;
         }
         if self.active_slot.is_some() && target_sub >= self.current_submission_id {
@@ -894,12 +916,13 @@ impl CommandRecorder {
                 break;
             }
         }
+        self.prune_retired_syncs();
     }
 
     /// Latest guest sync id that is guaranteed completed (or 0).
     #[must_use]
     pub const fn current_sync(&self) -> u64 {
-        self.retired_submission_id
+        self.highest_retired_sync
     }
 
     /// Drain all GPU work and destroy all command pool, fence, descriptor pool,
@@ -1098,11 +1121,35 @@ fn create_descriptor_pool(
     ))
 }
 
+/// Pure helper for [`CommandRecorder::prune_retired_syncs`]: removes all guest
+/// sync points whose backing submission `<= retired_submission_id` and advances
+/// `*highest_retired_sync` to the highest confirmed guest sync id.
+fn prune_retired_syncs_map(
+    syncs: &mut HashMap<u64, u64>,
+    retired_submission_id: u64,
+    highest_retired_sync: &mut u64,
+) {
+    let mut highest = *highest_retired_sync;
+    syncs.retain(|&sync_id, &mut sub_id| {
+        if sub_id <= retired_submission_id {
+            if sync_id > highest {
+                highest = sync_id;
+            }
+            false
+        } else {
+            true
+        }
+    });
+    *highest_retired_sync = highest;
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use ash::vk;
 
-    use super::compute_descriptor_pool_sizes;
+    use super::{compute_descriptor_pool_sizes, prune_retired_syncs_map};
 
     #[test]
     fn uab_pool_sizes_fit_multi_binding_sums_and_buffer_types() {
@@ -1142,5 +1189,32 @@ mod tests {
             .find(|s| s.ty == vk::DescriptorType::STORAGE_IMAGE)
             .expect("STORAGE_IMAGE present");
         assert!(si.descriptor_count >= 8192);
+    }
+
+    #[test]
+    fn prune_retired_syncs_tracks_guest_sync_id_and_retains_in_flight_entries() {
+        let mut syncs = HashMap::new();
+        // Guest sync IDs are independent of command-buffer submission IDs.
+        syncs.insert(100, 3);
+        syncs.insert(101, 5);
+        syncs.insert(102, 5);
+        let mut highest = 0;
+
+        // Before submission 3 retires, all entries remain present for multiple waiters.
+        prune_retired_syncs_map(&mut syncs, 2, &mut highest);
+        assert_eq!(highest, 0);
+        assert_eq!(syncs.len(), 3);
+
+        // Submission 3 retires -> guest sync 100 retires; 101 & 102 remain live.
+        prune_retired_syncs_map(&mut syncs, 3, &mut highest);
+        assert_eq!(highest, 100);
+        assert!(!syncs.contains_key(&100));
+        assert_eq!(syncs.get(&101), Some(&5));
+        assert_eq!(syncs.get(&102), Some(&5));
+
+        // Submission 5 retires -> guest sync advances to 102 (not submission id 5).
+        prune_retired_syncs_map(&mut syncs, 5, &mut highest);
+        assert_eq!(highest, 102);
+        assert!(syncs.is_empty());
     }
 }

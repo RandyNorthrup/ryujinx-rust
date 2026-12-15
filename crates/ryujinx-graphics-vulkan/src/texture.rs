@@ -79,11 +79,17 @@ pub struct VulkanTexture {
     /// The image's full aspect mask (`COLOR`, `DEPTH`, `STENCIL`, or `DEPTH | STENCIL`).
     aspect: vk::ImageAspectFlags,
     /// For a **buffer texture** (no image): the texel format its `VkBufferView`
-    /// is created with, and the current `(view, vk_buffer, offset, range)` cache
-    /// (`set_storage` points it at a buffer). `texel_format` is `UNDEFINED` for
-    /// ordinary image textures.
+    /// is created with, and the current `(view, vk_buffer, offset, range, handle)`
+    /// cache (`set_storage` points it at a buffer). `texel_format` is `UNDEFINED`
+    /// for ordinary image textures.
     texel_format: vk::Format,
-    buffer_view: Mutex<(vk::BufferView, vk::Buffer, u64, u64)>,
+    buffer_view: Mutex<(
+        vk::BufferView,
+        vk::Buffer,
+        u64,
+        u64,
+        ryujinx_graphics_gal::BufferHandle,
+    )>,
 }
 
 /// Whether `m` is an identity component swizzle (`IDENTITY` or `R/G/B/A`).
@@ -432,7 +438,13 @@ impl VulkanTexture {
             buffers: None,
             aspect,
             texel_format: vk::Format::UNDEFINED,
-            buffer_view: Mutex::new((vk::BufferView::null(), vk::Buffer::null(), 0, 0)),
+            buffer_view: Mutex::new((
+                vk::BufferView::null(),
+                vk::Buffer::null(),
+                0,
+                0,
+                ryujinx_graphics_gal::BufferHandle::NULL,
+            )),
         })
     }
 
@@ -464,7 +476,13 @@ impl VulkanTexture {
             buffers: None,
             aspect: vk::ImageAspectFlags::COLOR,
             texel_format: texel_vk_format(format),
-            buffer_view: Mutex::new((vk::BufferView::null(), vk::Buffer::null(), 0, 0)),
+            buffer_view: Mutex::new((
+                vk::BufferView::null(),
+                vk::Buffer::null(),
+                0,
+                0,
+                ryujinx_graphics_gal::BufferHandle::NULL,
+            )),
         }
     }
 
@@ -635,9 +653,25 @@ impl VulkanTexture {
     /// # Panics
     ///
     /// Panics if the buffer-view lock is poisoned.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn buffer_view(&self) -> vk::BufferView {
         self.buffer_view.lock().expect("buffer-view lock").0
+    }
+
+    /// The current `(VkBufferView, BufferHandle)` of a buffer texture so
+    /// draws and dispatches can mark the underlying buffer used for the active
+    /// submission id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffer-view lock is poisoned.
+    #[must_use]
+    pub(crate) fn buffer_view_and_handle(
+        &self,
+    ) -> (vk::BufferView, ryujinx_graphics_gal::BufferHandle) {
+        let guard = self.buffer_view.lock().expect("buffer-view lock");
+        (guard.0, guard.4)
     }
 
     /// The image's current tracked layout.
@@ -1250,7 +1284,13 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             buffers: self.buffers.clone(),
             aspect: self.aspect,
             texel_format: vk::Format::UNDEFINED,
-            buffer_view: Mutex::new((vk::BufferView::null(), vk::Buffer::null(), 0, 0)),
+            buffer_view: Mutex::new((
+                vk::BufferView::null(),
+                vk::Buffer::null(),
+                0,
+                0,
+                ryujinx_graphics_gal::BufferHandle::NULL,
+            )),
         }
     }
 
@@ -1330,12 +1370,13 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             return;
         }
         {
-            let guard = self.buffer_view.lock().expect("buffer-view lock");
+            let mut guard = self.buffer_view.lock().expect("buffer-view lock");
             if guard.0 != vk::BufferView::null()
                 && guard.1 == vk_buffer
                 && guard.2 == offset
                 && guard.3 == range
             {
+                guard.4 = buffer.handle;
                 return;
             }
         }
@@ -1345,7 +1386,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         {
             let old = {
                 let mut slot = self.buffer_view.lock().expect("buffer-view lock");
-                std::mem::replace(&mut *slot, (view, vk_buffer, offset, range)).0
+                std::mem::replace(&mut *slot, (view, vk_buffer, offset, range, buffer.handle)).0
             };
             if old != vk::BufferView::null() {
                 self.device.defer_drop(DeferredResource::BufferView(old), 0);

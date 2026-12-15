@@ -285,6 +285,20 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
             .store(sn + offset, Ordering::Release);
     }
 
+    /// Force-advance the modified sequence number so bindless array caches
+    /// observe out-of-band pool slot invalidations (e.g. GPU VA remaps).
+    pub fn bump_modified_sequence(&mut self) {
+        let sn = self.seq.sequence_number.load(Ordering::Acquire);
+        let offset = self
+            .seq
+            .modified_sequence_offset
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        self.seq
+            .modified_sequence_number
+            .store(sn + offset, Ordering::Release);
+    }
+
     /// Check if the pool was modified since the last check.
     /// Updates `seq_number` in-place and returns `true` if modified.
     pub fn was_modified(&self, seq_number: &mut i32) -> bool {

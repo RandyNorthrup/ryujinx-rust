@@ -202,6 +202,11 @@ pub type MappingObserver = dyn Fn(u64, u64, bool) + Send + Sync;
 struct HostReservation {
     /// Host base of the reservation; guest VA `va` lives at `base + va`.
     base: *mut u8,
+    /// Unprotected host-only read/write linear view of the shared backing
+    /// object (`backing_base + pa` aliases the same physical DRAM pages as
+    /// `base + va` without ever being write/read-protected by GPU tracking,
+    /// mirroring C# `MemoryBlock.Pointer`).
+    backing_base: *mut u8,
     /// Reservation size in bytes (covers the guest VA range used).
     size: usize,
     /// Shared backing object (anonymous `memfd`); physical address = file offset.
@@ -263,8 +268,27 @@ impl HostReservation {
         let truncated = unsafe { libc::ftruncate(backing_fd, backing_off) };
         assert_eq!(truncated, 0, "ftruncate of backing object failed");
 
+        // SAFETY: persistent unprotected host RW alias of the shared backing
+        // object (pages are lazily allocated on first touch, matching `memfd`).
+        let backing_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                backing_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                backing_fd,
+                0,
+            )
+        };
+        assert_ne!(
+            backing_ptr,
+            libc::MAP_FAILED,
+            "backing RW alias mmap failed"
+        );
+
         Self {
             base: ptr.cast::<u8>(),
+            backing_base: backing_ptr.cast::<u8>(),
             size,
             backing_fd,
             backing_size,
@@ -392,8 +416,8 @@ impl HostReservation {
     fn new(size: usize, backing_size: usize) -> Self {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
-            PAGE_READWRITE, SEC_RESERVE, VirtualAlloc2,
+            CreateFileMappingW, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3,
+            PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE, VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -437,8 +461,30 @@ impl HostReservation {
             std::io::Error::last_os_error()
         );
 
+        // SAFETY: persistent unprotected host RW alias of the SEC_RESERVE
+        // section (no pages committed until `map_into_placeholder_locked`).
+        let backing_view = unsafe {
+            MapViewOfFile3(
+                backing_handle,
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                0,
+                backing_size,
+                0,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(
+            !backing_view.Value.is_null(),
+            "MapViewOfFile3 backing RW alias failed: {}",
+            std::io::Error::last_os_error()
+        );
+
         Self {
             base: ptr.cast::<u8>(),
+            backing_base: backing_view.Value.cast::<u8>(),
             size,
             backing_handle,
             win_segments: Mutex::new(WinMappingState::new(size as u64)),
@@ -548,6 +594,33 @@ impl HostReservation {
             )
         };
         if committed.is_null() {
+            use windows_sys::Win32::System::Memory::UnmapViewOfFile2;
+            unsafe {
+                UnmapViewOfFile2(GetCurrentProcess(), mapped, MEM_PRESERVE_PLACEHOLDER);
+            }
+            segs.insert(
+                start,
+                WinSegment {
+                    end,
+                    backing_pa: None,
+                },
+            );
+            self.coalesce_around_locked(segs, start, end);
+            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
+        }
+        // Mirror the commit on the unprotected backing RW view (shares the
+        // exact same section pages with zero extra physical memory cost).
+        // SAFETY: `[backing_base + pa, backing_base + pa + len)` lies within
+        // the `backing_size`-byte view of `backing_handle`.
+        let backing_committed = unsafe {
+            VirtualAlloc(
+                self.backing_base.add(pa as usize).cast(),
+                len,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if backing_committed.is_null() {
             use windows_sys::Win32::System::Memory::UnmapViewOfFile2;
             unsafe {
                 UnmapViewOfFile2(GetCurrentProcess(), mapped, MEM_PRESERVE_PLACEHOLDER);
@@ -1004,6 +1077,92 @@ impl HostReservation {
         Err(runs)
     }
 
+    /// Snapshots mapped `(buf_offset, backing_pa, byte_len)` runs covering
+    /// `[va, va + len)` under `self.mappings` so host reads/writes can touch
+    /// `self.backing_base` directly without ever faulting on guest page
+    /// protections (`PAGE_READONLY` / `PAGE_NOACCESS`).
+    fn snapshot_backing_runs(&self, va: u64, len: usize) -> Vec<(usize, u64, usize)> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let mappings = self.mappings.lock().expect("mappings poisoned");
+        let mut runs: Vec<(usize, u64, usize)> = Vec::new();
+        let mut off = 0usize;
+        while off < len {
+            let cur = va.wrapping_add(off as u64);
+            let page_off = (cur % PAGE_SIZE) as usize;
+            let chunk = (PAGE - page_off).min(len - off);
+            if self.contains(cur) {
+                if let Some(&pa_page) = mappings.get(&(cur - cur % PAGE_SIZE)) {
+                    let pa = pa_page + page_off as u64;
+                    if let Some(last) = runs.last_mut() {
+                        if last.0 + last.2 == off && last.1 + last.2 as u64 == pa {
+                            last.2 += chunk;
+                            off += chunk;
+                            continue;
+                        }
+                    }
+                    runs.push((off, pa, chunk));
+                }
+            }
+            off += chunk;
+        }
+        runs
+    }
+
+    /// Reads `buf.len()` bytes at guest `va` through the unprotected backing
+    /// RW view (`self.backing_base`), never triggering OS page-protection
+    /// faults even on `PAGE_NOACCESS` pages; unmapped pages read as zeros.
+    fn read_bytes_backing(&self, va: u64, buf: &mut [u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        let runs = self.snapshot_backing_runs(va, buf.len());
+        if runs.len() == 1 && runs[0].0 == 0 && runs[0].2 == buf.len() {
+            let (_, pa, len) = runs[0];
+            // SAFETY: `[pa, pa + len)` was mapped and committed in `backing_base`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.backing_base.add(pa as usize),
+                    buf.as_mut_ptr(),
+                    len,
+                );
+            }
+            return;
+        }
+        buf.fill(0);
+        for (off, pa, run_len) in runs {
+            // SAFETY: `[pa, pa + run_len)` was mapped and committed in `backing_base`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.backing_base.add(pa as usize),
+                    buf.as_mut_ptr().add(off),
+                    run_len,
+                );
+            }
+        }
+    }
+
+    /// Writes `data` at guest `va` through the unprotected backing RW view
+    /// (`self.backing_base`), never triggering OS page-protection faults even
+    /// when called from inside a `PAGE_NOACCESS` tracking pre-action flush.
+    fn write_bytes_backing(&self, va: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let runs = self.snapshot_backing_runs(va, data.len());
+        for (off, pa, run_len) in runs {
+            // SAFETY: `[pa, pa + run_len)` was mapped and committed in `backing_base`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(off),
+                    self.backing_base.add(pa as usize),
+                    run_len,
+                );
+            }
+        }
+    }
+
     /// Copies `buf.len()` bytes at guest `va` into `buf`; unmapped pages read
     /// as zeros. `self.mappings` is released before copying so a fault on a
     /// read-tracked (`PROT_NONE` / `PAGE_NOACCESS`) page can safely enter
@@ -1141,6 +1300,27 @@ impl GuestMemoryView {
         self.reservation.write_bytes(va, data);
     }
 
+    /// Read `buf.len()` bytes at guest `va` through the unprotected physical
+    /// backing alias, bypassing guest page protections (`PAGE_NOACCESS`).
+    pub fn read_backing(&self, va: u64, buf: &mut [u8]) {
+        self.reservation.read_bytes_backing(va, buf);
+    }
+
+    /// Read `size` bytes at guest `va` through the unprotected physical backing
+    /// alias, bypassing guest page protections (`PAGE_NOACCESS`).
+    #[must_use]
+    pub fn read_vec_backing(&self, va: u64, size: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; size];
+        self.reservation.read_bytes_backing(va, &mut buf);
+        buf
+    }
+
+    /// Write `data` at guest `va` through the unprotected physical backing
+    /// alias, bypassing guest page protections (`PAGE_READONLY`/`PAGE_NOACCESS`).
+    pub fn write_backing(&self, va: u64, data: &[u8]) {
+        self.reservation.write_bytes_backing(va, data);
+    }
+
     /// Total byte span of the guest reservation (for fault-window registration).
     #[must_use]
     pub fn reservation_size(&self) -> u64 {
@@ -1193,9 +1373,11 @@ impl GuestMemoryView {
 impl Drop for HostReservation {
     fn drop(&mut self) {
         #[cfg(unix)]
-        // SAFETY: base/size came from a successful mmap; backing_fd from memfd.
+        // SAFETY: base/size and backing_base/backing_size came from mmap;
+        // backing_fd from memfd.
         unsafe {
             libc::munmap(self.base.cast(), self.size);
+            libc::munmap(self.backing_base.cast(), self.backing_size);
             libc::close(self.backing_fd);
         }
         #[cfg(windows)]
@@ -1238,6 +1420,13 @@ impl Drop for HostReservation {
                     );
                 }
                 VirtualFree(self.base.cast(), 0, MEM_RELEASE);
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.backing_base.cast(),
+                    },
+                    0,
+                );
                 CloseHandle(self.backing_handle);
             }
         }
@@ -2299,5 +2488,31 @@ mod tests {
         unsafe { func.execute(ctx.base_ptr()) };
 
         assert_eq!(ctx.get_v(7), idx);
+    }
+
+    #[test]
+    fn backing_alias_bypasses_noaccess_reprotect_and_stays_coherent() {
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = space.page_table().layout().heap_region_start + PAGE_SIZE;
+        space
+            .map_heap(va, 1, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap page");
+        space.write_bytes(va, &[0x11, 0x22, 0x33, 0x44]);
+
+        let view = space.memory_view();
+        // Protect the guest view as NOACCESS (just like GPU read-tracking).
+        view.reprotect(va, PAGE_SIZE, ryujinx_memory::MemoryPermission::NONE);
+
+        // Backing-alias reads and writes must not fault and must stay coherent
+        // with the physical section backing `va`.
+        assert_eq!(view.read_vec_backing(va, 4), vec![0x11, 0x22, 0x33, 0x44]);
+        view.write_backing(va, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(view.read_vec_backing(va, 4), vec![0xAA, 0xBB, 0xCC, 0xDD]);
+
+        // Restore RW on the guest view and confirm guest reads see the write.
+        view.reprotect(va, PAGE_SIZE, ryujinx_memory::MemoryPermission::READ_WRITE);
+        let mut guest_buf = [0u8; 4];
+        space.read_bytes(va, &mut guest_buf);
+        assert_eq!(guest_buf, [0xAA, 0xBB, 0xCC, 0xDD]);
     }
 }

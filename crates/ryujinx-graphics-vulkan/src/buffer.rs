@@ -643,6 +643,22 @@ impl BufferRegistry {
         res
     }
 
+    /// Mark a batch of buffer handles as referenced by `sub_id` (e.g. texel
+    /// buffer backing stores or draws that flushed onto a new submission id).
+    pub(crate) fn mark_handles_used(&self, handles: &[BufferHandle], sub_id: u64) {
+        if handles.is_empty() {
+            return;
+        }
+        let buffers = self.buffers.lock().expect("buffers");
+        for handle in handles {
+            if *handle != BufferHandle::NULL {
+                if let Some(buf) = buffers.get(&handle.as_raw()) {
+                    buf.mark_used(sub_id);
+                }
+            }
+        }
+    }
+
     /// Delete the buffer `handle` refers to, deferring destruction via `device`
     /// until any in-flight command buffer referencing it retires.
     pub fn delete(&self, device: &VulkanDevice, handle: BufferHandle) {

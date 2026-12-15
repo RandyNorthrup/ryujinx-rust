@@ -15,6 +15,7 @@
 //! calls), matching the rest of the crate.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ryujinx_graphics_gal::{Pipeline, Renderer};
 
@@ -85,6 +86,9 @@ pub struct TextureManager<R: Renderer + 'static> {
     /// The scaling factor applied to all currently bound render targets (C#
     /// `RenderTargetScale`).
     render_target_scale: f32,
+    /// Cross-thread flag set by `MemoryManager` unmap/remap callbacks so
+    /// guest-programmed pool addresses are re-translated on the next commit.
+    reload_pools_flag: Arc<AtomicBool>,
 }
 
 impl<R: Renderer + 'static> Default for TextureManager<R> {
@@ -111,6 +115,21 @@ impl<R: Renderer + 'static> TextureManager<R> {
             clip_region_width: 0,
             clip_region_height: 0,
             render_target_scale: 1.0,
+            reload_pools_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Shared atomic flag that non-GPU threads (e.g. `MemoryManager::unmap`)
+    /// can raise to request pool re-resolution on the next GPU commit.
+    #[must_use]
+    pub fn reload_pools_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reload_pools_flag)
+    }
+
+    #[inline]
+    fn check_reload_pools(&mut self) {
+        if self.reload_pools_flag.swap(false, Ordering::AcqRel) {
+            self.reload_pools();
         }
     }
 
@@ -499,6 +518,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         sampler_pool_cache: &'pool mut SamplerPoolCache<R>,
         texture_cache: &mut TextureCache<R>,
     ) -> (Option<Arc<Texture<R>>>, Option<&'pool Sampler<R>>) {
+        self.check_reload_pools();
         self.graphics.get_texture_and_sampler(
             texture_id,
             sampler_id,
@@ -534,6 +554,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         spec_state: &ShaderSpecializationState,
         support_buffer_updater: Option<&mut SupportBufferUpdater>,
     ) -> BindingsCommit {
+        self.check_reload_pools();
         texture_pool_cache.tick();
         sampler_pool_cache.tick();
 
@@ -575,6 +596,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         spec_state: &ShaderSpecializationState,
         support_buffer_updater: Option<&mut SupportBufferUpdater>,
     ) -> GraphicsBindingsCommit {
+        self.check_reload_pools();
         texture_pool_cache.tick();
         sampler_pool_cache.tick();
 

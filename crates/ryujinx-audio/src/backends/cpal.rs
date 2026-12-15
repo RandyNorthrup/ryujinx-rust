@@ -154,10 +154,11 @@ struct CpalSession {
 
 impl CpalSession {
     /// Spawns the owner thread that builds, plays, and (on stop) drops the cpal
-    /// stream. Returns once the stream has been built (or failed to build).
+    /// stream. Returns immediately so callers holding kernel/IPC locks (e.g.
+    /// `AudioRenderer::Start`) never stall waiting on OS audio device bring-up
+    /// (WASAPI initialization can take 100+ ms on Windows).
     fn spawn_stream(&self) -> Result<StreamOwner, AudioError> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
         let ring_buffer = Arc::clone(&self.ring_buffer);
         let played_frames = Arc::clone(&self.played_frames);
@@ -170,26 +171,30 @@ impl CpalSession {
         let handle = std::thread::Builder::new()
             .name("ryujinx-audio-cpal".to_owned())
             .spawn(move || {
+                // If `stop()` already raced ahead before the thread started, exit immediately.
+                if *stop_in_thread.0.lock() {
+                    return;
+                }
                 // All cpal objects (host/device/stream -- some not `Send`) live
                 // entirely on this thread.
-                let stream = build_output_stream(
+                let stream = match build_output_stream(
                     sample_rate,
                     channel_count,
                     ring_buffer,
                     played_frames,
                     volume,
                     update_event,
-                );
-                let stream = match stream {
-                    Ok(stream) => {
-                        let _ = result_tx.send(Ok(()));
-                        stream
-                    }
+                ) {
+                    Ok(stream) => stream,
                     Err(err) => {
-                        let _ = result_tx.send(Err(err));
+                        tracing::warn!("cpal: failed to start output stream: {err}");
                         return;
                     }
                 };
+                if *stop_in_thread.0.lock() {
+                    drop(stream);
+                    return;
+                }
                 if let Err(err) = stream.play() {
                     tracing::warn!("cpal stream play failed: {err}");
                 }
@@ -203,16 +208,7 @@ impl CpalSession {
             })
             .map_err(|e| AudioError::DeviceUnavailable(e.to_string()))?;
 
-        match result_rx.recv() {
-            Ok(Ok(())) => Ok(StreamOwner { stop, handle }),
-            Ok(Err(err)) => {
-                let _ = handle.join();
-                Err(AudioError::DeviceUnavailable(err))
-            }
-            Err(_) => Err(AudioError::DeviceUnavailable(
-                "audio owner thread exited".to_owned(),
-            )),
-        }
+        Ok(StreamOwner { stop, handle })
     }
 
     fn frame_count(&self, sample_count: usize) -> u64 {
@@ -232,9 +228,16 @@ impl HardwareDeviceSession for CpalSession {
         let frames = self.frame_count(samples.len());
         let end_frame = self.written_frames.fetch_add(frames, Ordering::AcqRel) + frames;
         if frames > 0 {
-            self.queued_buffers
-                .lock()
-                .push_back((buffer.buffer_tag, end_frame));
+            let played = self.played_frames.load(Ordering::Acquire);
+            let mut queued = self.queued_buffers.lock();
+            while let Some(&(_, front_end)) = queued.front() {
+                if front_end <= played {
+                    queued.pop_front();
+                } else {
+                    break;
+                }
+            }
+            queued.push_back((buffer.buffer_tag, end_frame));
         }
         let mut bytes = Vec::with_capacity(samples.len() * 4);
         for s in samples {
@@ -303,7 +306,104 @@ impl Drop for CpalSession {
     }
 }
 
-/// Builds the f32 output stream on the calling (owner) thread.
+/// Mixes one guest frame (`in_ch` channels) into `out` (`out_ch` channels) with
+/// volume `gain`. Downmixes 5.1 (`FL, FR, FC, LFE, RL, RR`) cleanly to stereo
+/// when the host output device has fewer channels than the guest requested.
+fn remix_frame(src: &[f32], dst: &mut [f32], gain: f32) {
+    const CENTER_SURROUND_COEFF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let in_ch = src.len();
+    let out_ch = dst.len();
+    if in_ch == out_ch {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = s * gain;
+        }
+    } else if in_ch == 6 && out_ch == 2 {
+        // Standard ITU-R BS.775 5.1 -> stereo downmix (FL, FR, FC, LFE, RL, RR).
+        let center = src[2] * CENTER_SURROUND_COEFF;
+        let left = src[4].mul_add(CENTER_SURROUND_COEFF, src[0] + center);
+        let right = src[5].mul_add(CENTER_SURROUND_COEFF, src[1] + center);
+        dst[0] = left.clamp(-1.0, 1.0) * gain;
+        dst[1] = right.clamp(-1.0, 1.0) * gain;
+    } else if in_ch == 1 {
+        let sample = src[0] * gain;
+        dst.fill(sample);
+    } else {
+        for (i, d) in dst.iter_mut().enumerate() {
+            *d = src.get(i).copied().unwrap_or(0.0) * gain;
+        }
+    }
+}
+
+/// Builds a cpal f32 stream targeting `out_config`, reading `guest_channels`-wide
+/// frames from `ring_buffer` and remixing into `out_config.channels` if needed.
+fn build_stream_with_config(
+    device: &cpal::Device,
+    out_config: &cpal::StreamConfig,
+    guest_channels: usize,
+    ring_buffer: Arc<DynamicRingBuffer>,
+    played_frames: Arc<AtomicU64>,
+    volume: Arc<Mutex<f32>>,
+    update_event: Arc<ResetEvent>,
+) -> Result<cpal::Stream, String> {
+    let out_channels = usize::from(out_config.channels).max(1);
+    let data_callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+        let frames_requested = out.len() / out_channels;
+        let guest_samples_requested = frames_requested * guest_channels;
+        let mut bytes = vec![0u8; guest_samples_requested * 4];
+        let read = ring_buffer.read(&mut bytes);
+        let filled_frames = (read / 4) / guest_channels;
+        let gain = *volume.lock();
+        if guest_channels == out_channels {
+            let filled_samples = filled_frames * out_channels;
+            for (i, slot) in out.iter_mut().enumerate() {
+                if i < filled_samples {
+                    let b = [
+                        bytes[i * 4],
+                        bytes[i * 4 + 1],
+                        bytes[i * 4 + 2],
+                        bytes[i * 4 + 3],
+                    ];
+                    *slot = f32::from_le_bytes(b) * gain;
+                } else {
+                    *slot = 0.0;
+                }
+            }
+        } else {
+            let mut frame_in = [0.0f32; 8];
+            let clamped_in = guest_channels.min(frame_in.len());
+            for frame in 0..frames_requested {
+                let dst = &mut out[frame * out_channels..(frame + 1) * out_channels];
+                if frame < filled_frames {
+                    let base = frame * guest_channels * 4;
+                    for (c, slot) in frame_in[..clamped_in].iter_mut().enumerate() {
+                        let off = base + c * 4;
+                        *slot = f32::from_le_bytes([
+                            bytes[off],
+                            bytes[off + 1],
+                            bytes[off + 2],
+                            bytes[off + 3],
+                        ]);
+                    }
+                    remix_frame(&frame_in[..clamped_in], dst, gain);
+                } else {
+                    dst.fill(0.0);
+                }
+            }
+        }
+        played_frames.fetch_add(filled_frames as u64, Ordering::AcqRel);
+        // Ask the renderer to provide more data.
+        update_event.set();
+    };
+    let error_callback = |err| tracing::warn!("cpal output stream error: {err}");
+
+    device
+        .build_output_stream(out_config, data_callback, error_callback, None)
+        .map_err(|e| e.to_string())
+}
+
+/// Builds the f32 output stream on the calling (owner) thread, falling back to
+/// the host device's default channel count / sample rate if the guest's exact
+/// stream format (e.g. 6-channel 5.1 on a stereo laptop) is unsupported.
 fn build_output_stream(
     sample_rate: u32,
     channel_count: u32,
@@ -316,41 +416,55 @@ fn build_output_stream(
         .default_output_device()
         .ok_or_else(|| "no default output device".to_owned())?;
 
-    let channels = u16::try_from(channel_count).unwrap_or(2);
-    let config = cpal::StreamConfig {
-        channels,
+    let guest_channels = channel_count.max(1) as usize;
+    let requested = cpal::StreamConfig {
+        channels: u16::try_from(channel_count).unwrap_or(2),
         sample_rate,
         buffer_size: cpal::BufferSize::Default,
     };
 
-    let channel_count = channel_count.max(1) as usize;
-    let data_callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-        let mut bytes = vec![0u8; out.len() * 4];
-        let read = ring_buffer.read(&mut bytes);
-        let filled_samples = read / 4;
-        let gain = *volume.lock();
-        for (i, slot) in out.iter_mut().enumerate() {
-            if i < filled_samples {
-                let b = [
-                    bytes[i * 4],
-                    bytes[i * 4 + 1],
-                    bytes[i * 4 + 2],
-                    bytes[i * 4 + 3],
-                ];
-                *slot = f32::from_le_bytes(b) * gain;
-            } else {
-                *slot = 0.0;
+    match build_stream_with_config(
+        &device,
+        &requested,
+        guest_channels,
+        Arc::clone(&ring_buffer),
+        Arc::clone(&played_frames),
+        Arc::clone(&volume),
+        Arc::clone(&update_event),
+    ) {
+        Ok(stream) => Ok(stream),
+        Err(primary_err) => {
+            let Ok(default_cfg) = device.default_output_config() else {
+                return Err(primary_err);
+            };
+            let fallback = cpal::StreamConfig {
+                channels: default_cfg.channels(),
+                sample_rate: default_cfg.sample_rate(),
+                buffer_size: cpal::BufferSize::Default,
+            };
+            if fallback.channels == requested.channels
+                && fallback.sample_rate == requested.sample_rate
+            {
+                return Err(primary_err);
             }
+            tracing::info!(
+                requested_channels = requested.channels,
+                requested_rate = requested.sample_rate,
+                fallback_channels = fallback.channels,
+                fallback_rate = fallback.sample_rate,
+                "cpal: falling back to host default output config"
+            );
+            build_stream_with_config(
+                &device,
+                &fallback,
+                guest_channels,
+                ring_buffer,
+                played_frames,
+                volume,
+                update_event,
+            )
         }
-        played_frames.fetch_add((filled_samples / channel_count) as u64, Ordering::AcqRel);
-        // Ask the renderer to provide more data.
-        update_event.set();
-    };
-    let error_callback = |err| tracing::warn!("cpal output stream error: {err}");
-
-    device
-        .build_output_stream(&config, data_callback, error_callback, None)
-        .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -417,5 +531,53 @@ mod tests {
                 Direction::Input
             ))
         );
+    }
+
+    #[test]
+    fn remix_six_channel_to_stereo_downmixes_cleanly() {
+        let src = [0.25, -0.25, 0.5, 0.1, 0.2, -0.4];
+        let mut dst = [0.0f32; 2];
+        super::remix_frame(&src, &mut dst, 0.5);
+        let c = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        let expected_l = 0.2f32.mul_add(std::f32::consts::FRAC_1_SQRT_2, 0.25 + c) * 0.5;
+        let expected_r = (-0.4f32).mul_add(std::f32::consts::FRAC_1_SQRT_2, -0.25 + c) * 0.5;
+        assert!((dst[0] - expected_l).abs() < 1e-6);
+        assert!((dst[1] - expected_r).abs() < 1e-6);
+    }
+
+    #[test]
+    fn queue_buffer_prunes_already_played_entries() {
+        let session = super::CpalSession {
+            memory_manager: Arc::new(VecMemory(Mutex::new(vec![0u8; 4096]))),
+            sample_format: SampleFormat::PcmInt16,
+            sample_rate: 48_000,
+            channel_count: 2,
+            update_event: Arc::new(crate::integration::ResetEvent::new(false)),
+            ring_buffer: Arc::new(super::DynamicRingBuffer::default()),
+            played_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            written_frames: std::sync::atomic::AtomicU64::new(0),
+            queued_buffers: Mutex::new(std::collections::VecDeque::new()),
+            volume: Arc::new(Mutex::new(1.0)),
+            owner: Mutex::new(None),
+        };
+        for tag in 1..=4u64 {
+            let mut buf = crate::common::AudioBuffer::new(tag, 0x10, 1920);
+            assert!(super::HardwareDeviceSession::register_buffer(
+                &session, &mut buf
+            ));
+            super::HardwareDeviceSession::queue_buffer(&session, buf);
+        }
+        assert_eq!(session.queued_buffers.lock().len(), 4);
+        // Simulate 3 buffers (1440 frames) played by the audio callback.
+        session
+            .played_frames
+            .store(1440, std::sync::atomic::Ordering::Release);
+        let mut buf5 = crate::common::AudioBuffer::new(5, 0x10, 1920);
+        assert!(super::HardwareDeviceSession::register_buffer(
+            &session, &mut buf5
+        ));
+        super::HardwareDeviceSession::queue_buffer(&session, buf5);
+        // Only buffers 4 and 5 remain unplayed.
+        assert_eq!(session.queued_buffers.lock().len(), 2);
     }
 }

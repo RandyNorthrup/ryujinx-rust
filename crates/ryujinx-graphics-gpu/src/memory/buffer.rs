@@ -99,6 +99,13 @@ pub trait BufferContextOps: Send + Sync {
     fn supports_sparse_buffer(&self) -> bool {
         false
     }
+    /// Notify the context that a buffer replaced its backing handle in-place
+    /// (so channel `BufferManager`s rebind live handles).
+    fn notify_buffer_recreated(&self) {}
+    /// Shared generation counter bumped by [`Self::notify_buffer_recreated`].
+    fn buffer_generation(&self) -> u64 {
+        0
+    }
 }
 
 /// [`SyncActionHandler`] bridging a weak [`Buffer`] reference to [`GpuContext`].
@@ -118,7 +125,10 @@ impl crate::synchronization::SyncActionHandler for BufferSyncAction {
         if buf.backing_state.read().should_change_backing() {
             buf.change_backing();
         }
-        true
+        // Return `false` so `GpuContext::create_host_sync_if_needed` retains
+        // this handler for `sync_action` after `create_sync` (mirrors C#
+        // `Buffer.SyncPreAction`).
+        false
     }
 
     fn sync_action(&mut self, _syncpoint: bool) -> bool {
@@ -130,12 +140,22 @@ impl crate::synchronization::SyncActionHandler for BufferSyncAction {
             return true;
         }
         if buf.use_granular {
-            let modified_ranges = buf.modified_ranges.read();
-            if let Some(ref ranges) = *modified_ranges {
-                ranges.get_ranges(buf.address, buf.size(), &|addr, sz| {
-                    buf.register_external_flush_range(addr, sz);
-                    buf.synchronize_memory(addr, sz);
-                });
+            // Snapshot modified spans before releasing `modified_ranges` so
+            // `register_external_flush_range` / `synchronize_memory` never hold
+            // `modified_ranges` across `MemoryTracking`'s tracking lock.
+            let spans: Vec<(u64, u64)> = {
+                let modified_ranges = buf.modified_ranges.read();
+                let collected = std::cell::RefCell::new(Vec::new());
+                if let Some(ref ranges) = *modified_ranges {
+                    ranges.get_ranges(buf.address, buf.size(), &|addr, sz| {
+                        collected.borrow_mut().push((addr, sz));
+                    });
+                }
+                collected.into_inner()
+            };
+            for (addr, sz) in spans {
+                buf.register_external_flush_range(addr, sz);
+                buf.synchronize_memory(addr, sz);
             }
         } else {
             buf.register_external_flush_range(buf.address, buf.size());
@@ -507,6 +527,9 @@ impl Buffer {
 
     /// Ensure the modified range list is created.
     fn ensure_range_list(&self) {
+        if self.modified_ranges.read().is_some() {
+            return;
+        }
         let mut ranges = self.modified_ranges.write();
         if ranges.is_none() {
             let address = self.address;
@@ -867,6 +890,7 @@ impl Buffer {
         }
 
         *self.handle.write() = new_handle;
+        self.context.notify_buffer_recreated();
     }
 
     // -----------------------------------------------------------------------
@@ -1150,6 +1174,8 @@ mod tests {
     struct MockContextOps {
         sync_number: AtomicU64,
         sequence_number: AtomicI32,
+        sync_actions: Mutex<Vec<Box<dyn crate::synchronization::SyncActionHandler + Send>>>,
+        recreated_count: AtomicU64,
     }
 
     impl MockContextOps {
@@ -1157,6 +1183,8 @@ mod tests {
             Self {
                 sync_number: AtomicU64::new(0),
                 sequence_number: AtomicI32::new(0),
+                sync_actions: Mutex::new(Vec::new()),
+                recreated_count: AtomicU64::new(0),
             }
         }
     }
@@ -1172,11 +1200,20 @@ mod tests {
 
         fn register_sync_action(
             &self,
-            _action: Box<dyn crate::synchronization::SyncActionHandler + Send>,
+            action: Box<dyn crate::synchronization::SyncActionHandler + Send>,
         ) {
+            self.sync_actions.lock().unwrap().push(action);
         }
 
         fn register_buffer_migration(&self, _migration: Arc<BufferMigration>) {}
+
+        fn notify_buffer_recreated(&self) {
+            self.recreated_count.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn buffer_generation(&self) -> u64 {
+            self.recreated_count.load(Ordering::Acquire)
+        }
     }
 
     // -- Mock physical memory using real MemoryTracking --
@@ -1472,6 +1509,47 @@ mod tests {
         // Verify guest memory was updated.
         let guest_data = phys.get_span(0x1000, 16, false);
         assert_eq!(guest_data, vec![0xBB; 16]);
+    }
+
+    #[test]
+    fn buffer_sync_action_retains_for_sync_action_and_clears_registration() {
+        let (buf, _renderer, ctx) = make_test_buffer(0x1000, 0x2000);
+        buf.signal_modified(0x1000, 0x100, BufferStage::Compute);
+        assert!(
+            buf.sync_action_registered.load(Ordering::Acquire),
+            "signal_modified must register a BufferSyncAction"
+        );
+
+        let mut actions = std::mem::take(&mut *ctx.sync_actions.lock().unwrap());
+        assert_eq!(actions.len(), 1);
+        // `sync_pre_action` must return `false` so `GpuContext` retains the
+        // handler for `sync_action` after `create_sync`.
+        assert!(
+            !actions[0].sync_pre_action(false),
+            "sync_pre_action must not discard live BufferSyncAction before sync_action runs"
+        );
+        assert!(
+            actions[0].sync_action(false),
+            "sync_action completes and removes the handler"
+        );
+        assert!(
+            !buf.sync_action_registered.load(Ordering::Acquire),
+            "sync_action must clear sync_action_registered so subsequent GPU writes re-register"
+        );
+
+        // A second GPU write must register a fresh sync action.
+        buf.signal_modified(0x1200, 0x100, BufferStage::Compute);
+        assert_eq!(ctx.sync_actions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn buffer_change_backing_notifies_context_recreated() {
+        let (buf, _renderer, ctx) = make_test_buffer(0x1000, 0x1000);
+        let old_handle = buf.handle();
+        assert_eq!(ctx.buffer_generation(), 0);
+        buf.change_backing();
+        assert_ne!(buf.handle(), old_handle);
+        assert_eq!(ctx.buffer_generation(), 1);
     }
 }
 

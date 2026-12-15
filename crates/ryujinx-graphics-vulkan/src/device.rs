@@ -426,6 +426,12 @@ bitflags::bitflags! {
         const PRIMITIVE_TOPOLOGY_LIST_RESTART = 1 << 14;
         /// `VK_EXT_primitive_topology_list_restart` (`primitiveTopologyPatchListRestart`).
         const PRIMITIVE_TOPOLOGY_PATCH_LIST_RESTART = 1 << 15;
+        /// `alphaToOne` — a pipeline may set `alphaToOneEnable` (`set_multisample_state`).
+        const ALPHA_TO_ONE = 1 << 16;
+        /// Vulkan 1.2 `shaderOutputLayer` (vertex/tessellation `gl_Layer` output).
+        const SHADER_OUTPUT_LAYER = 1 << 17;
+        /// Vulkan 1.2 `shaderOutputViewportIndex` (vertex/tessellation `gl_ViewportIndex`).
+        const SHADER_OUTPUT_VIEWPORT_INDEX = 1 << 18;
     }
 }
 
@@ -445,10 +451,13 @@ impl DeviceFeatures {
         custom_border_color: bool,
         primitive_topology_list_restart: bool,
         primitive_topology_patch_list_restart: bool,
+        shader_output_layer: bool,
+        shader_output_viewport_index: bool,
     ) -> Self {
         let mut set = Self::empty();
         set.set(Self::DEPTH_CLAMP, features.depth_clamp != 0);
         set.set(Self::LOGIC_OP, features.logic_op != 0);
+        set.set(Self::ALPHA_TO_ONE, features.alpha_to_one != 0);
         set.set(Self::FILL_MODE_NON_SOLID, features.fill_mode_non_solid != 0);
         set.set(Self::WIDE_LINES, features.wide_lines != 0);
         set.set(Self::DEPTH_CLIP_CONTROL, depth_clip_control);
@@ -477,6 +486,11 @@ impl DeviceFeatures {
         set.set(
             Self::PRIMITIVE_TOPOLOGY_PATCH_LIST_RESTART,
             primitive_topology_patch_list_restart,
+        );
+        set.set(Self::SHADER_OUTPUT_LAYER, shader_output_layer);
+        set.set(
+            Self::SHADER_OUTPUT_VIEWPORT_INDEX,
+            shader_output_viewport_index,
         );
         set
     }
@@ -877,6 +891,8 @@ impl VulkanDevice {
                 custom_border_color,
                 list_restart_supported,
                 patch_list_restart_supported,
+                vk12_supported.shader_output_layer != 0,
+                vk12_supported.shader_output_viewport_index != 0,
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
@@ -1036,6 +1052,9 @@ impl VulkanDevice {
             // Enable logic ops (mirrors C# `VulkanInitialization`), so
             // `set_logic_op_state(true, ..)` -> `logicOpEnable` is valid to use.
             .logic_op(supported.logic_op != 0)
+            // Enable alpha-to-one when supported so `set_multisample_state`
+            // may set `alphaToOneEnable`.
+            .alpha_to_one(supported.alpha_to_one != 0)
             // Enable non-solid fill modes (mirrors C# `VulkanInitialization`), so
             // `set_polygon_mode` may select `LINE`/`POINT` polygon modes.
             .fill_mode_non_solid(supported.fill_mode_non_solid != 0)
@@ -1202,6 +1221,13 @@ impl VulkanDevice {
     #[must_use]
     pub(crate) const fn logic_op_supported(&self) -> bool {
         self.features.contains(DeviceFeatures::LOGIC_OP)
+    }
+
+    /// Whether the `alphaToOne` device feature is enabled, so a draw may request
+    /// `alphaToOneEnable` (`set_multisample_state`).
+    #[must_use]
+    pub(crate) const fn alpha_to_one_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::ALPHA_TO_ONE)
     }
 
     /// Whether the `fillModeNonSolid` device feature is enabled, so a draw may
@@ -1785,24 +1811,95 @@ impl VulkanDevice {
                 Format::Etc2RgbUnorm,
             ],
         );
+        let supports_astc_formats = optimal_formats_support(
+            &self.instance,
+            self.physical_device,
+            compressed_flags,
+            &[
+                Format::Astc4x4Unorm,
+                Format::Astc5x4Unorm,
+                Format::Astc5x5Unorm,
+                Format::Astc6x5Unorm,
+                Format::Astc6x6Unorm,
+                Format::Astc8x5Unorm,
+                Format::Astc8x6Unorm,
+                Format::Astc8x8Unorm,
+                Format::Astc10x5Unorm,
+                Format::Astc10x6Unorm,
+                Format::Astc10x8Unorm,
+                Format::Astc10x10Unorm,
+                Format::Astc12x10Unorm,
+                Format::Astc12x12Unorm,
+                Format::Astc4x4Srgb,
+                Format::Astc5x4Srgb,
+                Format::Astc5x5Srgb,
+                Format::Astc6x5Srgb,
+                Format::Astc6x6Srgb,
+                Format::Astc8x5Srgb,
+                Format::Astc8x6Srgb,
+                Format::Astc8x8Srgb,
+                Format::Astc10x5Srgb,
+                Format::Astc10x6Srgb,
+                Format::Astc10x8Srgb,
+                Format::Astc10x10Srgb,
+                Format::Astc12x10Srgb,
+                Format::Astc12x12Srgb,
+            ],
+        );
+        let supports_5bit = optimal_formats_support(
+            &self.instance,
+            self.physical_device,
+            compressed_flags,
+            &[
+                Format::R5G6B5Unorm,
+                Format::R5G5B5A1Unorm,
+                Format::R5G5B5X1Unorm,
+                Format::B5G6R5Unorm,
+                Format::B5G5R5A1Unorm,
+                Format::A1B5G5R5Unorm,
+            ],
+        );
+        let supports_r4g4b4a4 = optimal_formats_support(
+            &self.instance,
+            self.physical_device,
+            compressed_flags,
+            &[Format::R4G4B4A4Unorm],
+        );
+
+        let is_intel = props.vendor_id == 0x8086;
+        let is_amd = props.vendor_id == 0x1002;
 
         let mut caps = Capabilities::default();
         caps.api = TargetApi::Vulkan;
         caps.vendor_name.clone_from(&self.device_name);
-        caps.supports_astc_compression = features.texture_compression_astc_ldr == vk::TRUE;
+        // Mirror C# `VulkanRenderer.GetCapabilities`: Intel Windows Vulkan drivers
+        // have a `gl_FrontFacing` bug (requiring the shader workaround in
+        // `inst_emit_attribute.rs`) and do not support divergent shader barriers.
+        caps.has_front_facing_bug = cfg!(target_os = "windows") && is_intel;
+        caps.supports_astc_compression =
+            features.texture_compression_astc_ldr == vk::TRUE && supports_astc_formats;
         caps.supports_bc123_compression = supports_bc123;
         caps.supports_bc45_compression = supports_bc45;
         caps.supports_bc67_compression = supports_bc67;
         caps.supports_etc2_compression = supports_etc2;
         caps.supports_3d_texture_compression = true;
         caps.supports_bgra_format = true;
+        caps.supports_r4g4b4a4_format = supports_r4g4b4a4;
+        caps.supports_5bit_component_format = supports_5bit;
+        caps.supports_snorm_buffer_texture_format = true;
         caps.supports_separate_sampler = true;
         caps.supports_mismatching_view_format = true;
         caps.supports_geometry_shader = features.geometry_shader == vk::TRUE;
         caps.supports_transform_feedback = self.transform_feedback.is_some();
         caps.supports_image_load_formatted =
             features.shader_storage_image_read_without_format == vk::TRUE;
+        caps.supports_layer_vertex_tessellation =
+            self.features.contains(DeviceFeatures::SHADER_OUTPUT_LAYER);
+        caps.supports_viewport_index_vertex_tessellation = self
+            .features
+            .contains(DeviceFeatures::SHADER_OUTPUT_VIEWPORT_INDEX);
         caps.supports_cubemap_view = features.image_cube_array == vk::TRUE;
+        caps.supports_shader_barrier_divergence = !is_intel;
         caps.supports_shader_float64 = features.shader_float64 == vk::TRUE;
         caps.supports_shader_non_uniform_indexing = self.shader_non_uniform_indexing_supported();
         caps.supports_texture_gather_offsets = features.shader_image_gather_extended == vk::TRUE;
@@ -1843,6 +1940,11 @@ impl VulkanDevice {
         )
         .unwrap_or(32);
         caps.maximum_supported_anisotropy = limits.max_sampler_anisotropy;
+        caps.gather_bias_precision = if cfg!(target_os = "windows") && (is_intel || is_amd) {
+            i32::try_from(limits.sub_texel_precision_bits).unwrap_or(0)
+        } else {
+            0
+        };
         caps.maximum_gpu_memory = device_local_memory;
         caps
     }

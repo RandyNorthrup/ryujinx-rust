@@ -364,15 +364,51 @@ pub struct Texture<R: Renderer> {
 unsafe impl<R: Renderer> Send for Texture<R> {}
 unsafe impl<R: Renderer> Sync for Texture<R> {}
 
+/// Shared cross-thread invalidation queue owned by a [`TexturePool`](crate::image::texture_pool::TexturePool).
+///
+/// Mirrors the thread-safe side of C# `TexturePool.ForceRemove` /
+/// `TexturePool.QueueUpdateMapping`: `TextureCache::memory_unmapped_handler`
+/// and overlap eviction push invalidated pool slot IDs here without needing
+/// exclusive access to the channel's `TexturePoolCache`.
+#[derive(Default)]
+pub(crate) struct TexturePoolInvalidator {
+    pending_ids: Mutex<Vec<i32>>,
+    has_pending: AtomicBool,
+}
+
+impl TexturePoolInvalidator {
+    /// Queue pool entry `id` for invalidation/re-resolution on next pool use.
+    pub(crate) fn push(&self, id: i32) {
+        self.pending_ids.lock().push(id);
+        self.has_pending.store(true, Ordering::Release);
+    }
+
+    /// Fast-path lock-free check for pending invalidations.
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
+    /// Drain all queued slot IDs.
+    pub(crate) fn take_pending(&self) -> Vec<i32> {
+        if !self.has_pending.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.pending_ids.lock())
+    }
+}
+
 /// Tracks which pool references this texture.
 #[allow(dead_code)]
 struct TexturePoolOwner {
-    /// Pool address (used for identification since `TexturePool` isn't ported yet).
+    /// Pool address.
     pool_address: u64,
     /// Pool entry ID.
     id: i32,
     /// GPU virtual address of the pool reference.
     gpu_address: u64,
+    /// Weak handle to the owning pool's invalidation queue.
+    invalidator: Weak<TexturePoolInvalidator>,
 }
 
 impl<R: Renderer> Texture<R> {
@@ -705,6 +741,82 @@ impl<R: Renderer> Texture<R> {
     /// Increments the reference count.
     pub fn increment_reference_count(&self) {
         self.reference_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a [`TexturePool`] slot owning a reference to this texture and
+    /// increments its reference count (mirrors C#
+    /// `Texture.IncrementReferenceCount(TexturePool, int, ulong)`).
+    pub(crate) fn increment_pool_reference(
+        &self,
+        pool_address: u64,
+        id: i32,
+        gpu_address: u64,
+        invalidator: Weak<TexturePoolInvalidator>,
+    ) {
+        *self.had_pool_owner.write() = true;
+        self.pool_owners.write().push(TexturePoolOwner {
+            pool_address,
+            id,
+            gpu_address,
+            invalidator,
+        });
+        self.reference_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Removes a specific `(pool_address, id)` owner record (if still present)
+    /// and decrements the reference count (mirrors C#
+    /// `Texture.DecrementReferenceCount(TexturePool, int)`).
+    pub(crate) fn decrement_pool_reference(&self, pool_address: u64, id: i32) -> bool {
+        {
+            let mut owners = self.pool_owners.write();
+            if let Some(pos) = owners
+                .iter()
+                .position(|o| o.pool_address == pool_address && o.id == id)
+            {
+                owners.swap_remove(pos);
+            }
+        }
+        self.decrement_reference_count()
+    }
+
+    /// Forcibly queues removal of this texture from every pool slot that
+    /// references it and bumps `invalidated_sequence` so cached bindless arrays
+    /// refresh (mirrors C# `Texture.RemoveFromPools`).
+    pub fn remove_from_pools(&self) {
+        let owners = std::mem::take(&mut *self.pool_owners.write());
+        for owner in owners {
+            if let Some(inv) = owner.invalidator.upgrade() {
+                inv.push(owner.id);
+            }
+        }
+        let mut state = self.state.write();
+        state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
+    }
+
+    /// Called from non-GPU threads when any physical pages backing this texture
+    /// are being unmapped/remapped (mirrors C# `Texture.Unmapped`).
+    pub fn unmapped(&self, unmap_range: &MultiRange) {
+        {
+            let mut state = self.state.write();
+            state.changed_mapping = true;
+            state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
+        }
+        if !self.is_view() {
+            let _ = self.with_group(|g| {
+                g.unmapped();
+                g.clear_modified_range(unmap_range);
+            });
+        }
+    }
+
+    /// Queue pool-slot re-resolution after a GPU VA unmap/remap completes
+    /// (mirrors C# `Texture.UpdatePoolMappings`).
+    pub fn update_pool_mappings(&self) {
+        {
+            let mut state = self.state.write();
+            state.changed_mapping = true;
+        }
+        self.remove_from_pools();
     }
 
     /// Returns true if exactly one reference remains.
@@ -1392,6 +1504,42 @@ impl<R: Renderer> Texture<R> {
             // when any tracking handle is dirty.
             self.synchronize_full();
         }
+    }
+
+    /// Uploads already-deswizzled linear texel bytes for this texture,
+    /// converting host-incompatible formats (e.g. R5G6B5/R4G4B4A4/BCn/ASTC)
+    /// before handing the bytes to the host texture (mirrors C#
+    /// `Texture.SetData` called by `DmaClass`).
+    pub fn set_data_linear(&self, linear_data: Vec<u8>) -> bool {
+        let info = self.info();
+        let fmt = info.format_info;
+        let host_data = convert_host_incompatible_format(
+            linear_data,
+            &HostFormatConversion {
+                format: fmt.format,
+                target: info.target,
+                block_width: i32::from(fmt.block_width),
+                block_height: i32::from(fmt.block_height),
+                width: info.width,
+                height: info.height,
+                slice_depth: info.get_depth(),
+                levels: info.levels,
+                layers: info.get_layers(),
+            },
+            &self.context.capabilities(),
+        );
+        let uploaded = self.with_host_texture(|host_texture| {
+            if let Some(host_texture) = host_texture {
+                host_texture.set_data(host_data);
+                true
+            } else {
+                false
+            }
+        });
+        if uploaded {
+            self.state.write().has_data = true;
+        }
+        uploaded
     }
 
     /// Fully synchronizes guest -> host memory: reads the texture's guest data,

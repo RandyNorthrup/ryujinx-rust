@@ -166,11 +166,11 @@ impl AudioOut {
         let Some((addr, size)) = ctx.request.out_buffer(0) else {
             return ServiceReply::ok(0u32.to_le_bytes().to_vec());
         };
-        // Atomically advance completed buffers, pop up to `max` tags, and sync
-        // `buffer_event` under a single lock so draining the last released
-        // buffer never leaves `buffer_event` stale-signaled.
+        // Pop up to `max` already-released buffer tags and synchronize
+        // `buffer_event` under a single lock (matching C# `AudioOutputSystem.GetReleasedBuffer`).
+        // Buffer consumption is paced by the 5 ms `AudioOut.Update` worker thread.
         let max = usize::try_from(size / 8).unwrap_or(0);
-        let tags = self.system.update_and_released_buffer_tags(max);
+        let tags = self.system.released_buffer_tags_and_sync_event(max);
 
         // Mirror C# `AudioOutputSystem.GetReleasedBuffer`: zero the first entry
         // when no buffers are returned so callers never observe stale bytes.
@@ -500,18 +500,26 @@ mod tests {
         );
         assert_eq!(played, 480);
 
-        // 6) GetReleasedAudioOutBuffers -> count 1, tag 42 written to guest memory.
-        let reply = server
-            .process(
-                audio_out,
-                &req_buffers(5, &[], vec![], vec![buf(0x3000, 64)]),
-            )
-            .unwrap();
-        let count = u32::from_le_bytes(
-            HipcMessage::parse(&reply).unwrap().raw_data[16..20]
-                .try_into()
-                .unwrap(),
-        );
+        // 6) GetReleasedAudioOutBuffers -> wait for the 5 ms worker to release
+        // tag 42 and write it to guest memory.
+        let mut count = 0u32;
+        for _ in 0..50 {
+            let reply = server
+                .process(
+                    audio_out,
+                    &req_buffers(5, &[], vec![], vec![buf(0x3000, 64)]),
+                )
+                .unwrap();
+            count = u32::from_le_bytes(
+                HipcMessage::parse(&reply).unwrap().raw_data[16..20]
+                    .try_into()
+                    .unwrap(),
+            );
+            if count > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(count, 1);
         let mut tag_bytes = [0u8; 8];
         memory.read(0x3000, &mut tag_bytes);
@@ -612,15 +620,25 @@ mod tests {
             ..HipcMessage::default()
         }
         .encode();
-        let release_res = server
-            .process_with_send_buffers(audio_out, &release_msg, vec![], None)
-            .unwrap();
-        assert_eq!(out_result(&release_res.reply), 0);
-        let count = u32::from_le_bytes(
-            HipcMessage::parse(&release_res.reply).unwrap().raw_data[16..20]
-                .try_into()
-                .unwrap(),
-        );
+        let mut release_res = None;
+        let mut count = 0u32;
+        for _ in 0..50 {
+            let res = server
+                .process_with_send_buffers(audio_out, &release_msg, vec![], None)
+                .unwrap();
+            assert_eq!(out_result(&res.reply), 0);
+            count = u32::from_le_bytes(
+                HipcMessage::parse(&res.reply).unwrap().raw_data[16..20]
+                    .try_into()
+                    .unwrap(),
+            );
+            if count > 0 {
+                release_res = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let release_res = release_res.expect("worker released buffer within 250 ms");
         assert_eq!(count, 1);
         assert_eq!(release_res.recv_data, 0xDEAD_BEEFu64.to_le_bytes());
 

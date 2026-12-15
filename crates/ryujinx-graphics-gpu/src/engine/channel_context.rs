@@ -67,6 +67,7 @@ use ryujinx_graphics_device::IDeviceState;
 use ryujinx_graphics_gal::traits::Pipeline;
 use ryujinx_graphics_gal::types::{BufferHandle, BufferRange, Capabilities};
 use ryujinx_graphics_gal::{BufferAccess, Renderer};
+use ryujinx_memory::range::AddressRange;
 
 use crate::engine::compute::{ComputeClass, ComputeClassAction};
 use crate::engine::dma::dma_class::DmaClass;
@@ -170,6 +171,12 @@ impl<R: Renderer + 'static> BufferContextOps for ContextBufferOps<R> {
     }
     fn supports_sparse_buffer(&self) -> bool {
         self.0.capabilities().supports_sparse_buffer
+    }
+    fn notify_buffer_recreated(&self) {
+        self.0.bump_buffer_generation();
+    }
+    fn buffer_generation(&self) -> u64 {
+        self.0.buffer_generation()
     }
 }
 
@@ -361,6 +368,39 @@ where
         // constructs its `TexturePoolCache`/`SamplerPoolCache` the same way).
         let texture_pool_cache = TexturePoolCache::new(Arc::clone(&context));
         let sampler_pool_cache = SamplerPoolCache::new(Arc::clone(&context));
+        let texture_manager = TextureManager::new();
+
+        // Mirror C# `MemoryManager` constructor + `GpuChannel.BindMemory`:
+        // notify `CounterCache`, `BufferCache`, `TextureCache`, `TexturePool`,
+        // and `TextureManager` whenever GPU virtual address mappings change.
+        let unmap_mm = Arc::downgrade(&memory_manager);
+        let unmap_buffers = Arc::clone(&caches.buffer_cache);
+        let unmap_textures = Arc::clone(&caches.texture_cache);
+        let reload_pools_flag = texture_manager.reload_pools_flag();
+        memory_manager.add_unmap_handler(Box::new(move |e| {
+            let Some(mm) = unmap_mm.upgrade() else {
+                return;
+            };
+            mm.counter_cache().memory_unmapped_handler(e);
+            let unmapped = mm.get_physical_regions(e.address, e.size);
+            {
+                let bc = unmap_buffers.lock();
+                for i in 0..unmapped.count() {
+                    let sub = unmapped.get_sub_range(i);
+                    if sub.address() != crate::memory::PTE_UNMAPPED {
+                        bc.memory_unmapped_handler(sub.address(), sub.size());
+                    }
+                }
+            }
+            let affected_textures = unmap_textures.lock().memory_unmapped_handler(&unmapped);
+            let flag = Arc::clone(&reload_pools_flag);
+            e.add_remap_action(Box::new(move || {
+                for tex in affected_textures {
+                    tex.update_pool_mappings();
+                }
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }));
+        }));
 
         Arc::new(Self {
             context,
@@ -374,7 +414,7 @@ where
             dma: Mutex::new(dma),
             buffer_cache: Arc::clone(&caches.buffer_cache),
             buffer_manager: Mutex::new(BufferManager::new()),
-            texture_manager: Mutex::new(TextureManager::new()),
+            texture_manager: Mutex::new(texture_manager),
             texture_cache: Arc::clone(&caches.texture_cache),
             texture_pool_cache: Mutex::new(texture_pool_cache),
             sampler_pool_cache: Mutex::new(sampler_pool_cache),

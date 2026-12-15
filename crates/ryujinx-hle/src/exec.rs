@@ -628,8 +628,6 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
             if outcome.defer_sleep_ns > 0 {
                 env.kernel.sleep_thread_timed(env.tid);
                 env.ipc_defer_sleep_ns = outcome.defer_sleep_ns;
-            } else {
-                env.kernel.yield_same_priority_on_core(env.tid);
             }
         }
         SVC_EXIT_PROCESS => {
@@ -1460,6 +1458,10 @@ fn build_time_manager(
     let sched_notify = sched_notify.clone();
     Arc::new(KTimeManager::new_with_generation(move |tid, generation| {
         let mut kernel_guard = kernel.lock();
+        // Deliver any host-side service-event signals that arrived before the
+        // timer acquired `kernel`, so an already-signalled event (e.g.
+        // `AudioRenderer::Start`, vsync, nvdrv) never loses a race to timeout.
+        let reconciled = kernel_guard.reconcile_sync_waits();
         let mut space_guard = space.lock().expect("space");
         let watch_on = SYNC_WATCH.get().is_some_and(|v| !v.is_empty());
         let before = if watch_on {
@@ -1477,7 +1479,7 @@ fn build_time_manager(
             );
         }
         drop(space_guard);
-        if woke {
+        if reconciled || woke {
             reconcile_schedule_locked(&mut kernel_guard, &sched_notify);
         }
         drop(kernel_guard);
@@ -2131,6 +2133,7 @@ fn dump_threaded_state(shared: &ThreadedShared) {
     }
     {
         let space = shared.space.lock().expect("space");
+        dump_sync_ring(&space);
         dump_stuck_disasm(shared.memory_base, &targets, &|a| space.is_mapped(a));
     }
     let regs: Vec<u64> = shared
@@ -3588,6 +3591,13 @@ fn service_threaded_svc(
         } else {
             Vec::new()
         };
+        if svc == SVC_SEND_SYNC_REQUEST {
+            // Immediately deliver any `ServiceEvent::signal()` triggered by the
+            // IPC service (e.g. `AudioRenderer::Start`, `nvdrv`, `vi`) before
+            // releasing `kernel`, instead of waiting up to 1-5 ms for the
+            // coordinator tick.
+            let _ = kernel.reconcile_sync_waits();
+        }
         if !is_readonly_nonblocking_svc {
             reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
         }
@@ -3809,6 +3819,32 @@ fn handle_get_thread_context3_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
 /// once. Empty when the variable is unset -- the [`sync_watch`] fast path.
 static SYNC_WATCH: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
 
+/// In-memory ring buffer for low-overhead `RYUJINX_SYNC_RING=1` capture alongside
+/// `RYUJINX_SYNC_WATCH`, dumped on stop without perturbing lock timing with stderr I/O.
+static SYNC_RING: std::sync::LazyLock<Mutex<std::collections::VecDeque<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::VecDeque::with_capacity(128)));
+
+fn sync_ring_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_SYNC_RING").is_some())
+}
+
+fn dump_sync_ring(space: &HostMappedAddressSpace) {
+    if !sync_ring_enabled() {
+        return;
+    }
+    if let Some(addrs) = SYNC_WATCH.get() {
+        for &a in addrs {
+            let word = space.atomic_load_u32(a);
+            eprintln!("[sync-ring] final mem[{a:#x}] = {word:#x?}");
+        }
+    }
+    let ring = SYNC_RING.lock().expect("sync ring");
+    for line in ring.iter() {
+        eprintln!("{line}");
+    }
+}
+
 /// Env-gated (`RYUJINX_SYNC_WATCH=<hex_va>[,<hex_va>...]`) trace of the guest
 /// synchronisation SVCs touching a watched address: condition-variable
 /// wait/signal (`svcWaitProcessWideKeyAtomic` / `svcSignalProcessWideKey`) and
@@ -3915,10 +3951,19 @@ fn sync_watch(svc: u32, ctx: &NativeContext, tid: ThreadId, space: &HostMappedAd
     if !watched {
         return;
     }
-    eprintln!(
+    let line = format!(
         "[sync-watch] tid={tid} {name} addr={addr:#x} {detail} lr={:#x}",
         ctx.get_x(30)
     );
+    if sync_ring_enabled() {
+        let mut ring = SYNC_RING.lock().expect("sync ring");
+        if ring.len() >= 128 {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+        return;
+    }
+    eprintln!("{line}");
     if svc == svc::SIGNAL_PROCESS_WIDE_KEY || svc == svc::SIGNAL_TO_ADDRESS {
         dump_fp_call_chain(
             "[sync-watch]",
@@ -4399,7 +4444,7 @@ fn tick_services(shared: &ThreadedShared, run_service_hooks: bool, rotate_preemp
     if rotate_preemption {
         kernel.rotate_preemption_queues();
     }
-    kernel.reconcile_sync_waits();
+    let _ = kernel.reconcile_sync_waits();
     reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
     drop(kernel);
 

@@ -315,11 +315,13 @@ impl<R: Renderer> DmaClass<R> {
                     if source.height() == y_count {
                         source.synchronize_memory();
                         let format_info = source.info().format_info;
+                        let dst_width =
+                            (x_count * src_bpp) / i32::from(format_info.bytes_per_pixel).max(1);
                         if let Some(target) = texture_cache.find_or_create_texture_for_dma(
                             mm,
                             format_info,
                             dst_gpu_va,
-                            x_count,
+                            dst_width.max(1),
                             y_count,
                             dst_stride,
                             dst_linear,
@@ -401,15 +403,7 @@ impl<R: Renderer> DmaClass<R> {
                         )
                     };
                     target.synchronize_memory();
-                    let uploaded = target.with_host_texture(|host| {
-                        if let Some(h) = host {
-                            h.set_data(data);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if uploaded {
+                    if target.set_data_linear(data) {
                         target.signal_modified();
                         return;
                     }

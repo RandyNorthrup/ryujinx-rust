@@ -310,6 +310,10 @@ pub struct InputEvent {
 pub struct InputScript {
     /// Ordered list of input events.
     pub events: Vec<InputEvent>,
+    /// Minimum number of presented frames required before any scripted event
+    /// activates (prevents wall-clock presets from injecting navigation inputs
+    /// during cold-JIT startup before the game renders its first UI frames).
+    pub min_frame: u64,
 }
 
 impl InputScript {
@@ -343,7 +347,10 @@ impl InputScript {
             }
             events.push(parse_event_clause(line)?);
         }
-        Ok(Self { events })
+        Ok(Self {
+            events,
+            min_frame: 0,
+        })
     }
 
     /// Built-in testing presets for universal game progression and gameplay probing.
@@ -387,7 +394,9 @@ impl InputScript {
             ),
             other => anyhow::bail!("unknown input script preset '{other}'"),
         };
-        Self::parse_spec(script)
+        let mut parsed = Self::parse_spec(script)?;
+        parsed.min_frame = 15;
+        Ok(parsed)
     }
 
     /// Evaluates active inputs at `(frame, elapsed_ms)`.
@@ -398,6 +407,9 @@ impl InputScript {
         frame: u64,
         elapsed_ms: u64,
     ) -> (GamepadStateSnapshot, Vec<TouchPoint>, u64) {
+        if frame < self.min_frame {
+            return (GamepadStateSnapshot::default(), Vec::new(), 0);
+        }
         let mut snap = GamepadStateSnapshot::default();
         let mut touches = Vec::new();
         let mut active = 0u64;
@@ -981,6 +993,12 @@ mod tests {
     fn parses_presets_and_buttons() {
         let s = InputScript::parse_spec("@preset:auto_advance").expect("preset");
         assert!(!s.events.is_empty());
+        assert_eq!(s.min_frame, 15);
+        // Wall-clock preset events must not fire before initial frames render.
+        let (_, _, active_early) = s.evaluate(2, 31_000);
+        assert_eq!(active_early, 0);
+        let (_, _, active_ready) = s.evaluate(15, 31_000);
+        assert!(active_ready > 0);
         assert_eq!(
             parse_button("ZL").unwrap(),
             GamepadButtonInputId::LeftTrigger

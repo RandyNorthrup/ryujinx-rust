@@ -159,8 +159,69 @@ impl RenderPassCache {
         }
         let subpasses = [subpass];
 
-        let dependency = vk::SubpassDependency::default()
+        // External -> subpass 0: make prior graphics, compute (UE4 HZB / LightGrid /
+        // tile culling / skinning), and transfer writes visible to all graphics stages.
+        let dep_in = vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::ALL_GRAPHICS
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
+            )
+            .dst_stage_mask(vk::PipelineStageFlags::ALL_GRAPHICS)
+            .src_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::UNIFORM_READ
+                    | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                    | vk::AccessFlags::INDEX_READ
+                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
+            );
+        // Subpass 0 -> external: flush render-target and depth-stencil attachment writes
+        // to subsequent compute shaders, transfers, and render passes (critical for
+        // UE4 deferred passes followed immediately by HZB / TileLighting / EyeAdaptation
+        // compute dispatches).
+        let dep_out = vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::ALL_GRAPHICS)
+            .dst_stage_mask(
+                vk::PipelineStageFlags::ALL_GRAPHICS
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
+            )
+            .src_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::SHADER_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::UNIFORM_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
+            );
+        // Subpass 0 -> subpass 0 self-dependency (mirrors C# `PipelineConverter.CreateSubpassDependency`),
+        // enabling in-render-pass texture/memory barriers without invalid usage.
+        let dep_self = vk::SubpassDependency::default()
+            .src_subpass(0)
             .dst_subpass(0)
             .src_stage_mask(vk::PipelineStageFlags::ALL_GRAPHICS)
             .dst_stage_mask(vk::PipelineStageFlags::ALL_GRAPHICS)
@@ -174,9 +235,11 @@ impl RenderPassCache {
                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                    | vk::AccessFlags::SHADER_READ,
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::UNIFORM_READ,
             );
-        let dependencies = [dependency];
+        let dependencies = [dep_in, dep_out, dep_self];
 
         let rp_info = vk::RenderPassCreateInfo::default()
             .attachments(&attachments)

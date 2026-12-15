@@ -85,6 +85,7 @@ static NEXT_ARRAY_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct ImageArraySlot {
     pub(crate) image_view: vk::ImageView,
     pub(crate) buffer_view: vk::BufferView,
+    pub(crate) buffer_handle: ryujinx_graphics_gal::BufferHandle,
     pub(crate) is_buffer: bool,
 }
 
@@ -169,17 +170,19 @@ impl ImageArray for VulkanImageArray {
         let updates: Vec<ImageArraySlot> = images
             .iter()
             .map(|tex| {
-                let bv = tex.buffer_view();
+                let (bv, bh) = tex.buffer_view_and_handle();
                 if bv != vk::BufferView::null() || self.is_buffer {
                     ImageArraySlot {
                         image_view: vk::ImageView::null(),
                         buffer_view: bv,
+                        buffer_handle: bh,
                         is_buffer: true,
                     }
                 } else {
                     ImageArraySlot {
                         image_view: tex.sampled_view(),
                         buffer_view: vk::BufferView::null(),
+                        buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
                         is_buffer: false,
                     }
                 }
@@ -223,6 +226,7 @@ impl ImageArray for VulkanImageArray {
 pub(crate) struct TextureArraySlot {
     pub(crate) image_view: vk::ImageView,
     pub(crate) buffer_view: vk::BufferView,
+    pub(crate) buffer_handle: ryujinx_graphics_gal::BufferHandle,
     pub(crate) sampler: vk::Sampler,
     pub(crate) is_buffer: bool,
 }
@@ -348,14 +352,24 @@ impl TextureArray for VulkanTextureArray {
         let Ok(start) = usize::try_from(index) else {
             return;
         };
-        let updates: Vec<(vk::ImageView, vk::BufferView, bool)> = textures
+        let updates: Vec<(
+            vk::ImageView,
+            vk::BufferView,
+            ryujinx_graphics_gal::BufferHandle,
+            bool,
+        )> = textures
             .iter()
             .map(|tex| {
-                let bv = tex.buffer_view();
+                let (bv, bh) = tex.buffer_view_and_handle();
                 if bv != vk::BufferView::null() || self.is_buffer {
-                    (vk::ImageView::null(), bv, true)
+                    (vk::ImageView::null(), bv, bh, true)
                 } else {
-                    (tex.sampled_view(), vk::BufferView::null(), false)
+                    (
+                        tex.sampled_view(),
+                        vk::BufferView::null(),
+                        ryujinx_graphics_gal::BufferHandle::NULL,
+                        false,
+                    )
                 }
             })
             .collect();
@@ -365,7 +379,7 @@ impl TextureArray for VulkanTextureArray {
             || updates
                 .iter()
                 .enumerate()
-                .any(|(offset, &(iv, bv, is_buf))| {
+                .any(|(offset, &(iv, bv, bh, is_buf))| {
                     let idx = start + offset;
                     match guard.2.get(&idx) {
                         Some(prev) => {
@@ -375,6 +389,7 @@ impl TextureArray for VulkanTextureArray {
                             next_empty
                                 || prev.image_view != iv
                                 || prev.buffer_view != bv
+                                || prev.buffer_handle != bh
                                 || prev.is_buffer != is_buf
                         }
                         None => iv != vk::ImageView::null() || bv != vk::BufferView::null(),
@@ -387,7 +402,7 @@ impl TextureArray for VulkanTextureArray {
             guard.1 = start + updates.len();
         }
         let slots = Arc::make_mut(&mut guard.2);
-        for (offset, (iv, bv, is_buf)) in updates.into_iter().enumerate() {
+        for (offset, (iv, bv, bh, is_buf)) in updates.into_iter().enumerate() {
             let idx = start + offset;
             let sampler = slots.get(&idx).map_or(vk::Sampler::null(), |s| s.sampler);
             if iv == vk::ImageView::null()
@@ -401,6 +416,7 @@ impl TextureArray for VulkanTextureArray {
                     TextureArraySlot {
                         image_view: iv,
                         buffer_view: bv,
+                        buffer_handle: bh,
                         sampler,
                         is_buffer: is_buf,
                     },
