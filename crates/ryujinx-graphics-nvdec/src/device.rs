@@ -12,6 +12,8 @@
 //! libavcodec decoder, and writes the result back to the selected output surface
 //! in block-linear layout (via [`crate::surface_writer`]).
 
+use std::collections::HashMap;
+
 use crate::application_id::ApplicationId;
 use crate::h264::FfmpegH264Decoder;
 use crate::memory::DeviceMemory;
@@ -21,7 +23,7 @@ use crate::vp8::FfmpegVp8Decoder;
 use crate::vp8_picture_info::{self, PictureInfo as Vp8PictureSetup};
 use crate::vp9::FfmpegVp9Decoder;
 use crate::vp9_picture_info::{self, Vp9EntropyProbs, Vp9PictureSetup};
-use ryujinx_graphics_device::IDeviceState;
+use ryujinx_graphics_device::{IDeviceState, IDeviceStateWithContext};
 use ryujinx_graphics_video::h264::H264Decoder;
 use ryujinx_graphics_video::surface::{FrameBuffer, FrameField, Surface};
 use ryujinx_graphics_video::vp8::Vp8Decoder;
@@ -151,26 +153,44 @@ impl NvdecRegisters {
     }
 }
 
-/// The NVDEC engine. Holds the register file, the guest-memory accessor, and the
-/// lazily-opened per-codec decoders; decodes when the guest writes `Execute`.
-pub struct NvdecDevice<M: DeviceMemory> {
-    registers: NvdecRegisters,
-    memory: M,
+/// Per-channel NVDEC decoder context holding independent codec state (H.264 /
+/// VP8 / VP9) so concurrent `/dev/nvhost-nvdec` channels never collide on DPB
+/// reference pictures. Port of C# `Ryujinx.Graphics.Nvdec.NvdecDecoderContext`.
+#[derive(Default)]
+struct NvdecDecoderContext {
     h264: Option<FfmpegH264Decoder>,
     vp8: Option<FfmpegVp8Decoder>,
     vp9: Option<FfmpegVp9Decoder>,
 }
 
+/// The NVDEC engine. Holds the register file, the guest-memory accessor, and
+/// per-channel decoder contexts; decodes when the guest writes `Execute`.
+pub struct NvdecDevice<M: DeviceMemory> {
+    registers: NvdecRegisters,
+    memory: M,
+    contexts: HashMap<i64, NvdecDecoderContext>,
+    current_context: i64,
+    next_context_id: i64,
+}
+
 impl<M: DeviceMemory> NvdecDevice<M> {
     /// Creates an idle NVDEC engine over `memory`.
     pub fn new(memory: M) -> Self {
+        let mut contexts = HashMap::new();
+        contexts.insert(0, NvdecDecoderContext::default());
         Self {
             registers: NvdecRegisters::new(),
             memory,
-            h264: None,
-            vp8: None,
-            vp9: None,
+            contexts,
+            current_context: 0,
+            next_context_id: 1,
         }
+    }
+
+    /// Returns a mutable reference to the currently bound decoder context
+    /// (falling back to context `0` if none has been bound explicitly).
+    fn active_context_mut(&mut self) -> &mut NvdecDecoderContext {
+        self.contexts.entry(self.current_context).or_default()
     }
 
     /// The register file.
@@ -247,10 +267,11 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         self.memory
             .read(self.registers.bitstream_address(), &mut bitstream);
 
-        // Lazily open the libavcodec decoder; bail if it is unavailable.
-        if self.h264.is_none() {
+        // Lazily open the libavcodec decoder on the active channel context.
+        let ctx = self.active_context_mut();
+        if ctx.h264.is_none() {
             match FfmpegH264Decoder::new() {
-                Ok(decoder) => self.h264 = Some(decoder),
+                Ok(decoder) => ctx.h264 = Some(decoder),
                 Err(_) => return false,
             }
         }
@@ -258,9 +279,9 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         let info = pic.convert();
         let mut frame = FrameBuffer::new(width, height);
         let produced = {
-            let decoder = self.h264.as_mut().expect("decoder opened above");
-            // Low-delay synchronous decode yields frames immediately without
-            // calling `send_eof()`, preserving reference frames for multi-frame streams.
+            let decoder = ctx.h264.as_mut().expect("decoder opened above");
+            // Decode-order synchronous delivery preserves reference pictures
+            // across multi-frame B-frame streams within this channel context.
             decoder.decode(&info, &mut frame, &bitstream)
         };
         if !produced {
@@ -274,17 +295,6 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         }
 
         let surface_index = pic.output_surface_index() as usize;
-        tracing::debug!(
-            codec = "h264",
-            width,
-            height,
-            bitstream_size,
-            surface_index,
-            field = ?frame.field(),
-            luma_off = pic.luma_frame_offset(),
-            chroma_off = pic.chroma_frame_offset(),
-            "NVDEC H.264 decoded frame"
-        );
         if surface_index >= SURFACE_SLOTS {
             return false;
         }
@@ -325,9 +335,10 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         self.memory
             .read(self.registers.bitstream_address(), &mut bitstream);
 
-        if self.vp8.is_none() {
+        let ctx = self.active_context_mut();
+        if ctx.vp8.is_none() {
             match FfmpegVp8Decoder::new() {
-                Ok(decoder) => self.vp8 = Some(decoder),
+                Ok(decoder) => ctx.vp8 = Some(decoder),
                 Err(_) => return false,
             }
         }
@@ -335,7 +346,7 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         let info = pic.convert();
         let mut frame = FrameBuffer::new(width, height);
         let produced = {
-            let decoder = self.vp8.as_mut().expect("decoder opened above");
+            let decoder = ctx.vp8.as_mut().expect("decoder opened above");
             decoder.decode(&info, &mut frame, &bitstream)
         };
         if !produced || frame.field() != FrameField::Progressive {
@@ -371,13 +382,6 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         self.memory
             .read(self.registers.bitstream_address(), &mut bitstream);
 
-        if self.vp9.is_none() {
-            match FfmpegVp9Decoder::new() {
-                Ok(decoder) => self.vp9 = Some(decoder),
-                Err(_) => return false,
-            }
-        }
-
         let entropy = {
             let prob_addr = self.registers.vp9_prob_tab_address();
             if prob_addr != 0 {
@@ -395,8 +399,16 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             self.registers.picture_luma_address(VP9_SURFACE_SLOT),
         ];
 
+        let ctx = self.active_context_mut();
+        if ctx.vp9.is_none() {
+            match FfmpegVp9Decoder::new() {
+                Ok(decoder) => ctx.vp9 = Some(decoder),
+                Err(_) => return false,
+            }
+        }
+
         let mut frame = FrameBuffer::new(width, height);
-        let produced = self
+        let produced = ctx
             .vp9
             .as_mut()
             .expect("decoder opened above")
@@ -438,6 +450,33 @@ impl<M: DeviceMemory + Send + Sync> IDeviceState for NvdecDevice<M> {
     fn write(&mut self, offset: i32, data: i32) {
         let value = u32::from_ne_bytes(data.to_ne_bytes());
         let _dispatched = self.write(usize::try_from(offset).unwrap_or(0), value);
+    }
+}
+
+/// Exposes per-channel decoder context isolation to `Host1xDevice` (port of C#
+/// `NvdecDevice : IDeviceStateWithContext`).
+impl<M: DeviceMemory + Send + Sync> IDeviceStateWithContext for NvdecDevice<M> {
+    fn create_context(&mut self) -> i64 {
+        let id = self.next_context_id;
+        self.next_context_id = self.next_context_id.saturating_add(1);
+        self.contexts.insert(id, NvdecDecoderContext::default());
+        id
+    }
+
+    fn destroy_context(&mut self, id: i64) {
+        if id > 0 {
+            self.contexts.remove(&id);
+            if self.current_context == id {
+                self.current_context = 0;
+            }
+        }
+    }
+
+    fn bind_context(&mut self, id: i64) {
+        if id > 0 {
+            self.contexts.entry(id).or_default();
+            self.current_context = id;
+        }
     }
 }
 
@@ -739,5 +778,38 @@ mod tests {
             luma.iter().all(|&p| p.abs_diff(luma[0]) <= 2),
             "decoded VP9 luma should be uniform"
         );
+    }
+
+    #[test]
+    fn per_channel_contexts_isolate_and_destroy_cleanly() {
+        use ryujinx_graphics_device::IDeviceStateWithContext;
+        struct SyncMem;
+        impl DeviceMemory for SyncMem {
+            fn read(&self, _address: u64, buffer: &mut [u8]) {
+                buffer.fill(0);
+            }
+            fn write(&self, _address: u64, _data: &[u8]) {}
+        }
+        let mut device = NvdecDevice::new(SyncMem);
+        let ctx_a = device.create_context();
+        let ctx_b = device.create_context();
+        assert_ne!(ctx_a, ctx_b);
+        assert!(ctx_a > 0 && ctx_b > 0);
+
+        device.bind_context(ctx_a);
+        assert_eq!(device.current_context, ctx_a);
+        assert!(device.contexts.contains_key(&ctx_a));
+
+        // Lazy context creation via external ID (Host1xExecutor style).
+        device.bind_context(42);
+        assert_eq!(device.current_context, 42);
+        assert!(device.contexts.contains_key(&42));
+
+        // Destroying active context resets binding to default 0.
+        device.destroy_context(42);
+        assert!(!device.contexts.contains_key(&42));
+        assert_eq!(device.current_context, 0);
+        assert!(device.contexts.contains_key(&ctx_a));
+        assert!(device.contexts.contains_key(&ctx_b));
     }
 }

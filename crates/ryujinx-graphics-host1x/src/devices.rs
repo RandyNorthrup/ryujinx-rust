@@ -26,6 +26,27 @@ impl DeviceEntry {
             Self::Thi(d) => d.write(offset, data),
         }
     }
+
+    /// Forward `create_context` to the underlying THI device.
+    pub(crate) fn create_context(&mut self) -> Option<i64> {
+        match self {
+            Self::Thi(d) => d.create_context(),
+        }
+    }
+
+    /// Forward `destroy_context` to the underlying THI device.
+    pub(crate) fn destroy_context(&mut self, id: i64) {
+        match self {
+            Self::Thi(d) => d.destroy_context(id),
+        }
+    }
+
+    /// Forward `bind_context` to the underlying THI device.
+    pub(crate) fn bind_context(&mut self, id: i64) {
+        match self {
+            Self::Thi(d) => d.bind_context(id),
+        }
+    }
 }
 
 /// Simple device registry. Maps `ClassId` to device entries.

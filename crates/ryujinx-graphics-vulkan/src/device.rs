@@ -4447,6 +4447,55 @@ impl VulkanDevice {
         height: u32,
         depth: u32,
     ) -> Result<(), VulkanError> {
+        self.copy_image_region(
+            (
+                src, src_layout, src_aspect, src_level, src_layer, 0, 0, src_z,
+            ),
+            (
+                dst, dst_layout, dst_aspect, dst_level, dst_layer, 0, 0, dst_z,
+            ),
+            width,
+            height,
+            depth,
+        )
+    }
+
+    /// Copy a sub-rectangle `(src_x, src_y, src_z)` -> `(dst_x, dst_y, dst_z)`
+    /// of extent `(width, height, depth)` between two images using
+    /// `vkCmdCopyImage`, leaving both in `GENERAL`. Safe when `src == dst`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if command submission fails.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn copy_image_region(
+        &self,
+        src: (
+            vk::Image,
+            vk::ImageLayout,
+            vk::ImageAspectFlags,
+            u32,
+            u32,
+            i32,
+            i32,
+            i32,
+        ),
+        dst: (
+            vk::Image,
+            vk::ImageLayout,
+            vk::ImageAspectFlags,
+            u32,
+            u32,
+            i32,
+            i32,
+            i32,
+        ),
+        width: u32,
+        height: u32,
+        depth: u32,
+    ) -> Result<(), VulkanError> {
+        let (src, src_layout, src_aspect, src_level, src_layer, src_x, src_y, src_z) = src;
+        let (dst, dst_layout, dst_aspect, dst_level, dst_layer, dst_x, dst_y, dst_z) = dst;
         let device = &self.device;
         let src_sub = vk::ImageSubresourceLayers::default()
             .aspect_mask(src_aspect)
@@ -4461,14 +4510,176 @@ impl VulkanDevice {
         let regions = [vk::ImageCopy::default()
             .src_subresource(src_sub)
             .src_offset(vk::Offset3D {
-                x: 0,
-                y: 0,
+                x: src_x,
+                y: src_y,
                 z: src_z,
             })
             .dst_subresource(dst_sub)
             .dst_offset(vk::Offset3D {
-                x: 0,
-                y: 0,
+                x: dst_x,
+                y: dst_y,
+                z: dst_z,
+            })
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: depth.max(1),
+            })];
+        let same_subresource = src == dst && src_level == dst_level && src_layer == dst_layer;
+        self.record_batched(|cmd| {
+            if same_subresource {
+                let to_gen = Self::subresource_barrier(
+                    src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    src_layout,
+                    vk::ImageLayout::GENERAL,
+                );
+                let after = Self::subresource_barrier(
+                    src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                );
+                // SAFETY: recorded onto the active command buffer outside a render pass.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_gen],
+                    );
+                    device.cmd_copy_image(
+                        cmd,
+                        src,
+                        vk::ImageLayout::GENERAL,
+                        dst,
+                        vk::ImageLayout::GENERAL,
+                        &regions,
+                    );
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[after],
+                    );
+                }
+            } else {
+                let to_src = Self::subresource_barrier(
+                    src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    src_layout,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                );
+                let to_dst = Self::subresource_barrier(
+                    dst,
+                    dst_aspect,
+                    dst_level,
+                    dst_layer,
+                    dst_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                );
+                let src_general = Self::subresource_barrier(
+                    src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                );
+                let dst_general = Self::subresource_barrier(
+                    dst,
+                    dst_aspect,
+                    dst_level,
+                    dst_layer,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                );
+                // SAFETY: recorded onto the active command buffer outside a render pass.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_src, to_dst],
+                    );
+                    device.cmd_copy_image(
+                        cmd,
+                        src,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &regions,
+                    );
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[src_general, dst_general],
+                    );
+                }
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Resolve a multisampled color image region `(src_x, src_y, src_z)` into a
+    /// single-sampled destination image `(dst_x, dst_y, dst_z)` of matching
+    /// Vulkan format via `vkCmdResolveImage`, leaving both in `GENERAL`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if command submission fails.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn resolve_image(
+        &self,
+        src: (vk::Image, vk::ImageLayout, u32, u32, i32, i32, i32),
+        dst: (vk::Image, vk::ImageLayout, u32, u32, i32, i32, i32),
+        width: u32,
+        height: u32,
+        depth: u32,
+    ) -> Result<(), VulkanError> {
+        let (src, src_layout, src_level, src_layer, src_x, src_y, src_z) = src;
+        let (dst, dst_layout, dst_level, dst_layer, dst_x, dst_y, dst_z) = dst;
+        let device = &self.device;
+        let src_sub = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .mip_level(src_level)
+            .base_array_layer(src_layer)
+            .layer_count(1);
+        let dst_sub = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .mip_level(dst_level)
+            .base_array_layer(dst_layer)
+            .layer_count(1);
+        let regions = [vk::ImageResolve::default()
+            .src_subresource(src_sub)
+            .src_offset(vk::Offset3D {
+                x: src_x,
+                y: src_y,
+                z: src_z,
+            })
+            .dst_subresource(dst_sub)
+            .dst_offset(vk::Offset3D {
+                x: dst_x,
+                y: dst_y,
                 z: dst_z,
             })
             .extent(vk::Extent3D {
@@ -4479,7 +4690,7 @@ impl VulkanDevice {
         self.record_batched(|cmd| {
             let to_src = Self::subresource_barrier(
                 src,
-                src_aspect,
+                vk::ImageAspectFlags::COLOR,
                 src_level,
                 src_layer,
                 src_layout,
@@ -4487,7 +4698,7 @@ impl VulkanDevice {
             );
             let to_dst = Self::subresource_barrier(
                 dst,
-                dst_aspect,
+                vk::ImageAspectFlags::COLOR,
                 dst_level,
                 dst_layer,
                 dst_layout,
@@ -4495,7 +4706,7 @@ impl VulkanDevice {
             );
             let src_general = Self::subresource_barrier(
                 src,
-                src_aspect,
+                vk::ImageAspectFlags::COLOR,
                 src_level,
                 src_layer,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -4503,7 +4714,7 @@ impl VulkanDevice {
             );
             let dst_general = Self::subresource_barrier(
                 dst,
-                dst_aspect,
+                vk::ImageAspectFlags::COLOR,
                 dst_level,
                 dst_layer,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -4520,7 +4731,7 @@ impl VulkanDevice {
                     &[],
                     &[to_src, to_dst],
                 );
-                device.cmd_copy_image(
+                device.cmd_resolve_image(
                     cmd,
                     src,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -4618,68 +4829,118 @@ impl VulkanDevice {
         } else {
             vk::Filter::NEAREST
         };
+        let same_subresource = src == dst && src_level == dst_level && src_layer == dst_layer;
         self.record_batched(|cmd| {
-            let to_src = Self::subresource_barrier(
-                src,
-                src_aspect,
-                src_level,
-                src_layer,
-                src_layout,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            );
-            let to_dst = Self::subresource_barrier(
-                dst,
-                dst_aspect,
-                dst_level,
-                dst_layer,
-                dst_layout,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            );
-            let src_general = Self::subresource_barrier(
-                src,
-                src_aspect,
-                src_level,
-                src_layer,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::GENERAL,
-            );
-            let dst_general = Self::subresource_barrier(
-                dst,
-                dst_aspect,
-                dst_level,
-                dst_layer,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::GENERAL,
-            );
-            // SAFETY: recorded onto the active command buffer outside a render pass.
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_src, to_dst],
-                );
-                device.cmd_blit_image(
-                    cmd,
+            if same_subresource {
+                let to_gen = Self::subresource_barrier(
                     src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    src_layout,
+                    vk::ImageLayout::GENERAL,
+                );
+                let after = Self::subresource_barrier(
+                    src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                );
+                // SAFETY: recorded onto the active command buffer outside a render pass.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_gen],
+                    );
+                    device.cmd_blit_image(
+                        cmd,
+                        src,
+                        vk::ImageLayout::GENERAL,
+                        dst,
+                        vk::ImageLayout::GENERAL,
+                        &regions,
+                        filter,
+                    );
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[after],
+                    );
+                }
+            } else {
+                let to_src = Self::subresource_barrier(
+                    src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    src_layout,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                );
+                let to_dst = Self::subresource_barrier(
                     dst,
+                    dst_aspect,
+                    dst_level,
+                    dst_layer,
+                    dst_layout,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &regions,
-                    filter,
                 );
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[src_general, dst_general],
+                let src_general = Self::subresource_barrier(
+                    src,
+                    src_aspect,
+                    src_level,
+                    src_layer,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
                 );
+                let dst_general = Self::subresource_barrier(
+                    dst,
+                    dst_aspect,
+                    dst_level,
+                    dst_layer,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                );
+                // SAFETY: recorded onto the active command buffer outside a render pass.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_src, to_dst],
+                    );
+                    device.cmd_blit_image(
+                        cmd,
+                        src,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &regions,
+                        filter,
+                    );
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[src_general, dst_general],
+                    );
+                }
             }
         })?;
         Ok(())

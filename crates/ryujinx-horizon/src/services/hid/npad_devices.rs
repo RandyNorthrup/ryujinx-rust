@@ -14,8 +14,8 @@ use crate::sf::event::ServiceEvent;
 use super::mapping::GamepadInput;
 use super::npad::{
     BATTERY_PERCENT_100, DeviceType, JOY_ASSIGNMENT_DUAL, JOY_ASSIGNMENT_SINGLE, NpadAttribute,
-    NpadSystemProperties, SixAxisSensorAttribute, SixAxisSensorState, applet_footer_ui_type,
-    npad_color,
+    NpadButton, NpadSystemProperties, SixAxisSensorAttribute, SixAxisSensorState,
+    applet_footer_ui_type, npad_color,
 };
 use super::ring_lifo::RingLifo;
 use super::shared_memory::{HidSharedMemory, NpadInternalState, NpadStyleTag};
@@ -99,6 +99,9 @@ pub struct NpadDevices {
     /// Docked-mode state (C# `State.DockedMode`; the default configuration
     /// enables docked mode). While docked, handheld configs disconnect.
     pub docked: bool,
+    /// Single Joy-Con hold orientation set by `SetNpadJoyHoldType`
+    /// (`0` = `Vertical`, `1` = `Horizontal`).
+    pub joy_hold_type: u64,
     /// Per-npad style-set-update events, signalled on connect/disconnect and
     /// at acquire time (C# `_styleSetUpdateEvents`).
     style_set_update_events: [ServiceEvent; NPAD_INDEX_COUNT],
@@ -125,6 +128,7 @@ impl NpadDevices {
             supported_players: [true; MAX_CONTROLLERS],
             active: false,
             docked: true,
+            joy_hold_type: 0,
             style_set_update_events: std::array::from_fn(|_| ServiceEvent::new()),
         }
     }
@@ -197,7 +201,17 @@ impl NpadDevices {
             if player < NPAD_INDEX_COUNT {
                 updated[player] = true;
                 let motion = motions.iter().find(|&&(p, _)| p == player).map(|&(_, m)| m);
-                Self::update_input(&mut shared.npads[player], input);
+                let configured = if player < MAX_CONTROLLERS {
+                    self.configured_types[player]
+                } else {
+                    controller_type::NONE
+                };
+                Self::update_input(
+                    &mut shared.npads[player],
+                    input,
+                    configured,
+                    self.joy_hold_type,
+                );
                 Self::update_six_axis(&mut shared.npads[player], motion);
             }
         }
@@ -219,9 +233,12 @@ impl NpadDevices {
         self.update(shared, &inputs);
     }
 
-    /// C# `Remap`: docked mode removes handheld configs; `ProController` and
-    /// `JoyconPair` auto-swap when the game supports only the other; anything
-    /// not in the game's style/player masks disconnects.
+    /// C# `Remap` + single-Joy-Con auto-fallback: docked mode removes handheld
+    /// configs; `ProController` and `JoyconPair` auto-swap when the game supports
+    /// only the other; if a title restricts docked play to single Joy-Con only
+    /// (e.g. `Super Mario Party`, `Pokemon: Let's Go`), fall back from
+    /// `ProController`/`JoyconPair` to `JoyconRight` (or `JoyconLeft`); anything
+    /// still outside the game's style/player masks disconnects.
     fn remap(&self, shared: &mut HidSharedMemory) {
         for player in 0..MAX_CONTROLLERS {
             let mut config = self.configured_types[player];
@@ -240,6 +257,17 @@ impl NpadDevices {
                 && self.supported_style_sets & controller_type::JOYCON_PAIR != 0
             {
                 config = controller_type::JOYCON_PAIR;
+            } else if (config == controller_type::PRO_CONTROLLER
+                || config == controller_type::JOYCON_PAIR)
+                && self.supported_style_sets
+                    & (controller_type::PRO_CONTROLLER | controller_type::JOYCON_PAIR)
+                    == 0
+            {
+                if self.supported_style_sets & controller_type::JOYCON_RIGHT != 0 {
+                    config = controller_type::JOYCON_RIGHT;
+                } else if self.supported_style_sets & controller_type::JOYCON_LEFT != 0 {
+                    config = controller_type::JOYCON_LEFT;
+                }
             }
 
             if config & self.supported_style_sets == 0 || !self.supported_players[player] {
@@ -386,7 +414,19 @@ impl NpadDevices {
     /// C# `UpdateInput` for one connected pad: the real sample (flagged with
     /// the style's connection attributes) goes into the style's ring and is
     /// mirrored into `SystemExt`; every other ring gets an empty entry.
-    fn update_input(npad: &mut NpadInternalState, input: GamepadInput) {
+    ///
+    /// When a `ProController`/`JoyconPair` config was auto-adapted to a single
+    /// Joy-Con (`JOY_RIGHT` / `JOY_LEFT`), mirrors left-stick & L/R shoulders
+    /// (and rotates face buttons/stick 90 degrees when `joy_hold_type == 1`
+    /// `Horizontal`) so both horizontal (`Super Mario Party`) and vertical
+    /// (`Pokemon: Let's Go`) single-Joy-Con titles remain directly playable on
+    /// a standard controller or keyboard.
+    fn update_input(
+        npad: &mut NpadInternalState,
+        input: GamepadInput,
+        configured: u32,
+        joy_hold_type: u64,
+    ) {
         if npad.style_set.is_empty() {
             return;
         }
@@ -404,6 +444,113 @@ impl NpadDevices {
             NpadAttribute::empty()
         };
         let mut state = input.to_npad_state(0);
+
+        let auto_adapted = configured == controller_type::PRO_CONTROLLER
+            || configured == controller_type::JOYCON_PAIR;
+        let horizontal = joy_hold_type == 1;
+        if auto_adapted && style == NpadStyleTag::JOY_RIGHT {
+            if horizontal {
+                // Horizontal Right Joy-Con (rail/SL/SR on top, stick on left,
+                // buttons on right -> rotated 90 deg CW from vertical):
+                // Right(Confirm)=X, Bottom(Cancel)=A, Left=B, Top=Y.
+                let orig = state.buttons;
+                state.buttons.remove(
+                    NpadButton::A
+                        | NpadButton::B
+                        | NpadButton::X
+                        | NpadButton::Y
+                        | NpadButton::R_STICK_LEFT
+                        | NpadButton::R_STICK_UP
+                        | NpadButton::R_STICK_RIGHT
+                        | NpadButton::R_STICK_DOWN,
+                );
+                if orig.contains(NpadButton::A) {
+                    state.buttons |= NpadButton::X;
+                }
+                if orig.contains(NpadButton::B) {
+                    state.buttons |= NpadButton::A;
+                }
+                if orig.contains(NpadButton::Y) {
+                    state.buttons |= NpadButton::B;
+                }
+                if orig.contains(NpadButton::X) {
+                    state.buttons |= NpadButton::Y;
+                }
+                if state.analog_stick_r.x == 0
+                    && state.analog_stick_r.y == 0
+                    && (state.analog_stick_l.x != 0 || state.analog_stick_l.y != 0)
+                {
+                    state.analog_stick_r.x = state.analog_stick_l.y.saturating_neg();
+                    state.analog_stick_r.y = state.analog_stick_l.x;
+                }
+                if orig.contains(NpadButton::L_STICK_RIGHT) {
+                    state.buttons |= NpadButton::R_STICK_UP;
+                }
+                if orig.contains(NpadButton::L_STICK_UP) {
+                    state.buttons |= NpadButton::R_STICK_LEFT;
+                }
+                if orig.contains(NpadButton::L_STICK_LEFT) {
+                    state.buttons |= NpadButton::R_STICK_DOWN;
+                }
+                if orig.contains(NpadButton::L_STICK_DOWN) {
+                    state.buttons |= NpadButton::R_STICK_RIGHT;
+                }
+            } else {
+                if state.analog_stick_r.x == 0
+                    && state.analog_stick_r.y == 0
+                    && (state.analog_stick_l.x != 0 || state.analog_stick_l.y != 0)
+                {
+                    state.analog_stick_r = state.analog_stick_l;
+                }
+                if state.buttons.contains(NpadButton::L_STICK_LEFT) {
+                    state.buttons |= NpadButton::R_STICK_LEFT;
+                }
+                if state.buttons.contains(NpadButton::L_STICK_UP) {
+                    state.buttons |= NpadButton::R_STICK_UP;
+                }
+                if state.buttons.contains(NpadButton::L_STICK_RIGHT) {
+                    state.buttons |= NpadButton::R_STICK_RIGHT;
+                }
+                if state.buttons.contains(NpadButton::L_STICK_DOWN) {
+                    state.buttons |= NpadButton::R_STICK_DOWN;
+                }
+            }
+            if state.buttons.contains(NpadButton::L_STICK) {
+                state.buttons |= NpadButton::R_STICK;
+            }
+            if state.buttons.contains(NpadButton::L) {
+                state.buttons |= NpadButton::SL_RIGHT;
+            }
+            if state.buttons.contains(NpadButton::R) {
+                state.buttons |= NpadButton::SR_RIGHT;
+            }
+        } else if auto_adapted && style == NpadStyleTag::JOY_LEFT {
+            if state.buttons.contains(NpadButton::L) {
+                state.buttons |= NpadButton::SL_LEFT;
+            }
+            if state.buttons.contains(NpadButton::R) {
+                state.buttons |= NpadButton::SR_LEFT;
+            }
+            if horizontal {
+                let lx = state.analog_stick_l.x;
+                let ly = state.analog_stick_l.y;
+                state.analog_stick_l.x = ly;
+                state.analog_stick_l.y = lx.saturating_neg();
+            }
+            if state.buttons.contains(NpadButton::A) {
+                state.buttons |= NpadButton::DPAD_DOWN;
+            }
+            if state.buttons.contains(NpadButton::B) {
+                state.buttons |= NpadButton::DPAD_LEFT;
+            }
+            if state.buttons.contains(NpadButton::X) {
+                state.buttons |= NpadButton::DPAD_RIGHT;
+            }
+            if state.buttons.contains(NpadButton::Y) {
+                state.buttons |= NpadButton::DPAD_UP;
+            }
+        }
+
         state.attributes = NpadAttribute::IS_CONNECTED | extra;
 
         Self::write_entry(Self::common_ring(npad), state);
@@ -687,5 +834,59 @@ mod tests {
                 .attributes
                 .contains(NpadAttribute::IS_CONNECTED)
         );
+    }
+
+    /// Single-Joy-Con-only docked titles (e.g. `Super Mario Party`, `Pokemon: Let's Go`)
+    /// auto-adapt a configured `ProController` to `JoyRight` (or `JoyLeft`) and
+    /// mirror left stick & L/R shoulders onto the single Joy-Con's right stick & SL/SR.
+    #[test]
+    fn remap_falls_back_to_single_joycon_and_adapts_inputs() {
+        use super::super::npad::NpadButton;
+        let mut devices = NpadDevices::new();
+        let mut shared = HidSharedMemory::new();
+        devices.configure(0, controller_type::PRO_CONTROLLER);
+        devices.supported_style_sets = controller_type::JOYCON_LEFT | controller_type::JOYCON_RIGHT;
+
+        let input = GamepadInput {
+            buttons: NpadButton::A | NpadButton::L | NpadButton::R,
+            l_stick: super::super::mapping::JoystickPosition {
+                dx: 12000,
+                dy: -8000,
+            },
+            r_stick: super::super::mapping::JoystickPosition::default(),
+        };
+        devices.update(&mut shared, &[(0, input)]);
+
+        assert_eq!(shared.npads[0].style_set, NpadStyleTag::JOY_RIGHT);
+        assert_eq!(shared.npads[0].device_type, DeviceType::JOY_RIGHT);
+        let latest = shared.npads[0].joy_right.latest();
+        assert!(
+            latest
+                .attributes
+                .contains(NpadAttribute::IS_RIGHT_CONNECTED)
+        );
+        assert_eq!(latest.analog_stick_r.x, 12000);
+        assert_eq!(latest.analog_stick_r.y, -8000);
+        assert!(latest.buttons.contains(NpadButton::A));
+        assert!(latest.buttons.contains(NpadButton::SL_RIGHT));
+        assert!(latest.buttons.contains(NpadButton::SR_RIGHT));
+
+        // Horizontal Right Joy-Con (Super Mario Party) rotates A -> X and stick 90 deg CW.
+        devices.joy_hold_type = 1;
+        devices.update(&mut shared, &[(0, input)]);
+        let horiz = shared.npads[0].joy_right.latest();
+        assert!(horiz.buttons.contains(NpadButton::X));
+        assert!(!horiz.buttons.contains(NpadButton::A));
+        assert_eq!(horiz.analog_stick_r.x, 8000);
+        assert_eq!(horiz.analog_stick_r.y, 12000);
+
+        // Left-only games fall back to JOY_LEFT and mirror L/R -> SL_LEFT/SR_LEFT.
+        devices.supported_style_sets = controller_type::JOYCON_LEFT;
+        devices.update(&mut shared, &[(0, input)]);
+        assert_eq!(shared.npads[0].style_set, NpadStyleTag::JOY_LEFT);
+        let left_latest = shared.npads[0].joy_left.latest();
+        assert!(left_latest.buttons.contains(NpadButton::SL_LEFT));
+        assert!(left_latest.buttons.contains(NpadButton::SR_LEFT));
+        assert!(left_latest.buttons.contains(NpadButton::DPAD_DOWN));
     }
 }

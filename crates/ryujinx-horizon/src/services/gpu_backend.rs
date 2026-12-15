@@ -121,11 +121,38 @@ pub trait GpuChannelBackend: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Create a per-channel Host1x/NVDEC decoder context (C#
+    /// `Host1xDevice.CreateContext`), returning its opaque context ID (`-1` if
+    /// unsupported).
+    fn create_host1x_context(&self) -> i64 {
+        -1
+    }
+
+    /// Destroy a Host1x/NVDEC decoder context created by
+    /// [`create_host1x_context`](Self::create_host1x_context).
+    fn destroy_host1x_context(&self, _context_id: i64) {}
+
     /// Submit a Host1x command buffer (32-bit command words) to the Host1x
     /// engines (`NVDEC`, `VIC`, `Host1xClass`).
     fn submit_host1x_commands(&self, _words: &[i32]) {}
 
+    /// Submit a Host1x command buffer bound to a specific NVDEC `context_id`.
+    fn submit_host1x_commands_with_context(&self, words: &[i32], _context_id: i64) {
+        self.submit_host1x_commands(words);
+    }
+
     /// Submit `words_count` 32-bit Host1x command words read directly from
     /// guest memory at `cpu_va`.
     fn submit_host1x_guest_buffer(&self, _cpu_va: u64, _words_count: usize) {}
+
+    /// Submit `words_count` 32-bit Host1x command words read from guest memory
+    /// at `cpu_va`, bound to a specific NVDEC `context_id`.
+    fn submit_host1x_guest_buffer_with_context(
+        &self,
+        cpu_va: u64,
+        words_count: usize,
+        _context_id: i64,
+    ) {
+        self.submit_host1x_guest_buffer(cpu_va, words_count);
+    }
 }

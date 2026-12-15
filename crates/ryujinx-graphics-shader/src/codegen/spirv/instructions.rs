@@ -1835,10 +1835,10 @@ fn gen_image_load(
             [] as [Operand; 0],
         )
         .expect("image_read");
-    let swizzled_type = component_type.with_vector_count(index as u32);
+    let swizzled_type = component_type.with_vector_count((index as u32).count_ones());
     let result = get_swizzled_result(ctx, texel, swizzled_type, index);
 
-    OperationResult::new(component_type, result)
+    OperationResult::new(swizzled_type, result)
 }
 
 fn gen_image_store(

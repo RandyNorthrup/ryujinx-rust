@@ -877,6 +877,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 host_program,
                 binary_code,
             });
+            // Persist completed programs incrementally so long pre-Frame-1 shader
+            // warmups (e.g. Unity titles) stream to disk instead of waiting for present().
+            self.process_shader_cache_queue();
         }
     }
 

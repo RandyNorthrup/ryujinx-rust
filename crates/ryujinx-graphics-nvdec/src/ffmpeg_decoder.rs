@@ -9,6 +9,7 @@
 //! `ffmpeg_next::ffi` so teardown always uses `avcodec_free_context` (`FFmpeg`
 //! 5/6/7/8 compatible, avoiding the removed `avcodec_close` symbol in `FFmpeg` 8).
 
+use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::sync::Mutex;
 
@@ -19,6 +20,90 @@ use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg_next as ffmpeg;
 
 use ryujinx_graphics_video::surface::{FrameBuffer, Surface};
+
+/// Signature of libavcodec's internal `FFCodec::cb.decode` callback
+/// (`FF_CODEC_CB_TYPE_DECODE`).
+type AvCodecDecodeFn = unsafe extern "C" fn(
+    *mut ffi::AVCodecContext,
+    *mut ffi::AVFrame,
+    *mut c_int,
+    *mut ffi::AVPacket,
+) -> c_int;
+
+/// `FFCodec` callback discriminator for simple frame decoders (`cb.decode`).
+const FF_CODEC_CB_TYPE_DECODE: u32 = 1;
+
+/// Prefix of libavcodec's internal `struct FFCodec` in libavcodec 62+ (FFmpeg 8.x),
+/// where `init_static_data` has been removed.
+#[repr(C)]
+struct FFCodecV62 {
+    base: ffi::AVCodec,
+    caps_internal_and_cb_type: u32,
+    priv_data_size: c_int,
+    update_thread_context: *const c_void,
+    update_thread_context_for_user: *const c_void,
+    defaults: *const c_void,
+    init: *const c_void,
+    cb_decode: Option<AvCodecDecodeFn>,
+}
+
+/// Prefix of libavcodec's internal `struct FFCodec` in libavcodec 59.25..=61
+/// (FFmpeg 5.1 / 6.x / 7.x), which carries `init_static_data` before `init`.
+#[repr(C)]
+struct FFCodecV60 {
+    base: ffi::AVCodec,
+    caps_internal_and_cb_type: u32,
+    priv_data_size: c_int,
+    update_thread_context: *const c_void,
+    update_thread_context_for_user: *const c_void,
+    defaults: *const c_void,
+    init_static_data: *const c_void,
+    init: *const c_void,
+    cb_decode: Option<AvCodecDecodeFn>,
+}
+
+/// Resolves `FFCodec::cb.decode` for codecs that need immediate decode-order
+/// output (H.264 with B-frames), matching C# `FFmpegContext` and Yuzu
+/// `FFmpeg::DecoderContext`. Returns `None` if the loaded libavcodec version
+/// or callback type is unrecognized so callers fall back to the public API.
+///
+/// # Safety
+///
+/// `codec` must be a valid non-null pointer returned by `avcodec_find_decoder`.
+unsafe fn resolve_direct_decode_cb(codec: *const ffi::AVCodec) -> Option<AvCodecDecodeFn> {
+    // SAFETY: `avcodec_version` is a pure library version query.
+    let raw_version = unsafe { ffi::avcodec_version() };
+    let major = raw_version >> 16;
+    let minor = (raw_version >> 8) & 0xFF;
+
+    if major == 62 {
+        // SAFETY: In libavcodec 62 (FFmpeg 8.x), every static `AVCodec` returned
+        // by `avcodec_find_decoder` is the first field `p` of an `FFCodec`.
+        let ff = unsafe { &*codec.cast::<FFCodecV62>() };
+        // `cb_type` sits at bits 24..26 of `caps_internal_and_cb_type`.
+        let cb_type = (ff.caps_internal_and_cb_type >> 24) & 0x7;
+        if cb_type == FF_CODEC_CB_TYPE_DECODE && ff.priv_data_size > 0 {
+            return ff.cb_decode;
+        }
+        tracing::warn!(
+            major,
+            minor,
+            cb_type,
+            "unexpected FFCodec v62 callback type; falling back to public decode API"
+        );
+        None
+    } else if major == 60 || major == 61 || (major == 59 && minor > 24) {
+        // SAFETY: In libavcodec 59.25..=61, `FFCodec` embeds `AVCodec` as its
+        // first field followed by `FFCodecV60`'s internal header.
+        let ff = unsafe { &*codec.cast::<FFCodecV60>() };
+        if ff.priv_data_size > 0 {
+            return ff.cb_decode;
+        }
+        None
+    } else {
+        None
+    }
+}
 
 /// An error from a libavcodec decoder.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +138,10 @@ impl Drop for CodecContextPtr {
 /// A libavcodec video decoder for a single codec.
 pub struct FfmpegDecoder {
     ctx: Mutex<CodecContextPtr>,
+    /// Direct `FFCodec::cb.decode` callback for decode-order H.264 delivery
+    /// (allowing delayed B-frames to be popped immediately with a 0-byte packet
+    /// without poisoning `avcodec_send_packet` with EOF or wiping the DPB).
+    direct_decode: Option<AvCodecDecodeFn>,
 }
 
 impl FfmpegDecoder {
@@ -76,6 +165,16 @@ impl FfmpegDecoder {
             )));
         }
 
+        // Only H.264 uses direct decode-order callback dispatch (matching Yuzu
+        // `FFmpeg::DecoderContext`); VP8/VP9 have no B-frame POC reordering and
+        // VP9 relies on `send_packet_only` for invisible alt-ref frames.
+        // SAFETY: `codec` is non-null and points to libavcodec's static `FFCodec`.
+        let direct_decode = if codec_id == ffmpeg::codec::Id::H264 {
+            unsafe { resolve_direct_decode_cb(codec) }
+        } else {
+            None
+        };
+
         // SAFETY: `codec` is a valid non-null `AVCodec` pointer.
         let raw_ctx = unsafe { ffi::avcodec_alloc_context3(codec) };
         if raw_ctx.is_null() {
@@ -85,16 +184,19 @@ impl FfmpegDecoder {
         }
         let guard = CodecContextPtr(raw_ctx);
 
-        // Configure synchronous low-delay single-threaded decode so libavcodec
-        // outputs frames immediately without multi-frame thread buffering
-        // (matching C# FFmpegContext's zero-delay frame-at-a-time model without
-        // ever poisoning the context with `send_eof()`).
+        // Configure single-threaded slice-only decode so frame-level threading
+        // never buffers frames out of decode order. For H.264 using
+        // `direct_decode`, do NOT set `AV_CODEC_FLAG_LOW_DELAY` so libavcodec
+        // maintains a spec-compliant DPB for B-frame reference pictures; delayed
+        // output is popped immediately by the 0-length `direct_decode` call.
         // SAFETY: `guard.0` is freshly allocated and exclusively owned before
         // `avcodec_open2` initializes the codec instance.
         unsafe {
             (*guard.0).thread_type = ffi::FF_THREAD_SLICE;
             (*guard.0).thread_count = 1;
-            (*guard.0).flags |= i32::from_ne_bytes(ffi::AV_CODEC_FLAG_LOW_DELAY.to_ne_bytes());
+            if direct_decode.is_none() {
+                (*guard.0).flags |= i32::from_ne_bytes(ffi::AV_CODEC_FLAG_LOW_DELAY.to_ne_bytes());
+            }
             let ret = ffi::avcodec_open2(guard.0, codec, ptr::null_mut());
             if ret < 0 {
                 return Err(FfmpegError::Unavailable(format!(
@@ -105,7 +207,15 @@ impl FfmpegDecoder {
 
         Ok(Self {
             ctx: Mutex::new(guard),
+            direct_decode,
         })
+    }
+
+    /// Returns whether this decoder uses direct `FFCodec::cb.decode` dispatch
+    /// for decode-order delivery (H.264 B-frame support).
+    #[must_use]
+    pub const fn uses_direct_decode(&self) -> bool {
+        self.direct_decode.is_some()
     }
 
     /// Sends a framed `bitstream` to the decoder without expecting a visible
@@ -135,6 +245,10 @@ impl FfmpegDecoder {
     /// Sends a framed `bitstream` to the decoder, then copies the next available
     /// frame into `output`. Returns whether a frame was produced.
     pub fn decode_into(&mut self, output: &mut FrameBuffer, bitstream: &[u8]) -> bool {
+        if let Some(decode_fn) = self.direct_decode {
+            return self.decode_direct(decode_fn, output, bitstream);
+        }
+
         let packet = Packet::copy(bitstream);
         let Ok(guard) = self.ctx.get_mut() else {
             return false;
@@ -154,6 +268,75 @@ impl FfmpegDecoder {
             return false;
         }
         Self::receive_from(guard.0, output)
+    }
+
+    /// Decodes one frame in decode order using `FFCodec::cb.decode`.
+    ///
+    /// Matches C# `FFmpegContext.DecodeFrame` and Yuzu `FFmpeg::DecoderContext`:
+    /// if libavcodec holds the newly decoded picture in `delayed_pic` (B-frame
+    /// reorder delay, `got_frame == 0`), a 0-length packet immediately pops that
+    /// delayed picture without flushing the DPB or entering permanent EOF, and
+    /// `has_b_frames` is reset to `0`.
+    fn decode_direct(
+        &mut self,
+        decode_fn: AvCodecDecodeFn,
+        output: &mut FrameBuffer,
+        bitstream: &[u8],
+    ) -> bool {
+        let mut packet = Packet::copy(bitstream);
+        let Ok(guard) = self.ctx.get_mut() else {
+            return false;
+        };
+        let ctx = guard.0;
+        let mut frame = VideoFrame::empty();
+        let mut got_frame: c_int = 0;
+
+        // SAFETY: `ctx` is an opened single-threaded `AVCodecContext`,
+        // `frame.as_mut_ptr()` is a freshly allocated `AVFrame`, and
+        // `packet.as_mut_ptr()` is a valid `AVPacket` owning `bitstream`.
+        let mut ret = unsafe {
+            use ffmpeg::packet::Mut;
+            decode_fn(
+                ctx,
+                frame.as_mut_ptr(),
+                &raw mut got_frame,
+                packet.as_mut_ptr(),
+            )
+        };
+
+        if got_frame == 0 {
+            let mut empty_pkt = Packet::empty();
+            // SAFETY: Unref any partial output frame, pop the delayed frame via
+            // a zero-length packet (preserving H.264 DPB references), and clear
+            // `has_b_frames` so the next decoded picture is delivered immediately.
+            unsafe {
+                use ffmpeg::packet::Mut;
+                ffi::av_frame_unref(frame.as_mut_ptr());
+                ret = decode_fn(
+                    ctx,
+                    frame.as_mut_ptr(),
+                    &raw mut got_frame,
+                    empty_pkt.as_mut_ptr(),
+                );
+                (*ctx).has_b_frames = 0;
+            }
+        }
+
+        if got_frame == 0 || ret < 0 {
+            tracing::debug!(
+                ret,
+                got_frame,
+                len = bitstream.len(),
+                "libavcodec direct decode produced no frame"
+            );
+            return false;
+        }
+
+        if !matches!(frame.format(), Pixel::YUV420P | Pixel::YUVJ420P) {
+            return false;
+        }
+        copy_frame(&frame, output);
+        true
     }
 
     /// Flushes the decoder at end-of-stream and copies any remaining buffered

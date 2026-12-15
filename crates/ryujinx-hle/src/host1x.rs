@@ -6,6 +6,7 @@
 //! addresses, and hosts a [`Host1xDevice`] with [`NvdecDevice`] (`ClassId::Nvdec`)
 //! and [`VicDevice`] (`ClassId::Vic`) registered on it.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -183,6 +184,12 @@ impl DeviceSyncManager for Host1xSyncAdapter {
     }
 }
 
+/// Work item processed in FIFO order on `Host1x.Processor`.
+enum Host1xWork {
+    Submit { words: Vec<i32>, context_id: i64 },
+    DestroyContext(i64),
+}
+
 /// Live Host1x engine bundle (`NVDEC` + `VIC`) owned by [`crate::gpu_executor::GpuExecutor`].
 ///
 /// Mirrors C# `Host1xDevice` (`AsyncWorkQueue<Command>("Ryujinx.Host1xProcessor")`):
@@ -192,7 +199,8 @@ impl DeviceSyncManager for Host1xSyncAdapter {
 /// `server.lock()`, or guest CPU cores.
 pub struct Host1xExecutor {
     smmu: Host1xSmmu,
-    queue_tx: Mutex<Option<mpsc::Sender<Vec<i32>>>>,
+    next_context_id: AtomicI64,
+    queue_tx: Mutex<Option<mpsc::Sender<Host1xWork>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -227,19 +235,27 @@ impl Host1xExecutor {
     ) -> Self {
         let smmu = Host1xSmmu::new_with_physical_memory(view, physical_memory);
         let mut device = Host1xDevice::new(Arc::new(Host1xSyncAdapter(sync_mgr)));
-        device.register_device(ClassId::Nvdec, NvdecDevice::new(smmu.clone()));
+        device.register_device_with_context(ClassId::Nvdec, NvdecDevice::new(smmu.clone()));
         device.register_device(ClassId::Vic, VicDevice::new(smmu.clone()));
-        let (tx, rx) = mpsc::channel::<Vec<i32>>();
+        let (tx, rx) = mpsc::channel::<Host1xWork>();
         let worker = std::thread::Builder::new()
             .name("Host1x.Processor".into())
             .spawn(move || {
-                while let Ok(words) = rx.recv() {
-                    device.submit(&words);
+                while let Ok(work) = rx.recv() {
+                    match work {
+                        Host1xWork::Submit { words, context_id } => {
+                            device.submit_with_context(&words, context_id);
+                        }
+                        Host1xWork::DestroyContext(id) => {
+                            device.destroy_context(id);
+                        }
+                    }
                 }
             })
             .expect("spawn Host1x.Processor");
         Self {
             smmu,
+            next_context_id: AtomicI64::new(1),
             queue_tx: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(worker)),
         }
@@ -251,24 +267,61 @@ impl Host1xExecutor {
         self.smmu.map(cpu_va, size)
     }
 
+    /// Allocates a unique NVDEC decoder context ID for a `/dev/nvhost-nvdec`
+    /// channel (created lazily on first bind on `Host1x.Processor`).
+    #[must_use]
+    pub fn create_context(&self) -> i64 {
+        self.next_context_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Queues destruction of NVDEC decoder context `id` in FIFO order after
+    /// any previously submitted command buffers for that channel.
+    pub fn destroy_context(&self, id: i64) {
+        if id < 0 {
+            return;
+        }
+        if let Some(tx) = self.queue_tx.lock().as_ref() {
+            let _ = tx.send(Host1xWork::DestroyContext(id));
+        }
+    }
+
     /// Enqueues a slice of 32-bit Host1x command words for asynchronous execution
     /// on `Host1x.Processor`.
     pub fn submit(&self, words: &[i32]) {
+        self.submit_with_context(words, -1);
+    }
+
+    /// Enqueues a slice of 32-bit Host1x command words bound to NVDEC `context_id`.
+    pub fn submit_with_context(&self, words: &[i32], context_id: i64) {
         if words.is_empty() {
             return;
         }
         if let Some(tx) = self.queue_tx.lock().as_ref() {
-            let _ = tx.send(words.to_vec());
+            let _ = tx.send(Host1xWork::Submit {
+                words: words.to_vec(),
+                context_id,
+            });
         }
     }
 
     /// Reads `words_count` 32-bit Host1x words from guest `cpu_va` immediately
     /// and enqueues them for asynchronous execution on `Host1x.Processor`.
     pub fn submit_guest_buffer(&self, cpu_va: u64, words_count: usize) {
+        self.submit_guest_buffer_with_context(cpu_va, words_count, -1);
+    }
+
+    /// Reads `words_count` 32-bit Host1x words from guest `cpu_va` and enqueues
+    /// them bound to NVDEC `context_id`.
+    pub fn submit_guest_buffer_with_context(
+        &self,
+        cpu_va: u64,
+        words_count: usize,
+        context_id: i64,
+    ) {
         let words = self.smmu.read_guest_words(cpu_va, words_count);
         if !words.is_empty() {
             if let Some(tx) = self.queue_tx.lock().as_ref() {
-                let _ = tx.send(words);
+                let _ = tx.send(Host1xWork::Submit { words, context_id });
             }
         }
     }

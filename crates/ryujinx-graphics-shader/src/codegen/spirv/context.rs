@@ -528,6 +528,11 @@ impl<'a> CodeGenContext<'a> {
                 .expect("select");
             self.bitcast_if_needed(dst_type, AggregateType::S32, selected)
         } else {
+            debug_assert_eq!(
+                dst_type.size_in_bytes(),
+                src_type.size_in_bytes(),
+                "SPIR-V OpBitcast requires matching bit widths (dst={dst_type:?}, src={src_type:?})",
+            );
             let dst_spv_ty = self.get_type(dst_type, 1);
             self.module.bitcast(dst_spv_ty, value).expect("bitcast")
         }

@@ -384,56 +384,53 @@ impl DiskCacheHostStorage {
 
             data_file.seek(SeekFrom::Start(data_offset))?;
 
-            // Read the compressed section into buffer.
-            let uncomp_size: u32 = {
-                let mut dr = BinarySerializer::new_reader(&mut data_file);
-                dr.read_pod()?
-            };
-            let mut section_buf = vec![0u8; uncomp_size as usize];
-            BinarySerializer::read_compressed(&mut data_file, &mut section_buf)?;
+            // Read compressed section directly (C# BeginCompression wire format:
+            // 1-byte CompressionAlgorithm tag + compressed stream, no length prefix).
+            let (is_compute, num_slots, stage_guest_indices, spec_state) =
+                BinarySerializer::read_compressed_section(&mut data_file, |section_reader| {
+                    let entry: DataEntry = section_reader.read_pod()?;
+                    let stages_bit_mask_raw = entry.stages_bit_mask;
 
-            let mut section_reader = BinarySerializer::new_reader(Cursor::new(&section_buf[..]));
+                    if (stages_bit_mask_raw & !0x3F) != 0 {
+                        return Err(DiskCacheLoadResult::FileCorruptedGeneric.into());
+                    }
 
-            let entry: DataEntry = section_reader.read_pod()?;
-            let stages_bit_mask_raw = entry.stages_bit_mask;
+                    let is_compute = stages_bit_mask_raw == 0;
+                    let mut stages_bit_mask = if is_compute {
+                        1u32
+                    } else {
+                        stages_bit_mask_raw
+                    };
 
-            if (stages_bit_mask_raw & !0x3F) != 0 {
-                return Err(DiskCacheLoadResult::FileCorruptedGeneric.into());
-            }
+                    let num_slots = if is_compute {
+                        1
+                    } else {
+                        crate::constants::SHADER_STAGES + 1
+                    };
+                    let mut stage_guest_indices = Vec::new();
 
-            let is_compute = stages_bit_mask_raw == 0;
-            let mut stages_bit_mask = if is_compute {
-                1u32
-            } else {
-                stages_bit_mask_raw
-            };
+                    while stages_bit_mask != 0 {
+                        let stage_index = stages_bit_mask.trailing_zeros() as usize;
+                        let stage_entry: DataEntryPerStage = section_reader.read_pod()?;
+                        stage_guest_indices.push((stage_index, stage_entry.guest_code_index));
+                        stages_bit_mask &= !(1u32 << stage_index);
+                    }
 
-            let num_slots = if is_compute {
-                1
-            } else {
-                crate::constants::SHADER_STAGES + 1
-            };
+                    let spec_state = ShaderSpecializationState::read(section_reader)?;
+                    Ok((is_compute, num_slots, stage_guest_indices, spec_state))
+                })?;
+
             let mut guest_shaders: Vec<Option<GuestCodeAndCbData>> = vec![None; num_slots];
-
-            while stages_bit_mask != 0 {
-                let stage_index = stages_bit_mask.trailing_zeros() as usize;
-
-                let stage_entry: DataEntryPerStage = section_reader.read_pod()?;
-
+            for (stage_index, guest_code_index) in stage_guest_indices {
                 let guest = self.guest_storage.load_shader(
                     &mut guest_toc,
                     &mut guest_data,
-                    stage_entry.guest_code_index as usize,
+                    guest_code_index as usize,
                 )?;
-
                 if stage_index < guest_shaders.len() {
                     guest_shaders[stage_index] = Some(guest);
                 }
-
-                stages_bit_mask &= !(1u32 << stage_index);
             }
-
-            let spec_state = ShaderSpecializationState::read(&mut section_reader)?;
 
             entries.push(SharedCacheEntry {
                 guest_shaders,
@@ -512,9 +509,6 @@ impl DiskCacheHostStorage {
         }
 
         let data_len = data.metadata().map(|m| m.len()).unwrap_or(0);
-        if (offset as u64) >= data_len {
-            return Err(DiskCacheLoadResult::FileCorruptedGeneric.into());
-        }
 
         toc.seek(SeekFrom::Start(offset as u64))?;
         let mut toc_reader = BinarySerializer::new_reader(&mut *toc);
@@ -529,34 +523,29 @@ impl DiskCacheHostStorage {
         let mut host_code = vec![0u8; oas.uncompressed_size as usize];
         BinarySerializer::read_compressed(&mut *data, &mut host_code)?;
 
-        // Read per-stage shader program info (compressed section after host code).
+        // Read per-stage shader program info (C# BeginCompression section directly after host code).
         data.seek(SeekFrom::Start(oas.offset + u64::from(oas.compressed_size)))?;
-        let info_uncomp_size: u32 = {
-            let mut r = BinarySerializer::new_reader(&mut *data);
-            r.read_pod()?
-        };
-        let mut info_buf = vec![0u8; info_uncomp_size as usize];
-        BinarySerializer::read_compressed(&mut *data, &mut info_buf)?;
+        let shaders = BinarySerializer::read_compressed_section(&mut *data, |info_reader| {
+            let mut shaders: Vec<Option<CachedShaderStage>> =
+                (0..guest_shaders.len()).map(|_| None).collect();
 
-        let mut info_reader = BinarySerializer::new_reader(Cursor::new(&info_buf[..]));
-        let mut shaders: Vec<Option<CachedShaderStage>> =
-            (0..guest_shaders.len()).map(|_| None).collect();
+            for (index, guest) in guest_shaders.iter().enumerate() {
+                let Some(g) = guest else { continue };
 
-        for (index, guest) in guest_shaders.iter().enumerate() {
-            let Some(g) = guest else { continue };
+                let info = if index != 0 || guest_shaders.len() == 1 {
+                    Some(read_shader_program_info(info_reader)?)
+                } else {
+                    None
+                };
 
-            let info = if index != 0 || guest_shaders.len() == 1 {
-                Some(read_shader_program_info(&mut info_reader)?)
-            } else {
-                None
-            };
-
-            shaders[index] = Some(CachedShaderStage::new(
-                info,
-                Some(g.code.clone()),
-                Some(g.cb1_data.clone()),
-            ));
-        }
+                shaders[index] = Some(CachedShaderStage::new(
+                    info,
+                    Some(g.code.clone()),
+                    Some(g.cb1_data.clone()),
+                ));
+            }
+            Ok(shaders)
+        })?;
 
         Ok(Some(HostCacheEntry { host_code, shaders }))
     }
@@ -641,9 +630,6 @@ impl DiskCacheHostStorage {
             let data_offset = data_file.stream_position()?;
             toc_writer.write_pod(&data_offset)?;
 
-            let uncomp_size = section_buf.len() as u32;
-            let mut data_writer = BinarySerializer::new_writer(&mut *data_file);
-            data_writer.write_pod(&uncomp_size)?;
             BinarySerializer::write_compressed(
                 &mut *data_file,
                 &section_buf,
@@ -750,21 +736,20 @@ impl DiskCacheHostStorage {
 
         let compressed_size = (data_file.stream_position()? - data_start) as u32;
 
-        // Build compressed shader info section.
+        // Build compressed shader info section (matches read_host_code & C#:
+        // index 0 is VertexA when shaders.len() > 1 and has no ShaderProgramInfo).
         let mut info_buf = Vec::new();
         {
             let mut sw = BinarySerializer::new_writer(Cursor::new(&mut info_buf));
 
-            for shader in shaders.iter().flatten() {
-                write_shader_program_info(&mut sw, shader.info.as_ref())?;
+            for (index, shader_opt) in shaders.iter().enumerate() {
+                let Some(shader) = shader_opt else { continue };
+                if index != 0 || shaders.len() == 1 {
+                    write_shader_program_info(&mut sw, shader.info.as_ref())?;
+                }
             }
         }
 
-        let info_uncomp_size = info_buf.len() as u32;
-        {
-            let mut dw = BinarySerializer::new_writer(&mut *data_file);
-            dw.write_pod(&info_uncomp_size)?;
-        }
         BinarySerializer::write_compressed(data_file, &info_buf, get_compression_algorithm())?;
 
         // Write TOC entry.
@@ -1233,6 +1218,147 @@ mod tests {
                 .unwrap()
                 .len(),
             0
+        );
+    }
+
+    #[test]
+    fn shared_and_host_cache_round_trip_with_vertex_a_and_b_matches_csharp_wire_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = DiskCacheHostStorage::new(Some(dir.path().to_path_buf()));
+        let caps = Capabilities {
+            api: TargetApi::Vulkan,
+            vendor_name: "Intel".to_owned(),
+            ..Capabilities::default()
+        };
+
+        let make_info = |stage: ShaderStage| ShaderProgramInfo {
+            c_buffers: vec![],
+            s_buffers: vec![],
+            textures: vec![],
+            images: vec![],
+            stage,
+            geometry_vertices_per_primitive: 0,
+            geometry_max_output_vertices: 0,
+            threads_per_input_primitive: 0,
+            uses_frag_coord: false,
+            uses_instance_id: false,
+            uses_draw_parameters: false,
+            uses_rt_layer: false,
+            clip_distances_written: 0,
+            fragment_output_map: -1,
+        };
+
+        struct DummyProgram;
+        impl ryujinx_graphics_gal::Program for DummyProgram {
+            fn check_program_link(
+                &self,
+                _blocking: bool,
+            ) -> ryujinx_graphics_gal::ProgramLinkStatus {
+                ryujinx_graphics_gal::ProgramLinkStatus::Success
+            }
+            fn get_binary(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        // Graphics program with VertexA (slot 0, even if info is populated), VertexB (slot 1),
+        // and Fragment (slot 5) -- ensures write_host_code & read_host_code stay aligned.
+        let program = CachedShaderProgram::new(
+            std::sync::Arc::new(DummyProgram),
+            ShaderSpecializationState::new_graphics(
+                &crate::shader::GpuChannelGraphicsState::default(),
+                None,
+                None,
+            ),
+            vec![
+                Some(CachedShaderStage::new(
+                    Some(make_info(ShaderStage::Vertex)),
+                    Some(vec![1, 2, 3, 4]),
+                    Some(vec![]),
+                )),
+                Some(CachedShaderStage::new(
+                    Some(make_info(ShaderStage::Vertex)),
+                    Some(vec![5, 6, 7, 8]),
+                    Some(vec![9, 10]),
+                )),
+                None,
+                None,
+                None,
+                Some(CachedShaderStage::new(
+                    Some(make_info(ShaderStage::Fragment)),
+                    Some(vec![11, 12, 13, 14]),
+                    Some(vec![]),
+                )),
+            ],
+        );
+
+        let host_bytes = b"SPIRV-HOST-BINARY-PAYLOAD";
+        storage
+            .add_shader(&program, host_bytes, &caps, None)
+            .unwrap();
+
+        // First byte of shared.data must be the CompressionAlgorithm tag (0..=2), not a u32 length.
+        let shared_raw = fs::read(dir.path().join(SHARED_DATA_FILE_NAME)).unwrap();
+        assert!(
+            shared_raw[0] <= 2,
+            "C# BeginCompression starts with algo byte"
+        );
+
+        let (codegen_ok, entries) = storage.load_shared_entries().unwrap();
+        assert!(codegen_ok);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert!(!entry.is_compute);
+        assert_eq!(
+            entry.guest_shaders[0].as_ref().unwrap().code,
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            entry.guest_shaders[1].as_ref().unwrap().code,
+            vec![5, 6, 7, 8]
+        );
+        assert_eq!(
+            entry.guest_shaders[5].as_ref().unwrap().code,
+            vec![11, 12, 13, 14]
+        );
+
+        let expected_ts = storage.get_shared_timestamp();
+        let (mut htoc, mut hdata) = (None, None);
+        let host = storage
+            .read_host_code(
+                &caps,
+                &entry.guest_shaders,
+                0,
+                expected_ts,
+                &mut htoc,
+                &mut hdata,
+            )
+            .unwrap()
+            .expect("host cache entry must load cleanly");
+        assert_eq!(host.host_code, host_bytes);
+        assert!(host.shaders[0].as_ref().unwrap().info.is_none());
+        assert_eq!(
+            host.shaders[1]
+                .as_ref()
+                .unwrap()
+                .info
+                .as_ref()
+                .unwrap()
+                .stage,
+            ShaderStage::Vertex
+        );
+        assert_eq!(
+            host.shaders[5]
+                .as_ref()
+                .unwrap()
+                .info
+                .as_ref()
+                .unwrap()
+                .stage,
+            ShaderStage::Fragment
         );
     }
 }

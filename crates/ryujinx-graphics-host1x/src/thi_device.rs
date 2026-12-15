@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::class_id::ClassId;
 use crate::syncpt_incr_manager::SyncptIncrManager;
-use ryujinx_graphics_device::{DeviceState, IDeviceState};
+use ryujinx_graphics_device::{DeviceState, IDeviceState, IDeviceStateWithContext};
 
 /// Register layout for the THI wrapper.
 #[repr(C)]
@@ -36,6 +36,21 @@ const METHOD0_OFFSET: usize = 0x40;
 /// Byte offset of `method1` field.
 const METHOD1_OFFSET: usize = 0x44;
 
+/// Inner device storage allowing THI to forward optional context operations.
+enum ThiInner {
+    Plain(Box<dyn IDeviceState>),
+    WithContext(Box<dyn IDeviceStateWithContext>),
+}
+
+impl ThiInner {
+    fn write(&mut self, offset: i32, data: i32) {
+        match self {
+            Self::Plain(d) => d.write(offset, data),
+            Self::WithContext(d) => d.write(offset, data),
+        }
+    }
+}
+
 /// Tegra Host Interface device wrapper.
 ///
 /// Wraps an inner device and intercepts register writes to handle
@@ -43,7 +58,7 @@ const METHOD1_OFFSET: usize = 0x44;
 pub struct ThiDevice {
     #[allow(dead_code)]
     class_id: ClassId,
-    device: Box<dyn IDeviceState>,
+    device: ThiInner,
     syncpt_incr_mgr: Arc<Mutex<SyncptIncrManager>>,
     state: DeviceState<ThiRegisters>,
     /// Pending syncpoint action handles for deferred increments.
@@ -59,10 +74,47 @@ impl ThiDevice {
     ) -> Self {
         Self {
             class_id,
-            device,
+            device: ThiInner::Plain(device),
             syncpt_incr_mgr,
             state: DeviceState::new(),
             pending_syncpt_handles: Vec::new(),
+        }
+    }
+
+    /// Create a THI wrapper around a context-aware `device`.
+    pub(crate) fn new_with_context(
+        class_id: ClassId,
+        device: Box<dyn IDeviceStateWithContext>,
+        syncpt_incr_mgr: Arc<Mutex<SyncptIncrManager>>,
+    ) -> Self {
+        Self {
+            class_id,
+            device: ThiInner::WithContext(device),
+            syncpt_incr_mgr,
+            state: DeviceState::new(),
+            pending_syncpt_handles: Vec::new(),
+        }
+    }
+
+    /// Forward `create_context` to the inner device if it supports contexts.
+    pub(crate) fn create_context(&mut self) -> Option<i64> {
+        match &mut self.device {
+            ThiInner::WithContext(d) => Some(d.create_context()),
+            ThiInner::Plain(_) => None,
+        }
+    }
+
+    /// Forward `destroy_context` to the inner device if it supports contexts.
+    pub(crate) fn destroy_context(&mut self, id: i64) {
+        if let ThiInner::WithContext(d) = &mut self.device {
+            d.destroy_context(id);
+        }
+    }
+
+    /// Forward `bind_context` to the inner device if it supports contexts.
+    pub(crate) fn bind_context(&mut self, id: i64) {
+        if let ThiInner::WithContext(d) = &mut self.device {
+            d.bind_context(id);
         }
     }
 

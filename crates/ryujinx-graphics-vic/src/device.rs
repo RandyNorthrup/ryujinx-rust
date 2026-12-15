@@ -79,10 +79,25 @@ fn block_linear_size(
     )
 }
 
-/// The VIC engine. Holds the register file and the guest-memory accessor.
+/// Reusable scratch buffers for [`VicDevice`] so 60 FPS HD video compositing
+/// avoids allocating and freeing multi-megabyte `Vec`s (which triggers thousands
+/// of Windows kernel zero-page faults per frame).
+#[derive(Default)]
+struct VicScratch {
+    block_in: Vec<u8>,
+    linear_y: Vec<u8>,
+    linear_uv: Vec<u8>,
+    out_y: Vec<u8>,
+    out_uv: Vec<u8>,
+    block_out: Vec<u8>,
+}
+
+/// The VIC engine. Holds the register file, guest-memory accessor, and reusable
+/// frame scratch buffers.
 pub struct VicDevice<M: DeviceMemory> {
     registers: VicRegisters,
     memory: M,
+    scratch: VicScratch,
 }
 
 impl<M: DeviceMemory> VicDevice<M> {
@@ -91,6 +106,7 @@ impl<M: DeviceMemory> VicDevice<M> {
         Self {
             registers: VicRegisters::new(),
             memory,
+            scratch: VicScratch::default(),
         }
     }
 
@@ -120,13 +136,17 @@ impl<M: DeviceMemory> VicDevice<M> {
     }
 
     /// Composites all enabled slots into the output surface and writes it back.
-    fn execute(&self) -> bool {
-        let mut config_bytes = vec![0u8; CONFIG_STRUCT_SIZE];
+    fn execute(&mut self) -> bool {
+        let mut config_bytes = [0u8; CONFIG_STRUCT_SIZE];
         self.memory
             .read(self.registers.config_struct_address(), &mut config_bytes);
         let Some(config) = ConfigStruct::parse(&config_bytes) else {
             return false;
         };
+
+        if self.try_execute_nv12_passthrough(&config) {
+            return true;
+        }
 
         let out_width = usz(config.output_surface_config.surface_width) + 1;
         let out_height = usz(config.output_surface_config.surface_height) + 1;
@@ -150,15 +170,197 @@ impl<M: DeviceMemory> VicDevice<M> {
             );
         }
 
-        tracing::debug!(
-            out_width,
-            out_height,
-            out_fmt = config.output_surface_config.pixel_format,
-            out_blk_kind = config.output_surface_config.block_kind,
-            out_blk_h = config.output_surface_config.block_height,
-            "VIC execute"
-        );
         self.write_output(&output, &config.output_surface_config);
+        true
+    }
+
+    /// Fast path for the overwhelmingly common progressive 1:1 NV12 -> NV12
+    /// pass-through (single enabled slot, color matrix disabled, full output
+    /// rect, clamp covers full 8-bit upsampled range `0..=1020`).
+    ///
+    /// Bit-for-bit identical to `read_nv12` -> `blend_one` -> `write_nv12`,
+    /// without allocating/copying two 16+ MB RGBA16 intermediate surfaces.
+    fn try_execute_nv12_passthrough(&mut self, config: &ConfigStruct) -> bool {
+        let out_cfg = &config.output_surface_config;
+        if PixelFormat::from_u32(out_cfg.pixel_format) != Some(PixelFormat::Y8V8U8N420) {
+            return false;
+        }
+
+        // Must have exactly one enabled slot.
+        let mut enabled: Option<(usize, &SlotInfo)> = None;
+        for (idx, slot) in config.slots.iter().enumerate() {
+            if slot.config.slot_enable {
+                if enabled.is_some() {
+                    return false;
+                }
+                enabled = Some((idx, slot));
+            }
+        }
+        let Some((slot_index, slot)) = enabled else {
+            return false;
+        };
+
+        let src_cfg = &slot.surface_config;
+        if PixelFormat::from_u32(src_cfg.pixel_format) != Some(PixelFormat::Y8V8U8N420) {
+            return false;
+        }
+        let frame_format = FrameFormat::from_u32(slot.config.frame_format);
+        if frame_format.is_field() || frame_format.is_interlaced() {
+            return false;
+        }
+        if slot.color_matrix.is_enabled()
+            || slot.config.soft_clamp_low != 0
+            || slot.config.soft_clamp_high < 0x3fc
+        {
+            return false;
+        }
+
+        let out_width = usz(out_cfg.surface_width) + 1;
+        let out_height = usz(out_cfg.surface_height) + 1;
+        let rect = target_rect(&config.output_config, out_width, out_height);
+        if rect.x != 0
+            || rect.y != 0
+            || rect.width != i32_of(out_width)
+            || rect.height != i32_of(out_height)
+        {
+            return false;
+        }
+
+        let src_luma_w = usz(src_cfg.luma_width) + 1;
+        let src_luma_h = usz(src_cfg.luma_height) + 1;
+        let src_chroma_w = usz(src_cfg.chroma_width) + 1;
+        let src_chroma_h = usz(src_cfg.chroma_height) + 1;
+        if src_luma_w < out_width
+            || src_luma_h < out_height
+            || src_chroma_w < out_width.div_ceil(2)
+            || src_chroma_h < out_height.div_ceil(2)
+        {
+            return false;
+        }
+
+        let src_gob = 1usize << src_cfg.block_height;
+        let src_linear = src_cfg.block_kind == 0;
+        let src_offs = self.registers.surface_offsets(slot_index, 0);
+
+        let out_luma_w = usz(out_cfg.luma_width) + 1;
+        let out_luma_h = usz(out_cfg.luma_height) + 1;
+        let out_chroma_w = usz(out_cfg.chroma_width) + 1;
+        let out_chroma_h = usz(out_cfg.chroma_height) + 1;
+        let out_gob = 1usize << out_cfg.block_height;
+        let out_linear = out_cfg.block_kind == 0;
+        let out_offs = self.registers.output_surface();
+
+        let src_y_stride = pitch(src_luma_w, 1);
+        let out_y_stride = pitch(out_luma_w, 1);
+        let copy_w = out_luma_w.min(out_width);
+        let copy_h = out_luma_h.min(out_height);
+
+        // Deswizzle / read source luma directly into scratch `linear_y`.
+        let src_y_len = src_y_stride * src_luma_h;
+        self.scratch.linear_y.resize(src_y_len, 0);
+        if src_linear {
+            self.memory.read(src_offs.luma, &mut self.scratch.linear_y);
+        } else {
+            let bl_len = block_linear_size(src_luma_w, src_luma_h, 1, src_gob);
+            self.scratch.block_in.resize(bl_len, 0);
+            self.memory.read(src_offs.luma, &mut self.scratch.block_in);
+            convert_block_linear_to_linear(
+                &mut self.scratch.linear_y,
+                i32_of(src_luma_w),
+                i32_of(src_luma_h),
+                i32_of(src_y_stride),
+                1,
+                i32_of(src_gob),
+                &self.scratch.block_in,
+            );
+        }
+
+        // Pack output luma (zero-padding any columns/rows outside copy_w x copy_h).
+        let out_y_len = out_y_stride * out_luma_h;
+        self.scratch.out_y.resize(out_y_len, 0);
+        for y in 0..copy_h {
+            let dst_row = &mut self.scratch.out_y[y * out_y_stride..(y + 1) * out_y_stride];
+            let src_row = &self.scratch.linear_y[y * src_y_stride..y * src_y_stride + copy_w];
+            dst_row[..copy_w].copy_from_slice(src_row);
+            dst_row[copy_w..].fill(0);
+        }
+        if copy_h < out_luma_h {
+            self.scratch.out_y[copy_h * out_y_stride..].fill(0);
+        }
+
+        // Deswizzle / read source chroma directly into scratch `linear_uv`.
+        let src_uv_stride = pitch(src_chroma_w, 2);
+        let src_uv_len = src_uv_stride * src_chroma_h;
+        self.scratch.linear_uv.resize(src_uv_len, 0);
+        if src_linear {
+            self.memory
+                .read(src_offs.chroma_u, &mut self.scratch.linear_uv);
+        } else {
+            let bl_len = block_linear_size(src_chroma_w, src_chroma_h, 2, src_gob);
+            self.scratch.block_in.resize(bl_len, 0);
+            self.memory
+                .read(src_offs.chroma_u, &mut self.scratch.block_in);
+            convert_block_linear_to_linear(
+                &mut self.scratch.linear_uv,
+                i32_of(src_chroma_w),
+                i32_of(src_chroma_h),
+                i32_of(src_uv_stride),
+                2,
+                i32_of(src_gob),
+                &self.scratch.block_in,
+            );
+        }
+
+        // Pack output chroma.
+        let out_uv_stride = pitch(out_chroma_w, 2);
+        let uv_copy_bytes = out_chroma_w.min(copy_w.div_ceil(2)) * 2;
+        let uv_copy_h = out_chroma_h.min(copy_h.div_ceil(2));
+        let out_uv_len = out_uv_stride * out_chroma_h;
+        self.scratch.out_uv.resize(out_uv_len, 0);
+        for y in 0..uv_copy_h {
+            let dst_row = &mut self.scratch.out_uv[y * out_uv_stride..(y + 1) * out_uv_stride];
+            let src_row =
+                &self.scratch.linear_uv[y * src_uv_stride..y * src_uv_stride + uv_copy_bytes];
+            dst_row[..uv_copy_bytes].copy_from_slice(src_row);
+            dst_row[uv_copy_bytes..].fill(0);
+        }
+        if uv_copy_h < out_chroma_h {
+            self.scratch.out_uv[uv_copy_h * out_uv_stride..].fill(0);
+        }
+
+        // Write output planes (linear direct write or block-linear swizzle).
+        if out_linear {
+            self.memory.write(out_offs.luma, &self.scratch.out_y);
+            self.memory.write(out_offs.chroma_u, &self.scratch.out_uv);
+        } else {
+            let bl_y = block_linear_size(out_luma_w, out_luma_h, 1, out_gob);
+            self.scratch.block_out.resize(bl_y, 0);
+            convert_linear_to_block_linear(
+                &mut self.scratch.block_out,
+                i32_of(out_luma_w),
+                i32_of(out_luma_h),
+                i32_of(out_y_stride),
+                1,
+                i32_of(out_gob),
+                &self.scratch.out_y,
+            );
+            self.memory.write(out_offs.luma, &self.scratch.block_out);
+
+            let bl_uv = block_linear_size(out_chroma_w, out_chroma_h, 2, out_gob);
+            self.scratch.block_out.resize(bl_uv, 0);
+            convert_linear_to_block_linear(
+                &mut self.scratch.block_out,
+                i32_of(out_chroma_w),
+                i32_of(out_chroma_h),
+                i32_of(out_uv_stride),
+                2,
+                i32_of(out_gob),
+                &self.scratch.out_uv,
+            );
+            self.memory
+                .write(out_offs.chroma_u, &self.scratch.block_out);
+        }
+
         true
     }
 
@@ -694,5 +896,123 @@ mod tests {
         mem.write(0x8000, &uv_bl);
 
         assert_red_output(&run(mem));
+    }
+
+    #[test]
+    fn nv12_passthrough_matches_rgba16_pipeline_with_stride_padding() {
+        // 64x64 block-linear NV12 input -> 64x64 surface with 128x64 linear NV12 output planes
+        // (mirrors 1920x1088 surface written into 2048-stride linear output planes).
+        let gob = 2usize; // block_height = 1
+        let mut cfg = vec![0u8; CONFIG_STRUCT_SIZE];
+        // OutputConfig target rect: [0..63] x [0..63] (word 4 at byte 0x20).
+        let out_cfg = (63u64 << 16) | (63u64 << 48);
+        cfg[0x20..0x28].copy_from_slice(&out_cfg.to_le_bytes());
+        // OutputSurfaceConfig (0x28): pixel_format=68 (Y8V8U8N420), linear (block_kind=0),
+        // surface=64x64, luma=128x64, chroma=64x32.
+        let out_w0 = 68u64 | (63u64 << 32) | (63u64 << 46);
+        let out_w1 = 127u64 | (63u64 << 14) | (63u64 << 28) | (31u64 << 42);
+        cfg[0x28..0x30].copy_from_slice(&out_w0.to_le_bytes());
+        cfg[0x30..0x38].copy_from_slice(&out_w1.to_le_bytes());
+        // Slot 0 enabled, progressive, clamp [0, 1023], matrix disabled.
+        let slot_w0 = 1u64 | (1023u64 << 42);
+        cfg[0x40..0x48].copy_from_slice(&slot_w0.to_le_bytes());
+        // Slot 0 surface: NV12 block-linear (block_kind=1, block_height=1 -> gob=2), 64x64.
+        let src_w0 = 68u64 | (1u64 << 15) | (1u64 << 19) | (63u64 << 32) | (63u64 << 46);
+        let src_w1 = 63u64 | (63u64 << 14) | (31u64 << 28) | (31u64 << 42);
+        cfg[0x70..0x78].copy_from_slice(&src_w0.to_le_bytes());
+        cfg[0x78..0x80].copy_from_slice(&src_w1.to_le_bytes());
+
+        let y_stride = pitch(64, 1);
+        let mut y_linear = vec![0u8; y_stride * 64];
+        for row in 0..64 {
+            for col in 0..64 {
+                y_linear[row * y_stride + col] = u8::try_from((row * 3 + col * 5) & 0xff).unwrap();
+            }
+        }
+        let mut y_bl = vec![0u8; block_linear_size(64, 64, 1, gob)];
+        convert_linear_to_block_linear(
+            &mut y_bl,
+            64,
+            64,
+            i32_of(y_stride),
+            1,
+            i32_of(gob),
+            &y_linear,
+        );
+
+        let uv_stride = pitch(32, 2);
+        let mut uv_linear = vec![0u8; uv_stride * 32];
+        for row in 0..32 {
+            for col in 0..32 {
+                uv_linear[row * uv_stride + col * 2] =
+                    u8::try_from((row + col * 7) & 0xff).unwrap();
+                uv_linear[row * uv_stride + col * 2 + 1] =
+                    u8::try_from((row * 11 + col) & 0xff).unwrap();
+            }
+        }
+        let mut uv_bl = vec![0u8; block_linear_size(32, 32, 2, gob)];
+        convert_linear_to_block_linear(
+            &mut uv_bl,
+            32,
+            32,
+            i32_of(uv_stride),
+            2,
+            i32_of(gob),
+            &uv_linear,
+        );
+
+        let setup_mem = |config_bytes: &[u8]| {
+            let mem = FlatMemory::new(0x40000);
+            mem.write(0x1000, config_bytes);
+            mem.write(0x4000, &y_bl);
+            mem.write(0x10000, &uv_bl);
+            mem
+        };
+
+        // Fast path: clamp_high = 1023.
+        let mut dev_fast = VicDevice::new(setup_mem(&cfg));
+        dev_fast.write(0x708, 0x10);
+        dev_fast.write(0x400, 0x40);
+        dev_fast.write(0x404, 0x100);
+        dev_fast.write(0x720, 0x200);
+        dev_fast.write(0x724, 0x280);
+        assert!(dev_fast.write(VicRegisters::execute_offset(), 0));
+
+        // Reference slow path: force fallback via clamp_high = 1020? No, enable identity matrix.
+        let mut cfg_slow = cfg.clone();
+        // ColorMatrix at slot0 + 0x50 = 0x90: identity (diag 256) with enable bit (word1 bit 63).
+        let mut mwords = [0u64; 4];
+        mwords[0] |= 256u64; // row0 col0
+        mwords[1] |= (256u64 << 20) | (1u64 << 63); // row1 col1 + enable
+        mwords[2] |= 256u64 << 40; // row2 col2
+        for (i, w) in mwords.iter().enumerate() {
+            cfg_slow[0x90 + i * 8..0x98 + i * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut dev_slow = VicDevice::new(setup_mem(&cfg_slow));
+        dev_slow.write(0x708, 0x10);
+        dev_slow.write(0x400, 0x40);
+        dev_slow.write(0x404, 0x100);
+        dev_slow.write(0x720, 0x200);
+        dev_slow.write(0x724, 0x280);
+        assert!(dev_slow.write(VicRegisters::execute_offset(), 0));
+
+        let out_y_len = pitch(128, 1) * 64;
+        let out_uv_len = pitch(64, 2) * 32;
+        let (mut fast_y, mut slow_y) = (vec![0u8; out_y_len], vec![0u8; out_y_len]);
+        let (mut fast_uv, mut slow_uv) = (vec![0u8; out_uv_len], vec![0u8; out_uv_len]);
+        dev_fast.memory().read(0x20000, &mut fast_y);
+        dev_slow.memory().read(0x20000, &mut slow_y);
+        dev_fast.memory().read(0x28000, &mut fast_uv);
+        dev_slow.memory().read(0x28000, &mut slow_uv);
+        assert_eq!(
+            fast_y, slow_y,
+            "NV12 passthrough luma must match RGBA16 path bit-for-bit"
+        );
+        assert_eq!(
+            fast_uv, slow_uv,
+            "NV12 passthrough chroma must match RGBA16 path bit-for-bit"
+        );
+        // Verify padded columns beyond surface width (64..128) are zeroed.
+        assert!(fast_y[64..128].iter().all(|&b| b == 0));
     }
 }

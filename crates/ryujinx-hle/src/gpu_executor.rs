@@ -536,12 +536,34 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         self.host1x.map_buffer(cpu_va, size)
     }
 
+    fn create_host1x_context(&self) -> i64 {
+        self.host1x.create_context()
+    }
+
+    fn destroy_host1x_context(&self, context_id: i64) {
+        self.host1x.destroy_context(context_id);
+    }
+
     fn submit_host1x_commands(&self, words: &[i32]) {
         self.host1x.submit(words);
     }
 
+    fn submit_host1x_commands_with_context(&self, words: &[i32], context_id: i64) {
+        self.host1x.submit_with_context(words, context_id);
+    }
+
     fn submit_host1x_guest_buffer(&self, cpu_va: u64, words_count: usize) {
         self.host1x.submit_guest_buffer(cpu_va, words_count);
+    }
+
+    fn submit_host1x_guest_buffer_with_context(
+        &self,
+        cpu_va: u64,
+        words_count: usize,
+        context_id: i64,
+    ) {
+        self.host1x
+            .submit_guest_buffer_with_context(cpu_va, words_count, context_id);
     }
 }
 

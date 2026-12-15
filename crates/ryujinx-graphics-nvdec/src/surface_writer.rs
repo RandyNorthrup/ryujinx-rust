@@ -9,7 +9,6 @@
 //! interleave-then-swizzle for the chroma plane.
 
 use ryujinx_graphics_texture::layout_converter::convert_linear_to_block_linear;
-use ryujinx_graphics_texture::offset_calculator::OffsetCalculator;
 use ryujinx_graphics_texture::size_calculator::get_block_linear_texture_size;
 use ryujinx_graphics_video::surface::Surface;
 
@@ -88,9 +87,9 @@ pub fn write(
     mem.write(chroma_address, &chroma);
 }
 
-/// Interleaves the U and V planes (NV12 semi-planar: `U V U V ...`) and writes
-/// the result in block-linear layout. Scalar port of `SurfaceWriter.WriteChroma`
-/// (the C# SSE2 fast path is an optimisation of this exact mapping).
+/// Interleaves the U and V planes (NV12 semi-planar: `U V U V ...`) into a
+/// contiguous linear buffer and swizzles it into block-linear layout via
+/// [`convert_linear_to_block_linear`].
 fn write_chroma(
     dst: &mut [u8],
     src_u: &[u8],
@@ -99,17 +98,27 @@ fn write_chroma(
     width: usize,
     height: usize,
 ) {
-    let mut calc =
-        OffsetCalculator::new_2d(to_i32(width), to_i32(height), 0, false, GOB_BLOCKS_IN_Y, 2);
+    let linear_stride = width * 2;
+    let mut linear_uv = vec![0u8; linear_stride * height];
     for y in 0..height {
-        calc.set_y(to_i32(y));
         let src_base = y * src_stride;
-        for x in 0..width {
-            let offset = to_usize(calc.get_offset(to_i32(x)));
-            dst[offset] = src_u[src_base + x];
-            dst[offset + 1] = src_v[src_base + x];
+        let u_row = &src_u[src_base..src_base + width];
+        let v_row = &src_v[src_base..src_base + width];
+        let dst_row = &mut linear_uv[y * linear_stride..(y + 1) * linear_stride];
+        for ((pair, &u), &v) in dst_row.chunks_exact_mut(2).zip(u_row).zip(v_row) {
+            pair[0] = u;
+            pair[1] = v;
         }
     }
+    convert_linear_to_block_linear(
+        dst,
+        to_i32(width),
+        to_i32(height),
+        to_i32(linear_stride),
+        2,
+        GOB_BLOCKS_IN_Y,
+        &linear_uv,
+    );
 }
 
 #[cfg(test)]

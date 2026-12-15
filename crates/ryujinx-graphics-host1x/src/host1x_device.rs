@@ -11,7 +11,7 @@ use crate::host1x_class::Host1xClass;
 use crate::opcode::OpCode;
 use crate::syncpt_incr_manager::SyncptIncrManager;
 use crate::thi_device::ThiDevice;
-use ryujinx_graphics_device::{IDeviceState, SynchronizationManager};
+use ryujinx_graphics_device::{IDeviceState, IDeviceStateWithContext, SynchronizationManager};
 
 /// The Host1x command processor.
 ///
@@ -61,10 +61,60 @@ impl Host1xDevice {
         self.devices.register_thi(class_id, thi);
     }
 
+    /// Register a context-aware device engine identified by `class_id` (such as
+    /// `ClassId::Nvdec` implementing [`IDeviceStateWithContext`]).
+    pub fn register_device_with_context(
+        &mut self,
+        class_id: ClassId,
+        device: impl IDeviceStateWithContext + 'static,
+    ) {
+        let thi = ThiDevice::new_with_context(
+            class_id,
+            Box::new(device),
+            Arc::clone(&self.syncpt_incr_mgr),
+        );
+        self.devices.register_thi(class_id, thi);
+    }
+
+    /// Creates a new NVDEC decoder context, returning its context ID or `-1`
+    /// if no context-aware NVDEC device is registered.
+    pub fn create_context(&mut self) -> i64 {
+        self.devices
+            .get_mut(ClassId::Nvdec)
+            .and_then(crate::devices::DeviceEntry::create_context)
+            .unwrap_or(-1)
+    }
+
+    /// Destroys NVDEC decoder context `id` (no-op for `id < 0`).
+    pub fn destroy_context(&mut self, id: i64) {
+        if id < 0 {
+            return;
+        }
+        if let Some(entry) = self.devices.get_mut(ClassId::Nvdec) {
+            entry.destroy_context(id);
+        }
+    }
+
+    /// Binds NVDEC decoder context `id` as active (no-op for `id < 0`).
+    pub fn bind_context(&mut self, id: i64) {
+        if id < 0 {
+            return;
+        }
+        if let Some(entry) = self.devices.get_mut(ClassId::Nvdec) {
+            entry.bind_context(id);
+        }
+    }
+
     /// Submit a command buffer for processing.
     ///
     /// Each element in `buffer` is a 32-bit Host1x command word.
     pub fn submit(&mut self, buffer: &[i32]) {
+        self.submit_with_context(buffer, -1);
+    }
+
+    /// Bind `context_id` on NVDEC (when non-negative) and submit `buffer`.
+    pub fn submit_with_context(&mut self, buffer: &[i32], context_id: i64) {
+        self.bind_context(context_id);
         for &value in buffer {
             self.step(value);
         }
@@ -312,5 +362,54 @@ mod tests {
         assert_eq!(MOCK_LAST_OFFSET.load(Ordering::Relaxed), 0xC0 * 4);
         assert_eq!(MOCK_LAST_DATA.load(Ordering::Relaxed), 0x55);
         assert_eq!(sync.get_syncpoint_value(5), 2);
+    }
+
+    #[test]
+    fn context_aware_nvdec_forwards_create_bind_and_destroy() {
+        use std::sync::atomic::AtomicI64;
+
+        struct MockCtxEngine {
+            bound: Arc<AtomicI64>,
+            destroyed: Arc<AtomicI64>,
+            next_id: i64,
+        }
+        impl IDeviceState for MockCtxEngine {
+            fn read(&self, _offset: i32) -> i32 {
+                0
+            }
+            fn write(&mut self, _offset: i32, _data: i32) {}
+        }
+        impl IDeviceStateWithContext for MockCtxEngine {
+            fn create_context(&mut self) -> i64 {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            }
+            fn destroy_context(&mut self, id: i64) {
+                self.destroyed.store(id, Ordering::Relaxed);
+            }
+            fn bind_context(&mut self, id: i64) {
+                self.bound.store(id, Ordering::Relaxed);
+            }
+        }
+
+        let bound = Arc::new(AtomicI64::new(-1));
+        let destroyed = Arc::new(AtomicI64::new(-1));
+        let mut dev = Host1xDevice::new(Arc::new(MockSync));
+        dev.register_device_with_context(
+            ClassId::Nvdec,
+            MockCtxEngine {
+                bound: Arc::clone(&bound),
+                destroyed: Arc::clone(&destroyed),
+                next_id: 7,
+            },
+        );
+
+        let id = dev.create_context();
+        assert_eq!(id, 7);
+        dev.submit_with_context(&[], id);
+        assert_eq!(bound.load(Ordering::Relaxed), 7);
+        dev.destroy_context(id);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 7);
     }
 }

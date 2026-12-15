@@ -77,6 +77,8 @@ pub struct NvDrv {
     channels: HashMap<u32, GpuChannel>,
     /// fd -> GPU-executor channel id (the [`GpuChannelBackend`] path).
     backend_channels: HashMap<u32, u64>,
+    /// fd -> Host1x/NVDEC decoder context id (C# `NvHostChannelDeviceFile._contextId`).
+    host1x_contexts: HashMap<u32, i64>,
     next_fd: u32,
     next_syncpoint: u32,
     /// Shared `nvmap` handle table (C# per-process `NvMapDeviceFile.Maps`),
@@ -198,6 +200,7 @@ impl NvDrv {
             fds: HashMap::new(),
             channels: HashMap::new(),
             backend_channels: HashMap::new(),
+            host1x_contexts: HashMap::new(),
             next_fd: 0,
             next_syncpoint: 1,
             nvmap: Arc::new(parking_lot::Mutex::new(NvMap::new())),
@@ -275,6 +278,12 @@ impl NvDrv {
             // (false)`). The legacy path keeps its private counter.
             let syncpoint = if let Some(gpu) = &self.gpu {
                 self.backend_channels.insert(fd, gpu.create_channel());
+                if device == NvDevice::HostNvdec {
+                    let ctx_id = gpu.create_host1x_context();
+                    if ctx_id >= 0 {
+                        self.host1x_contexts.insert(fd, ctx_id);
+                    }
+                }
                 self.host_syncpt.allocate_syncpoint(false)
             } else {
                 let syncpoint = self.next_syncpoint;
@@ -315,6 +324,11 @@ impl NvDrv {
                     }
                 }
                 slot.event.clear();
+            }
+        }
+        if let Some(ctx_id) = self.host1x_contexts.remove(&fd) {
+            if let Some(gpu) = &self.gpu {
+                gpu.destroy_host1x_context(ctx_id);
             }
         }
         if let Some(channel) = self.channels.remove(&fd) {
@@ -1349,7 +1363,7 @@ impl NvDrv {
             | (NV_HOST_CUSTOM_MAGIC, 0x07)
             | (NV_GPU_MAGIC, 0x14) => nv_result::SUCCESS,
             // --- NvHostCustomMagic (0x00) Host1x channel ioctls (NVDEC / VIC) ---
-            (NV_HOST_CUSTOM_MAGIC, 0x01) => self.host1x_submit(data, memory),
+            (NV_HOST_CUSTOM_MAGIC, 0x01) => self.host1x_submit(fd, data, memory),
             (NV_HOST_CUSTOM_MAGIC, 0x09) => self.host1x_map_command_buffer(data),
             (NV_HOST_CUSTOM_MAGIC, 0x0a) => self.host1x_unmap_command_buffer(data),
             // --- NvHostMagic (0x48) ---
@@ -1541,7 +1555,7 @@ impl NvDrv {
     /// thresholds and dispatches each Host1x command buffer to the Host1x
     /// engines (`NVDEC`, `VIC`, `Host1xClass`). Mirrors C#
     /// `NvHostChannelDeviceFile.Submit`.
-    fn host1x_submit(&self, data: &mut [u8], memory: Option<&dyn RequestMemory>) -> u32 {
+    fn host1x_submit(&self, fd: u32, data: &mut [u8], memory: Option<&dyn RequestMemory>) -> u32 {
         const HEADER_SIZE: usize = 16;
         const CMD_BUF_SIZE: usize = 12;
         const RELOC_SIZE: usize = 16;
@@ -1597,6 +1611,7 @@ impl NvDrv {
             buffers.push((address.saturating_add(buf_offset), words_count));
         }
 
+        let context_id = self.host1x_contexts.get(&fd).copied().unwrap_or(-1);
         for (cpu_va, words_count) in buffers {
             if words_count == 0 {
                 continue;
@@ -1608,11 +1623,11 @@ impl NvDrv {
                         .chunks_exact(4)
                         .map(|c| i32::from_le_bytes(c.try_into().expect("4 bytes")))
                         .collect();
-                    gpu.submit_host1x_commands(&words);
+                    gpu.submit_host1x_commands_with_context(&words, context_id);
                     continue;
                 }
             }
-            gpu.submit_host1x_guest_buffer(cpu_va, words_count);
+            gpu.submit_host1x_guest_buffer_with_context(cpu_va, words_count, context_id);
         }
 
         nv_result::SUCCESS

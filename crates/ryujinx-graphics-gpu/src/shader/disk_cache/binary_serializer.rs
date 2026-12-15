@@ -96,16 +96,30 @@ impl<S: Read> BinarySerializer<S> {
         Ok(unsafe { val.assume_init() })
     }
 
-    /// Reads compressed data from a stream (static one-shot helper).
+    /// Decodes a validated [`CompressionAlgorithm`] tag byte (returns
+    /// `InvalidData` for corrupt/unknown bytes instead of transmuting).
+    fn compression_from_byte(byte: u8) -> io::Result<CompressionAlgorithm> {
+        match byte {
+            0 => Ok(CompressionAlgorithm::None),
+            1 => Ok(CompressionAlgorithm::Deflate),
+            2 => Ok(CompressionAlgorithm::Brotli),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid disk cache compression algorithm byte: {other}"),
+            )),
+        }
+    }
+
+    /// Reads compressed data of known uncompressed length from a stream.
     ///
     /// Reads a [`CompressionAlgorithm`] byte, then decompresses into `buf`.
     ///
     /// # Errors
-    /// Returns `io::Error` on read failure.
+    /// Returns `io::Error` on read failure or invalid algorithm byte.
     pub fn read_compressed(stream: &mut S, buf: &mut [u8]) -> io::Result<()> {
         let mut algo_byte = [0u8; 1];
         stream.read_exact(&mut algo_byte)?;
-        let algo: CompressionAlgorithm = unsafe { core::mem::transmute(algo_byte[0]) };
+        let algo = Self::compression_from_byte(algo_byte[0])?;
 
         match algo {
             CompressionAlgorithm::None => {
@@ -121,6 +135,39 @@ impl<S: Read> BinarySerializer<S> {
             }
         }
         Ok(())
+    }
+
+    /// Opens a streaming compressed section matching C#
+    /// `BinarySerializer.BeginCompression()` / `EndCompression()` (a 1-byte
+    /// [`CompressionAlgorithm`] tag followed directly by the stream with no
+    /// uncompressed-length prefix) and invokes `f` to deserialize from it.
+    ///
+    /// # Errors
+    /// Propagates I/O errors, invalid compression tags, or errors from `f`.
+    pub fn read_compressed_section<T, F>(stream: &mut S, f: F) -> Result<T, DiskCacheLoadError>
+    where
+        F: FnOnce(&mut BinarySerializer<&mut dyn Read>) -> Result<T, DiskCacheLoadError>,
+    {
+        let mut algo_byte = [0u8; 1];
+        stream.read_exact(&mut algo_byte)?;
+        let algo = Self::compression_from_byte(algo_byte[0])?;
+
+        match algo {
+            CompressionAlgorithm::None => {
+                let mut reader = BinarySerializer::new_reader(stream as &mut dyn Read);
+                f(&mut reader)
+            }
+            CompressionAlgorithm::Deflate => {
+                let mut decoder = DeflateDecoder::new(stream.by_ref());
+                let mut reader = BinarySerializer::new_reader(&mut decoder as &mut dyn Read);
+                f(&mut reader)
+            }
+            CompressionAlgorithm::Brotli => {
+                let mut decoder = brotli::Decompressor::new(stream.by_ref(), 4096);
+                let mut reader = BinarySerializer::new_reader(&mut decoder as &mut dyn Read);
+                f(&mut reader)
+            }
+        }
     }
 }
 
@@ -181,6 +228,7 @@ impl<S: Write> BinarySerializer<S> {
             CompressionAlgorithm::Brotli => {
                 let mut encoder = brotli::CompressorWriter::new(stream.by_ref(), 4096, 1, 22);
                 encoder.write_all(data)?;
+                encoder.flush()?;
                 drop(encoder);
             }
         }
@@ -247,6 +295,47 @@ mod tests {
         let mut cursor = Cursor::new(&buf);
         BinarySerializer::read_compressed(&mut cursor, &mut out).unwrap();
         assert_eq!(&out, data);
+    }
+
+    #[test]
+    fn compressed_section_round_trips_all_algorithms_without_length_prefix() {
+        for algo in [
+            CompressionAlgorithm::None,
+            CompressionAlgorithm::Deflate,
+            CompressionAlgorithm::Brotli,
+        ] {
+            let mut raw = Vec::new();
+            {
+                let mut w = BinarySerializer::new_writer(&mut raw);
+                w.write_pod(&0x1234_5678u32).unwrap();
+                w.write_with_magic_and_size(&[9u32, 8, 7], 0xABCD_1234)
+                    .unwrap();
+            }
+
+            let mut encoded = Vec::new();
+            BinarySerializer::write_compressed(&mut encoded, &raw, algo).unwrap();
+            // First byte is the algorithm tag directly (C# BeginCompression wire format).
+            assert_eq!(encoded[0], algo as u8);
+
+            let mut cursor = Cursor::new(&encoded);
+            let (tag, arr) = BinarySerializer::read_compressed_section(&mut cursor, |r| {
+                let tag: u32 = r.read_pod()?;
+                let arr: [u32; 3] = r.read_with_magic_and_size(0xABCD_1234)?;
+                Ok((tag, arr))
+            })
+            .unwrap();
+            assert_eq!(tag, 0x1234_5678);
+            assert_eq!(arr, [9, 8, 7]);
+        }
+    }
+
+    #[test]
+    fn invalid_compression_algorithm_returns_invalid_data() {
+        let bad = [0xFFu8, 0x01, 0x02, 0x03];
+        let mut cursor = Cursor::new(&bad[..]);
+        let mut out = [0u8; 3];
+        let err = BinarySerializer::read_compressed(&mut cursor, &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

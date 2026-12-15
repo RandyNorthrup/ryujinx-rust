@@ -848,7 +848,9 @@ impl IpcService for HidServer {
             120 => {
                 if ctx.input.len() >= 16 {
                     let value = u64::from_le_bytes(ctx.input[8..16].try_into().unwrap_or([0; 8]));
-                    self.state.lock().npad_joy_hold_type = value;
+                    let mut st = self.state.lock();
+                    st.npad_joy_hold_type = value;
+                    st.npads.joy_hold_type = value;
                 }
                 ServiceReply::ok(vec![])
             }

@@ -741,4 +741,123 @@ mod tests {
         let bytes = generate(&mut info, &arena, &params);
         validate_spirv(&bytes);
     }
+
+    #[test]
+    fn image_load_swizzle_mask_uses_popcount_and_preserves_vector_type() {
+        // Regression test for Fix #82 (Super Mario Party Forward+ tiled lighting):
+        // `gen_image_load` must compute the result vector width from the popcount
+        // of the 4-bit component mask (not the raw mask value) and return
+        // `swizzled_type` (not scalar `component_type`), avoiding an illegal
+        // scalar-to-vector `OpBitcast` (32-bit -> 128-bit) and preserving `.y/.z/.w`.
+        use crate::enums::{SamplerType, TextureFormat, TextureUsageFlags};
+        use crate::ir::{Instruction, OperandType, TextureFlags};
+        use crate::structured_ir::TextureDefinition;
+
+        let build_and_collect_ops = |mask: i32, dst_type: AggregateType| -> Vec<(u16, Vec<u32>)> {
+            let mut arena = AstArena::new();
+            let mut info = StructuredProgramInfo::new();
+            let main_block = arena.alloc_block(AstBlockType::Main, None);
+
+            let cx = arena.alloc_operand(OperandType::Constant, 0);
+            arena.operand_mut(cx).var_type = AggregateType::S32;
+            let cy = arena.alloc_operand(OperandType::Constant, 0);
+            arena.operand_mut(cy).var_type = AggregateType::S32;
+            let load_op = arena.alloc_texture_operation(
+                Instruction::IMAGE_LOAD,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::R8G8B8A8Uint,
+                TextureFlags::empty(),
+                3,
+                0,
+                0,
+                0,
+                mask,
+                vec![cx, cy],
+                2,
+            );
+            let dst = arena.alloc_operand(OperandType::LocalVariable, 0);
+            arena.operand_mut(dst).var_type = dst_type;
+            let asg = arena.alloc_assignment(dst, load_op);
+            arena.block_add(main_block, asg);
+
+            let mut func = crate::structured_ir::structured_function::StructuredFunction::new(
+                main_block,
+                "main".to_string(),
+                AggregateType::VOID,
+                vec![],
+                vec![],
+            );
+            func.locals.insert(dst);
+            info.functions.push(func);
+
+            let defs = ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1);
+            let usage = AttributeUsage::new();
+            let host = HostCapabilities::default();
+            let mut props = ShaderProperties::new();
+            props.add_or_update_image(TextureDefinition::new(
+                3,
+                0,
+                1,
+                false,
+                "img0".to_string(),
+                SamplerType::TEXTURE_2D,
+                TextureFormat::R8G8B8A8Uint,
+                TextureUsageFlags::empty(),
+            ));
+            let params = CodeGenParameters {
+                attribute_usage: &usage,
+                definitions: &defs,
+                properties: &props,
+                host_capabilities: &host,
+                target_api: TargetApi::Vulkan,
+            };
+            let bytes = generate(&mut info, &arena, &params);
+            validate_spirv(&bytes);
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut ops = Vec::new();
+            let mut i = 5;
+            while i < words.len() {
+                let op = (words[i] & 0xFFFF) as u16;
+                let len = (words[i] >> 16) as usize;
+                ops.push((op, words[i + 1..i + len].to_vec()));
+                i += len;
+            }
+            ops
+        };
+
+        // 1) Full 4-component mask (0b1111 = 15) into uvec4: must emit OpVectorShuffle
+        //    [0, 1, 2, 3], NOT OpCompositeExtract, and ZERO OpBitcast.
+        let ops_vec4 = build_and_collect_ops(0b1111, AggregateType::U32 | AggregateType::VECTOR4);
+        assert!(
+            ops_vec4.iter().any(|(op, _)| *op == 98),
+            "expected OpImageRead"
+        );
+        assert!(
+            ops_vec4
+                .iter()
+                .any(|(op, args)| *op == 79 && args.ends_with(&[0, 1, 2, 3])),
+            "expected OpVectorShuffle [0, 1, 2, 3] for 4-component ImageLoad"
+        );
+        assert!(
+            !ops_vec4.iter().any(|(op, _)| *op == 124),
+            "uvec4 ImageLoad into uvec4 local must not emit OpBitcast"
+        );
+
+        // 2) Single non-X component mask (0b0100 = 4, `.z`) into scalar u32: must emit
+        //    OpCompositeExtract lane 2 (NOT OpVectorShuffle with 4 elements).
+        let ops_z = build_and_collect_ops(0b0100, AggregateType::U32);
+        assert!(
+            ops_z
+                .iter()
+                .any(|(op, args)| *op == 81 && args.last() == Some(&2)),
+            "expected OpCompositeExtract lane 2 for 0b0100 ImageLoad"
+        );
+        assert!(
+            !ops_z.iter().any(|(op, _)| *op == 79),
+            "single-component ImageLoad must not emit OpVectorShuffle"
+        );
+    }
 }

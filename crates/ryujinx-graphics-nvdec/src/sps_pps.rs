@@ -84,26 +84,12 @@ pub fn reconstruct(picture_info: &H264PictureInfo) -> Vec<u8> {
 
     writer.write_bit(flags.contains(H264Flags::DIRECT_8X8_INFERENCE));
     writer.write_bit(false); // frame_cropping_flag
-    // Emit minimal VUI with `max_num_reorder_frames = 0` so libavcodec outputs
-    // each decoded NVDEC frame immediately in decode order without DPB
-    // reordering delay (NVDEC delivers frames one-by-one in decode order).
-    writer.write_bit(true); // vui_parameters_present_flag
-    writer.write_bit(false); // aspect_ratio_info_present_flag
-    writer.write_bit(false); // overscan_info_present_flag
-    writer.write_bit(false); // video_signal_type_present_flag
-    writer.write_bit(false); // chroma_loc_info_present_flag
-    writer.write_bit(false); // timing_info_present_flag
-    writer.write_bit(false); // nal_hrd_parameters_present_flag
-    writer.write_bit(false); // vcl_hrd_parameters_present_flag
-    writer.write_bit(false); // pic_struct_present_flag
-    writer.write_bit(true); // bitstream_restriction_flag
-    writer.write_bit(true); // motion_vectors_over_pic_boundaries_flag
-    writer.write_ue(0); // max_bytes_per_pic_denom
-    writer.write_ue(0); // max_bits_per_mb_denom
-    writer.write_ue(16); // log2_max_mv_length_horizontal
-    writer.write_ue(16); // log2_max_mv_length_vertical
-    writer.write_ue(0); // max_num_reorder_frames
-    writer.write_ue(16); // max_dec_frame_buffering
+    // Match C# `SpsAndPpsReconstruction` and Yuzu `H264::ComposeFrame`:
+    // do not synthesize a fake VUI with `max_num_reorder_frames = 0`, which
+    // breaks libavcodec's DPB reference management on B-frame streams
+    // ("illegal short term buffer state detected" / "co located POCs unavailable").
+    // Decode-order frame delivery is handled by `FfmpegDecoder` directly.
+    writer.write_bit(false); // vui_parameters_present_flag
 
     writer.end();
 
