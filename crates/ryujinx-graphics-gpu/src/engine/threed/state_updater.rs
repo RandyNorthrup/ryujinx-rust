@@ -1534,12 +1534,15 @@ where
 
             draw_state.is_any_vb_instanced |= divisor != 0;
 
+            // Match C# `StateUpdater.UpdateVertexBufferState` unchecked
+            // `ulong vbSize = endAddress.Pack() - address + 1;`: games can
+            // update a vertex buffer's start address to a higher pool without
+            // updating its end address (leaving `end_va < address`), relying
+            // on the wrapping difference to trigger the small-index / mapped-
+            // size clamp instead of collapsing to a zero-sized buffer whose
+            // memory is never synchronized.
             let end_va = end_address.pack();
-            let vb_size = if end_va >= address {
-                end_va - address + 1
-            } else {
-                0
-            };
+            let vb_size = end_va.wrapping_sub(address).wrapping_add(1);
             let size = compute_vertex_buffer_size(
                 deps.memory_manager,
                 address,
@@ -2655,18 +2658,14 @@ fn compute_vertex_buffer_size(
         size
     } else {
         // For non-indexed draws, we can guess the size from the vertex count
-        // and stride. Guard against negative/overflowing counts and huge
-        // unbounded `vb_size` values (e.g. `end_address = 0xFFFF_FFFF_FFFF`).
-        let count = (first_instance as i32)
+        // and stride, matching C# `StateUpdater.UpdateVertexBufferState`:
+        // `size = Math.Min(vbSize, (ulong)((firstInstance + drawFirstVertex + drawVertexCount) * stride));`
+        let guessed = (first_instance as i32)
             .wrapping_add(draw_state.draw_first_vertex)
             .wrapping_add(draw_state.draw_vertex_count)
-            .wrapping_mul(stride);
+            .wrapping_mul(stride) as i64 as u64;
 
-        let mut size = if count <= 0 {
-            vb_size
-        } else {
-            vb_size.min(count as u64)
-        };
+        let mut size = vb_size.min(guessed);
         if size > VERTEX_BUFFER_SIZE_TO_MAPPED_SIZE_THRESHOLD {
             size = memory_manager.get_mapped_size(address, size);
         }
@@ -4127,6 +4126,77 @@ mod tests {
         assert!(!fx.updater.pipeline_state().vertex_buffers[1].enable);
         // The enable-mask change re-ran the vertex attribute update.
         assert_eq!(fx.updater.pipeline_state().vertex_attrib_count, 16);
+    }
+
+    #[test]
+    fn vertex_buffer_update_end_address_below_start_matches_csharp_wrapping() {
+        let mut fx = make_fx();
+        const VB0: usize = offset_of!(ThreedClassState, vertex_buffer_state);
+
+        // Map 2 pages at GPU VA 0x4000, but leave the end address at a stale
+        // lower address (0x1FFF < 0x4000), as happens when switching a vertex
+        // stream to a higher pool without rewriting VertexBufferEndAddress.
+        fx.mm.map(0x2000, 0x4000, 0x2000, PteKind::Pitch);
+        wr(
+            &mut fx.state,
+            VB0 + offset_of!(VertexBufferState, control),
+            8 | (1 << 12),
+        );
+        wr(
+            &mut fx.state,
+            VB0 + offset_of!(VertexBufferState, address) + 4,
+            0x4000,
+        );
+        wr(
+            &mut fx.state,
+            offset_of!(ThreedClassState, vertex_buffer_end_address) + 4,
+            0x1FFF,
+        );
+
+        // 1. Small-index (UShort, raw 1) indexed draw: wraps vb_size and clamps
+        //    to `0x10000 * stride`, keeping the vertex stream synchronized.
+        wr(
+            &mut fx.state,
+            offset_of!(ThreedClassState, index_buffer_state)
+                + offset_of!(IndexBufferRegs, index_type),
+            1,
+        );
+        fx.draw.draw_indexed = true;
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(
+            ryujinx_memory::range::AddressRange::size(
+                &fx.bm.vertex_buffer_range(0).get_sub_range(0)
+            ),
+            0x10000 * 8
+        );
+
+        // 2. Non-indexed draw: wraps vb_size and uses `count * stride`.
+        fx.draw.draw_indexed = false;
+        fx.draw.draw_vertex_count = 4;
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(
+            ryujinx_memory::range::AddressRange::size(
+                &fx.bm.vertex_buffer_range(0).get_sub_range(0)
+            ),
+            32
+        );
+
+        // 3. UInt-indexed draw (raw 2) with `end_va < address`: `get_mapped_size`
+        //    wraps back below `address` and returns 0 instead of scanning GBs.
+        wr(
+            &mut fx.state,
+            offset_of!(ThreedClassState, index_buffer_state)
+                + offset_of!(IndexBufferRegs, index_type),
+            2,
+        );
+        fx.draw.draw_indexed = true;
+        run_group(&mut fx, VERTEX_BUFFER_STATE_INDEX);
+        assert_eq!(
+            ryujinx_memory::range::AddressRange::size(
+                &fx.bm.vertex_buffer_range(0).get_sub_range(0)
+            ),
+            0
+        );
     }
 
     // -----------------------------------------------------------------------

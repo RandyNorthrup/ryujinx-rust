@@ -377,6 +377,9 @@ pub struct VulkanDevice {
     /// Required subgroup size pinned on compute pipelines via `VK_EXT_subgroup_size_control`
     /// (`Some(32)` to match Maxwell's 32-lane warp on variable-width GPUs like Intel Gen12+).
     compute_required_subgroup_size: Option<u32>,
+    /// Cached GAL [`Format`] -> host-supported `VERTEX_BUFFER` `VkFormat` mapping.
+    vertex_format_cache:
+        parking_lot::Mutex<std::collections::HashMap<ryujinx_graphics_gal::Format, vk::Format>>,
     /// Vulkan instance.
     instance: Instance,
     /// The Vulkan loader entry (kept alive for the instance's lifetime).
@@ -899,6 +902,7 @@ impl VulkanDevice {
             max_uab_descriptors_in_all_pools,
             subgroup_size,
             compute_required_subgroup_size,
+            vertex_format_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
             instance,
             entry,
         };
@@ -1437,6 +1441,20 @@ impl VulkanDevice {
         }
     }
 
+    /// Cached host-supported `VERTEX_BUFFER` [`vk::Format`] for a GAL vertex
+    /// attribute [`Format`](ryujinx_graphics_gal::Format).
+    #[must_use]
+    pub(crate) fn vertex_vk_format(&self, format: ryujinx_graphics_gal::Format) -> vk::Format {
+        let mut cache = self.vertex_format_cache.lock();
+        *cache.entry(format).or_insert_with(|| {
+            crate::format_table::convert_to_vertex_vk_format(
+                &self.instance,
+                self.physical_device,
+                format,
+            )
+        })
+    }
+
     /// Lock the batched command recorder.
     pub(crate) fn recorder(&self) -> parking_lot::MutexGuard<'_, crate::cb_pool::CommandRecorder> {
         self.recorder.lock()
@@ -1886,6 +1904,10 @@ impl VulkanDevice {
         caps.supports_bgra_format = true;
         caps.supports_r4g4b4a4_format = supports_r4g4b4a4;
         caps.supports_5bit_component_format = supports_5bit;
+        caps.supports_scaled_vertex_formats = crate::format_table::supports_scaled_vertex_formats(
+            &self.instance,
+            self.physical_device,
+        );
         caps.supports_snorm_buffer_texture_format = true;
         caps.supports_separate_sampler = true;
         caps.supports_mismatching_view_format = true;

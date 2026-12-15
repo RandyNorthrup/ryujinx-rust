@@ -172,18 +172,19 @@ impl MacroInterpreter {
                 match op {
                     // BitfieldReplace
                     2 => {
-                        let s = ((src as u32) >> bf_src_bit) as i32 & bf_mask;
-                        (dst & !(bf_mask << bf_dst_bit)) | (s << bf_dst_bit)
+                        let s = (src as u32).wrapping_shr(bf_src_bit as u32) as i32 & bf_mask;
+                        (dst & !bf_mask.wrapping_shl(bf_dst_bit as u32))
+                            | s.wrapping_shl(bf_dst_bit as u32)
                     }
                     // BitfieldExtractLslImm
                     3 => {
-                        let s = ((src as u32) >> dst) as i32 & bf_mask;
-                        s << bf_dst_bit
+                        let s = (src as u32).wrapping_shr(dst as u32) as i32 & bf_mask;
+                        s.wrapping_shl(bf_dst_bit as u32)
                     }
                     // BitfieldExtractLslReg
                     4 => {
-                        let s = ((src as u32) >> bf_src_bit) as i32 & bf_mask;
-                        s << dst
+                        let s = (src as u32).wrapping_shr(bf_src_bit as u32) as i32 & bf_mask;
+                        s.wrapping_shl(dst as u32)
                     }
                     _ => unreachable!(),
                 }
@@ -196,30 +197,38 @@ impl MacroInterpreter {
 
     /// Gets the result of an ALU register-to-register operation.
     fn get_alu_reg_result(&mut self, alu_op: u32, a: i32, b: i32) -> i32 {
+        // Zero-extend 32-bit operands before 64-bit arithmetic so values with
+        // bit 31 set (e.g. GPU VA low words >= 0x8000_0000) do not sign-extend
+        // and corrupt the 32-bit carry/borrow flag (matches hardware MME, Yuzu
+        // `MacroInterpreterImpl::GetALUResult`, and C# `MacroJitCompiler`
+        // `OpCodes.Conv_U8`).
+        let a_u64 = u64::from(a as u32);
+        let b_u64 = u64::from(b as u32);
+
         match alu_op {
             // Add
             0 => {
-                let result = (a as u64).wrapping_add(b as u64);
+                let result = a_u64.wrapping_add(b_u64);
                 self.carry = result > 0xffff_ffff;
                 result as i32
             }
             // AddWithCarry
             1 => {
                 let c = u64::from(self.carry);
-                let result = (a as u64).wrapping_add(b as u64).wrapping_add(c);
+                let result = a_u64.wrapping_add(b_u64).wrapping_add(c);
                 self.carry = result > 0xffff_ffff;
                 result as i32
             }
             // Subtract
             2 => {
-                let result = (a as u64).wrapping_sub(b as u64);
+                let result = a_u64.wrapping_sub(b_u64);
                 self.carry = result < 0x1_0000_0000;
                 result as i32
             }
             // SubtractWithBorrow
             3 => {
                 let c = u64::from(!self.carry);
-                let result = (a as u64).wrapping_sub(b as u64).wrapping_sub(c);
+                let result = a_u64.wrapping_sub(b_u64).wrapping_sub(c);
                 self.carry = result < 0x1_0000_0000;
                 result as i32
             }
@@ -522,5 +531,39 @@ mod tests {
         // R2 should remain 0 (skipped), R3 = 7.
         assert_eq!(interp.gprs[2], 0);
         assert_eq!(interp.gprs[3], 7);
+    }
+
+    #[test]
+    fn alu_carry_and_borrow_do_not_sign_extend_bit31() {
+        let mut interp = MacroInterpreter::new();
+
+        // 64-bit address calculation mirroring NVN's BindVertexBuffer macro:
+        // start = 0x1_cc0a_0000, size = 0x00a0_0000 -> end = 0x1_cca9_ffff.
+        let lo_sum = interp.get_alu_reg_result(0, 0xcc0a_0000_u32 as i32, 0x00a0_0000);
+        assert_eq!(lo_sum as u32, 0xccaa_0000);
+        assert!(!interp.carry, "0xcc0a_0000 + 0x00a0_0000 must not carry");
+        let hi_sum = interp.get_alu_reg_result(1, 1, 0);
+        assert_eq!(hi_sum as u32, 1);
+
+        // Subtract 1 from 0x1_ccaa_0000 -> 0x1_cca9_ffff (no borrow -> carry=true).
+        let lo_end = interp.get_alu_reg_result(2, lo_sum, 1);
+        assert_eq!(lo_end as u32, 0xcca9_ffff);
+        assert!(interp.carry, "0xccaa_0000 - 1 must not borrow");
+        let hi_end = interp.get_alu_reg_result(3, hi_sum, 0);
+        assert_eq!(hi_end as u32, 1);
+
+        // Genuine unsigned overflow: 0xffff_0000 + 0x0002_0000 carries into hi.
+        let lo_ovf = interp.get_alu_reg_result(0, 0xffff_0000_u32 as i32, 0x0002_0000);
+        assert_eq!(lo_ovf as u32, 0x0001_0000);
+        assert!(interp.carry);
+        let hi_ovf = interp.get_alu_reg_result(1, 1, 0);
+        assert_eq!(hi_ovf as u32, 2);
+
+        // Genuine unsigned underflow: 0x0000_0000 - 1 borrows from hi.
+        let lo_udf = interp.get_alu_reg_result(2, 0, 1);
+        assert_eq!(lo_udf as u32, 0xffff_ffff);
+        assert!(!interp.carry);
+        let hi_udf = interp.get_alu_reg_result(3, 1, 0);
+        assert_eq!(hi_udf as u32, 0);
     }
 }

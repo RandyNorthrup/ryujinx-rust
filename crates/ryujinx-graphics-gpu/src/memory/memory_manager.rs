@@ -642,7 +642,12 @@ impl MemoryManager {
         }
 
         let start_va = va;
-        let end_va = va.saturating_add(max_size).min(1u64 << ADDRESS_SPACE_BITS);
+        // Match C# `MemoryManager.GetMappedSize` unchecked `ulong endVa = va + maxSize`:
+        // when `max_size` comes from a wrapped `end_address - address + 1` where
+        // `end_address < address`, `va.wrapping_add(max_size)` wraps back to
+        // `end_address + 1 <= va`, terminating the scan at 0 instead of allocating
+        // gigabytes of contiguous guest memory.
+        let end_va = va.wrapping_add(max_size).min(1u64 << ADDRESS_SPACE_BITS);
         let mut cur = va;
         let mut pte = self.get_pte(cur);
 
@@ -1105,6 +1110,16 @@ mod tests {
     fn get_mapped_size_none() {
         let mm = make_mm(4096);
         assert_eq!(mm.get_mapped_size(0, PAGE_SIZE * 4), 0);
+    }
+
+    #[test]
+    fn get_mapped_size_wrapped_max_size_returns_zero() {
+        let mm = make_mm(0x10000);
+        mm.map(0x0, 0x4000, PAGE_SIZE * 4, PteKind::Pitch);
+        // `end_va = 0x1FFF < va = 0x4000` -> wrapped `max_size` wraps `va + max_size`
+        // back to `0x2000 <= va`, matching C# `MemoryManager.GetMappedSize`.
+        let wrapped_size = 0x1FFFu64.wrapping_sub(0x4000).wrapping_add(1);
+        assert_eq!(mm.get_mapped_size(0x4000, wrapped_size), 0);
     }
 
     // -- GetKind --

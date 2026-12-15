@@ -1020,6 +1020,13 @@ impl BufferManager {
     pub const fn rebind(&mut self) {
         self.rebind = true;
     }
+
+    /// Returns the physical memory range currently bound for vertex buffer `index`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn vertex_buffer_range(&self, index: usize) -> &MultiRange {
+        &self.vertex_buffers[index].range
+    }
 }
 
 impl Default for BufferManager {

@@ -489,6 +489,130 @@ pub const fn vk_format_is_integer(format: vk::Format) -> bool {
     )
 }
 
+/// Returns `true` when `physical_device` advertises `flags` in `buffer_features`
+/// for `vk_format`.
+#[must_use]
+pub fn buffer_vk_format_supports(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    flags: vk::FormatFeatureFlags,
+    vk_format: vk::Format,
+) -> bool {
+    if vk_format == vk::Format::UNDEFINED {
+        return false;
+    }
+    // SAFETY: `physical_device` belongs to `instance`.
+    let props =
+        unsafe { instance.get_physical_device_format_properties(physical_device, vk_format) };
+    props.buffer_features.contains(flags)
+}
+
+/// Convert a GAL vertex attribute [`Format`] to a host-supported Vulkan vertex
+/// buffer format (`VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT`).
+///
+/// Mirrors C# `FormatCapabilities.ConvertToVertexVkFormat`: GPUs such as Intel
+/// Iris Xe do not support 3-component 8/16-bit vertex formats (e.g.
+/// `R16G16B16_SINT` used by GameCube/Wii ports like Pikmin 1+2), so promote
+/// unsupported 3-component formats to their 4-component equivalents (safe under
+/// `robustBufferAccess` with the original guest stride).
+#[must_use]
+pub fn convert_to_vertex_vk_format(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    format: Format,
+) -> vk::Format {
+    let primary = gal_to_vk_format(format);
+    if primary == vk::Format::UNDEFINED {
+        return primary;
+    }
+    if buffer_vk_format_supports(
+        instance,
+        physical_device,
+        vk::FormatFeatureFlags::VERTEX_BUFFER,
+        primary,
+    ) {
+        return primary;
+    }
+    let fallback = match format {
+        Format::R16G16B16Float => vk::Format::R16G16B16A16_SFLOAT,
+        Format::R16G16B16Sint => vk::Format::R16G16B16A16_SINT,
+        Format::R16G16B16Uint => vk::Format::R16G16B16A16_UINT,
+        Format::R16G16B16Unorm => vk::Format::R16G16B16A16_UNORM,
+        Format::R16G16B16Snorm => vk::Format::R16G16B16A16_SNORM,
+        Format::R16G16B16Uscaled => vk::Format::R16G16B16A16_USCALED,
+        Format::R16G16B16Sscaled => vk::Format::R16G16B16A16_SSCALED,
+        Format::R8G8B8Unorm => vk::Format::R8G8B8A8_UNORM,
+        Format::R8G8B8Snorm => vk::Format::R8G8B8A8_SNORM,
+        Format::R8G8B8Uint => vk::Format::R8G8B8A8_UINT,
+        Format::R8G8B8Sint => vk::Format::R8G8B8A8_SINT,
+        Format::R8G8B8Uscaled => vk::Format::R8G8B8A8_USCALED,
+        Format::R8G8B8Sscaled => vk::Format::R8G8B8A8_SSCALED,
+        Format::R32G32B32Float => vk::Format::R32G32B32A32_SFLOAT,
+        Format::R32G32B32Uint => vk::Format::R32G32B32A32_UINT,
+        Format::R32G32B32Sint => vk::Format::R32G32B32A32_SINT,
+        Format::A8B8G8R8Uint => vk::Format::A8B8G8R8_UINT_PACK32,
+        _ => return primary,
+    };
+    if buffer_vk_format_supports(
+        instance,
+        physical_device,
+        vk::FormatFeatureFlags::VERTEX_BUFFER,
+        fallback,
+    ) {
+        fallback
+    } else {
+        primary
+    }
+}
+
+/// Returns `true` if every scaled vertex format whose integer counterpart is
+/// supported by `physical_device` also advertises `VERTEX_BUFFER` support.
+/// Mirrors C# `FormatCapabilities.SupportsScaledVertexFormats`.
+#[must_use]
+pub fn supports_scaled_vertex_formats(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    const PAIRS: [(Format, Format); 18] = [
+        (Format::R8Uscaled, Format::R8Uint),
+        (Format::R8Sscaled, Format::R8Sint),
+        (Format::R16Uscaled, Format::R16Uint),
+        (Format::R16Sscaled, Format::R16Sint),
+        (Format::R8G8Uscaled, Format::R8G8Uint),
+        (Format::R8G8Sscaled, Format::R8G8Sint),
+        (Format::R16G16Uscaled, Format::R16G16Uint),
+        (Format::R16G16Sscaled, Format::R16G16Sint),
+        (Format::R8G8B8Uscaled, Format::R8G8B8Uint),
+        (Format::R8G8B8Sscaled, Format::R8G8B8Sint),
+        (Format::R16G16B16Uscaled, Format::R16G16B16Uint),
+        (Format::R16G16B16Sscaled, Format::R16G16B16Sint),
+        (Format::R8G8B8A8Uscaled, Format::R8G8B8A8Uint),
+        (Format::R8G8B8A8Sscaled, Format::R8G8B8A8Sint),
+        (Format::R16G16B16A16Uscaled, Format::R16G16B16A16Uint),
+        (Format::R16G16B16A16Sscaled, Format::R16G16B16A16Sint),
+        (Format::R10G10B10A2Uscaled, Format::R10G10B10A2Uint),
+        (Format::R10G10B10A2Sscaled, Format::R10G10B10A2Sint),
+    ];
+    for (scaled, int_fmt) in PAIRS {
+        let scaled_ok = buffer_vk_format_supports(
+            instance,
+            physical_device,
+            vk::FormatFeatureFlags::VERTEX_BUFFER,
+            gal_to_vk_format(scaled),
+        );
+        let int_ok = buffer_vk_format_supports(
+            instance,
+            physical_device,
+            vk::FormatFeatureFlags::VERTEX_BUFFER,
+            gal_to_vk_format(int_fmt),
+        );
+        if !scaled_ok && int_ok {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,5 +664,38 @@ mod tests {
             vk_format_image_byte_size(vk::Format::BC7_UNORM_BLOCK, 16, 16),
             256
         );
+    }
+
+    #[test]
+    fn vertex_format_fallback_resolves_to_supported_format() {
+        let Ok(device) = crate::device::VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        for fmt in [
+            Format::R16G16B16Sint,
+            Format::R16G16B16Uint,
+            Format::R16G16B16Float,
+            Format::R16G16B16Unorm,
+            Format::R16G16B16Snorm,
+            Format::R8G8B8Uint,
+            Format::R8G8B8Sint,
+            Format::R8G8B8Unorm,
+            Format::R8G8B8Snorm,
+            Format::R32G32B32Float,
+            Format::R32G32B32Uint,
+            Format::R8G8B8A8Uint,
+        ] {
+            let resolved = device.vertex_vk_format(fmt);
+            assert!(
+                buffer_vk_format_supports(
+                    device.instance(),
+                    device.physical_device(),
+                    vk::FormatFeatureFlags::VERTEX_BUFFER,
+                    resolved,
+                ),
+                "resolved vertex format {resolved:?} for {fmt:?} must support VERTEX_BUFFER",
+            );
+        }
     }
 }

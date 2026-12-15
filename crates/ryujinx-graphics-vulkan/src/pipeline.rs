@@ -19,7 +19,6 @@ use ryujinx_graphics_gal::*;
 use crate::buffer::BufferRegistry;
 use crate::cb_pool::ActiveRenderPass;
 use crate::device::{BlendState, DepthStencilState, RasterizerState, VulkanDevice, VulkanError};
-use crate::format_table::gal_to_vk_format;
 use crate::pipeline_cache::{
     BindingSpec, ColorBlendAttachmentKey, ComputePipelineKey, GraphicsPipelineCreateInputs,
     PipelineLayoutEntry, PipelineLayoutKey, VertexAttribKey, VertexBindingKey,
@@ -1000,7 +999,7 @@ impl VulkanPipeline {
         let mut needs_zero_binding = false;
         let mut attrib_keys: Vec<VertexAttribKey> = Vec::with_capacity(state.vertex_attribs.len());
         for (loc, a) in state.vertex_attribs.iter().enumerate() {
-            let vk_fmt = gal_to_vk_format(a.format);
+            let vk_fmt = self.device.vertex_vk_format(a.format);
             if vk_fmt == vk::Format::UNDEFINED {
                 continue;
             }
