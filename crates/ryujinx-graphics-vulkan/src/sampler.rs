@@ -69,24 +69,29 @@ const fn address_mode_to_vk(
 }
 
 /// Constrain an arbitrary border colour to one of Vulkan's standard
-/// `vk::BorderColor` values (mirrors the C# `GetConstrainedBorderColor`). Custom
-/// colours fall back to opaque black (the C# behaviour without
-/// `VK_EXT_custom_border_color`).
-fn constrained_border_color(c: ColorF) -> vk::BorderColor {
+/// `vk::BorderColor` values (mirrors C# `SamplerHolder.GetConstrainedBorderColor`).
+/// Returns `(fallback_border_color, cant_constrain)` so callers can attach
+/// `VK_EXT_custom_border_color` whenever `cant_constrain` is true and supported.
+fn constrained_border_color(c: ColorF) -> (vk::BorderColor, bool) {
     // Exact equality matches the C# (`r == 0f` / `== 1f`); `1.0` is compared by bit
     // pattern so the float-equality lint does not require an approximate margin.
     let is_one = |x: f32| x.to_bits() == 1.0f32.to_bits();
     if c.red == 0.0 && c.green == 0.0 && c.blue == 0.0 {
         if is_one(c.alpha) {
-            return vk::BorderColor::FLOAT_OPAQUE_BLACK;
+            return (vk::BorderColor::FLOAT_OPAQUE_BLACK, false);
         }
         if c.alpha == 0.0 {
-            return vk::BorderColor::FLOAT_TRANSPARENT_BLACK;
+            return (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, false);
         }
     } else if is_one(c.red) && is_one(c.green) && is_one(c.blue) && is_one(c.alpha) {
-        return vk::BorderColor::FLOAT_OPAQUE_WHITE;
+        return (vk::BorderColor::FLOAT_OPAQUE_WHITE, false);
     }
-    vk::BorderColor::FLOAT_OPAQUE_BLACK
+    let fallback = if c.alpha == 0.0 {
+        vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+    } else {
+        vk::BorderColor::FLOAT_OPAQUE_BLACK
+    };
+    (fallback, true)
 }
 
 /// A GAL sampler backed by a `vk::Sampler`.
@@ -124,7 +129,18 @@ impl VulkanSampler {
         // the float-equality lint does not require an approximate margin.
         let anisotropy =
             max_aniso.to_bits() != 1.0f32.to_bits() && device.sampler_anisotropy_supported();
-        let create_info = vk::SamplerCreateInfo::default()
+        let (constrained_border, cant_constrain) = constrained_border_color(info.border_color);
+        let use_custom_border = cant_constrain && device.custom_border_color_supported();
+        let mut custom_border = vk::SamplerCustomBorderColorCreateInfoEXT::default()
+            .custom_border_color(vk::ClearColorValue {
+                float32: [
+                    info.border_color.red,
+                    info.border_color.green,
+                    info.border_color.blue,
+                    info.border_color.alpha,
+                ],
+            });
+        let mut create_info = vk::SamplerCreateInfo::default()
             .mag_filter(mag_filter_to_vk(info.mag_filter))
             .min_filter(min)
             .mipmap_mode(mipmap)
@@ -138,7 +154,14 @@ impl VulkanSampler {
             .compare_op(compare_op_to_vk(info.compare_op))
             .min_lod(min_lod)
             .max_lod(max_lod)
-            .border_color(constrained_border_color(info.border_color));
+            .border_color(if use_custom_border {
+                vk::BorderColor::FLOAT_CUSTOM_EXT
+            } else {
+                constrained_border
+            });
+        if use_custom_border {
+            create_info = create_info.push_next(&mut custom_border);
+        }
         let sampler = device.create_sampler_from(&create_info)?;
         Ok(Self { device, sampler })
     }
@@ -203,6 +226,27 @@ mod tests {
             ..SamplerCreateInfo::create(MinFilter::LinearMipmapLinear, MagFilter::Linear)
         };
         let sampler = VulkanSampler::new(Arc::new(device), &info).expect("full-state sampler");
+        assert_ne!(sampler.handle(), ash::vk::Sampler::null());
+    }
+
+    #[test]
+    fn creates_sampler_with_custom_border_color() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let info = SamplerCreateInfo {
+            address_u: AddressMode::ClampToBorder,
+            address_v: AddressMode::ClampToBorder,
+            border_color: ryujinx_graphics_gal::ColorF {
+                red: 0.25,
+                green: 0.5,
+                blue: 0.75,
+                alpha: 0.0,
+            },
+            ..SamplerCreateInfo::create(MinFilter::Linear, MagFilter::Linear)
+        };
+        let sampler = VulkanSampler::new(Arc::new(device), &info).expect("custom border sampler");
         assert_ne!(sampler.handle(), ash::vk::Sampler::null());
     }
 }

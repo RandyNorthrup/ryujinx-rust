@@ -490,9 +490,22 @@ impl PipelineCacheStore {
             .vertex_attribute_descriptions(&attribs);
 
         let topology = vk::PrimitiveTopology::from_raw(key.topology_raw);
+        let topology_supports_restart = if device.primitive_topology_list_restart_supported() {
+            device.primitive_topology_patch_list_restart_supported()
+                || topology != vk::PrimitiveTopology::PATCH_LIST
+        } else {
+            matches!(
+                topology,
+                vk::PrimitiveTopology::LINE_STRIP
+                    | vk::PrimitiveTopology::TRIANGLE_STRIP
+                    | vk::PrimitiveTopology::TRIANGLE_FAN
+                    | vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY
+                    | vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY
+            )
+        };
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(topology)
-            .primitive_restart_enable(key.primitive_restart);
+            .primitive_restart_enable(key.primitive_restart && topology_supports_restart);
 
         let tess_state = vk::PipelineTessellationStateCreateInfo::default()
             .patch_control_points(key.patch_control_points.max(1));

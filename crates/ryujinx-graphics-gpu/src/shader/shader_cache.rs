@@ -35,6 +35,7 @@ use crate::memory::{BufferManager, MemoryManager};
 use crate::shader::disk_cache::{
     BackgroundDiskCacheWriter, DiskCacheHostStorage, ParallelDiskCacheLoader, pack_shader_binaries,
 };
+use crate::shader::hash_table::DataAccessor;
 use crate::shader::{
     CachedShaderProgram, CachedShaderStage, ComputeShaderCacheHashTable, GpuAccessor,
     GpuAccessorState, GpuChannelComputeState, GpuChannelGraphicsState, GpuChannelPoolState,
@@ -44,12 +45,6 @@ use crate::shader::{
 
 /// Default translation flags (debug mode when enabled).
 const DEFAULT_FLAGS: TranslationFlags = TranslationFlags::DEBUG_MODE;
-
-/// Maximum number of guest code bytes prefetched per shader stage for the
-/// shader cache lookup. The C# `ShaderCodeAccessor` reads guest memory lazily
-/// with no upper bound; the Rust accessor prefetches, so the fetch is bounded
-/// by this size (clamped to the contiguously mapped size at the address).
-const MAX_SHADER_CODE_SIZE: u64 = 0x10_0000;
 
 /// Number of shader stages (Vertex, `TessControl`, `TessEval`, Geometry, Fragment).
 const SHADER_STAGES: usize = 5;
@@ -258,7 +253,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     /// Automatically translates, compiles and adds the shader if not present.
     pub fn get_compute_shader(
         &mut self,
-        code_accessor: &ShaderCodeAccessor,
+        code_accessor: &ShaderCodeAccessor<'_>,
         pool_state: &GpuChannelPoolState,
         compute_state: &GpuChannelComputeState,
         gpu_va: u64,
@@ -395,26 +390,18 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             }
         }
 
-        // Guest code accessors, one per non-zero stage address. Built only
-        // after the per-address fast path misses: the C# accessor reads guest
-        // memory lazily, so a cache hit never touches guest code -- the Rust
-        // accessor prefetches (bounded, clamped to the contiguously mapped
-        // size), which on the per-draw hot path would copy megabytes per
-        // lookup if constructed eagerly.
+        // Lazy guest code accessors, one per non-zero stage address: only the
+        // exact byte prefixes queried by the partitioned hash table are read
+        // from guest memory (mirrors C# `ShaderCodeAccessor`).
         let addresses_for_code = addresses.as_array();
-        let owned_accessors: [Option<ShaderCodeAccessor>; 6] = std::array::from_fn(|index| {
+        let owned_accessors: [Option<ShaderCodeAccessor<'_>>; 6] = std::array::from_fn(|index| {
             let address = addresses_for_code[index];
             if address == 0 {
                 return None;
             }
-            let size = memory_manager.get_mapped_size(address, MAX_SHADER_CODE_SIZE);
-            Some(ShaderCodeAccessor::new(
-                memory_manager,
-                address,
-                size as usize,
-            ))
+            Some(ShaderCodeAccessor::new_lazy(memory_manager, address))
         });
-        let code_accessors: [Option<&ShaderCodeAccessor>; 6] =
+        let code_accessors: [Option<&ShaderCodeAccessor<'_>>; 6] =
             std::array::from_fn(|index| owned_accessors[index].as_ref());
 
         // Check hash table cache.
@@ -779,15 +766,16 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     /// `memoryManager.GetSpan(context.Address, context.Size).ToArray()`).
     fn read_shader_code(
         memory_manager: &MemoryManager,
-        code_accessor: Option<&ShaderCodeAccessor>,
+        code_accessor: Option<&ShaderCodeAccessor<'_>>,
         address: u64,
         size: i32,
     ) -> Option<Vec<u8>> {
         if size > 0 {
             let len = size as usize;
             if let Some(acc) = code_accessor {
-                if acc.data().len() >= len {
-                    return Some(acc.data()[..len].to_vec());
+                let span = acc.get_span(0, len);
+                if span.len() >= len {
+                    return Some(span.into_owned());
                 }
             }
             return Some(memory_manager.get_span_mapped(address, len, false));
@@ -898,7 +886,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
     /// Checks if a cached compute shader matches the current state.
     fn is_compute_shader_equal(
-        code_accessor: &ShaderCodeAccessor,
+        code_accessor: &ShaderCodeAccessor<'_>,
         pool_state: &GpuChannelPoolState,
         compute_state: &GpuChannelComputeState,
         cached: &CachedShaderProgram,
@@ -945,12 +933,15 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     }
 
     /// Checks if the code of a cached shader stage matches the code accessor.
-    fn is_code_equal(shader: &Option<CachedShaderStage>, accessor: &ShaderCodeAccessor) -> bool {
+    fn is_code_equal(
+        shader: &Option<CachedShaderStage>,
+        accessor: &ShaderCodeAccessor<'_>,
+    ) -> bool {
         match shader {
             None => true,
             Some(stage) => {
                 if let Some(ref code) = stage.code {
-                    code.as_slice() == accessor.data()
+                    accessor.get_span(0, code.len()).as_ref() == code.as_slice()
                 } else {
                     true
                 }
@@ -1726,6 +1717,18 @@ mod tests {
         let stage = CachedShaderStage::new(None, Some(vec![1, 2, 3]), None);
         let accessor = ShaderCodeAccessor::from_bytes(vec![4, 5, 6]);
         assert!(!ShaderCache::<MockRenderer>::is_code_equal(
+            &Some(stage),
+            &accessor
+        ));
+    }
+
+    #[test]
+    fn is_code_equal_prefix_matches_larger_mapped_buffer() {
+        let code = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let stage = CachedShaderStage::new(None, Some(code), None);
+        // Simulate a guest GPU memory mapping larger than the shader itself.
+        let accessor = ShaderCodeAccessor::from_bytes(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11]);
+        assert!(ShaderCache::<MockRenderer>::is_code_equal(
             &Some(stage),
             &accessor
         ));

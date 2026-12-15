@@ -122,6 +122,17 @@ pub fn start_with_backend_and_config(
     }
     match VulkanRenderer::new_present_capable().or_else(|_| VulkanRenderer::new()) {
         Ok(renderer) => {
+            if config.enable_shader_cache {
+                if let (Some(cache_dir), Some(title_id)) = (&config.cache_dir, &config.title_id) {
+                    let pso_path = cache_dir
+                        .join("games")
+                        .join(title_id)
+                        .join("cache")
+                        .join("shader")
+                        .join("vulkan_pso.bin");
+                    renderer.set_pipeline_cache_path(pso_path);
+                }
+            }
             let win = renderer.window_arc();
             eprintln!("[gpu] backend: Vulkan");
             (

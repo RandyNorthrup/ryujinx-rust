@@ -297,6 +297,7 @@ impl<R: Renderer> GpuContext<R> {
         self.support_buffer_updater.lock().dispose(&*self.renderer);
         self.process_caches.lock().clear();
         self.texture_caches.lock().clear();
+        self.renderer.flush_caches();
     }
 
     /// Returns (creating on first use) the shared [`TextureCache`] for
@@ -382,13 +383,19 @@ impl<R: Renderer> GpuContext<R> {
             if trace {
                 let after_count = texture_cache.lock().indexed_count();
                 eprintln!(
-                    "[gpu-present] addr={addr:#x} len={:#x} size={}x{} fmt={:?} linear={} gob_y={} cache_cnt={before_count}->{after_count} has_data={}",
+                    "[gpu-present] addr={addr:#x} len={:#x} size={}x{} fmt={:?} linear={} gob_y={} crop=({},{},{},{}) flip=({},{}) cache_cnt={before_count}->{after_count} has_data={}",
                     pt.range.total_size(),
                     pt.info.width,
                     pt.info.height,
                     pt.info.format_info.format,
                     pt.info.is_linear,
                     pt.info.gob_blocks_in_y,
+                    pt.crop.left,
+                    pt.crop.top,
+                    pt.crop.right,
+                    pt.crop.bottom,
+                    pt.crop.flip_x,
+                    pt.crop.flip_y,
                     texture.as_ref().is_some_and(|t| t.has_data()),
                 );
             }

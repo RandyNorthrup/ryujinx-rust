@@ -204,6 +204,15 @@ def discover_library(roms_dir: Path) -> list[GameBundle]:
                 dkey = normalize_title_key(d.stem)
                 if dkey == key or dkey.startswith(key + " "):
                     bundle.dlcs.append(d)
+            elif d_folder == "Updates" and len(drel.parts) >= 3 and key:
+                sub_tokens = [
+                    t
+                    for t in normalize_title_key(drel.parts[1]).split()
+                    if t not in {"all", "dlc", "dlcs", "pack", "packs"}
+                ]
+                key_tokens = set(key.split())
+                if len(sub_tokens) >= 2 and all(t in key_tokens for t in sub_tokens):
+                    bundle.dlcs.append(d)
 
         bundles.append(bundle)
 
@@ -313,7 +322,11 @@ def run_game(
         cmd.extend(["--input-script", input_script])
     if audio_backend:
         cmd.extend(["--audio-backend", audio_backend])
-    if bundle.update is not None and bundle.base.suffix.lower() in {".nsp", ".xci"} and bundle.update.suffix.lower() == ".nsp":
+    if (
+        bundle.update is not None
+        and bundle.base.suffix.lower() in {".nsp", ".xci", ".nsz"}
+        and bundle.update.suffix.lower() in {".nsp", ".nsz"}
+    ):
         cmd.extend(["--update", str(bundle.update)])
     if include_dlcs:
         for d in bundle.dlcs:

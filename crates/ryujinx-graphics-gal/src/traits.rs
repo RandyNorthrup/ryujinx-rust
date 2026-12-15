@@ -241,6 +241,10 @@ pub trait BackendRenderer {
 
     /// Capture a screenshot.
     fn screenshot(&self) -> Option<ScreenCaptureImageInfo>;
+
+    /// Persist any backend-level caches (e.g. Vulkan `VkPipelineCache`) to disk
+    /// before shutdown. Default implementation is a no-op.
+    fn flush_caches(&self) {}
 }
 
 /// A [`BackendRenderer`] that is also `Send + Sync`.

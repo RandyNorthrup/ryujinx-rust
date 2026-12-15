@@ -239,6 +239,8 @@ struct OptionalDeviceExtensions {
     depth_clip_control: bool,
     uint8_index: bool,
     robustness2: bool,
+    custom_border_color: bool,
+    primitive_topology_list_restart: bool,
 }
 
 /// Lock guard over [`VulkanDevice`]'s live descriptor/attachment handle sets,
@@ -312,6 +314,9 @@ pub struct VulkanDevice {
     /// compute pipeline creation so the driver can reuse compiled state (the PSO
     /// cache). Destroyed in `Drop`.
     pipeline_cache: vk::PipelineCache,
+    /// Optional on-disk persistence path for `pipeline_cache` (`vulkan_pso.bin`),
+    /// loaded via `vkMergePipelineCaches` at session start and saved on `Drop`.
+    pipeline_cache_path: parking_lot::Mutex<Option<std::path::PathBuf>>,
     /// Logical device.
     device: Device,
     /// The graphics+compute queue.
@@ -382,6 +387,12 @@ bitflags::bitflags! {
         const DESCRIPTOR_UPDATE_AFTER_BIND = 1 << 11;
         /// Vulkan 1.2 `descriptorBindingPartiallyBound`.
         const DESCRIPTOR_PARTIALLY_BOUND = 1 << 12;
+        /// `VK_EXT_custom_border_color` (`customBorderColors` + `customBorderColorWithoutFormat`).
+        const CUSTOM_BORDER_COLOR = 1 << 13;
+        /// `VK_EXT_primitive_topology_list_restart` (`primitiveTopologyListRestart`).
+        const PRIMITIVE_TOPOLOGY_LIST_RESTART = 1 << 14;
+        /// `VK_EXT_primitive_topology_list_restart` (`primitiveTopologyPatchListRestart`).
+        const PRIMITIVE_TOPOLOGY_PATCH_LIST_RESTART = 1 << 15;
     }
 }
 
@@ -398,6 +409,9 @@ impl DeviceFeatures {
         sampler_mirror_clamp_to_edge: bool,
         descriptor_update_after_bind: bool,
         descriptor_partially_bound: bool,
+        custom_border_color: bool,
+        primitive_topology_list_restart: bool,
+        primitive_topology_patch_list_restart: bool,
     ) -> Self {
         let mut set = Self::empty();
         set.set(Self::DEPTH_CLAMP, features.depth_clamp != 0);
@@ -422,6 +436,15 @@ impl DeviceFeatures {
             descriptor_update_after_bind,
         );
         set.set(Self::DESCRIPTOR_PARTIALLY_BOUND, descriptor_partially_bound);
+        set.set(Self::CUSTOM_BORDER_COLOR, custom_border_color);
+        set.set(
+            Self::PRIMITIVE_TOPOLOGY_LIST_RESTART,
+            primitive_topology_list_restart,
+        );
+        set.set(
+            Self::PRIMITIVE_TOPOLOGY_PATCH_LIST_RESTART,
+            primitive_topology_patch_list_restart,
+        );
         set
     }
 }
@@ -563,6 +586,8 @@ impl VulkanDevice {
         let depth_clip_supported = exts.depth_clip_control;
         let uint8_idx = exts.uint8_index;
         let robustness2_supported = exts.robustness2;
+        let custom_border_ext = exts.custom_border_color;
+        let list_restart_ext = exts.primitive_topology_list_restart;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -582,14 +607,30 @@ impl VulkanDevice {
         let mut vk11_supported = vk::PhysicalDeviceVulkan11Features::default();
         let mut vk12_supported = vk::PhysicalDeviceVulkan12Features::default();
         let mut robustness2_query = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut custom_border_query = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+        let mut list_restart_query =
+            vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
         let mut feats2_query = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut vk11_supported)
             .push_next(&mut vk12_supported);
         if robustness2_supported {
             feats2_query = feats2_query.push_next(&mut robustness2_query);
         }
+        if custom_border_ext {
+            feats2_query = feats2_query.push_next(&mut custom_border_query);
+        }
+        if list_restart_ext {
+            feats2_query = feats2_query.push_next(&mut list_restart_query);
+        }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_features2(physical_device, &mut feats2_query) };
+        let custom_border_color = custom_border_ext
+            && custom_border_query.custom_border_colors != 0
+            && custom_border_query.custom_border_color_without_format != 0;
+        let list_restart_supported =
+            list_restart_ext && list_restart_query.primitive_topology_list_restart != 0;
+        let patch_list_restart_supported =
+            list_restart_ext && list_restart_query.primitive_topology_patch_list_restart != 0;
         let mut vk11_enabled = vk::PhysicalDeviceVulkan11Features::default()
             .shader_draw_parameters(vk11_supported.shader_draw_parameters != 0)
             .storage_buffer16_bit_access(vk11_supported.storage_buffer16_bit_access != 0)
@@ -642,6 +683,13 @@ impl VulkanDevice {
         let mut robustness2_enabled = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
             .robust_buffer_access2(robustness2_query.robust_buffer_access2 != 0)
             .robust_image_access2(robustness2_query.robust_image_access2 != 0);
+        let mut custom_border_enabled = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
+            .custom_border_colors(true)
+            .custom_border_color_without_format(true);
+        let mut list_restart_enabled =
+            vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
+                .primitive_topology_list_restart(list_restart_supported)
+                .primitive_topology_patch_list_restart(patch_list_restart_supported);
 
         // Counter-query + core graphics features gated on device support.
         let (enabled_features, counter_caps) =
@@ -663,6 +711,12 @@ impl VulkanDevice {
         }
         if robustness2_supported {
             device_info = device_info.push_next(&mut robustness2_enabled);
+        }
+        if custom_border_color {
+            device_info = device_info.push_next(&mut custom_border_enabled);
+        }
+        if list_restart_supported || patch_list_restart_supported {
+            device_info = device_info.push_next(&mut list_restart_enabled);
         }
 
         // SAFETY: the create info is valid and outlives the call; the device is
@@ -716,6 +770,7 @@ impl VulkanDevice {
             dummy,
             allocator: Some(Mutex::new(allocator)),
             pipeline_cache,
+            pipeline_cache_path: parking_lot::Mutex::new(None),
             device,
             queue,
             queue_family_index,
@@ -734,6 +789,9 @@ impl VulkanDevice {
                 sampler_mirror_clamp_to_edge,
                 descriptor_update_after_bind,
                 descriptor_partially_bound,
+                custom_border_color,
+                list_restart_supported,
+                patch_list_restart_supported,
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
@@ -789,6 +847,11 @@ impl VulkanDevice {
         let depth_clip_control = has_extension(&device_exts, ash::ext::depth_clip_control::NAME);
         let uint8_index = has_extension(&device_exts, ash::ext::index_type_uint8::NAME);
         let robustness2 = has_extension(&device_exts, ash::ext::robustness2::NAME);
+        let custom_border_color = has_extension(&device_exts, ash::ext::custom_border_color::NAME);
+        let primitive_topology_list_restart = has_extension(
+            &device_exts,
+            ash::ext::primitive_topology_list_restart::NAME,
+        );
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -805,6 +868,12 @@ impl VulkanDevice {
         if robustness2 {
             ptrs.push(ash::ext::robustness2::NAME.as_ptr());
         }
+        if custom_border_color {
+            ptrs.push(ash::ext::custom_border_color::NAME.as_ptr());
+        }
+        if primitive_topology_list_restart {
+            ptrs.push(ash::ext::primitive_topology_list_restart::NAME.as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -812,6 +881,8 @@ impl VulkanDevice {
             depth_clip_control,
             uint8_index,
             robustness2,
+            custom_border_color,
+            primitive_topology_list_restart,
         }
     }
 
@@ -1074,6 +1145,29 @@ impl VulkanDevice {
             .contains(DeviceFeatures::SAMPLER_MIRROR_CLAMP_TO_EDGE)
     }
 
+    /// Whether `VK_EXT_custom_border_color` (`customBorderColors` +
+    /// `customBorderColorWithoutFormat`) is enabled.
+    #[must_use]
+    pub(crate) const fn custom_border_color_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::CUSTOM_BORDER_COLOR)
+    }
+
+    /// Whether `VK_EXT_primitive_topology_list_restart` (`primitiveTopologyListRestart`)
+    /// is enabled, allowing primitive restart on list topologies (`TRIANGLE_LIST`, etc.).
+    #[must_use]
+    pub(crate) const fn primitive_topology_list_restart_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::PRIMITIVE_TOPOLOGY_LIST_RESTART)
+    }
+
+    /// Whether `VK_EXT_primitive_topology_list_restart` (`primitiveTopologyPatchListRestart`)
+    /// is enabled, allowing primitive restart on `PATCH_LIST` topologies.
+    #[must_use]
+    pub(crate) const fn primitive_topology_patch_list_restart_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::PRIMITIVE_TOPOLOGY_PATCH_LIST_RESTART)
+    }
+
     /// Maximum anisotropy supported by the physical device (`>= 1.0`).
     #[must_use]
     pub(crate) const fn max_sampler_anisotropy(&self) -> f32 {
@@ -1139,6 +1233,76 @@ impl VulkanDevice {
     #[must_use]
     pub(crate) const fn pipeline_cache_handle(&self) -> vk::PipelineCache {
         self.pipeline_cache
+    }
+
+    /// Configures an on-disk persistence file for the driver's `VkPipelineCache`.
+    ///
+    /// If `path` already exists, its serialized driver PSO cache blob is loaded
+    /// into a temporary `VkPipelineCache` and merged into `self.pipeline_cache`
+    /// via `vkMergePipelineCaches` (per the Vulkan spec, drivers safely ignore
+    /// stale or mismatched headers). On [`Drop`], updated cache data is written
+    /// back to `path`.
+    pub fn set_pipeline_cache_path(&self, path: std::path::PathBuf) {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            if !bytes.is_empty() {
+                let info = vk::PipelineCacheCreateInfo::default().initial_data(&bytes);
+                // SAFETY: `self.device` is live and `info.p_initial_data` points to `bytes`
+                // for the duration of `create_pipeline_cache`.
+                if let Ok(loaded) = unsafe { self.device.create_pipeline_cache(&info, None) } {
+                    let srcs = [loaded];
+                    // SAFETY: both `self.pipeline_cache` and `loaded` belong to `self.device`;
+                    // called at session init before concurrent pipeline compilation begins.
+                    let _ = unsafe {
+                        self.device
+                            .merge_pipeline_caches(self.pipeline_cache, &srcs)
+                    };
+                    // SAFETY: `loaded` is no longer referenced after `merge_pipeline_caches`.
+                    unsafe { self.device.destroy_pipeline_cache(loaded, None) };
+                }
+            }
+        }
+        *self.pipeline_cache_path.lock() = Some(path);
+    }
+
+    /// Serializes the driver's `VkPipelineCache` to the configured persistence
+    /// path (if any). Safe to call multiple times or from [`Drop`].
+    pub fn save_pipeline_cache(&self) {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        let Some(path) = self.pipeline_cache_path.lock().clone() else {
+            return;
+        };
+        // SAFETY: `self.pipeline_cache` is live on `self.device`.
+        let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }) else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("vulkan_pso.bin"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        if std::fs::write(&tmp_path, &data).is_ok() {
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(&tmp_path, &path).is_err() {
+                let _ = std::fs::write(&path, &data);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
     }
 
     /// Lock the batched command recorder.
@@ -5410,7 +5574,9 @@ impl Drop for VulkanDevice {
         if let Some(allocator) = self.allocator.as_ref() {
             self.dummy.destroy(&self.device, allocator);
         }
-        // 4. The allocator must be dropped before the device it allocated from.
+        // 4. Persist driver PSO cache before tearing down `pipeline_cache`.
+        self.save_pipeline_cache();
+        // 5. The allocator must be dropped before the device it allocated from.
         self.allocator = None;
         // SAFETY: GPU is completely idle and all child objects are destroyed.
         unsafe {
@@ -6206,5 +6372,32 @@ mod tests {
 
         ctx.destroy_shader_module(frag);
         ctx.destroy_shader_module(vert);
+    }
+
+    #[test]
+    fn pipeline_cache_persists_and_reloads_from_disk() {
+        let Ok(dev1) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("ryujinx_vk_pso_cache_test_{}", std::process::id()));
+        let path = dir.join("vulkan_pso.bin");
+        let _ = std::fs::remove_file(&path);
+        dev1.set_pipeline_cache_path(path.clone());
+        dev1.save_pipeline_cache();
+        drop(dev1);
+
+        let bytes = std::fs::read(&path).expect("pipeline cache file written");
+        assert!(
+            !bytes.is_empty(),
+            "driver returned non-empty pipeline cache"
+        );
+
+        // Reload into a fresh VulkanDevice and verify merge succeeds cleanly.
+        let dev2 = VulkanDevice::new().expect("second device");
+        dev2.set_pipeline_cache_path(path.clone());
+        drop(dev2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

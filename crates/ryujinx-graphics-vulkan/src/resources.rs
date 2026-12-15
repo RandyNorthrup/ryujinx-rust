@@ -617,18 +617,21 @@ impl VulkanWindow {
         if st.swapchain.is_none() && !self.device.headless_surface_supported() {
             // Even when the host Vulkan driver does not expose
             // `VK_EXT_headless_surface`, still satisfy headless screenshot
-            // requests by reading back the presented texture directly.
+            // requests by reading back the presented texture directly and
+            // applying `ImageCrop` (matching `Window.cs:366-405`).
             if st.screenshot_requested {
                 if let Ok(pixels) = texture.download() {
                     let is_bgra = matches!(
                         texture.vk_format(),
                         vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
                     );
+                    let (cap_w, cap_h, cropped) =
+                        crop_rgba_pixels(pixels, texture.width(), texture.height(), crop);
                     st.last_screenshot = Some(ScreenCaptureImageInfo {
-                        width: texture.width().try_into().unwrap_or(0),
-                        height: texture.height().try_into().unwrap_or(0),
+                        width: cap_w.try_into().unwrap_or(0),
+                        height: cap_h.try_into().unwrap_or(0),
                         is_bgra,
-                        data: pixels,
+                        data: cropped,
                         flip_x: crop.flip_x,
                         flip_y: crop.flip_y,
                     });
@@ -738,6 +741,67 @@ impl VulkanWindow {
         self.presented_frames.fetch_add(1, Ordering::AcqRel);
         Ok(true)
     }
+}
+
+/// Extracts the cropped sub-rectangle described by `crop` from a tightly packed
+/// 4-bpp (`RGBA8`/`BGRA8`) texture download of `tex_width` x `tex_height`.
+///
+/// Mirrors C# `Ryujinx.Graphics.Vulkan.Window.Present` (`Window.cs:366-405`)
+/// for headless capture when `VK_EXT_headless_surface` is unavailable.
+fn crop_rgba_pixels(
+    pixels: Vec<u8>,
+    tex_width: u32,
+    tex_height: u32,
+    crop: ImageCrop,
+) -> (u32, u32, Vec<u8>) {
+    let sw = i32::try_from(tex_width).unwrap_or(i32::MAX).max(1);
+    let sh = i32::try_from(tex_height).unwrap_or(i32::MAX).max(1);
+    let (x0, x1) = if crop.left == 0 && crop.right == 0 {
+        (0, sw)
+    } else {
+        let l = crop.left.clamp(0, sw);
+        let r = crop.right.clamp(0, sw);
+        if l == r {
+            (0, sw)
+        } else {
+            (l.min(r), l.max(r))
+        }
+    };
+    let (y0, y1) = if crop.top == 0 && crop.bottom == 0 {
+        (0, sh)
+    } else {
+        let t = crop.top.clamp(0, sh);
+        let b = crop.bottom.clamp(0, sh);
+        if t == b {
+            (0, sh)
+        } else {
+            (t.min(b), t.max(b))
+        }
+    };
+    let out_w = u32::try_from(x1 - x0).unwrap_or(tex_width);
+    let out_h = u32::try_from(y1 - y0).unwrap_or(tex_height);
+    if x0 == 0 && y0 == 0 && out_w == tex_width && out_h == tex_height {
+        return (tex_width, tex_height, pixels);
+    }
+    let Some(full_bytes) = (tex_width as usize)
+        .checked_mul(tex_height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return (tex_width, tex_height, pixels);
+    };
+    if pixels.len() < full_bytes {
+        return (tex_width, tex_height, pixels);
+    }
+    let src_stride = (tex_width as usize) * 4;
+    let dst_stride = (out_w as usize) * 4;
+    let x_byte_off = usize::try_from(x0).unwrap_or(0) * 4;
+    let y_start = usize::try_from(y0).unwrap_or(0);
+    let mut cropped = Vec::with_capacity(dst_stride * (out_h as usize));
+    for row in 0..(out_h as usize) {
+        let row_off = (y_start + row) * src_stride + x_byte_off;
+        cropped.extend_from_slice(&pixels[row_off..row_off + dst_stride]);
+    }
+    (out_w, out_h, cropped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -990,5 +1054,46 @@ mod tests {
             shot.data.iter().any(|&b| b > 60),
             "screenshot has non-black pixels"
         );
+    }
+
+    #[test]
+    fn crop_rgba_pixels_extracts_dynamic_resolution_subrect() {
+        // 4x4 texture where each pixel encodes (x, y, 0xaa, 0xff).
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for y in 0u8..4 {
+            for x in 0u8..4 {
+                pixels.extend_from_slice(&[x, y, 0xaa, 0xff]);
+            }
+        }
+        let full_crop = ImageCrop {
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            flip_x: false,
+            flip_y: false,
+            is_stretched: false,
+            aspect_ratio_x: 1.0,
+            aspect_ratio_y: 1.0,
+        };
+        // Full-frame (0, 0, 0, 0) preserves entire buffer untouched.
+        let (fw, fh, full) = super::crop_rgba_pixels(pixels.clone(), 4, 4, full_crop);
+        assert_eq!((fw, fh), (4, 4));
+        assert_eq!(full, pixels);
+
+        // Top-left 2x3 DRS sub-rect (like Hollow Knight 1280x720 inside 1920x1080).
+        let crop = ImageCrop {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 4,
+            ..full_crop
+        };
+        let (cw, ch, sub) = super::crop_rgba_pixels(pixels, 4, 4, crop);
+        assert_eq!((cw, ch), (2, 3));
+        assert_eq!(sub.len(), 2 * 3 * 4);
+        // First pixel should be (x=1, y=1), last pixel should be (x=2, y=3).
+        assert_eq!(&sub[0..4], &[1, 1, 0xaa, 0xff]);
+        assert_eq!(&sub[20..24], &[2, 3, 0xaa, 0xff]);
     }
 }

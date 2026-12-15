@@ -57,7 +57,7 @@ impl ComputeShaderCacheHashTable {
     #[must_use]
     pub fn try_find(
         &self,
-        code_accessor: &ShaderCodeAccessor,
+        code_accessor: &ShaderCodeAccessor<'_>,
         pool_state: &GpuChannelPoolState,
         compute_state: &GpuChannelComputeState,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,

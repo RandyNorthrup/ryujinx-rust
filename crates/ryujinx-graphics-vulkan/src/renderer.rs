@@ -72,6 +72,13 @@ impl VulkanRenderer {
     pub fn window_arc(&self) -> Arc<VulkanWindow> {
         Arc::clone(&self.window)
     }
+
+    /// Configures an on-disk persistence file (`vulkan_pso.bin`) for the
+    /// driver's `VkPipelineCache`, loading any existing cache immediately and
+    /// saving updated PSO binaries on shutdown.
+    pub fn set_pipeline_cache_path(&self, path: std::path::PathBuf) {
+        self.device.set_pipeline_cache_path(path);
+    }
 }
 
 impl BackendRenderer for VulkanRenderer {
@@ -196,6 +203,10 @@ impl BackendRenderer for VulkanRenderer {
 
     fn screenshot(&self) -> Option<ScreenCaptureImageInfo> {
         self.window.take_screenshot()
+    }
+
+    fn flush_caches(&self) {
+        self.device.save_pipeline_cache();
     }
 
     // -- Buffers (functional: host-visible, mapped) --

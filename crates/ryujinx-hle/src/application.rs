@@ -52,6 +52,17 @@ pub enum AppLoadError {
     /// No `Patch` content-meta was found in an update package.
     #[error("no Patch content-meta (CNMT) in the update package")]
     NoPatchMeta,
+    /// The update package's Patch CNMT targets a different application title ID
+    /// than the base package (e.g. a misnamed update NSP).
+    #[error(
+        "update title ID {update_title_id:016x} does not match base title ID {base_title_id:016x}"
+    )]
+    UpdateTitleMismatch {
+        /// Base application's title ID.
+        base_title_id: u64,
+        /// Update patch's title ID.
+        update_title_id: u64,
+    },
     /// The Application meta lists no `Program` content.
     #[error("the Application content-meta has no Program NCA")]
     NoProgram,
@@ -882,6 +893,22 @@ pub fn load_application_from_nso(
     })
 }
 
+/// Validates that a Patch CNMT's `title_id` targets the same base application
+/// as `base_title_id` (upper 52 bits must match; Horizon derives patch title
+/// IDs as `(base_title_id & !0xFFF) | 0x800`).
+const fn validate_update_title_id(
+    base_title_id: u64,
+    patch_title_id: u64,
+) -> Result<(), AppLoadError> {
+    if (base_title_id & !0xFFF) != (patch_title_id & !0xFFF) {
+        return Err(AppLoadError::UpdateTitleMismatch {
+            base_title_id,
+            update_title_id: patch_title_id,
+        });
+    }
+    Ok(())
+}
+
 /// Load a base NSP, XCI, or NSZ application layered with an update (Patch) NSP or NSZ.
 ///
 /// Uses the update's `ExeFS` (`NSO`s + `main.npdm`), the update's `Control`
@@ -925,6 +952,7 @@ pub fn load_application_with_update(
         .filter_map(|data| parse_meta_nca(data, key_set))
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Patch)
         .ok_or(AppLoadError::NoPatchMeta)?;
+    validate_update_title_id(base_app.title_id, patch_cnmt.title_id)?;
 
     let patch_prog_entry = patch_cnmt
         .content_of(ContentType::Program)
@@ -1819,5 +1847,23 @@ mod tests {
                 &mut keys,
             );
         }
+    }
+
+    #[test]
+    fn validate_update_title_id_accepts_matching_patch_and_rejects_mismatch() {
+        // Hollow Knight base + matching Patch title ID (`| 0x800`) succeeds.
+        assert!(
+            super::validate_update_title_id(0x0100_6330_07d4_8000, 0x0100_6330_07d4_8800).is_ok()
+        );
+        // Mismatched update (e.g. Horizon Chase 2 patch applied to Hollow Knight) fails cleanly.
+        let err = super::validate_update_title_id(0x0100_6330_07d4_8000, 0x0100_0010_19f6_e800)
+            .expect_err("mismatched patch title ID must be rejected");
+        assert!(matches!(
+            err,
+            super::AppLoadError::UpdateTitleMismatch {
+                base_title_id: 0x0100_6330_07d4_8000,
+                update_title_id: 0x0100_0010_19f6_e800,
+            }
+        ));
     }
 }

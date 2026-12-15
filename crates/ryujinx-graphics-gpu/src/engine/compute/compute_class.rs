@@ -33,9 +33,6 @@ use crate::gpu_context::GpuContext;
 use crate::memory::memory_manager::PTE_UNMAPPED;
 use crate::shader::{GpuChannelComputeState, GpuChannelPoolState, ShaderCodeAccessor};
 
-/// Maximum compute shader prefetch window for `ShaderCodeAccessor`.
-const MAX_COMPUTE_SHADER_SIZE: u64 = 0x10_0000;
-
 /// Side effect of a compute-class register write that the caller must
 /// perform (the Rust analogue of the C# class calling back into the 3D
 /// engine it holds a reference to).
@@ -266,14 +263,10 @@ impl<R: Renderer> ComputeClass<R> {
             deps.buffer_manager.has_unaligned_storage_buffers(),
         );
 
-        let mapped = deps
-            .memory_manager
-            .get_mapped_size(shader_gpu_va, MAX_COMPUTE_SHADER_SIZE);
-        if mapped == 0 {
+        if deps.memory_manager.get_mapped_size(shader_gpu_va, 8) == 0 {
             return;
         }
-        let code_accessor =
-            ShaderCodeAccessor::new(deps.memory_manager, shader_gpu_va, mapped as usize);
+        let code_accessor = ShaderCodeAccessor::new_lazy(deps.memory_manager, shader_gpu_va);
 
         let buffer_manager_snapshot = Arc::new(deps.buffer_manager.clone_uniform_binding_state());
         let mut cs = {

@@ -185,8 +185,8 @@ mod tests {
 
     struct VecAccessor(Vec<u8>);
     impl DataAccessor for VecAccessor {
-        fn get_span(&self, _offset: usize, length: usize) -> &[u8] {
-            &self.0[..self.0.len().min(length)]
+        fn get_span(&self, _offset: usize, length: usize) -> std::borrow::Cow<'_, [u8]> {
+            std::borrow::Cow::Borrowed(&self.0[..self.0.len().min(length)])
         }
     }
 

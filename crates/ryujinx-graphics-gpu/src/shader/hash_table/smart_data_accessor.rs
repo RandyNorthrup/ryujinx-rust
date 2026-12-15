@@ -35,7 +35,7 @@ impl<'a, D: DataAccessor> SmartDataAccessor<'a, D> {
     pub fn get_span(&mut self, length: usize) -> &[u8] {
         if self.data.len() < length {
             let fetched = self.data_accessor.get_span(0, length);
-            self.data = fetched.to_vec();
+            self.data = fetched.into_owned();
         }
 
         if self.data.len() > length {
@@ -52,7 +52,7 @@ impl<'a, D: DataAccessor> SmartDataAccessor<'a, D> {
         // Fetch data first.
         if self.data.len() < length {
             let fetched = self.data_accessor.get_span(0, length);
-            self.data = fetched.to_vec();
+            self.data = fetched.into_owned();
         }
 
         let actual_len = self.data.len().min(length);
@@ -95,8 +95,8 @@ mod tests {
 
     struct SliceAccessor(Vec<u8>);
     impl DataAccessor for SliceAccessor {
-        fn get_span(&self, _offset: usize, length: usize) -> &[u8] {
-            &self.0[..self.0.len().min(length)]
+        fn get_span(&self, _offset: usize, length: usize) -> std::borrow::Cow<'_, [u8]> {
+            std::borrow::Cow::Borrowed(&self.0[..self.0.len().min(length)])
         }
     }
 

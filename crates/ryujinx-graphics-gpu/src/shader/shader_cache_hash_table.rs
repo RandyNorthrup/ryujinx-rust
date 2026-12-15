@@ -92,7 +92,7 @@ impl IdCache {
     }
 
     /// Tries to find code and returns its ID and cached data.
-    fn try_find(&self, data_accessor: &ShaderCodeAccessor) -> Option<(i32, Vec<u8>)> {
+    fn try_find(&self, data_accessor: &ShaderCodeAccessor<'_>) -> Option<(i32, Vec<u8>)> {
         self.cache.try_find_item(data_accessor)
     }
 }
@@ -234,7 +234,7 @@ impl ShaderCacheHashTable {
         capabilities: &Capabilities,
         pool_state: &GpuChannelPoolState,
         graphics_state: &GpuChannelGraphicsState,
-        code_accessors: &[Option<&ShaderCodeAccessor>; 6],
+        code_accessors: &[Option<&ShaderCodeAccessor<'_>>; 6],
         may_convert_vtg_to_compute: bool,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
     ) -> (Option<Arc<CachedShaderProgram>>, CachedGraphicsGuestCode) {
