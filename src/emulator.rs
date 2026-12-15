@@ -18,8 +18,9 @@ use ryujinx_graphics_vulkan::VulkanWindow;
 use ryujinx_hle::application::{
     ApplicationImage, BktrRomFsStorage, NcaRomFsStorage, NczRomFsStorage, SliceRomFsStorage,
     TitleMetadata, apply_ips_mod_patches, load_application_from_nro, load_application_from_nso,
-    load_application_from_nsp, load_application_from_nsz, load_application_from_xci,
-    load_application_with_update, load_dlc_from_nsp, scan_package_metadata,
+    load_application_from_nsp_at_index, load_application_from_nsz_at_index,
+    load_application_from_xci_at_index, load_application_with_update_at_index, load_dlc_from_nsp,
+    scan_package_metadata,
 };
 use ryujinx_hle::audio::{GuestAudioMemory, default_audio_driver};
 use ryujinx_hle::exec::{ExitReason, SysmoduleExecutor};
@@ -28,7 +29,9 @@ use ryujinx_hle::firmware::{
 };
 use ryujinx_hle::gpu_executor::{GpuExecutorHandle, GraphicsConfig, start_with_backend_and_config};
 use ryujinx_horizon::boot::{ApplicationSaveSizes, BootConfig, ServiceHost};
-use ryujinx_horizon::services::am::SharedApplet;
+use ryujinx_horizon::services::am::{
+    SharedApplet, SharedUserChannelPersistence, UserChannelPersistence,
+};
 use ryujinx_horizon::services::display::{SharedDisplay, VsyncCompositor};
 use ryujinx_horizon::services::fs_proxy::{DataStorage, SystemDataStorageLoader};
 use ryujinx_horizon::services::gpu_backend::GpuChannelBackend;
@@ -204,6 +207,8 @@ pub struct PreparedSession {
     pub vulkan_window: Option<Arc<VulkanWindow>>,
     /// Cooperative stop flag shared with the CPU executor (`SysmoduleExecutor::stop_handle`).
     pub stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Persistent user-channel + sub-program relaunch state (`ExecuteProgram`).
+    pub user_channel: SharedUserChannelPersistence,
     /// Signal asking the test harness monitor to capture a final screenshot before shutdown.
     pub final_shot_req: Arc<std::sync::atomic::AtomicBool>,
     harness: TestHarnessConfig,
@@ -222,6 +227,24 @@ impl PreparedSession {
     /// Returns an error if keys/firmware/ROM loading fails.
     #[allow(clippy::too_many_lines)]
     pub fn prepare(opts: &LaunchOptions, config: &EmulatorConfig, data_dir: &Path) -> Result<Self> {
+        let user_channel = Arc::new(std::sync::Mutex::new(UserChannelPersistence::new()));
+        Self::prepare_with_program_index(opts, config, data_dir, 0, user_channel)
+    }
+
+    /// Prepares a session for sub-program `program_index` (CNMT `id_offset`)
+    /// sharing `user_channel` across `ExecuteProgram` relaunches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if keys/firmware/ROM loading fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn prepare_with_program_index(
+        opts: &LaunchOptions,
+        config: &EmulatorConfig,
+        data_dir: &Path,
+        program_index: u8,
+        user_channel: SharedUserChannelPersistence,
+    ) -> Result<Self> {
         let keys_dir = config.resolve_keys_dir(data_dir, opts.keys_dir.as_deref());
         let mut keys = match &keys_dir {
             Some(dir) => {
@@ -244,14 +267,20 @@ impl PreparedSession {
             opts.update_path.as_deref(),
             config,
             &mut keys,
+            program_index,
         )?;
 
         let title_id = app.title_id;
         let tid_hex = format!("{title_id:016x}");
+        let base_tid_hex = format!("{:016x}", title_id & !0xF);
 
         // Apply enabled Atmosphere/Ryujinx ExeFS IPS/IPS32 mod patches.
-        if let Some(mod_names) = config.enabled_mods.get(&tid_hex) {
-            let mods_root = EmulatorConfig::title_mods_dir(data_dir, title_id);
+        if let Some(mod_names) = config
+            .enabled_mods
+            .get(&tid_hex)
+            .or_else(|| config.enabled_mods.get(&base_tid_hex))
+        {
+            let mods_root = EmulatorConfig::title_mods_dir(data_dir, title_id & !0xF);
             let mod_dirs: Vec<PathBuf> = mod_names
                 .iter()
                 .map(|name| mods_root.join(name))
@@ -280,6 +309,7 @@ impl PreparedSession {
 
         tracing::info!(
             title_id = format_args!("{title_id:016x}"),
+            program_index,
             title = %title_name,
             docked = opts.docked,
             exec_cap_ms = ?opts.exec_cap_ms,
@@ -288,6 +318,9 @@ impl PreparedSession {
 
         let mut exec = SysmoduleExecutor::load(&app.program);
         let stop = exec.stop_handle();
+        if let Ok(mut uc) = user_channel.lock() {
+            uc.set_restart_trigger(Some(Arc::clone(&stop)));
+        }
         if config.enable_ptc && title_id != 0 {
             let pptc_path = data_dir
                 .join("games")
@@ -318,7 +351,7 @@ impl PreparedSession {
 
         let raw_audio_driver: Arc<dyn HardwareDeviceDriver> =
             if opts.audio_backend.eq_ignore_ascii_case("dummy") {
-                Arc::new(ryujinx_audio::backends::DummyHardwareDeviceDriver::new())
+                Arc::new(ryujinx_audio::backends::DummyHardwareDeviceDriver::new_paced())
             } else {
                 default_audio_driver()
             };
@@ -339,6 +372,7 @@ impl PreparedSession {
         }
         boot_config.gpu_syncpoints = Some(gpu.syncpoints());
         boot_config.gpu_backend = Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+        boot_config.user_channel = Some(Arc::clone(&user_channel));
 
         let host = ServiceHost::boot(boot_config);
         host.set_docked(opts.docked);
@@ -356,8 +390,12 @@ impl PreparedSession {
         let mut dlc_ids: Vec<u64> = Vec::new();
         let mut dlc_storages: std::collections::HashMap<u64, Arc<dyn DataStorage>> =
             std::collections::HashMap::new();
-        let mut all_dlc_paths: Vec<PathBuf> =
-            config.title_dlc.get(&tid_hex).cloned().unwrap_or_default();
+        let mut all_dlc_paths: Vec<PathBuf> = config
+            .title_dlc
+            .get(&tid_hex)
+            .or_else(|| config.title_dlc.get(&base_tid_hex))
+            .cloned()
+            .unwrap_or_default();
         for p in &opts.dlc_paths {
             if !all_dlc_paths.contains(p) {
                 all_dlc_paths.push(p.clone());
@@ -471,6 +509,7 @@ impl PreparedSession {
             gpu,
             vulkan_window,
             stop,
+            user_channel,
             final_shot_req: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             harness,
             exec,
@@ -537,54 +576,85 @@ impl PreparedSession {
 /// # Errors
 ///
 /// Returns an error if preparing or running the ROM fails.
+#[allow(clippy::too_many_lines)]
 pub fn run_headless(
     opts: &LaunchOptions,
     config: &EmulatorConfig,
     data_dir: &Path,
 ) -> Result<RunReport> {
     let start = std::time::Instant::now();
-    let session = PreparedSession::prepare(opts, config, data_dir)?;
-    let title_id = session.title_id;
-    let title_name = session.title_name.clone();
-    let gpu = Arc::clone(&session.gpu);
-    let audio_metrics = Arc::clone(&session.audio_metrics);
-    let final_shot_req = Arc::clone(&session.final_shot_req);
-    let has_shot_dir = session.harness.screenshot_dir.is_some();
+    let deadline = opts.exec_cap_ms.map(|ms| start + Duration::from_millis(ms));
     let report_json_path = opts.harness.report_json.clone();
-    let cap = opts.exec_cap_ms;
+    let user_channel = Arc::new(std::sync::Mutex::new(UserChannelPersistence::new()));
 
-    let report = if let Some(ms) = cap {
-        let stop = Arc::clone(&session.stop);
-        let handle = session.spawn()?;
-        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
-        while !handle.is_finished() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        if !handle.is_finished() {
-            if has_shot_dir && gpu.presented_frames() > 0 {
-                final_shot_req.store(true, std::sync::atomic::Ordering::Release);
-                let shot_wait = std::time::Instant::now() + Duration::from_millis(750);
-                while !handle.is_finished() && std::time::Instant::now() < shot_wait {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
+    let mut program_index = 0u8;
+    let mut total_presented = 0u64;
+    let mut total_audio = AudioMetricsSnapshot::default();
+    let mut total_screenshots = Vec::new();
+    let mut total_input_ticks = 0u64;
+
+    let report = loop {
+        let mut iter_opts = opts.clone();
+        iter_opts.harness.shot_seq_start = u64::try_from(total_screenshots.len()).unwrap_or(0);
+        let session = PreparedSession::prepare_with_program_index(
+            &iter_opts,
+            config,
+            data_dir,
+            program_index,
+            Arc::clone(&user_channel),
+        )?;
+        let last_title_id = session.title_id;
+        let last_title_name = session.title_name.clone();
+        let gpu = Arc::clone(&session.gpu);
+        let audio_metrics = Arc::clone(&session.audio_metrics);
+        let final_shot_req = Arc::clone(&session.final_shot_req);
+        let has_shot_dir = session.harness.screenshot_dir.is_some();
+
+        let iter_report = if let Some(overall_deadline) = deadline {
+            let stop = Arc::clone(&session.stop);
+            let handle = session.spawn()?;
+            while !handle.is_finished() && std::time::Instant::now() < overall_deadline {
+                std::thread::sleep(Duration::from_millis(25));
             }
-            stop.store(true, std::sync::atomic::Ordering::Release);
-            let grace = std::time::Instant::now() + Duration::from_secs(15);
-            while !handle.is_finished() && std::time::Instant::now() < grace {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if handle.is_finished() {
-                if let Ok(mut rep) = handle.join() {
-                    if matches!(rep.exit_reason, ExitReason::Returned) {
-                        rep.exit_reason = ExitReason::BudgetExhausted;
+            if !handle.is_finished() {
+                if has_shot_dir && gpu.presented_frames() > 0 {
+                    final_shot_req.store(true, std::sync::atomic::Ordering::Release);
+                    let shot_wait = std::time::Instant::now() + Duration::from_millis(750);
+                    while !handle.is_finished() && std::time::Instant::now() < shot_wait {
+                        std::thread::sleep(Duration::from_millis(15));
                     }
-                    rep
+                }
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                let grace = std::time::Instant::now() + Duration::from_secs(15);
+                while !handle.is_finished() && std::time::Instant::now() < grace {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if handle.is_finished() {
+                    if let Ok(mut rep) = handle.join() {
+                        if matches!(rep.exit_reason, ExitReason::Returned) {
+                            rep.exit_reason = ExitReason::BudgetExhausted;
+                        }
+                        rep
+                    } else {
+                        let presented = gpu.presented_frames();
+                        gpu.stop();
+                        RunReport {
+                            title_id: last_title_id,
+                            title_name: last_title_name.clone(),
+                            exit_reason: ExitReason::BudgetExhausted,
+                            presented_frames: presented,
+                            elapsed_ms: u64::try_from(start.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            audio: audio_metrics.snapshot(),
+                            harness: HarnessOutcome::default(),
+                        }
+                    }
                 } else {
                     let presented = gpu.presented_frames();
                     gpu.stop();
                     RunReport {
-                        title_id,
-                        title_name,
+                        title_id: last_title_id,
+                        title_name: last_title_name.clone(),
                         exit_reason: ExitReason::BudgetExhausted,
                         presented_frames: presented,
                         elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -593,25 +663,56 @@ pub fn run_headless(
                     }
                 }
             } else {
-                let presented = gpu.presented_frames();
-                gpu.stop();
-                RunReport {
-                    title_id,
-                    title_name,
-                    exit_reason: ExitReason::BudgetExhausted,
-                    presented_frames: presented,
-                    elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    audio: audio_metrics.snapshot(),
-                    harness: HarnessOutcome::default(),
-                }
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("emulation thread panicked"))?
             }
         } else {
-            handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("emulation thread panicked"))?
+            session.run_blocking()
+        };
+
+        total_presented = total_presented.saturating_add(iter_report.presented_frames);
+        total_audio.sessions_opened = total_audio
+            .sessions_opened
+            .saturating_add(iter_report.audio.sessions_opened);
+        total_audio.buffers_queued = total_audio
+            .buffers_queued
+            .saturating_add(iter_report.audio.buffers_queued);
+        total_audio.non_silent_buffers = total_audio
+            .non_silent_buffers
+            .saturating_add(iter_report.audio.non_silent_buffers);
+        total_audio.bytes_queued = total_audio
+            .bytes_queued
+            .saturating_add(iter_report.audio.bytes_queued);
+        total_screenshots.extend(iter_report.harness.screenshots);
+        total_input_ticks =
+            total_input_ticks.saturating_add(iter_report.harness.input_active_ticks);
+
+        let next_program = user_channel
+            .lock()
+            .ok()
+            .and_then(|mut uc| uc.take_pending_restart());
+        let time_remaining = deadline.is_none_or(|d| std::time::Instant::now() < d);
+        if let Some(next_idx) = next_program.filter(|_| time_remaining) {
+            program_index = u8::try_from(next_idx).unwrap_or(0);
+            tracing::info!(
+                program_index,
+                "ExecuteProgram requested relaunch into sub-program"
+            );
+            continue;
         }
-    } else {
-        session.run_blocking()
+        break RunReport {
+            title_id: last_title_id,
+            title_name: last_title_name,
+            exit_reason: iter_report.exit_reason,
+            presented_frames: total_presented,
+            elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            audio: total_audio,
+            harness: HarnessOutcome {
+                screenshots: total_screenshots,
+                input_active_ticks: total_input_ticks,
+            },
+        };
     };
 
     if let Some(ref json_path) = report_json_path {
@@ -685,6 +786,7 @@ fn load_rom_and_storage(
     explicit_update: Option<&Path>,
     config: &EmulatorConfig,
     keys: &mut KeySet,
+    program_index: u8,
 ) -> Result<LoadedRomBundle> {
     let ext = rom_path
         .extension()
@@ -706,14 +808,21 @@ fn load_rom_and_storage(
         if matches!(ext.as_str(), "nsp" | "xci" | "nsz") && upd_path.is_file() {
             let upd_map = map_rom_file(upd_path)?;
             let upd_bytes: &[u8] = (*upd_map).as_ref();
-            let app = load_application_with_update(base_bytes, ext == "xci", upd_bytes, keys, 0)
-                .with_context(|| {
-                    format!(
-                        "load {} with update {}",
-                        rom_path.display(),
-                        upd_path.display()
-                    )
-                })?;
+            let app = load_application_with_update_at_index(
+                base_bytes,
+                ext == "xci",
+                upd_bytes,
+                keys,
+                0,
+                program_index,
+            )
+            .with_context(|| {
+                format!(
+                    "load {} (program {program_index}) with update {}",
+                    rom_path.display(),
+                    upd_path.display()
+                )
+            })?;
             let storage: Option<Arc<dyn DataStorage>> = if let Some(bktr) = app.bktr_romfs.clone() {
                 Some(Arc::new(BktrRomFsStorage::new(
                     bktr,
@@ -754,11 +863,14 @@ fn load_rom_and_storage(
     };
 
     let app = match sniffed {
-        "nsp" => load_application_from_nsp(base_bytes, keys, 0).or_else(|nsp_err| {
-            load_application_from_nsz(base_bytes, keys, 0).map_err(|_| nsp_err)
-        })?,
-        "xci" => load_application_from_xci(base_bytes, keys, 0)?,
-        "nsz" => load_application_from_nsz(base_bytes, keys, 0)?,
+        "nsp" => load_application_from_nsp_at_index(base_bytes, keys, 0, program_index).or_else(
+            |nsp_err| {
+                load_application_from_nsz_at_index(base_bytes, keys, 0, program_index)
+                    .map_err(|_| nsp_err)
+            },
+        )?,
+        "xci" => load_application_from_xci_at_index(base_bytes, keys, 0, program_index)?,
+        "nsz" => load_application_from_nsz_at_index(base_bytes, keys, 0, program_index)?,
         "nro" => load_application_from_nro(base_bytes, 0)?,
         "nso" => load_application_from_nso(base_bytes, 0)?,
         other => anyhow::bail!("unsupported ROM format '.{other}'"),

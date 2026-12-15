@@ -609,6 +609,10 @@ pub struct TestHarnessConfig {
     pub input_script: Option<InputScript>,
     /// Optional path to write the final JSON [`TestRunReport`].
     pub report_json: Option<PathBuf>,
+    /// Starting sequence number for `shot_NN_*.png` files (preserved across
+    /// `ExecuteProgram` sub-program relaunches so earlier screenshots are not
+    /// overwritten).
+    pub shot_seq_start: u64,
 }
 
 impl TestHarnessConfig {
@@ -785,7 +789,7 @@ pub fn spawn_monitor(
         let mut next_interval_frame = cfg.screenshot_interval_frames.filter(|&n| n > 0);
         let mut next_interval_ms = cfg.screenshot_interval_ms.filter(|&n| n > 0);
         let mut final_shot_started = false;
-        let mut shot_seq = 0u64;
+        let mut shot_seq = cfg.shot_seq_start;
 
         let mut script_was_active = false;
 

@@ -44,14 +44,14 @@ pub fn default_audio_driver() -> Arc<dyn HardwareDeviceDriver> {
     let choice = std::env::var("RYUJINX_AUDIO").unwrap_or_default();
     if choice.eq_ignore_ascii_case("dummy") {
         eprintln!("[audio] backend: Dummy (RYUJINX_AUDIO=dummy)");
-        return Arc::new(DummyHardwareDeviceDriver::new());
+        return Arc::new(DummyHardwareDeviceDriver::new_paced());
     }
     if ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::is_supported() {
         eprintln!("[audio] backend: cpal");
         Arc::new(ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::new())
     } else {
-        eprintln!("[audio] no host output device detected; backend: Dummy");
-        Arc::new(DummyHardwareDeviceDriver::new())
+        eprintln!("[audio] no host output device detected; backend: Dummy (real-time paced)");
+        Arc::new(DummyHardwareDeviceDriver::new_paced())
     }
 }
 

@@ -227,6 +227,8 @@ pub struct EmitShaderParams<'a> {
     pub stage: crate::enums::ShaderStage,
     /// Translation options.
     pub options: &'a TranslationOptions,
+    /// Bitmask of clip distances (bits 0..7) written by the vertex program(s).
+    pub clip_distances_written: u8,
 }
 
 /// Emits IR for every function in the decoded program.
@@ -314,6 +316,7 @@ pub fn emit_shader(
                 params.attribute_usage,
                 params.gpu_accessor.as_ref(),
                 params.stage,
+                params.clip_distances_written,
             );
             init_ops = context.operations_count() as i32;
         }
@@ -348,6 +351,7 @@ fn emit_outputs_initialization(
     attribute_usage: &AttributeUsage,
     gpu_accessor: &dyn GpuAccessor,
     stage: crate::enums::ShaderStage,
+    clip_distances_written: u8,
 ) {
     use crate::enums::ShaderStage;
     use crate::ir::IoVariable;
@@ -377,7 +381,7 @@ fn emit_outputs_initialization(
     }
 
     if stage == ShaderStage::Vertex {
-        initialize_vertex_outputs(context);
+        initialize_vertex_outputs(context, clip_distances_written);
     }
 
     // Initialize user-defined outputs that the next stage reads.
@@ -423,7 +427,7 @@ fn emit_outputs_initialization(
     }
 }
 
-fn initialize_vertex_outputs(context: &mut EmitterContext) {
+fn initialize_vertex_outputs(context: &mut EmitterContext, clip_distances_written: u8) {
     use crate::ir::IoVariable;
 
     for c in 0..4 {
@@ -434,6 +438,23 @@ fn initialize_vertex_outputs(context: &mut EmitterContext) {
             StorageKind::Output,
             &[const_val(IoVariable::Position as i32), const_val(c), val],
         );
+    }
+
+    // Mirrors C# `Translator.InitializeVertexOutputs`: when any clip distance
+    // is written, initialize all 8 `gl_ClipDistance[0..8]` slots to `0.0` so
+    // unwritten elements do not leave undefined values for hardware clipping
+    // (Vulkan enables clipping for all elements of the declared array).
+    if clip_distances_written != 0 {
+        for i in 0..8 {
+            context.store_io_indexed(
+                StorageKind::Output,
+                &[
+                    const_val(IoVariable::ClipDistance as i32),
+                    const_val(i),
+                    const_f(0.0),
+                ],
+            );
+        }
     }
 }
 
@@ -632,4 +653,55 @@ fn is_store_user_defined(op: &Operation) -> bool {
     op.inst == Instruction::STORE
         && !op.sources.is_empty()
         && op.sources[0].value == crate::ir::IoVariable::UserDefined as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IoVariable;
+
+    #[test]
+    fn initialize_vertex_outputs_zeroes_all_clip_distances_when_written() {
+        let mut ctx = EmitterContext::new();
+        initialize_vertex_outputs(&mut ctx, 0x01);
+        let ops = ctx.get_operations();
+
+        let clip_stores: Vec<(i32, i32)> = ops
+            .iter()
+            .filter_map(|n| n.as_operation())
+            .filter(|op| {
+                op.inst == Instruction::STORE
+                    && op.storage_kind == StorageKind::Output
+                    && op.sources.len() == 3
+                    && op.sources[0].value == IoVariable::ClipDistance as i32
+            })
+            .map(|op| (op.sources[1].value, op.sources[2].value))
+            .collect();
+
+        assert_eq!(
+            clip_stores,
+            (0..8)
+                .map(|i| (i, 0.0f32.to_bits() as i32))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn initialize_vertex_outputs_skips_clip_distances_when_unused() {
+        let mut ctx = EmitterContext::new();
+        initialize_vertex_outputs(&mut ctx, 0);
+        let ops = ctx.get_operations();
+
+        let clip_count = ops
+            .iter()
+            .filter_map(|n| n.as_operation())
+            .filter(|op| {
+                op.inst == Instruction::STORE
+                    && op.storage_kind == StorageKind::Output
+                    && op.sources.first().map(|s| s.value) == Some(IoVariable::ClipDistance as i32)
+            })
+            .count();
+
+        assert_eq!(clip_count, 0);
+    }
 }

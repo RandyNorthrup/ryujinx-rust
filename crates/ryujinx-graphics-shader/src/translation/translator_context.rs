@@ -237,6 +237,7 @@ impl TranslatorContext {
             gpu_accessor: Arc::clone(&self.gpu_accessor),
             stage: self.definitions.stage,
             options: &self.options,
+            clip_distances_written: self.program.clip_distances_written,
         };
         let (code, _init_ops, mut resource_manager) = translator::emit_shader(
             &params,
@@ -272,6 +273,7 @@ impl TranslatorContext {
             gpu_accessor: Arc::clone(&self.gpu_accessor),
             stage: self.definitions.stage,
             options: &self.options,
+            clip_distances_written: 0,
         };
         let (code, _, mut resource_manager) = translator::emit_shader(
             &params,
@@ -288,12 +290,15 @@ impl TranslatorContext {
         resource_manager.set_current_local_memory(other.local_memory_size, other_uses_local);
 
         let other_attr_usage = other.program.attribute_usage.clone();
+        let merged_clip =
+            self.program.clip_distances_written | other.program.clip_distances_written;
         let other_params = translator::EmitShaderParams {
             definitions: &other.definitions,
             attribute_usage: &other_attr_usage,
             gpu_accessor: Arc::clone(&other.gpu_accessor),
             stage: other.definitions.stage,
             options: &other.options,
+            clip_distances_written: merged_clip,
         };
         let (other_code, a_start, mut resource_manager) = translator::emit_shader(
             &other_params,
@@ -306,8 +311,6 @@ impl TranslatorContext {
         let combined = translator::combine(&other_code, &code, a_start as usize);
 
         let merged_features = self.program.used_features | other.program.used_features;
-        let merged_clip =
-            self.program.clip_distances_written | other.program.clip_distances_written;
 
         self.translate_inner(
             combined,

@@ -27,5 +27,6 @@ pub mod gpu_memory;
 pub mod gpu_syncpoints;
 pub mod host1x;
 pub mod ipc_bridge;
+pub mod jit_service;
 pub mod loader;
 pub mod mods;

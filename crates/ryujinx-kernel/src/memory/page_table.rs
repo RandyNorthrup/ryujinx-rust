@@ -448,6 +448,103 @@ impl KPageTable {
         Ok(())
     }
 
+    /// `svcCreateCodeMemory`: borrow the owner's `[address, size)` pages for a
+    /// `KCodeMemory` object. The range must be `CodeMemoryAllowed`, read-write,
+    /// and attribute-free; its permission becomes `None` and it is marked
+    /// `Borrowed`. Mirrors C# `KPageTableBase.BorrowCodeMemory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
+    /// code-memory-allowed read-write region, [`kernel_result::INVALID_MEM_RANGE`]
+    /// if its physical pages cannot be recovered, or a backend error.
+    pub fn borrow_code_memory(&mut self, address: u64, size: u64) -> Result<KPageList, ResultCode> {
+        let pages_count = size / PAGE_SIZE;
+
+        let Some((state, _, _)) = self.check_range(
+            address,
+            size,
+            &RangeExpectation {
+                state_mask: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                state_expected: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                perm_mask: KMemoryPermission::all().bits(),
+                perm_expected: KMemoryPermission::READ_AND_WRITE.bits(),
+                attr_mask: MemoryAttribute::MASK.bits(),
+                attr_expected: MemoryAttribute::NONE.bits(),
+                attr_ignore: 0,
+            },
+        ) else {
+            return Err(kernel_result::INVALID_MEM_STATE);
+        };
+
+        let pages = self.backend.get_physical_regions(address, pages_count);
+        if pages.pages_count() != pages_count {
+            return Err(kernel_result::INVALID_MEM_RANGE);
+        }
+
+        self.backend
+            .reprotect(address, pages_count, KMemoryPermission::NONE)?;
+        self.block_manager.set_block_state(
+            address,
+            pages_count,
+            KMemoryPermission::NONE,
+            state,
+            MemoryAttribute::BORROWED,
+        );
+        Ok(pages)
+    }
+
+    /// Restores a range previously borrowed by [`borrow_code_memory`] back to
+    /// read-write with `MemoryAttribute::NONE` when the `KCodeMemory` handle is
+    /// closed. Mirrors C# `KPageTableBase.UnborrowCodeMemory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel_result::INVALID_MEM_STATE`] if the range is not a
+    /// currently borrowed code-memory region, or a backend reprotect error.
+    pub fn unborrow_code_memory(&mut self, address: u64, size: u64) -> Result<(), ResultCode> {
+        let pages_count = size / PAGE_SIZE;
+
+        let Some((state, _, _)) = self.check_range(
+            address,
+            size,
+            &RangeExpectation {
+                state_mask: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                state_expected: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                perm_mask: KMemoryPermission::NONE.bits(),
+                perm_expected: KMemoryPermission::NONE.bits(),
+                attr_mask: MemoryAttribute::MASK.bits(),
+                attr_expected: MemoryAttribute::BORROWED.bits(),
+                attr_ignore: 0,
+            },
+        ) else {
+            return Err(kernel_result::INVALID_MEM_STATE);
+        };
+
+        self.backend
+            .reprotect(address, pages_count, KMemoryPermission::READ_AND_WRITE)?;
+        self.block_manager.set_block_state(
+            address,
+            pages_count,
+            KMemoryPermission::READ_AND_WRITE,
+            state,
+            MemoryAttribute::NONE,
+        );
+        Ok(())
+    }
+
+    /// Returns `true` if `[address, address + size)` lies completely inside the
+    /// process user address space. Mirrors C# `KPageTableBase.InsideAddrSpace`.
+    #[must_use]
+    pub const fn inside_addr_space(&self, address: u64, size: u64) -> bool {
+        match address.checked_add(size) {
+            Some(end) if end > address => {
+                address >= self.layout.addr_space_start && end <= self.layout.addr_space_end
+            }
+            _ => false,
+        }
+    }
+
     /// `svcUnmapMemory`: the inverse of [`map_memory`](Self::map_memory). Unmaps
     /// the `Stack` alias at `dst` and restores read-write access to the borrowed
     /// `src`. The physical pages of `src` and `dst` must match (they are aliases).
@@ -529,12 +626,47 @@ impl KPageTable {
     /// Finds an unmapped virtual address suitable for mapping `size` bytes of
     /// module code (`MOD_CODE_STATIC`) with `guard_size` unmapped guard pages on
     /// both sides (mirrors `RoInterface.MapCodeMemoryInProcess`).
+    ///
+    /// Prefers regions outside the reserved heap, alias, stack, and TLS/IO
+    /// windows so dynamically loaded NROs and JIT code regions cannot collide
+    /// with worker thread TLS allocation or guest stack mappings, falling back
+    /// to skipping only heap/alias on compact 32-bit / 36-bit deprecated
+    /// address spaces where code shares `[0x20_0000, 0x4000_0000)` with stack
+    /// and TLS/IO.
     #[must_use]
     pub fn find_free_code_region(&self, size: u64, guard_size: u64) -> Option<u64> {
+        self.find_free_code_region_inner(size, guard_size, true)
+            .or_else(|| self.find_free_code_region_inner(size, guard_size, false))
+    }
+
+    fn find_free_code_region_inner(
+        &self,
+        size: u64,
+        guard_size: u64,
+        skip_stack_and_tls: bool,
+    ) -> Option<u64> {
         if size == 0 || (size & (PAGE_SIZE - 1)) != 0 {
             return None;
         }
         const ALIGN: u64 = 0x1_0000; // 64 KiB alignment keeps Windows placeholder maps clean.
+        let mut reserved = [
+            (self.layout.heap_region_start, self.layout.heap_region_end),
+            (self.layout.alias_region_start, self.layout.alias_region_end),
+            if skip_stack_and_tls {
+                (self.layout.stack_region_start, self.layout.stack_region_end)
+            } else {
+                (0, 0)
+            },
+            if skip_stack_and_tls {
+                (
+                    self.layout.tls_io_region_start,
+                    self.layout.tls_io_region_end,
+                )
+            } else {
+                (0, 0)
+            },
+        ];
+        reserved.sort_unstable_by_key(|&(start, _)| start);
         let mut cursor = self
             .layout
             .code_region_start
@@ -542,13 +674,11 @@ impl KPageTable {
             .max(0x800_0000);
         let limit = self.layout.addr_space_end;
         while cursor < limit {
-            // Skip reserved heap and alias regions.
-            if cursor >= self.layout.heap_region_start && cursor < self.layout.heap_region_end {
-                cursor = self.layout.heap_region_end;
-                continue;
-            }
-            if cursor >= self.layout.alias_region_start && cursor < self.layout.alias_region_end {
-                cursor = self.layout.alias_region_end;
+            if let Some(&(_, region_end)) = reserved
+                .iter()
+                .find(|&&(start, end)| start < end && cursor >= start && cursor < end)
+            {
+                cursor = region_end;
                 continue;
             }
             let Some(block) = self.block_manager.find_block(cursor) else {
@@ -556,17 +686,12 @@ impl KPageTable {
             };
             let block_end = block.end_address().min(limit);
             if block.state == MemoryState::UNMAPPED {
-                // Clamp the candidate gap so it does not cross into heap or alias regions.
+                // Clamp the candidate gap so it does not cross into any reserved region.
                 let mut avail_end = block_end;
-                if cursor < self.layout.heap_region_start
-                    && avail_end > self.layout.heap_region_start
-                {
-                    avail_end = self.layout.heap_region_start;
-                }
-                if cursor < self.layout.alias_region_start
-                    && avail_end > self.layout.alias_region_start
-                {
-                    avail_end = self.layout.alias_region_start;
+                for &(start, end) in &reserved {
+                    if start < end && cursor < start && avail_end > start {
+                        avail_end = start;
+                    }
                 }
                 let candidate = cursor.saturating_add(guard_size).next_multiple_of(ALIGN);
                 if let Some(end) = candidate
@@ -578,6 +703,51 @@ impl KPageTable {
                         && self.can_contain(candidate, size, MemoryState::MOD_CODE_STATIC)
                     {
                         return Some(candidate);
+                    }
+                }
+            }
+            cursor = block_end.max(cursor.saturating_add(PAGE_SIZE));
+        }
+        None
+    }
+
+    /// Finds an unmapped virtual address range of `pages` pages suitable for
+    /// [`MemoryState::THREAD_LOCAL`] inside the process's TLS/IO region,
+    /// starting at `start_hint` and wrapping around `[tls_io_region_start,
+    /// start_hint)` if needed.
+    ///
+    /// Mirrors C# `KPageTableBase.FindFreeArea` for `MemoryState.ThreadLocal`:
+    /// skipping any occupied pages guarantees worker-thread TLS allocation can
+    /// never fail just because an earlier mapping sits at the linear bump cursor.
+    #[must_use]
+    pub fn find_free_tls_region(&self, start_hint: u64, pages: u64, limit: u64) -> Option<u64> {
+        let size = pages.checked_mul(PAGE_SIZE)?;
+        if size == 0 {
+            return None;
+        }
+        let region_start = self.layout.tls_io_region_start;
+        let region_end = self.layout.tls_io_region_end.min(limit);
+        if region_start >= region_end {
+            return None;
+        }
+        let hint = start_hint.clamp(region_start, region_end);
+        self.find_free_tls_in_range(hint, region_end, size)
+            .or_else(|| self.find_free_tls_in_range(region_start, hint, size))
+    }
+
+    fn find_free_tls_in_range(&self, start: u64, end: u64, size: u64) -> Option<u64> {
+        let mut cursor = start.next_multiple_of(PAGE_SIZE);
+        while cursor < end {
+            let Some(block) = self.block_manager.find_block(cursor) else {
+                break;
+            };
+            let block_end = block.end_address().min(end);
+            if block.state == MemoryState::UNMAPPED {
+                if let Some(cand_end) = cursor.checked_add(size) {
+                    if cand_end <= block_end
+                        && self.can_contain(cursor, size, MemoryState::THREAD_LOCAL)
+                    {
+                        return Some(cursor);
                     }
                 }
             }
@@ -1100,6 +1270,7 @@ impl KPageTable {
 mod tests {
     use super::{
         KMemoryPermission, KPageList, KPageTable, MemoryAttribute, MemoryState, NullBackend,
+        PAGE_SIZE,
     };
     use crate::memory::address_space::{
         AddressSpaceConfig, AddressSpaceType, create_user_address_space,
@@ -1457,5 +1628,70 @@ mod tests {
         let freed = table.unmap_pages(heap_base, 3, MemoryState::HEAP).unwrap();
         assert_eq!(freed.pages_count(), 3);
         assert_eq!(freed.nodes()[0].address, 0x4000_0000);
+    }
+
+    #[test]
+    fn find_free_code_region_skips_tls_and_stack_regions_in_64bit() {
+        let mut table = tracked_table();
+        let layout = *table.layout();
+        // Fill the entire initial code region so dynamic NRO placement must
+        // search beyond `code_region_end`.
+        let code_pages = (layout.code_region_end - layout.code_region_start) / PAGE_SIZE;
+        let mut pages = KPageList::new();
+        pages.add_range(layout.code_region_start, code_pages);
+        table
+            .map_pages(
+                layout.code_region_start,
+                &pages,
+                MemoryState::CODE_STATIC,
+                KMemoryPermission::READ_AND_EXECUTE,
+            )
+            .unwrap();
+
+        let va = table
+            .find_free_code_region(0x40_0000, 0x4000)
+            .expect("free code region outside reserved sub-regions");
+        assert!(
+            va >= layout.tls_io_region_end || va + 0x40_0000 <= layout.tls_io_region_start,
+            "NRO code VA {va:#x} must not collide with TLS/IO [{:#x}, {:#x})",
+            layout.tls_io_region_start,
+            layout.tls_io_region_end
+        );
+        assert!(
+            va >= layout.stack_region_end || va + 0x40_0000 <= layout.stack_region_start,
+            "NRO code VA {va:#x} must not collide with stack [{:#x}, {:#x})",
+            layout.stack_region_start,
+            layout.stack_region_end
+        );
+    }
+
+    #[test]
+    fn find_free_tls_region_skips_occupied_pages_and_wraps() {
+        let mut table = tracked_table();
+        let tls_start = table.layout().tls_io_region_start;
+        let tls_end = table.layout().tls_io_region_end;
+
+        // Occupy the page at `tls_start + 0x1000..tls_start + 0x4000` (e.g. a
+        // shared/code mapping inside the TLS/IO window).
+        table
+            .map_pages(
+                tls_start + 0x1000,
+                &three_pages(0x5000_0000),
+                MemoryState::THREAD_LOCAL,
+                KMemoryPermission::READ_AND_WRITE,
+            )
+            .unwrap();
+
+        // Hinting at the occupied page skips past all three occupied pages.
+        let found = table
+            .find_free_tls_region(tls_start + 0x1000, 1, tls_end)
+            .expect("free TLS page after occupied range");
+        assert_eq!(found, tls_start + 0x4000);
+
+        // Hinting past the end wraps back around to the free first page.
+        let wrapped = table
+            .find_free_tls_region(tls_start + 0x4000, 1, tls_start + 0x4000)
+            .expect("wrapped free TLS page");
+        assert_eq!(wrapped, tls_start);
     }
 }

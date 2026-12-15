@@ -14,6 +14,7 @@
 //! backed by a shared [`AppletStateMachine`].
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::services::UNKNOWN_COMMAND;
@@ -35,6 +36,164 @@ pub fn make_launch_params(user: u128) -> Vec<u8> {
     out[8..24].copy_from_slice(&user.to_le_bytes());
     out
 }
+
+/// How `IApplicationFunctions::ExecuteProgram` selects the next program to launch
+/// (mirrors C# `Ryujinx.Horizon.Sdk.Am.Types.ProgramSpecifyKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ProgramSpecifyKind {
+    /// Switch to the multi-program title's sub-program at `value` (`id_offset`).
+    ExecuteProgram = 0,
+    /// Launch a sub-application program (rare; treated as execute).
+    SubApplicationProgram = 1,
+    /// Restart the currently running program index.
+    RestartProgram = 2,
+}
+
+impl ProgramSpecifyKind {
+    /// Convert a raw CMIF `u32` into a [`ProgramSpecifyKind`].
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::ExecuteProgram),
+            1 => Some(Self::SubApplicationProgram),
+            2 => Some(Self::RestartProgram),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent user-channel storage stack and program-relaunch state shared
+/// across sub-program launches within a multi-program title (e.g. *Super Mario
+/// 3D All-Stars*). Mirrors C# `Ryujinx.Horizon.Sdk.Am.UserChannelPersistence`.
+#[derive(Debug)]
+pub struct UserChannelPersistence {
+    user_channel_storages: Vec<Vec<u8>>,
+    previous_index: i32,
+    index: i32,
+    kind: ProgramSpecifyKind,
+    should_restart: bool,
+    restart_trigger: Option<Arc<AtomicBool>>,
+}
+
+impl Default for UserChannelPersistence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UserChannelPersistence {
+    /// Create a fresh persistence state at program index `0` (`previous_index = -1`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            user_channel_storages: Vec::new(),
+            previous_index: -1,
+            index: 0,
+            kind: ProgramSpecifyKind::ExecuteProgram,
+            should_restart: false,
+            restart_trigger: None,
+        }
+    }
+
+    /// Attach the running session's cooperative stop flag so calling
+    /// [`execute_program`](Self::execute_program) terminates the current guest
+    /// immediately so the host can relaunch the requested sub-program.
+    pub fn set_restart_trigger(&mut self, trigger: Option<Arc<AtomicBool>>) {
+        self.restart_trigger = trigger;
+    }
+
+    /// Clear all queued user-channel storage payloads (`ClearUserChannel`, cmd 121).
+    pub fn clear(&mut self) {
+        self.user_channel_storages.clear();
+    }
+
+    /// Push a storage payload onto the LIFO user-channel stack
+    /// (`UnpopToUserChannel`, cmd 122).
+    pub fn push(&mut self, data: Vec<u8>) {
+        self.user_channel_storages.push(data);
+    }
+
+    /// Pop the top storage payload from the LIFO user-channel stack
+    /// (`PopLaunchParameter(UserChannel)`, cmd 1).
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        self.user_channel_storages.pop()
+    }
+
+    /// Whether the user-channel stack is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.user_channel_storages.is_empty()
+    }
+
+    /// The program index that launched the current program (`-1` on initial boot;
+    /// returned by `GetPreviousProgramIndex`, cmd 123).
+    #[must_use]
+    pub const fn previous_index(&self) -> i32 {
+        self.previous_index
+    }
+
+    /// The active/requested program index (`0` on initial boot).
+    #[must_use]
+    pub const fn index(&self) -> i32 {
+        self.index
+    }
+
+    /// The most recent [`ProgramSpecifyKind`] passed to [`execute_program`](Self::execute_program).
+    #[must_use]
+    pub const fn kind(&self) -> ProgramSpecifyKind {
+        self.kind
+    }
+
+    /// Whether the guest requested a program relaunch.
+    #[must_use]
+    pub const fn should_restart(&self) -> bool {
+        self.should_restart
+    }
+
+    /// Atomically consume and clear `should_restart`, returning the requested
+    /// program index if a relaunch was pending.
+    pub const fn take_pending_restart(&mut self) -> Option<usize> {
+        if self.should_restart {
+            self.should_restart = false;
+            #[allow(clippy::cast_sign_loss)]
+            Some(if self.index < 0 {
+                0
+            } else {
+                self.index as usize
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Record a guest `ExecuteProgram(kind, value)` (cmd 120) or
+    /// `CreateApplicationAndRequestToStart(0)` (cmd 12) request and signal the
+    /// active session's stop flag so the host relaunches immediately.
+    pub fn execute_program(&mut self, kind: ProgramSpecifyKind, value: u64) {
+        self.kind = kind;
+        self.previous_index = self.index;
+        self.should_restart = true;
+
+        match kind {
+            ProgramSpecifyKind::ExecuteProgram | ProgramSpecifyKind::SubApplicationProgram => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                {
+                    self.index = value as i32;
+                }
+            }
+            ProgramSpecifyKind::RestartProgram => {}
+        }
+
+        if let Some(ref trigger) = self.restart_trigger {
+            trigger.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Shared handle to [`UserChannelPersistence`] threaded across `ApplicationFunctions`
+/// and the host emulator relaunch loop.
+pub type SharedUserChannelPersistence = Arc<Mutex<UserChannelPersistence>>;
 
 /// Applet lifecycle messages delivered via `ReceiveMessage` (Horizon values).
 pub mod message {
@@ -546,6 +705,9 @@ pub struct ApplicationFunctions {
     save_data: crate::services::save_data::SharedSaveData,
     /// The running application's program id (the save attribute's owner).
     program_id: crate::services::fs_proxy::ProgramIdSlot,
+    /// Persistent user-channel stack + sub-program relaunch state shared across
+    /// `ExecuteProgram` restarts (C# `AmService.UserChannelPersistence`).
+    user_channel: SharedUserChannelPersistence,
 }
 
 impl ApplicationFunctions {
@@ -568,6 +730,7 @@ impl ApplicationFunctions {
             display_version,
             save_data,
             program_id,
+            user_channel: Arc::new(Mutex::new(UserChannelPersistence::new())),
             running: false,
             gpu_error_detected_event: ServiceEvent::new(),
             game_play_recording_state: false,
@@ -582,6 +745,15 @@ impl ApplicationFunctions {
             cache_storage_index_max: 0,
             cache_storage_data_and_journal_size_max: 0,
         }
+    }
+
+    /// Share the emulator's persistent [`UserChannelPersistence`] state so
+    /// `ExecuteProgram` / `UnpopToUserChannel` / `PopLaunchParameter(UserChannel)` /
+    /// `GetPreviousProgramIndex` survive sub-program relaunches.
+    #[must_use]
+    pub fn with_user_channel(mut self, user_channel: SharedUserChannelPersistence) -> Self {
+        self.user_channel = user_channel;
+        self
     }
 
     /// Sets the loaded title's NACP `CacheStorageIndexMax` and
@@ -622,22 +794,64 @@ impl ApplicationFunctions {
     /// C# results: save-data sizing (25-28), home-button blocking (30-33), the
     /// copyright framebuffer (100-102), play statistics (110-111), the user channel
     /// and program execution (12, 120-123), and JIT preparation (1001).
-    ///
-    /// Three of these call host subsystems the port does not have yet: program
-    /// relaunch (`ExecuteProgram` / `CreateApplicationAndRequestToStart`) and the
-    /// `LibHac` cache storage (`CreateCacheStorage`). They honour the IPC contract
-    /// (Success or a faithful default) so a caller never hits `UnknownCommand`, which
-    /// the SDK turns into a `svcBreak`; the real relaunch / FS work lands when those
-    /// subsystems do.
-    fn extended(&mut self, ctx: &ServiceContext) -> ServiceReply {
+    fn extended(&mut self, ctx: &ServiceContext, in_objects: &[&dyn IpcService]) -> ServiceReply {
         match ctx.command_id {
-            // Plain Success no-ops (identical bodies, merged): CreateApplicationAnd
-            // RequestToStart(12, host relaunch not performed), Begin/End home-button
-            // blocking (30-33), SetApplicationCopyrightImage(101)/Visibility(102) (C#
-            // sets an internal field + Success), ExecuteProgram(120, host relaunch),
-            // Clear(121)/UnpopTo(122)UserChannel (persists across a relaunch we skip),
-            // PrepareForJit(1001, C# loads the JIT sysmodule -- reported prepared).
-            12 | 30..=33 | 101 | 102 | 120..=122 | 1001 => ServiceReply::ok(vec![]),
+            // CreateApplicationAndRequestToStart(12): u64 title_id @ 0.
+            // Mirrors C# `ApplicationFunctions.CreateApplicationAndRequestToStart`:
+            // title_id == 0 requests a restart of the current program.
+            12 => {
+                let title_id = read_u64(ctx.input, 0);
+                if title_id == 0 {
+                    self.user_channel
+                        .lock()
+                        .expect("user channel lock")
+                        .execute_program(ProgramSpecifyKind::RestartProgram, 0);
+                }
+                ServiceReply::ok(vec![])
+            }
+            // Plain Success no-ops: Begin/End home-button blocking (30-33),
+            // SetApplicationCopyrightImage(101)/Visibility(102),
+            // PrepareForJit(1001).
+            30..=33 | 101 | 102 | 1001 => ServiceReply::ok(vec![]),
+            // ExecuteProgram(120): ProgramSpecifyKind(u32)@0, pad(4), value(u64)@8.
+            // Mirrors C# `ApplicationFunctions.ExecuteProgram`.
+            120 => {
+                let kind_raw = ctx
+                    .input
+                    .get(0..4)
+                    .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
+                let value = read_u64(ctx.input, 8);
+                let Some(kind) = ProgramSpecifyKind::from_raw(kind_raw) else {
+                    return ServiceReply::err(rc::INVALID_PARAMETERS);
+                };
+                self.user_channel
+                    .lock()
+                    .expect("user channel lock")
+                    .execute_program(kind, value);
+                ServiceReply::ok(vec![])
+            }
+            // ClearUserChannel(121): clears the persistent user-channel stack.
+            121 => {
+                self.user_channel.lock().expect("user channel lock").clear();
+                ServiceReply::ok(vec![])
+            }
+            // UnpopToUserChannel(122): pushes an input `IStorage` payload onto the
+            // persistent user-channel stack so the relaunched program can read it
+            // via `PopLaunchParameter(UserChannel)`.
+            122 => {
+                if let Some(data) = in_objects
+                    .first()
+                    .and_then(|obj| obj.as_any())
+                    .and_then(|any| any.downcast_ref::<IStorage>())
+                    .map(IStorage::data)
+                {
+                    self.user_channel
+                        .lock()
+                        .expect("user channel lock")
+                        .push(data);
+                }
+                ServiceReply::ok(vec![])
+            }
             // ExtendSaveData(25): type(u64)@0, Uid(16)@8, saveSize(i64)@24,
             // journalSize(i64)@32; stores both and writes (u32)ResultCode.Success.
             25 => {
@@ -703,16 +917,24 @@ impl ApplicationFunctions {
             // QueryApplicationPlayStatistics(110)/ByUid(111) -> i32 entryCount (+ a filled
             // output buffer). No play-log is modelled, so 0 entries.
             110 | 111 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
-            // GetPreviousProgramIndex(123) -> i32: -1 (no previous program on a normal
-            // launch; C# `UserChannelPersistence.PreviousIndex` default).
-            123 => ServiceReply::ok((-1i32).to_le_bytes().to_vec()),
+            // GetPreviousProgramIndex(123) -> i32 (C# `UserChannelPersistence.PreviousIndex`).
+            123 => {
+                let prev = self
+                    .user_channel
+                    .lock()
+                    .expect("user channel lock")
+                    .previous_index();
+                ServiceReply::ok(prev.to_le_bytes().to_vec())
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
-}
 
-impl IpcService for ApplicationFunctions {
-    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+    fn dispatch_inner(
+        &mut self,
+        ctx: &ServiceContext,
+        in_objects: &[&dyn IpcService],
+    ) -> ServiceReply {
         match ctx.command_id {
             // PopLaunchParameter(LaunchParameterKind kind) -> object<IStorage>.
             // C# dispatches on the kind: UserChannel (1) pops the user-channel
@@ -726,8 +948,16 @@ impl IpcService for ApplicationFunctions {
                     .get(0..4)
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
                 match kind {
-                    // UserChannel: nothing pushed a channel payload here.
-                    1 => ServiceReply::err(rc::NOT_AVAILABLE),
+                    // UserChannel: pop top storage from persistent user-channel stack.
+                    1 => {
+                        let popped = self.user_channel.lock().expect("user channel lock").pop();
+                        if let Some(data) = popped {
+                            self.pending.push(Box::new(IStorage::new(data, true)));
+                            ServiceReply::ok(vec![])
+                        } else {
+                            ServiceReply::err(rc::NOT_AVAILABLE)
+                        }
+                    }
                     // PreselectedUser: the account that launched the application.
                     2 => {
                         if let Some(data) = self.launch_parameter.clone() {
@@ -841,9 +1071,25 @@ impl IpcService for ApplicationFunctions {
             // The infra-adjacent command block (save-data sizing, cache storage max,
             // home-button blocking, copyright framebuffer, play statistics, user channel,
             // program execution, JIT) -- delegated to keep this dispatch small.
-            12 | 25..=33 | 100..=102 | 110 | 111 | 120..=123 | 1001 => self.extended(ctx),
+            12 | 25..=33 | 100..=102 | 110 | 111 | 120..=123 | 1001 => {
+                self.extended(ctx, in_objects)
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
+    }
+}
+
+impl IpcService for ApplicationFunctions {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        self.dispatch_inner(ctx, &[])
+    }
+
+    fn dispatch_with_in_objects(
+        &mut self,
+        ctx: &ServiceContext,
+        in_objects: &[&dyn IpcService],
+    ) -> ServiceReply {
+        self.dispatch_inner(ctx, in_objects)
     }
 
     fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
@@ -1340,8 +1586,17 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 1);
         assert_eq!(i64::from_le_bytes(out[8..16].try_into().unwrap()), 0);
 
-        // Success no-ops (host relaunch / copyright overlay / user channel / JIT).
-        for id in [12u32, 30, 31, 32, 33, 101, 102, 120, 121, 122, 1001] {
+        // Play statistics (110/111) -> 0 entries; GetPreviousProgramIndex(123) -> -1
+        // before any ExecuteProgram call.
+        assert_eq!(call(&mut af, 110, &[0u8; 16]).output, 0u32.to_le_bytes());
+        assert_eq!(call(&mut af, 111, &[0u8; 24]).output, 0u32.to_le_bytes());
+        assert_eq!(
+            i32::from_le_bytes(call(&mut af, 123, &[]).output[0..4].try_into().unwrap()),
+            -1
+        );
+
+        // Success no-ops (copyright overlay / home-button blocking / JIT).
+        for id in [30u32, 31, 32, 33, 101, 102, 121, 122, 1001] {
             let reply = call(&mut af, id, &[0u8; 16]);
             assert_eq!(reply.result, 0, "cmd {id}");
             assert!(reply.output.is_empty(), "cmd {id} has no output");
@@ -1359,14 +1614,6 @@ mod tests {
         assert_eq!(
             call(&mut af, 100, &bad).result,
             super::rc::INVALID_PARAMETERS
-        );
-
-        // Play statistics (110/111) -> 0 entries; GetPreviousProgramIndex(123) -> -1.
-        assert_eq!(call(&mut af, 110, &[0u8; 16]).output, 0u32.to_le_bytes());
-        assert_eq!(call(&mut af, 111, &[0u8; 24]).output, 0u32.to_le_bytes());
-        assert_eq!(
-            i32::from_le_bytes(call(&mut af, 123, &[]).output[0..4].try_into().unwrap()),
-            -1
         );
 
         // GetCacheStorageMax(29): returns (s32 index_max @ 0, pad4, s64 max_size @ 8).
@@ -1387,5 +1634,98 @@ mod tests {
             i64::from_le_bytes(reply.output[8..16].try_into().unwrap()),
             0x0400_0000
         );
+    }
+
+    #[test]
+    fn execute_program_and_user_channel_round_trip() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let uc = Arc::new(Mutex::new(super::UserChannelPersistence::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        uc.lock()
+            .unwrap()
+            .set_restart_trigger(Some(Arc::clone(&stop)));
+
+        let mut af = app_functions(None, 0, String::new()).with_user_channel(Arc::clone(&uc));
+
+        // Initial GetPreviousProgramIndex -> -1, PopLaunchParameter(UserChannel) -> NotAvailable.
+        assert_eq!(
+            i32::from_le_bytes(call(&mut af, 123, &[]).output[0..4].try_into().unwrap()),
+            -1
+        );
+        assert_eq!(
+            call(
+                &mut af,
+                af_command::POP_LAUNCH_PARAMETER,
+                &1u32.to_le_bytes()
+            )
+            .result,
+            super::rc::NOT_AVAILABLE
+        );
+
+        // UnpopToUserChannel(122) pushes IStorage payload onto the persistent LIFO stack.
+        let storage1 = super::IStorage::new(vec![1, 2, 3, 4], false);
+        let storage2 = super::IStorage::new(vec![9, 8, 7], false);
+        let req = HipcMessage::default();
+        let ctx122 = ServiceContext {
+            command_id: 122,
+            input: &[],
+            request: &req,
+        };
+        assert_eq!(af.dispatch_with_in_objects(&ctx122, &[&storage1]).result, 0);
+        assert_eq!(af.dispatch_with_in_objects(&ctx122, &[&storage2]).result, 0);
+
+        // ExecuteProgram(120): kind=ExecuteProgram(0), value=1 (sub-program 1).
+        let mut exec_in = [0u8; 16];
+        exec_in[0..4].copy_from_slice(&0u32.to_le_bytes());
+        exec_in[8..16].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(call(&mut af, 120, &exec_in).result, 0);
+        assert!(stop.load(Ordering::Acquire));
+
+        // Host consumes the pending restart -> program_index = 1.
+        assert_eq!(uc.lock().unwrap().take_pending_restart(), Some(1));
+        assert_eq!(uc.lock().unwrap().take_pending_restart(), None);
+
+        // Relaunched sub-program sees previous_index == 0 and pops LIFO payloads.
+        let mut af2 = app_functions(None, 0, String::new()).with_user_channel(Arc::clone(&uc));
+        assert_eq!(
+            i32::from_le_bytes(call(&mut af2, 123, &[]).output[0..4].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut af2,
+                af_command::POP_LAUNCH_PARAMETER,
+                &1u32.to_le_bytes()
+            )
+            .result,
+            0
+        );
+        let popped = af2.take_pending_objects().pop().expect("IStorage");
+        assert_eq!(
+            popped
+                .as_any()
+                .and_then(|a| a.downcast_ref::<super::IStorage>())
+                .unwrap()
+                .data(),
+            vec![9, 8, 7]
+        );
+
+        // ClearUserChannel(121) empties the remaining item.
+        assert_eq!(call(&mut af2, 121, &[]).result, 0);
+        assert_eq!(
+            call(
+                &mut af2,
+                af_command::POP_LAUNCH_PARAMETER,
+                &1u32.to_le_bytes()
+            )
+            .result,
+            super::rc::NOT_AVAILABLE
+        );
+
+        // CreateApplicationAndRequestToStart(12, title_id=0) triggers RestartProgram at index 1.
+        assert_eq!(call(&mut af2, 12, &0u64.to_le_bytes()).result, 0);
+        assert_eq!(uc.lock().unwrap().take_pending_restart(), Some(1));
+        assert_eq!(uc.lock().unwrap().previous_index(), 1);
     }
 }

@@ -172,6 +172,9 @@ pub struct BootConfig {
     /// Optional host gamepad driver (`GilrsGamepadDriver`, SDL3, or mock)
     /// attached to [`HidState`].
     pub gamepad_driver: Option<Arc<dyn ryujinx_input::GamepadDriver>>,
+    /// Optional persistent user-channel stack + program-relaunch state shared
+    /// across sub-program launches (`ExecuteProgram` / `UnpopToUserChannel`).
+    pub user_channel: Option<crate::services::am::SharedUserChannelPersistence>,
 }
 
 /// A placeholder guest-memory accessor for the audio services.
@@ -215,6 +218,7 @@ impl Default for BootConfig {
             gpu_backend: None,
             gpu_syncpoints: None,
             gamepad_driver: None,
+            user_channel: None,
         }
     }
 }
@@ -338,7 +342,7 @@ impl ServiceHost {
         let save_data: SharedSaveData = Arc::new(SaveDataStore::new(config.data_root.clone()));
         let program_id: ProgramIdSlot = Arc::new(parking_lot::Mutex::new(0));
         let default_user = config.users.first().copied().unwrap_or(0);
-        let applet_proxy_state = AppletProxyState::new(applet.clone(), applet_context)
+        let mut applet_proxy_state = AppletProxyState::new(applet.clone(), applet_context)
             .with_displays(Arc::clone(&displays))
             .with_desired_language(crate::services::am_proxy::resolve_desired_language(
                 config.app_control.supported_language_flag,
@@ -349,6 +353,9 @@ impl ServiceHost {
                 config.app_control.cache_storage_data_and_journal_size_max,
             )
             .with_save_data(Arc::clone(&save_data), Arc::clone(&program_id));
+        if let Some(ref uc) = config.user_channel {
+            applet_proxy_state = applet_proxy_state.with_user_channel(Arc::clone(uc));
+        }
 
         register(
             &mut server,
@@ -753,6 +760,10 @@ impl ServiceHost {
         control: &ApplicationSaveSizes,
     ) -> Result<(), u32> {
         *self.program_id.lock() = title_id;
+        // Multi-program titles (e.g. Super Mario 3D All-Stars) run sub-programs
+        // with program_id = application_id | program_index, while all save data
+        // is keyed by the base application id (low nibble cleared).
+        let application_id = title_id & !0xF;
         // The account uid's wire bytes are its u128 little-endian encoding; the
         // save attribute stores them as two consecutive u64s.
         let bytes = self.default_user.to_le_bytes();
@@ -763,7 +774,7 @@ impl ServiceHost {
         // C# order: cache storage first, then account + device saves.
         if control.cache_storage_size > 0 {
             self.save_data.ensure_application_cache_storage(
-                title_id,
+                application_id,
                 control.save_data_owner_id,
                 control.cache_storage_size,
                 control.cache_storage_journal_size,
@@ -771,7 +782,7 @@ impl ServiceHost {
         }
         if control.user_account_save_data_size > 0 {
             self.save_data.ensure_application_save_data(
-                title_id,
+                application_id,
                 uid,
                 control.user_account_save_data_size,
                 control.user_account_save_data_journal_size,
@@ -779,7 +790,7 @@ impl ServiceHost {
         }
         if control.device_save_data_size > 0 {
             self.save_data.ensure_application_device_save_data(
-                title_id,
+                application_id,
                 control.save_data_owner_id,
                 control.device_save_data_size,
                 control.device_save_data_journal_size,

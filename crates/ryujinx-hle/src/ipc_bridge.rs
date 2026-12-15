@@ -205,6 +205,51 @@ impl<M: MemoryManager> RequestMemory for BridgeMemory<'_, M> {
             .borrow()
             .transfer_memory_region(self.pid, handle)
     }
+
+    fn map_jit_code_memory(
+        &self,
+        handle: i32,
+        size: u64,
+        executable: bool,
+    ) -> Result<(u64, u64), u32> {
+        let (user_va, sys_va) = self
+            .kernel
+            .borrow_mut()
+            .map_jit_code_memory(self.pid, handle, size, executable)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))?;
+        if executable {
+            let end = user_va.saturating_add(size);
+            if let Some(ranges) = self.dynamic_code_ranges {
+                if let Ok(mut guard) = ranges.write() {
+                    guard.push((user_va, end));
+                }
+            }
+            if let Some(invalidate) = self.invalidate_jit {
+                invalidate(user_va, end);
+            }
+        }
+        Ok((user_va, sys_va))
+    }
+
+    fn map_jit_transfer_memory(&self, handle: i32, size: u64) -> Result<u64, u32> {
+        self.kernel
+            .borrow_mut()
+            .map_jit_transfer_memory(self.pid, handle, size)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))
+    }
+
+    fn alloc_jit_sandbox(&self, size: u64) -> Result<u64, u32> {
+        self.kernel
+            .borrow_mut()
+            .alloc_jit_sandbox(self.pid, size)
+            .map_err(|e| u32::from_ne_bytes(e.error_code().to_ne_bytes()))
+    }
+
+    fn invalidate_jit_range(&self, start: u64, end: u64) {
+        if let Some(invalidate) = self.invalidate_jit {
+            invalidate(start, end);
+        }
+    }
 }
 
 /// `svcSendSyncRequest`.

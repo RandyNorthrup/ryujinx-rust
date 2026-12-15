@@ -636,7 +636,8 @@ fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
         .module
         .decorate(struct_type, spirv::Decoration::Block, &[]);
 
-    if context.host_capabilities.reduced_precision {
+    let force_invariant = std::env::var("RYUJINX_TEST_INVARIANT").as_deref() == Ok("1");
+    if context.host_capabilities.reduced_precision || force_invariant {
         context
             .module
             .member_decorate(struct_type, 0, spirv::Decoration::Invariant, &[]);
@@ -777,7 +778,10 @@ fn declare_input_or_output(
                 .module
                 .decorate(spv_var, spirv::Decoration::Patch, &[]);
         }
-        if context.host_capabilities.reduced_precision && io_variable == IoVariable::Position {
+        let force_invariant = std::env::var("RYUJINX_TEST_INVARIANT").as_deref() == Ok("1");
+        if (context.host_capabilities.reduced_precision || force_invariant)
+            && io_variable == IoVariable::Position
+        {
             context
                 .module
                 .decorate(spv_var, spirv::Decoration::Invariant, &[]);

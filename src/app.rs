@@ -125,6 +125,7 @@ pub fn run() -> Result<()> {
             single_screenshot: None,
             input_script,
             report_json: args.report_json,
+            shot_seq_start: 0,
         };
 
         let opts = LaunchOptions {

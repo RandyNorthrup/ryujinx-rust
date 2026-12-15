@@ -19,8 +19,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::memory::{
-    KMemoryManager, KMemoryPermission, KMemoryRegionManager, KPageList, KTransferMemory,
-    MemoryAttribute, MemoryState, PAGE_SIZE, PageTableBackend,
+    KCodeMemory, KMemoryManager, KMemoryPermission, KMemoryRegionManager, KPageList,
+    KTransferMemory, MemoryAttribute, MemoryState, PAGE_SIZE, PageTableBackend,
 };
 use crate::process::{
     KObjectId, KProcess, KProcessCapabilities, ProcessState, SELF_PROCESS_HANDLE,
@@ -81,6 +81,10 @@ pub mod svc {
     pub const GET_CURRENT_PROCESSOR_NUMBER: u32 = 0x10;
     /// `svcCreateSession`.
     pub const CREATE_SESSION: u32 = 0x40;
+    /// `svcCreateCodeMemory`.
+    pub const CREATE_CODE_MEMORY: u32 = 0x4B;
+    /// `svcControlCodeMemory`.
+    pub const CONTROL_CODE_MEMORY: u32 = 0x4C;
     /// `svcSignalEvent`.
     pub const SIGNAL_EVENT: u32 = 0x11;
     /// `svcClearEvent`.
@@ -307,6 +311,9 @@ pub struct KernelContext {
     /// Transfer-memory objects (a process donates a range of its own memory),
     /// keyed by kernel object id and referenced by a process handle.
     transfer_memories: HashMap<u64, KTransferMemory>,
+    /// Code-memory objects (`svcCreateCodeMemory` / `svcControlCodeMemory`) used
+    /// by dynamic JITs (e.g. *Super Mario 3D All-Stars* N64/GC/Wii emulators).
+    code_memories: HashMap<u64, KCodeMemory>,
     arbiter: KAddressArbiter,
     /// Address-keyed mutexes for `svcArbitrateLock`/`svcArbitrateUnlock`.
     mutex_locks: HashMap<u64, MutexLock>,
@@ -468,6 +475,7 @@ impl KernelContext {
             service_events: HashMap::new(),
             sessions: HashMap::new(),
             transfer_memories: HashMap::new(),
+            code_memories: HashMap::new(),
             arbiter: KAddressArbiter::new(),
             mutex_locks: HashMap::new(),
             user_mutex_tags: HashMap::new(),
@@ -521,6 +529,18 @@ impl KernelContext {
                                     let _ = creator
                                         .page_table
                                         .unborrow_transfer_memory(tmem.address(), tmem.size());
+                                }
+                            }
+                        }
+                    }
+                    KObjectId::CodeMemory(id) => {
+                        if let Some(cmem) = self.code_memories.remove(&id) {
+                            if !cmem.is_mapped() && !cmem.is_owner_mapped() && cmem.size_bytes() > 0
+                            {
+                                if let Some(owner) = self.processes.get_mut(&cmem.owner_pid()) {
+                                    let _ = owner
+                                        .page_table
+                                        .unborrow_code_memory(cmem.address(), cmem.size_bytes());
                                 }
                             }
                         }
@@ -848,6 +868,22 @@ impl KernelContext {
         let mut list = KPageList::new();
         list.add_range(va, pages);
         process.page_table.map_pages(va, &list, state, permission)
+    }
+
+    /// Finds an unmapped TLS page range of `pages` pages inside `pid`'s
+    /// TLS/IO region starting from `start_hint` (wrapping around if needed).
+    #[must_use]
+    pub fn find_free_tls_page(
+        &self,
+        pid: u64,
+        start_hint: u64,
+        pages: u64,
+        limit: u64,
+    ) -> Option<u64> {
+        let process = self.processes.get(&pid)?;
+        process
+            .page_table
+            .find_free_tls_region(start_hint, pages, limit)
     }
 
     /// Sets the permission of `[va, va + size)` in `pid`'s address space,
@@ -1961,6 +1997,8 @@ impl KernelContext {
                 Ok(())
             }
             svc::CREATE_TRANSFER_MEMORY => self.svc_create_transfer_memory(guest, pid),
+            svc::CREATE_CODE_MEMORY => self.svc_create_code_memory(guest, pid),
+            svc::CONTROL_CODE_MEMORY => self.svc_control_code_memory(guest, pid),
             svc::MAP_PHYSICAL_MEMORY => {
                 let address = guest.read_register(0);
                 let size = guest.read_register(1);
@@ -2000,7 +2038,9 @@ impl KernelContext {
             // (0x1F, 0x41..) belong to later subsystems. The request/reply IPC
             // SVCs (0x21 etc.) are serviced by the HLE `ipc_bridge` (Phase 7)
             // before reaching here.
-            0x13..=0x14 | 0x1F | 0x21 | 0x41..=0x78 => Err(SvcError::NotImplemented(number)),
+            0x13..=0x14 | 0x1F | 0x21 | 0x41..=0x4A | 0x4D..=0x78 => {
+                Err(SvcError::NotImplemented(number))
+            }
             other => Err(SvcError::Unknown(other)),
         }
     }
@@ -2459,6 +2499,379 @@ impl KernelContext {
         guest.write_register(0, 0);
         guest.write_register(1, handle as u64);
         Ok(())
+    }
+
+    /// `svcCreateCodeMemory(out handle, address, size)` (`0x4B`): borrow a
+    /// `CodeMemoryAllowed` RW region for JIT code-memory aliasing. Mirrors C#
+    /// `Syscall.CreateCodeMemory`.
+    fn svc_create_code_memory(
+        &mut self,
+        guest: &mut impl GuestContext,
+        pid: u64,
+    ) -> Result<(), SvcError> {
+        use ryujinx_horizon_common::kernel_result;
+        let address = guest.read_register(1);
+        let size = guest.read_register(2);
+
+        if address % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_SIZE));
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+        if address.checked_add(size).is_none_or(|end| end <= address) {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_MEM_STATE));
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+
+        let inside = self
+            .processes
+            .get(&pid)
+            .ok_or(SvcError::NoContext)?
+            .page_table
+            .inside_addr_space(address, size);
+        if !inside {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_MEM_STATE));
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+
+        // Fill the newly borrowed code memory with 0xFF (mirrors C#
+        // `KCodeMemory.Initialize`: `Owner.CpuMemory.Fill(address, size, 0xff)`)
+        // while the range is still writable, before `borrow_code_memory` sets
+        // the source mapping permission to `None`.
+        let page_list = {
+            let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
+            let info = process.page_table.query_memory(address);
+            let is_valid_rw = info.state.contains(MemoryState::CODE_MEMORY_ALLOWED)
+                && info.permission == KMemoryPermission::READ_AND_WRITE
+                && info.attribute == MemoryAttribute::NONE;
+            if is_valid_rw {
+                let fill_chunk = [0xFFu8; 0x10000];
+                let mut offset = 0u64;
+                while offset < size {
+                    let chunk_len = ((size - offset) as usize).min(fill_chunk.len());
+                    guest.write_memory(address + offset, &fill_chunk[..chunk_len]);
+                    offset += chunk_len as u64;
+                }
+            }
+            match process.page_table.borrow_code_memory(address, size) {
+                Ok(pages) => pages,
+                Err(err) => {
+                    guest.write_register(0, result_code_x0(err));
+                    guest.write_register(1, 0);
+                    return Ok(());
+                }
+            }
+        };
+
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        let handle = match self
+            .processes
+            .get_mut(&pid)
+            .ok_or(SvcError::NoContext)?
+            .handle_table
+            .generate_handle(KObjectId::CodeMemory(id))
+        {
+            Ok(h) => h,
+            Err(_) => {
+                if let Some(process) = self.processes.get_mut(&pid) {
+                    let _ = process.page_table.unborrow_code_memory(address, size);
+                }
+                guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+                guest.write_register(1, 0);
+                return Ok(());
+            }
+        };
+        self.code_memories
+            .insert(id, KCodeMemory::new_borrowed(pid, address, page_list));
+        guest.write_register(0, 0);
+        guest.write_register(1, handle as u64);
+        Ok(())
+    }
+
+    /// `svcControlCodeMemory(handle, op, address, size, permission)` (`0x4C`):
+    /// map or unmap a `KCodeMemory` object as writable (`Map`/`Unmap`) or
+    /// executable (`MapToOwner`/`UnmapFromOwner`). Mirrors C# `Syscall.ControlCodeMemory`.
+    fn svc_control_code_memory(
+        &mut self,
+        guest: &mut impl GuestContext,
+        pid: u64,
+    ) -> Result<(), SvcError> {
+        use ryujinx_horizon_common::kernel_result;
+        let handle = guest.read_register(0) as i32;
+        let op = guest.read_register(1) as u32;
+        let address = guest.read_register(2);
+        let size = guest.read_register(3);
+        let raw_perm = guest.read_register(4) as u32;
+        let permission = KMemoryPermission::from_bits_truncate(raw_perm);
+
+        let Some(KObjectId::CodeMemory(id)) = self
+            .processes
+            .get(&pid)
+            .and_then(|p| p.handle_table.get_object(handle))
+        else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return Ok(());
+        };
+
+        let Some(mut cmem) = self.code_memories.remove(&id) else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return Ok(());
+        };
+
+        let result = (|| -> Result<(), ryujinx_horizon_common::Result> {
+            let process = self
+                .processes
+                .get_mut(&pid)
+                .ok_or(kernel_result::INVALID_HANDLE)?;
+            match op {
+                // CodeMemoryOperation::Map (0): RW writable view.
+                0 => {
+                    if !process
+                        .page_table
+                        .can_contain(address, size, MemoryState::CODE_WRITABLE)
+                    {
+                        return Err(kernel_result::INVALID_MEM_RANGE);
+                    }
+                    if raw_perm != KMemoryPermission::READ_AND_WRITE.bits() {
+                        return Err(kernel_result::INVALID_PERMISSION);
+                    }
+                    cmem.map(&mut process.page_table, address, size, permission)
+                }
+                // CodeMemoryOperation::MapToOwner (1): R or RX view in owner process.
+                1 => {
+                    let owner = self
+                        .processes
+                        .get_mut(&cmem.owner_pid())
+                        .ok_or(kernel_result::INVALID_HANDLE)?;
+                    if !owner
+                        .page_table
+                        .can_contain(address, size, MemoryState::CODE_READ_ONLY)
+                    {
+                        return Err(kernel_result::INVALID_MEM_RANGE);
+                    }
+                    if raw_perm != KMemoryPermission::READ.bits()
+                        && raw_perm != KMemoryPermission::READ_AND_EXECUTE.bits()
+                    {
+                        return Err(kernel_result::INVALID_PERMISSION);
+                    }
+                    cmem.map_to_owner(&mut owner.page_table, address, size, permission)
+                }
+                // CodeMemoryOperation::Unmap (2): unmap RW view.
+                2 => {
+                    if !process
+                        .page_table
+                        .can_contain(address, size, MemoryState::CODE_WRITABLE)
+                    {
+                        return Err(kernel_result::INVALID_MEM_RANGE);
+                    }
+                    if raw_perm != KMemoryPermission::NONE.bits() {
+                        return Err(kernel_result::INVALID_PERMISSION);
+                    }
+                    cmem.unmap(&mut process.page_table, address, size)
+                }
+                // CodeMemoryOperation::UnmapFromOwner (3): unmap R/RX view from owner.
+                3 => {
+                    let owner = self
+                        .processes
+                        .get_mut(&cmem.owner_pid())
+                        .ok_or(kernel_result::INVALID_HANDLE)?;
+                    if !owner
+                        .page_table
+                        .can_contain(address, size, MemoryState::CODE_READ_ONLY)
+                    {
+                        return Err(kernel_result::INVALID_MEM_RANGE);
+                    }
+                    if raw_perm != KMemoryPermission::NONE.bits() {
+                        return Err(kernel_result::INVALID_PERMISSION);
+                    }
+                    cmem.unmap_from_owner(&mut owner.page_table, address, size)
+                }
+                _ => Err(kernel_result::INVALID_ENUM_VALUE),
+            }
+        })();
+
+        self.code_memories.insert(id, cmem);
+        guest.write_register(0, result.err().map_or(0, result_code_x0));
+        Ok(())
+    }
+
+    /// Map a guest `KCodeMemory` handle for HLE `jit:u` (`CreateJitEnvironment`):
+    /// maps an owner view (`RX` if `executable`, else `R`) at `user_va` and a
+    /// writable alias (`RW`) over the exact same physical pages at `sys_va`,
+    /// returning `(user_va, sys_va)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Horizon kernel [`ryujinx_horizon_common::Result`] if the handle
+    /// is invalid, the size does not match, or address space is exhausted.
+    pub fn map_jit_code_memory(
+        &mut self,
+        pid: u64,
+        handle: i32,
+        size: u64,
+        executable: bool,
+    ) -> Result<(u64, u64), ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        const GUARD: u64 = 0x4000;
+
+        let Some(KObjectId::CodeMemory(id)) = self
+            .processes
+            .get(&pid)
+            .and_then(|p| p.handle_table.get_object(handle))
+        else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+        let Some(mut cmem) = self.code_memories.remove(&id) else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+
+        let result = (|| -> Result<(u64, u64), ryujinx_horizon_common::Result> {
+            let owner = self
+                .processes
+                .get_mut(&cmem.owner_pid())
+                .ok_or(kernel_result::INVALID_HANDLE)?;
+            let user_va = owner
+                .page_table
+                .find_free_code_region(size, GUARD)
+                .ok_or(kernel_result::OUT_OF_MEMORY)?;
+            let user_perm = if executable {
+                KMemoryPermission::READ_AND_EXECUTE
+            } else {
+                KMemoryPermission::READ
+            };
+            cmem.map_to_owner(&mut owner.page_table, user_va, size, user_perm)?;
+
+            let process = self
+                .processes
+                .get_mut(&pid)
+                .ok_or(kernel_result::INVALID_HANDLE)?;
+            let Some(sys_va) = process.page_table.find_free_code_region(size, GUARD) else {
+                if let Some(owner) = self.processes.get_mut(&cmem.owner_pid()) {
+                    let _ = cmem.unmap_from_owner(&mut owner.page_table, user_va, size);
+                }
+                return Err(kernel_result::OUT_OF_MEMORY);
+            };
+            if let Err(err) = cmem.map(
+                &mut process.page_table,
+                sys_va,
+                size,
+                KMemoryPermission::READ_AND_WRITE,
+            ) {
+                if let Some(owner) = self.processes.get_mut(&cmem.owner_pid()) {
+                    let _ = cmem.unmap_from_owner(&mut owner.page_table, user_va, size);
+                }
+                return Err(err);
+            }
+            Ok((user_va, sys_va))
+        })();
+
+        self.code_memories.insert(id, cmem);
+        result
+    }
+
+    /// Map a guest `KTransferMemory` handle as `RW` at a free virtual address for
+    /// HLE `jit:u` (`IJitEnvironment::LoadPlugin`), returning the mapped `sys_va`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Horizon kernel [`ryujinx_horizon_common::Result`] if the handle
+    /// is invalid, the size exceeds the transfer memory, or mapping fails.
+    pub fn map_jit_transfer_memory(
+        &mut self,
+        pid: u64,
+        handle: i32,
+        size: u64,
+    ) -> Result<u64, ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        const GUARD: u64 = 0x4000;
+
+        let Some(KObjectId::TransferMemory(id)) = self
+            .processes
+            .get(&pid)
+            .and_then(|p| p.handle_table.get_object(handle))
+        else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+        let Some(tmem) = self.transfer_memories.get(&id) else {
+            return Err(kernel_result::INVALID_HANDLE);
+        };
+        let pages = tmem.page_list().clone();
+        let total_size = pages.pages_count().saturating_mul(PAGE_SIZE);
+        if total_size == 0 || size > total_size {
+            return Err(kernel_result::INVALID_SIZE);
+        }
+        let process = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(kernel_result::INVALID_HANDLE)?;
+        let sys_va = process
+            .page_table
+            .find_free_code_region(total_size, GUARD)
+            .ok_or(kernel_result::OUT_OF_MEMORY)?;
+        process.page_table.map_pages(
+            sys_va,
+            &pages,
+            MemoryState::TRANSFER_MEMORY,
+            KMemoryPermission::READ_AND_WRITE,
+        )?;
+        Ok(sys_va)
+    }
+
+    /// Allocate and map `size` bytes of `RW` physical pages at a free address in
+    /// `pid`'s address space to host a `jit:u` plugin NRO, stack, and scratch heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY`] or a
+    /// page-table error if allocation or mapping fails.
+    pub fn alloc_jit_sandbox(
+        &mut self,
+        pid: u64,
+        size: u64,
+    ) -> Result<u64, ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result;
+        const GUARD: u64 = 0x4000;
+
+        let pages = size.div_ceil(PAGE_SIZE).max(1);
+        let aligned_size = pages.saturating_mul(PAGE_SIZE);
+        let list = self
+            .memory_manager
+            .region_mut(0)
+            .ok_or(kernel_result::OUT_OF_MEMORY)?
+            .allocate_pages(pages)
+            .map_err(|_| kernel_result::OUT_OF_MEMORY)?;
+        let map_res = (|| -> Result<u64, ryujinx_horizon_common::Result> {
+            let process = self
+                .processes
+                .get_mut(&pid)
+                .ok_or(kernel_result::INVALID_STATE)?;
+            let va = process
+                .page_table
+                .find_free_code_region(aligned_size, GUARD)
+                .ok_or(kernel_result::OUT_OF_MEMORY)?;
+            process.page_table.map_pages(
+                va,
+                &list,
+                MemoryState::CODE_WRITABLE,
+                KMemoryPermission::READ_AND_WRITE,
+            )?;
+            Ok(va)
+        })();
+        if map_res.is_err() {
+            for node in list.nodes() {
+                self.memory_manager
+                    .decrement_pages_reference_count(node.address, node.pages_count);
+            }
+        }
+        map_res
     }
 
     /// Register an HLE service event (its shared readable half) under a fresh
@@ -3788,7 +4201,8 @@ fn pack_a32_svc_regs(number: u32, out: &[u64; 8], guest: &mut impl GuestContext)
         | svc::CREATE_THREAD
         | svc::GET_THREAD_PRIORITY
         | svc::WAIT_SYNCHRONIZATION
-        | svc::CREATE_TRANSFER_MEMORY => {
+        | svc::CREATE_TRANSFER_MEMORY
+        | svc::CREATE_CODE_MEMORY => {
             guest.write_register(0, out[0] & 0xFFFF_FFFF);
             guest.write_register(1, out[1] & 0xFFFF_FFFF);
             guest.write_register(2, 0);
@@ -5462,6 +5876,166 @@ mod tests {
             .handle_svc(svc::CREATE_TRANSFER_MEMORY, &mut guest, tid)
             .unwrap();
         assert_eq!(guest.read_register(0), 0);
+    }
+
+    #[test]
+    fn code_memory_create_map_unmap_and_close_round_trip() {
+        use std::collections::BTreeMap;
+
+        use crate::memory::{KPageList, PAGE_SIZE, PageTableBackend};
+
+        #[derive(Debug, Default)]
+        struct TrackingBackend {
+            map: BTreeMap<u64, u64>,
+        }
+        impl PageTableBackend for TrackingBackend {
+            fn map_pages(
+                &mut self,
+                va: u64,
+                page_list: &KPageList,
+                _permission: KMemoryPermission,
+            ) -> Result<(), ryujinx_horizon_common::Result> {
+                let mut cur = va;
+                for node in page_list.nodes() {
+                    for i in 0..node.pages_count {
+                        self.map.insert(cur, node.address + i * PAGE_SIZE);
+                        cur += PAGE_SIZE;
+                    }
+                }
+                Ok(())
+            }
+            fn unmap(
+                &mut self,
+                va: u64,
+                pages_count: u64,
+            ) -> Result<(), ryujinx_horizon_common::Result> {
+                for i in 0..pages_count {
+                    self.map.remove(&(va + i * PAGE_SIZE));
+                }
+                Ok(())
+            }
+            fn reprotect(
+                &mut self,
+                _va: u64,
+                _pages_count: u64,
+                _permission: KMemoryPermission,
+            ) -> Result<(), ryujinx_horizon_common::Result> {
+                Ok(())
+            }
+            fn get_physical_regions(&self, va: u64, pages_count: u64) -> KPageList {
+                let mut list = KPageList::new();
+                for i in 0..pages_count {
+                    if let Some(&pa) = self.map.get(&(va + i * PAGE_SIZE)) {
+                        list.add_range(pa, 1);
+                    }
+                }
+                list
+            }
+        }
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process_with_backend(
+                0x0100_0000_0000_8000,
+                "App",
+                all_svcs(),
+                Box::new(TrackingBackend::default()),
+            )
+            .unwrap();
+        let tid = kernel.create_thread(pid, "main", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(tid);
+        let mut guest = MockGuest::new();
+
+        let layout = kernel.process(pid).unwrap().page_table.layout().clone();
+        let heap = layout.heap_region_start;
+        guest.memory_base = heap;
+        guest.memory = vec![0; 0x2000];
+        guest.write_register(1, 0x2000);
+        kernel
+            .handle_svc(svc::SET_HEAP_SIZE, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        // CreateCodeMemory(out handle, heap, 0x2000).
+        guest.write_register(1, heap);
+        guest.write_register(2, 0x2000);
+        kernel
+            .handle_svc(svc::CREATE_CODE_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        let handle = guest.read_register(1) as i32;
+        assert_ne!(handle, 0);
+        assert!(guest.memory.iter().all(|&b| b == 0xFF));
+
+        // Pick two free regions inside the user address space outside heap & alias.
+        let rw_addr = layout.aslr_region_start;
+        let rx_addr = layout.aslr_region_start + 0x1_0000;
+
+        // ControlCodeMemory(handle, Map=0, rw_addr, 0x2000, RW).
+        guest.write_register(0, handle as u64);
+        guest.write_register(1, 0);
+        guest.write_register(2, rw_addr);
+        guest.write_register(3, 0x2000);
+        guest.write_register(4, u64::from(KMemoryPermission::READ_AND_WRITE.bits()));
+        kernel
+            .handle_svc(svc::CONTROL_CODE_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(
+            kernel
+                .process(pid)
+                .unwrap()
+                .page_table
+                .query_memory(rw_addr)
+                .state,
+            MemoryState::CODE_WRITABLE
+        );
+
+        // ControlCodeMemory(handle, MapToOwner=1, rx_addr, 0x2000, RX).
+        guest.write_register(0, handle as u64);
+        guest.write_register(1, 1);
+        guest.write_register(2, rx_addr);
+        guest.write_register(3, 0x2000);
+        guest.write_register(4, u64::from(KMemoryPermission::READ_AND_EXECUTE.bits()));
+        kernel
+            .handle_svc(svc::CONTROL_CODE_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert_eq!(
+            kernel
+                .process(pid)
+                .unwrap()
+                .page_table
+                .query_memory(rx_addr)
+                .state,
+            MemoryState::CODE_READ_ONLY
+        );
+
+        // Unmap both aliases and close the handle -> source heap restored to RW.
+        guest.write_register(0, handle as u64);
+        guest.write_register(1, 2); // Unmap
+        guest.write_register(2, rw_addr);
+        guest.write_register(3, 0x2000);
+        guest.write_register(4, 0);
+        kernel
+            .handle_svc(svc::CONTROL_CODE_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        guest.write_register(0, handle as u64);
+        guest.write_register(1, 3); // UnmapFromOwner
+        guest.write_register(2, rx_addr);
+        guest.write_register(3, 0x2000);
+        guest.write_register(4, 0);
+        kernel
+            .handle_svc(svc::CONTROL_CODE_MEMORY, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+
+        assert!(kernel.close_handle(pid, handle));
+        let restored = kernel.process(pid).unwrap().page_table.query_memory(heap);
+        assert_eq!(restored.permission, KMemoryPermission::READ_AND_WRITE);
+        assert_eq!(restored.attribute, crate::memory::MemoryAttribute::NONE);
     }
 
     #[test]

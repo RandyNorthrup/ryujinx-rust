@@ -42,6 +42,8 @@ pub enum KObjectId {
     SharedMemory(u64),
     /// A transfer-memory object (by kernel object id).
     TransferMemory(u64),
+    /// A code-memory object (by kernel object id).
+    CodeMemory(u64),
     /// A session (by kernel object id).
     Session(u64),
 }

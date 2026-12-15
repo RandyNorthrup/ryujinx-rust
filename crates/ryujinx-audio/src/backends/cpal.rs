@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::{Condvar, Mutex};
@@ -129,9 +130,26 @@ impl HardwareDeviceDriver for CpalHardwareDeviceDriver {
     }
 }
 
+/// Control flags shared between [`CpalSession`] and its stream owner thread.
+#[derive(Default)]
+struct StreamControl {
+    stop: bool,
+    stream_lost: bool,
+}
+
+/// Shared handles handed to the cpal audio callback and owner thread.
+#[derive(Clone)]
+struct StreamShared {
+    ring_buffer: Arc<DynamicRingBuffer>,
+    played_frames: Arc<AtomicU64>,
+    volume: Arc<Mutex<f32>>,
+    update_event: Arc<ResetEvent>,
+    control: Arc<(Mutex<StreamControl>, Condvar)>,
+}
+
 /// The owner thread of a running stream and the signal used to stop it.
 struct StreamOwner {
-    stop: Arc<(Mutex<bool>, Condvar)>,
+    control: Arc<(Mutex<StreamControl>, Condvar)>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -158,57 +176,123 @@ impl CpalSession {
     /// `AudioRenderer::Start`) never stall waiting on OS audio device bring-up
     /// (WASAPI initialization can take 100+ ms on Windows).
     fn spawn_stream(&self) -> Result<StreamOwner, AudioError> {
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let control = Arc::new((Mutex::new(StreamControl::default()), Condvar::new()));
 
-        let ring_buffer = Arc::clone(&self.ring_buffer);
-        let played_frames = Arc::clone(&self.played_frames);
-        let volume = Arc::clone(&self.volume);
-        let update_event = Arc::clone(&self.update_event);
+        let shared = StreamShared {
+            ring_buffer: Arc::clone(&self.ring_buffer),
+            played_frames: Arc::clone(&self.played_frames),
+            volume: Arc::clone(&self.volume),
+            update_event: Arc::clone(&self.update_event),
+            control: Arc::clone(&control),
+        };
         let channel_count = self.channel_count;
         let sample_rate = self.sample_rate;
-        let stop_in_thread = Arc::clone(&stop);
 
         let handle = std::thread::Builder::new()
             .name("ryujinx-audio-cpal".to_owned())
             .spawn(move || {
-                // If `stop()` already raced ahead before the thread started, exit immediately.
-                if *stop_in_thread.0.lock() {
-                    return;
-                }
-                // All cpal objects (host/device/stream -- some not `Send`) live
-                // entirely on this thread.
-                let stream = match build_output_stream(
-                    sample_rate,
-                    channel_count,
-                    ring_buffer,
-                    played_frames,
-                    volume,
-                    update_event,
-                ) {
-                    Ok(stream) => stream,
-                    Err(err) => {
-                        tracing::warn!("cpal: failed to start output stream: {err}");
+                let (lock, cvar) = &*shared.control;
+                let frame_bytes = (channel_count.max(1) as usize) * 4;
+
+                loop {
+                    if lock.lock().stop {
                         return;
                     }
-                };
-                if *stop_in_thread.0.lock() {
-                    drop(stream);
-                    return;
+                    // All cpal objects (host/device/stream -- some not `Send`) live
+                    // entirely on this thread.
+                    let stream = match build_output_stream(
+                        sample_rate,
+                        channel_count,
+                        shared.clone(),
+                    ) {
+                        Ok(stream) => {
+                            if lock.lock().stop {
+                                drop(stream);
+                                return;
+                            }
+                            if let Err(err) = stream.play() {
+                                tracing::warn!("cpal stream play failed: {err}");
+                                drop(stream);
+                                None
+                            } else {
+                                Some(stream)
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "cpal: host output unavailable ({err}); pacing in software until device returns"
+                            );
+                            None
+                        }
+                    };
+
+                    if let Some(stream) = stream {
+                        let mut state = lock.lock();
+                        while !state.stop && !state.stream_lost {
+                            cvar.wait(&mut state);
+                        }
+                        let should_stop = state.stop;
+                        state.stream_lost = false;
+                        drop(state);
+                        drop(stream);
+                        if should_stop {
+                            return;
+                        }
+                        // Device disconnected/unplugged mid-playback: fall through to
+                        // software real-time pacing so guest audio buffers never stall.
+                    }
+
+                    // Drain `ring_buffer` at 1x real-time `sample_rate` while no host
+                    // output stream is active, and retry opening the host device every 1 s.
+                    let mut last_tick = Instant::now();
+                    let mut last_retry = Instant::now();
+                    let mut frac_frames_ns: u128 = 0;
+                    let mut scratch = Vec::new();
+                    loop {
+                        {
+                            let mut state = lock.lock();
+                            if state.stop {
+                                return;
+                            }
+                            let _ = cvar.wait_for(&mut state, Duration::from_millis(10));
+                            if state.stop {
+                                return;
+                            }
+                        }
+                        let now = Instant::now();
+                        let elapsed_ns = now.duration_since(last_tick).as_nanos();
+                        last_tick = now;
+                        frac_frames_ns = frac_frames_ns
+                            .saturating_add(elapsed_ns.saturating_mul(u128::from(sample_rate)));
+                        let frames_due =
+                            usize::try_from(frac_frames_ns / 1_000_000_000).unwrap_or(usize::MAX);
+                        frac_frames_ns %= 1_000_000_000;
+                        if frames_due > 0 {
+                            let bytes_due = frames_due.saturating_mul(frame_bytes).min(1 << 20);
+                            if scratch.len() < bytes_due {
+                                scratch.resize(bytes_due, 0);
+                            }
+                            let read = shared.ring_buffer.read(&mut scratch[..bytes_due]);
+                            let filled_frames = read / frame_bytes;
+                            if filled_frames > 0 {
+                                shared
+                                    .played_frames
+                                    .fetch_add(filled_frames as u64, Ordering::AcqRel);
+                            }
+                            shared.update_event.set();
+                        }
+                        if last_retry.elapsed() >= Duration::from_secs(1) {
+                            last_retry = Instant::now();
+                            if cpal::default_host().default_output_device().is_some() {
+                                break;
+                            }
+                        }
+                    }
                 }
-                if let Err(err) = stream.play() {
-                    tracing::warn!("cpal stream play failed: {err}");
-                }
-                // Keep the stream alive until stop is signalled.
-                let (lock, cvar) = &*stop_in_thread;
-                let mut stopped = lock.lock();
-                while !*stopped {
-                    cvar.wait(&mut stopped);
-                }
-                drop(stream);
             })
             .map_err(|e| AudioError::DeviceUnavailable(e.to_string()))?;
 
-        Ok(StreamOwner { stop, handle })
+        Ok(StreamOwner { control, handle })
     }
 
     fn frame_count(&self, sample_count: usize) -> u64 {
@@ -221,7 +305,11 @@ impl HardwareDeviceSession for CpalSession {
         read_buffer_samples(self.memory_manager.as_ref(), buffer)
     }
 
-    fn unregister_buffer(&self, _buffer: &AudioBuffer) {}
+    fn unregister_buffer(&self, buffer: &AudioBuffer) {
+        self.queued_buffers
+            .lock()
+            .retain(|&(tag, _)| tag != buffer.buffer_tag);
+    }
 
     fn queue_buffer(&self, buffer: AudioBuffer) {
         let samples = to_f32_samples(self.sample_format, &buffer.data);
@@ -285,10 +373,10 @@ impl HardwareDeviceSession for CpalSession {
 
     fn stop(&self) {
         let owner = self.owner.lock().take();
-        if let Some(StreamOwner { stop, handle }) = owner {
+        if let Some(StreamOwner { control, handle }) = owner {
             {
-                let (lock, cvar) = &*stop;
-                *lock.lock() = true;
+                let (lock, cvar) = &*control;
+                lock.lock().stop = true;
                 cvar.notify_all();
             }
             let _ = handle.join();
@@ -340,12 +428,16 @@ fn build_stream_with_config(
     device: &cpal::Device,
     out_config: &cpal::StreamConfig,
     guest_channels: usize,
-    ring_buffer: Arc<DynamicRingBuffer>,
-    played_frames: Arc<AtomicU64>,
-    volume: Arc<Mutex<f32>>,
-    update_event: Arc<ResetEvent>,
+    shared: StreamShared,
 ) -> Result<cpal::Stream, String> {
     let out_channels = usize::from(out_config.channels).max(1);
+    let StreamShared {
+        ring_buffer,
+        played_frames,
+        volume,
+        update_event,
+        control,
+    } = shared;
     let data_callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
         let frames_requested = out.len() / out_channels;
         let guest_samples_requested = frames_requested * guest_channels;
@@ -394,7 +486,12 @@ fn build_stream_with_config(
         // Ask the renderer to provide more data.
         update_event.set();
     };
-    let error_callback = |err| tracing::warn!("cpal output stream error: {err}");
+    let error_callback = move |err| {
+        tracing::warn!("cpal output stream error: {err}");
+        let (lock, cvar) = &*control;
+        lock.lock().stream_lost = true;
+        cvar.notify_all();
+    };
 
     device
         .build_output_stream(out_config, data_callback, error_callback, None)
@@ -407,10 +504,7 @@ fn build_stream_with_config(
 fn build_output_stream(
     sample_rate: u32,
     channel_count: u32,
-    ring_buffer: Arc<DynamicRingBuffer>,
-    played_frames: Arc<AtomicU64>,
-    volume: Arc<Mutex<f32>>,
-    update_event: Arc<ResetEvent>,
+    shared: StreamShared,
 ) -> Result<cpal::Stream, String> {
     let device = cpal::default_host()
         .default_output_device()
@@ -423,15 +517,7 @@ fn build_output_stream(
         buffer_size: cpal::BufferSize::Default,
     };
 
-    match build_stream_with_config(
-        &device,
-        &requested,
-        guest_channels,
-        Arc::clone(&ring_buffer),
-        Arc::clone(&played_frames),
-        Arc::clone(&volume),
-        Arc::clone(&update_event),
-    ) {
+    match build_stream_with_config(&device, &requested, guest_channels, shared.clone()) {
         Ok(stream) => Ok(stream),
         Err(primary_err) => {
             let Ok(default_cfg) = device.default_output_config() else {
@@ -454,15 +540,7 @@ fn build_output_stream(
                 fallback_rate = fallback.sample_rate,
                 "cpal: falling back to host default output config"
             );
-            build_stream_with_config(
-                &device,
-                &fallback,
-                guest_channels,
-                ring_buffer,
-                played_frames,
-                volume,
-                update_event,
-            )
+            build_stream_with_config(&device, &fallback, guest_channels, shared)
         }
     }
 }

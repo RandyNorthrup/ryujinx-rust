@@ -178,6 +178,12 @@ impl KTransferMemory {
         self.is_mapped
     }
 
+    /// Physical pages backing this transfer-memory object.
+    #[must_use]
+    pub const fn page_list(&self) -> &KPageList {
+        &self.page_list
+    }
+
     /// Maps the transfer memory into a borrower's page table.
     ///
     /// # Errors
@@ -230,12 +236,16 @@ impl KTransferMemory {
     }
 }
 
-/// Code memory: a page range a process maps as code (e.g. for JIT plugins).
+/// Code memory: a page range a process borrows and aliases as writable +
+/// executable views for dynamic JIT code (e.g. *Super Mario 3D All-Stars*
+/// N64/GC/Wii emulators, NSO, homebrew). Mirrors C# `KCodeMemory`.
 #[derive(Debug, Clone)]
 pub struct KCodeMemory {
     owner_pid: u64,
+    address: u64,
     page_list: KPageList,
     is_mapped: bool,
+    is_owner_mapped: bool,
 }
 
 impl KCodeMemory {
@@ -244,8 +254,23 @@ impl KCodeMemory {
     pub const fn new(owner_pid: u64, page_list: KPageList) -> Self {
         Self {
             owner_pid,
+            address: 0,
             page_list,
             is_mapped: false,
+            is_owner_mapped: false,
+        }
+    }
+
+    /// Creates a code-memory object borrowed from `[address, address + size)`
+    /// in `owner_pid`'s address space (for `svcCreateCodeMemory`).
+    #[must_use]
+    pub const fn new_borrowed(owner_pid: u64, address: u64, page_list: KPageList) -> Self {
+        Self {
+            owner_pid,
+            address,
+            page_list,
+            is_mapped: false,
+            is_owner_mapped: false,
         }
     }
 
@@ -255,17 +280,46 @@ impl KCodeMemory {
         self.owner_pid
     }
 
-    /// Maps the code memory at `address` with `permission`.
+    /// The original source address in the owner process.
+    #[must_use]
+    pub const fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// The byte size of this code-memory region.
+    #[must_use]
+    pub fn size_bytes(&self) -> u64 {
+        self.page_list.pages_count() * PAGE_SIZE
+    }
+
+    /// Whether the writable (`Map`) alias is currently mapped.
+    #[must_use]
+    pub const fn is_mapped(&self) -> bool {
+        self.is_mapped
+    }
+
+    /// Whether the owner (`MapToOwner`) alias is currently mapped.
+    #[must_use]
+    pub const fn is_owner_mapped(&self) -> bool {
+        self.is_owner_mapped
+    }
+
+    /// Maps the code memory writable (`CodeMemoryOperation::Map`) at `address`.
     ///
     /// # Errors
     ///
+    /// [`kernel_result::INVALID_SIZE`] if `size` mismatches the backing pages,
     /// [`kernel_result::INVALID_STATE`] if already mapped, plus page-table errors.
     pub fn map(
         &mut self,
         page_table: &mut KPageTable,
         address: u64,
+        size: u64,
         permission: KMemoryPermission,
     ) -> Result<(), ResultCode> {
+        if self.page_list.pages_count() != size.div_ceil(PAGE_SIZE) {
+            return Err(kernel_result::INVALID_SIZE);
+        }
         if self.is_mapped {
             return Err(kernel_result::INVALID_STATE);
         }
@@ -279,18 +333,79 @@ impl KCodeMemory {
         Ok(())
     }
 
-    /// Unmaps the code memory.
+    /// Maps the code memory read-only / executable into its owner
+    /// (`CodeMemoryOperation::MapToOwner`) at `address`.
     ///
     /// # Errors
     ///
-    /// Page-table errors.
-    pub fn unmap(&mut self, page_table: &mut KPageTable, address: u64) -> Result<(), ResultCode> {
+    /// [`kernel_result::INVALID_SIZE`] if `size` mismatches the backing pages,
+    /// [`kernel_result::INVALID_STATE`] if already owner-mapped, plus page-table errors.
+    pub fn map_to_owner(
+        &mut self,
+        page_table: &mut KPageTable,
+        address: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ResultCode> {
+        if self.page_list.pages_count() != size.div_ceil(PAGE_SIZE) {
+            return Err(kernel_result::INVALID_SIZE);
+        }
+        if self.is_owner_mapped {
+            return Err(kernel_result::INVALID_STATE);
+        }
+        page_table.map_pages(
+            address,
+            &self.page_list,
+            MemoryState::CODE_READ_ONLY,
+            permission,
+        )?;
+        self.is_owner_mapped = true;
+        Ok(())
+    }
+
+    /// Unmaps the writable (`CodeMemoryOperation::Unmap`) alias at `address`.
+    ///
+    /// # Errors
+    ///
+    /// [`kernel_result::INVALID_SIZE`] if `size` mismatches, plus page-table errors.
+    pub fn unmap(
+        &mut self,
+        page_table: &mut KPageTable,
+        address: u64,
+        size: u64,
+    ) -> Result<(), ResultCode> {
+        if self.page_list.pages_count() != size.div_ceil(PAGE_SIZE) {
+            return Err(kernel_result::INVALID_SIZE);
+        }
         page_table.unmap_pages(
             address,
             self.page_list.pages_count(),
             MemoryState::CODE_WRITABLE,
         )?;
         self.is_mapped = false;
+        Ok(())
+    }
+
+    /// Unmaps the owner (`CodeMemoryOperation::UnmapFromOwner`) alias at `address`.
+    ///
+    /// # Errors
+    ///
+    /// [`kernel_result::INVALID_SIZE`] if `size` mismatches, plus page-table errors.
+    pub fn unmap_from_owner(
+        &mut self,
+        page_table: &mut KPageTable,
+        address: u64,
+        size: u64,
+    ) -> Result<(), ResultCode> {
+        if self.page_list.pages_count() != size.div_ceil(PAGE_SIZE) {
+            return Err(kernel_result::INVALID_SIZE);
+        }
+        page_table.unmap_pages(
+            address,
+            self.page_list.pages_count(),
+            MemoryState::CODE_READ_ONLY,
+        )?;
+        self.is_owner_mapped = false;
         Ok(())
     }
 }

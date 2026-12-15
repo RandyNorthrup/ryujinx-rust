@@ -121,6 +121,59 @@ const fn swizzle_to_vk(c: SwizzleComponent) -> vk::ComponentSwizzle {
     }
 }
 
+/// Remap a single Vulkan component swizzle for 16-bit packed formats whose
+/// Vulkan bit layout reverses or swaps channels relative to Maxwell's TIC
+/// channel order (`R5G5B5A1`/`R5G5B5X1`/`R5G6B5` swap `R <-> B`; `A1B5G5R5`
+/// and `R4G4B4A4_UNORM_PACK16` reverse `RGBA <-> ABGR`), preserving `ZERO`/`ONE`.
+/// Mirrors C# `Ryujinx.Graphics.Vulkan.TextureView` (`TextureView.cs:81-98`).
+const fn remap_packed16_swizzle(
+    c: vk::ComponentSwizzle,
+    format: Format,
+    vk_format: vk::Format,
+) -> vk::ComponentSwizzle {
+    if matches!(
+        format,
+        Format::R5G5B5A1Unorm | Format::R5G5B5X1Unorm | Format::R5G6B5Unorm
+    ) && matches!(
+        vk_format,
+        vk::Format::A1R5G5B5_UNORM_PACK16 | vk::Format::R5G6B5_UNORM_PACK16
+    ) {
+        match c {
+            vk::ComponentSwizzle::R => vk::ComponentSwizzle::B,
+            vk::ComponentSwizzle::B => vk::ComponentSwizzle::R,
+            other => other,
+        }
+    } else if matches!(vk_format, vk::Format::R4G4B4A4_UNORM_PACK16)
+        || (matches!(format, Format::A1B5G5R5Unorm)
+            && matches!(vk_format, vk::Format::R5G5B5A1_UNORM_PACK16))
+    {
+        match c {
+            vk::ComponentSwizzle::R => vk::ComponentSwizzle::A,
+            vk::ComponentSwizzle::G => vk::ComponentSwizzle::B,
+            vk::ComponentSwizzle::B => vk::ComponentSwizzle::G,
+            vk::ComponentSwizzle::A => vk::ComponentSwizzle::R,
+            other => other,
+        }
+    } else {
+        c
+    }
+}
+
+/// Build the Vulkan [`vk::ComponentMapping`] for a sampled texture view,
+/// applying 16-bit packed format channel remapping when needed.
+const fn component_mapping_for_format(
+    format: Format,
+    vk_format: vk::Format,
+    info: &TextureCreateInfo,
+) -> vk::ComponentMapping {
+    vk::ComponentMapping {
+        r: remap_packed16_swizzle(swizzle_to_vk(info.swizzle_r), format, vk_format),
+        g: remap_packed16_swizzle(swizzle_to_vk(info.swizzle_g), format, vk_format),
+        b: remap_packed16_swizzle(swizzle_to_vk(info.swizzle_b), format, vk_format),
+        a: remap_packed16_swizzle(swizzle_to_vk(info.swizzle_a), format, vk_format),
+    }
+}
+
 /// Map a GAL sample count integer to `vk::SampleCountFlags`.
 const fn samples_to_vk(samples: i32) -> vk::SampleCountFlags {
     match samples {
@@ -277,12 +330,7 @@ impl VulkanTexture {
             } else {
                 aspect
             };
-        let swizzle = vk::ComponentMapping {
-            r: swizzle_to_vk(info.swizzle_r),
-            g: swizzle_to_vk(info.swizzle_g),
-            b: swizzle_to_vk(info.swizzle_b),
-            a: swizzle_to_vk(info.swizzle_a),
-        };
+        let swizzle = component_mapping_for_format(info.format, vk_format, info);
         // Clamp mip levels to the maximum valid for (width, height, depth).
         let max_dim = width.max(height).max(depth);
         let max_levels = (32 - max_dim.leading_zeros()).max(1);
@@ -1404,12 +1452,6 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             ),
             _ => (vk::ImageViewType::TYPE_2D, 1),
         };
-        let swizzle = vk::ComponentMapping {
-            r: swizzle_to_vk(info.swizzle_r),
-            g: swizzle_to_vk(info.swizzle_g),
-            b: swizzle_to_vk(info.swizzle_b),
-            a: swizzle_to_vk(info.swizzle_a),
-        };
         let sampled_aspect =
             if self.aspect == (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
                 match info.depth_stencil_mode {
@@ -1433,6 +1475,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         } else {
             self.vk_format
         };
+        let swizzle = component_mapping_for_format(info.format, view_vk_format, &info);
         let view_depth = if view_type == vk::ImageViewType::TYPE_3D {
             u32::try_from(info.depth).unwrap_or(mip_d).clamp(1, mip_d)
         } else {
@@ -2107,5 +2150,80 @@ mod tests {
                 "{name} last pixel"
             );
         }
+    }
+
+    #[test]
+    fn packed16_component_mapping_remaps_swizzle_channels_and_preserves_constants() {
+        use super::{
+            DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo,
+            component_mapping_for_format, vk,
+        };
+        let mut info = TextureCreateInfo {
+            width: 32,
+            height: 32,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 2,
+            format: Format::A1B5G5R5Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Alpha,
+            swizzle_g: SwizzleComponent::Blue,
+            swizzle_b: SwizzleComponent::Green,
+            swizzle_a: SwizzleComponent::Red,
+        };
+        // A1B5G5R5Unorm (Maxwell A5B5G5R1) backed by R5G5B5A1_UNORM_PACK16:
+        // TIC swizzle (A, B, G, R) -> Vulkan identity (R, G, B, A).
+        let mapped = component_mapping_for_format(
+            Format::A1B5G5R5Unorm,
+            vk::Format::R5G5B5A1_UNORM_PACK16,
+            &info,
+        );
+        assert_eq!(mapped.r, vk::ComponentSwizzle::R);
+        assert_eq!(mapped.g, vk::ComponentSwizzle::G);
+        assert_eq!(mapped.b, vk::ComponentSwizzle::B);
+        assert_eq!(mapped.a, vk::ComponentSwizzle::A);
+
+        // Forced alpha = One stays One (does not get swapped into Red).
+        info.swizzle_a = SwizzleComponent::One;
+        let opaque = component_mapping_for_format(
+            Format::A1B5G5R5Unorm,
+            vk::Format::R5G5B5A1_UNORM_PACK16,
+            &info,
+        );
+        assert_eq!(opaque.r, vk::ComponentSwizzle::R);
+        assert_eq!(opaque.g, vk::ComponentSwizzle::G);
+        assert_eq!(opaque.b, vk::ComponentSwizzle::B);
+        assert_eq!(opaque.a, vk::ComponentSwizzle::ONE);
+
+        // R5G6B5Unorm backed by R5G6B5_UNORM_PACK16 swaps R <-> B.
+        info.format = Format::R5G6B5Unorm;
+        info.swizzle_r = SwizzleComponent::Red;
+        info.swizzle_g = SwizzleComponent::Green;
+        info.swizzle_b = SwizzleComponent::Blue;
+        info.swizzle_a = SwizzleComponent::One;
+        let rgb565 = component_mapping_for_format(
+            Format::R5G6B5Unorm,
+            vk::Format::R5G6B5_UNORM_PACK16,
+            &info,
+        );
+        assert_eq!(rgb565.r, vk::ComponentSwizzle::B);
+        assert_eq!(rgb565.g, vk::ComponentSwizzle::G);
+        assert_eq!(rgb565.b, vk::ComponentSwizzle::R);
+        assert_eq!(rgb565.a, vk::ComponentSwizzle::ONE);
+
+        // B5G6R5Unorm already matches R5G6B5_UNORM_PACK16 with no swap.
+        let bgr565 = component_mapping_for_format(
+            Format::B5G6R5Unorm,
+            vk::Format::R5G6B5_UNORM_PACK16,
+            &info,
+        );
+        assert_eq!(bgr565.r, vk::ComponentSwizzle::R);
+        assert_eq!(bgr565.g, vk::ComponentSwizzle::G);
+        assert_eq!(bgr565.b, vk::ComponentSwizzle::B);
+        assert_eq!(bgr565.a, vk::ComponentSwizzle::ONE);
     }
 }

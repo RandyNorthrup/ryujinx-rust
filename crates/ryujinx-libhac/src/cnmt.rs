@@ -198,6 +198,22 @@ impl Cnmt {
             .iter()
             .find(|c| c.content_type == content_type)
     }
+
+    /// The content entry of a given role and `id_offset` (program index), if present.
+    ///
+    /// Multi-program titles (e.g. *Super Mario 3D All-Stars*) carry one
+    /// `ContentType::Program` (and optional `ContentType::Control`) entry per
+    /// `id_offset` (`0, 1, 2, ...`).
+    #[must_use]
+    pub fn content_of_index(
+        &self,
+        content_type: ContentType,
+        id_offset: u8,
+    ) -> Option<&ContentEntry> {
+        self.contents
+            .iter()
+            .find(|c| c.content_type == content_type && c.id_offset == id_offset)
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +270,42 @@ mod tests {
 
         let control = cnmt.content_of(ContentType::Control).unwrap();
         assert_eq!(control.size, 0x1000);
+    }
+
+    #[test]
+    fn content_of_index_selects_multi_program_entries() {
+        let mut buf = vec![0u8; 0x20 + 3 * 0x38];
+        put(&mut buf, 0x00, &0x0100_4990_0F54_6000u64.to_le_bytes());
+        buf[0x0C] = 0x80; // Application
+        put(&mut buf, 0x10, &3u16.to_le_bytes());
+
+        for (i, id_byte) in [(0usize, 0x11u8), (1, 0x22), (2, 0x33)] {
+            let base = 0x20 + i * 0x38;
+            put(&mut buf, base + 0x20, &[id_byte; 16]);
+            buf[base + 0x36] = 1; // Program
+            buf[base + 0x37] = i as u8; // id_offset
+        }
+
+        let cnmt = Cnmt::read(&buf).unwrap();
+        assert_eq!(
+            cnmt.content_of_index(ContentType::Program, 0)
+                .unwrap()
+                .content_id,
+            [0x11; 16]
+        );
+        assert_eq!(
+            cnmt.content_of_index(ContentType::Program, 1)
+                .unwrap()
+                .content_id,
+            [0x22; 16]
+        );
+        assert_eq!(
+            cnmt.content_of_index(ContentType::Program, 2)
+                .unwrap()
+                .content_id,
+            [0x33; 16]
+        );
+        assert!(cnmt.content_of_index(ContentType::Program, 3).is_none());
     }
 
     #[test]

@@ -90,9 +90,15 @@ pub type SupervisorCallHandler = Box<dyn FnMut(u64, i32)>;
 /// the runtime to preempt or pause tight self-looping JIT blocks in place.
 pub type SynchronizationHandler = Box<dyn FnMut()>;
 
+/// Handler invoked when guest code executes `IC IVAU` ([`invalidate_cache_line`]),
+/// passing `(aligned_address, byte_size)` so the runtime evicts stale compiled
+/// JIT blocks for self-modifying or dynamically generated code (`CodeMemory`).
+pub type CacheInvalidationHandler = Box<dyn FnMut(u64, u64)>;
+
 thread_local! {
     static SVC_HANDLER: RefCell<Option<SupervisorCallHandler>> = const { RefCell::new(None) };
     static SYNC_HANDLER: RefCell<Option<SynchronizationHandler>> = const { RefCell::new(None) };
+    static ICACHE_HANDLER: RefCell<Option<CacheInvalidationHandler>> = const { RefCell::new(None) };
 }
 
 /// Register the current thread's supervisor-call handler.
@@ -118,6 +124,26 @@ pub fn set_synchronization_handler(handler: SynchronizationHandler) {
 /// Remove the current thread's synchronization-point handler.
 pub fn clear_synchronization_handler() {
     SYNC_HANDLER.with(|cell| *cell.borrow_mut() = None);
+}
+
+/// Swap the current thread's synchronization-point handler, returning the
+/// previous handler (used when synchronously invoking nested `jit:u` plugin
+/// code on a guest thread without triggering the outer thread's scheduler hook).
+pub fn swap_synchronization_handler(
+    handler: Option<SynchronizationHandler>,
+) -> Option<SynchronizationHandler> {
+    SYNC_HANDLER.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), handler))
+}
+
+/// Register the current thread's instruction-cache invalidation handler
+/// (invoked from [`invalidate_cache_line`] when guest code executes `IC IVAU`).
+pub fn set_cache_invalidation_handler(handler: CacheInvalidationHandler) {
+    ICACHE_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+/// Remove the current thread's instruction-cache invalidation handler.
+pub fn clear_cache_invalidation_handler() {
+    ICACHE_HANDLER.with(|cell| *cell.borrow_mut() = None);
 }
 
 // =========================================================================
@@ -285,10 +311,19 @@ pub fn host_fn_anchor() -> u64 {
 }
 
 /// Invoke the thread's supervisor-call handler, if one is registered.
+///
+/// Temporarily moves the handler out of TLS while invoking it so re-entrant or
+/// nested JIT execution (e.g. `jit:u` plugin callbacks invoked inside an IPC
+/// SVC) never triggers a `RefCell` borrow conflict.
 fn dispatch_supervisor_call(address: u64, imm: i32) {
+    let mut handler = SVC_HANDLER.with(|cell| cell.borrow_mut().take());
+    if let Some(ref mut f) = handler {
+        f(address, imm);
+    }
     SVC_HANDLER.with(|cell| {
-        if let Some(handler) = cell.borrow_mut().as_mut() {
-            handler(address, imm);
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = handler;
         }
     });
 }
@@ -405,14 +440,31 @@ pub fn enqueue_for_rejit(address: u64) {
     });
 }
 
-/// Invalidate JIT cache for one cache line at the given address.
-pub fn invalidate_cache_line(address: u64) {
-    /// Data Cache Zero size in bytes (from `InstEmit` -- 1 << (`DczidEl0` & 0xF) * 4).
+/// Invalidate JIT cache for one cache line at the given address (`IC IVAU`).
+///
+/// `extern "C"` so its ABI matches the indirect call emitted by `emit_sys`.
+pub extern "C" fn invalidate_cache_line(address: u64) {
+    /// Data Cache Zero / I-cache line size in bytes (`1 << (DczidEl0 & 0xF) * 4`).
     const DCZ_SIZE_IN_BYTES: usize = 64;
+    let aligned = address & !(DCZ_SIZE_IN_BYTES as u64 - 1);
 
-    with_translator(|t| {
-        t.invalidate_jit_cache_region(address, DCZ_SIZE_IN_BYTES);
+    let handled = ICACHE_HANDLER.with(|cell| {
+        if let Some(handler) = cell.borrow_mut().as_mut() {
+            handler(aligned, DCZ_SIZE_IN_BYTES as u64);
+            true
+        } else {
+            false
+        }
     });
+    if !handled {
+        THREAD_CTX.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some(ctx) = borrow.as_ref() {
+                // SAFETY: same lifetime guarantee as `with_translator`.
+                unsafe { &*ctx.translator }.invalidate_jit_cache_region(aligned, DCZ_SIZE_IN_BYTES);
+            }
+        });
+    }
 }
 
 /// Signal memory tracking for a region.

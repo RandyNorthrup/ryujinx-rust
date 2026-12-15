@@ -21,7 +21,8 @@ use parking_lot::Mutex;
 use crate::applets::{AppletContext, AppletId};
 use crate::services::UNKNOWN_COMMAND;
 use crate::services::am::{
-    ApplicationFunctions, CommonStateGetter, SharedApplet, make_launch_params,
+    ApplicationFunctions, CommonStateGetter, SharedApplet, SharedUserChannelPersistence,
+    UserChannelPersistence, make_launch_params,
 };
 use crate::services::am_applet::ILibraryAppletCreator;
 use crate::services::am_controllers::{
@@ -124,6 +125,7 @@ pub struct AppletProxyState {
     /// store over the default data root (a real boot shares the host's).
     save_data: crate::services::save_data::SharedSaveData,
     program_id: crate::services::fs_proxy::ProgramIdSlot,
+    user_channel: SharedUserChannelPersistence,
 }
 
 impl AppletProxyState {
@@ -149,7 +151,16 @@ impl AppletProxyState {
                 crate::services::save_data::default_data_root(),
             )),
             program_id: Arc::new(Mutex::new(0)),
+            user_channel: Arc::new(std::sync::Mutex::new(UserChannelPersistence::new())),
         }
+    }
+
+    /// Share the emulator's persistent [`UserChannelPersistence`] state across
+    /// sub-program relaunches (`ExecuteProgram` / `UnpopToUserChannel`).
+    #[must_use]
+    pub fn with_user_channel(mut self, user_channel: SharedUserChannelPersistence) -> Self {
+        self.user_channel = user_channel;
+        self
     }
 
     /// Share the `displays` compositor (with `vi`) for managed display layers.
@@ -241,7 +252,8 @@ impl AppletProxyState {
             .with_cache_storage_max(
                 self.cache_storage_index_max,
                 self.cache_storage_data_and_journal_size_max,
-            ),
+            )
+            .with_user_channel(Arc::clone(&self.user_channel)),
         )
     }
 

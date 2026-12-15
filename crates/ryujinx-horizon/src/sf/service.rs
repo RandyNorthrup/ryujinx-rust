@@ -71,6 +71,45 @@ pub trait RequestMemory {
     ) -> Result<(), u32> {
         Ok(())
     }
+
+    /// Map a guest `KCodeMemory` handle for `jit:u` (`CreateJitEnvironment`),
+    /// returning `(user_va, sys_rw_va)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Horizon result code if mapping fails.
+    fn map_jit_code_memory(
+        &self,
+        _handle: i32,
+        _size: u64,
+        _executable: bool,
+    ) -> Result<(u64, u64), u32> {
+        Err(0xD201)
+    }
+
+    /// Map a guest `KTransferMemory` handle as `RW` for `jit:u` (`LoadPlugin`),
+    /// returning the mapped `sys_va`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Horizon result code if mapping fails.
+    fn map_jit_transfer_memory(&self, _handle: i32, _size: u64) -> Result<u64, u32> {
+        Err(0xD201)
+    }
+
+    /// Allocate `size` bytes of `RW` guest-backed memory for a `jit:u` plugin
+    /// sandbox (NRO image, helpers, stack, scratch heap), returning its base VA.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Horizon result code if allocation or mapping fails.
+    fn alloc_jit_sandbox(&self, _size: u64) -> Result<u64, u32> {
+        Err(0xD201)
+    }
+
+    /// Invalidate the host JIT cache over `[start, end)` after `jit:u` generates
+    /// new guest executable code.
+    fn invalidate_jit_range(&self, _start: u64, _end: u64) {}
 }
 
 /// A service command's result: a `Result` code plus CMIF output and any

@@ -589,6 +589,25 @@ pub fn load_application_from_nsp(
     key_set: &mut KeySet,
     base: u64,
 ) -> Result<ApplicationImage, AppLoadError> {
+    load_application_from_nsp_at_index(nsp_data, key_set, base, 0)
+}
+
+/// Load a specific sub-program (`program_index`, matching CNMT `id_offset`)
+/// from a Nintendo Submission Package (`.nsp`).
+///
+/// Multi-program titles such as *Super Mario 3D All-Stars* store the launcher
+/// at `program_index = 0` and each bundled game at `1, 2, 3, ...`.
+///
+/// # Errors
+///
+/// Returns an [`AppLoadError`] if the package/meta/program NCA is malformed,
+/// absent, or cannot be decrypted.
+pub fn load_application_from_nsp_at_index(
+    nsp_data: &[u8],
+    key_set: &mut KeySet,
+    base: u64,
+    program_index: u8,
+) -> Result<ApplicationImage, AppLoadError> {
     let nsp = Nsp::read(nsp_data).map_err(|e| AppLoadError::Nsp(e.to_string()))?;
 
     // 1. Import each ticket's common title key (keyed by rights id), so the
@@ -615,11 +634,15 @@ pub fn load_application_from_nsp(
         .filter_map(|data| parse_meta_nca(data, key_set))
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Application)
         .ok_or(AppLoadError::NoApplicationMeta)?;
-    let title_id = cnmt.title_id;
 
-    // 3. The program NCA the meta names.
+    // 3. The program NCA at `program_index` (fallback to first program when index == 0).
     let program_entry = cnmt
-        .content_of(ContentType::Program)
+        .content_of_index(ContentType::Program, program_index)
+        .or_else(|| {
+            (program_index == 0)
+                .then(|| cnmt.content_of(ContentType::Program))
+                .flatten()
+        })
         .ok_or(AppLoadError::NoProgram)?;
     let program_nca_name = program_entry.nca_file_name();
     let program_nca_data = nsp
@@ -627,6 +650,11 @@ pub fn load_application_from_nsp(
         .ok_or_else(|| AppLoadError::ProgramNcaMissing(program_nca_name.clone()))?;
     let program_nca =
         Nca::read(program_nca_data, key_set).map_err(|e| AppLoadError::Nca(e.to_string()))?;
+    let title_id = if program_index == 0 || program_nca.title_id == 0 {
+        cnmt.title_id | u64::from(program_index)
+    } else {
+        program_nca.title_id
+    };
 
     // 4. Lay out the ExeFS (NSOs + NPDM) -- the only part decrypted here.
     let program = ProgramImage::from_program_nca(&program_nca, program_nca_data, base)?;
@@ -638,7 +666,8 @@ pub fn load_application_from_nsp(
     let romfs = build_romfs_location(&program_nca, program_nca_data, nsp_data);
 
     let (control, icon_jpeg) = cnmt
-        .content_of(ContentType::Control)
+        .content_of_index(ContentType::Control, program_index)
+        .or_else(|| cnmt.content_of(ContentType::Control))
         .and_then(|entry| nsp.open(nsp_data, &entry.nca_file_name()))
         .map_or((None, None), |data| {
             read_control_nacp_and_icon(data, key_set)
@@ -668,6 +697,21 @@ pub fn load_application_from_xci(
     key_set: &mut KeySet,
     base: u64,
 ) -> Result<ApplicationImage, AppLoadError> {
+    load_application_from_xci_at_index(xci_data, key_set, base, 0)
+}
+
+/// Load a specific sub-program (`program_index`, matching CNMT `id_offset`)
+/// from an XCI gamecard image.
+///
+/// # Errors
+///
+/// Returns an [`AppLoadError`] if the XCI or its secure partition NCAs are malformed.
+pub fn load_application_from_xci_at_index(
+    xci_data: &[u8],
+    key_set: &mut KeySet,
+    base: u64,
+    program_index: u8,
+) -> Result<ApplicationImage, AppLoadError> {
     let xci = Xci::read(xci_data).map_err(|e| AppLoadError::Xci(e.to_string()))?;
 
     // Import any tickets bundled inside the secure partition (rare on cart dumps,
@@ -694,10 +738,14 @@ pub fn load_application_from_xci(
         .filter_map(|data| parse_meta_nca(data, key_set))
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Application)
         .ok_or(AppLoadError::NoApplicationMeta)?;
-    let title_id = cnmt.title_id;
 
     let program_entry = cnmt
-        .content_of(ContentType::Program)
+        .content_of_index(ContentType::Program, program_index)
+        .or_else(|| {
+            (program_index == 0)
+                .then(|| cnmt.content_of(ContentType::Program))
+                .flatten()
+        })
         .ok_or(AppLoadError::NoProgram)?;
     let program_nca_name = program_entry.nca_file_name();
     let program_nca_data = xci
@@ -705,13 +753,19 @@ pub fn load_application_from_xci(
         .ok_or_else(|| AppLoadError::ProgramNcaMissing(program_nca_name.clone()))?;
     let program_nca =
         Nca::read(program_nca_data, key_set).map_err(|e| AppLoadError::Nca(e.to_string()))?;
+    let title_id = if program_index == 0 || program_nca.title_id == 0 {
+        cnmt.title_id | u64::from(program_index)
+    } else {
+        program_nca.title_id
+    };
 
     let program = ProgramImage::from_program_nca(&program_nca, program_nca_data, base)?;
 
     let romfs = build_romfs_location(&program_nca, program_nca_data, xci_data);
 
     let (control, icon_jpeg) = cnmt
-        .content_of(ContentType::Control)
+        .content_of_index(ContentType::Control, program_index)
+        .or_else(|| cnmt.content_of(ContentType::Control))
         .and_then(|entry| xci.open(xci_data, &entry.nca_file_name()))
         .map_or((None, None), |data| {
             read_control_nacp_and_icon(data, key_set)
@@ -744,6 +798,21 @@ pub fn load_application_from_nsz(
     key_set: &mut KeySet,
     base: u64,
 ) -> Result<ApplicationImage, AppLoadError> {
+    load_application_from_nsz_at_index(nsz_data, key_set, base, 0)
+}
+
+/// Load a specific sub-program (`program_index`, matching CNMT `id_offset`)
+/// from a `.nsp` or `.nsz` package.
+///
+/// # Errors
+///
+/// Returns [`AppLoadError`] if the NSZ/NCZ container or NCA fails to parse.
+pub fn load_application_from_nsz_at_index(
+    nsz_data: &[u8],
+    key_set: &mut KeySet,
+    base: u64,
+    program_index: u8,
+) -> Result<ApplicationImage, AppLoadError> {
     let nsz = Nsz::read(nsz_data).map_err(|e| AppLoadError::Nsz(e.to_string()))?;
 
     for entry in nsz.ticket_entries() {
@@ -763,21 +832,31 @@ pub fn load_application_from_nsz(
         .filter_map(|data| parse_meta_nca(data, key_set))
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Application)
         .ok_or(AppLoadError::NoApplicationMeta)?;
-    let title_id = cnmt.title_id;
 
     let program_entry = cnmt
-        .content_of(ContentType::Program)
+        .content_of_index(ContentType::Program, program_index)
+        .or_else(|| {
+            (program_index == 0)
+                .then(|| cnmt.content_of(ContentType::Program))
+                .flatten()
+        })
         .ok_or(AppLoadError::NoProgram)?;
     let program_nca_name = program_entry.nca_file_name();
     let (is_ncz, program_raw) = nsz
         .open_nca_or_ncz(nsz_data, &program_nca_name)
         .ok_or_else(|| AppLoadError::ProgramNcaMissing(program_nca_name.clone()))?;
 
-    let (control, icon_jpeg) = read_nsz_control(&nsz, nsz_data, key_set, &cnmt);
+    let (control, icon_jpeg) =
+        read_nsz_control_at_index(&nsz, nsz_data, key_set, &cnmt, program_index);
 
     if !is_ncz {
         let program_nca =
             Nca::read(program_raw, key_set).map_err(|e| AppLoadError::Nca(e.to_string()))?;
+        let title_id = if program_index == 0 || program_nca.title_id == 0 {
+            cnmt.title_id | u64::from(program_index)
+        } else {
+            program_nca.title_id
+        };
         let program = ProgramImage::from_program_nca(&program_nca, program_raw, base)?;
         let romfs = build_romfs_location(&program_nca, program_raw, nsz_data);
         return Ok(ApplicationImage {
@@ -796,6 +875,11 @@ pub fn load_application_from_nsz(
     // NCZ: first 0x4000 bytes are the raw uncompressed NCA header.
     let program_nca =
         Nca::read(program_raw, key_set).map_err(|e| AppLoadError::Nca(e.to_string()))?;
+    let title_id = if program_index == 0 || program_nca.title_id == 0 {
+        cnmt.title_id | u64::from(program_index)
+    } else {
+        program_nca.title_id
+    };
     let ncz = Ncz::parse(program_raw).map_err(|e| AppLoadError::Nsz(e.to_string()))?;
     let exefs_sec = program_nca
         .sections
@@ -926,12 +1010,34 @@ pub fn load_application_with_update(
     key_set: &mut KeySet,
     base: u64,
 ) -> Result<ApplicationImage, AppLoadError> {
+    load_application_with_update_at_index(base_data, base_is_xci, update_nsp_data, key_set, base, 0)
+}
+
+/// Load a specific sub-program (`program_index`, matching CNMT `id_offset`) of
+/// a base NSP/XCI/NSZ layered with an update (Patch) NSP/NSZ.
+///
+/// If the update patch does not contain a Program NCA for `program_index`,
+/// returns the unpatched base sub-program (still applying any updated Control
+/// NACP metadata when present).
+///
+/// # Errors
+///
+/// Returns [`AppLoadError`] if either package is malformed or missing its meta/program NCA.
+#[allow(clippy::too_many_lines)]
+pub fn load_application_with_update_at_index(
+    base_data: &[u8],
+    base_is_xci: bool,
+    update_nsp_data: &[u8],
+    key_set: &mut KeySet,
+    base: u64,
+    program_index: u8,
+) -> Result<ApplicationImage, AppLoadError> {
     // 1. Load base application first (populates base tickets + base Program NCA/NCZ RomFS).
     let base_app = if base_is_xci {
-        load_application_from_xci(base_data, key_set, base)?
+        load_application_from_xci_at_index(base_data, key_set, base, program_index)?
     } else {
-        // `load_application_from_nsz` handles both plain `.nca` (NSP) and `.ncz` (NSZ) entries!
-        load_application_from_nsz(base_data, key_set, base)?
+        // `load_application_from_nsz_at_index` handles both plain `.nca` (NSP) and `.ncz` (NSZ)!
+        load_application_from_nsz_at_index(base_data, key_set, base, program_index)?
     };
 
     // 2. Open update NSP/NSZ, import update tickets, and find its Patch CNMT.
@@ -954,9 +1060,29 @@ pub fn load_application_with_update(
         .ok_or(AppLoadError::NoPatchMeta)?;
     validate_update_title_id(base_app.title_id, patch_cnmt.title_id)?;
 
-    let patch_prog_entry = patch_cnmt
-        .content_of(ContentType::Program)
-        .ok_or(AppLoadError::NoProgram)?;
+    let (upd_control, upd_icon) = read_nsz_control_at_index(
+        &upd_nsz,
+        update_nsp_data,
+        key_set,
+        &patch_cnmt,
+        program_index,
+    );
+
+    let Some(patch_prog_entry) = patch_cnmt
+        .content_of_index(ContentType::Program, program_index)
+        .or_else(|| {
+            (program_index == 0)
+                .then(|| patch_cnmt.content_of(ContentType::Program))
+                .flatten()
+        })
+    else {
+        // Update patch only touches other sub-program indices; keep this base sub-program.
+        return Ok(ApplicationImage {
+            control: upd_control.or(base_app.control),
+            icon_jpeg: upd_icon.or(base_app.icon_jpeg),
+            ..base_app
+        });
+    };
     let patch_prog_name = patch_prog_entry.nca_file_name();
     let (patch_is_ncz, patch_prog_data) = upd_nsz
         .open_nca_or_ncz(update_nsp_data, &patch_prog_name)
@@ -1131,9 +1257,7 @@ pub fn load_application_with_update(
         }
     }
 
-    // 5. Prefer update's Control NACP + icon when present.
-    let (upd_control, upd_icon) = read_nsz_control(&upd_nsz, update_nsp_data, key_set, &patch_cnmt);
-
+    // 5. Prefer update's Control NACP + icon when present (already read above).
     Ok(ApplicationImage {
         program,
         title_id: base_app.title_id,
@@ -1292,13 +1416,15 @@ fn metadata_from_control(
 }
 
 /// Read Control NCA NACP + icon from an NSZ package (handling `.nca` or `.ncz`).
-fn read_nsz_control(
+fn read_nsz_control_at_index(
     nsz: &Nsz,
     nsz_data: &[u8],
     key_set: &KeySet,
     cnmt: &ryujinx_libhac::cnmt::Cnmt,
+    program_index: u8,
 ) -> (Option<Nacp>, Option<Vec<u8>>) {
-    cnmt.content_of(ContentType::Control)
+    cnmt.content_of_index(ContentType::Control, program_index)
+        .or_else(|| cnmt.content_of(ContentType::Control))
         .and_then(|entry| nsz.open_nca_or_ncz(nsz_data, &entry.nca_file_name()))
         .and_then(|(ctrl_ncz, data)| {
             if ctrl_ncz {

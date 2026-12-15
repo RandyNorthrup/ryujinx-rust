@@ -36,8 +36,8 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use armeilleure::instructions::{
-    clear_supervisor_call_handler, clear_synchronization_handler, set_supervisor_call_handler,
-    set_synchronization_handler,
+    clear_cache_invalidation_handler, clear_supervisor_call_handler, clear_synchronization_handler,
+    set_cache_invalidation_handler, set_supervisor_call_handler, set_synchronization_handler,
 };
 use armeilleure::memory::MemoryManager;
 use armeilleure::state::{NativeContext, PState};
@@ -686,6 +686,35 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
             } else {
                 env.ctx.set_x(0, u64::from(NAMED_PORT_NOT_FOUND));
                 zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+            }
+        }
+        ryujinx_kernel::kernel::svc::CONTROL_CODE_MEMORY => {
+            let op = u32::try_from(env.ctx.get_x(1) & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+            let address = mask_addr(env.ctx.get_x(2));
+            let size = mask_addr(env.ctx.get_x(3));
+            let permission = u32::try_from(env.ctx.get_x(4) & 0xFFFF_FFFF).unwrap_or(0);
+            let mut guest = NativeGuestContext::new(env.ctx, env.space);
+            let res = if env.is_64bit {
+                env.kernel.handle_svc(svc, &mut guest, env.tid)
+            } else {
+                env.kernel.handle_svc_32(svc, &mut guest, env.tid)
+            };
+            if let Err(error) = res {
+                env.exit.svc_error = Some((svc, format!("{error:?}")));
+            } else if env.ctx.get_x(0) == 0 && size > 0 {
+                let end = address.saturating_add(size);
+                // CodeMemoryOperation: 1 = MapToOwner (RX/R), 3 = UnmapFromOwner.
+                if op == 1 && (permission & KMemoryPermission::EXECUTE.bits()) != 0 {
+                    if let Ok(mut ranges) = env.dynamic_code_ranges.write() {
+                        ranges.push((address, end));
+                    }
+                    (env.invalidate_jit)(address, end);
+                } else if op == 3 {
+                    if let Ok(mut ranges) = env.dynamic_code_ranges.write() {
+                        ranges.retain(|&(s, e)| !(s == address && e == end));
+                    }
+                    (env.invalidate_jit)(address, end);
+                }
             }
         }
         other => {
@@ -1505,7 +1534,7 @@ impl SysmoduleExecutor {
     #[allow(clippy::too_many_lines)]
     pub fn run_threaded(
         self,
-        server: ServerManager,
+        mut server: ServerManager,
     ) -> (ExitReason, Arc<Mutex<HostMappedAddressSpace>>) {
         let _timer_guard = ryujinx_common::system_interop::TimerResolutionGuard::new(1);
         let Self {
@@ -1561,6 +1590,10 @@ impl SysmoduleExecutor {
         let tier1_queued = Arc::new(Mutex::new(HashSet::with_capacity(8192)));
         let dynamic_code_ranges: DynamicCodeRanges = Arc::new(std::sync::RwLock::new(Vec::new()));
         let jit_epoch = Arc::new(AtomicU64::new(0));
+        server.register_service(
+            "jit:u",
+            Box::new(crate::jit_service::JitService::new(memory_base)),
+        );
         let shared = ThreadedShared {
             kernel,
             server: Arc::new(Mutex::new(server)),
@@ -1995,6 +2028,10 @@ fn run_coordinator(
                 {
                     handles.push(spawn_host_thread(start, shared, read, spawn_tx));
                 } else {
+                    eprintln!(
+                        "[run_threaded] WARNING: build_worker_start failed for tid={tid} (next_tls={:#x}, tls_end={tls_region_end:#x}); terminating thread",
+                        *next_tls
+                    );
                     let mut kernel = shared.kernel.lock();
                     kernel.terminate_thread_by_id(tid);
                     reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
@@ -2690,6 +2727,10 @@ fn install_supervisor_call_handler(
             }
         }
     }));
+    let icache_shared = shared.clone();
+    set_cache_invalidation_handler(Box::new(move |addr, size| {
+        invalidate_jit_range(&icache_shared, addr, addr.saturating_add(size));
+    }));
 }
 
 /// Open the env-gated per-dispatch block-trace writer (`RYUJINX_BLOCK_TRACE`,
@@ -3070,6 +3111,7 @@ fn run_guest_host_thread(
         run_guest_fast_loop(&mut l1, start, track_threads, &ctx, &activity, shared, read);
         release_held_core(&shared.sched_notify, tid, &activity);
         activity.is_paused.store(true, Ordering::Release);
+        clear_cache_invalidation_handler();
         clear_synchronization_handler();
         clear_supervisor_call_handler();
         retire_guest_thread(shared, tid);
@@ -3177,6 +3219,7 @@ fn run_guest_host_thread(
     }
     release_held_core(&shared.sched_notify, tid, &activity);
     activity.is_paused.store(true, Ordering::Release);
+    clear_cache_invalidation_handler();
     clear_synchronization_handler();
     clear_supervisor_call_handler();
     retire_guest_thread(shared, tid);
@@ -4553,10 +4596,7 @@ fn build_worker_start(
             let kt = kernel.thread(tid)?;
             (kt.entrypoint, kt.argument, kt.stack_top)
         };
-        let tls = *next_tls;
-        if tls + TLS_PAGES * PAGE_SIZE > tls_region_end {
-            return None;
-        }
+        let tls = kernel.find_free_tls_page(pid, *next_tls, TLS_PAGES, tls_region_end)?;
         kernel
             .map_process_region(
                 pid,

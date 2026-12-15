@@ -338,7 +338,15 @@ impl FileSystemProxy {
     /// save attribute names the calling application.
     fn resolve_attribute(&self, mut attribute: SaveDataAttribute) -> SaveDataAttribute {
         if attribute.program_id == 0 {
-            attribute.program_id = *self.program_id.lock();
+            let pid = *self.program_id.lock();
+            attribute.program_id = if attribute.ty
+                == crate::services::save_data::save_data_type::SYSTEM
+                || attribute.ty == crate::services::save_data::save_data_type::SYSTEM_BCAT
+            {
+                pid
+            } else {
+                pid & !0xF
+            };
         }
         attribute
     }

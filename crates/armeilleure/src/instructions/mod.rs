@@ -61,9 +61,10 @@ mod inst_emit_system32;
 pub(crate) mod math_helper;
 pub(crate) mod native_interface;
 pub use native_interface::{
-    SupervisorCallHandler, SynchronizationHandler, check_synchronization,
-    clear_supervisor_call_handler, clear_synchronization_handler, set_supervisor_call_handler,
-    set_synchronization_handler,
+    CacheInvalidationHandler, SupervisorCallHandler, SynchronizationHandler, check_synchronization,
+    clear_cache_invalidation_handler, clear_supervisor_call_handler, clear_synchronization_handler,
+    set_cache_invalidation_handler, set_supervisor_call_handler, set_synchronization_handler,
+    swap_synchronization_handler,
 };
 pub(crate) mod soft_fallback;
 #[allow(missing_docs)]

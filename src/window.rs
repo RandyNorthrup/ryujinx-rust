@@ -53,6 +53,9 @@ pub fn run_windowed(
     let event_loop = EventLoop::new().context("create winit event loop")?;
     let mut runner = WindowRunner::new(
         session,
+        opts.clone(),
+        config.clone(),
+        data_dir.to_path_buf(),
         opts.fullscreen,
         EmulatorConfig::screenshots_dir(data_dir),
     );
@@ -79,6 +82,10 @@ struct WindowRunner {
     gpu: Arc<dyn ryujinx_hle::gpu_executor::GpuExecutorHandle>,
     vulkan_window: Option<Arc<VulkanWindow>>,
     stop: Arc<AtomicBool>,
+    user_channel: ryujinx_horizon::services::am::SharedUserChannelPersistence,
+    launch_opts: LaunchOptions,
+    emulator_config: EmulatorConfig,
+    data_dir: PathBuf,
     pending_session: Option<PreparedSession>,
     emu_thread: Option<JoinHandle<RunReport>>,
     window: Option<Window>,
@@ -92,7 +99,14 @@ struct WindowRunner {
 }
 
 impl WindowRunner {
-    fn new(session: PreparedSession, start_fullscreen: bool, screenshots_dir: PathBuf) -> Self {
+    fn new(
+        session: PreparedSession,
+        launch_opts: LaunchOptions,
+        emulator_config: EmulatorConfig,
+        data_dir: PathBuf,
+        start_fullscreen: bool,
+        screenshots_dir: PathBuf,
+    ) -> Self {
         let now = Instant::now();
         Self {
             title_id: session.title_id,
@@ -110,6 +124,10 @@ impl WindowRunner {
             gpu: Arc::clone(&session.gpu),
             vulkan_window: session.vulkan_window.clone(),
             stop: Arc::clone(&session.stop),
+            user_channel: Arc::clone(&session.user_channel),
+            launch_opts,
+            emulator_config,
+            data_dir,
             pending_session: Some(session),
             emu_thread: None,
             window: None,
@@ -445,6 +463,71 @@ impl ApplicationHandler for WindowRunner {
             .as_ref()
             .is_some_and(JoinHandle::is_finished)
         {
+            let next_program = self
+                .user_channel
+                .lock()
+                .ok()
+                .and_then(|mut uc| uc.take_pending_restart());
+            if let Some(next_idx) = next_program {
+                self.shutdown_surface();
+                let program_index = u8::try_from(next_idx).unwrap_or(0);
+                tracing::info!(
+                    program_index,
+                    "ExecuteProgram requested in-window relaunch into sub-program"
+                );
+                match PreparedSession::prepare_with_program_index(
+                    &self.launch_opts,
+                    &self.emulator_config,
+                    &self.data_dir,
+                    program_index,
+                    Arc::clone(&self.user_channel),
+                ) {
+                    Ok(session) => {
+                        self.title_id = session.title_id;
+                        self.title_name = session.title_name.clone();
+                        self.backend_name = session.backend_name.clone();
+                        self.hid_state = Arc::clone(&session.hid_state);
+                        self.displays = Arc::clone(&session.displays);
+                        self.applet = Arc::clone(&session.applet);
+                        self.audio_driver = Arc::clone(&session.audio_driver);
+                        self.gpu = Arc::clone(&session.gpu);
+                        self.vulkan_window = session.vulkan_window.clone();
+                        self.stop = Arc::clone(&session.stop);
+                        self.last_frame_count = 0;
+                        if let (Some(win), Some(vw)) = (&self.window, &self.vulkan_window) {
+                            let size = win.inner_size();
+                            if let (Ok(dh), Ok(wh)) = (win.display_handle(), win.window_handle()) {
+                                #[allow(unsafe_code)]
+                                // SAFETY: `win` outlives the surface detached in `shutdown_surface`.
+                                let res = unsafe {
+                                    vw.attach_surface(
+                                        dh.as_raw(),
+                                        wh.as_raw(),
+                                        size.width.max(1),
+                                        size.height.max(1),
+                                    )
+                                };
+                                if let Err(err) = res {
+                                    tracing::warn!(error = %err, "failed to re-attach Vulkan surface after ExecuteProgram");
+                                }
+                            }
+                        }
+                        self.refresh_title(0);
+                        match session.spawn() {
+                            Ok(handle) => {
+                                self.emu_thread = Some(handle);
+                                return;
+                            }
+                            Err(err) => {
+                                tracing::error!(error = %err, "failed to spawn relaunched sub-program");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, program_index, "failed to prepare relaunched sub-program");
+                    }
+                }
+            }
             self.shutdown_surface();
             self.window = None;
             event_loop.exit();
