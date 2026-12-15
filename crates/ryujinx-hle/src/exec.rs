@@ -30,12 +30,15 @@
 #![allow(unsafe_code)] // JIT execution + the synchronous supervisor-call handler.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use armeilleure::instructions::{clear_supervisor_call_handler, set_supervisor_call_handler};
+use armeilleure::instructions::{
+    clear_supervisor_call_handler, clear_synchronization_handler, set_supervisor_call_handler,
+    set_synchronization_handler,
+};
 use armeilleure::memory::MemoryManager;
 use armeilleure::state::{NativeContext, PState};
 use armeilleure::translation::{GuestFunction, TranslatedFunction, Translator};
@@ -300,6 +303,13 @@ impl SysmoduleExecutor {
         } else {
             usize::from(image.main_thread_priority)
         };
+        let default_core = usize::from(image.main_thread_core).min(GUEST_CORES - 1);
+        tracing::debug!(
+            title_id = format_args!("{title_id:016x}"),
+            main_priority,
+            default_core,
+            "configured process main thread scheduling from NPDM"
+        );
         // In 32-bit and 36-bit deprecated Horizon layouts, code, stack, and TLS
         // share the initial region (`[0x20_0000, 0x4000_0000)` / `[0x800_0000,
         // 0x8000_0000)`). Place stack and TLS cleanly past the laid-out code
@@ -361,6 +371,7 @@ impl SysmoduleExecutor {
         // the application; bare test `NSO`s are not. C# sets the equivalent flag
         // when the application loader creates the process.
         kernel.set_process_is_application(pid, image.is_application);
+        kernel.set_process_default_cpu_core(pid, default_core);
         let user_exception_context = map_thread_local_pages(&mut kernel, pid, tls_addr);
 
         // The image bytes now have backing pages committed (the memfd pages start
@@ -374,7 +385,15 @@ impl SysmoduleExecutor {
         // SetProcessMemoryPermission).
         apply_text_permissions(&mut kernel, pid, image, code_base, image_end_offset);
 
-        let tid = kernel.create_thread(pid, "main", entry, 0, stack_top, main_priority, 0);
+        let tid = kernel.create_thread(
+            pid,
+            "main",
+            entry,
+            0,
+            stack_top,
+            main_priority,
+            default_core,
+        );
         let thread_handle = kernel
             .generate_thread_handle(pid, tid)
             .expect("main thread handle");
@@ -1118,10 +1137,46 @@ impl ThreadContextSnapshot {
     }
 }
 
-/// Per-thread cooperative pause & register snapshot state for
-/// `svcSetThreadActivity` (0x32) and `svcGetThreadContext3` (0x33).
+/// Sentinel stored in `SchedNotify::selected_cores` when a virtual core is idle.
+const NO_SELECTED_TID: u32 = u32::MAX;
+/// Sentinel stored in `ThreadActivityState::held_core` when the thread does not
+/// currently hold exclusive execution ownership of any virtual core.
+const NO_HELD_CORE: u8 = u8::MAX;
+/// `ThreadActivityState::sched_flags` bit 0: thread is not selected on any of the 4 virtual cores.
+const SCHED_FLAG_NOT_SELECTED: u8 = 1 << 0;
+/// `ThreadActivityState::sched_flags` bit 1: thread is paused via `svcSetThreadActivity`.
+const SCHED_FLAG_ACTIVITY_PAUSE: u8 = 1 << 1;
+/// `ThreadActivityState::sched_flags` bit 2: thread was migrated to a different
+/// virtual core and must release its old `CoreSlot` and acquire the new one.
+const SCHED_FLAG_MIGRATE: u8 = 1 << 2;
+
+/// Per-virtual-core execution gate enforcing strict single-thread-per-core
+/// Horizon OS mutual exclusion: at most one host thread may execute guest JIT
+/// instructions on virtual core `c` at any instant.
+struct CoreSlot {
+    owner: Mutex<Option<ThreadId>>,
+    cvar: Condvar,
+}
+
+impl CoreSlot {
+    fn new() -> Self {
+        Self {
+            owner: Mutex::new(None),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+/// Per-thread scheduler selection, cooperative pause & register snapshot state
+/// (shared between the 4-core Horizon scheduler and `svcSetThreadActivity` /
+/// `svcGetThreadContext3`).
 struct ThreadActivityState {
-    pause_requested: AtomicBool,
+    /// Bitmask of [`SCHED_FLAG_NOT_SELECTED`] and [`SCHED_FLAG_ACTIVITY_PAUSE`].
+    /// Checked with a single `Relaxed` load on the hot JIT dispatch loop.
+    sched_flags: AtomicU8,
+    /// Virtual core index (`0..4`) currently exclusively held by this thread,
+    /// or [`NO_HELD_CORE`] when parked / in SVC / compiling.
+    held_core: AtomicU8,
     is_paused: AtomicBool,
     snapshot: Mutex<ThreadContextSnapshot>,
 }
@@ -1129,9 +1184,112 @@ struct ThreadActivityState {
 impl ThreadActivityState {
     fn new() -> Self {
         Self {
-            pause_requested: AtomicBool::new(false),
+            sched_flags: AtomicU8::new(SCHED_FLAG_NOT_SELECTED),
+            held_core: AtomicU8::new(NO_HELD_CORE),
             is_paused: AtomicBool::new(false),
             snapshot: Mutex::new(ThreadContextSnapshot::default()),
+        }
+    }
+}
+
+/// Shared scheduler notification handles accessed under `kernel.lock()` from
+/// SVCs, `KTimeManager` timeouts, `tick_services`, and thread startup/exit.
+#[derive(Clone)]
+struct SchedNotify {
+    /// Currently selected guest `ThreadId` per virtual core `0..4`, or [`NO_SELECTED_TID`].
+    selected_cores: Arc<[AtomicU32; 4]>,
+    /// Per-virtual-core mutual-exclusion gates ensuring zero concurrent guest
+    /// execution overlap between two threads assigned to the same virtual core.
+    core_slots: Arc<[CoreSlot; 4]>,
+    /// Per-thread scheduler & cooperative pause state.
+    thread_activity: Arc<Mutex<HashMap<ThreadId, Arc<ThreadActivityState>>>>,
+    /// Host-thread handles by guest thread id, for unparking.
+    registry: Arc<Mutex<HashMap<ThreadId, Thread>>>,
+}
+
+impl SchedNotify {
+    fn new() -> Self {
+        Self {
+            selected_cores: Arc::new(std::array::from_fn(|_| AtomicU32::new(NO_SELECTED_TID))),
+            core_slots: Arc::new(std::array::from_fn(|_| CoreSlot::new())),
+            thread_activity: Arc::new(Mutex::new(HashMap::new())),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn is_selected(&self, tid: ThreadId) -> bool {
+        self.selected_core_of(tid).is_some()
+    }
+
+    fn selected_core_of(&self, tid: ThreadId) -> Option<usize> {
+        for (c, slot) in self.selected_cores.iter().enumerate() {
+            if slot.load(Ordering::Acquire) == tid {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn selected_snapshot(&self) -> [Option<ThreadId>; 4] {
+        std::array::from_fn(|c| {
+            let v = self.selected_cores[c].load(Ordering::Acquire);
+            (v != NO_SELECTED_TID).then_some(v)
+        })
+    }
+
+    fn notify_all_core_slots(&self) {
+        for slot in self.core_slots.iter() {
+            let _guard = slot.owner.lock().expect("core_slot");
+            slot.cvar.notify_all();
+        }
+    }
+}
+
+/// Release this thread's exclusive execution hold on its virtual core (if any),
+/// waking any newly-selected thread waiting to enter that core.
+fn release_held_core(notify: &SchedNotify, tid: ThreadId, activity: &ThreadActivityState) {
+    let c = activity.held_core.swap(NO_HELD_CORE, Ordering::AcqRel);
+    if (c as usize) < 4 {
+        let slot = &notify.core_slots[c as usize];
+        let mut owner = slot.owner.lock().expect("core_slot");
+        if *owner == Some(tid) {
+            *owner = None;
+            slot.cvar.notify_all();
+        }
+    }
+}
+
+/// Re-run the 4-core Horizon priority scheduler under an already-held `kernel`
+/// lock, publish the selected threads to `notify.selected_cores`, update every
+/// registered thread's `SCHED_FLAG_NOT_SELECTED` bit, and unpark any thread
+/// that is now selected and parked.
+fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) {
+    let selected = kernel.select_scheduled_threads();
+    for (c, sel) in selected.iter().enumerate() {
+        notify.selected_cores[c].store(sel.unwrap_or(NO_SELECTED_TID), Ordering::Release);
+    }
+    let activity_map = notify.thread_activity.lock().expect("thread_activity");
+    let registry = notify.registry.lock().expect("registry");
+    for (&other_tid, act) in activity_map.iter() {
+        if let Some(target_core) = selected.iter().position(|&s| s == Some(other_tid)) {
+            let held = act.held_core.load(Ordering::Acquire);
+            if held < 4 && usize::from(held) != target_core {
+                act.sched_flags
+                    .fetch_or(SCHED_FLAG_MIGRATE, Ordering::Release);
+            }
+            let prev = act
+                .sched_flags
+                .fetch_and(!SCHED_FLAG_NOT_SELECTED, Ordering::AcqRel);
+            if (prev & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+                && ((prev & SCHED_FLAG_NOT_SELECTED) != 0 || act.is_paused.load(Ordering::Acquire))
+            {
+                if let Some(handle) = registry.get(&other_tid) {
+                    handle.unpark();
+                }
+            }
+        } else {
+            act.sched_flags
+                .fetch_or(SCHED_FLAG_NOT_SELECTED, Ordering::Release);
         }
     }
 }
@@ -1169,6 +1327,8 @@ struct ThreadedShared {
     tier1_tx: mpsc::SyncSender<(u64, bool)>,
     /// Deduplication set for pending/completed Tier-1 promotion requests.
     tier1_queued: Arc<Mutex<HashSet<(u64, bool)>>>,
+    /// Scheduler core selection + per-thread activity/unpark notification.
+    sched_notify: SchedNotify,
     /// Cooperative pause & register snapshots per guest thread (`svcSetThreadActivity`).
     thread_activity: Arc<Mutex<HashMap<ThreadId, Arc<ThreadActivityState>>>>,
     /// Host-thread handles by guest thread id, for unparking.
@@ -1284,39 +1444,34 @@ impl GuestContext for SpaceOnlyGuest<'_> {
 fn build_time_manager(
     kernel: &Arc<FairMutex<KernelContext>>,
     space: &Arc<Mutex<HostMappedAddressSpace>>,
-    registry: &Arc<Mutex<HashMap<ThreadId, Thread>>>,
+    sched_notify: &SchedNotify,
 ) -> Arc<KTimeManager> {
     let kernel = Arc::clone(kernel);
     let space = Arc::clone(space);
-    let registry = Arc::clone(registry);
+    let sched_notify = sched_notify.clone();
     Arc::new(KTimeManager::new_with_generation(move |tid, generation| {
-        let woke = {
-            let mut kernel_guard = kernel.lock();
-            let mut space_guard = space.lock().expect("space");
-            let watch_on = SYNC_WATCH.get().is_some_and(|v| !v.is_empty());
-            let before = if watch_on {
-                kernel_guard.describe_thread_wait(tid)
-            } else {
-                None
-            };
-            let mut guest = SpaceOnlyGuest(&mut space_guard);
-            let woke = kernel_guard
-                .condvar_timeout_with_memory_for_generation(&mut guest, tid, generation);
-            if watch_on && before.is_some() {
-                let after = kernel_guard.describe_thread_wait(tid);
-                eprintln!(
-                    "[sync-watch] timeout tid={tid} woke={woke} before={before:?} after={after:?}"
-                );
-            }
-            drop(space_guard);
-            drop(kernel_guard);
-            woke
+        let mut kernel_guard = kernel.lock();
+        let mut space_guard = space.lock().expect("space");
+        let watch_on = SYNC_WATCH.get().is_some_and(|v| !v.is_empty());
+        let before = if watch_on {
+            kernel_guard.describe_thread_wait(tid)
+        } else {
+            None
         };
-        if woke {
-            if let Some(handle) = registry.lock().expect("registry").get(&tid) {
-                handle.unpark();
-            }
+        let mut guest = SpaceOnlyGuest(&mut space_guard);
+        let woke =
+            kernel_guard.condvar_timeout_with_memory_for_generation(&mut guest, tid, generation);
+        if watch_on && before.is_some() {
+            let after = kernel_guard.describe_thread_wait(tid);
+            eprintln!(
+                "[sync-watch] timeout tid={tid} woke={woke} before={before:?} after={after:?}"
+            );
         }
+        drop(space_guard);
+        if woke {
+            reconcile_schedule_locked(&mut kernel_guard, &sched_notify);
+        }
+        drop(kernel_guard);
     }))
 }
 
@@ -1341,6 +1496,7 @@ impl SysmoduleExecutor {
         self,
         server: ServerManager,
     ) -> (ExitReason, Arc<Mutex<HostMappedAddressSpace>>) {
+        let _timer_guard = ryujinx_common::system_interop::TimerResolutionGuard::new(1);
         let Self {
             space,
             kernel,
@@ -1361,8 +1517,8 @@ impl SysmoduleExecutor {
         let addr_space_size = space.address_space_size();
         let kernel = Arc::new(FairMutex::new(kernel));
         let space = Arc::new(Mutex::new(space));
-        let registry: Arc<Mutex<HashMap<ThreadId, Thread>>> = Arc::new(Mutex::new(HashMap::new()));
-        let time_manager = build_time_manager(&kernel, &space, &registry);
+        let sched_notify = SchedNotify::new();
+        let time_manager = build_time_manager(&kernel, &space, &sched_notify);
         let translator = Arc::new(Translator::new());
         let jit_l2: JitL2Cache = Arc::new(RwLock::new(HashMap::with_capacity(8192)));
         let fast_table = if is_64bit {
@@ -1406,8 +1562,9 @@ impl SysmoduleExecutor {
             fast_table,
             tier1_tx,
             tier1_queued,
-            thread_activity: Arc::new(Mutex::new(HashMap::new())),
-            registry,
+            thread_activity: Arc::clone(&sched_notify.thread_activity),
+            registry: Arc::clone(&sched_notify.registry),
+            sched_notify,
             spawned: Arc::new(Mutex::new(HashSet::new())),
             time_manager,
             blocks: Arc::new(AtomicU64::new(0)),
@@ -1451,6 +1608,12 @@ impl SysmoduleExecutor {
             is_main: true,
         };
         shared.spawned.lock().expect("spawned").insert(main.tid);
+        // Perform initial core selection so the main thread is selected on its
+        // core before its host thread starts executing.
+        {
+            let mut kernel_guard = shared.kernel.lock();
+            reconcile_schedule_locked(&mut kernel_guard, &shared.sched_notify);
+        }
 
         let (spawn_tx, spawn_rx) = mpsc::channel::<ThreadId>();
         let mut handles: Vec<JoinHandle<()>> =
@@ -1466,8 +1629,13 @@ impl SysmoduleExecutor {
             tls_region_end,
         );
 
-        // Stop everyone and wake any parked threads so they observe the stop.
+        if std::env::var_os("RYUJINX_DUMP_ON_STOP").is_some() {
+            dump_threaded_state(&shared);
+        }
+
+        // Stop everyone and wake any parked/waiting threads so they observe the stop.
         shared.stop.store(true, Ordering::Release);
+        shared.sched_notify.notify_all_core_slots();
         for handle in shared.registry.lock().expect("registry").values() {
             handle.unpark();
         }
@@ -1802,13 +1970,23 @@ fn run_coordinator(
     let trace = std::env::var("RYUJINX_EXEC_TRACE").is_ok();
     let started = Instant::now();
     let mut last_log = started;
+    let service_period_ns: u64 = 5_000_000;
+    let preemption_period_ns: u64 = 10_000_000;
+    let guest_start_ns =
+        ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
+    let mut next_service_tick_ns = guest_start_ns.saturating_add(service_period_ns);
+    let mut next_preemption_ns = guest_start_ns.saturating_add(preemption_period_ns);
     loop {
-        match spawn_rx.recv_timeout(Duration::from_millis(5)) {
+        match spawn_rx.recv_timeout(Duration::from_millis(1)) {
             Ok(tid) => {
                 if let Some(start) =
                     build_worker_start(shared, shared.pid, tid, next_tls, tls_region_end)
                 {
                     handles.push(spawn_host_thread(start, shared, read, spawn_tx));
+                } else {
+                    let mut kernel = shared.kernel.lock();
+                    kernel.terminate_thread_by_id(tid);
+                    reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1819,7 +1997,22 @@ fn run_coordinator(
                 {
                     return false;
                 }
-                tick_services(shared);
+                let guest_now_ns = ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
+                let run_service_hooks = guest_now_ns >= next_service_tick_ns;
+                if run_service_hooks {
+                    next_service_tick_ns = next_service_tick_ns.saturating_add(service_period_ns);
+                    if guest_now_ns.saturating_sub(next_service_tick_ns) > service_period_ns * 4 {
+                        next_service_tick_ns = guest_now_ns.saturating_add(service_period_ns);
+                    }
+                }
+                let rotate_preemption = guest_now_ns >= next_preemption_ns;
+                if rotate_preemption {
+                    next_preemption_ns = next_preemption_ns.saturating_add(preemption_period_ns);
+                    if guest_now_ns.saturating_sub(next_preemption_ns) > preemption_period_ns * 4 {
+                        next_preemption_ns = guest_now_ns.saturating_add(preemption_period_ns);
+                    }
+                }
+                tick_services(shared, run_service_hooks, rotate_preemption);
                 if trace && last_log.elapsed() >= Duration::from_secs(1) {
                     eprintln!(
                         "[run_threaded] {} blocks, {} host threads, {:?} elapsed",
@@ -1844,8 +2037,9 @@ fn run_coordinator(
 /// moving PCs = still making progress.
 fn dump_threaded_state(shared: &ThreadedShared) {
     eprintln!(
-        "[run_threaded] capped after {} blocks; thread states:",
-        shared.blocks.load(Ordering::Relaxed)
+        "[run_threaded] capped after {} blocks; selected={:?}; thread states:",
+        shared.blocks.load(Ordering::Relaxed),
+        shared.sched_notify.selected_snapshot(),
     );
     let lines: Vec<String> = {
         let kernel = shared.kernel.lock();
@@ -1856,8 +2050,17 @@ fn dump_threaded_state(shared: &ThreadedShared) {
         let lines = tids
             .into_iter()
             .map(|tid| {
-                let runnable = kernel.thread(tid).is_some_and(KThread::is_runnable);
-                let terminated = kernel.thread(tid).is_some_and(|t| t.terminated);
+                let (runnable, terminated, prio, active_core, pref_core, affinity) =
+                    kernel.thread(tid).map_or((false, false, 0, 0, 0, 0), |t| {
+                        (
+                            t.is_runnable(),
+                            t.terminated,
+                            t.priority,
+                            t.active_core,
+                            t.preferred_core,
+                            t.affinity_mask,
+                        )
+                    });
                 let pc = pcs.get(&tid).copied().unwrap_or_default();
                 let wait = if runnable {
                     String::new()
@@ -1867,7 +2070,7 @@ fn dump_threaded_state(shared: &ThreadedShared) {
                         .map_or_else(|| " wait=<none>".to_string(), |w| format!(" wait=[{w}]"))
                 };
                 format!(
-                    "[run_threaded]   tid={tid} runnable={runnable} terminated={terminated} last_pc={pc:#x}{wait}"
+                    "[run_threaded]   tid={tid} prio={prio} core={active_core}(pref={pref_core},mask={affinity:#x}) runnable={runnable} terminated={terminated} last_pc={pc:#x}{wait}"
                 )
             })
             .collect();
@@ -2272,11 +2475,6 @@ fn init_thread_registers(ctx: &NativeContext, start: &ThreadStart, shared: &Thre
         ctx.set_pstate_flag(PState::TFlag, start.is_thumb);
     }
     ctx.set_tpidr_ro_el0(i64::from_ne_bytes(start.tpidr_ro.to_ne_bytes()));
-    shared
-        .registry
-        .lock()
-        .expect("registry")
-        .insert(start.tid, thread::current());
 }
 
 /// Parse a hex (optionally `0x`-prefixed) guest address from environment variable
@@ -2446,12 +2644,13 @@ fn dispatch_should_break(
     false
 }
 
-/// Install the synchronous supervisor-call handler for this thread, dispatching
-/// each `svc` through [`service_threaded_svc`] with the thread's live context.
+/// Install the synchronous supervisor-call handler and loop-back-edge
+/// synchronization handler for this thread.
 fn install_supervisor_call_handler(
     ctx_ptr: *const NativeContext,
     tid: ThreadId,
     ipc_buffer: u64,
+    activity: &Arc<ThreadActivityState>,
     shared: &ThreadedShared,
     spawn_tx: &mpsc::Sender<ThreadId>,
 ) {
@@ -2462,6 +2661,22 @@ fn install_supervisor_call_handler(
         let ctx = unsafe { &*ctx_ptr };
         let svc = u32::from_ne_bytes(imm.to_ne_bytes());
         service_threaded_svc(svc, ctx, tid, ipc_buffer, &handler_shared, &handler_spawn);
+    }));
+    let sync_shared = shared.clone();
+    let sync_activity = Arc::clone(activity);
+    set_synchronization_handler(Box::new(move || {
+        // SAFETY: `ctx` lives on the running thread for the whole `execute` call.
+        let ctx = unsafe { &*ctx_ptr };
+        if sync_shared.stop.load(Ordering::Relaxed) {
+            release_held_core(&sync_shared.sched_notify, tid, &sync_activity);
+            ctx.stop_running();
+            return;
+        }
+        if sync_activity.sched_flags.load(Ordering::Relaxed) != 0 {
+            if !wait_until_selected_or_stop(&sync_activity, tid, ctx.get_x(30), ctx, &sync_shared) {
+                ctx.stop_running();
+            }
+        }
     }));
 }
 
@@ -2522,11 +2737,14 @@ fn invalidate_jit_range(shared: &ThreadedShared, start: u64, end: u64) {
 /// Resolve `(pc, is_thumb)` via per-thread direct-mapped L1 -> shared L2 ->
 /// Tier-0 compile, triggering background Tier-1 promotion once hot.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn lookup_or_translate(
     l1: &mut [L1CacheEntry; L1_CACHE_SLOTS],
     l1_epoch: &mut u64,
     pc: u64,
     is_thumb: bool,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
     shared: &ThreadedShared,
     read: &impl Fn(u64) -> Option<u32>,
 ) -> Option<(GuestFunction, u64)> {
@@ -2561,15 +2779,18 @@ fn lookup_or_translate(
             return Some((func, slot.guest_size));
         }
     }
-    lookup_l2_or_compile(slot, key, pc, is_thumb, shared, read)
+    lookup_l2_or_compile(slot, key, pc, is_thumb, tid, activity, shared, read)
 }
 
 #[cold]
+#[allow(clippy::too_many_arguments)]
 fn lookup_l2_or_compile(
     slot: &mut L1CacheEntry,
     key: u64,
     pc: u64,
     is_thumb: bool,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
     shared: &ThreadedShared,
     read: &impl Fn(u64) -> Option<u32>,
 ) -> Option<(GuestFunction, u64)> {
@@ -2593,7 +2814,10 @@ fn lookup_l2_or_compile(
         slot.hits = 0;
         return Some((found.func(), found.guest_size()));
     }
-    // 2. Compile Tier-0 outside the L2 lock so other threads compile/execute freely.
+    // 2. Release our virtual core during cold Tier-0 Cranelift compilation so
+    // another thread preempting this core is never blocked by compilation, and
+    // we must re-acquire our virtual core before executing the compiled block.
+    release_held_core(&shared.sched_notify, tid, activity);
     let compiled = {
         let _jit_guard =
             ryujinx_common::performance_counter::PerformanceCounter::enter_jit_compile();
@@ -2619,22 +2843,24 @@ fn lookup_l2_or_compile(
     Some((entry.func(), entry.guest_size()))
 }
 
-/// Enter cooperative activity pause requested by another thread's
-/// `svcSetThreadActivity(handle, paused=true)`, snapshotting live guest
-/// registers so `svcGetThreadContext3` observes an exact quiescent state.
+/// Park the host thread while deselected by the 4-core Horizon scheduler or
+/// cooperatively paused by `svcSetThreadActivity(handle, paused=true)`,
+/// snapshotting live guest registers so `svcGetThreadContext3` observes an
+/// exact quiescent state, and acquire exclusive ownership of its selected
+/// virtual core before returning `true`.
 #[cold]
-fn enter_activity_pause(
+fn wait_until_selected_or_stop(
     activity: &ThreadActivityState,
+    tid: ThreadId,
     pc: u64,
     ctx: &NativeContext,
     shared: &ThreadedShared,
-) {
+) -> bool {
     *activity.snapshot.lock().expect("activity snapshot") = ThreadContextSnapshot::capture(ctx, pc);
     activity.is_paused.store(true, Ordering::Release);
-    while activity.pause_requested.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
-        thread::park_timeout(Duration::from_millis(2));
-    }
+    let acquired = acquire_selected_core_or_park(shared, tid, activity);
     activity.is_paused.store(false, Ordering::Release);
+    acquired
 }
 
 /// Production zero-overhead dispatch fast path: lock-free flat table for
@@ -2665,9 +2891,10 @@ fn run_guest_fast_loop(
     let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
 
     while !shared.stop.load(Ordering::Relaxed) {
-        if activity.pause_requested.load(Ordering::Relaxed) {
-            enter_activity_pause(activity, pc, ctx, shared);
-            if shared.stop.load(Ordering::Acquire) {
+        if activity.sched_flags.load(Ordering::Relaxed) != 0
+            || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+        {
+            if !wait_until_selected_or_stop(activity, tid, pc, ctx, shared) || !ctx.get_running() {
                 break;
             }
         }
@@ -2684,18 +2911,38 @@ fn run_guest_fast_loop(
                 }
                 f
             } else {
-                let Some((f, _)) = lookup_or_translate(l1, &mut l1_epoch, pc, false, shared, read)
+                let Some((f, _)) =
+                    lookup_or_translate(l1, &mut l1_epoch, pc, false, tid, activity, shared, read)
                 else {
                     break;
                 };
+                if activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+                    || activity.sched_flags.load(Ordering::Relaxed) != 0
+                {
+                    if !wait_until_selected_or_stop(activity, tid, pc, ctx, shared)
+                        || !ctx.get_running()
+                    {
+                        break;
+                    }
+                }
                 f
             }
         } else {
             let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
-            let Some((f, _)) = lookup_or_translate(l1, &mut l1_epoch, pc, is_thumb, shared, read)
+            let Some((f, _)) =
+                lookup_or_translate(l1, &mut l1_epoch, pc, is_thumb, tid, activity, shared, read)
             else {
                 break;
             };
+            if activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+                || activity.sched_flags.load(Ordering::Relaxed) != 0
+            {
+                if !wait_until_selected_or_stop(activity, tid, pc, ctx, shared)
+                    || !ctx.get_running()
+                {
+                    break;
+                }
+            }
             f
         };
         ryujinx_cpu::guest_fault::set_current_guest_pc(pc);
@@ -2737,13 +2984,34 @@ fn run_guest_host_thread(
 
     let (tid, ipc_buffer, is_main) = (start.tid, start.ipc_buffer, start.is_main);
     let activity = Arc::new(ThreadActivityState::new());
-    shared
-        .thread_activity
-        .lock()
-        .expect("thread_activity")
-        .insert(tid, Arc::clone(&activity));
+    // Register in `thread_activity` and `registry` under `kernel.lock()` while
+    // reading `selected_cores`, so `reconcile_schedule_locked` can never race
+    // this thread's initial selection state.
+    {
+        let kernel = shared.kernel.lock();
+        let is_sel = shared.sched_notify.is_selected(tid);
+        let act_paused = kernel.thread(tid).is_some_and(|t| t.activity_paused);
+        let init_flags = if is_sel { 0 } else { SCHED_FLAG_NOT_SELECTED }
+            | if act_paused {
+                SCHED_FLAG_ACTIVITY_PAUSE
+            } else {
+                0
+            };
+        activity.sched_flags.store(init_flags, Ordering::Release);
+        shared
+            .thread_activity
+            .lock()
+            .expect("thread_activity")
+            .insert(tid, Arc::clone(&activity));
+        shared
+            .registry
+            .lock()
+            .expect("registry")
+            .insert(tid, thread::current());
+        drop(kernel);
+    }
     let ctx_ptr: *const NativeContext = &raw const ctx;
-    install_supervisor_call_handler(ctx_ptr, tid, ipc_buffer, shared, spawn_tx);
+    install_supervisor_call_handler(ctx_ptr, tid, ipc_buffer, &activity, shared, spawn_tx);
 
     let mut l1: Box<[L1CacheEntry; L1_CACHE_SLOTS]> = vec![L1CacheEntry::EMPTY; L1_CACHE_SLOTS]
         .into_boxed_slice()
@@ -2788,8 +3056,11 @@ fn run_guest_host_thread(
 
     if !has_diagnostics {
         run_guest_fast_loop(&mut l1, start, track_threads, &ctx, &activity, shared, read);
+        release_held_core(&shared.sched_notify, tid, &activity);
         activity.is_paused.store(true, Ordering::Release);
+        clear_synchronization_handler();
         clear_supervisor_call_handler();
+        retire_guest_thread(shared, tid);
         return;
     }
 
@@ -2801,18 +3072,35 @@ fn run_guest_host_thread(
     let mut spin_pos: usize = 0;
     let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
     while !shared.stop.load(Ordering::Acquire) {
-        if activity.pause_requested.load(Ordering::Relaxed) {
-            enter_activity_pause(&activity, pc, &ctx, shared);
-            if shared.stop.load(Ordering::Acquire) {
+        if activity.sched_flags.load(Ordering::Relaxed) != 0
+            || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+        {
+            if !wait_until_selected_or_stop(&activity, tid, pc, &ctx, shared) || !ctx.get_running()
+            {
                 break;
             }
         }
         let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
-        let Some((func, guest_size)) =
-            lookup_or_translate(&mut l1, &mut l1_epoch, pc, is_thumb, shared, read)
-        else {
+        let Some((func, guest_size)) = lookup_or_translate(
+            &mut l1,
+            &mut l1_epoch,
+            pc,
+            is_thumb,
+            tid,
+            &activity,
+            shared,
+            read,
+        ) else {
             break;
         };
+        if activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+            || activity.sched_flags.load(Ordering::Relaxed) != 0
+        {
+            if !wait_until_selected_or_stop(&activity, tid, pc, &ctx, shared) || !ctx.get_running()
+            {
+                break;
+            }
+        }
         #[cfg(not(feature = "cpu-shadow"))]
         let _ = guest_size;
         if let Some(trace) = block_trace.as_mut() {
@@ -2875,8 +3163,21 @@ fn run_guest_host_thread(
     if spin_enabled {
         dump_spin_trace_with_simd(&spin_buf, spin_pos, &ctx, shared.memory_base);
     }
+    release_held_core(&shared.sched_notify, tid, &activity);
     activity.is_paused.store(true, Ordering::Release);
+    clear_synchronization_handler();
     clear_supervisor_call_handler();
+    retire_guest_thread(shared, tid);
+}
+
+/// Ensure a retiring guest thread is terminated/unscheduled in the kernel and
+/// reschedule its virtual core so any waiting thread runs immediately.
+fn retire_guest_thread(shared: &ThreadedShared, tid: ThreadId) {
+    let mut kernel = shared.kernel.lock();
+    if kernel.thread(tid).is_some_and(|t| !t.terminated) {
+        kernel.terminate_thread_by_id(tid);
+    }
+    reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
 }
 
 /// Dump the spin trace plus the SIMD/FP register state at the stop point. The
@@ -3163,6 +3464,18 @@ fn service_threaded_svc(
     let is_condvar_wait = svc == ryujinx_kernel::kernel::svc::WAIT_PROCESS_WIDE_KEY_ATOMIC;
     let is_arbiter_wait = svc == ryujinx_kernel::kernel::svc::WAIT_FOR_ADDRESS;
     let is_sync_wait = svc == ryujinx_kernel::kernel::svc::WAIT_SYNCHRONIZATION;
+    let is_readonly_nonblocking_svc = matches!(
+        svc,
+        ryujinx_kernel::kernel::svc::GET_SYSTEM_TICK
+            | ryujinx_kernel::kernel::svc::GET_CURRENT_PROCESSOR_NUMBER
+            | ryujinx_kernel::kernel::svc::GET_THREAD_ID
+            | ryujinx_kernel::kernel::svc::GET_PROCESS_ID
+            | ryujinx_kernel::kernel::svc::GET_INFO
+            | ryujinx_kernel::kernel::svc::QUERY_MEMORY
+            | ryujinx_kernel::kernel::svc::GET_THREAD_PRIORITY
+            | ryujinx_kernel::kernel::svc::GET_THREAD_CORE_MASK
+            | ryujinx_kernel::kernel::svc::OUTPUT_DEBUG_STRING
+    );
     let raw_wait_timeout = read_blocking_svc_timeout(svc, ctx, shared.is_64bit);
     let my_activity = shared
         .thread_activity
@@ -3170,16 +3483,44 @@ fn service_threaded_svc(
         .expect("thread_activity")
         .get(&tid)
         .cloned();
+    if svc == ryujinx_kernel::kernel::svc::GET_CURRENT_PROCESSOR_NUMBER {
+        // Mirror C# `Syscall.GetCurrentProcessorNumber` (`Horizon.CurrentThread.CurrentCore`):
+        // report the virtual core this thread is *actually executing on* (`held_core`),
+        // not `KThread.active_core` which may already reflect a pending migration.
+        let held = my_activity
+            .as_ref()
+            .map_or(NO_HELD_CORE, |a| a.held_core.load(Ordering::Acquire));
+        let core = if held < 4 {
+            u64::from(held)
+        } else {
+            shared
+                .kernel
+                .lock()
+                .thread(tid)
+                .map_or(0, |t| t.active_core as u64)
+        };
+        ctx.set_x(0, core);
+        zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+        return;
+    }
     // Snapshot live registers before entering kernel/blocking SVC so a concurrent
     // `svcSetThreadActivity` + `svcGetThreadContext3` (Unity GC) sees valid state.
     if let Some(ref act) = my_activity {
         *act.snapshot.lock().expect("activity snapshot") =
             ThreadContextSnapshot::capture(ctx, ctx.get_x(30));
+        if !is_readonly_nonblocking_svc {
+            // Release exclusive virtual-core ownership before acquiring `kernel`
+            // / blocking IPC or rescheduling, so lock ordering stays acyclic and
+            // an incoming thread on this core can enter immediately if we block
+            // or get preempted.
+            release_held_core(&shared.sched_notify, tid, act);
+        }
     }
-    // Whether the SVC handler descheduled this thread (a blocking wait). Captured
+    // Whether the SVC handler descheduled or terminated this thread. Captured
     // while the kernel lock is still held, so no concurrent signal can race the
     // observation -- the basis for deciding to park and to finalise the wait result.
     let blocked_after_svc;
+    let terminated_after_svc;
     let schedule_timeout;
     let is_terminal;
     let new_threads: Vec<ThreadId>;
@@ -3208,9 +3549,9 @@ fn service_threaded_svc(
         }
         watch_singleton_handle(&space, svc, tid);
         is_terminal = exit.is_terminal();
-        blocked_after_svc = kernel
-            .thread(tid)
-            .is_some_and(|t| !t.is_runnable() && !t.terminated);
+        terminated_after_svc = kernel.thread(tid).is_none_or(|t| t.terminated);
+        blocked_after_svc =
+            !terminated_after_svc && kernel.thread(tid).is_some_and(|t| !t.is_runnable());
         schedule_timeout =
             blocked_after_svc && !shared.stop.load(Ordering::Acquire) && raw_wait_timeout > 0;
         if schedule_timeout {
@@ -3234,33 +3575,37 @@ fn service_threaded_svc(
         } else {
             Vec::new()
         };
-        reconcile_unpark_locked(&kernel, shared, tid);
+        if !is_readonly_nonblocking_svc {
+            reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+        }
         drop(kernel);
     }
     if is_terminal {
         shared.stop.store(true, Ordering::Release);
+        shared.sched_notify.notify_all_core_slots();
     }
     for new_tid in new_threads {
         let _ = spawn_tx.send(new_tid);
     }
-    // A cooperative guest yield (`svcSleepThread(<= 0)`) must actually yield
-    // the host thread so polling loops don't spin a core and starve siblings.
-    if svc == ryujinx_kernel::kernel::svc::SLEEP_THREAD && raw_wait_timeout <= 0 {
+
+    let did_block = !shared.stop.load(Ordering::Acquire) && blocked_after_svc;
+    let deselected = my_activity
+        .as_ref()
+        .is_some_and(|act| act.sched_flags.load(Ordering::Acquire) != 0);
+    // If a cooperative guest yield (`svcSleepThread(<= 0)`) kept this thread
+    // selected (no sibling runnable on its core), still yield the host slice
+    // briefly so polling loops waiting on host GPU/vsync stay polite.
+    if svc == ryujinx_kernel::kernel::svc::SLEEP_THREAD && raw_wait_timeout <= 0 && !deselected {
         thread::yield_now();
     }
 
-    let did_block = !shared.stop.load(Ordering::Acquire) && blocked_after_svc;
-    if did_block {
+    let needs_core_reacquire = !shared.stop.load(Ordering::Acquire)
+        && !terminated_after_svc
+        && (blocked_after_svc || deselected || !is_readonly_nonblocking_svc);
+    if needs_core_reacquire {
         if let Some(ref act) = my_activity {
             act.is_paused.store(true, Ordering::Release);
-        }
-        park_until_runnable_or_stop(shared, tid);
-        if let Some(ref act) = my_activity {
-            while act.pause_requested.load(Ordering::Acquire)
-                && !shared.stop.load(Ordering::Acquire)
-            {
-                thread::park_timeout(Duration::from_millis(2));
-            }
+            let _ = acquire_selected_core_or_park(shared, tid, act);
             act.is_paused.store(false, Ordering::Release);
         }
     }
@@ -3285,13 +3630,17 @@ fn service_threaded_svc(
     let is_terminal_svc = svc == ryujinx_kernel::kernel::svc::EXIT_THREAD
         || svc == ryujinx_kernel::kernel::svc::EXIT_PROCESS;
     if is_terminal_svc
-        || (did_block
+        || terminated_after_svc
+        || ((did_block || deselected)
             && shared
                 .kernel
                 .lock()
                 .thread(tid)
                 .is_none_or(|t| t.terminated))
     {
+        if let Some(ref act) = my_activity {
+            release_held_core(&shared.sched_notify, tid, act);
+        }
         ctx.stop_running();
     }
 }
@@ -3305,32 +3654,58 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
     let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
     let pause = (ctx.get_x(1) & 0xFFFF_FFFF) != 0;
 
-    let outcome = {
+    let caller_act = shared
+        .thread_activity
+        .lock()
+        .expect("thread_activity")
+        .get(&tid)
+        .cloned();
+    if let Some(ref act) = caller_act {
+        release_held_core(&shared.sched_notify, tid, act);
+    }
+
+    let target_act = {
         let mut kernel = shared.kernel.lock();
         let pid = kernel
             .thread(tid)
             .map_or(shared.pid, |t| t.owner_process_id);
-        kernel.set_thread_activity(pid, tid, handle, pause)
-    };
-    let target_tid = match outcome {
-        Ok(t) => t,
-        Err(res) => {
-            let code = u32::from_ne_bytes(res.error_code().to_ne_bytes());
-            ctx.set_x(0, u64::from(code));
-            zero_a32_tail_regs(ctx, shared.is_64bit, 1);
-            return;
+        let target_tid = match kernel.set_thread_activity(pid, tid, handle, pause) {
+            Ok(t) => t,
+            Err(res) => {
+                drop(kernel);
+                let code = u32::from_ne_bytes(res.error_code().to_ne_bytes());
+                ctx.set_x(0, u64::from(code));
+                zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+                if let Some(ref act) = caller_act {
+                    if !shared.stop.load(Ordering::Acquire) {
+                        let _ = wait_until_selected_or_stop(act, tid, ctx.get_x(30), ctx, shared);
+                    }
+                }
+                return;
+            }
+        };
+        let target_act = shared
+            .thread_activity
+            .lock()
+            .expect("thread_activity")
+            .get(&target_tid)
+            .cloned();
+        if let Some(ref act) = target_act {
+            if pause {
+                act.sched_flags
+                    .fetch_or(SCHED_FLAG_ACTIVITY_PAUSE, Ordering::Release);
+            } else {
+                act.sched_flags
+                    .fetch_and(!SCHED_FLAG_ACTIVITY_PAUSE, Ordering::Release);
+            }
         }
+        reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+        drop(kernel);
+        target_act
     };
 
-    let target_act = shared
-        .thread_activity
-        .lock()
-        .expect("thread_activity")
-        .get(&target_tid)
-        .cloned();
-    if let Some(act) = target_act {
-        act.pause_requested.store(pause, Ordering::Release);
-        if pause {
+    if pause {
+        if let Some(act) = target_act {
             let deadline = Instant::now() + Duration::from_millis(250);
             while !act.is_paused.load(Ordering::Acquire)
                 && !shared.stop.load(Ordering::Acquire)
@@ -3338,12 +3713,15 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
             {
                 thread::yield_now();
             }
-        } else if let Some(handle) = shared.registry.lock().expect("registry").get(&target_tid) {
-            handle.unpark();
         }
     }
     ctx.set_x(0, 0);
     zero_a32_tail_regs(ctx, shared.is_64bit, 1);
+    if let Some(ref act) = caller_act {
+        if !shared.stop.load(Ordering::Acquire) {
+            let _ = wait_until_selected_or_stop(act, tid, ctx.get_x(30), ctx, shared);
+        }
+    }
 }
 
 /// Handle `svcGetThreadContext3(X0 address, W1 handle)` (SVC 0x33): write the
@@ -3472,18 +3850,23 @@ fn sync_watch(svc: u32, ctx: &NativeContext, tid: ThreadId, space: &HostMappedAd
             "condvar-wait",
             ctx.get_x(1),
             format!(
-                "mutex={:#x} tag={:#x} timeout={} mword={:#x}",
+                "mutex={:#x} tag={:#x} timeout={} mword={:#x} cword={:#x}",
                 ctx.get_x(0),
                 ctx.get_x(2),
                 timeout(ctx.get_x(3)),
-                space.atomic_load_u32(ctx.get_x(0)).unwrap_or(0)
+                space.atomic_load_u32(ctx.get_x(0)).unwrap_or(0),
+                space.atomic_load_u32(ctx.get_x(1)).unwrap_or(0)
             ),
         ),
         // SignalProcessWideKey(address, count).
         svc::SIGNAL_PROCESS_WIDE_KEY => (
             "condvar-signal",
             ctx.get_x(0),
-            format!("count={}", timeout(ctx.get_x(1))),
+            format!(
+                "count={} cword={:#x}",
+                timeout(ctx.get_x(1)),
+                space.atomic_load_u32(ctx.get_x(0)).unwrap_or(0)
+            ),
         ),
         // WaitForAddress(address, arbitration_type, value, timeout).
         svc::WAIT_FOR_ADDRESS => (
@@ -3509,8 +3892,13 @@ fn sync_watch(svc: u32, ctx: &NativeContext, tid: ThreadId, space: &HostMappedAd
         ),
         _ => return,
     };
-    let watched = addrs.contains(&addr)
-        || (svc == svc::WAIT_PROCESS_WIDE_KEY_ATOMIC && addrs.contains(&ctx.get_x(0)));
+    let matches_addr = |a: u64| {
+        addrs
+            .iter()
+            .any(|&w| w == a || (w <= 0xFFF && (a & 0xFFF) == w))
+    };
+    let watched = matches_addr(addr)
+        || (svc == svc::WAIT_PROCESS_WIDE_KEY_ATOMIC && matches_addr(ctx.get_x(0)));
     if !watched {
         return;
     }
@@ -3985,67 +4373,109 @@ fn collect_new_threads_locked(kernel: &KernelContext, shared: &ThreadedShared) -
 /// events, and update only live (non-static) shared-memory mappings directly
 /// through their `MAP_SHARED` read-write `memfd` host aliases — zero `mprotect`
 /// toggling and zero static font re-copying.
-fn tick_services(shared: &ThreadedShared) {
+fn tick_services(shared: &ThreadedShared, run_service_hooks: bool, rotate_preemption: bool) {
     // Lock order: kernel -> server.
     let mut kernel = shared.kernel.lock();
-    shared.server.lock().expect("server").tick();
-    // Deliver host-side service-event signals (vsync, style-set updates) to
-    // parked `svcWaitSynchronization` threads, then unpark newly runnable
-    // host threads.
-    kernel.reconcile_sync_waits();
-    {
-        let registry = shared.registry.lock().expect("registry");
-        for (&tid, handle) in registry.iter() {
-            if kernel
-                .thread(tid)
-                .is_some_and(ryujinx_kernel::threading::KThread::is_runnable)
-            {
-                handle.unpark();
-            }
-        }
-        drop(registry);
+    if run_service_hooks {
+        shared.server.lock().expect("server").tick();
     }
+    // Perform 10ms Horizon round-robin preemption rotation (prio 59 on cores
+    // 0..2, prio 63 on core 3), deliver host-side service-event signals (vsync,
+    // audio renderer, style-set updates) to parked `svcWaitSynchronization`
+    // threads within ~1 ms, and reconcile 4-core scheduler selection.
+    if rotate_preemption {
+        kernel.rotate_preemption_queues();
+    }
+    kernel.reconcile_sync_waits();
+    reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
     drop(kernel);
 
-    let mut mappings = shared.shmem.lock().expect("shmem");
-    for mapping in mappings.iter_mut() {
-        mapping.memory.copy_into(mapping.alias.as_mut_slice());
-    }
-}
-
-/// Unpark the host threads of any guest thread (other than `tid`) the kernel marks
-/// runnable under an already-held `kernel` lock -- reconciling park state after a
-/// wake (unlock / signal / event).
-fn reconcile_unpark_locked(kernel: &KernelContext, shared: &ThreadedShared, tid: ThreadId) {
-    let registry = shared.registry.lock().expect("registry");
-    for (&other, handle) in registry.iter() {
-        if other != tid
-            && kernel
-                .thread(other)
-                .is_some_and(ryujinx_kernel::threading::KThread::is_runnable)
-        {
-            handle.unpark();
+    if run_service_hooks {
+        let mut mappings = shared.shmem.lock().expect("shmem");
+        for mapping in mappings.iter_mut() {
+            mapping.memory.copy_into(mapping.alias.as_mut_slice());
         }
     }
 }
 
-/// Park this host thread until the kernel makes `tid` runnable, terminates it
-/// (a process-wide termination must release the parked host thread so it can
-/// observe the stopped context and retire), or the run stops.
-fn park_until_runnable_or_stop(shared: &ThreadedShared, tid: ThreadId) {
+/// Park this host thread until the 4-core Horizon scheduler selects `tid` (and
+/// it is not activity-paused), and claim exclusive execution ownership of its
+/// assigned virtual core via [`CoreSlot`]. Returns `false` if the run stopped
+/// or `tid` was terminated.
+fn acquire_selected_core_or_park(
+    shared: &ThreadedShared,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+) -> bool {
     loop {
         if shared.stop.load(Ordering::Acquire) {
-            return;
+            release_held_core(&shared.sched_notify, tid, activity);
+            return false;
         }
-        if shared
-            .kernel
-            .lock()
-            .thread(tid)
-            .is_none_or(|t| t.is_runnable() || t.terminated)
+        // Clear pending migration notification before reading `selected_cores`
+        // so any subsequent migration re-arms `SCHED_FLAG_MIGRATE`.
+        let flags = activity
+            .sched_flags
+            .fetch_and(!SCHED_FLAG_MIGRATE, Ordering::AcqRel)
+            & !SCHED_FLAG_MIGRATE;
+        let selected_core = if flags == 0 {
+            shared.sched_notify.selected_core_of(tid)
+        } else {
+            None
+        };
+        let Some(core) = selected_core else {
+            release_held_core(&shared.sched_notify, tid, activity);
+            if (flags & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+                && shared
+                    .kernel
+                    .lock()
+                    .thread(tid)
+                    .is_none_or(|t| t.terminated)
+            {
+                return false;
+            }
+            thread::park();
+            continue;
+        };
+        let cur_held = activity.held_core.load(Ordering::Relaxed);
+        if usize::from(cur_held) == core {
+            if shared.sched_notify.selected_cores[core].load(Ordering::Acquire) == tid {
+                return true;
+            }
+            continue;
+        }
+        if usize::from(cur_held) < 4 {
+            release_held_core(&shared.sched_notify, tid, activity);
+        }
+        let slot = &shared.sched_notify.core_slots[core];
+        let mut owner = slot.owner.lock().expect("core_slot");
+        while owner.is_some()
+            && *owner != Some(tid)
+            && !shared.stop.load(Ordering::Acquire)
+            && (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) == 0
+            && shared.sched_notify.selected_cores[core].load(Ordering::Acquire) == tid
         {
-            return;
+            let (guard, _) = slot
+                .cvar
+                .wait_timeout(owner, Duration::from_millis(1))
+                .expect("core_slot cvar");
+            owner = guard;
         }
-        thread::park();
+        if shared.stop.load(Ordering::Acquire) {
+            drop(owner);
+            return false;
+        }
+        if (activity.sched_flags.load(Ordering::Acquire) & !SCHED_FLAG_MIGRATE) != 0
+            || shared.sched_notify.selected_cores[core].load(Ordering::Acquire) != tid
+        {
+            drop(owner);
+            continue;
+        }
+        *owner = Some(tid);
+        drop(owner);
+        #[allow(clippy::cast_possible_truncation)]
+        activity.held_core.store(core as u8, Ordering::Release);
+        return true;
     }
 }
 

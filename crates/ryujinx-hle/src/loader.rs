@@ -110,6 +110,10 @@ pub struct ProgramImage {
     /// The `main.npdm` main-thread priority, or `0` for a bare-`NSO` image.
     /// Mirrors C# `meta.MainThreadPriority`.
     pub main_thread_priority: u8,
+    /// The `main.npdm` default CPU core (`meta.DefaultCpuId`), or `0` for a
+    /// bare-`NSO` image. Used for the main thread and for
+    /// `IDEAL_CORE_USE_PROCESS_VALUE` (`-2`).
+    pub main_thread_core: u8,
     /// Whether the program is `AArch64` (`meta.Flags` bit 0). A bare-`NSO` image
     /// is assumed 64-bit. Selects the execution state (`AArch64` vs `AArch32`).
     pub is_64bit: bool,
@@ -154,6 +158,7 @@ impl ProgramImage {
             kernel_capabilities: Vec::new(),
             main_thread_stack_size: 0,
             main_thread_priority: 0,
+            main_thread_core: 0,
             is_64bit: true,
             address_space_type: 3,
             title_id: 0,
@@ -198,6 +203,7 @@ impl ProgramImage {
             kernel_capabilities: Vec::new(),
             main_thread_stack_size: 0x0010_0000,
             main_thread_priority: 44,
+            main_thread_core: 0,
             is_64bit: true,
             address_space_type: 3,
             title_id: 0x0100_0000_0000_100D,
@@ -297,6 +303,7 @@ impl ProgramImage {
             .and_then(|npdm_bytes| Npdm::read(npdm_bytes).ok());
         let main_thread_stack_size = npdm.as_ref().map_or(0, |n| n.main_thread_stack_size);
         let main_thread_priority = npdm.as_ref().map_or(0, |n| n.main_thread_priority);
+        let main_thread_core = npdm.as_ref().map_or(0, |n| n.main_thread_core);
         let is_64bit = npdm.as_ref().is_none_or(|n| n.is_64bit);
         let address_space_type = npdm.as_ref().map_or(3, |n| n.address_space_type);
         let title_id = npdm.as_ref().map_or(0, |n| n.aci0.program_id);
@@ -313,6 +320,7 @@ impl ProgramImage {
             kernel_capabilities,
             main_thread_stack_size,
             main_thread_priority,
+            main_thread_core,
             is_64bit,
             address_space_type,
             title_id,

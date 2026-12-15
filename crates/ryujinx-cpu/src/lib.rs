@@ -47,7 +47,9 @@ pub use execution_context::ExecutionContext;
 pub use flat_address_space::FlatAddressSpace;
 pub use guest_address_space::GuestAddressSpace;
 pub use guest_context::NativeGuestContext;
-pub use host_mapped::{GuestMemoryView, HostMappedAddressSpace, HostSharedMemoryView};
+pub use host_mapped::{
+    GuestMemoryView, HostMappedAddressSpace, HostSharedMemoryView, MappingObserver,
+};
 pub use preemptive::{GuestThreadSpec, run_guest_threads};
 pub use tick_source::{DefaultTickSource, REALITY_TICK_SCALAR, TickSource};
 pub use virtual_memory_manager_tracked::VirtualMemoryManagerTracked;

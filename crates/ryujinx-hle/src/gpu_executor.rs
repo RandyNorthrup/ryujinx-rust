@@ -324,6 +324,7 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
         if let Some(thread) = thread {
             let _ = thread.join();
         }
+        self.host1x.stop();
         // Release channel contexts and process caches so `ShaderCache::drop`
         // flushes all pending SPIR-V binaries through `BackgroundDiskCacheWriter`.
         self.channels.lock().clear();

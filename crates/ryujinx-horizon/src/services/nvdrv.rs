@@ -101,9 +101,11 @@ pub struct NvDrv {
     /// completes at submit); `Some` = real deferred execution on the GPU
     /// thread (C# semantics).
     gpu: Option<Arc<dyn GpuChannelBackend>>,
-    /// `/dev/nvhost-ctrl` syncpoint-event slots (C# `NvHostCtrlDeviceFile
-    /// ._events`, `EventsCount` = 64).
-    ctrl_events: [CtrlEvent; CTRL_EVENTS_COUNT],
+    /// Per-fd `/dev/nvhost-ctrl` syncpoint-event slots (C# creates a fresh
+    /// `NvHostCtrlDeviceFile` with its own `NvHostEvent[64]` on every
+    /// `Open("/dev/nvhost-ctrl")`, so e.g. NVN and `nn::movie` never collide
+    /// on slot 0).
+    ctrl_events: HashMap<u32, Box<[CtrlEvent; CTRL_EVENTS_COUNT]>>,
     /// Absolute guest-memory writes produced by the most recent ioctl (e.g.
     /// `SubmitGpfifo` releasing the semaphores its executed pushbuffers target),
     /// drained by the IPC service into the reply for the bridge to apply.
@@ -199,7 +201,7 @@ impl NvDrv {
             next_fd: 0,
             next_syncpoint: 1,
             nvmap: Arc::new(parking_lot::Mutex::new(NvMap::new())),
-            ctrl_events: std::array::from_fn(|_| CtrlEvent::default()),
+            ctrl_events: HashMap::new(),
             // The GPU virtual address space the guest maps into. It must span the
             // full range we advertise via GetVaRegions (`AS_GPU_VA_REGIONS`): the
             // small-page region base (4 GiB) up to the big-page region end
@@ -281,6 +283,10 @@ impl NvDrv {
             };
             self.channels.insert(fd, GpuChannel::new(syncpoint));
         }
+        if device == NvDevice::HostCtrl {
+            self.ctrl_events
+                .insert(fd, Box::new(std::array::from_fn(|_| CtrlEvent::default())));
+        }
         if device == NvDevice::HostAsGpu && self.as_backend.is_none() {
             if let Some(gpu) = &self.gpu {
                 // C# NvHostAsGpuDeviceFile's constructor:
@@ -296,6 +302,21 @@ impl NvDrv {
     /// `NvHostChannelDeviceFile.Close`).
     pub fn close(&mut self, fd: u32) {
         self.fds.remove(&fd);
+        if let Some(mut events) = self.ctrl_events.remove(&fd) {
+            for slot in events.iter_mut() {
+                slot.waiter_gen.fetch_add(1, Ordering::AcqRel);
+                let old_state = slot
+                    .state
+                    .swap(ctrl_event_state::CANCELLED, Ordering::AcqRel);
+                if let Some(handle) = slot.waiter.take() {
+                    if old_state == ctrl_event_state::WAITING {
+                        self.syncpoints
+                            .unregister_callback(slot.fence_id as usize, handle);
+                    }
+                }
+                slot.event.clear();
+            }
+        }
         if let Some(channel) = self.channels.remove(&fd) {
             if let Some(backend_id) = self.backend_channels.remove(&fd) {
                 if let Some(gpu) = &self.gpu {
@@ -337,7 +358,7 @@ impl NvDrv {
         let result = match device {
             NvDevice::Map => self.nvmap_ioctl(nr, data),
             NvDevice::HostAsGpu => self.as_gpu_ioctl(nr, data),
-            NvDevice::HostCtrl => self.ctrl_ioctl(nr, data),
+            NvDevice::HostCtrl => self.ctrl_ioctl(fd, nr, data),
             NvDevice::HostGpu | NvDevice::HostNvdec | NvDevice::HostVic => {
                 self.gpu_ioctl(fd, code, data, memory, inline_in)
             }
@@ -512,14 +533,23 @@ impl NvDrv {
                     nv_result::INVALID_INPUT
                 }
             }
-            // Free { in u32 handle; pad; out u64 address; out u32 size }
+            // Free { in u32 handle; pad; out u64 address; out u32 size; out u32 flags }
+            // Mirrors C# `NvMapDeviceFile.Free`: when `dupes > 1` remains, report
+            // `address = 0`, `size = handle.size`, `flags = FlagNotFreedYet (1)`.
             0x05 => {
+                const FLAG_NOT_FREED_YET: u32 = 1;
                 let handle = read_u32(data, 0);
-                let freed = self.nvmap.lock().free(handle);
-                if let Some(freed) = freed {
+                let mut nvmap = self.nvmap.lock();
+                if let Some(freed) = nvmap.free(handle) {
                     write_u64(data, 8, freed.address);
                     write_u32(data, 16, freed.size);
+                    write_u32(data, 20, 0);
+                } else if let Some(still_alive) = nvmap.get(handle) {
+                    write_u64(data, 8, 0);
+                    write_u32(data, 16, still_alive.size);
+                    write_u32(data, 20, FLAG_NOT_FREED_YET);
                 }
+                drop(nvmap);
                 nv_result::SUCCESS
             }
             // GetId { out u32 id; in u32 handle }
@@ -792,7 +822,7 @@ impl NvDrv {
         gpu.as_map(as_id, cpu_va, gpu_va, mapping.size, kind);
     }
 
-    fn ctrl_ioctl(&mut self, nr: u32, data: &mut [u8]) -> u32 {
+    fn ctrl_ioctl(&mut self, fd: u32, nr: u32, data: &mut [u8]) -> u32 {
         match nr {
             // SyncptRead (0x14) / SyncptReadMax (0x1a) { in u32 id; out u32 value }.
             // Both take an `NvFence` and write a syncpoint value (C#
@@ -831,7 +861,7 @@ impl NvDrv {
             0x16 => self.ctrl_syncpt_wait(data),
             // SyncptWaitEx { in NvFence { u32 id, value }; in i32 timeout; out u32 value }
             // (C# `NvHostCtrlDeviceFile.SyncptWaitEx` -> `EventWait(isAsync: false, isWaitEventCmd: false)`).
-            0x19 => self.ctrl_event_wait(data, false, false),
+            0x19 => self.ctrl_event_wait(fd, data, false, false),
             // GetConfig (0x1b): in production mode Horizon returns
             // `NotAvailableInProduction` translated to `InvalidValue` (`INVALID_INPUT`),
             // matching C# `NvHostCtrlDeviceFile.GetConfig`.
@@ -841,11 +871,14 @@ impl NvDrv {
             // `NvHostEvent.Cancel` + `UpdateMin`).
             0x1c => {
                 let slot = (read_u32(data, 0) & 0xFFFF) as usize;
-                if slot >= CTRL_EVENTS_COUNT || !self.ctrl_events[slot].registered {
+                let Some(id) = self
+                    .ctrl_events
+                    .get(&fd)
+                    .and_then(|ev| ev.get(slot).filter(|s| s.registered).map(|s| s.fence_id))
+                else {
                     return nv_result::INVALID_INPUT;
-                }
-                self.ctrl_event_cancel(slot);
-                let id = self.ctrl_events[slot].fence_id;
+                };
+                self.ctrl_event_cancel(fd, slot);
                 let gpu_value = self.syncpoints.read(id as usize).unwrap_or(0);
                 // The refreshed min is only cached (C# `UpdateMin(hostEvent.Fence.Id)`).
                 let _ = self.host_syncpt.update_min(id, gpu_value);
@@ -853,32 +886,37 @@ impl NvDrv {
             }
             // EventWait (0x1d) / EventWaitAsync (0x1e)
             // { in NvFence { u32 id, value }; in i32 timeout; inout u32 value }.
-            0x1d => self.ctrl_event_wait(data, false, true),
-            0x1e => self.ctrl_event_wait(data, true, false),
+            0x1d => self.ctrl_event_wait(fd, data, false, true),
+            0x1e => self.ctrl_event_wait(fd, data, true, false),
             // EventRegister { in u32 user_event_id }: (re)register the event
             // slot (C# unregisters any existing event first, then allocates).
             0x1f => {
                 let user_event_id = read_u32(data, 0) as usize;
-                let result = self.ctrl_event_unregister(user_event_id);
+                let result = self.ctrl_event_unregister(fd, user_event_id);
                 if result == nv_result::SUCCESS {
-                    let slot = &mut self.ctrl_events[user_event_id];
-                    slot.registered = true;
-                    slot.state
-                        .store(ctrl_event_state::AVAILABLE, Ordering::Release);
-                    slot.fence_id = 0;
-                    slot.fence_value = 0;
-                    slot.failing_count = 0;
-                    slot.previous_failing_fence = (u32::MAX, 0);
-                    slot.waiter_gen.fetch_add(1, Ordering::AcqRel);
-                    slot.gpu_signaled_reset.store(false, Ordering::Release);
-                    slot.event.clear();
+                    if let Some(slot) = self
+                        .ctrl_events
+                        .get_mut(&fd)
+                        .and_then(|ev| ev.get_mut(user_event_id))
+                    {
+                        slot.registered = true;
+                        slot.state
+                            .store(ctrl_event_state::AVAILABLE, Ordering::Release);
+                        slot.fence_id = 0;
+                        slot.fence_value = 0;
+                        slot.failing_count = 0;
+                        slot.previous_failing_fence = (u32::MAX, 0);
+                        slot.waiter_gen.fetch_add(1, Ordering::AcqRel);
+                        slot.gpu_signaled_reset.store(false, Ordering::Release);
+                        slot.event.clear();
+                    }
                 }
                 result
             }
             // EventUnregister { in u32 user_event_id }.
             0x20 => {
                 let user_event_id = read_u32(data, 0) as usize;
-                self.ctrl_event_unregister(user_event_id)
+                self.ctrl_event_unregister(fd, user_event_id)
             }
             // EventKill { in u64 event_mask }: unregister every event whose
             // mask bit is set (a `Waiting` event reports the failure through
@@ -888,7 +926,7 @@ impl NvDrv {
                 let mut result = nv_result::SUCCESS;
                 for event_id in 0..CTRL_EVENTS_COUNT {
                     if mask & (1 << event_id) != 0 {
-                        let tmp = self.ctrl_event_unregister(event_id);
+                        let tmp = self.ctrl_event_unregister(fd, event_id);
                         if tmp != nv_result::SUCCESS {
                             result = tmp;
                         }
@@ -961,7 +999,13 @@ impl NvDrv {
     /// `TryAgain` (`Timeout`) with the encoded event id the guest passes to
     /// `QueryEvent`.
     #[allow(clippy::too_many_lines)]
-    fn ctrl_event_wait(&mut self, data: &mut [u8], is_async: bool, is_wait_event_cmd: bool) -> u32 {
+    fn ctrl_event_wait(
+        &mut self,
+        fd: u32,
+        data: &mut [u8],
+        is_async: bool,
+        is_wait_event_cmd: bool,
+    ) -> u32 {
         let id = read_u32(data, 0);
         let thresh = read_u32(data, 4);
         let timeout = i32::from_ne_bytes(read_u32(data, 8).to_ne_bytes());
@@ -1002,18 +1046,30 @@ impl NvDrv {
         // preferring one already bound to this fence id (C# `GetFreeEventLocked`).
         let slot = if is_async {
             let slot = read_u32(data, 12) as usize;
-            if slot >= CTRL_EVENTS_COUNT || !self.ctrl_events[slot].registered {
+            let registered = self
+                .ctrl_events
+                .get(&fd)
+                .and_then(|ev| ev.get(slot))
+                .is_some_and(|s| s.registered);
+            if !registered {
                 return nv_result::INVALID_INPUT;
             }
             slot
         } else {
-            match self.ctrl_get_free_event(id) {
+            match self.ctrl_get_free_event(fd, id) {
                 Some(slot) => slot,
                 None => return nv_result::INVALID_INPUT,
             }
         };
-        {
-            let state = self.ctrl_events[slot].state.load(Ordering::Acquire);
+        let failing_fallback = {
+            let Some(slot_ref) = self
+                .ctrl_events
+                .get_mut(&fd)
+                .and_then(|ev| ev.get_mut(slot))
+            else {
+                return nv_result::INVALID_INPUT;
+            };
+            let state = slot_ref.state.load(Ordering::Acquire);
             if !matches!(
                 state,
                 ctrl_event_state::AVAILABLE
@@ -1022,39 +1078,45 @@ impl NvDrv {
             ) {
                 return nv_result::INVALID_INPUT;
             }
-        }
 
-        // If the previous wait on this slot was signaled by the GPU, reset the
-        // consecutive-failure counter (mirrors C# `GpuSignaled -> ResetFailingState`).
-        if self.ctrl_events[slot]
-            .gpu_signaled_reset
-            .swap(false, Ordering::AcqRel)
-        {
-            self.ctrl_events[slot].failing_count = 0;
-            self.ctrl_events[slot].previous_failing_fence = (u32::MAX, 0);
-        }
+            // If the previous wait on this slot was signaled by the GPU, reset the
+            // consecutive-failure counter (mirrors C# `GpuSignaled -> ResetFailingState`).
+            if slot_ref.gpu_signaled_reset.swap(false, Ordering::AcqRel) {
+                slot_ref.failing_count = 0;
+                slot_ref.previous_failing_fence = (u32::MAX, 0);
+            }
+            slot_ref.failing_count >= 2
+        };
 
         // C# NvHostEvent.Wait: record the fence, go Waiting, then either the
         // CPU-side fallback (a fence that timed out/cancelled twice while the
         // GPU compiles shaders) or a GPU callback that signals the guest event
         // when the threshold is crossed.
-        if self.ctrl_events[slot].failing_count >= 2 {
+        if failing_fallback {
             self.blocking_syncpoint_wait(id as usize, thresh);
-            let slot_ref = &mut self.ctrl_events[slot];
-            slot_ref.failing_count = 0;
-            slot_ref.previous_failing_fence = (u32::MAX, 0);
-            slot_ref
-                .state
-                .store(ctrl_event_state::SIGNALED, Ordering::Release);
-            slot_ref.event.signal();
+            if let Some(slot_ref) = self
+                .ctrl_events
+                .get_mut(&fd)
+                .and_then(|ev| ev.get_mut(slot))
+            {
+                slot_ref.failing_count = 0;
+                slot_ref.previous_failing_fence = (u32::MAX, 0);
+                slot_ref
+                    .state
+                    .store(ctrl_event_state::SIGNALED, Ordering::Release);
+                slot_ref.event.signal();
+            }
             write_u32(data, 12, thresh);
             return nv_result::SUCCESS;
         }
         let (event, state, waiter_gen, generation, signaled_reset) = {
-            let slot_ref = &mut self.ctrl_events[slot];
+            let slot_ref = &mut self.ctrl_events.get_mut(&fd).expect("ctrl_events")[slot];
             slot_ref.fence_id = id;
             slot_ref.fence_value = thresh;
             slot_ref.waiter = None;
+            // Clear any leftover signal from a prior completed wait before
+            // registering the new syncpoint callback.
+            slot_ref.event.clear();
             let generation = slot_ref.waiter_gen.fetch_add(1, Ordering::AcqRel) + 1;
             slot_ref
                 .state
@@ -1084,9 +1146,16 @@ impl NvDrv {
                 event.signal();
             }
         });
-        self.ctrl_events[slot].waiter =
-            self.syncpoints
-                .register_callback(id as usize, thresh, callback);
+        let waiter = self
+            .syncpoints
+            .register_callback(id as usize, thresh, callback);
+        if let Some(slot_ref) = self
+            .ctrl_events
+            .get_mut(&fd)
+            .and_then(|ev| ev.get_mut(slot))
+        {
+            slot_ref.waiter = waiter;
+        }
 
         // C# encodes where the guest finds the wait handle: `EventWait` packs
         // the fence id high with flag 0x10000000; `EventWaitAsync` /
@@ -1105,10 +1174,11 @@ impl NvDrv {
     /// first unregistered slot, else the last free registered slot (C#
     /// `GetFreeEventLocked`, with unregistered slots standing in for C#'s
     /// null entries).
-    fn ctrl_get_free_event(&mut self, id: u32) -> Option<usize> {
+    fn ctrl_get_free_event(&mut self, fd: u32, id: u32) -> Option<usize> {
+        let events = self.ctrl_events.get_mut(&fd)?;
         let mut last_free = None;
         let mut first_unregistered = None;
-        for (index, slot) in self.ctrl_events.iter().enumerate() {
+        for (index, slot) in events.iter().enumerate() {
             if slot.registered {
                 let state = slot.state.load(Ordering::Acquire);
                 if matches!(
@@ -1127,7 +1197,7 @@ impl NvDrv {
             }
         }
         if let Some(index) = first_unregistered {
-            let slot = &mut self.ctrl_events[index];
+            let slot = &mut events[index];
             slot.registered = true;
             slot.state
                 .store(ctrl_event_state::AVAILABLE, Ordering::Release);
@@ -1141,8 +1211,14 @@ impl NvDrv {
     /// GPU waiter, track the failing fence (two consecutive cancels of the
     /// same fence trigger the CPU-wait fallback on the next arm), flip a
     /// `Waiting` slot to `Cancelled`, and clear the guest event.
-    fn ctrl_event_cancel(&mut self, slot: usize) {
-        let slot_ref = &mut self.ctrl_events[slot];
+    fn ctrl_event_cancel(&mut self, fd: u32, slot: usize) {
+        let Some(slot_ref) = self
+            .ctrl_events
+            .get_mut(&fd)
+            .and_then(|ev| ev.get_mut(slot))
+        else {
+            return;
+        };
         slot_ref.waiter_gen.fetch_add(1, Ordering::AcqRel);
         let old_state = slot_ref
             .state
@@ -1170,11 +1246,14 @@ impl NvDrv {
     /// `EventUnregister`'s body (shared with register/kill): an out-of-range
     /// id is invalid, an unregistered slot is a no-op success, a free slot is
     /// released, and a `Waiting` slot is `Busy` (C# `EventUnregister`).
-    fn ctrl_event_unregister(&mut self, user_event_id: usize) -> u32 {
-        if user_event_id >= CTRL_EVENTS_COUNT {
+    fn ctrl_event_unregister(&mut self, fd: u32, user_event_id: usize) -> u32 {
+        let Some(slot) = self
+            .ctrl_events
+            .get_mut(&fd)
+            .and_then(|ev| ev.get_mut(user_event_id))
+        else {
             return nv_result::INVALID_INPUT;
-        }
-        let slot = &mut self.ctrl_events[user_event_id];
+        };
         if !slot.registered {
             return nv_result::SUCCESS;
         }
@@ -1220,13 +1299,13 @@ impl NvDrv {
     /// must be registered with a matching armed fence (C#
     /// `NvHostCtrlDeviceFile.QueryEvent`).
     #[must_use]
-    pub fn ctrl_query_event(&self, event_id: u32) -> Option<ServiceEvent> {
+    pub fn ctrl_query_event(&self, fd: u32, event_id: u32) -> Option<ServiceEvent> {
         let (slot, syncpoint_id) = if (event_id >> 28) == 1 {
             (event_id & 0xFFFF, (event_id >> 16) & 0xFFF)
         } else {
             (event_id & 0xFF, event_id >> 4)
         };
-        let slot = self.ctrl_events.get(slot as usize)?;
+        let slot = self.ctrl_events.get(&fd)?.get(slot as usize)?;
         (slot.registered && slot.fence_id == syncpoint_id).then(|| slot.event.clone())
     }
 
@@ -2300,7 +2379,7 @@ impl NvDrvService {
                 let fd = u32::from_le_bytes(ctx.input[0..4].try_into().unwrap());
                 let event_id = u32::from_le_bytes(ctx.input[4..8].try_into().unwrap());
                 if self.nvdrv.is_ctrl_fd(fd) {
-                    let Some(event) = self.nvdrv.ctrl_query_event(event_id) else {
+                    let Some(event) = self.nvdrv.ctrl_query_event(fd, event_id) else {
                         return ServiceReply::ok(nv_result::INVALID_INPUT.to_le_bytes().to_vec());
                     };
                     self.pending_events.push(event);
@@ -3391,5 +3470,66 @@ mod tests {
             t2 > t1,
             "GetGpuTime must advance monotonically ({t1} -> {t2})"
         );
+    }
+
+    #[test]
+    fn separate_host_ctrl_fds_have_independent_event_slots() {
+        let mut nv = NvDrv::new();
+        let fd_nvn = nv.open("/dev/nvhost-ctrl").unwrap();
+        let fd_movie = nv.open("/dev/nvhost-ctrl").unwrap();
+
+        // Both clients register slot 0 independently.
+        let mut reg = [0u8; 4];
+        assert_eq!(nv.ioctl(fd_nvn, 0xc004_001f, &mut reg), nv_result::SUCCESS);
+        assert_eq!(
+            nv.ioctl(fd_movie, 0xc004_001f, &mut reg),
+            nv_result::SUCCESS
+        );
+
+        // Movie client arms slot 0 on syncpoint 4, thresh 1 -> TryAgain (Waiting).
+        let mut wait_movie = [0u8; 16];
+        write_u32(&mut wait_movie, 0, 4);
+        write_u32(&mut wait_movie, 4, 1);
+        write_u32(&mut wait_movie, 8, u32::MAX);
+        write_u32(&mut wait_movie, 12, 0);
+        assert_eq!(
+            nv.ioctl(fd_movie, 0xc010_001e, &mut wait_movie),
+            nv_result::TRY_AGAIN
+        );
+
+        // NVN client arms ITS OWN slot 0 on syncpoint 1, thresh 1 -> must succeed
+        // with TryAgain, NOT InvalidInput from colliding with fd_movie's slot 0!
+        let mut wait_nvn = [0u8; 16];
+        write_u32(&mut wait_nvn, 0, 1);
+        write_u32(&mut wait_nvn, 4, 1);
+        write_u32(&mut wait_nvn, 8, 100);
+        write_u32(&mut wait_nvn, 12, 0);
+        assert_eq!(
+            nv.ioctl(fd_nvn, 0xc010_001e, &mut wait_nvn),
+            nv_result::TRY_AGAIN
+        );
+
+        // Each fd's QueryEvent resolves its own armed event independently
+        // (matching `QueryEvent(fd, 0x1000_0000 | (syncpt_id << 16) | slot)`).
+        let ev_movie = nv
+            .ctrl_query_event(fd_movie, 0x1000_0000 | (4 << 16))
+            .expect("movie event");
+        let ev_nvn = nv
+            .ctrl_query_event(fd_nvn, 0x1000_0000 | (1 << 16))
+            .expect("nvn event");
+        assert!(!ev_movie.is_signaled());
+        assert!(!ev_nvn.is_signaled());
+
+        // Signaling syncpoint 4 wakes only fd_movie's event, not fd_nvn's.
+        let _ = nv.syncpoints.increment(4);
+        assert!(ev_movie.is_signaled());
+        assert!(!ev_nvn.is_signaled());
+
+        // Signaling syncpoint 1 wakes fd_nvn's event.
+        let _ = nv.syncpoints.increment(1);
+        assert!(ev_nvn.is_signaled());
+
+        nv.close(fd_movie);
+        nv.close(fd_nvn);
     }
 }

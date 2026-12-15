@@ -351,6 +351,9 @@ pub struct KernelContext {
     /// Last reported system tick (guarantees strict monotonicity even across
     /// sub-52ns back-to-back reads).
     system_tick: u64,
+    /// Monotonic context-switch tick incremented whenever a core's selected
+    /// thread changes (used for `KThread.last_scheduled_time` in load-balancing).
+    sched_clock: u64,
 }
 
 /// Bit 30 of a userspace mutex lock word: set when threads are still queued
@@ -425,6 +428,10 @@ struct MutexLock {
     /// Current owner on the kernel-owned (preemptive) path, or `None` when free.
     /// Unused by the faithful `handle_svc` path (the owner is the guest word).
     owner: Option<ThreadId>,
+    /// Owner tracked solely while `waiters` is non-empty on the faithful
+    /// `svcArbitrateLock` / `TryAcquireMutex` path (when `MUTEX_HAS_LISTENERS_MASK`
+    /// is set in guest memory), driving Horizon mutex priority inheritance.
+    pi_owner: Option<ThreadId>,
     /// Threads blocked waiting to acquire, in enqueue order.
     waiters: VecDeque<ThreadId>,
 }
@@ -474,6 +481,7 @@ impl KernelContext {
             next_tid: 1,
             next_object_id: 1,
             system_tick: 0,
+            sched_clock: 0,
         }
     }
 
@@ -540,6 +548,19 @@ impl KernelContext {
         self.processes.get_mut(&pid)
     }
 
+    /// Resolves a `KTransferMemory` handle in `pid` to its guest `(address, size)`
+    /// region without closing the handle (used by `ILibraryAppletCreator`
+    /// `CreateTransferMemoryStorage` / `CreateHandleStorage`).
+    #[must_use]
+    pub fn transfer_memory_region(&self, pid: u64, handle: i32) -> Option<(u64, u64)> {
+        let obj = self.processes.get(&pid)?.handle_table.get_object(handle)?;
+        let KObjectId::TransferMemory(id) = obj else {
+            return None;
+        };
+        let tmem = self.transfer_memories.get(&id)?;
+        Some((tmem.address(), tmem.size()))
+    }
+
     /// Looks up a thread.
     #[must_use]
     pub fn thread(&self, tid: ThreadId) -> Option<&KThread> {
@@ -573,18 +594,44 @@ impl KernelContext {
         if thread.owner_process_id != pid {
             return Err(kernel_result::INVALID_HANDLE);
         }
+        let mut enqueue_target = false;
+        let mut dequeue_info: Option<(usize, usize, bool, u64)> = None;
         if !thread.terminated {
             if pause {
                 if thread.activity_paused {
                     return Err(kernel_result::INVALID_STATE);
                 }
+                let was_runnable = thread.is_runnable();
                 thread.activity_paused = true;
+                thread.sched_state = ThreadSchedState::from_bits(
+                    thread.sched_state.bits() | ThreadSchedState::THREAD_PAUSE_FLAG,
+                );
+                if was_runnable {
+                    dequeue_info = Some((
+                        thread.priority,
+                        thread.active_core,
+                        thread.active_core_valid,
+                        thread.affinity_mask,
+                    ));
+                }
             } else {
                 if !thread.activity_paused {
                     return Err(kernel_result::INVALID_STATE);
                 }
+                let was_runnable = thread.is_runnable();
                 thread.activity_paused = false;
+                thread.sched_state = ThreadSchedState::from_bits(
+                    thread.sched_state.bits() & !ThreadSchedState::THREAD_PAUSE_FLAG,
+                );
+                if !was_runnable && thread.is_runnable() {
+                    enqueue_target = true;
+                }
             }
+        }
+        if let Some((prio, core, valid, mask)) = dequeue_info {
+            self.dequeue_thread_from_scheduler(target, prio, core, valid, mask);
+        } else if enqueue_target {
+            self.enqueue_thread_in_scheduler(target, false);
         }
         Ok(target)
     }
@@ -857,6 +904,16 @@ impl KernelContext {
         }
     }
 
+    /// Sets `pid`'s default CPU core (from `main.npdm` `DefaultCpuId`), used for
+    /// the main thread and for `svcCreateThread` / `svcSetThreadCoreMask` with
+    /// `IDEAL_CORE_USE_PROCESS_VALUE` (`-2`).
+    pub fn set_process_default_cpu_core(&mut self, pid: u64, core: usize) {
+        let clamped = core.min(self.scheduler.cores().saturating_sub(1));
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.default_cpu_core = clamped;
+        }
+    }
+
     /// Record the guest address of the process's user exception-context page (a
     /// zeroed TLS-region entry the loader allocates + maps), reported by
     /// `svcGetInfo` `UserExceptionContextAddress`. C# `KProcess.ParseProcessInfo`
@@ -983,12 +1040,401 @@ impl KernelContext {
 
     /// Makes a registered thread runnable (schedules it).
     pub fn start_thread(&mut self, tid: ThreadId) {
-        let Some(thread) = self.threads.get_mut(&tid) else {
+        let should_enqueue = {
+            let Some(thread) = self.threads.get_mut(&tid) else {
+                return;
+            };
+            if thread.terminated || thread.sched_state.low() == ThreadSchedState::RUNNING.low() {
+                return;
+            }
+            let was_runnable = thread.is_runnable();
+            let high = thread.sched_state.high();
+            thread.sched_state =
+                ThreadSchedState::from_bits(high | ThreadSchedState::RUNNING.low());
+            !was_runnable && thread.is_runnable()
+        };
+        if should_enqueue {
+            self.enqueue_thread_in_scheduler(tid, false);
+        }
+    }
+
+    /// Terminates thread `tid` (e.g. when a worker thread returns via the exit
+    /// sentinel without invoking `svcExitThread`), removing it from the
+    /// scheduler queues and waking any joiners.
+    pub fn terminate_thread_by_id(&mut self, tid: ThreadId) {
+        self.terminate_thread(tid);
+    }
+
+    /// Insert `tid` into its `active_core` scheduled queue (if valid) and into
+    /// the suggested queues of all other cores allowed by its `affinity_mask`.
+    fn enqueue_thread_in_scheduler(&mut self, tid: ThreadId, prepend: bool) {
+        let Some((prio, core, valid, mask)) = self.threads.get(&tid).map(|t| {
+            (
+                t.priority,
+                t.active_core,
+                t.active_core_valid,
+                t.affinity_mask,
+            )
+        }) else {
             return;
         };
-        thread.sched_state = ThreadSchedState::RUNNING;
-        let (prio, core) = (thread.priority, thread.active_core);
-        self.scheduler.make_runnable(tid, prio, core);
+        let cores = self.scheduler.cores();
+        if valid && core < cores {
+            if prepend {
+                self.scheduler.queue_mut().schedule_prepend(prio, core, tid);
+            } else {
+                self.scheduler.make_runnable(tid, prio, core);
+            }
+        }
+        for c in 0..cores {
+            if (!valid || c != core) && ((mask >> c) & 1) != 0 {
+                self.scheduler.queue_mut().suggest(prio, c, tid);
+            }
+        }
+    }
+
+    /// Remove `tid` from its scheduled queue (if valid) and all suggested queues
+    /// described by `(prio, core, valid, mask)`.
+    fn dequeue_thread_from_scheduler(
+        &mut self,
+        tid: ThreadId,
+        prio: usize,
+        core: usize,
+        valid: bool,
+        mask: u64,
+    ) {
+        let cores = self.scheduler.cores();
+        if valid && core < cores {
+            self.scheduler.make_unrunnable(tid, prio, core);
+        }
+        for c in 0..cores {
+            if (!valid || c != core) && ((mask >> c) & 1) != 0 {
+                self.scheduler.queue_mut().unsuggest(prio, c, tid);
+            }
+        }
+    }
+
+    /// Move a runnable thread `tid` to `dst_core` (`Some(core)` to schedule on
+    /// `core`, `None` to detach onto suggested queues), mirroring C#
+    /// `KPriorityQueue.TransferToCore`.
+    fn transfer_thread_to_core(&mut self, tid: ThreadId, dst_core: Option<usize>) {
+        let Some((prio, src_core, src_valid, mask)) = self.threads.get(&tid).map(|t| {
+            (
+                t.priority,
+                t.active_core,
+                t.active_core_valid,
+                t.affinity_mask,
+            )
+        }) else {
+            return;
+        };
+        let src = src_valid.then_some(src_core);
+        if src == dst_core {
+            return;
+        }
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            if let Some(d) = dst_core {
+                thread.active_core = d;
+                thread.active_core_valid = true;
+            } else {
+                thread.active_core_valid = false;
+            }
+        }
+        if let Some(s) = src {
+            self.scheduler.make_unrunnable(tid, prio, s);
+        }
+        if let Some(d) = dst_core {
+            self.scheduler.queue_mut().unsuggest(prio, d, tid);
+            self.scheduler.make_runnable(tid, prio, d);
+        }
+        if let Some(s) = src {
+            if ((mask >> s) & 1) != 0 {
+                self.scheduler.queue_mut().suggest(prio, s, tid);
+            }
+        }
+    }
+
+    /// Recompute dynamic priority for `start_tid` and any upstream mutex owners
+    /// it blocks on (Horizon OS mutex priority inheritance, mirroring C#
+    /// `KThread.UpdatePriorityInheritance`).
+    fn update_priority_inheritance(&mut self, start_tid: ThreadId, prepend_tid: Option<ThreadId>) {
+        let mut current = Some(start_tid);
+        for _ in 0..64 {
+            let Some(tid) = current else {
+                break;
+            };
+            let Some((base_prio, old_prio, runnable, core, valid, mask)) =
+                self.threads.get(&tid).map(|t| {
+                    (
+                        t.base_priority,
+                        t.priority,
+                        t.is_runnable(),
+                        t.active_core,
+                        t.active_core_valid,
+                        t.affinity_mask,
+                    )
+                })
+            else {
+                break;
+            };
+            let mut highest = base_prio;
+            for lock in self.mutex_locks.values() {
+                if lock.pi_owner == Some(tid) {
+                    for &waiter in &lock.waiters {
+                        if let Some(wp) = self.threads.get(&waiter).map(|w| w.priority) {
+                            if wp < highest {
+                                highest = wp;
+                            }
+                        }
+                    }
+                }
+            }
+            if highest == old_prio {
+                break;
+            }
+            if runnable {
+                self.dequeue_thread_from_scheduler(tid, old_prio, core, valid, mask);
+            }
+            if let Some(thread) = self.threads.get_mut(&tid) {
+                thread.priority = highest;
+            }
+            if runnable {
+                self.enqueue_thread_in_scheduler(tid, prepend_tid == Some(tid));
+            }
+            // Propagate transitively if `tid` is itself waiting on a mutex owned by another thread.
+            current = self
+                .mutex_locks
+                .values()
+                .find(|lock| lock.waiters.contains(&tid))
+                .and_then(|lock| lock.pi_owner)
+                .filter(|&owner| owner != tid);
+        }
+    }
+
+    /// Run Horizon OS 2-pass multi-core selection (`KScheduler.SelectThreadsImpl`),
+    /// selecting at most one runnable thread per virtual core (`0..4`) with
+    /// idle-core affinity load-balancing. Returns `[core0, core1, core2, core3]`.
+    pub fn select_scheduled_threads(&mut self) -> [Option<ThreadId>; 4] {
+        let cores = self.scheduler.cores().min(4);
+        // Pass 1: select highest-priority scheduled thread per core.
+        for core in 0..cores {
+            let prev = self.scheduler.current(core);
+            let next = self.scheduler.select(core);
+            if prev != next {
+                self.sched_clock = self.sched_clock.wrapping_add(1);
+                if let Some(prev_tid) = prev {
+                    if let Some(t) = self.threads.get_mut(&prev_tid) {
+                        t.last_scheduled_time = self.sched_clock;
+                    }
+                }
+            }
+        }
+        // Pass 2: idle-core affinity load balancing (mirrors `KScheduler.cs:93-157`).
+        for core in 0..cores {
+            if self.scheduler.queue().has_scheduled(core) {
+                continue;
+            }
+            let suggested = self.scheduler.queue().suggested_threads(core);
+            if suggested.is_empty() {
+                continue;
+            }
+            let mut src_cores_highest_prio: Vec<usize> = Vec::with_capacity(cores);
+            let mut dst: Option<ThreadId> = None;
+            for &s in &suggested {
+                let Some((s_core, s_valid)) = self
+                    .threads
+                    .get(&s)
+                    .map(|t| (t.active_core, t.active_core_valid))
+                else {
+                    continue;
+                };
+                if !s_valid || self.scheduler.current(s_core) != Some(s) {
+                    dst = Some(s);
+                    break;
+                }
+                if !src_cores_highest_prio.contains(&s_core) {
+                    src_cores_highest_prio.push(s_core);
+                }
+            }
+            if let Some(dst_tid) = dst {
+                // Skip load balancing for kernel-dispatcher priorities < 2.
+                if self.threads.get(&dst_tid).is_some_and(|t| t.priority >= 2) {
+                    self.transfer_thread_to_core(dst_tid, Some(core));
+                    self.scheduler.select(core);
+                }
+                continue;
+            }
+            // All candidates are currently selected on their source cores:
+            // migrate one whose source core has a second runnable thread waiting.
+            for src_core in src_cores_highest_prio {
+                if let Some(second) = self.scheduler.queue().scheduled_element_at(src_core, 1) {
+                    if let Some(orig) = self.scheduler.current(src_core) {
+                        if self.threads.get(&orig).is_some_and(|t| t.priority >= 2) {
+                            self.transfer_thread_to_core(orig, Some(core));
+                            self.scheduler.set_current(src_core, Some(second));
+                            self.scheduler.select(core);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        [
+            self.scheduler.current(0),
+            self.scheduler.current(1),
+            self.scheduler.current(2),
+            self.scheduler.current(3),
+        ]
+    }
+
+    /// Perform the Horizon OS 10 ms preemption timer rotation across all cores
+    /// (priority 59 on application cores `0..cores-1` and priority 63 on the
+    /// system core `cores - 1`), mirroring C# `KScheduler.PreemptionThreadLoop`
+    /// and `RotateScheduledQueue`.
+    pub fn rotate_preemption_queues(&mut self) {
+        let cores = self.scheduler.cores();
+        for core in 0..cores {
+            let prio = if core + 1 == cores { 63 } else { 59 };
+            let selected = self.scheduler.queue().highest_scheduled_at_prio(core, prio);
+            let next = selected.and_then(|t| self.scheduler.queue_mut().reschedule(prio, core, t));
+            let next_last_time = next
+                .and_then(|t| self.threads.get(&t))
+                .map_or(u64::MAX, |t| t.last_scheduled_time);
+            // Helper: find first unselected suggested thread eligible for migration.
+            let find_candidate =
+                |k: &Self, predicate: &dyn Fn(usize) -> bool| -> Option<ThreadId> {
+                    for s in k.scheduler.queue().suggested_threads(core) {
+                        let Some(st) = k.threads.get(&s) else {
+                            continue;
+                        };
+                        if st.active_core_valid {
+                            let first = k.scheduler.queue().highest_scheduled(st.active_core);
+                            let first_prio = first
+                                .and_then(|f| k.threads.get(&f))
+                                .map_or(PRIORITIES_COUNT, |f| f.priority);
+                            if first == Some(s) || first_prio < 2 {
+                                continue;
+                            }
+                        }
+                        if (next == selected
+                            || next.is_none()
+                            || next_last_time >= st.last_scheduled_time)
+                            && predicate(st.priority)
+                        {
+                            return Some(s);
+                        }
+                    }
+                    None
+                };
+            if let Some(dst) = find_candidate(self, &|p| p == prio) {
+                self.transfer_thread_to_core(dst, Some(core));
+            }
+            if let Some(best_prio) = self
+                .scheduler
+                .queue()
+                .highest_scheduled(core)
+                .and_then(|b| self.threads.get(&b))
+                .map(|b| b.priority)
+            {
+                if best_prio >= prio {
+                    if let Some(dst) = find_candidate(self, &|p| p < best_prio) {
+                        self.transfer_thread_to_core(dst, Some(core));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute Horizon `svcSleepThread(timeout <= 0)` cooperative yields:
+    /// `0` = `Yield`, `-1` = `YieldWithLoadBalancing`, `-2` = `YieldToAnyThread`
+    /// (mirrors C# `KScheduler.Yield*`).
+    fn yield_thread_with_mode(&mut self, current_tid: ThreadId, timeout: i64) {
+        let Some((runnable, prio, core, valid)) = self.threads.get(&current_tid).map(|t| {
+            (
+                t.is_runnable(),
+                t.priority,
+                t.active_core,
+                t.active_core_valid,
+            )
+        }) else {
+            return;
+        };
+        if !runnable || !valid {
+            return;
+        }
+        match timeout {
+            0 => {
+                // YieldWithoutLoadBalancing: rotate `current_tid` to back of its priority queue.
+                self.scheduler
+                    .queue_mut()
+                    .reschedule(prio, core, current_tid);
+            }
+            -1 => {
+                // YieldWithLoadBalancing (`KScheduler.cs:540-607`).
+                let next = self
+                    .scheduler
+                    .queue_mut()
+                    .reschedule(prio, core, current_tid)
+                    .unwrap_or(current_tid);
+                let (next_prio, next_time) = self
+                    .threads
+                    .get(&next)
+                    .map_or((prio, 0), |t| (t.priority, t.last_scheduled_time));
+                let mut dst: Option<ThreadId> = None;
+                for s in self.scheduler.queue().suggested_threads(core) {
+                    let Some(st) = self.threads.get(&s) else {
+                        continue;
+                    };
+                    if st.active_core_valid {
+                        let sel = self.scheduler.current(st.active_core);
+                        let sel_prio = sel
+                            .and_then(|f| self.threads.get(&f))
+                            .map_or(PRIORITIES_COUNT, |f| f.priority);
+                        if sel == Some(s) || sel_prio < 2 {
+                            continue;
+                        }
+                    }
+                    if (st.last_scheduled_time <= next_time || st.priority < next_prio)
+                        && st.priority <= prio
+                    {
+                        dst = Some(s);
+                        break;
+                    }
+                }
+                if let Some(dst_tid) = dst {
+                    self.transfer_thread_to_core(dst_tid, Some(core));
+                }
+            }
+            _ => {
+                // `-2` (or any other negative): `YieldToAnyThread` (`KScheduler.cs:609-670`).
+                self.transfer_thread_to_core(current_tid, None);
+                if !self.scheduler.queue().has_scheduled(core) {
+                    let mut candidate: Option<ThreadId> = None;
+                    for s in self.scheduler.queue().suggested_threads(core) {
+                        let Some(st) = self.threads.get(&s) else {
+                            continue;
+                        };
+                        if !st.active_core_valid {
+                            continue;
+                        }
+                        let first = self.scheduler.queue().highest_scheduled(st.active_core);
+                        if first == Some(s) {
+                            continue;
+                        }
+                        let first_prio = first
+                            .and_then(|f| self.threads.get(&f))
+                            .map_or(PRIORITIES_COUNT, |f| f.priority);
+                        if first.is_none() || first_prio >= 2 {
+                            candidate = Some(s);
+                        }
+                        break;
+                    }
+                    if let Some(dst_tid) = candidate {
+                        self.transfer_thread_to_core(dst_tid, Some(core));
+                    }
+                }
+            }
+        }
     }
 
     /// Services SVC `number` issued by thread `current_tid`.
@@ -1121,11 +1567,7 @@ impl KernelContext {
                     self.sleeping_threads.insert(current_tid);
                     self.block_thread_timed(current_tid, true);
                 } else {
-                    let (prio, core) = self
-                        .threads
-                        .get(&current_tid)
-                        .map_or((0, 0), |t| (t.priority, t.active_core));
-                    self.scheduler.yield_current(core, prio);
+                    self.yield_thread_with_mode(current_tid, timeout);
                 }
                 Ok(())
             }
@@ -1145,9 +1587,17 @@ impl KernelContext {
                 let target = self
                     .resolve_thread(pid, handle)
                     .ok_or(SvcError::InvalidArgument)?;
-                if let Some(thread) = self.threads.get_mut(&target) {
-                    thread.priority = prio;
+                if prio >= PRIORITIES_COUNT {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_PRIORITY),
+                    );
+                    return Ok(());
                 }
+                if let Some(thread) = self.threads.get_mut(&target) {
+                    thread.base_priority = prio;
+                }
+                self.update_priority_inheritance(target, Some(current_tid));
                 guest.write_register(0, 0);
                 Ok(())
             }
@@ -1188,6 +1638,16 @@ impl KernelContext {
                 if raw_core == IDEAL_CORE_USE_PROCESS_VALUE {
                     mask = 1u64 << default_core;
                 }
+                let old_sched = self.threads.get(&target).map(|t| {
+                    (
+                        t.is_runnable(),
+                        t.priority,
+                        t.active_core,
+                        t.active_core_valid,
+                        t.affinity_mask,
+                    )
+                });
+                let mut sched_changed = false;
                 if let Some(thread) = self.threads.get_mut(&target) {
                     let new_core = match raw_core {
                         IDEAL_CORE_USE_PROCESS_VALUE => Some(default_core),
@@ -1197,6 +1657,8 @@ impl KernelContext {
                         _ => return Err(SvcError::InvalidArgument),
                     };
                     let old_affinity = thread.affinity_mask;
+                    let old_core = thread.active_core;
+                    let old_valid = thread.active_core_valid;
                     if let Some(core) = new_core {
                         thread.preferred_core = core;
                     }
@@ -1204,13 +1666,25 @@ impl KernelContext {
                     // C# `KThread.SetCoreAndAffinityMask`: when the affinity changes
                     // and the core the thread is currently assigned to is no longer
                     // permitted, migrate it to the preferred core (or, with no
-                    // preference, the highest permitted core). `active_core` is what
-                    // `svcGetCurrentProcessorNumber` reports, so a thread pinned to a
-                    // new core must report it (this kernel has no preemptive
-                    // scheduler, so `active_core` tracks the assignment).
-                    if old_affinity != mask && mask != 0 && (mask >> thread.active_core) & 1 == 0 {
+                    // preference, the highest permitted core).
+                    if old_affinity != mask
+                        && mask != 0
+                        && (!thread.active_core_valid || (mask >> thread.active_core) & 1 == 0)
+                    {
                         thread.active_core =
                             new_core.unwrap_or_else(|| 63 - mask.leading_zeros() as usize);
+                        thread.active_core_valid = true;
+                    }
+                    sched_changed = old_affinity != thread.affinity_mask
+                        || old_core != thread.active_core
+                        || old_valid != thread.active_core_valid;
+                }
+                if sched_changed {
+                    if let Some((true, prio, old_core, old_valid, old_mask)) = old_sched {
+                        self.dequeue_thread_from_scheduler(
+                            target, prio, old_core, old_valid, old_mask,
+                        );
+                        self.enqueue_thread_in_scheduler(target, false);
                     }
                 }
                 guest.write_register(0, 0);
@@ -1324,8 +1798,10 @@ impl KernelContext {
                 // changed), acquisition succeeds immediately and the guest retries
                 // its userspace CAS -- blocking here would deadlock.
                 if mutex_value == (owner_handle | MUTEX_HAS_LISTENERS_MASK) {
+                    let owner_tid =
+                        self.resolve_thread(pid, i32::from_ne_bytes(owner_handle.to_ne_bytes()));
                     self.user_mutex_tags.insert(current_tid, requester_tag);
-                    self.arbitrate_lock_wait(address, current_tid);
+                    self.arbitrate_lock_wait_with_owner(address, current_tid, owner_tid);
                 }
                 guest.write_register(0, 0);
                 Ok(())
@@ -1336,7 +1812,7 @@ impl KernelContext {
                 // new owner's tag into the guest lock word (or 0 when no
                 // waiters remain) so the woken thread returns owning the lock.
                 let address = guest.read_register(0);
-                let mutex_value = self.mutex_unlock(address);
+                let mutex_value = self.mutex_unlock(address, Some(current_tid));
                 guest.atomic_store_u32(address, mutex_value);
                 guest.write_register(0, 0);
                 Ok(())
@@ -1358,7 +1834,7 @@ impl KernelContext {
             svc::SIGNAL_PROCESS_WIDE_KEY => {
                 let address = guest.read_register(0);
                 let count = guest.read_register(1) as i32;
-                self.signal_process_wide_key(guest, address, count);
+                self.signal_process_wide_key_with_caller(guest, address, count, Some(current_tid));
                 guest.write_register(0, 0);
                 Ok(())
             }
@@ -2493,20 +2969,29 @@ impl KernelContext {
 
     fn wake_threads(&mut self, threads: &[ThreadId]) {
         for &tid in threads {
-            if let Some(thread) = self.threads.get_mut(&tid) {
+            let should_enqueue = {
+                let Some(thread) = self.threads.get_mut(&tid) else {
+                    continue;
+                };
                 // Only a state change re-queues (C# `SetNewSchedFlags` bails on
                 // an unchanged state): a redundant wake -- e.g. an event signal
                 // racing a wait timeout that already woke the thread -- must
                 // not push a duplicate ready-queue entry. An exited thread
                 // stays down (C# keeps the `TerminationPending` bit high).
-                if thread.sched_state == ThreadSchedState::RUNNING || thread.terminated {
+                if thread.terminated || thread.sched_state.low() == ThreadSchedState::RUNNING.low()
+                {
                     continue;
                 }
-                thread.sched_state = ThreadSchedState::RUNNING;
+                let was_runnable = thread.is_runnable();
+                let high = thread.sched_state.high();
+                thread.sched_state =
+                    ThreadSchedState::from_bits(high | ThreadSchedState::RUNNING.low());
                 thread.wait_generation = thread.wait_generation.wrapping_add(1);
                 thread.wait_has_timeout = false;
-                let (prio, core) = (thread.priority, thread.active_core);
-                self.scheduler.make_runnable(tid, prio, core);
+                !was_runnable && thread.is_runnable()
+            };
+            if should_enqueue {
+                self.enqueue_thread_in_scheduler(tid, false);
             }
         }
     }
@@ -2565,13 +3050,21 @@ impl KernelContext {
     /// runnable again.
     ///
     /// [`mutex_unlock`]: Self::mutex_unlock
-    fn arbitrate_lock_wait(&mut self, address: u64, tid: ThreadId) {
-        self.mutex_locks
-            .entry(address)
-            .or_default()
-            .waiters
-            .push_back(tid);
+    fn arbitrate_lock_wait_with_owner(
+        &mut self,
+        address: u64,
+        tid: ThreadId,
+        owner_tid: Option<ThreadId>,
+    ) {
+        let lock = self.mutex_locks.entry(address).or_default();
+        if owner_tid.is_some() {
+            lock.pi_owner = owner_tid;
+        }
+        lock.waiters.push_back(tid);
         self.block_thread(tid);
+        if let Some(owner) = owner_tid {
+            self.update_priority_inheritance(owner, None);
+        }
     }
 
     /// C# `KAddressArbiter.MutexUnlock` / `KThread.RelinquishMutex`: hand the
@@ -2579,17 +3072,44 @@ impl KernelContext {
     /// runnable, and return the value to write into the guest lock word -- the
     /// new owner's mutex tag, with the has-listeners bit when further waiters
     /// remain, or `0` when the queue is now empty.
-    fn mutex_unlock(&mut self, address: u64) -> u32 {
+    fn mutex_unlock(&mut self, address: u64, current_tid: Option<ThreadId>) -> u32 {
+        let old_pi_owner = self.mutex_locks.get(&address).and_then(|l| l.pi_owner);
         let (next, more_waiters) = self.take_highest_priority_waiter(address);
         let Some(next) = next else {
             self.mutex_locks.remove(&address);
+            if let Some(old) = old_pi_owner {
+                self.update_priority_inheritance(old, current_tid);
+            }
             return 0;
         };
+        if let Some(lock) = self.mutex_locks.get_mut(&address) {
+            // Only keep `pi_owner` while further waiters remain (so the guest
+            // word carries `MUTEX_HAS_LISTENERS_MASK` and future unlocks must
+            // enter the kernel).
+            lock.pi_owner = more_waiters.then_some(next);
+        }
+        if !more_waiters {
+            if let Some(lock) = self.mutex_locks.get(&address) {
+                if lock.owner.is_none() && lock.waiters.is_empty() {
+                    self.mutex_locks.remove(&address);
+                }
+            }
+        }
         // C# `KAddressArbiter.MutexUnlock` sets `newOwnerThread.ObjSyncResult = Success`:
         // if `next` was queued by `try_acquire_mutex` after `SignalProcessWideKey`,
         // handing over the mutex completes its condvar wait with `Success`.
         self.condvar_timed_out.remove(&next);
         self.wake_threads(&[next]);
+        if let Some(old) = old_pi_owner {
+            // C# `KThread.AdjustSchedulingForNewPriority`: when the currently
+            // running thread de-boosts its dynamic priority on mutex unlock, it
+            // MUST be prepended (`SchedulePrepend`) to its base-priority queue
+            // so same-priority siblings on the same core cannot preempt it.
+            self.update_priority_inheritance(old, current_tid);
+        }
+        if more_waiters {
+            self.update_priority_inheritance(next, current_tid);
+        }
         let tag = self.user_mutex_tags.get(&next).copied().unwrap_or(0);
         if more_waiters {
             tag | MUTEX_HAS_LISTENERS_MASK
@@ -2602,14 +3122,24 @@ impl KernelContext {
     /// returning whether it was present. Mirrors C# `KThread.RemoveMutexWaiter`.
     fn remove_mutex_waiter(&mut self, tid: ThreadId) -> bool {
         let mut removed = false;
+        let mut affected_owners: Vec<ThreadId> = Vec::new();
         self.mutex_locks.retain(|_, lock| {
             let before = lock.waiters.len();
             lock.waiters.retain(|&t| t != tid);
             if lock.waiters.len() != before {
                 removed = true;
+                if let Some(owner) = lock.pi_owner {
+                    affected_owners.push(owner);
+                }
+                if lock.waiters.is_empty() {
+                    lock.pi_owner = None;
+                }
             }
             lock.owner.is_some() || !lock.waiters.is_empty()
         });
+        for owner in affected_owners {
+            self.update_priority_inheritance(owner, None);
+        }
         removed
     }
 
@@ -2652,7 +3182,7 @@ impl KernelContext {
         timeout: i64,
     ) -> u32 {
         self.user_mutex_tags.insert(tid, tag);
-        let mutex_value = self.release_user_mutex(mutex);
+        let mutex_value = self.release_user_mutex(mutex, Some(tid));
         // Default result is `TimedOut`; a later signal (or mutex handoff) clears it to `Success`.
         self.condvar_timed_out.insert(tid);
         // A zero timeout releases the mutex and publishes the condvar word but does
@@ -2704,6 +3234,16 @@ impl KernelContext {
         address: u64,
         count: i32,
     ) {
+        self.signal_process_wide_key_with_caller(guest, address, count, None);
+    }
+
+    fn signal_process_wide_key_with_caller<G: GuestContext>(
+        &mut self,
+        guest: &mut G,
+        address: u64,
+        count: i32,
+        current_tid: Option<ThreadId>,
+    ) {
         // `signal_condvar` removes the waiters in priority order but leaves them
         // descheduled; `try_acquire_mutex` makes each runnable only once it owns
         // (or is queued to own) its mutex -- never a bare wake.
@@ -2711,7 +3251,7 @@ impl KernelContext {
         for &tid in &woken {
             // C# `KAddressArbiter.TryAcquireMutex` only clears `TimedOut` -> `Success`
             // once `tid` actually owns the mutex (immediately or on `mutex_unlock`).
-            self.try_acquire_mutex(guest, tid);
+            self.try_acquire_mutex(guest, tid, current_tid);
         }
         if woken.is_empty() {
             guest.atomic_store_u32(address, 0);
@@ -2723,7 +3263,12 @@ impl KernelContext {
     /// wait. Uses a hardware compare-and-swap loop (`Interlocked.CompareExchange`)
     /// so a concurrent userspace fast-path unlock (`LDAXR`/`STLXR` writing `0`)
     /// can never be clobbered by a stale `owner | MUTEX_HAS_LISTENERS_MASK` write.
-    fn try_acquire_mutex<G: GuestContext>(&mut self, guest: &mut G, tid: ThreadId) {
+    fn try_acquire_mutex<G: GuestContext>(
+        &mut self,
+        guest: &mut G,
+        tid: ThreadId,
+        current_tid: Option<ThreadId>,
+    ) {
         let Some(address) = self.condvar_mutex_address.remove(&tid) else {
             // No recorded mutex (a wait that did not hold one): just resume.
             self.condvar_timed_out.remove(&tid);
@@ -2753,11 +3298,25 @@ impl KernelContext {
                         // Mutex is held: `HAS_LISTENERS` is atomically set on the live
                         // owner tag; keep `tid` parked until `svcArbitrateUnlock`
                         // hands off ownership (or `TimeUp` cancels the wait).
-                        self.mutex_locks
-                            .entry(address)
-                            .or_default()
-                            .waiters
-                            .push_back(tid);
+                        let owner_handle = mutex_value & !MUTEX_HAS_LISTENERS_MASK;
+                        let owner_tid = self
+                            .threads
+                            .get(&tid)
+                            .map(|t| t.owner_process_id)
+                            .and_then(|pid| {
+                                self.resolve_thread(
+                                    pid,
+                                    i32::from_ne_bytes(owner_handle.to_ne_bytes()),
+                                )
+                            });
+                        let lock = self.mutex_locks.entry(address).or_default();
+                        if owner_tid.is_some() {
+                            lock.pi_owner = owner_tid;
+                        }
+                        lock.waiters.push_back(tid);
+                        if let Some(owner) = owner_tid {
+                            self.update_priority_inheritance(owner, current_tid);
+                        }
                     }
                     return;
                 }
@@ -3058,8 +3617,8 @@ impl KernelContext {
     /// `KAddressArbiter.WaitProcessWideKeyAtomic`.
     ///
     /// [`mutex_unlock`]: Self::mutex_unlock
-    fn release_user_mutex(&mut self, address: u64) -> u32 {
-        self.mutex_unlock(address)
+    fn release_user_mutex(&mut self, address: u64, current_tid: Option<ThreadId>) -> u32 {
+        self.mutex_unlock(address, current_tid)
     }
 
     fn block_thread(&mut self, tid: ThreadId) {
@@ -3067,21 +3626,41 @@ impl KernelContext {
     }
 
     fn block_thread_timed(&mut self, tid: ThreadId, has_timeout: bool) {
-        if let Some(thread) = self.threads.get_mut(&tid) {
-            thread.sched_state = ThreadSchedState::PAUSED;
+        let info = {
+            let Some(thread) = self.threads.get_mut(&tid) else {
+                return;
+            };
+            let was_runnable = thread.is_runnable();
+            let high = thread.sched_state.high();
+            thread.sched_state = ThreadSchedState::from_bits(high | ThreadSchedState::PAUSED.low());
             thread.wait_generation = thread.wait_generation.wrapping_add(1);
             thread.wait_has_timeout = has_timeout;
-            let (prio, core) = (thread.priority, thread.active_core);
-            self.scheduler.make_unrunnable(tid, prio, core);
+            was_runnable.then_some((
+                thread.priority,
+                thread.active_core,
+                thread.active_core_valid,
+                thread.affinity_mask,
+            ))
+        };
+        if let Some((prio, core, valid, mask)) = info {
+            self.dequeue_thread_from_scheduler(tid, prio, core, valid, mask);
         }
     }
 
     fn terminate_thread(&mut self, tid: ThreadId) {
-        if let Some(thread) = self.threads.get_mut(&tid) {
+        let info = self.threads.get_mut(&tid).and_then(|thread| {
+            let was_runnable = thread.is_runnable();
             thread.terminated = true;
             thread.sched_state = ThreadSchedState::TERMINATION_PENDING;
-            let (prio, core) = (thread.priority, thread.active_core);
-            self.scheduler.make_unrunnable(tid, prio, core);
+            was_runnable.then_some((
+                thread.priority,
+                thread.active_core,
+                thread.active_core_valid,
+                thread.affinity_mask,
+            ))
+        });
+        if let Some((prio, core, valid, mask)) = info {
+            self.dequeue_thread_from_scheduler(tid, prio, core, valid, mask);
         }
         // A thread is a waitable object signalled by its termination (C#
         // `KThread.ExitImpl` sets `_hasExited` and calls `Signal()`): complete
@@ -5296,5 +5875,198 @@ mod tests {
         assert!(kernel.condvar_timeout_for_generation(waiter, gen3));
         assert!(kernel.thread(waiter).unwrap().is_runnable());
         assert_eq!(kernel.take_condvar_result(waiter), timed_out_code());
+    }
+
+    #[test]
+    fn scheduler_selects_one_per_core_and_balances_affinity() {
+        // Two threads pinned exclusively to core 1 at equal priority 40 (exact
+        // Link's Awakening movie extractor feeder scenario): only ONE runs on
+        // core 1 at a time, and non-preemptively stays selected until it blocks
+        // or yields — while a multi-core-affinity thread automatically balances
+        // onto an idle core 2.
+        let (mut kernel, pid, main) = kernel_with_thread();
+        let feeder_v = kernel.create_thread(pid, "feeder_v", 0x1000, 0, 0x2000, 40, 1);
+        let feeder_a = kernel.create_thread(pid, "feeder_a", 0x1000, 0, 0x3000, 40, 1);
+        let worker_any = kernel.create_thread(pid, "worker_any", 0x1000, 0, 0x4000, 44, 0);
+        // Allow `worker_any` on cores 0, 1, 2.
+        kernel.threads.get_mut(&worker_any).unwrap().affinity_mask = 0b111;
+        kernel.start_thread(feeder_v);
+        kernel.start_thread(feeder_a);
+        kernel.start_thread(worker_any);
+
+        let sel = kernel.select_scheduled_threads();
+        assert_eq!(sel[0], Some(main));
+        assert_eq!(sel[1], Some(feeder_v));
+        assert_eq!(
+            sel[2],
+            Some(worker_any),
+            "idle core 2 pulls suggested affinity thread from core 0"
+        );
+        assert_eq!(sel[3], None);
+        // `feeder_a` is pinned solely to core 1 -> must NOT run concurrently with `feeder_v`.
+        assert!(!sel.contains(&Some(feeder_a)));
+
+        // Re-selecting without blocking or yielding keeps `feeder_v` on core 1.
+        assert_eq!(kernel.select_scheduled_threads()[1], Some(feeder_v));
+
+        // Explicit `svcSleepThread(0)` yield rotates `feeder_v` -> `feeder_a`.
+        let mut guest = MockGuest::new();
+        guest.write_register(0, 0);
+        kernel
+            .handle_svc(svc::SLEEP_THREAD, &mut guest, feeder_v)
+            .unwrap();
+        assert_eq!(kernel.select_scheduled_threads()[1], Some(feeder_a));
+    }
+
+    #[test]
+    fn scheduler_requeues_on_priority_core_activity_and_pi() {
+        let (mut kernel, pid, main) = kernel_with_thread();
+        // `low` (prio 44) and `mid` (prio 42) share core 0; `high` (prio 40) on core 1.
+        let low = main; // prio 44 on core 0
+        let mid = kernel.create_thread(pid, "mid", 0x1000, 0, 0x2000, 42, 0);
+        let high = kernel.create_thread(pid, "high", 0x1000, 0, 0x3000, 40, 1);
+        let low_h = kernel.generate_thread_handle(pid, low).unwrap();
+        let mid_h = kernel.generate_thread_handle(pid, mid).unwrap();
+        let high_h = kernel.generate_thread_handle(pid, high).unwrap();
+        kernel.start_thread(mid);
+        kernel.start_thread(high);
+
+        // `mid` (prio 42) preempts `low` (prio 44) on core 0.
+        let sel = kernel.select_scheduled_threads();
+        assert_eq!(sel[0], Some(mid));
+        assert_eq!(sel[1], Some(high));
+
+        // `high` blocks on a userspace mutex owned by `low`: priority inheritance
+        // boosts `low` to prio 40, preempting `mid` on core 0!
+        let mut guest = MockGuest::new();
+        let low_tag = u32::from_ne_bytes(low_h.to_ne_bytes());
+        let high_tag = u32::from_ne_bytes(high_h.to_ne_bytes());
+        guest.write_memory(0x1000, &(low_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes());
+        guest.write_register(0, u64::from(low_tag));
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, u64::from(high_tag));
+        kernel
+            .handle_svc(svc::ARBITRATE_LOCK, &mut guest, high)
+            .unwrap();
+        assert_eq!(kernel.thread(low).unwrap().priority, 40);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(low));
+
+        // `low` unlocks the mutex: `low` returns to prio 44, `high` wakes on core 1,
+        // and `mid` (prio 42) resumes on core 0.
+        guest.write_register(0, 0x1000);
+        kernel
+            .handle_svc(svc::ARBITRATE_UNLOCK, &mut guest, low)
+            .unwrap();
+        assert_eq!(kernel.thread(low).unwrap().priority, 44);
+        let sel2 = kernel.select_scheduled_threads();
+        assert_eq!(sel2[0], Some(mid));
+        assert_eq!(sel2[1], Some(high));
+
+        // `svcSetThreadActivity(mid, pause=true)` unschedules `mid`, so `low` runs on core 0.
+        kernel.set_thread_activity(pid, high, mid_h, true).unwrap();
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(low));
+        kernel.set_thread_activity(pid, high, mid_h, false).unwrap();
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(mid));
+
+        // `svcSetThreadPriority(low, 30)` moves `low` ahead of `mid` in scheduler.
+        guest.write_register(0, low_h as u64);
+        guest.write_register(1, 30);
+        kernel
+            .handle_svc(svc::SET_THREAD_PRIORITY, &mut guest, high)
+            .unwrap();
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(low));
+
+        // `svcSetThreadCoreMask(low, core=2, mask=0b100)` migrates runnable `low` to core 2.
+        guest.write_register(0, low_h as u64);
+        guest.write_register(1, 2);
+        guest.write_register(2, 0b100);
+        kernel
+            .handle_svc(svc::SET_THREAD_CORE_MASK, &mut guest, high)
+            .unwrap();
+        let sel3 = kernel.select_scheduled_threads();
+        assert_eq!(sel3[0], Some(mid));
+        assert_eq!(sel3[2], Some(low));
+    }
+
+    #[test]
+    fn scheduler_preemption_rotates_priority_59_only() {
+        let (mut kernel, pid, _main) = kernel_with_thread();
+        let a = kernel.create_thread(pid, "a59", 0x1000, 0, 0x2000, 59, 1);
+        let b = kernel.create_thread(pid, "b59", 0x1000, 0, 0x3000, 59, 1);
+        let c = kernel.create_thread(pid, "c40", 0x1000, 0, 0x4000, 40, 2);
+        let d = kernel.create_thread(pid, "d40", 0x1000, 0, 0x5000, 40, 2);
+        kernel.start_thread(a);
+        kernel.start_thread(b);
+        kernel.start_thread(c);
+        kernel.start_thread(d);
+
+        let sel1 = kernel.select_scheduled_threads();
+        assert_eq!(sel1[1], Some(a));
+        assert_eq!(sel1[2], Some(c));
+
+        kernel.rotate_preemption_queues();
+        let sel2 = kernel.select_scheduled_threads();
+        assert_eq!(sel2[1], Some(b), "priority 59 rotates on 10ms quantum");
+        assert_eq!(
+            sel2[2],
+            Some(c),
+            "priority 40 does NOT rotate on 10ms quantum"
+        );
+    }
+
+    #[test]
+    fn mutex_unlock_pi_deboost_prepends_current_thread_ahead_of_same_prio_sibling() {
+        // Regression test for Paper Mario: The Thousand-Year Door boot crash:
+        // When `loader` (prio 44, core 0) is boosted to prio 28 by a higher-prio
+        // waiter `audio` (prio 28, core 1) and then unlocks that mutex while
+        // `main` (prio 44, core 0) is queued behind it, Horizon OS
+        // (`KThread.AdjustSchedulingForNewPriority`) MUST prepend `loader` back
+        // to the front of core 0's prio-44 queue rather than yielding to `main`.
+        let (mut kernel, pid, main) = kernel_with_thread(); // prio 44, core 0
+        let loader = kernel.create_thread(pid, "loader", 0x1000, 0, 0x2000, 44, 0);
+        let audio = kernel.create_thread(pid, "audio", 0x1000, 0, 0x3000, 28, 1);
+        let loader_h = kernel.generate_thread_handle(pid, loader).unwrap();
+        let audio_h = kernel.generate_thread_handle(pid, audio).unwrap();
+        kernel.start_thread(loader);
+        kernel.start_thread(audio);
+
+        // Put `loader` ahead of `main` on core 0 (e.g. `main` blocked then woke).
+        kernel.block_thread(main);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(loader));
+        kernel.wake_threads(&[main]);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(loader));
+
+        // `audio` (prio 28, core 1) blocks on mutex owned by `loader`, boosting
+        // `loader` from prio 44 -> 28.
+        let mut guest = MockGuest::new();
+        let loader_tag = u32::from_ne_bytes(loader_h.to_ne_bytes());
+        let audio_tag = u32::from_ne_bytes(audio_h.to_ne_bytes());
+        guest.write_memory(
+            0x1000,
+            &(loader_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes(),
+        );
+        guest.write_register(0, u64::from(loader_tag));
+        guest.write_register(1, 0x1000);
+        guest.write_register(2, u64::from(audio_tag));
+        kernel
+            .handle_svc(svc::ARBITRATE_LOCK, &mut guest, audio)
+            .unwrap();
+        assert_eq!(kernel.thread(loader).unwrap().priority, 28);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(loader));
+
+        // `loader` unlocks the mutex -> priority drops 28 -> 44, and `loader`
+        // MUST remain selected on core 0 ahead of same-priority `main`.
+        guest.write_register(0, 0x1000);
+        kernel
+            .handle_svc(svc::ARBITRATE_UNLOCK, &mut guest, loader)
+            .unwrap();
+        assert_eq!(kernel.thread(loader).unwrap().priority, 44);
+        let sel = kernel.select_scheduled_threads();
+        assert_eq!(
+            sel[0],
+            Some(loader),
+            "PI de-boost on svcArbitrateUnlock must prepend current thread ahead of same-prio sibling"
+        );
+        assert_eq!(sel[1], Some(audio));
     }
 }

@@ -274,6 +274,17 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         }
 
         let surface_index = pic.output_surface_index() as usize;
+        tracing::debug!(
+            codec = "h264",
+            width,
+            height,
+            bitstream_size,
+            surface_index,
+            field = ?frame.field(),
+            luma_off = pic.luma_frame_offset(),
+            chroma_off = pic.chroma_frame_offset(),
+            "NVDEC H.264 decoded frame"
+        );
         if surface_index >= SURFACE_SLOTS {
             return false;
         }
@@ -402,6 +413,16 @@ impl<M: DeviceMemory> NvdecDevice<M> {
 
         let luma_address = luma_addrs[VP9_SURFACE_SLOT];
         let chroma_address = self.registers.picture_chroma_address(VP9_SURFACE_SLOT);
+        tracing::debug!(
+            codec = "vp9",
+            width,
+            height,
+            bitstream_size,
+            flags = format_args!("{:#x}", pic.flags),
+            luma_addrs = ?luma_addrs,
+            prob_addr = format_args!("{:#x}", self.registers.vp9_prob_tab_address()),
+            "NVDEC VP9 decoded frame"
+        );
         surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
         true
     }

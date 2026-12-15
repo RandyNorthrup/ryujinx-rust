@@ -12,7 +12,10 @@ mod resampler;
 mod sample;
 mod upsampler;
 
-pub use adpcm::{AdpcmState, adpcm_data_size, decode_adpcm, nibbles_from_sample_count};
+pub use adpcm::{
+    AdpcmLoopContext, AdpcmState, adpcm_data_size, adpcm_max_samples, decode_adpcm,
+    decode_adpcm_slice, nibbles_from_sample_count,
+};
 pub use biquad::{BiquadFilter, BiquadState};
 pub use ema::ExponentialMovingAverage;
 pub use resampler::resample_low_quality;

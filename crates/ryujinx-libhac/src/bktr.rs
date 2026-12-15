@@ -136,6 +136,7 @@ impl<T: Copy> ParsedTree<T> {
 pub struct BktrSection {
     base_nca: Nca,
     base_section_index: usize,
+    base_section_offset: u64,
     patch_nca: Nca,
     patch_section_index: usize,
     patch_section_offset: u64,
@@ -162,6 +163,11 @@ impl BktrSection {
         base_nca: &Nca,
         base_section_index: usize,
     ) -> Result<Self, NcaError> {
+        let base_sec = base_nca
+            .sections
+            .iter()
+            .find(|s| s.index == base_section_index)
+            .ok_or(NcaError::NoSection)?;
         let patch_sec = patch_nca
             .sections
             .iter()
@@ -194,7 +200,100 @@ impl BktrSection {
             patch_info.encryption_size,
         )?;
 
-        let relocation = ParsedTree::parse(&reloc_bytes, 0x14, |raw| {
+        Self::from_tree_bytes(
+            patch_nca,
+            patch_section_index,
+            base_nca,
+            base_section_index,
+            base_sec.offset,
+            patch_sec.offset,
+            patch_sec.section_ctr_raw(),
+            patch_sec.data_offset,
+            patch_sec.data_size,
+            &reloc_bytes,
+            &enc_bytes,
+        )
+    }
+
+    /// Parses the BKTR relocation and encryption trees from an already-decrypted
+    /// plaintext patch NCA reader (such as a decompressed `.ncz` stream).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcaError`] if the patch section has no BKTR patch info, the
+    /// reader fails, or the trees are malformed.
+    pub fn open_with_plaintext_reader<F>(
+        patch_nca: &Nca,
+        patch_section_index: usize,
+        base_nca: &Nca,
+        base_section_index: usize,
+        mut read_patch_plaintext: F,
+    ) -> Result<Self, NcaError>
+    where
+        F: FnMut(u64, &mut [u8]) -> Result<(), NcaError>,
+    {
+        let base_sec = base_nca
+            .sections
+            .iter()
+            .find(|s| s.index == base_section_index)
+            .ok_or(NcaError::NoSection)?;
+        let patch_sec = patch_nca
+            .sections
+            .iter()
+            .find(|s| s.index == patch_section_index)
+            .ok_or(NcaError::NoSection)?;
+        let patch_info = patch_sec
+            .patch_info
+            .ok_or(NcaError::UnsupportedEncryption)?;
+
+        let reloc_len =
+            usize::try_from(patch_info.relocation_size).map_err(|_| NcaError::Truncated)?;
+        let enc_len =
+            usize::try_from(patch_info.encryption_size).map_err(|_| NcaError::Truncated)?;
+        let reloc_abs = patch_sec
+            .offset
+            .checked_add(patch_info.relocation_offset)
+            .ok_or(NcaError::Truncated)?;
+        let enc_abs = patch_sec
+            .offset
+            .checked_add(patch_info.encryption_offset)
+            .ok_or(NcaError::Truncated)?;
+
+        let mut reloc_bytes = vec![0u8; reloc_len];
+        read_patch_plaintext(reloc_abs, &mut reloc_bytes)?;
+        let mut enc_bytes = vec![0u8; enc_len];
+        read_patch_plaintext(enc_abs, &mut enc_bytes)?;
+
+        Self::from_tree_bytes(
+            patch_nca,
+            patch_section_index,
+            base_nca,
+            base_section_index,
+            base_sec.offset,
+            patch_sec.offset,
+            patch_sec.section_ctr_raw(),
+            patch_sec.data_offset,
+            patch_sec.data_size,
+            &reloc_bytes,
+            &enc_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_tree_bytes(
+        patch_nca: &Nca,
+        patch_section_index: usize,
+        base_nca: &Nca,
+        base_section_index: usize,
+        base_section_offset: u64,
+        patch_section_offset: u64,
+        patch_section_ctr: u64,
+        fs_data_offset: u64,
+        fs_data_size: u64,
+        reloc_bytes: &[u8],
+        enc_bytes: &[u8],
+    ) -> Result<Self, NcaError> {
+        let relocation = ParsedTree::parse(reloc_bytes, 0x14, |raw| {
             Some(IndirectEntry {
                 virtual_offset: read_u64(raw, 0)?,
                 physical_offset: read_u64(raw, 8)?,
@@ -202,7 +301,7 @@ impl BktrSection {
             })
         })?;
 
-        let encryption = ParsedTree::parse(&enc_bytes, 0x10, |raw| {
+        let encryption = ParsedTree::parse(enc_bytes, 0x10, |raw| {
             Some(CtrExEntry {
                 offset: read_u64(raw, 0)?,
                 generation: read_u32(raw, 12)?,
@@ -212,16 +311,29 @@ impl BktrSection {
         Ok(Self {
             base_nca: base_nca.clone(),
             base_section_index,
+            base_section_offset,
             patch_nca: patch_nca.clone(),
             patch_section_index,
-            patch_section_offset: patch_sec.offset,
-            patch_section_ctr: patch_sec.section_ctr_raw(),
+            patch_section_offset,
+            patch_section_ctr,
             patch_body_key: *patch_nca.body_key_bytes(),
-            fs_data_offset: patch_sec.data_offset,
-            fs_data_size: patch_sec.data_size,
+            fs_data_offset,
+            fs_data_size,
             relocation,
             encryption,
         })
+    }
+
+    /// Byte offset of the base NCA's patched section within the base NCA image.
+    #[must_use]
+    pub const fn base_section_offset(&self) -> u64 {
+        self.base_section_offset
+    }
+
+    /// Byte offset of the patch NCA's BKTR section within the patch NCA image.
+    #[must_use]
+    pub const fn patch_section_offset(&self) -> u64 {
+        self.patch_section_offset
     }
 
     /// Size of the patched file-system data (`RomFS`) in bytes.
@@ -258,26 +370,43 @@ impl BktrSection {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<(), NcaError> {
+        self.read_fs_range_with_readers(
+            offset,
+            buf,
+            |phys, out| self.read_base_nca_range(base_data, phys, out),
+            |phys, out| self.read_patch_ctrex_range(patch_data, phys, out),
+        )
+    }
+
+    /// Reads `[offset, offset + buf.len())` of the patched `RomFS` using caller-
+    /// supplied section-relative plaintext readers for storage 0 (base) and
+    /// storage 1 (patch). Enables seamless BKTR layering over plaintext `.ncz`
+    /// streams as well as encrypted `.nca` slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcaError`] if the range exceeds the patched section or either
+    /// underlying reader returns an error.
+    pub fn read_fs_range_with_readers<FB, FP>(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        mut read_base_section: FB,
+        mut read_patch_section: FP,
+    ) -> Result<(), NcaError>
+    where
+        FB: FnMut(u64, &mut [u8]) -> Result<(), NcaError>,
+        FP: FnMut(u64, &mut [u8]) -> Result<(), NcaError>,
+    {
         let len = u64::try_from(buf.len()).map_err(|_| NcaError::Truncated)?;
         let end = offset.checked_add(len).ok_or(NcaError::Truncated)?;
         if end > self.fs_data_size {
             return Err(NcaError::Truncated);
         }
-        let virt = self
+        let mut virt = self
             .fs_data_offset
             .checked_add(offset)
             .ok_or(NcaError::Truncated)?;
-        self.read_virtual_range(base_data, patch_data, virt, buf)
-    }
-
-    /// Reads raw section-relative virtual bytes through `IndirectStorage`.
-    fn read_virtual_range(
-        &self,
-        base_data: &[u8],
-        patch_data: &[u8],
-        mut virt: u64,
-        buf: &mut [u8],
-    ) -> Result<(), NcaError> {
         let mut written = 0usize;
         while written < buf.len() {
             let idx = find_entry_index(&self.relocation.entries, |e| e.virtual_offset, virt)
@@ -299,16 +428,9 @@ impl BktrSection {
                 .ok_or(NcaError::Truncated)?;
 
             if entry.storage_index == 0 {
-                // Storage 0 = Base NCA raw section at section-relative `phys`.
-                self.base_nca.read_section_raw_range(
-                    base_data,
-                    self.base_section_index,
-                    phys,
-                    &mut buf[written..written + chunk],
-                )?;
+                read_base_section(phys, &mut buf[written..written + chunk])?;
             } else {
-                // Storage 1 = Patch NCA via AesCtrExStorage at section-relative `phys`.
-                self.read_patch_ctrex(patch_data, phys, &mut buf[written..written + chunk])?;
+                read_patch_section(phys, &mut buf[written..written + chunk])?;
             }
 
             written += chunk;
@@ -317,9 +439,28 @@ impl BktrSection {
         Ok(())
     }
 
-    /// Reads section-relative physical bytes from `patch_data` through
-    /// `AesCtrExStorage`, applying the per-entry CTR `generation`.
-    fn read_patch_ctrex(
+    /// Reads section-relative plaintext bytes from an encrypted base `.nca`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcaError`] if the read is out of bounds.
+    pub fn read_base_nca_range(
+        &self,
+        base_data: &[u8],
+        phys: u64,
+        buf: &mut [u8],
+    ) -> Result<(), NcaError> {
+        self.base_nca
+            .read_section_raw_range(base_data, self.base_section_index, phys, buf)
+    }
+
+    /// Reads section-relative physical bytes from an encrypted patch `.nca`
+    /// through `AesCtrExStorage`, applying the per-entry CTR `generation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcaError`] if the encryption tree or NCA data is truncated.
+    pub fn read_patch_ctrex_range(
         &self,
         patch_data: &[u8],
         mut phys: u64,

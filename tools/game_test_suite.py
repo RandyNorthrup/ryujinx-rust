@@ -115,8 +115,11 @@ def normalize_title_key(name: str) -> str:
     s = re.sub(r"\.(xci|nsp|nsz)$", "", s)
     s = re.sub(r"\[[^\]]*\]", " ", s)
     s = re.sub(r"\([^\)]*\)", " ", s)
-    s = re.sub(r"\b(nsw|venom|hr|suxxors|romslab|com|v\d[\d\.]*|upd|update|base|app|us|eur|world|rev \d+|switch|nsp|xci|cr)\b", " ", s)
+    s = re.sub(r"\bv\d+(?:\.\d+)*\b", " ", s)
     s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    s = re.sub(r"\b(nsw|venom|hr|suxxors|romslab|com|v\d+|upd|update|base|app|us|eur|world|rev \d+|switch|nsp|xci|cr)\b", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"^(v|sxs|hr)\s+", "", s)
     return s
 
 
@@ -191,11 +194,15 @@ def discover_library(roms_dir: Path) -> list[GameBundle]:
                 return (ver, p.stat().st_size)
             bundle.update = max(cand_updates, key=upd_rank)
 
-        # Match DLCs in same top folder.
-        if folder:
-            for d in dlcs:
-                drel = d.relative_to(roms_dir)
-                if len(drel.parts) > 1 and drel.parts[0] == folder:
+        # Match DLCs in same top folder, or flat in Updates/ matching our title prefix.
+        for d in dlcs:
+            drel = d.relative_to(roms_dir)
+            d_folder = drel.parts[0] if len(drel.parts) > 1 else None
+            if folder and d_folder == folder:
+                bundle.dlcs.append(d)
+            elif d_folder == "Updates" and len(drel.parts) == 2 and key:
+                dkey = normalize_title_key(d.stem)
+                if dkey == key or dkey.startswith(key + " "):
                     bundle.dlcs.append(d)
 
         bundles.append(bundle)

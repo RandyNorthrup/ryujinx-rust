@@ -150,6 +150,14 @@ impl<M: DeviceMemory> VicDevice<M> {
             );
         }
 
+        tracing::debug!(
+            out_width,
+            out_height,
+            out_fmt = config.output_surface_config.pixel_format,
+            out_blk_kind = config.output_surface_config.block_kind,
+            out_blk_h = config.output_surface_config.block_height,
+            "VIC execute"
+        );
         self.write_output(&output, &config.output_surface_config);
         true
     }

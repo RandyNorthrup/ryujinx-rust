@@ -7,7 +7,7 @@
 //! wave buffers and mixes the result. The per-update reply is a
 //! [`VoiceOutStatus`].
 
-use crate::renderer::dsp::BiquadState;
+use crate::renderer::dsp::{AdpcmLoopContext, BiquadState};
 use crate::renderer::parameter::{
     BiquadFilterParameter2, PlayState, SampleFormat, SampleRateConversionQuality, VoiceInParameter,
     VoiceOutStatus, WaveBufferInternal,
@@ -69,6 +69,10 @@ pub struct VoiceServerState {
     pub playback: [PlaybackState; CHANNEL_COUNT_MAX],
     /// Persistent per-channel state for the voice's two biquad filters.
     pub biquad_states: [[BiquadState; 2]; CHANNEL_COUNT_MAX],
+    /// Persistent per-channel GC-ADPCM streaming/loop predictor state carried
+    /// across 5 ms render frames so only the current frame's samples are read
+    /// and decoded from guest memory.
+    pub adpcm_contexts: [AdpcmLoopContext; CHANNEL_COUNT_MAX],
 }
 
 impl VoiceServerState {
@@ -92,6 +96,7 @@ impl VoiceServerState {
                 pb.buffer_index = start_idx;
             }
             self.biquad_states = [[BiquadState::default(); 2]; CHANNEL_COUNT_MAX];
+            self.adpcm_contexts = [AdpcmLoopContext::default(); CHANNEL_COUNT_MAX];
         }
         if parameter.reset_voice_drop_flag {
             self.voice_drop_flag = false;
@@ -139,6 +144,7 @@ impl VoiceServerState {
                         pb.offset = 0;
                         pb.loops_done = 0;
                     }
+                    self.adpcm_contexts = [AdpcmLoopContext::default(); CHANNEL_COUNT_MAX];
                 }
                 idx = (idx + 1) % WAVE_BUFFER_COUNT;
             }
@@ -163,6 +169,7 @@ impl VoiceServerState {
                 pb.loops_done = 0;
                 pb.fraction = 0.0;
             }
+            self.adpcm_contexts = [AdpcmLoopContext::default(); CHANNEL_COUNT_MAX];
             self.played_sample_count = 0;
             self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
         }

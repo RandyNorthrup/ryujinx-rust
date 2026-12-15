@@ -59,8 +59,17 @@ impl KScheduler {
     /// thread, returning it (or `None` if the core is idle).
     pub fn select(&mut self, core: usize) -> Option<ThreadId> {
         let next = self.queue.highest_scheduled(core);
-        self.current[core] = next;
+        if let Some(slot) = self.current.get_mut(core) {
+            *slot = next;
+        }
         next
+    }
+
+    /// Explicitly records `thread` as the current thread on `core`.
+    pub fn set_current(&mut self, core: usize, thread: Option<ThreadId>) {
+        if let Some(slot) = self.current.get_mut(core) {
+            *slot = thread;
+        }
     }
 
     /// Yields the current thread on `core` (priority `priority`): rotates it to

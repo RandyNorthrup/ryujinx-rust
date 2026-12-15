@@ -258,6 +258,8 @@ impl WritableBlock for GuestWritableBlock {
     fn write(&self, va: u64, data: &[u8]) {
         signal(&self.inner, va, data.len() as u64, true, false, None);
         self.inner.view.write(va, data);
+        // Re-signal if the async GPU thread reprotected this range mid-copy.
+        signal(&self.inner, va, data.len() as u64, true, false, None);
     }
 
     fn write_untracked(&self, va: u64, data: &[u8]) {
@@ -300,6 +302,11 @@ pub struct GuestCpuMemory {
     /// holds a `Weak` to this consultant, so dropping the backend unregisters
     /// its window automatically.
     _tracking_consult: Arc<ryujinx_cpu::guest_fault::TrackingConsult>,
+    /// Keeps the address-space mapping observer alive: `HostReservation` holds
+    /// only a `Weak` reference, notifying `MemoryTracking::map`/`unmap` on
+    /// guest map/unmap/reprotect so newly mapped OS pages never inherit stale
+    /// `VirtualRegion` protection caches.
+    _mapping_observer: Arc<ryujinx_cpu::MappingObserver>,
 }
 
 impl GuestCpuMemory {
@@ -350,9 +357,20 @@ impl GuestCpuMemory {
             inner.view.reservation_size(),
             &consult,
         );
+        let map_inner = Arc::clone(&inner);
+        let mapping_observer: Arc<ryujinx_cpu::MappingObserver> =
+            Arc::new(move |va, size, mapped| {
+                if mapped {
+                    map_inner.tracking.map(va, size);
+                } else {
+                    map_inner.tracking.unmap(va, size);
+                }
+            });
+        inner.view.register_mapping_observer(&mapping_observer);
         Self {
             inner,
             _tracking_consult: consult,
+            _mapping_observer: mapping_observer,
         }
     }
 }
@@ -365,6 +383,8 @@ impl CpuMemoryBackend for GuestCpuMemory {
     fn write(&self, va: u64, data: &[u8]) {
         signal(&self.inner, va, data.len() as u64, true, false, None);
         self.inner.view.write(va, data);
+        // Re-signal if the async GPU thread reprotected this range mid-copy.
+        signal(&self.inner, va, data.len() as u64, true, false, None);
     }
 
     fn write_untracked(&self, va: u64, data: &[u8]) {
@@ -645,5 +665,91 @@ mod tests {
         reader
             .join()
             .expect("concurrent signal thread finished without deadlock");
+    }
+
+    /// Regression test for Fix #57 (`Mario & Luigi: Brothership` missing Y1 plane):
+    /// when guest memory overlapping an existing `VirtualRegion` is unmapped and
+    /// remapped as fresh `READ | WRITE` OS pages (e.g. `svcUnmapMemory` +
+    /// `svcMapMemory`), `MemoryTracking::unmap`/`map` must invalidate the cached
+    /// `VirtualRegion` protection and re-apply `PAGE_READONLY` so subsequent
+    /// guest CPU stores still fault and mark both existing and newly created
+    /// tracking handles dirty.
+    #[test]
+    fn unmap_and_remap_reapplies_write_tracking_protection() {
+        use ryujinx_memory::tracking::RegionFlags;
+
+        let mut space = HostMappedAddressSpace::new(8);
+        let base = space.guest_base();
+        let src_va = base;
+        let alias_va = space.page_table().layout().stack_region_start;
+        space
+            .map_heap(src_va, 2, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+        let mem = GuestCpuMemory::new(space.memory_view());
+
+        // Map `src_va` into `alias_va`, track `alias_va`, and arm write protection.
+        space
+            .page_table_mut()
+            .map_memory(alias_va, src_va, PAGE_SIZE)
+            .expect("first alias map");
+        let stale_handle = mem.begin_tracking(alias_va, PAGE_SIZE, 0, RegionFlags::NONE);
+        stale_handle.reprotect(false);
+        assert!(!stale_handle.dirty());
+        assert!(!stale_handle.unmapped());
+
+        // Unmap and remap `alias_va` while `stale_handle` is still alive: the OS
+        // installs a fresh `PAGE_READWRITE` view, so `MappingObserver` must
+        // notify `MemoryTracking::unmap` then `MemoryTracking::map` to restore
+        // `PAGE_READONLY` on the remapped page.
+        space
+            .page_table_mut()
+            .unmap_memory(alias_va, src_va, PAGE_SIZE)
+            .expect("unmap alias");
+        assert!(
+            stale_handle.unmapped(),
+            "unmap must notify live RegionHandle"
+        );
+
+        space
+            .page_table_mut()
+            .map_memory(alias_va, src_va + PAGE_SIZE, PAGE_SIZE)
+            .expect("second alias map");
+        assert!(
+            !stale_handle.unmapped(),
+            "remap must clear unmapped flag on live RegionHandle"
+        );
+
+        // Create a fresh handle over the exact remapped range (mirroring a newly
+        // allocated linear texture reusing that VA) and arm write tracking.
+        let new_handle = mem.begin_tracking(alias_va, PAGE_SIZE, 1, RegionFlags::NONE);
+        new_handle.reprotect(false);
+        assert!(!new_handle.dirty());
+
+        // An unsignalled write (emulating a JIT guest store) must fault on
+        // `PAGE_READONLY` and mark both handles dirty.
+        mem.write_untracked(alias_va + 24, &[0x11, 0x22, 0x33, 0x44]);
+        assert!(
+            new_handle.dirty(),
+            "guest store after unmap+remap must fault and dirty new handle"
+        );
+        assert!(
+            stale_handle.dirty(),
+            "guest store after unmap+remap must also dirty surviving handle"
+        );
+
+        // Also verify `KPageTable::reprotect` (`svcSetMemoryPermission`) cannot
+        // silently lift write tracking back to `PAGE_READWRITE`.
+        let heap_handle = mem.begin_tracking(src_va, PAGE_SIZE, 2, RegionFlags::NONE);
+        heap_handle.reprotect(false);
+        assert!(!heap_handle.dirty());
+        space
+            .page_table_mut()
+            .set_memory_permission(src_va, PAGE_SIZE, KMemoryPermission::READ_AND_WRITE)
+            .expect("set_memory_permission");
+        mem.write_untracked(src_va + 32, &[0x55, 0x66, 0x77, 0x88]);
+        assert!(
+            heap_handle.dirty(),
+            "guest store after KPageTable reprotect must still fault and dirty handle"
+        );
     }
 }

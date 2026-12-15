@@ -11,8 +11,9 @@
 //! memory-maps the multi-GB file), and only the small `ExeFS` is decrypted here;
 //! the large `RomFS` stays on disk for an on-demand data storage.
 
+use std::io::BufWriter;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ryujinx_horizon::boot::ApplicationControl;
 use ryujinx_horizon::services::fs_proxy::DataStorage;
@@ -20,10 +21,10 @@ use ryujinx_libhac::bktr::{BktrSection, CompressedBlockCache, CompressedSection}
 use ryujinx_libhac::cnmt::{ContentMetaType, ContentType};
 use ryujinx_libhac::keys::KeySet;
 use ryujinx_libhac::nacp::Nacp;
-use ryujinx_libhac::nca::{EncryptionType, FsType, Nca};
+use ryujinx_libhac::nca::{EncryptionType, FsType, Nca, NcaError};
 use ryujinx_libhac::nro::Nro;
 use ryujinx_libhac::nso::Nso;
-use ryujinx_libhac::package::{Ncz, Nsp, Nsz, Xci};
+use ryujinx_libhac::package::{Ncz, NczCompression, Nsp, Nsz, Xci};
 use ryujinx_libhac::romfs::RomFs;
 use ryujinx_libhac::ticket::Ticket;
 
@@ -237,14 +238,124 @@ impl DataStorage for NcaRomFsStorage {
     }
 }
 
+/// Reference to a Zstd-compressed `.ncz` inside a mapped `.nsz` package,
+/// with a lazy on-disk decompressed cache file for solid Zstd streams so
+/// random `RomFS` / `BKTR` reads stay O(1) instead of O(N^2) with zero `unsafe`.
+#[derive(Debug, Clone)]
+struct NczSliceRef {
+    ncz: Ncz,
+    ncz_offset: usize,
+    ncz_len: usize,
+    solid_cache: Arc<OnceLock<Option<std::fs::File>>>,
+}
+
+impl NczSliceRef {
+    fn new(ncz: Ncz, ncz_offset: usize, ncz_len: usize) -> Self {
+        Self {
+            ncz,
+            ncz_offset,
+            ncz_len,
+            solid_cache: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn read_plaintext_range(&self, package: &[u8], nca_offset: u64, out: &mut [u8]) -> bool {
+        let Some(ncz_bytes) = package.get(self.ncz_offset..self.ncz_offset + self.ncz_len) else {
+            return false;
+        };
+        if matches!(self.ncz.compression, NczCompression::Solid { .. }) {
+            if let Some(file) = self
+                .solid_cache
+                .get_or_init(|| materialize_solid_ncz(&self.ncz, ncz_bytes))
+            {
+                return read_file_exact_at(file, nca_offset, out);
+            }
+        }
+        self.ncz
+            .read_decompressed_range(ncz_bytes, nca_offset, out)
+            .is_ok()
+    }
+}
+
+/// Positional thread-safe exact read from an immutable `File` without `unsafe`.
+fn read_file_exact_at(file: &std::fs::File, mut offset: u64, mut buf: &mut [u8]) -> bool {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let res = file.seek_read(buf, offset);
+        #[cfg(unix)]
+        let res = file.read_at(buf, offset);
+        match res {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => {
+                offset = offset.saturating_add(n as u64);
+                buf = &mut buf[n..];
+            }
+        }
+    }
+    true
+}
+
+/// Decompresses a solid `.ncz` stream once into a deterministic cache file
+/// under `%TEMP%/ryujinx_ncz_cache` and opens it read-only.
+fn materialize_solid_ncz(ncz: &Ncz, ncz_bytes: &[u8]) -> Option<std::fs::File> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prefix_len = ncz_bytes.len().min(4096);
+    for &b in &ncz_bytes[..prefix_len] {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in (ncz_bytes.len() as u64)
+        .to_le_bytes()
+        .into_iter()
+        .chain(ncz.uncompressed_size.to_le_bytes())
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    let cache_dir = std::env::temp_dir().join("ryujinx_ncz_cache");
+    std::fs::create_dir_all(&cache_dir).ok()?;
+    let final_path = cache_dir.join(format!("ncz_{hash:016x}.raw"));
+    let needs_write =
+        std::fs::metadata(&final_path).map_or(true, |m| m.len() < ncz.uncompressed_size);
+
+    if needs_write {
+        let tmp_path = cache_dir.join(format!("ncz_{hash:016x}.{}.tmp", std::process::id()));
+        let file = std::fs::File::create(&tmp_path).ok()?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        if ncz.decompress_to_writer(ncz_bytes, &mut writer).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        if std::io::Write::flush(&mut writer).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        drop(writer);
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            // Another run may have populated `final_path`; clean up our temp file.
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    std::fs::File::open(&final_path).ok()
+}
+
 /// Location of a BKTR-patched `RomFS` across a base package and an update package.
 #[derive(Debug, Clone)]
 pub struct BktrRomFsLocation {
     bktr: BktrSection,
     base_nca_offset: usize,
     base_nca_len: usize,
+    base_ncz: Option<NczSliceRef>,
     patch_nca_offset: usize,
     patch_nca_len: usize,
+    patch_ncz: Option<NczSliceRef>,
     /// Optional FW 14.0.0+ LZ4 compression table layered on top of the BKTR
     /// `IndirectStorage` (matching HOS `CreateStorageByRawStorage`).
     compressed: Option<CompressedSection>,
@@ -308,41 +419,70 @@ impl DataStorage for BktrRomFsStorage {
     fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
         let base_whole: &[u8] = (*self.base_package).as_ref();
         let patch_whole: &[u8] = (*self.patch_package).as_ref();
-        let Some(base_nca) = base_whole.get(
-            self.location.base_nca_offset
-                ..self.location.base_nca_offset + self.location.base_nca_len,
-        ) else {
-            return false;
-        };
-        let Some(patch_nca) = patch_whole.get(
-            self.location.patch_nca_offset
-                ..self.location.patch_nca_offset + self.location.patch_nca_len,
-        ) else {
-            return false;
+        let base_sec_off = self.location.bktr.base_section_offset();
+        let patch_sec_off = self.location.bktr.patch_section_offset();
+        let read_bktr = |off: u64, out: &mut [u8]| -> Result<(), NcaError> {
+            self.location.bktr.read_fs_range_with_readers(
+                off,
+                out,
+                |phys, slice| {
+                    if let Some(ref base_ncz) = self.location.base_ncz {
+                        let abs = base_sec_off.checked_add(phys).ok_or(NcaError::Truncated)?;
+                        if base_ncz.read_plaintext_range(base_whole, abs, slice) {
+                            Ok(())
+                        } else {
+                            Err(NcaError::Truncated)
+                        }
+                    } else {
+                        let base_nca = base_whole
+                            .get(
+                                self.location.base_nca_offset
+                                    ..self.location.base_nca_offset + self.location.base_nca_len,
+                            )
+                            .ok_or(NcaError::Truncated)?;
+                        self.location
+                            .bktr
+                            .read_base_nca_range(base_nca, phys, slice)
+                    }
+                },
+                |phys, slice| {
+                    if let Some(ref patch_ncz) = self.location.patch_ncz {
+                        let abs = patch_sec_off.checked_add(phys).ok_or(NcaError::Truncated)?;
+                        if patch_ncz.read_plaintext_range(patch_whole, abs, slice) {
+                            Ok(())
+                        } else {
+                            Err(NcaError::Truncated)
+                        }
+                    } else {
+                        let patch_nca = patch_whole
+                            .get(
+                                self.location.patch_nca_offset
+                                    ..self.location.patch_nca_offset + self.location.patch_nca_len,
+                            )
+                            .ok_or(NcaError::Truncated)?;
+                        self.location
+                            .bktr
+                            .read_patch_ctrex_range(patch_nca, phys, slice)
+                    }
+                },
+            )
         };
         if let Some(comp) = &self.location.compressed {
             let mut cache = self.block_cache.lock();
             return comp
-                .read_range_with_reader(offset, buf, &mut cache, |off, out| {
-                    self.location
-                        .bktr
-                        .read_fs_range(base_nca, patch_nca, off, out)
-                })
+                .read_range_with_reader(offset, buf, &mut cache, read_bktr)
                 .is_ok();
         }
-        self.location
-            .bktr
-            .read_fs_range(base_nca, patch_nca, offset, buf)
-            .is_ok()
+        read_bktr(offset, buf).is_ok()
     }
 }
 
 /// Location of a Zstd-compressed `.ncz` `RomFS` inside an `.nsz` package.
 #[derive(Debug, Clone)]
 pub struct NczRomFsLocation {
-    ncz: Ncz,
-    ncz_offset: usize,
-    ncz_len: usize,
+    nca: Nca,
+    section_index: usize,
+    slice: NczSliceRef,
     fs_nca_offset: u64,
     size: u64,
 }
@@ -372,17 +512,9 @@ impl DataStorage for NczRomFsStorage {
             return false;
         }
         let whole: &[u8] = (*self.package).as_ref();
-        let Some(ncz_bytes) =
-            whole.get(self.location.ncz_offset..self.location.ncz_offset + self.location.ncz_len)
-        else {
-            return false;
-        };
         // NCZ stores CTR-encrypted sections as plaintext after decompression!
         let abs = self.location.fs_nca_offset.saturating_add(offset);
-        self.location
-            .ncz
-            .read_decompressed_range(ncz_bytes, abs, buf)
-            .is_ok()
+        self.location.slice.read_plaintext_range(whole, abs, buf)
     }
 }
 
@@ -672,9 +804,9 @@ pub fn load_application_from_nsz(
         let sec = program_nca.sections.iter().find(|s| s.index == sec_idx)?;
         let ncz_offset = program_raw.as_ptr().addr() - nsz_data.as_ptr().addr();
         Some(NczRomFsLocation {
-            ncz: ncz.clone(),
-            ncz_offset,
-            ncz_len: program_raw.len(),
+            nca: program_nca.clone(),
+            section_index: sec_idx,
+            slice: NczSliceRef::new(ncz.clone(), ncz_offset, program_raw.len()),
             fs_nca_offset: sec.offset.saturating_add(sec.data_offset),
             size: sec.data_size,
         })
@@ -750,15 +882,16 @@ pub fn load_application_from_nso(
     })
 }
 
-/// Load a base NSP or XCI application layered with an update (Patch) NSP.
+/// Load a base NSP, XCI, or NSZ application layered with an update (Patch) NSP or NSZ.
 ///
 /// Uses the update's `ExeFS` (`NSO`s + `main.npdm`), the update's `Control`
 /// NACP + icon, and layers the update's BKTR `RomFS` section over the base
-/// program NCA's `RomFS` section via [`BktrRomFsLocation`].
+/// program NCA/NCZ's `RomFS` section via [`BktrRomFsLocation`].
 ///
 /// # Errors
 ///
 /// Returns [`AppLoadError`] if either package is malformed or missing its meta/program NCA.
+#[allow(clippy::too_many_lines)]
 pub fn load_application_with_update(
     base_data: &[u8],
     base_is_xci: bool,
@@ -766,17 +899,18 @@ pub fn load_application_with_update(
     key_set: &mut KeySet,
     base: u64,
 ) -> Result<ApplicationImage, AppLoadError> {
-    // 1. Load base application first (populates base tickets + base Program NCA RomFS).
+    // 1. Load base application first (populates base tickets + base Program NCA/NCZ RomFS).
     let base_app = if base_is_xci {
         load_application_from_xci(base_data, key_set, base)?
     } else {
-        load_application_from_nsp(base_data, key_set, base)?
+        // `load_application_from_nsz` handles both plain `.nca` (NSP) and `.ncz` (NSZ) entries!
+        load_application_from_nsz(base_data, key_set, base)?
     };
 
-    // 2. Open update NSP, import update tickets, and find its Patch CNMT.
-    let upd_nsp = Nsp::read(update_nsp_data).map_err(|e| AppLoadError::Nsp(e.to_string()))?;
-    for entry in upd_nsp.ticket_entries() {
-        if let Some(bytes) = upd_nsp.open(update_nsp_data, &entry.name) {
+    // 2. Open update NSP/NSZ, import update tickets, and find its Patch CNMT.
+    let upd_nsz = Nsz::read(update_nsp_data).map_err(|e| AppLoadError::Nsp(e.to_string()))?;
+    for entry in upd_nsz.ticket_entries() {
+        if let Some(bytes) = upd_nsz.open(update_nsp_data, &entry.name) {
             if let Ok(ticket) = Ticket::read(bytes) {
                 if let Some(key) = ticket.common_title_key() {
                     key_set.add_title_key(ticket.rights_id, key);
@@ -784,10 +918,10 @@ pub fn load_application_with_update(
             }
         }
     }
-    let patch_cnmt = upd_nsp
+    let patch_cnmt = upd_nsz
         .nca_entries()
         .filter(|e| e.name.ends_with(".cnmt.nca"))
-        .filter_map(|e| upd_nsp.open(update_nsp_data, &e.name))
+        .filter_map(|e| upd_nsz.open(update_nsp_data, &e.name))
         .filter_map(|data| parse_meta_nca(data, key_set))
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Patch)
         .ok_or(AppLoadError::NoPatchMeta)?;
@@ -796,25 +930,46 @@ pub fn load_application_with_update(
         .content_of(ContentType::Program)
         .ok_or(AppLoadError::NoProgram)?;
     let patch_prog_name = patch_prog_entry.nca_file_name();
-    let patch_prog_data = upd_nsp
-        .open(update_nsp_data, &patch_prog_name)
+    let (patch_is_ncz, patch_prog_data) = upd_nsz
+        .open_nca_or_ncz(update_nsp_data, &patch_prog_name)
         .ok_or_else(|| AppLoadError::ProgramNcaMissing(patch_prog_name.clone()))?;
     let patch_prog_nca =
         Nca::read(patch_prog_data, key_set).map_err(|e| AppLoadError::Nca(e.to_string()))?;
+    let patch_ncz_ref = if patch_is_ncz {
+        let ncz = Ncz::parse(patch_prog_data).map_err(|e| AppLoadError::Nsz(e.to_string()))?;
+        let ncz_offset = patch_prog_data.as_ptr().addr() - update_nsp_data.as_ptr().addr();
+        Some(NczSliceRef::new(ncz, ncz_offset, patch_prog_data.len()))
+    } else {
+        None
+    };
 
-    // 3. Decrypt updated ExeFS (falls back to base ExeFS if patch NCA omits ExeFS).
-    let program = if patch_prog_nca
+    // 3. Decrypt updated ExeFS (falls back to base ExeFS if patch NCA/NCZ omits ExeFS).
+    let program = if let Some(exefs_sec) = patch_prog_nca
         .sections
         .iter()
-        .any(|s| s.fs_type == FsType::PartitionFs)
+        .find(|s| s.fs_type == FsType::PartitionFs)
     {
-        ProgramImage::from_program_nca(&patch_prog_nca, patch_prog_data, base)?
+        if let Some(ref patch_ncz) = patch_ncz_ref {
+            let exefs_abs = exefs_sec.offset.saturating_add(exefs_sec.data_offset);
+            let exefs_len = usize::try_from(exefs_sec.data_size)
+                .map_err(|_| AppLoadError::Nsz("Update ExeFS too large".to_owned()))?;
+            let mut exefs_bytes = vec![0u8; exefs_len];
+            if !patch_ncz.read_plaintext_range(update_nsp_data, exefs_abs, &mut exefs_bytes) {
+                return Err(AppLoadError::Nsz(
+                    "failed to decompress update NCZ ExeFS".to_owned(),
+                ));
+            }
+            ProgramImage::from_exefs_bytes(&exefs_bytes, base, &[])?
+        } else {
+            ProgramImage::from_program_nca(&patch_prog_nca, patch_prog_data, base)?
+        }
     } else {
         base_app.program
     };
 
     // 4. Pair BKTR RomFS over base RomFS (or use full update RomFS if non-BKTR CTR).
     let mut romfs = base_app.romfs.clone();
+    let mut ncz_romfs = base_app.ncz_romfs.clone();
     let mut romfs_from_update = false;
     let mut bktr_romfs = None;
     if let Some(patch_romfs_idx) = patch_prog_nca.romfs_section_index() {
@@ -823,64 +978,140 @@ pub fn load_application_with_update(
             .iter()
             .find(|s| s.index == patch_romfs_idx);
         if let Some(patch_sec) = patch_sec.filter(|s| s.encryption == EncryptionType::Bktr) {
-            let base_loc = base_app.romfs.as_ref().ok_or_else(|| {
-                AppLoadError::Bktr("base application has no RomFS section to patch".to_owned())
-            })?;
-            let bktr = patch_prog_nca
-                .open_bktr_section(
-                    patch_prog_data,
+            let (base_nca_ref, base_sec_idx, base_nca_offset, base_nca_len, base_ncz_ref) =
+                if let Some(base_loc) = base_app.romfs.as_ref() {
+                    (
+                        &base_loc.nca,
+                        base_loc.section_index,
+                        base_loc.nca_offset,
+                        base_loc.nca_len,
+                        None,
+                    )
+                } else if let Some(base_ncz_loc) = base_app.ncz_romfs.as_ref() {
+                    (
+                        &base_ncz_loc.nca,
+                        base_ncz_loc.section_index,
+                        0,
+                        0,
+                        Some(base_ncz_loc.slice.clone()),
+                    )
+                } else {
+                    return Err(AppLoadError::Bktr(
+                        "base application has no RomFS section to patch".to_owned(),
+                    ));
+                };
+
+            let bktr = if let Some(ref patch_ncz) = patch_ncz_ref {
+                BktrSection::open_with_plaintext_reader(
+                    &patch_prog_nca,
                     patch_romfs_idx,
-                    &base_loc.nca,
-                    base_loc.section_index,
+                    base_nca_ref,
+                    base_sec_idx,
+                    |abs, out| {
+                        if patch_ncz.read_plaintext_range(update_nsp_data, abs, out) {
+                            Ok(())
+                        } else {
+                            Err(NcaError::Truncated)
+                        }
+                    },
                 )
-                .map_err(|e| AppLoadError::Bktr(e.to_string()))?;
-            let base_nca_bytes = base_data
-                .get(base_loc.nca_offset..base_loc.nca_offset + base_loc.nca_len)
-                .ok_or_else(|| AppLoadError::Bktr("base NCA slice out of range".to_owned()))?;
+                .map_err(|e| AppLoadError::Bktr(e.to_string()))?
+            } else {
+                patch_prog_nca
+                    .open_bktr_section(patch_prog_data, patch_romfs_idx, base_nca_ref, base_sec_idx)
+                    .map_err(|e| AppLoadError::Bktr(e.to_string()))?
+            };
+
+            let base_sec_off = bktr.base_section_offset();
+            let patch_sec_off = bktr.patch_section_offset();
             let compressed = patch_sec
                 .compression_info
                 .map(|info| {
                     CompressedSection::open_with_reader(patch_romfs_idx, info, |off, out| {
-                        bktr.read_fs_range(base_nca_bytes, patch_prog_data, off, out)
+                        bktr.read_fs_range_with_readers(
+                            off,
+                            out,
+                            |phys, slice| {
+                                if let Some(ref base_ncz) = base_ncz_ref {
+                                    let abs = base_sec_off
+                                        .checked_add(phys)
+                                        .ok_or(NcaError::Truncated)?;
+                                    if base_ncz.read_plaintext_range(base_data, abs, slice) {
+                                        Ok(())
+                                    } else {
+                                        Err(NcaError::Truncated)
+                                    }
+                                } else {
+                                    let base_nca_bytes = base_data
+                                        .get(base_nca_offset..base_nca_offset + base_nca_len)
+                                        .ok_or(NcaError::Truncated)?;
+                                    bktr.read_base_nca_range(base_nca_bytes, phys, slice)
+                                }
+                            },
+                            |phys, slice| {
+                                if let Some(ref patch_ncz) = patch_ncz_ref {
+                                    let abs = patch_sec_off
+                                        .checked_add(phys)
+                                        .ok_or(NcaError::Truncated)?;
+                                    if patch_ncz.read_plaintext_range(update_nsp_data, abs, slice) {
+                                        Ok(())
+                                    } else {
+                                        Err(NcaError::Truncated)
+                                    }
+                                } else {
+                                    bktr.read_patch_ctrex_range(patch_prog_data, phys, slice)
+                                }
+                            },
+                        )
                     })
                 })
                 .transpose()
                 .map_err(|e| AppLoadError::Bktr(e.to_string()))?;
+
             let patch_nca_offset =
                 patch_prog_data.as_ptr().addr() - update_nsp_data.as_ptr().addr();
             bktr_romfs = Some(BktrRomFsLocation {
                 bktr,
-                base_nca_offset: base_loc.nca_offset,
-                base_nca_len: base_loc.nca_len,
+                base_nca_offset,
+                base_nca_len,
+                base_ncz: base_ncz_ref,
                 patch_nca_offset,
                 patch_nca_len: patch_prog_data.len(),
+                patch_ncz: patch_ncz_ref,
                 compressed,
             });
             romfs = None;
-        } else if patch_sec.is_some() {
-            if let Some(loc) =
+            ncz_romfs = None;
+        } else if let Some(patch_sec) = patch_sec {
+            if let Some(patch_ncz) = patch_ncz_ref {
+                ncz_romfs = Some(NczRomFsLocation {
+                    nca: patch_prog_nca.clone(),
+                    section_index: patch_romfs_idx,
+                    slice: patch_ncz,
+                    fs_nca_offset: patch_sec.offset.saturating_add(patch_sec.data_offset),
+                    size: patch_sec.data_size,
+                });
+                romfs = None;
+                romfs_from_update = true;
+            } else if let Some(loc) =
                 build_romfs_location(&patch_prog_nca, patch_prog_data, update_nsp_data)
             {
                 romfs = Some(loc);
+                ncz_romfs = None;
                 romfs_from_update = true;
             }
         }
     }
 
     // 5. Prefer update's Control NACP + icon when present.
-    let (upd_control, upd_icon) = patch_cnmt
-        .content_of(ContentType::Control)
-        .and_then(|entry| upd_nsp.open(update_nsp_data, &entry.nca_file_name()))
-        .map_or((None, None), |data| {
-            read_control_nacp_and_icon(data, key_set)
-        });
+    let (upd_control, upd_icon) = read_nsz_control(&upd_nsz, update_nsp_data, key_set, &patch_cnmt);
 
     Ok(ApplicationImage {
         program,
         title_id: base_app.title_id,
         romfs,
         romfs_from_update,
-        ncz_romfs: None,
+        ncz_romfs,
         bktr_romfs,
         slice_romfs: None,
         control: upd_control.or(base_app.control),

@@ -32,6 +32,13 @@ pub trait RequestMemory {
     /// Read `size` bytes at guest `address` (absent bytes read as 0).
     fn read(&self, address: u64, size: usize) -> Vec<u8>;
 
+    /// Resolve a guest `KTransferMemory` handle (`CopyHandle`) in the calling
+    /// process to its `(guest_va, byte_size)` backing region, returning `None`
+    /// if the handle does not reference a valid transfer memory.
+    fn resolve_transfer_memory(&self, _handle: i32) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Map a guest NRO image (`nro_addr..nro_addr+nro_size`) and optional
     /// contiguous BSS (`bss_addr..bss_addr+bss_size`) into executable process
     /// code memory, returning the mapped base VA (`ldr:ro` `LoadNro`).

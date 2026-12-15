@@ -26,10 +26,16 @@ pub struct KThread {
     pub sched_state: ThreadSchedState,
     /// Core the thread is currently assigned to.
     pub active_core: usize,
+    /// `true` when the thread is scheduled onto `active_core`; `false` while
+    /// detached onto suggested queues by `svcSleepThread(-2)` (`YieldToAnyThread`).
+    pub active_core_valid: bool,
     /// Preferred (ideal) core.
     pub preferred_core: usize,
     /// Affinity mask of cores the thread may run on.
     pub affinity_mask: u64,
+    /// Monotonic scheduler tick captured when this thread was last descheduled
+    /// from a core (C# `KThread.LastScheduledTime`), used by load-balancing yields.
+    pub last_scheduled_time: u64,
     /// Guest entry point.
     pub entrypoint: u64,
     /// Argument passed to the entry point.
@@ -78,8 +84,10 @@ impl KThread {
             base_priority: priority,
             sched_state: ThreadSchedState::PAUSED,
             active_core: preferred_core,
+            active_core_valid: true,
             preferred_core,
             affinity_mask: 1u64 << preferred_core,
+            last_scheduled_time: 0,
             entrypoint,
             argument,
             stack_top,

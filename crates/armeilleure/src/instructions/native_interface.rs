@@ -85,8 +85,14 @@ thread_local! {
 /// a pointer to the running [`crate::state::NativeContext`]).
 pub type SupervisorCallHandler = Box<dyn FnMut(u64, i32)>;
 
+/// Handler invoked from [`check_synchronization`] when a guest thread's
+/// synchronization counter reaches zero (e.g., on loop back-edges), allowing
+/// the runtime to preempt or pause tight self-looping JIT blocks in place.
+pub type SynchronizationHandler = Box<dyn FnMut()>;
+
 thread_local! {
     static SVC_HANDLER: RefCell<Option<SupervisorCallHandler>> = const { RefCell::new(None) };
+    static SYNC_HANDLER: RefCell<Option<SynchronizationHandler>> = const { RefCell::new(None) };
 }
 
 /// Register the current thread's supervisor-call handler.
@@ -101,6 +107,17 @@ pub fn set_supervisor_call_handler(handler: SupervisorCallHandler) {
 /// Remove the current thread's supervisor-call handler.
 pub fn clear_supervisor_call_handler() {
     SVC_HANDLER.with(|cell| *cell.borrow_mut() = None);
+}
+
+/// Register the current thread's synchronization-point handler (invoked from
+/// [`check_synchronization`] when the loop-check counter reaches zero).
+pub fn set_synchronization_handler(handler: SynchronizationHandler) {
+    SYNC_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+/// Remove the current thread's synchronization-point handler.
+pub fn clear_synchronization_handler() {
+    SYNC_HANDLER.with(|cell| *cell.borrow_mut() = None);
 }
 
 // =========================================================================
@@ -230,6 +247,18 @@ pub unsafe extern "C" fn check_synchronization(ctx_base: *mut u8) -> u32 {
     unsafe {
         let counter = ctx_base.add(NativeContext::counter_offset()).cast::<i32>();
         counter.write(NativeContext::MIN_COUNT_FOR_CHECK);
+    }
+    // Invoke any registered runtime synchronization handler (scheduler
+    // preemption / cooperative activity pause) in place so self-looping JIT
+    // blocks stay preemptible without losing register state.
+    SYNC_HANDLER.with(|cell| {
+        if let Some(handler) = cell.borrow_mut().as_mut() {
+            handler();
+        }
+    });
+    #[allow(clippy::cast_ptr_alignment)]
+    // SAFETY: per the contract above, `ctx_base` is the live context base.
+    unsafe {
         let running = ctx_base
             .add(NativeContext::running_offset())
             .cast::<i32>()

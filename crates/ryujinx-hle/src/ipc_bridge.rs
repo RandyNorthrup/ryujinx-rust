@@ -199,6 +199,12 @@ impl<M: MemoryManager> RequestMemory for BridgeMemory<'_, M> {
         }
         Ok(())
     }
+
+    fn resolve_transfer_memory(&self, handle: i32) -> Option<(u64, u64)> {
+        self.kernel
+            .borrow()
+            .transfer_memory_region(self.pid, handle)
+    }
 }
 
 /// `svcSendSyncRequest`.

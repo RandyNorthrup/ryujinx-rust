@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use armeilleure::memory::{MemoryManager, MemoryManagerType};
 use armeilleure::state::V128;
@@ -99,6 +99,13 @@ struct WinSegment {
 // Host reservation + shared backing store
 // ---------------------------------------------------------------------------
 
+/// Callback invoked when guest virtual memory mappings change:
+/// `(guest_va, byte_size, mapped)` where `mapped == false` fires before an
+/// unmap completes and `mapped == true` fires after a map or guest permission
+/// update completes. Mirrors C# `MemoryManagerHostMapped.Map`/`Unmap`
+/// notifying `MemoryTracking`.
+pub type MappingObserver = dyn Fn(u64, u64, bool) + Send + Sync;
+
 /// A host-virtual reservation backed by a shared backing object (`memfd` on
 /// Unix, `SEC_RESERVE` pagefile-backed section on Windows). The reservation
 /// spans the guest virtual range `[0, size)`; the backing object holds guest
@@ -123,6 +130,9 @@ struct HostReservation {
     /// region recovery). Guarded by a mutex; map/unmap run under the kernel lock,
     /// queries are infrequent (not on the JIT access path).
     mappings: Mutex<BTreeMap<u64, u64>>,
+    /// Registered mapping-change observers (`MemoryTracking::map`/`unmap`).
+    /// Stored as `Weak` so dropping a GPU memory backend unregisters cleanly.
+    mapping_observers: Mutex<Vec<Weak<MappingObserver>>>,
 }
 
 // SAFETY: the reservation is a raw region addressed by offset; concurrent guest
@@ -170,6 +180,7 @@ impl HostReservation {
             backing_fd,
             backing_size,
             mappings: Mutex::new(BTreeMap::new()),
+            mapping_observers: Mutex::new(Vec::new()),
         }
     }
 
@@ -215,12 +226,20 @@ impl HostReservation {
             .lock()
             .expect("mappings poisoned")
             .extend(to_insert);
+        let mapped_len = current_va.saturating_sub(va);
+        if mapped_len > 0 {
+            self.notify_mapping(va, mapped_len, true);
+        }
         Ok(())
     }
 
     /// Unmaps `pages_count` pages at `va`, restoring the `PROT_NONE` reserved hole
     /// and returning the physical page runs that backed the range.
     fn unmap(&self, va: u64, pages_count: u64) -> KPageList {
+        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
+        if byte_len > 0 {
+            self.notify_mapping(va, byte_len, false);
+        }
         let mut freed = KPageList::new();
         {
             let mut mappings = self.mappings.lock().expect("mappings poisoned");
@@ -252,6 +271,10 @@ impl HostReservation {
         // SAFETY: `[va, va + len)` lies within the reservation and is mapped.
         unsafe {
             libc::mprotect(self.base.add(va as usize).cast(), len, prot_of(permission));
+        }
+        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
+        if byte_len > 0 {
+            self.notify_mapping(va, byte_len, true);
         }
     }
 
@@ -342,6 +365,7 @@ impl HostReservation {
             win_segments: Mutex::new(segs),
             backing_size,
             mappings: Mutex::new(BTreeMap::new()),
+            mapping_observers: Mutex::new(Vec::new()),
         }
     }
 
@@ -651,12 +675,20 @@ impl HostReservation {
             .lock()
             .expect("mappings poisoned")
             .extend(to_insert);
+        let mapped_len = current_va.saturating_sub(va);
+        if mapped_len > 0 {
+            self.notify_mapping(va, mapped_len, true);
+        }
         Ok(())
     }
 
     /// Unmaps `pages_count` pages at `va`, restoring placeholder holes and
     /// returning the physical page runs that backed the range.
     fn unmap(&self, va: u64, pages_count: u64) -> KPageList {
+        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
+        if byte_len > 0 {
+            self.notify_mapping(va, byte_len, false);
+        }
         let mut freed = KPageList::new();
         {
             let mut mappings = self.mappings.lock().expect("mappings poisoned");
@@ -675,6 +707,10 @@ impl HostReservation {
     /// Changes the protection of `pages_count` pages at `va`.
     fn reprotect(&self, va: u64, pages_count: u64, permission: KMemoryPermission) {
         self.reprotect_span(va, pages_count as usize * PAGE, win_prot_of(permission));
+        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
+        if byte_len > 0 {
+            self.notify_mapping(va, byte_len, true);
+        }
     }
 
     /// Changes the Win32 protection of all mapped views intersecting the
@@ -726,6 +762,35 @@ impl HostReservation {
 }
 
 impl HostReservation {
+    /// Register an observer notified whenever guest virtual memory is mapped,
+    /// unmapped, or reprotected by the kernel page table.
+    fn register_mapping_observer(&self, observer: &Arc<MappingObserver>) {
+        let mut observers = self
+            .mapping_observers
+            .lock()
+            .expect("mapping_observers poisoned");
+        observers.retain(|w| w.strong_count() > 0);
+        observers.push(Arc::downgrade(observer));
+    }
+
+    /// Notify registered observers of a mapping or permission change without
+    /// holding any reservation lock (avoiding AB-BA inversions with
+    /// `MemoryTracking`).
+    fn notify_mapping(&self, va: u64, size: u64, mapped: bool) {
+        let live: Vec<Arc<MappingObserver>> = {
+            let observers = self
+                .mapping_observers
+                .lock()
+                .expect("mapping_observers poisoned");
+            if observers.is_empty() {
+                return;
+            }
+            observers.iter().filter_map(Weak::upgrade).collect()
+        };
+        for obs in live {
+            obs(va, size, mapped);
+        }
+    }
     /// JIT `NativeContext` memory base: guest VA `va` is reached at `base + va`.
     fn native_memory_base(&self) -> u64 {
         self.base as u64
@@ -956,6 +1021,16 @@ impl GuestMemoryView {
     #[must_use]
     pub fn reservation_size(&self) -> u64 {
         self.reservation.size as u64
+    }
+
+    /// Registers a mapping-change observer notified on every kernel
+    /// map/unmap/reprotect of this address space (used by GPU `MemoryTracking`
+    /// so remapped pages never inherit stale `VirtualRegion` protection caches).
+    ///
+    /// The reservation holds only a `Weak` reference, so dropping the returned
+    /// `Arc` automatically unregisters the observer.
+    pub fn register_mapping_observer(&self, observer: &Arc<MappingObserver>) {
+        self.reservation.register_mapping_observer(observer);
     }
 
     /// Changes the host protection of the pages covering `[va, va + size)`.

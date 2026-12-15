@@ -15,7 +15,7 @@ use crate::applets::{
 use crate::services::UNKNOWN_COMMAND;
 use crate::services::am_storage::IStorage;
 use crate::sf::event::ServiceEvent;
-use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
 /// am result codes (module 128).
 mod rc {
@@ -84,18 +84,98 @@ impl ILibraryAppletCreator {
             .push(Box::new(IStorage::new(vec![0u8; size], false)));
         ServiceReply::ok(vec![])
     }
+
+    /// Build an `IStorage` backed by the bytes of a guest `KTransferMemory`
+    /// copy-handle (shared by `CreateTransferMemoryStorage` cmd 11 and
+    /// `CreateHandleStorage` cmd 12).
+    fn create_transfer_memory_storage_impl(
+        &mut self,
+        size: i64,
+        read_only: bool,
+        copy_handles: &[u32],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        let Ok(req_size) = usize::try_from(size) else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        if req_size == 0 {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        }
+        let Some(&raw_handle) = copy_handles.first() else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
+        let data = if let Some(mem) = memory {
+            let Some((va, tmem_size)) = mem.resolve_transfer_memory(handle) else {
+                return ServiceReply::err(rc::OBJECT_INVALID);
+            };
+            let copy_len = req_size.min(usize::try_from(tmem_size).unwrap_or(req_size));
+            let mut buf = mem.read(va, copy_len);
+            if buf.len() < req_size {
+                buf.resize(req_size, 0);
+            }
+            buf
+        } else {
+            vec![0u8; req_size]
+        };
+        self.pending.push(Box::new(IStorage::new(data, read_only)));
+        ServiceReply::ok(vec![])
+    }
+
+    /// `CreateTransferMemoryStorage(bool is_writable, [7 pad], i64 size, copy_handle tmem) -> IStorage`.
+    fn create_transfer_memory_storage(
+        &mut self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        let Some(&writable_byte) = ctx.input.first() else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        let Some(size_bytes) = ctx.input.get(8..16) else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        let is_writable = writable_byte != 0;
+        let size = i64::from_le_bytes(size_bytes.try_into().expect("8 bytes"));
+        self.create_transfer_memory_storage_impl(
+            size,
+            !is_writable,
+            &ctx.request.copy_handles,
+            memory,
+        )
+    }
+
+    /// `CreateHandleStorage(i64 size, copy_handle tmem) -> IStorage`.
+    fn create_handle_storage(
+        &mut self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        let Some(size_bytes) = ctx.input.get(0..8) else {
+            return ServiceReply::err(rc::OBJECT_INVALID);
+        };
+        let size = i64::from_le_bytes(size_bytes.try_into().expect("8 bytes"));
+        self.create_transfer_memory_storage_impl(size, false, &ctx.request.copy_handles, memory)
+    }
 }
 
 impl IpcService for ILibraryAppletCreator {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        self.dispatch_with_memory(ctx, &[], None)
+    }
+
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        _in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
         match ctx.command_id {
             // CreateLibraryApplet(0) and CreateLibraryAppletEx(3) share a handler;
-            // the latter's trailing thread id is ignored. CreateTransferMemory-
-            // Storage(11)/CreateHandleStorage(12) (which build an IStorage from a
-            // copy-handle transfer memory's contents) need transfer-memory handle
-            // resolution this service layer lacks -- see FAITHFULNESS_AUDIT §7.
+            // the latter's trailing thread id is ignored.
             0 | 3 => self.create_library_applet(ctx.input),
             10 => self.create_storage(ctx.input),
+            11 => self.create_transfer_memory_storage(ctx, memory),
+            12 => self.create_handle_storage(ctx, memory),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -501,5 +581,87 @@ mod tests {
         // ...and cleared once the output is drained.
         accessor.dispatch(&ctx(101, &[], &request)); // PopOutData
         assert!(!pop_event.is_signaled());
+    }
+
+    #[test]
+    fn creator_builds_transfer_memory_and_handle_storages() {
+        use crate::sf::service::RequestMemory;
+
+        struct MockMem {
+            handle: i32,
+            va: u64,
+            bytes: Vec<u8>,
+        }
+        impl RequestMemory for MockMem {
+            fn read(&self, address: u64, size: usize) -> Vec<u8> {
+                if address == self.va {
+                    let mut out = self.bytes[..size.min(self.bytes.len())].to_vec();
+                    out.resize(size, 0);
+                    out
+                } else {
+                    vec![0; size]
+                }
+            }
+            fn resolve_transfer_memory(&self, handle: i32) -> Option<(u64, u64)> {
+                (handle == self.handle).then_some((self.va, self.bytes.len() as u64))
+            }
+        }
+
+        let mem = MockMem {
+            handle: 0x1_0007,
+            va: 0x2000_0000,
+            bytes: b"HELLO_SWKBD_WORK".to_vec(),
+        };
+        let mut creator = ILibraryAppletCreator::new(AppletContext::new());
+        let request = HipcMessage {
+            copy_handles: vec![0x1_0007],
+            ..HipcMessage::default()
+        };
+
+        // CreateTransferMemoryStorage(is_writable=false, size=16, copy_handle=0x10007)
+        let mut args11 = [0u8; 16];
+        args11[0] = 0; // read-only
+        args11[8..16].copy_from_slice(&16i64.to_le_bytes());
+        assert_eq!(
+            creator
+                .dispatch_with_memory(&ctx(11, &args11, &request), &[], Some(&mem))
+                .result,
+            0
+        );
+        let obj = creator.take_pending_objects().pop().expect("tmem storage");
+        let st = obj
+            .as_any()
+            .and_then(|a| a.downcast_ref::<IStorage>())
+            .expect("IStorage");
+        assert_eq!(st.data(), b"HELLO_SWKBD_WORK");
+
+        // CreateHandleStorage(size=5, copy_handle=0x10007)
+        assert_eq!(
+            creator
+                .dispatch_with_memory(&ctx(12, &5i64.to_le_bytes(), &request), &[], Some(&mem))
+                .result,
+            0
+        );
+        let obj2 = creator
+            .take_pending_objects()
+            .pop()
+            .expect("handle storage");
+        let st2 = obj2
+            .as_any()
+            .and_then(|a| a.downcast_ref::<IStorage>())
+            .expect("IStorage");
+        assert_eq!(st2.data(), b"HELLO");
+
+        // Unknown handle rejected with OBJECT_INVALID.
+        let bad_req = HipcMessage {
+            copy_handles: vec![0x9999],
+            ..HipcMessage::default()
+        };
+        assert_eq!(
+            creator
+                .dispatch_with_memory(&ctx(11, &args11, &bad_req), &[], Some(&mem))
+                .result,
+            super::rc::OBJECT_INVALID
+        );
     }
 }

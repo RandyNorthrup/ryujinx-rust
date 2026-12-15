@@ -16,7 +16,7 @@
 //! (so standard [`crate::nca::Nca`] reads work transparently) or direct
 //! decompressed plaintext section bytes!
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::crypto::aes128_ctr;
@@ -270,6 +270,70 @@ impl Ncz {
         Ok(())
     }
 
+    /// Streams the full decompressed NCA image (uncompressed `0x4000` header +
+    /// plaintext Zstd payload) sequentially into `out` in a single pass.
+    ///
+    /// Returns total bytes written. For solid `.ncz` archives this avoids
+    /// O(N^2) re-decompression on random `RomFS` / `BKTR` reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NszError`] if the NCZ is truncated or Zstd/I/O fails.
+    pub fn decompress_to_writer<W: Write>(
+        &self,
+        ncz_data: &[u8],
+        out: &mut W,
+    ) -> Result<u64, NszError> {
+        let header = ncz_data
+            .get(..NCZ_HEADER_SIZE)
+            .ok_or(NszError::MalformedNcz)?;
+        out.write_all(header)
+            .map_err(|e| NszError::Zstd(e.to_string()))?;
+        let mut written = NCZ_HEADER_SIZE as u64;
+        match &self.compression {
+            NczCompression::Solid { stream_offset } => {
+                let stream = ncz_data
+                    .get(*stream_offset..)
+                    .ok_or(NszError::MalformedNcz)?;
+                let mut decoder = zstd::stream::read::Decoder::new(stream)
+                    .map_err(|e| NszError::Zstd(e.to_string()))?;
+                let mut buf = vec![0u8; 1024 * 1024];
+                loop {
+                    let n = decoder
+                        .read(&mut buf)
+                        .map_err(|e| NszError::Zstd(e.to_string()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])
+                        .map_err(|e| NszError::Zstd(e.to_string()))?;
+                    written = written.saturating_add(n as u64);
+                }
+            }
+            NczCompression::Block {
+                block_size, blocks, ..
+            } => {
+                for &(file_off, comp_len) in blocks {
+                    let comp = ncz_data
+                        .get(file_off..file_off + comp_len)
+                        .ok_or(NszError::MalformedNcz)?;
+                    if comp_len == *block_size {
+                        out.write_all(comp)
+                            .map_err(|e| NszError::Zstd(e.to_string()))?;
+                        written = written.saturating_add(comp.len() as u64);
+                    } else {
+                        let decomp = zstd::bulk::decompress(comp, *block_size)
+                            .map_err(|e| NszError::Zstd(e.to_string()))?;
+                        out.write_all(&decomp)
+                            .map_err(|e| NszError::Zstd(e.to_string()))?;
+                        written = written.saturating_add(decomp.len() as u64);
+                    }
+                }
+            }
+        }
+        Ok(written)
+    }
+
     /// Reconstructs an NCA prefix `[0..length)` (header + re-encrypted CTR
     /// sections) so standard [`crate::nca::Nca`] parsers and section decryptors
     /// can consume the prefix identically to an uncompressed `.nca`.
@@ -408,6 +472,12 @@ mod tests {
         ncz.read_decompressed_range(&solid, NCZ_HEADER_SIZE as u64 + 50, &mut out)
             .unwrap();
         assert_eq!(out, payload[50..150]);
+
+        let mut streamed = Vec::new();
+        let total = ncz.decompress_to_writer(&solid, &mut streamed).unwrap();
+        assert_eq!(total as usize, NCZ_HEADER_SIZE + payload.len());
+        assert_eq!(&streamed[..NCZ_HEADER_SIZE], &solid[..NCZ_HEADER_SIZE]);
+        assert_eq!(&streamed[NCZ_HEADER_SIZE..], &payload[..]);
 
         // 2. NCZBLOCK random-access NCZ (2 blocks of 512 bytes each, exp = 9)
         let mut blocked = vec![0xBBu8; NCZ_HEADER_SIZE];

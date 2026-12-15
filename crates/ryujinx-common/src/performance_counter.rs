@@ -13,6 +13,9 @@ static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// Switch ARM generic timer frequency (`CNTFRQ_EL0` = 19.2 MHz).
 const SWITCH_CNTFRQ_HZ: u128 = 19_200_000;
 
+/// Sentinel stored in [`JIT_PAUSE_START_NS`] when no foreground JIT compile is active.
+const NOT_PAUSED: u64 = u64::MAX;
+
 /// Number of guest threads currently inside foreground Tier-0 JIT compilation.
 static ACTIVE_JIT_COMPILES: AtomicU32 = AtomicU32::new(0);
 
@@ -26,11 +29,27 @@ static JIT_COMPILE_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 /// Tier-0 JIT compile completed (`0` if none has completed yet).
 static LAST_JIT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Seqlock generation protecting [`JIT_PAUSED_TOTAL_NS`] and [`JIT_PAUSE_START_NS`]
+/// (odd while a `0 -> 1` or `1 -> 0` pause transition is being committed).
+static JIT_CLOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative wall-clock nanoseconds spent with at least one foreground Tier-0
+/// JIT compile active (union across concurrent compiles; never double-counted).
+static JIT_PAUSED_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Wall-clock timestamp when [`ACTIVE_JIT_COMPILES`] transitioned `0 -> 1`, or
+/// [`NOT_PAUSED`] when no foreground JIT compile is active.
+static JIT_PAUSE_START_NS: AtomicU64 = AtomicU64::new(NOT_PAUSED);
+
+/// Serializes `0 -> 1` and `1 -> 0` pause transitions on the cold JIT compile path.
+static JIT_CLOCK_LOCK: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+
 /// Lock-free RAII guard tracking an active foreground Tier-0 JIT compilation.
 ///
-/// Allows host pacing timers (such as the display VSync compositor) to avoid
-/// advancing extra frames while a guest thread is momentarily stalled inside
-/// host code generation rather than executing guest instructions.
+/// Pauses the virtual guest clock ([`PerformanceCounter::guest_elapsed_nanoseconds`])
+/// across foreground code generation so guest timers (`KTimeManager`), `CNTPCT_EL0`,
+/// `audren` ticks, and VSync pacing do not run ahead while a guest CPU core is
+/// momentarily stalled inside host JIT compilation.
 #[derive(Debug)]
 pub struct JitCompileGuard {
     start_ns: u64,
@@ -43,7 +62,21 @@ impl Drop for JitCompileGuard {
         JIT_COMPILE_TOTAL_NS.fetch_add(dur, Ordering::Relaxed);
         LAST_JIT_COMPILE_NS.store(now, Ordering::Release);
         JIT_COMPILE_COUNT.fetch_add(1, Ordering::Release);
-        ACTIVE_JIT_COMPILES.fetch_sub(1, Ordering::Release);
+        let mut active = JIT_CLOCK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            JIT_CLOCK_SEQ.fetch_add(1, Ordering::AcqRel);
+            let pause_end = PerformanceCounter::elapsed_nanoseconds();
+            let pause_start = JIT_PAUSE_START_NS.swap(NOT_PAUSED, Ordering::Release);
+            if pause_start != NOT_PAUSED {
+                JIT_PAUSED_TOTAL_NS
+                    .fetch_add(pause_end.saturating_sub(pause_start), Ordering::Release);
+            }
+            JIT_CLOCK_SEQ.fetch_add(1, Ordering::Release);
+        }
+        ACTIVE_JIT_COMPILES.store(*active, Ordering::Release);
     }
 }
 
@@ -105,22 +138,63 @@ impl PerformanceCounter {
         epoch().elapsed().as_micros() as u64
     }
 
+    /// Strictly monotonic guest-virtual nanoseconds since the counter epoch,
+    /// pausing whenever any guest thread is executing foreground Tier-0 JIT
+    /// compilation and advancing 1:1 with host wall time otherwise.
+    ///
+    /// Lock-free on the hot path (seqlock over two atomics); eliminates
+    /// cross-thread cold-JIT timer skew where `KTimeManager` timeouts,
+    /// `CNTPCT_EL0`, `audren` ticks, or VSync fire prematurely while a guest
+    /// core is stalled inside Cranelift codegen.
+    #[must_use]
+    pub fn guest_elapsed_nanoseconds() -> u64 {
+        loop {
+            let seq1 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let paused_total = JIT_PAUSED_TOTAL_NS.load(Ordering::Acquire);
+            let pause_start = JIT_PAUSE_START_NS.load(Ordering::Acquire);
+            let now = Self::elapsed_nanoseconds();
+            let seq2 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                let effective_now = if pause_start != NOT_PAUSED {
+                    pause_start.min(now)
+                } else {
+                    now
+                };
+                return effective_now.saturating_sub(paused_total);
+            }
+        }
+    }
+
     /// Unified monotonic 19.2 MHz Switch system counter shared by both
     /// `MRS CNTPCT_EL0`/`CNTVCT_EL0` and `svcGetSystemTick`.
     #[must_use]
     pub fn guest_system_tick() -> u64 {
-        let ns = u128::from(Self::elapsed_nanoseconds());
+        let ns = u128::from(Self::guest_elapsed_nanoseconds());
         u64::try_from(ns.saturating_mul(SWITCH_CNTFRQ_HZ) / u128::from(Self::NANOS_PER_SECOND))
             .unwrap_or(u64::MAX)
     }
 
     /// Mark the calling thread as executing foreground Tier-0 JIT compilation.
-    ///
-    /// Uses lock-free atomic operations with zero mutex contention.
     #[must_use]
     pub fn enter_jit_compile() -> JitCompileGuard {
         let start_ns = Self::elapsed_nanoseconds();
-        ACTIVE_JIT_COMPILES.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut active = JIT_CLOCK_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *active == 0 {
+                JIT_CLOCK_SEQ.fetch_add(1, Ordering::AcqRel);
+                let pause_at = Self::elapsed_nanoseconds();
+                JIT_PAUSE_START_NS.store(pause_at, Ordering::Release);
+                JIT_CLOCK_SEQ.fetch_add(1, Ordering::Release);
+            }
+            *active += 1;
+            ACTIVE_JIT_COMPILES.store(*active, Ordering::Release);
+        }
         JIT_COMPILE_COUNT.fetch_add(1, Ordering::Relaxed);
         JitCompileGuard { start_ns }
     }
@@ -176,6 +250,10 @@ impl PerformanceCounter {
 mod tests {
     use super::*;
 
+    /// Serializes tests that hold a global `JitCompileGuard` against tests that
+    /// assert `guest_system_tick` advances across a short sleep.
+    static JIT_CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn elapsed_is_monotonic() {
         let a = PerformanceCounter::elapsed_nanoseconds();
@@ -223,6 +301,9 @@ mod tests {
 
     #[test]
     fn guest_system_tick_is_monotonic() {
+        let _lock = JIT_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let a = PerformanceCounter::guest_system_tick();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let b = PerformanceCounter::guest_system_tick();
@@ -231,18 +312,47 @@ mod tests {
 
     #[test]
     fn jit_compile_burst_guard_tracks_active_and_quiesce_window() {
+        let _lock = JIT_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = PerformanceCounter::jit_compile_count();
         let guard = PerformanceCounter::enter_jit_compile();
         assert!(PerformanceCounter::active_jit_compiles() >= 1);
         assert!(PerformanceCounter::jit_compile_count() > before);
         assert!(PerformanceCounter::is_jit_compile_burst_active(0));
+        // Virtual guest clock must stay paused while a foreground compile guard is held
+        // (and overlapping guards must not double-subtract pause time).
+        let paused_t0 = PerformanceCounter::guest_elapsed_nanoseconds();
+        let nested = PerformanceCounter::enter_jit_compile();
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        let paused_t1 = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert_eq!(
+            paused_t1, paused_t0,
+            "guest_elapsed_nanoseconds must remain frozen during active JIT compile"
+        );
+        drop(nested);
+        assert_eq!(
+            PerformanceCounter::guest_elapsed_nanoseconds(),
+            paused_t0,
+            "guest_elapsed_nanoseconds must stay frozen until outer guard drops"
+        );
         drop(guard);
         assert_eq!(PerformanceCounter::active_jit_compiles(), 0);
         assert!(PerformanceCounter::jit_compile_count() >= before + 2);
         assert!(PerformanceCounter::is_jit_compile_burst_active(
             PerformanceCounter::NANOS_PER_SECOND
         ));
+        let resumed_t0 = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert!(
+            resumed_t0 >= paused_t0,
+            "guest_elapsed_nanoseconds must remain monotonic across resume"
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
+        let resumed_t1 = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert!(
+            resumed_t1 > resumed_t0,
+            "guest_elapsed_nanoseconds must resume advancing once JIT compile finishes"
+        );
         assert!(!PerformanceCounter::is_jit_compile_burst_active(1_000_000));
     }
 }

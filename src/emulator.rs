@@ -703,7 +703,7 @@ fn load_rom_and_storage(
     });
 
     if let Some(ref upd_path) = resolved_update {
-        if matches!(ext.as_str(), "nsp" | "xci") && upd_path.is_file() {
+        if matches!(ext.as_str(), "nsp" | "xci" | "nsz") && upd_path.is_file() {
             let upd_map = map_rom_file(upd_path)?;
             let upd_bytes: &[u8] = (*upd_map).as_ref();
             let app = load_application_with_update(base_bytes, ext == "xci", upd_bytes, keys, 0)
@@ -720,6 +720,13 @@ fn load_rom_and_storage(
                     Arc::clone(&base_map),
                     Arc::clone(&upd_map),
                 )))
+            } else if let Some(ncz_loc) = app.ncz_romfs.clone() {
+                let pkg_map = if app.romfs_from_update {
+                    Arc::clone(&upd_map)
+                } else {
+                    Arc::clone(&base_map)
+                };
+                Some(Arc::new(NczRomFsStorage::new(ncz_loc, pkg_map)))
             } else {
                 let pkg_map = if app.romfs_from_update {
                     Arc::clone(&upd_map)

@@ -6,7 +6,8 @@
 //! addresses, and hosts a [`Host1xDevice`] with [`NvdecDevice`] (`ClassId::Nvdec`)
 //! and [`VicDevice`] (`ClassId::Vic`) registered on it.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -183,9 +184,16 @@ impl DeviceSyncManager for Host1xSyncAdapter {
 }
 
 /// Live Host1x engine bundle (`NVDEC` + `VIC`) owned by [`crate::gpu_executor::GpuExecutor`].
+///
+/// Mirrors C# `Host1xDevice` (`AsyncWorkQueue<Command>("Ryujinx.Host1xProcessor")`):
+/// command buffers submitted via `/dev/nvhost-nvdec` or `/dev/nvhost-vic` are
+/// dispatched asynchronously on a dedicated `Host1x.Processor` worker thread so
+/// video decoding and YUV->RGBA compositing never stall `kernel.lock()`,
+/// `server.lock()`, or guest CPU cores.
 pub struct Host1xExecutor {
     smmu: Host1xSmmu,
-    device: Mutex<Host1xDevice>,
+    queue_tx: Mutex<Option<mpsc::Sender<Vec<i32>>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Host1xExecutor {
@@ -207,6 +215,10 @@ impl Host1xExecutor {
     /// Creates a Host1x command processor with `NvdecDevice` and `VicDevice`
     /// attached over `view`, routing SMMU writes through `physical_memory` so
     /// GPU texture-cache tracking observes decoded NVDEC/VIC video frames.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `Host1x.Processor` worker thread cannot be spawned.
     #[must_use]
     pub fn new_with_physical_memory(
         view: GuestMemoryView,
@@ -217,9 +229,19 @@ impl Host1xExecutor {
         let mut device = Host1xDevice::new(Arc::new(Host1xSyncAdapter(sync_mgr)));
         device.register_device(ClassId::Nvdec, NvdecDevice::new(smmu.clone()));
         device.register_device(ClassId::Vic, VicDevice::new(smmu.clone()));
+        let (tx, rx) = mpsc::channel::<Vec<i32>>();
+        let worker = std::thread::Builder::new()
+            .name("Host1x.Processor".into())
+            .spawn(move || {
+                while let Ok(words) = rx.recv() {
+                    device.submit(&words);
+                }
+            })
+            .expect("spawn Host1x.Processor");
         Self {
             smmu,
-            device: Mutex::new(device),
+            queue_tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
         }
     }
 
@@ -229,17 +251,42 @@ impl Host1xExecutor {
         self.smmu.map(cpu_va, size)
     }
 
-    /// Submits a slice of 32-bit Host1x command words.
+    /// Enqueues a slice of 32-bit Host1x command words for asynchronous execution
+    /// on `Host1x.Processor`.
     pub fn submit(&self, words: &[i32]) {
-        self.device.lock().submit(words);
+        if words.is_empty() {
+            return;
+        }
+        if let Some(tx) = self.queue_tx.lock().as_ref() {
+            let _ = tx.send(words.to_vec());
+        }
     }
 
-    /// Reads `words_count` 32-bit Host1x words from guest `cpu_va` and submits them.
+    /// Reads `words_count` 32-bit Host1x words from guest `cpu_va` immediately
+    /// and enqueues them for asynchronous execution on `Host1x.Processor`.
     pub fn submit_guest_buffer(&self, cpu_va: u64, words_count: usize) {
         let words = self.smmu.read_guest_words(cpu_va, words_count);
         if !words.is_empty() {
-            self.device.lock().submit(&words);
+            if let Some(tx) = self.queue_tx.lock().as_ref() {
+                let _ = tx.send(words);
+            }
         }
+    }
+
+    /// Closes the command queue and waits for `Host1x.Processor` to finish any
+    /// queued command buffers and exit cleanly.
+    pub fn stop(&self) {
+        drop(self.queue_tx.lock().take());
+        let worker = self.worker.lock().take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Host1xExecutor {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -466,8 +513,19 @@ mod tests {
             .with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
 
         let nvmap_fd = nv.open("/dev/nvmap").expect("open nvmap");
+        let ctrl_fd = nv.open("/dev/nvhost-ctrl").expect("open nvhost-ctrl");
         let nvdec_fd = nv.open("/dev/nvhost-nvdec").expect("open nvhost-nvdec");
         let vic_fd = nv.open("/dev/nvhost-vic").expect("open nvhost-vic");
+        let wait_syncpt = |nv: &mut NvDrv, id: u32, thresh: u32| {
+            let mut wait = [0u8; 16];
+            wait[0..4].copy_from_slice(&id.to_le_bytes());
+            wait[4..8].copy_from_slice(&thresh.to_le_bytes());
+            wait[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+            assert_eq!(
+                nv.ioctl(ctrl_fd, ioctl_code(0x00, 0x16), &mut wait),
+                nv_result::SUCCESS
+            );
+        };
 
         // Allocate & map guest buffers for NVDEC + VIC + command streams.
         let idr = extract_idr_slice(RED_64X64_H264);
@@ -520,6 +578,7 @@ mod tests {
         view.write(cmd1_va, &cmd1_bytes);
 
         let thresh1 = submit_words(&mut nv, nvdec_fd, cmd1_h, &cmd1, nvdec_sp);
+        wait_syncpt(&mut nv, nvdec_sp, thresh1);
         assert_eq!(syncpoints.read(nvdec_sp as usize), Some(thresh1));
 
         // Build VIC Host1x command buffer: composite NV12 -> linear RGBA8 at rgba_dma.
@@ -534,6 +593,7 @@ mod tests {
         view.write(cmd2_va, &cmd2_bytes);
 
         let thresh2 = submit_words(&mut nv, vic_fd, cmd2_h, &cmd2, nvdec_sp);
+        wait_syncpt(&mut nv, nvdec_sp, thresh2);
         assert_eq!(syncpoints.read(nvdec_sp as usize), Some(thresh2));
 
         // Read back the composited RGBA8 pixel from guest RAM: must be solid RED!

@@ -764,8 +764,11 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     /// tables) from physical memory, returning an empty buffer if unmapped or
     /// zero-sized (mirrors C# `ShaderCache.ReadArray`).
     fn read_cb1_data(memory_manager: &MemoryManager, address: u64, size: i32) -> Vec<u8> {
-        if address == PTE_UNMAPPED || size <= 0 {
+        if size <= 0 {
             return Vec::new();
+        }
+        if address == PTE_UNMAPPED {
+            return vec![0u8; size as usize];
         }
         memory_manager
             .physical()

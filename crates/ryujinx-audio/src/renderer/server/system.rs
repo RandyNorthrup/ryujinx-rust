@@ -11,7 +11,8 @@
 
 use crate::integration::AudioMemoryManager;
 use crate::renderer::dsp::{
-    AdpcmState, BiquadFilter, BiquadState, UpsamplerBufferState, decode_adpcm, decode_pcm16,
+    AdpcmLoopContext, BiquadFilter, BiquadState, UpsamplerBufferState, adpcm_data_size,
+    adpcm_max_samples, decode_adpcm_slice, nibbles_from_sample_count, resample_low_quality,
     saturate_to_i16, upsample,
 };
 use crate::renderer::effect::{
@@ -35,7 +36,7 @@ use crate::renderer::server::{
     EffectServerState, MemoryPoolState, MixServerState, VoiceServerState,
 };
 use crate::renderer::sink::write_circular_buffer;
-use crate::renderer::voice::{WaveBuffer, render_ring_resampled};
+use crate::renderer::voice::VoiceState as PlaybackState;
 
 /// Wave buffers per voice (`Constants.VoiceWaveBufferCount`), used to size the
 /// memory-pool pool.
@@ -1584,46 +1585,290 @@ impl AudioRenderSystem {
     }
 }
 
-/// Decodes one wave buffer's raw bytes to `i16` samples (the value-preserving
-/// domain) for the given format. Float is scaled by 32768 and saturated; PCM32
-/// takes the high 16 bits; ADPCM uses the voice's predictor coefficients.
-fn decode_buffer(
-    format: SampleFormat,
-    data: &[u8],
-    adpcm_coefficients: Option<[i16; 16]>,
-) -> Vec<i16> {
+/// Maximum samples per channel encoded in `wb_size` bytes for `format`.
+fn max_samples_per_channel(format: SampleFormat, wb_size: u64, channel_count: usize) -> usize {
+    let size = usize::try_from(wb_size).unwrap_or(0);
+    let ch = channel_count.max(1);
     match format {
-        SampleFormat::Adpcm => {
-            let coefficients = adpcm_coefficients.unwrap_or([0; 16]);
-            let mut state = AdpcmState::default();
-            decode_adpcm(data, &coefficients, &mut state)
-        }
-        SampleFormat::PcmFloat => data
-            .chunks_exact(4)
-            .map(|c| saturate_to_i16(f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * 32768.0))
-            .collect(),
-        SampleFormat::PcmInt32 => data
-            .chunks_exact(4)
-            .map(|c| {
-                let sample = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                i16::try_from(sample >> 16).unwrap_or(0)
-            })
-            .collect(),
-        // PcmInt16 (the caller has already rejected other formats).
-        _ => decode_pcm16(data),
+        SampleFormat::Adpcm => adpcm_max_samples(size),
+        SampleFormat::PcmInt16 => size / (2 * ch),
+        SampleFormat::PcmInt32 | SampleFormat::PcmFloat => size / (4 * ch),
+        _ => 0,
     }
 }
 
-fn decode_voice_buffers(
-    voice: &VoiceServerState,
-    memory: &dyn AudioMemoryManager,
-) -> Option<[Option<(Vec<i16>, WaveBufferInternal)>; WAVE_BUFFER_COUNT]> {
-    if !voice.wave_buffer_valid.iter().any(|&v| v) {
-        return None;
+/// Computes the active `[region_start, region_end)` sample range of `wb` for the
+/// current pass (`loops_done == 0` plays `[start, end)`; subsequent passes use
+/// the REV8 loop sub-range when `wave_buffer_v2` is active and valid).
+fn wave_buffer_region(
+    wb: &WaveBufferInternal,
+    total_samples: usize,
+    wave_buffer_v2: bool,
+    loops_done: i32,
+) -> (usize, usize) {
+    let start = usize::try_from(wb.start_sample_offset)
+        .unwrap_or(0)
+        .min(total_samples);
+    let play_end = if wb.end_sample_offset == 0 {
+        total_samples
+    } else {
+        usize::try_from(wb.end_sample_offset)
+            .unwrap_or(0)
+            .min(total_samples)
     }
-    // ADPCM needs the voice's coefficient table (8 predictor pairs = 16 `i16`)
-    // from its data-source state. PCM16/PCM32/float are decoded directly; PCM8
-    // and PCM24 are unsupported on hardware.
+    .max(start);
+    if wave_buffer_v2 && loops_done > 0 {
+        let loop_start = usize::try_from(wb.loop_first_sample_offset).unwrap_or(0);
+        let loop_end = usize::try_from(wb.loop_last_sample_offset).unwrap_or(0);
+        if loop_end > loop_start && loop_end <= total_samples {
+            return (loop_start, loop_end);
+        }
+    }
+    (start, play_end)
+}
+
+/// Reads and decodes ONLY `[sample_pos .. sample_pos + count)` for one channel
+/// from guest memory into `out[..count]`. Mirrors C# `DataSourceHelper` +
+/// `AdpcmHelper.Decode` so a multi-megabyte looping BGM/SFX wave buffer reads
+/// ~140 bytes per 5 ms frame instead of copying and decoding the whole buffer.
+#[allow(clippy::too_many_arguments)]
+fn decode_window_from_memory(
+    format: SampleFormat,
+    wb: &WaveBufferInternal,
+    channel: usize,
+    channel_count: usize,
+    sample_pos: usize,
+    at_region_start: bool,
+    count: usize,
+    adpcm_coefficients: Option<&[i16; 16]>,
+    adpcm_ctx: &mut AdpcmLoopContext,
+    memory: &dyn AudioMemoryManager,
+    raw_scratch: &mut Vec<u8>,
+    out: &mut [i16],
+) -> usize {
+    let target = count.min(out.len());
+    let wb_size = usize::try_from(wb.size).unwrap_or(0);
+    if target == 0 || wb.address == 0 || wb_size == 0 {
+        return 0;
+    }
+
+    match format {
+        SampleFormat::Adpcm => {
+            if at_region_start {
+                if wb.context_address != 0 && wb.context_size >= AdpcmLoopContext::SIZE as u64 {
+                    let mut ctx_bytes = [0u8; AdpcmLoopContext::SIZE];
+                    memory.read(wb.context_address, &mut ctx_bytes);
+                    *adpcm_ctx = AdpcmLoopContext::from_bytes(&ctx_bytes);
+                } else if sample_pos == 0 {
+                    *adpcm_ctx = AdpcmLoopContext::default();
+                } else if sample_pos % 14 != 0 {
+                    // Starting mid-frame without an explicit context: seed the
+                    // frame's header byte so scale/predictor match the stream.
+                    let frame_hdr_off = (sample_pos / 14) * 8;
+                    if frame_hdr_off < wb_size {
+                        let mut hdr = [0u8; 1];
+                        memory.read(wb.address.saturating_add(frame_hdr_off as u64), &mut hdr);
+                        adpcm_ctx.pred_scale = u16::from(hdr[0]);
+                    }
+                }
+            }
+            let first_byte = nibbles_from_sample_count(sample_pos) / 2;
+            let end_byte = adpcm_data_size(sample_pos + target).min(wb_size);
+            if first_byte >= end_byte {
+                return 0;
+            }
+            raw_scratch.resize(end_byte - first_byte, 0);
+            memory.read(wb.address.saturating_add(first_byte as u64), raw_scratch);
+            let coefs = adpcm_coefficients.map_or(&[0i16; 16][..], |c| &c[..]);
+            decode_adpcm_slice(out, raw_scratch, sample_pos, target, coefs, adpcm_ctx)
+        }
+        SampleFormat::PcmInt16 => {
+            let ch = channel_count.max(1);
+            let frame_bytes = ch * 2;
+            let first_byte = sample_pos.saturating_mul(frame_bytes);
+            let end_byte = sample_pos
+                .saturating_add(target)
+                .saturating_mul(frame_bytes)
+                .min(wb_size);
+            if first_byte >= end_byte {
+                return 0;
+            }
+            raw_scratch.resize(end_byte - first_byte, 0);
+            memory.read(wb.address.saturating_add(first_byte as u64), raw_scratch);
+            let mut decoded = 0usize;
+            for frame in raw_scratch.chunks_exact(frame_bytes).take(target) {
+                let off = channel * 2;
+                out[decoded] = i16::from_le_bytes([frame[off], frame[off + 1]]);
+                decoded += 1;
+            }
+            decoded
+        }
+        SampleFormat::PcmInt32 => {
+            let ch = channel_count.max(1);
+            let frame_bytes = ch * 4;
+            let first_byte = sample_pos.saturating_mul(frame_bytes);
+            let end_byte = sample_pos
+                .saturating_add(target)
+                .saturating_mul(frame_bytes)
+                .min(wb_size);
+            if first_byte >= end_byte {
+                return 0;
+            }
+            raw_scratch.resize(end_byte - first_byte, 0);
+            memory.read(wb.address.saturating_add(first_byte as u64), raw_scratch);
+            let mut decoded = 0usize;
+            for frame in raw_scratch.chunks_exact(frame_bytes).take(target) {
+                let off = channel * 4;
+                let sample = i32::from_le_bytes([
+                    frame[off],
+                    frame[off + 1],
+                    frame[off + 2],
+                    frame[off + 3],
+                ]);
+                out[decoded] = i16::try_from(sample >> 16).unwrap_or(0);
+                decoded += 1;
+            }
+            decoded
+        }
+        SampleFormat::PcmFloat => {
+            let ch = channel_count.max(1);
+            let frame_bytes = ch * 4;
+            let first_byte = sample_pos.saturating_mul(frame_bytes);
+            let end_byte = sample_pos
+                .saturating_add(target)
+                .saturating_mul(frame_bytes)
+                .min(wb_size);
+            if first_byte >= end_byte {
+                return 0;
+            }
+            raw_scratch.resize(end_byte - first_byte, 0);
+            memory.read(wb.address.saturating_add(first_byte as u64), raw_scratch);
+            let mut decoded = 0usize;
+            for frame in raw_scratch.chunks_exact(frame_bytes).take(target) {
+                let off = channel * 4;
+                let sample = f32::from_le_bytes([
+                    frame[off],
+                    frame[off + 1],
+                    frame[off + 2],
+                    frame[off + 3],
+                ]);
+                out[decoded] = saturate_to_i16(sample * 32768.0);
+                decoded += 1;
+            }
+            decoded
+        }
+        _ => 0,
+    }
+}
+
+/// Streams `out.len()` source samples for `channel` directly from the voice's
+/// 4-slot circular wave-buffer ring in guest memory, updating `state`,
+/// `adpcm_ctx`, and `valid` in place.
+#[allow(clippy::too_many_arguments)]
+fn read_streaming_ring_samples(
+    format: SampleFormat,
+    wave_buffers: &[WaveBufferInternal; WAVE_BUFFER_COUNT],
+    valid: &mut [bool; WAVE_BUFFER_COUNT],
+    state: &mut PlaybackState,
+    adpcm_ctx: &mut AdpcmLoopContext,
+    channel: usize,
+    channel_count: usize,
+    wave_buffer_v2: bool,
+    reset_played_on_loop: bool,
+    adpcm_coefficients: Option<&[i16; 16]>,
+    memory: &dyn AudioMemoryManager,
+    raw_scratch: &mut Vec<u8>,
+    out: &mut [i16],
+) {
+    let mut produced = 0usize;
+    let mut empty_hops = 0usize;
+    while produced < out.len() {
+        let idx = state.buffer_index % WAVE_BUFFER_COUNT;
+        if !valid[idx] || empty_hops >= WAVE_BUFFER_COUNT * 2 {
+            out[produced..].fill(0);
+            break;
+        }
+        let wb = &wave_buffers[idx];
+        let total_samples = max_samples_per_channel(format, wb.size, channel_count);
+        let (region_start, region_end) =
+            wave_buffer_region(wb, total_samples, wave_buffer_v2, state.loops_done);
+        let region_len = region_end.saturating_sub(region_start);
+        if wb.address == 0 || wb.size == 0 || state.offset >= region_len {
+            state.offset = 0;
+            valid[idx] = false;
+            state.loops_done = 0;
+            state.completed_wave_buffers = state.completed_wave_buffers.wrapping_add(1);
+            state.buffer_index = (idx + 1) % WAVE_BUFFER_COUNT;
+            if wb.is_end_of_stream {
+                state.played_sample_count = 0;
+            }
+            empty_hops += 1;
+            continue;
+        }
+        empty_hops = 0;
+
+        let chunk = (out.len() - produced).min(region_len - state.offset);
+        let sample_pos = region_start + state.offset;
+        let at_region_start = state.offset == 0;
+        let decoded = decode_window_from_memory(
+            format,
+            wb,
+            channel,
+            channel_count,
+            sample_pos,
+            at_region_start,
+            chunk,
+            adpcm_coefficients,
+            adpcm_ctx,
+            memory,
+            raw_scratch,
+            &mut out[produced..produced + chunk],
+        );
+        state.offset += decoded;
+        state.played_sample_count += decoded as u64;
+        produced += decoded;
+
+        if decoded == 0 || state.offset >= region_len {
+            state.offset = 0;
+            let loop_count = if wave_buffer_v2 { wb.loop_count } else { -1 };
+            let can_loop =
+                decoded > 0 && wb.should_loop && (loop_count < 0 || state.loops_done < loop_count);
+            if can_loop {
+                state.loops_done += 1;
+                if reset_played_on_loop {
+                    state.played_sample_count = 0;
+                }
+            } else {
+                valid[idx] = false;
+                state.loops_done = 0;
+                state.completed_wave_buffers = state.completed_wave_buffers.wrapping_add(1);
+                state.buffer_index = (idx + 1) % WAVE_BUFFER_COUNT;
+                if wb.is_end_of_stream {
+                    state.played_sample_count = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Streams one 5 ms frame from a playing voice's 4-slot circular wave-buffer
+/// ring directly from guest memory (decoding only the samples required for this
+/// frame), resamples by the pitch/sample-rate ratio, applies per-voice biquad
+/// filters, and mixes into the target mix buffers.
+#[allow(clippy::too_many_arguments)]
+fn render_voice(
+    voice: &mut VoiceServerState,
+    render_rate: u32,
+    sample_count: usize,
+    wave_buffer_v2: bool,
+    region: MixRegion,
+    memory: &dyn AudioMemoryManager,
+    routing: RenderRouting,
+    mix_buffers: &mut [Vec<f32>],
+) {
+    if !voice.wave_buffer_valid.iter().any(|&v| v) {
+        return;
+    }
     let adpcm_coefficients = match voice.sample_format {
         SampleFormat::PcmInt16 | SampleFormat::PcmInt32 | SampleFormat::PcmFloat => None,
         SampleFormat::Adpcm => {
@@ -1637,47 +1882,7 @@ fn decode_voice_buffers(
             }
             Some(coefficients)
         }
-        _ => return None,
-    };
-
-    let decoded = core::array::from_fn(|i| {
-        if !voice.wave_buffer_valid[i] {
-            return None;
-        }
-        let wb = voice.wave_buffers[i];
-        if wb.address == 0 || wb.size == 0 {
-            return None;
-        }
-        let size = usize::try_from(wb.size).unwrap_or(0);
-        let mut data = vec![0u8; size];
-        memory.read(wb.address, &mut data);
-        Some((
-            decode_buffer(voice.sample_format, &data, adpcm_coefficients),
-            wb,
-        ))
-    });
-    Some(decoded)
-}
-
-/// Decodes a playing voice's valid 4-slot circular wave buffers from guest
-/// memory, renders one frame through the circular ring playback FSM (resampling
-/// by the pitch/sample-rate ratio, looping, wrapping across slots), and mixes
-/// it into the target mix buffers.
-#[allow(clippy::too_many_arguments)]
-fn render_voice(
-    voice: &mut VoiceServerState,
-    render_rate: u32,
-    sample_count: usize,
-    wave_buffer_v2: bool,
-    region: MixRegion,
-    memory: &dyn AudioMemoryManager,
-    routing: RenderRouting,
-    mix_buffers: &mut [Vec<f32>],
-) {
-    // Decode each valid wave buffer once. For a multichannel voice the decoded
-    // samples are interleaved by channel; the per-channel loop de-interleaves them.
-    let Some(decoded) = decode_voice_buffers(voice, memory) else {
-        return;
+        _ => return,
     };
 
     // ratio = (source rate * pitch) / render rate.
@@ -1696,60 +1901,92 @@ fn render_voice(
         (voice.decoding_behaviour & DECODING_BEHAVIOUR_SKIP_PITCH_AND_SAMPLE_RATE_CONVERSION) != 0;
     let reset_played_on_loop =
         (voice.decoding_behaviour & DECODING_BEHAVIOUR_RESET_PLAYED_SAMPLE_COUNT_WHEN_LOOPING) != 0;
+    let unit_ratio = skip_src || (ratio - 1.0).abs() < f32::EPSILON;
 
     let initial_valid = voice.wave_buffer_valid;
     let mut final_valid = initial_valid;
+    let mut raw_scratch = Vec::with_capacity(512);
+    let mut source_scratch = Vec::with_capacity(sample_count + 4);
+    let mut scratch = vec![0.0f32; sample_count];
 
     for channel in 0..channel_count {
-        // De-interleave this channel from each valid wave buffer slot.
-        let wave_buffers: [WaveBuffer; WAVE_BUFFER_COUNT] = core::array::from_fn(|slot| {
-            let Some((samples, wb)) = &decoded[slot] else {
-                return WaveBuffer::default();
-            };
-            let channel_samples = if channel_count == 1 {
-                samples.clone()
-            } else {
-                samples
-                    .iter()
-                    .skip(channel)
-                    .step_by(channel_count)
-                    .copied()
-                    .collect()
-            };
-            // Per HOS `WaveBuffer.ToCommon`: REV1-7 (v1) always loops forever
-            // when `should_loop` is set and ignores v2 loop sub-range fields.
-            let (loop_start, loop_end, loop_count) = if wave_buffer_v2 {
-                (
-                    usize::try_from(wb.loop_first_sample_offset).unwrap_or(0),
-                    usize::try_from(wb.loop_last_sample_offset).unwrap_or(0),
-                    wb.loop_count,
-                )
-            } else {
-                (0, 0, -1)
-            };
-            WaveBuffer {
-                samples: channel_samples,
-                start: usize::try_from(wb.start_sample_offset).unwrap_or(0),
-                end: usize::try_from(wb.end_sample_offset).unwrap_or(0),
-                should_loop: wb.should_loop,
-                loop_start,
-                loop_end,
-                loop_count,
-                is_end_of_stream: wb.is_end_of_stream,
-            }
-        });
-
         let mut ch_valid = initial_valid;
-        let mut scratch = vec![0.0f32; sample_count];
-        render_ring_resampled(
-            &wave_buffers,
-            &mut ch_valid,
-            &mut voice.playback[channel],
-            &mut scratch,
-            ratio,
-            skip_src,
-            reset_played_on_loop,
-        );
+        if unit_ratio {
+            source_scratch.resize(sample_count, 0);
+            read_streaming_ring_samples(
+                voice.sample_format,
+                &voice.wave_buffers,
+                &mut ch_valid,
+                &mut voice.playback[channel],
+                &mut voice.adpcm_contexts[channel],
+                channel,
+                channel_count,
+                wave_buffer_v2,
+                reset_played_on_loop,
+                adpcm_coefficients.as_ref(),
+                memory,
+                &mut raw_scratch,
+                &mut source_scratch,
+            );
+            for (dst, &s) in scratch.iter_mut().zip(&source_scratch) {
+                *dst = f32::from(s);
+            }
+        } else {
+            // Compute exact source samples consumed by `resample_low_quality`,
+            // stream those advancing the real state, then probe 2 look-ahead
+            // samples with a copy of the state (zero double decoding).
+            let mut sim_frac = voice.playback[channel].fraction;
+            let mut consumed = 0usize;
+            for _ in 0..sample_count {
+                sim_frac += ratio;
+                let step = sim_frac.trunc();
+                consumed += num_traits::cast::<f32, usize>(step).unwrap_or(0);
+                sim_frac -= step;
+            }
+            source_scratch.resize(consumed + 2, 0);
+            if consumed > 0 {
+                read_streaming_ring_samples(
+                    voice.sample_format,
+                    &voice.wave_buffers,
+                    &mut ch_valid,
+                    &mut voice.playback[channel],
+                    &mut voice.adpcm_contexts[channel],
+                    channel,
+                    channel_count,
+                    wave_buffer_v2,
+                    reset_played_on_loop,
+                    adpcm_coefficients.as_ref(),
+                    memory,
+                    &mut raw_scratch,
+                    &mut source_scratch[..consumed],
+                );
+            }
+            let mut probe_state = voice.playback[channel];
+            let mut probe_adpcm = voice.adpcm_contexts[channel];
+            let mut probe_valid = ch_valid;
+            read_streaming_ring_samples(
+                voice.sample_format,
+                &voice.wave_buffers,
+                &mut probe_valid,
+                &mut probe_state,
+                &mut probe_adpcm,
+                channel,
+                channel_count,
+                wave_buffer_v2,
+                reset_played_on_loop,
+                adpcm_coefficients.as_ref(),
+                memory,
+                &mut raw_scratch,
+                &mut source_scratch[consumed..consumed + 2],
+            );
+            let _ = resample_low_quality(
+                &mut scratch,
+                &source_scratch,
+                ratio,
+                &mut voice.playback[channel].fraction,
+            );
+        }
+
         if channel == 0 {
             final_valid = ch_valid;
         }
@@ -2997,5 +3234,77 @@ mod tests {
             "m2 -> splitter 0 -> m1: {}",
             mix[1][0]
         );
+    }
+
+    #[test]
+    fn large_adpcm_wave_buffer_streams_only_current_frame_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMemory {
+            bytes_read: AtomicUsize,
+            pattern_frame: [u8; 8],
+        }
+        impl AudioMemoryManager for CountingMemory {
+            fn read(&self, address: u64, dst: &mut [u8]) {
+                self.bytes_read.fetch_add(dst.len(), Ordering::Relaxed);
+                if address == 0x100 {
+                    // ADPCM coefficients (all zero -> raw nibble * 2^scale).
+                    dst.fill(0);
+                    return;
+                }
+                let base = usize::try_from(address.saturating_sub(0x1000)).unwrap_or(0);
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = self.pattern_frame[(base + i) % 8];
+                }
+            }
+            fn write(&self, _address: u64, _src: &[u8]) {}
+        }
+
+        // Frame: header 0x03 (scale=3, coef=0), 7 data bytes of 0x11 -> nibbles +1 => +8.
+        let memory = CountingMemory {
+            bytes_read: AtomicUsize::new(0),
+            pattern_frame: [0x03, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11],
+        };
+        let mut system = render_system(); // 48 kHz, 240 samples/frame
+        let mut wave_buffers = [WaveBufferInternal::default(); 4];
+        wave_buffers[0] = WaveBufferInternal {
+            address: 0x1000,
+            size: 4 * 1024 * 1024, // 4 MiB BGM/FWAR buffer
+            start_sample_offset: 0,
+            end_sample_offset: 6_000_000,
+            should_loop: true,
+            ..WaveBufferInternal::default()
+        };
+        system.voices[0] = VoiceServerState {
+            in_use: true,
+            play_state: PlayState::Start,
+            sample_format: SampleFormat::Adpcm,
+            sample_rate: 48_000,
+            channel_count: 1,
+            pitch: 1.0,
+            volume: 1.0,
+            mix_id: 0,
+            splitter_id: u32::MAX,
+            data_source_state_address: 0x100,
+            wave_buffers_count: 1,
+            wave_buffers,
+            wave_buffer_valid: [true, false, false, false],
+            ..VoiceServerState::default()
+        };
+
+        for frame_idx in 0..3 {
+            let before = memory.bytes_read.load(Ordering::Relaxed);
+            let mix = system.render(&memory);
+            let delta = memory.bytes_read.load(Ordering::Relaxed) - before;
+            assert!(
+                delta < 512,
+                "frame {frame_idx} should read only ~170 bytes (32B coefs + ~138B ADPCM), read {delta}"
+            );
+            assert!(
+                mix[0].iter().all(|&s| (s - 8.0).abs() < 1e-3),
+                "frame {frame_idx} samples must match exact decoded ADPCM (+8.0)"
+            );
+        }
+        assert_eq!(system.voices[0].played_sample_count, 720);
     }
 }

@@ -53,68 +53,46 @@ impl VsyncCompositor {
     /// Polling granularity while accumulating JIT-free guest execution time.
     const DEFER_POLL: Duration = Duration::from_millis(2);
 
-    /// Wait until one 60 Hz frame interval of non-JIT guest execution time has
-    /// elapsed (capped at [`Self::MAX_JIT_DEFER`]), or until `stop` is raised.
-    fn wait_next_vsync(stop: &AtomicBool) {
+    /// Wait until `next_vsync_guest_ns` (one 60 Hz frame interval of JIT-free
+    /// guest virtual time, capped at [`Self::MAX_JIT_DEFER`] wall time) or
+    /// until `stop` is raised, advancing `next_vsync_guest_ns` in lockstep with
+    /// 60.0 Hz cadence.
+    fn wait_next_vsync(stop: &AtomicBool, next_vsync_guest_ns: &mut u64) {
         use ryujinx_common::performance_counter::PerformanceCounter;
         let frame_start = std::time::Instant::now();
-        let mut prev_jit_ns = PerformanceCounter::jit_compile_total_ns();
-        // Guard against spurious `unpark` wakeups so a single frame interval
-        // never terminates early while `stop` is false.
+        // Park for the bulk of the interval and briefly spin for the final
+        // <1 ms when no JIT compile is active so Windows timer jitter never
+        // drops steady-state 60 FPS to 55 or 32 FPS.
+        let spin_margin_ns: u64 = 1_000_000;
         while !stop.load(Ordering::Acquire) {
-            let Some(remaining) = Self::FRAME_INTERVAL.checked_sub(frame_start.elapsed()) else {
-                break;
-            };
-            if remaining.is_zero() {
+            let guest_now = PerformanceCounter::guest_elapsed_nanoseconds();
+            let remaining_ns = next_vsync_guest_ns.saturating_sub(guest_now);
+            if remaining_ns == 0 {
                 break;
             }
-            thread::park_timeout(remaining);
-        }
-
-        // Subtract exact host time spent in foreground Tier-0 JIT compilation
-        // during this frame interval. If little or no JIT occurred, return
-        // immediately at full 60 Hz cadence.
-        let mut prev_tick = std::time::Instant::now();
-        let first_wall_ns =
-            u64::try_from(prev_tick.saturating_duration_since(frame_start).as_nanos())
-                .unwrap_or(u64::MAX);
-        let cur_jit_ns = PerformanceCounter::jit_compile_total_ns();
-        let first_jit_ns = cur_jit_ns.saturating_sub(prev_jit_ns).min(first_wall_ns);
-        prev_jit_ns = cur_jit_ns;
-        let mut guest_ns = first_wall_ns.saturating_sub(first_jit_ns);
-
-        if PerformanceCounter::active_jit_compiles() == 0 && guest_ns >= Self::FRAME_INTERVAL_NS {
-            return;
-        }
-
-        // Slow path (cold boot / scene-load JIT bursts): compensate only for
-        // the exact JIT compile time incurred during the frame (capped at
-        // `MAX_JIT_DEFER`) so isolated 0.2 ms compiles barely perturb 60 Hz
-        // while 100+ ms cold-boot bursts hold VSync until async loaders finish.
-        while !stop.load(Ordering::Acquire)
-            && (guest_ns < Self::FRAME_INTERVAL_NS || PerformanceCounter::active_jit_compiles() > 0)
-            && frame_start.elapsed() < Self::MAX_JIT_DEFER
-        {
-            let wait = if PerformanceCounter::active_jit_compiles() > 0 {
-                Self::DEFER_POLL
+            let Some(wall_left) = Self::MAX_JIT_DEFER.checked_sub(frame_start.elapsed()) else {
+                break;
+            };
+            if wall_left.is_zero() {
+                break;
+            }
+            if remaining_ns > spin_margin_ns {
+                let sleep = Duration::from_nanos(remaining_ns - spin_margin_ns).min(wall_left);
+                thread::park_timeout(sleep);
+            } else if PerformanceCounter::active_jit_compiles() > 0 {
+                thread::park_timeout(Self::DEFER_POLL.min(wall_left));
             } else {
-                Duration::from_nanos(
-                    Self::FRAME_INTERVAL_NS
-                        .saturating_sub(guest_ns)
-                        .clamp(1_000_000, Self::FRAME_INTERVAL_NS),
-                )
-            };
-            thread::park_timeout(wait);
-            let now = std::time::Instant::now();
-            let dt_ns = u64::try_from(now.saturating_duration_since(prev_tick).as_nanos())
-                .unwrap_or(u64::MAX);
-            prev_tick = now;
-            let cur_jit_ns = PerformanceCounter::jit_compile_total_ns();
-            let jit_step_ns = cur_jit_ns.saturating_sub(prev_jit_ns).min(dt_ns);
-            prev_jit_ns = cur_jit_ns;
-            if PerformanceCounter::active_jit_compiles() == 0 {
-                guest_ns = guest_ns.saturating_add(dt_ns.saturating_sub(jit_step_ns));
+                std::hint::spin_loop();
             }
+        }
+        let guest_now = PerformanceCounter::guest_elapsed_nanoseconds();
+        *next_vsync_guest_ns = next_vsync_guest_ns.saturating_add(Self::FRAME_INTERVAL_NS);
+        // After a long stall/pause or MAX_JIT_DEFER cap, snap forward so we
+        // don't burst back-to-back VSync pulses trying to catch up.
+        if guest_now.saturating_sub(*next_vsync_guest_ns) > Self::FRAME_INTERVAL_NS * 3
+            || *next_vsync_guest_ns <= guest_now
+        {
+            *next_vsync_guest_ns = guest_now.saturating_add(Self::FRAME_INTERVAL_NS);
         }
     }
 
@@ -131,9 +109,13 @@ impl VsyncCompositor {
         let handle = thread::Builder::new()
             .name("vsync-compositor".to_owned())
             .spawn(move || {
+                use ryujinx_common::performance_counter::PerformanceCounter;
+                let _timer_guard = ryujinx_common::system_interop::TimerResolutionGuard::new(1);
+                let mut next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
+                    .saturating_add(Self::FRAME_INTERVAL_NS);
                 while !stop_thread.load(Ordering::Acquire) {
                     vsync.signal();
-                    Self::wait_next_vsync(&stop_thread);
+                    Self::wait_next_vsync(&stop_thread, &mut next_vsync_guest_ns);
                 }
             })
             .expect("spawn vsync compositor thread");
@@ -165,11 +147,15 @@ impl VsyncCompositor {
         let handle = thread::Builder::new()
             .name("vsync-compositor".to_owned())
             .spawn(move || {
+                use ryujinx_common::performance_counter::PerformanceCounter;
+                let _timer_guard = ryujinx_common::system_interop::TimerResolutionGuard::new(1);
                 displays_thread
                     .lock()
                     .set_compositor_thread(Some(thread::current()));
                 let mut swap_interval: i32 = 1;
                 let mut swap_interval_delay: i32 = 0;
+                let mut next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
+                    .saturating_add(Self::FRAME_INTERVAL_NS);
 
                 while !stop_thread.load(Ordering::Acquire) {
                     if swap_interval == 0 {
@@ -185,6 +171,8 @@ impl VsyncCompositor {
                             thread::park_timeout(Self::FRAME_INTERVAL);
                             displays_thread.lock().set_unpark_on_queue(false);
                         }
+                        next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
+                            .saturating_add(Self::FRAME_INTERVAL_NS);
                         continue;
                     }
 
@@ -198,7 +186,7 @@ impl VsyncCompositor {
                     }
 
                     vsync.signal();
-                    Self::wait_next_vsync(&stop_thread);
+                    Self::wait_next_vsync(&stop_thread, &mut next_vsync_guest_ns);
                 }
 
                 displays_thread.lock().set_compositor_thread(None);

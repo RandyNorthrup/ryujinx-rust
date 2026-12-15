@@ -34,6 +34,43 @@ impl AdpcmState {
     }
 }
 
+/// Persistent GC-ADPCM streaming / loop context carried across 5 ms render
+/// frames and loaded from `WaveBufferInternal::context_address` at offset 0.
+/// Mirrors C# `AdpcmLoopContext` (6 bytes wire layout).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdpcmLoopContext {
+    /// Packed current-frame header byte (`low nibble = scale`, `high nibble = coef pair`).
+    pub pred_scale: u16,
+    /// Most recent decoded sample (`y[n-1]`).
+    pub history0: i16,
+    /// Second most recent decoded sample (`y[n-2]`).
+    pub history1: i16,
+}
+
+impl AdpcmLoopContext {
+    /// Wire size of `AdpcmLoopContext` in guest memory (`pred_scale` + `history0` + `history1`).
+    pub const SIZE: usize = 6;
+
+    /// Parses a 6-byte little-endian `AdpcmLoopContext` from guest memory.
+    #[must_use]
+    pub const fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+        Self {
+            pred_scale: u16::from_le_bytes([bytes[0], bytes[1]]),
+            history0: i16::from_le_bytes([bytes[2], bytes[3]]),
+            history1: i16::from_le_bytes([bytes[4], bytes[5]]),
+        }
+    }
+}
+
+/// Maximum number of GC-ADPCM samples encoded in `byte_len` bytes.
+#[must_use]
+pub const fn adpcm_max_samples(byte_len: usize) -> usize {
+    let full_frames = byte_len / BYTES_PER_FRAME;
+    let rem = byte_len % BYTES_PER_FRAME;
+    let rem_samples = if rem > 1 { (rem - 1) * 2 } else { 0 };
+    full_frames * SAMPLES_PER_FRAME + rem_samples
+}
+
 /// Rounds a Q`q` fixed-point `value` up to the nearest integer. Mirrors C#
 /// `FixedPointHelper.RoundUpAndToInt`.
 const fn round_up_and_to_int(value: i64, q: u32) -> i64 {
@@ -126,6 +163,82 @@ pub fn decode_adpcm(input: &[u8], coefficients: &[i16], state: &mut AdpcmState) 
     output
 }
 
+/// Incrementally decodes `count` GC-ADPCM samples starting at absolute sample
+/// position `start_sample` into `output`, reading from `input_slice` which MUST
+/// begin at byte offset `nibbles_from_sample_count(start_sample) / 2` in the
+/// wave buffer. Updates `context` in place so the next 5 ms audio frame resumes
+/// seamlessly without re-decoding prior samples. Mirrors C# `AdpcmHelper.Decode`.
+pub fn decode_adpcm_slice(
+    output: &mut [i16],
+    input_slice: &[u8],
+    start_sample: usize,
+    count: usize,
+    coefficients: &[i16],
+    context: &mut AdpcmLoopContext,
+) -> usize {
+    let target = count.min(output.len());
+    if target == 0 || input_slice.is_empty() {
+        return 0;
+    }
+
+    let mut pred_scale = (context.pred_scale & 0xFF) as u8;
+    let mut scale = u32::from(pred_scale & 0xF);
+    let mut pair = usize::from((pred_scale >> 4) & 0xF);
+    let mut coef0 = i32::from(coefficients.get(pair * 2).copied().unwrap_or(0));
+    let mut coef1 = i32::from(coefficients.get(pair * 2 + 1).copied().unwrap_or(0));
+    let mut scale_fixed = ONE_Q11_I32 << scale;
+    let mut history0 = context.history0;
+    let mut history1 = context.history1;
+
+    let mut nibbles = nibbles_from_sample_count(start_sample);
+    let mut input_idx = 0usize;
+    let mut out_idx = 0usize;
+
+    while out_idx < target {
+        if nibbles % NIBBLES_PER_FRAME == 0 {
+            let Some(&header) = input_slice.get(input_idx) else {
+                break;
+            };
+            input_idx += 1;
+            pred_scale = header;
+            scale = u32::from(header & 0xF);
+            pair = usize::from((header >> 4) & 0xF);
+            coef0 = i32::from(coefficients.get(pair * 2).copied().unwrap_or(0));
+            coef1 = i32::from(coefficients.get(pair * 2 + 1).copied().unwrap_or(0));
+            scale_fixed = ONE_Q11_I32 << scale;
+            nibbles += 2;
+        }
+
+        let Some(&raw_byte) = input_slice.get(input_idx) else {
+            break;
+        };
+        let byte = i32::from(raw_byte);
+        let nibble = if (nibbles & 1) != 0 {
+            input_idx += 1;
+            (byte << 28) >> 28
+        } else {
+            (byte << 24) >> 28
+        };
+        nibbles += 1;
+
+        let prediction = (coef0 * i32::from(history0)).wrapping_add(coef1 * i32::from(history1));
+        let acc = nibble.wrapping_mul(scale_fixed).wrapping_add(prediction);
+        let sample = round_up_and_to_int(i64::from(acc), FIXED_POINT_PRECISION);
+        let saturated =
+            i16::try_from(sample.clamp(i64::from(i16::MIN), i64::from(i16::MAX))).unwrap_or(0);
+
+        history1 = history0;
+        history0 = saturated;
+        output[out_idx] = saturated;
+        out_idx += 1;
+    }
+
+    context.pred_scale = u16::from(pred_scale);
+    context.history0 = history0;
+    context.history1 = history1;
+    out_idx
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AdpcmState, adpcm_data_size, decode_adpcm, nibbles_from_sample_count};
@@ -213,5 +326,53 @@ mod tests {
     fn empty_input_decodes_to_nothing() {
         let mut state = AdpcmState::default();
         assert!(decode_adpcm(&[], &[0; 16], &mut state).is_empty());
+    }
+
+    #[test]
+    fn decode_adpcm_slice_matches_whole_buffer_across_arbitrary_chunks() {
+        use super::{AdpcmLoopContext, decode_adpcm_slice};
+
+        // Build 32 ADPCM frames (448 samples) with varied headers & nibbles.
+        let mut raw = Vec::with_capacity(32 * 8);
+        for f in 0u8..32 {
+            let pair = (f & 7) << 4;
+            let scale = f % 6;
+            raw.push(pair | scale);
+            for b in 0u8..7 {
+                raw.push(f.wrapping_mul(37).wrapping_add(b.wrapping_mul(53)));
+            }
+        }
+        let mut coefs = [0i16; 16];
+        for (i, c) in coefs.iter_mut().enumerate() {
+            *c = ((i as i16) * 211 - 700).clamp(-2000, 2000);
+        }
+
+        let mut whole_state = AdpcmState::default();
+        let expected = decode_adpcm(&raw, &coefs, &mut whole_state);
+        assert_eq!(expected.len(), 32 * 14);
+
+        for chunk in [1usize, 3, 7, 13, 14, 15, 31, 240] {
+            let mut ctx = AdpcmLoopContext::default();
+            let mut got = Vec::with_capacity(expected.len());
+            let mut pos = 0usize;
+            while pos < expected.len() {
+                let count = chunk.min(expected.len() - pos);
+                let first_byte = nibbles_from_sample_count(pos) / 2;
+                let end_byte = adpcm_data_size(pos + count).min(raw.len());
+                let mut out = vec![0i16; count];
+                let n = decode_adpcm_slice(
+                    &mut out,
+                    &raw[first_byte..end_byte],
+                    pos,
+                    count,
+                    &coefs,
+                    &mut ctx,
+                );
+                assert_eq!(n, count);
+                got.extend_from_slice(&out);
+                pos += count;
+            }
+            assert_eq!(got, expected, "mismatch for chunk size {chunk}");
+        }
     }
 }

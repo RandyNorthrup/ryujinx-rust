@@ -55,7 +55,10 @@ impl KPriorityQueue {
         if prio >= PRIORITIES_COUNT || core >= self.scheduled.len() {
             return;
         }
-        self.scheduled[core][prio].push_back(thread);
+        let queue = &mut self.scheduled[core][prio];
+        if !queue.contains(&thread) {
+            queue.push_back(thread);
+        }
         self.scheduled_prio_mask[core] |= 1u64 << prio;
     }
 
@@ -64,7 +67,9 @@ impl KPriorityQueue {
         if prio >= PRIORITIES_COUNT || core >= self.scheduled.len() {
             return;
         }
-        self.scheduled[core][prio].push_front(thread);
+        let queue = &mut self.scheduled[core][prio];
+        remove_thread(queue, thread);
+        queue.push_front(thread);
         self.scheduled_prio_mask[core] |= 1u64 << prio;
     }
 
@@ -82,27 +87,30 @@ impl KPriorityQueue {
     /// Moves `thread` to the back of its scheduled queue and returns the new
     /// front (the thread that should now run). Mirrors C# `Reschedule`.
     pub fn reschedule(&mut self, prio: usize, core: usize, thread: ThreadId) -> Option<ThreadId> {
-        if prio >= PRIORITIES_COUNT {
+        if prio >= PRIORITIES_COUNT || core >= self.scheduled.len() {
             return None;
         }
         let queue = &mut self.scheduled[core][prio];
-        remove_thread(queue, thread);
-        queue.push_back(thread);
+        if remove_thread(queue, thread) {
+            queue.push_back(thread);
+        }
         queue.front().copied()
     }
 
     /// Adds `thread` to the front of the suggested queue for `(prio, core)`.
     pub fn suggest(&mut self, prio: usize, core: usize, thread: ThreadId) {
-        if prio >= PRIORITIES_COUNT {
+        if prio >= PRIORITIES_COUNT || core >= self.suggested.len() {
             return;
         }
-        self.suggested[core][prio].push_front(thread);
+        let queue = &mut self.suggested[core][prio];
+        remove_thread(queue, thread);
+        queue.push_front(thread);
         self.suggested_prio_mask[core] |= 1u64 << prio;
     }
 
     /// Removes `thread` from the suggested queue for `(prio, core)`.
     pub fn unsuggest(&mut self, prio: usize, core: usize, thread: ThreadId) {
-        if prio >= PRIORITIES_COUNT {
+        if prio >= PRIORITIES_COUNT || core >= self.suggested.len() {
             return;
         }
         remove_thread(&mut self.suggested[core][prio], thread);
@@ -115,6 +123,9 @@ impl KPriorityQueue {
     /// has no runnable threads.
     #[must_use]
     pub fn highest_scheduled(&self, core: usize) -> Option<ThreadId> {
+        if core >= self.scheduled.len() {
+            return None;
+        }
         let mask = self.scheduled_prio_mask[core];
         if mask == 0 {
             return None;
@@ -123,21 +134,70 @@ impl KPriorityQueue {
         self.scheduled[core][prio].front().copied()
     }
 
+    /// The front scheduled thread on `core` at exact priority `prio`, if any.
+    #[must_use]
+    pub fn highest_scheduled_at_prio(&self, core: usize, prio: usize) -> Option<ThreadId> {
+        if prio >= PRIORITIES_COUNT || core >= self.scheduled.len() {
+            return None;
+        }
+        self.scheduled[core][prio].front().copied()
+    }
+
+    /// The `index`-th scheduled thread on `core` in descending priority order
+    /// (`0` = highest-priority front), mirroring C# `ScheduledThreadsElementAtOrDefault`.
+    #[must_use]
+    pub fn scheduled_element_at(&self, core: usize, index: usize) -> Option<ThreadId> {
+        if core >= self.scheduled.len() {
+            return None;
+        }
+        let mut remaining = index;
+        let mut mask = self.scheduled_prio_mask[core];
+        while mask != 0 {
+            let prio = mask.trailing_zeros() as usize;
+            mask &= !(1u64 << prio);
+            let bucket = &self.scheduled[core][prio];
+            if remaining < bucket.len() {
+                return bucket.get(remaining).copied();
+            }
+            remaining -= bucket.len();
+        }
+        None
+    }
+
     /// `true` if `core` has any scheduled thread.
     #[must_use]
     pub fn has_scheduled(&self, core: usize) -> bool {
-        self.scheduled_prio_mask[core] != 0
+        core < self.scheduled_prio_mask.len() && self.scheduled_prio_mask[core] != 0
     }
 
     /// Scheduled threads on `core` in descending priority order.
     #[must_use]
     pub fn scheduled_threads(&self, core: usize) -> Vec<ThreadId> {
+        if core >= self.scheduled.len() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut mask = self.scheduled_prio_mask[core];
         while mask != 0 {
             let prio = mask.trailing_zeros() as usize;
             mask &= !(1u64 << prio);
             out.extend(self.scheduled[core][prio].iter().copied());
+        }
+        out
+    }
+
+    /// Suggested threads that may migrate to `core`, in descending priority order.
+    #[must_use]
+    pub fn suggested_threads(&self, core: usize) -> Vec<ThreadId> {
+        if core >= self.suggested.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut mask = self.suggested_prio_mask[core];
+        while mask != 0 {
+            let prio = mask.trailing_zeros() as usize;
+            mask &= !(1u64 << prio);
+            out.extend(self.suggested[core][prio].iter().copied());
         }
         out
     }

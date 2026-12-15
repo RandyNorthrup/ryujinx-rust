@@ -15,14 +15,21 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use ryujinx_common::performance_counter::PerformanceCounter;
 
 use super::ThreadId;
 
-/// A scheduled wake: fire for `thread` (at `generation`) at `time_point`.
+/// Maximum per-wait condvar timeout so huge guest deadlines never overflow OS
+/// wait primitives while still waking promptly when new timers are scheduled.
+const MAX_WAIT_SLICE_NS: u64 = 1_000_000_000;
+
+/// A scheduled wake: fire for `thread` (at `generation`) once
+/// [`PerformanceCounter::guest_elapsed_nanoseconds`] reaches `deadline_guest_ns`.
 /// Mirrors the original's private `WaitingObject`.
 struct WaitingObject {
-    time_point: Instant,
+    deadline_guest_ns: u64,
     thread: ThreadId,
     generation: u64,
 }
@@ -110,15 +117,14 @@ impl KTimeManager {
         generation: u64,
         timeout: Duration,
     ) {
-        let now = Instant::now();
-        let time_point = now
-            .checked_add(timeout)
-            .unwrap_or_else(|| now + Duration::from_secs(60 * 60 * 24));
+        let guest_now = PerformanceCounter::guest_elapsed_nanoseconds();
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        let deadline_guest_ns = guest_now.saturating_add(timeout_ns);
         {
             let mut state = self.shared.state.lock().expect("timer state");
             state.waiters.retain(|w| w.thread != tid);
             state.waiters.push(WaitingObject {
-                time_point,
+                deadline_guest_ns,
                 thread: tid,
                 generation,
             });
@@ -141,19 +147,24 @@ impl KTimeManager {
     }
 }
 
-/// Index and time point of the nearest-deadline waiter (mirrors
+/// Index and guest-virtual deadline of the nearest-deadline waiter (mirrors
 /// `GetNextWaitingObject`).
-fn next_deadline(state: &TimerState) -> Option<(usize, Instant)> {
+fn next_deadline(state: &TimerState) -> Option<(usize, u64)> {
     state
         .waiters
         .iter()
         .enumerate()
-        .min_by_key(|(_, w)| w.time_point)
-        .map(|(i, w)| (i, w.time_point))
+        .min_by_key(|(_, w)| w.deadline_guest_ns)
+        .map(|(i, w)| (i, w.deadline_guest_ns))
 }
 
-/// The worker loop: sleep until the nearest deadline, then fire its callback
-/// (mirrors `WaitAndCheckScheduledObjects`).
+/// The worker loop: sleep until the nearest guest-virtual deadline, then fire
+/// its callback (mirrors `WaitAndCheckScheduledObjects`).
+///
+/// Because [`PerformanceCounter::guest_elapsed_nanoseconds`] never advances
+/// faster than 1:1 wall time (and pauses during foreground Tier-0 JIT
+/// compilation), sleeping for `deadline_guest_ns - guest_now` never wakes early
+/// and automatically defers timers across cold-boot JIT bursts without polling.
 fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
     let mut state = shared.state.lock().expect("timer state");
     loop {
@@ -165,12 +176,13 @@ fn run(shared: &Arc<Shared>, on_time_up: impl Fn(ThreadId, u64)) {
                 // Nothing scheduled: sleep until a schedule (or stop) notifies us.
                 state = shared.cvar.wait(state).expect("timer wait");
             }
-            Some((idx, time_point)) => {
-                let now = Instant::now();
-                if time_point > now {
+            Some((idx, deadline_guest_ns)) => {
+                let guest_now = PerformanceCounter::guest_elapsed_nanoseconds();
+                if deadline_guest_ns > guest_now {
+                    let wait_ns = (deadline_guest_ns - guest_now).min(MAX_WAIT_SLICE_NS);
                     let (next_state, _) = shared
                         .cvar
-                        .wait_timeout(state, time_point - now)
+                        .wait_timeout(state, Duration::from_nanos(wait_ns))
                         .expect("timer wait_timeout");
                     state = next_state;
                 } else {
@@ -269,6 +281,27 @@ mod tests {
         assert!(
             fired.lock().unwrap().is_empty(),
             "dropping cancels pending timers"
+        );
+    }
+
+    #[test]
+    fn pauses_deadline_across_active_jit_compilation() {
+        use ryujinx_common::performance_counter::PerformanceCounter;
+        let (fired, on_time_up) = collector();
+        let tm = KTimeManager::new(on_time_up);
+        let guard = PerformanceCounter::enter_jit_compile();
+        tm.schedule_future_invocation(11, Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(
+            fired.lock().unwrap().is_empty(),
+            "timer must not fire while foreground JIT compilation pauses guest time"
+        );
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            *fired.lock().unwrap(),
+            vec![11],
+            "timer must fire promptly once guest time resumes after JIT compilation"
         );
     }
 }

@@ -55,18 +55,21 @@ impl NvMap {
         }
     }
 
-    /// Create a handle reserving `size` bytes (not yet backed). Returns the new
-    /// handle. `size` of 0 is rejected (returns `None`). Mirrors `Create`.
+    /// Create a handle reserving `size` bytes (rounded up to 4 KiB page
+    /// alignment, mirroring C# `NvMapDeviceFile.Create`). Returns the new
+    /// handle. `size` of 0 or overflow is rejected (returns `None`).
     pub fn create(&mut self, size: u32) -> Option<u32> {
+        const PAGE_SIZE: u32 = 0x1000;
         if size == 0 {
             return None;
         }
+        let aligned = size.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
         self.next_handle += 1;
         let handle = self.next_handle;
         self.handles.insert(
             handle,
             NvMapHandle {
-                size,
+                size: aligned,
                 align: 0,
                 kind: 0,
                 address: 0,
@@ -205,5 +208,13 @@ mod tests {
         assert_eq!(freed.size, 0x4000);
         assert!(nvmap.is_empty());
         assert!(nvmap.handle_from_id(id).is_none(), "id unmapped after free");
+    }
+
+    #[test]
+    fn create_rounds_size_up_to_4kib_page() {
+        let mut nvmap = NvMap::new();
+        let h = nvmap.create(100).expect("non-zero size");
+        assert_eq!(nvmap.get(h).unwrap().size, 0x1000);
+        assert!(nvmap.create(u32::MAX).is_none(), "overflow rejected");
     }
 }
