@@ -399,10 +399,122 @@ unsafe extern "system" fn veh_handler(
         buf.push_hex(pc);
         buf.push(b"\n");
         buf.flush();
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Windows passes a valid `ContextRecord` inside `EXCEPTION_POINTERS`.
+        unsafe {
+            report_host_x86_64(
+                (*info).ContextRecord,
+                rec.ExceptionAddress as u64,
+                base,
+                span,
+            );
+        }
         report_registers(ctx_base);
+        report_pointed_memory(base, span, ctx_base);
         report_backtrace(base, span, ctx_base);
+        report_fault_dump(base, span);
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Dump host `x86_64` GPRs and 16 instruction bytes at `rip` for non-window AVs
+/// (e.g. non-canonical pointer dereferences inside JIT code).
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn report_host_x86_64(
+    ctx: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    rip: u64,
+    guest_base: u64,
+    guest_span: u64,
+) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` was checked non-null and comes from Windows VEH.
+        let c = unsafe { &*ctx };
+        let regs: [(&[u8], u64); 16] = [
+            (b"rax=", c.Rax),
+            (b"rbx=", c.Rbx),
+            (b"rcx=", c.Rcx),
+            (b"rdx=", c.Rdx),
+            (b"rsi=", c.Rsi),
+            (b"rdi=", c.Rdi),
+            (b"rbp=", c.Rbp),
+            (b"rsp=", c.Rsp),
+            (b"r8=", c.R8),
+            (b"r9=", c.R9),
+            (b"r10=", c.R10),
+            (b"r11=", c.R11),
+            (b"r12=", c.R12),
+            (b"r13=", c.R13),
+            (b"r14=", c.R14),
+            (b"r15=", c.R15),
+        ];
+        for chunk in regs.chunks(4) {
+            let mut buf = SigBuf::new();
+            buf.push(b"[host-fault] ");
+            for (name, val) in chunk {
+                buf.push(name);
+                buf.push_hex(*val);
+                buf.push(b" ");
+            }
+            buf.push(b"\n");
+            buf.flush();
+        }
+        // Dump guest memory at any host GPR holding a live mapped guest VA.
+        if guest_base != 0 && guest_span > 64 {
+            for (name, val) in [
+                (b"rbx" as &[u8], c.Rbx),
+                (b"r8", c.R8),
+                (b"r15", c.R15),
+                (b"rdi", c.Rdi),
+            ] {
+                if val >= 0x800_0000
+                    && val.saturating_add(64) <= guest_span
+                    && val.is_multiple_of(8)
+                    && is_host_readable(guest_base.wrapping_add(val), 64)
+                {
+                    let mut buf = SigBuf::new();
+                    buf.push(b"[host-fault] [");
+                    buf.push(name);
+                    buf.push(b"=");
+                    buf.push_hex(val);
+                    buf.push(b"]:");
+                    let mut off = 0u64;
+                    while off < 64 {
+                        // SAFETY: `is_host_readable` verified all 64 bytes.
+                        let q = unsafe {
+                            core::ptr::read_unaligned(
+                                guest_base.wrapping_add(val + off) as *const u64
+                            )
+                        };
+                        buf.push(b" ");
+                        buf.push_hex(q);
+                        off += 8;
+                    }
+                    buf.push(b"\n");
+                    buf.flush();
+                }
+            }
+        }
+    }
+    if rip != 0 && is_host_readable(rip, 16) {
+        let mut buf = SigBuf::new();
+        buf.push(b"[host-fault] rip_bytes=");
+        let mut i = 0u64;
+        while i < 16 {
+            // SAFETY: `is_host_readable(rip, 16)` verified all 16 bytes.
+            let b = unsafe { core::ptr::read_unaligned((rip + i) as *const u8) };
+            let hi = b >> 4;
+            let lo = b & 0xf;
+            let hex = [
+                if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) },
+                if lo < 10 { b'0' + lo } else { b'a' + (lo - 10) },
+            ];
+            buf.push(&hex);
+            buf.push(b" ");
+            i += 1;
+        }
+        buf.push(b"\n");
+        buf.flush();
+    }
 }
 
 /// Checks whether `[addr, addr + len)` is backed by readable committed host

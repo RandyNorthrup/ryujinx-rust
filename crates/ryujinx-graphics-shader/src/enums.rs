@@ -54,6 +54,52 @@ impl Default for AttributeType {
     }
 }
 
+impl AttributeType {
+    /// Element [`AggregateType`](crate::translation::aggregate_type::AggregateType)
+    /// for fragment color outputs (`Float`, `Sint`, `Uint`), matching C#
+    /// `AttributeTypeExtensions.Aggregate`.
+    #[must_use]
+    pub const fn aggregate(self) -> crate::translation::aggregate_type::AggregateType {
+        use crate::translation::aggregate_type::AggregateType;
+        match self.bits() & !Self::ANY_PACKED.bits() {
+            1 => AggregateType::S32,
+            2 => AggregateType::U32,
+            _ => AggregateType::FP32,
+        }
+    }
+
+    /// Element [`AggregateType`](crate::translation::aggregate_type::AggregateType)
+    /// for vertex shader inputs: maps `Sscaled`/`Uscaled` to `S32`/`U32` when
+    /// the host does not support scaled vertex formats natively, matching C#
+    /// `AttributeTypeExtensions.AsAggregate`.
+    #[must_use]
+    pub const fn as_aggregate(
+        self,
+        supports_scaled_formats: bool,
+    ) -> crate::translation::aggregate_type::AggregateType {
+        use crate::translation::aggregate_type::AggregateType;
+        match self.bits() & !Self::ANY_PACKED.bits() {
+            1 => AggregateType::S32,
+            2 => AggregateType::U32,
+            3 => {
+                if supports_scaled_formats {
+                    AggregateType::FP32
+                } else {
+                    AggregateType::S32
+                }
+            }
+            4 => {
+                if supports_scaled_formats {
+                    AggregateType::FP32
+                } else {
+                    AggregateType::U32
+                }
+            }
+            _ => AggregateType::FP32,
+        }
+    }
+}
+
 bitflags! {
     /// Buffer usage flags.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

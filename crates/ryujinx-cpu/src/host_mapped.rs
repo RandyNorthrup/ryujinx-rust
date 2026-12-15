@@ -86,13 +86,102 @@ const WIN_MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
 /// - `backing_pa: None` represents a `MEM_RESERVE_PLACEHOLDER` range (adjacent
 ///   unmapped placeholders are always coalesced both in the map and in the OS).
 /// - `backing_pa: Some(pa)` represents a live `MapViewOfFile3` view at section
-///   offset `pa` with protection `prot`.
+///   offset `pa`.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
 struct WinSegment {
     end: u64,
     backing_pa: Option<u64>,
-    prot: u32,
+}
+
+/// Windows placeholder/view partition and non-default page-protection ledger.
+///
+/// `protections` records every non-`PAGE_READWRITE` sub-range `[start, end)`
+/// (from GPU memory tracking or kernel `reprotect`) so that when Windows
+/// partial-unmap splits and remaps a surviving view via `UnmapViewOfFile2` +
+/// `MapViewOfFile3`, all per-page `VirtualProtect` flags on the surviving
+/// prefix/suffix are restored atomically (mirroring C# `PlaceholderManager`).
+#[cfg(windows)]
+struct WinMappingState {
+    segments: BTreeMap<u64, WinSegment>,
+    protections: BTreeMap<u64, (u64, u32)>,
+}
+
+#[cfg(windows)]
+impl WinMappingState {
+    fn new(size: u64) -> Self {
+        let mut segments = BTreeMap::new();
+        segments.insert(
+            0,
+            WinSegment {
+                end: size,
+                backing_pa: None,
+            },
+        );
+        Self {
+            segments,
+            protections: BTreeMap::new(),
+        }
+    }
+
+    /// Record Win32 protection `prot` for `[start, end)`, coalescing adjacent
+    /// identical intervals and omitting default `PAGE_READWRITE` ranges.
+    fn set_protection(&mut self, start: u64, end: u64, prot: u32) {
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+        if start >= end {
+            return;
+        }
+        let first_key = self
+            .protections
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+        let overlapping: Vec<(u64, u64, u32)> = self
+            .protections
+            .range(first_key..end)
+            .filter(|&(_, &(p_end, _))| p_end > start)
+            .map(|(&s, &(e, p))| (s, e, p))
+            .collect();
+
+        let mut ins_start = start;
+        let mut ins_end = end;
+        for (s, e, p) in overlapping {
+            self.protections.remove(&s);
+            if s < start {
+                if p == prot && prot != PAGE_READWRITE {
+                    ins_start = ins_start.min(s);
+                } else {
+                    self.protections.insert(s, (start, p));
+                }
+            }
+            if e > end {
+                if p == prot && prot != PAGE_READWRITE {
+                    ins_end = ins_end.max(e);
+                } else {
+                    self.protections.insert(end, (e, p));
+                }
+            }
+        }
+
+        if prot != PAGE_READWRITE {
+            // Coalesce with immediately adjacent left/right intervals of same `prot`.
+            if let Some((&prev_s, &(prev_e, prev_p))) =
+                self.protections.range(..ins_start).next_back()
+            {
+                if prev_e == ins_start && prev_p == prot {
+                    self.protections.remove(&prev_s);
+                    ins_start = prev_s;
+                }
+            }
+            if let Some((&next_s, &(next_e, next_p))) = self.protections.range(ins_end..).next() {
+                if next_s == ins_end && next_p == prot {
+                    self.protections.remove(&next_s);
+                    ins_end = next_e;
+                }
+            }
+            self.protections.insert(ins_start, (ins_end, prot));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,9 +210,9 @@ struct HostReservation {
     /// Shared backing section (`CreateFileMappingW` with `SEC_RESERVE`).
     #[cfg(windows)]
     backing_handle: windows_sys::Win32::Foundation::HANDLE,
-    /// Placeholder / view partition table covering `[0, size)`.
+    /// Placeholder / view partition table and protection ledger covering `[0, size)`.
     #[cfg(windows)]
-    win_segments: Mutex<BTreeMap<u64, WinSegment>>,
+    win_segments: Mutex<WinMappingState>,
     /// Backing object size in bytes.
     backing_size: usize,
     /// Live `va_page -> pa` mappings (the authority for `is_mapped` and physical
@@ -348,21 +437,11 @@ impl HostReservation {
             std::io::Error::last_os_error()
         );
 
-        let mut segs = BTreeMap::new();
-        segs.insert(
-            0,
-            WinSegment {
-                end: size as u64,
-                backing_pa: None,
-                prot: PAGE_NOACCESS,
-            },
-        );
-
         Self {
             base: ptr.cast::<u8>(),
             size,
             backing_handle,
-            win_segments: Mutex::new(segs),
+            win_segments: Mutex::new(WinMappingState::new(size as u64)),
             backing_size,
             mappings: Mutex::new(BTreeMap::new()),
             mapping_observers: Mutex::new(Vec::new()),
@@ -381,8 +460,7 @@ impl HostReservation {
     ) -> Result<(), ryujinx_horizon_common::Result> {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-            MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-            VirtualProtect,
+            MapViewOfFile3, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -417,7 +495,6 @@ impl HostReservation {
                     WinSegment {
                         end: start,
                         backing_pa: None,
-                        prot: PAGE_NOACCESS,
                     },
                 );
             }
@@ -427,7 +504,6 @@ impl HostReservation {
                     WinSegment {
                         end: ph_end,
                         backing_pa: None,
-                        prot: PAGE_NOACCESS,
                     },
                 );
             }
@@ -454,7 +530,6 @@ impl HostReservation {
                 WinSegment {
                     end,
                     backing_pa: None,
-                    prot: PAGE_NOACCESS,
                 },
             );
             self.coalesce_around_locked(segs, start, end);
@@ -482,7 +557,6 @@ impl HostReservation {
                 WinSegment {
                     end,
                     backing_pa: None,
-                    prot: PAGE_NOACCESS,
                 },
             );
             self.coalesce_around_locked(segs, start, end);
@@ -507,7 +581,6 @@ impl HostReservation {
             WinSegment {
                 end,
                 backing_pa: Some(pa),
-                prot,
             },
         );
         Ok(())
@@ -521,7 +594,7 @@ impl HostReservation {
         span_start: u64,
         span_end: u64,
     ) {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_NOACCESS, VirtualFree};
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
 
         let mut coal_start = span_start;
         let mut coal_end = span_end;
@@ -563,24 +636,63 @@ impl HostReservation {
             WinSegment {
                 end: coal_end,
                 backing_pa: None,
-                prot: PAGE_NOACCESS,
             },
         );
     }
 
+    /// Restores recorded non-default (`!= PAGE_READWRITE`) Win32 protections
+    /// across `[start, end)` after a surviving view is remapped.
+    fn restore_range_protection_locked(
+        &self,
+        protections: &BTreeMap<u64, (u64, u32)>,
+        start: u64,
+        end: u64,
+    ) {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        if start >= end {
+            return;
+        }
+        let first_key = protections
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+        for (&p_start, &(p_end, prot)) in protections.range(first_key..end) {
+            if p_end <= start {
+                continue;
+            }
+            let sub_s = p_start.max(start);
+            let sub_e = p_end.min(end);
+            if sub_s < sub_e {
+                let mut old: u32 = 0;
+                // SAFETY: `[sub_s, sub_e)` lies inside a freshly remapped live view.
+                unsafe {
+                    VirtualProtect(
+                        self.base.add(sub_s as usize).cast(),
+                        (sub_e - sub_s) as usize,
+                        prot,
+                        &raw mut old,
+                    );
+                }
+            }
+        }
+    }
+
     /// Unmaps all views overlapping `[req_start, req_end)`, preserving any
-    /// surviving prefix/suffix of partially overlapped views.
+    /// surviving prefix/suffix of partially overlapped views along with all
+    /// per-page Win32 protections recorded in `state.protections`.
     fn unmap_range_locked(
         &self,
-        segs: &mut BTreeMap<u64, WinSegment>,
+        state: &mut WinMappingState,
         req_start: u64,
         req_end: u64,
+        clear_protections: bool,
     ) {
         use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_NOACCESS, UnmapViewOfFile2,
+            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, UnmapViewOfFile2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+        let segs = &mut state.segments;
         let first_key = segs
             .range(..=req_start)
             .next_back()
@@ -591,7 +703,7 @@ impl HostReservation {
             .map(|(&s, &seg)| (s, seg))
             .collect();
 
-        let mut survivors: Vec<(u64, u64, u64, u32)> = Vec::new();
+        let mut survivors: Vec<(u64, u64, u64)> = Vec::new();
         let mut min_touched = req_start;
         let mut max_touched = req_end;
         let mut unmapped_any = false;
@@ -621,23 +733,31 @@ impl HostReservation {
                 WinSegment {
                     end: seg.end,
                     backing_pa: None,
-                    prot: PAGE_NOACCESS,
                 },
             );
 
             if s < req_start {
-                survivors.push((s, req_start, pa, seg.prot));
+                survivors.push((s, req_start, pa));
             }
             if seg.end > req_end {
-                survivors.push((req_end, seg.end, pa + (req_end - s), seg.prot));
+                survivors.push((req_end, seg.end, pa + (req_end - s)));
             }
         }
 
         if unmapped_any {
-            self.coalesce_around_locked(segs, min_touched, max_touched);
-            for (s, e, pa, prot) in survivors {
-                let _ = self.map_into_placeholder_locked(segs, s, e, pa, prot);
+            self.coalesce_around_locked(&mut state.segments, min_touched, max_touched);
+            for (s, e, pa) in survivors {
+                if self
+                    .map_into_placeholder_locked(&mut state.segments, s, e, pa, PAGE_READWRITE)
+                    .is_ok()
+                {
+                    self.restore_range_protection_locked(&state.protections, s, e);
+                }
             }
+        }
+
+        if clear_protections {
+            state.set_protection(req_start, req_end, PAGE_READWRITE);
         }
     }
 
@@ -653,18 +773,19 @@ impl HostReservation {
         let mut current_va = va;
         let mut to_insert: Vec<(u64, u64)> = Vec::new();
         {
-            let mut segs = self.win_segments.lock().expect("win_segments poisoned");
+            let mut state = self.win_segments.lock().expect("win_segments poisoned");
             for node in page_list.nodes() {
                 let node_len = node.pages_count * PAGE_SIZE;
                 let node_end = current_va + node_len;
-                self.unmap_range_locked(&mut segs, current_va, node_end);
+                self.unmap_range_locked(&mut state, current_va, node_end, false);
                 self.map_into_placeholder_locked(
-                    &mut segs,
+                    &mut state.segments,
                     current_va,
                     node_end,
                     node.address,
                     prot,
                 )?;
+                state.set_protection(current_va, node_end, prot);
                 for i in 0..node.pages_count {
                     to_insert.push((current_va + i * PAGE_SIZE, node.address + i * PAGE_SIZE));
                 }
@@ -699,8 +820,8 @@ impl HostReservation {
             }
         }
         let end = va + pages_count * PAGE_SIZE;
-        let mut segs = self.win_segments.lock().expect("win_segments poisoned");
-        self.unmap_range_locked(&mut segs, va, end);
+        let mut state = self.win_segments.lock().expect("win_segments poisoned");
+        self.unmap_range_locked(&mut state, va, end, true);
         freed
     }
 
@@ -708,7 +829,7 @@ impl HostReservation {
     fn reprotect(&self, va: u64, pages_count: u64, permission: KMemoryPermission) {
         self.reprotect_span(va, pages_count as usize * PAGE, win_prot_of(permission));
         let byte_len = pages_count.saturating_mul(PAGE_SIZE);
-        if byte_len > 0 {
+        if byte_len > 0 && permission.contains(KMemoryPermission::WRITE) {
             self.notify_mapping(va, byte_len, true);
         }
     }
@@ -731,12 +852,14 @@ impl HostReservation {
             return;
         }
 
-        let mut segs = self.win_segments.lock().expect("win_segments poisoned");
-        let first_key = segs
+        let mut state = self.win_segments.lock().expect("win_segments poisoned");
+        let first_key = state
+            .segments
             .range(..=req_start)
             .next_back()
             .map_or(req_start, |(&k, _)| k);
-        for (&s, seg) in segs.range_mut(first_key..req_end) {
+        let mut applied: Vec<(u64, u64)> = Vec::new();
+        for (&s, seg) in state.segments.range(first_key..req_end) {
             if seg.backing_pa.is_none() || seg.end <= req_start {
                 continue;
             }
@@ -753,10 +876,11 @@ impl HostReservation {
                         &raw mut old,
                     );
                 }
-                if sub_s == s && sub_e == seg.end {
-                    seg.prot = prot;
-                }
+                applied.push((sub_s, sub_e));
             }
+        }
+        for (sub_s, sub_e) in applied {
+            state.set_protection(sub_s, sub_e, prot);
         }
     }
 }
@@ -1083,7 +1207,11 @@ impl Drop for HostReservation {
             };
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-            let segs = self.win_segments.get_mut().expect("win_segments poisoned");
+            let segs = &self
+                .win_segments
+                .get_mut()
+                .expect("win_segments poisoned")
+                .segments;
             let had_multiple = segs.len() > 1;
             for (&s, seg) in segs.iter() {
                 if seg.backing_pa.is_some() {

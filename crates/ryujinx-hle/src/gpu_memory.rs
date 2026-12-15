@@ -752,4 +752,53 @@ mod tests {
             "guest store after KPageTable reprotect must still fault and dirty handle"
         );
     }
+
+    #[test]
+    fn partial_unmap_preserves_tracking_protection_on_surviving_pages() {
+        use ryujinx_memory::tracking::RegionFlags;
+
+        // Allocate a contiguous 32-page (128 KiB) view in the stack region (one
+        // OS `MapViewOfFile3` view on Windows), arm write tracking on an early
+        // page, then partially unmap the upper 16 pages (64 KiB). On Windows,
+        // partial unmap must unmap and remap the surviving lower 64 KiB view;
+        // its per-page `PAGE_READONLY` tracking protection must be preserved so
+        // subsequent guest writes still fault and dirty the tracking handle.
+        const TOTAL_PAGES: u64 = 32;
+        const HALF_PAGES: u64 = 16;
+        let mut space = HostMappedAddressSpace::new(TOTAL_PAGES as usize);
+        let src_va = space.guest_base();
+        let alias_va = space.page_table().layout().stack_region_start;
+        space
+            .map_heap(src_va, TOTAL_PAGES, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+        space
+            .page_table_mut()
+            .map_memory(alias_va, src_va, TOTAL_PAGES * PAGE_SIZE)
+            .expect("map contiguous 128 KiB alias");
+
+        let mem = GuestCpuMemory::new(space.memory_view());
+        let tracked_va = alias_va + 2 * PAGE_SIZE;
+        let handle = mem.begin_tracking(tracked_va, PAGE_SIZE, 0, RegionFlags::NONE);
+        handle.reprotect(false);
+        assert!(!handle.dirty());
+
+        // Partially unmap the upper half so the single WinSegment splits and
+        // remaps the surviving prefix `[alias_va .. alias_va + 64 KiB)`.
+        space
+            .page_table_mut()
+            .unmap_memory(
+                alias_va + HALF_PAGES * PAGE_SIZE,
+                src_va + HALF_PAGES * PAGE_SIZE,
+                HALF_PAGES * PAGE_SIZE,
+            )
+            .expect("partially unmap upper half");
+
+        // An unsignalled guest write to the surviving tracked page must STILL
+        // fault on `PAGE_READONLY` and mark `handle` dirty.
+        mem.write_untracked(tracked_va + 16, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert!(
+            handle.dirty(),
+            "surviving tracked page must keep PAGE_READONLY across partial unmap"
+        );
+    }
 }

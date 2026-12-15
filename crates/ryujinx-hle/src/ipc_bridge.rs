@@ -268,6 +268,16 @@ pub fn dispatch_send_sync_request<M: MemoryManager>(
     )
 }
 
+/// Outcome of a dispatched guest `svcSendSyncRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendSyncRequestOutcome {
+    /// Horizon SVC result code (`0` on success, `0xF601` if unrouted).
+    pub result: u32,
+    /// Optional non-zero sleep duration (nanoseconds) requested by a blocking
+    /// service command (`ProcessReply::defer_sleep_ns`).
+    pub defer_sleep_ns: u64,
+}
+
 /// Variant of [`dispatch_send_sync_request`] that also updates
 /// `dynamic_code_ranges` and invokes `invalidate_jit` when `ldr:ro` maps or
 /// unmaps an NRO module so the JIT instruction reader and caches stay coherent.
@@ -282,6 +292,33 @@ pub fn dispatch_send_sync_request_with_code_ranges<'a, M: MemoryManager>(
     dynamic_code_ranges: Option<&DynamicCodeRanges>,
     invalidate_jit: Option<&'a JitRangeInvalidator<'a>>,
 ) -> u32 {
+    dispatch_send_sync_request_ex(
+        server,
+        kernel,
+        pid,
+        memory,
+        ipc_buffer_addr,
+        handle,
+        dynamic_code_ranges,
+        invalidate_jit,
+    )
+    .result
+}
+
+/// Extended variant of [`dispatch_send_sync_request_with_code_ranges`] that
+/// returns both the SVC result code and any deferred sleep duration requested
+/// by a blocking IPC service command (such as `bsd:u` `Poll`).
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
+    server: &mut ServerManager,
+    kernel: &mut KernelContext,
+    pid: u64,
+    memory: &mut M,
+    ipc_buffer_addr: u64,
+    handle: u32,
+    dynamic_code_ranges: Option<&DynamicCodeRanges>,
+    invalidate_jit: Option<&'a JitRangeInvalidator<'a>>,
+) -> SendSyncRequestOutcome {
     let mut request = vec![0u8; IPC_BUFFER_SIZE];
     memory.read_bytes(ipc_buffer_addr, &mut request);
 
@@ -332,7 +369,10 @@ pub fn dispatch_send_sync_request_with_code_ranges<'a, M: MemoryManager>(
                 "[ipc] h={handle:#x} kind={kind} obj={obj:?} cmd={cmd:#x} -> UNROUTED (0xF601)"
             );
         }
-        return 0xF601;
+        return SendSyncRequestOutcome {
+            result: 0xF601,
+            defer_sleep_ns: 0,
+        };
     };
     if ipc_trace_enabled() {
         if let Ok(m) = HipcMessage::parse(&out.reply) {
@@ -391,7 +431,10 @@ pub fn dispatch_send_sync_request_with_code_ranges<'a, M: MemoryManager>(
     for (address, bytes) in &out.guest_writes {
         memory.write_bytes(*address, bytes);
     }
-    0
+    SendSyncRequestOutcome {
+        result: 0,
+        defer_sleep_ns: out.defer_sleep_ns,
+    }
 }
 
 /// Rewrite any service-event copy handle in a HIPC `reply` to a kernel handle.

@@ -1282,11 +1282,13 @@ impl<R: Renderer> Texture<R> {
     /// GPU modifications (mirrors C# `Texture.FlushModified` before eviction or
     /// incompatible overlap).
     pub fn flush_if_modified(&self) {
-        let is_modified = self
-            .with_group(|g| g.modified_sequence() > 0)
-            .unwrap_or(false);
-        if is_modified && !self.check_modified(false) {
+        let is_modified = self.with_group(TextureGroup::any_modified).unwrap_or(false);
+        if is_modified {
             self.flush();
+            self.with_group(|g| {
+                g.clear_modified_all();
+                g.reprotect_all();
+            });
         }
     }
 

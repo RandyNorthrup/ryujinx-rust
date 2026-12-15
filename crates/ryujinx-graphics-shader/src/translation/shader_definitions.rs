@@ -379,20 +379,37 @@ impl ShaderDefinitions {
         }
     }
 
-    /// User-defined attribute aggregate type.
+    /// User-defined attribute aggregate type (mirrors C#
+    /// `ShaderDefinitions.GetUserDefinedType`).
+    ///
+    /// For vertex shader inputs, respects per-location `attribute_types` (including
+    /// `Sint`, `Uint`, and emulated `Sscaled`/`Uscaled` -> `S32`/`U32` when
+    /// `!supports_scaled_vertex_formats`).
     #[must_use]
-    pub fn get_user_defined_type(&self, _location: usize, is_output: bool) -> AggregateType {
+    pub fn get_user_defined_type(&self, location: usize, is_output: bool) -> AggregateType {
         if (!is_output && self.ia_indexing) || (is_output && self.oa_indexing) {
             return AggregateType::ARRAY | AggregateType::VECTOR4 | AggregateType::FP32;
         }
-        AggregateType::VECTOR4 | AggregateType::FP32
+        let elem = if self.stage == ShaderStage::Vertex && !is_output {
+            self.get_attribute_type(location)
+                .as_aggregate(self.supports_scaled_vertex_formats)
+        } else {
+            AggregateType::FP32
+        };
+        AggregateType::VECTOR4 | elem
     }
 
-    /// Fragment output color aggregate type.
+    /// Fragment output color aggregate type (mirrors C#
+    /// `ShaderDefinitions.GetFragmentOutputColorType`).
     #[must_use]
-    pub fn get_fragment_output_color_type(&self, _location: usize) -> AggregateType {
-        let _ = self;
-        AggregateType::VECTOR4 | AggregateType::FP32
+    pub fn get_fragment_output_color_type(&self, location: usize) -> AggregateType {
+        let attr = self
+            .graphics_state
+            .fragment_output_types
+            .get(location)
+            .copied()
+            .unwrap_or(AttributeType::FLOAT);
+        AggregateType::VECTOR4 | attr.aggregate()
     }
 
     /// Geometry output index buffer stride per instance.
@@ -467,5 +484,86 @@ mod tests {
         assert!(defs.transform_feedback_at(0).is_none());
         // A negative location is rejected without panicking.
         assert!(defs.transform_feedback_at(-1).is_none());
+    }
+
+    #[test]
+    fn user_defined_and_fragment_output_types_honor_graphics_state() {
+        use crate::enums::AttributeType;
+        use crate::translation::aggregate_type::AggregateType;
+
+        let mut gs = GpuGraphicsState::default();
+        gs.attribute_types[0] = AttributeType::SSCALED;
+        gs.attribute_types[1] = AttributeType::USCALED;
+        gs.attribute_types[2] = AttributeType::SINT;
+        gs.attribute_types[3] = AttributeType::UINT;
+        gs.attribute_types[4] = AttributeType::FLOAT;
+        gs.fragment_output_types[0] = AttributeType::SINT;
+        gs.fragment_output_types[1] = AttributeType::UINT;
+        gs.fragment_output_types[2] = AttributeType::FLOAT;
+
+        let mut vs = ShaderDefinitions::graphics(
+            ShaderStage::Vertex,
+            gs.clone(),
+            false,
+            0,
+            OutputTopology::TriangleStrip,
+            0,
+        );
+        vs.supports_scaled_vertex_formats = false;
+        assert_eq!(
+            vs.get_user_defined_type(0, false),
+            AggregateType::VECTOR4 | AggregateType::S32
+        );
+        assert_eq!(
+            vs.get_user_defined_type(1, false),
+            AggregateType::VECTOR4 | AggregateType::U32
+        );
+        assert_eq!(
+            vs.get_user_defined_type(2, false),
+            AggregateType::VECTOR4 | AggregateType::S32
+        );
+        assert_eq!(
+            vs.get_user_defined_type(3, false),
+            AggregateType::VECTOR4 | AggregateType::U32
+        );
+        assert_eq!(
+            vs.get_user_defined_type(4, false),
+            AggregateType::VECTOR4 | AggregateType::FP32
+        );
+        // Vertex outputs and non-vertex stages stay FP32.
+        assert_eq!(
+            vs.get_user_defined_type(0, true),
+            AggregateType::VECTOR4 | AggregateType::FP32
+        );
+        vs.supports_scaled_vertex_formats = true;
+        assert_eq!(
+            vs.get_user_defined_type(0, false),
+            AggregateType::VECTOR4 | AggregateType::FP32
+        );
+        assert_eq!(
+            vs.get_user_defined_type(1, false),
+            AggregateType::VECTOR4 | AggregateType::FP32
+        );
+
+        let fs = ShaderDefinitions::graphics(
+            ShaderStage::Fragment,
+            gs,
+            false,
+            0,
+            OutputTopology::TriangleStrip,
+            0,
+        );
+        assert_eq!(
+            fs.get_fragment_output_color_type(0),
+            AggregateType::VECTOR4 | AggregateType::S32
+        );
+        assert_eq!(
+            fs.get_fragment_output_color_type(1),
+            AggregateType::VECTOR4 | AggregateType::U32
+        );
+        assert_eq!(
+            fs.get_fragment_output_color_type(2),
+            AggregateType::VECTOR4 | AggregateType::FP32
+        );
     }
 }

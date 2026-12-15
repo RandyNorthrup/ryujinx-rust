@@ -904,37 +904,68 @@ impl BsdClient {
         const POLLOUT: i16 = 0x0004;
         const POLLNVAL: i16 = 0x0020;
 
-        let nfds = usize::try_from(Self::read_i32(ctx.input, 0).unwrap_or(0)).unwrap_or(0);
+        let nfds_raw = Self::read_i32(ctx.input, 0).unwrap_or(0);
+        let timeout_ms = Self::read_i32(ctx.input, 4).unwrap_or(0);
+        if timeout_ms < -1 || nfds_raw < 0 {
+            return Self::bsd_reply(-1, errno::EINVAL);
+        }
+        let nfds = usize::try_from(nfds_raw).unwrap_or(0);
         let mut fds_bytes = Self::read_send_buf(ctx, memory, 0);
-        let count = nfds.min(fds_bytes.len() / 8);
+        if nfds > fds_bytes.len() / 8 {
+            return Self::bsd_reply(-1, errno::EINVAL);
+        }
         let mut ready = 0i32;
         let table = self.table.lock();
-        for i in 0..count {
+        for i in 0..nfds {
             let base = i * 8;
             let fd = i32::from_le_bytes(fds_bytes[base..base + 4].try_into().unwrap_or([0; 4]));
             let events =
                 i16::from_le_bytes(fds_bytes[base + 4..base + 6].try_into().unwrap_or([0; 2]));
-            let revents: i16 = match table.get(fd) {
-                None => POLLNVAL,
-                Some(BsdEntry::EventFd { counter, .. }) => {
-                    let mut r = events & POLLOUT;
-                    if *counter > 0 {
-                        r |= events & POLLIN;
-                    }
-                    r
-                }
-                Some(BsdEntry::TcpStream { stream, .. }) => {
-                    let mut r = events & POLLOUT;
-                    if (events & POLLIN) != 0 {
-                        let _ = stream.set_nonblocking(true);
-                        let mut peek = [0u8; 1];
-                        if stream.peek(&mut peek).is_ok() {
-                            r |= POLLIN;
+            let revents: i16 = if fd < 0 {
+                0
+            } else {
+                match table.get(fd) {
+                    None => POLLNVAL,
+                    Some(BsdEntry::EventFd { counter, .. }) => {
+                        let mut r = events & POLLOUT;
+                        if *counter > 0 {
+                            r |= events & POLLIN;
                         }
+                        r
                     }
-                    r
+                    Some(BsdEntry::TcpStream {
+                        stream,
+                        nonblocking,
+                    }) => {
+                        let mut r = events & POLLOUT;
+                        if (events & POLLIN) != 0 {
+                            let _ = stream.set_nonblocking(true);
+                            let mut peek = [0u8; 1];
+                            if stream.peek(&mut peek).is_ok() {
+                                r |= POLLIN;
+                            }
+                            let _ = stream.set_nonblocking(*nonblocking);
+                        }
+                        r
+                    }
+                    Some(BsdEntry::Udp {
+                        socket,
+                        nonblocking,
+                        ..
+                    }) => {
+                        let mut r = events & POLLOUT;
+                        if (events & POLLIN) != 0 {
+                            let _ = socket.set_nonblocking(true);
+                            let mut peek = [0u8; 1];
+                            if socket.peek(&mut peek).is_ok() {
+                                r |= POLLIN;
+                            }
+                            let _ = socket.set_nonblocking(*nonblocking);
+                        }
+                        r
+                    }
+                    Some(_) => events & (POLLIN | POLLOUT),
                 }
-                Some(_) => events & (POLLIN | POLLOUT),
             };
             fds_bytes[base + 6..base + 8].copy_from_slice(&revents.to_le_bytes());
             if revents != 0 {
@@ -944,6 +975,20 @@ impl BsdClient {
         drop(table);
         let mut reply = Self::bsd_reply(ready, errno::SUCCESS);
         reply.recv_data = fds_bytes;
+        // Mirror Horizon `bsd:u` `Client.Poll`: when no descriptor is ready and
+        // a non-zero timeout (or infinite `-1`) was requested, sleep the guest
+        // thread off-core via `defer_sleep_ns` instead of returning immediately
+        // in a busy loop that starves equal-priority threads on the same core.
+        if ready == 0 && timeout_ms != 0 {
+            let sleep_ms = if timeout_ms < 0 {
+                50u64
+            } else if nfds == 0 {
+                u64::try_from(timeout_ms).unwrap_or(50).min(1000)
+            } else {
+                u64::try_from(timeout_ms).unwrap_or(50).min(50)
+            };
+            reply.defer_sleep_ns = sleep_ms.saturating_mul(1_000_000);
+        }
         reply
     }
 
@@ -1187,5 +1232,46 @@ mod tests {
         let (n, err) = ret_errno(&rf_reply);
         assert_eq!((n, err), (8, 0));
         assert_eq!(rf_reply.recv_data, b"udp-ping");
+    }
+
+    #[test]
+    fn bsd_poll_honors_timeout_with_deferred_sleep() {
+        let table = Arc::new(Mutex::new(BsdSocketTable::new()));
+        let mut bsd = BsdClient::new(table, false);
+
+        // nfds=0, timeout=16ms -> returns (0, SUCCESS) with 16ms deferred sleep.
+        let mut poll_in = Vec::new();
+        poll_in.extend_from_slice(&0i32.to_le_bytes());
+        poll_in.extend_from_slice(&16i32.to_le_bytes());
+        let reply = call(&mut bsd, command::POLL, &poll_in, vec![]);
+        assert_eq!(ret_errno(&reply), (0, errno::SUCCESS));
+        assert_eq!(reply.defer_sleep_ns, 16_000_000);
+
+        // nfds=0, timeout=0ms -> returns immediately without sleeping.
+        let mut poll_zero = Vec::new();
+        poll_zero.extend_from_slice(&0i32.to_le_bytes());
+        poll_zero.extend_from_slice(&0i32.to_le_bytes());
+        let reply_zero = call(&mut bsd, command::POLL, &poll_zero, vec![]);
+        assert_eq!(ret_errno(&reply_zero), (0, errno::SUCCESS));
+        assert_eq!(reply_zero.defer_sleep_ns, 0);
+
+        // Unsignaled eventfd with infinite timeout (-1) -> capped 50ms sleep.
+        let mut efd_in = Vec::new();
+        efd_in.extend_from_slice(&0i32.to_le_bytes());
+        efd_in.extend_from_slice(&0i32.to_le_bytes());
+        efd_in.extend_from_slice(&0u64.to_le_bytes());
+        let (efd, err) = ret_errno(&call(&mut bsd, command::EVENT_FD, &efd_in, vec![]));
+        assert_eq!(err, errno::SUCCESS);
+
+        let mut poll_efd = Vec::new();
+        poll_efd.extend_from_slice(&1i32.to_le_bytes());
+        poll_efd.extend_from_slice(&(-1i32).to_le_bytes());
+        let mut pfd = Vec::new();
+        pfd.extend_from_slice(&efd.to_le_bytes());
+        pfd.extend_from_slice(&1i16.to_le_bytes()); // POLLIN
+        pfd.extend_from_slice(&0i16.to_le_bytes());
+        let reply_efd = call(&mut bsd, command::POLL, &poll_efd, vec![pfd]);
+        assert_eq!(ret_errno(&reply_efd), (0, errno::SUCCESS));
+        assert_eq!(reply_efd.defer_sleep_ns, 50_000_000);
     }
 }

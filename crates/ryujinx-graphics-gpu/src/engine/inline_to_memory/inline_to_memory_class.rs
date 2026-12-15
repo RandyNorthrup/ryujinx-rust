@@ -354,6 +354,21 @@ impl<R: Renderer> InlineToMemoryClass<R> {
             );
             let dst_start_va = self.dst_gpu_va.wrapping_add(dst_base_offset as u64);
 
+            // Flush any overlapping GPU-modified buffers/textures to guest memory
+            // before applying a partial byte-level patch over them.
+            if let Some((ref buffer_cache, ref texture_cache)) = caches {
+                if dst_total_size > 0 {
+                    let range = mm.get_physical_regions(dst_start_va, dst_total_size as u64);
+                    for i in 0..range.count() {
+                        let sub = range.get_sub_range(i);
+                        if sub.address() != PTE_UNMAPPED {
+                            buffer_cache.flush_range(sub.address(), sub.size());
+                            texture_cache.flush_overlapping_range(sub.address(), sub.size());
+                        }
+                    }
+                }
+            }
+
             let mut src_offset: usize = 0;
 
             for y in self.dst_y..self.dst_y + self.line_count {

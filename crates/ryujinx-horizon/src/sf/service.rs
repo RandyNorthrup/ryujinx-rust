@@ -100,6 +100,11 @@ pub struct ServiceReply {
     /// CPU<->service bridge -- which holds the writable process memory -- after
     /// dispatch. Empty for the common case.
     pub guest_writes: Vec<(u64, Vec<u8>)>,
+    /// Optional non-zero sleep duration (in nanoseconds) to apply to the calling
+    /// guest thread in the kernel scheduler after writing the reply, releasing its
+    /// virtual core without holding global IPC/kernel locks (used by blocking
+    /// services such as `bsd:u` `Poll` / `Select`).
+    pub defer_sleep_ns: u64,
 }
 
 impl ServiceReply {

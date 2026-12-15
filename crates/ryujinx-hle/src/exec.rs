@@ -56,7 +56,7 @@ use ryujinx_kernel::threading::{KThread, KTimeManager, ThreadId};
 
 use crate::ipc_bridge::{
     DynamicCodeRanges, SVC_CONNECT_TO_NAMED_PORT, SVC_SEND_SYNC_REQUEST, cmif_in_command,
-    dispatch_connect_to_named_port, dispatch_send_sync_request_with_code_ranges,
+    dispatch_connect_to_named_port, dispatch_send_sync_request_ex,
 };
 use crate::loader::{ProgramImage, SegmentKind};
 
@@ -518,6 +518,9 @@ struct SvcEnv<'a> {
     dynamic_code_ranges: &'a DynamicCodeRanges,
     /// JIT cache range invalidation hook (invoked on `ldr:ro` `LoadNro`/`UnloadNro`).
     invalidate_jit: &'a (dyn Fn(u64, u64) + Send + Sync + 'a),
+    /// Non-zero sleep duration (ns) requested by a blocking IPC command
+    /// (`bsd:u` `Poll`, etc.) so `service_threaded_svc` schedules a timed wake.
+    ipc_defer_sleep_ns: u64,
 }
 
 /// One live (non-static) guest `svcMapSharedMemory` mapping kept updated by the
@@ -607,7 +610,7 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
             let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
             let pid = env.kernel.thread(env.tid).map_or(0, |t| t.owner_process_id);
             maybe_dump_terminate_chain(env.ctx, env.space, env.ipc_buffer);
-            let result = dispatch_send_sync_request_with_code_ranges(
+            let outcome = dispatch_send_sync_request_ex(
                 env.server,
                 env.kernel,
                 pid,
@@ -617,11 +620,17 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
                 Some(env.dynamic_code_ranges),
                 Some(env.invalidate_jit),
             );
-            if result == 0xF601 && std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
+            if outcome.result == 0xF601 && std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
                 dump_unrouted_request(env.ctx, env.space, handle);
             }
-            env.ctx.set_x(0, u64::from(result));
+            env.ctx.set_x(0, u64::from(outcome.result));
             zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
+            if outcome.defer_sleep_ns > 0 {
+                env.kernel.sleep_thread_timed(env.tid);
+                env.ipc_defer_sleep_ns = outcome.defer_sleep_ns;
+            } else {
+                env.kernel.yield_same_priority_on_core(env.tid);
+            }
         }
         SVC_EXIT_PROCESS => {
             env.exit.exited = true;
@@ -3476,7 +3485,7 @@ fn service_threaded_svc(
             | ryujinx_kernel::kernel::svc::GET_THREAD_CORE_MASK
             | ryujinx_kernel::kernel::svc::OUTPUT_DEBUG_STRING
     );
-    let raw_wait_timeout = read_blocking_svc_timeout(svc, ctx, shared.is_64bit);
+    let mut raw_wait_timeout = read_blocking_svc_timeout(svc, ctx, shared.is_64bit);
     let my_activity = shared
         .thread_activity
         .lock()
@@ -3544,8 +3553,12 @@ fn service_threaded_svc(
                 shmem: &shared.shmem,
                 dynamic_code_ranges: &shared.dynamic_code_ranges,
                 invalidate_jit: &invalidate,
+                ipc_defer_sleep_ns: 0,
             };
             handle_svc(svc, &mut env);
+            if env.ipc_defer_sleep_ns > 0 {
+                raw_wait_timeout = i64::try_from(env.ipc_defer_sleep_ns).unwrap_or(i64::MAX);
+            }
         }
         watch_singleton_handle(&space, svc, tid);
         is_terminal = exit.is_terminal();

@@ -279,6 +279,9 @@ pub struct ProcessReply {
     /// `SubmitGpfifo` releasing a semaphore); applied by the CPU<->service bridge
     /// after the reply. Empty for the common case.
     pub guest_writes: Vec<(u64, Vec<u8>)>,
+    /// Optional guest-thread sleep duration (nanoseconds) requested by a blocking
+    /// service command (`ServiceReply::defer_sleep_ns`). Zero for non-blocking IPC.
+    pub defer_sleep_ns: u64,
 }
 
 impl ProcessReply {
@@ -290,6 +293,7 @@ impl ProcessReply {
             recv_data: Vec::new(),
             inline_recv_data: Vec::new(),
             guest_writes: Vec::new(),
+            defer_sleep_ns: 0,
         }
     }
 }
@@ -698,6 +702,7 @@ impl ServerManager {
         let recv_data = std::mem::take(&mut reply.recv_data);
         let inline_recv_data = std::mem::take(&mut reply.inline_recv_data);
         let guest_writes = std::mem::take(&mut reply.guest_writes);
+        let defer_sleep_ns = reply.defer_sleep_ns;
         let mut encoded = encode_reply(kind, &reply);
         attach_reply_statics(&mut encoded, &reply_statics);
         Ok(ProcessReply {
@@ -705,6 +710,7 @@ impl ServerManager {
             recv_data,
             inline_recv_data,
             guest_writes,
+            defer_sleep_ns,
         })
     }
 
@@ -1153,6 +1159,7 @@ impl ServerManager {
             recv_data: reply.recv_data,
             inline_recv_data: reply.inline_recv_data,
             guest_writes: reply.guest_writes,
+            defer_sleep_ns: reply.defer_sleep_ns,
         })
     }
 }

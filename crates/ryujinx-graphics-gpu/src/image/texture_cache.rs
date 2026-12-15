@@ -583,7 +583,14 @@ impl<R: Renderer> TextureCache<R> {
         }
         let range = MultiRange::single(address, size);
         for tex in self.find_overlaps(&range) {
-            tex.with_group(TextureGroup::signal_all_dirty);
+            tex.with_group(|g| {
+                // Clear GPU-modified flags so `TextureGroup::synchronize_memory_range`
+                // does not discard the fresh guest-memory writes (e.g. a partial DMA/I2M
+                // sub-rect update following an earlier full DMA upload that marked the
+                // texture GPU-modified).
+                g.clear_modified_all();
+                g.signal_all_dirty();
+            });
         }
     }
 
@@ -1460,5 +1467,57 @@ mod tests {
             tex.info().target
         });
         assert_eq!(saw_target, Target::Texture2D);
+    }
+
+    #[test]
+    fn invalidate_overlapping_range_clears_gpu_modified_for_subsequent_sync() {
+        use crate::image::TextureSearchFlags;
+        use ryujinx_graphics_gal::Texture as _;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let mut cache = TextureCache::new(ctx, Arc::clone(&pm));
+
+        let mut tex_info = info(4, 4, 1, Target::Texture2D, rgba8());
+        tex_info.is_linear = true;
+        tex_info.stride = 16;
+        let range = MultiRange::single(0x1000, 64);
+
+        // Initial guest pixels: red.
+        let red: Vec<u8> = [255u8, 0, 0, 255].repeat(16);
+        pm.write(0x1000, &red);
+        let tex = cache
+            .find_or_create_texture(0x1000, tex_info, TextureSearchFlags::NONE, Some(range), 0)
+            .expect("linear texture created");
+        tex.synchronize_memory();
+
+        // Simulate a complete DMA fast-path upload directly to the host texture
+        // (green), marking the texture GPU-modified.
+        let green: Vec<u8> = [0u8, 255, 0, 255].repeat(16);
+        tex.with_host_texture(|h| h.expect("host").set_data(green));
+        tex.signal_modified();
+
+        // Flush GPU-modified contents back to guest memory (simulating pre-DMA
+        // flush), patch guest memory with blue, and invalidate the cache range.
+        cache.flush_overlapping_range(0x1000, 64);
+        assert_eq!(
+            &pm.get_span(0x1000, 4, false),
+            &[0, 255, 0, 255],
+            "flush_overlapping_range must write GPU-modified pixels back to guest memory"
+        );
+        let blue: Vec<u8> = [0u8, 0, 255, 255].repeat(16);
+        pm.write(0x1000, &blue);
+        cache.invalidate_overlapping_range(0x1000, 64);
+
+        // Next synchronize_memory must upload the fresh guest pixels (blue)
+        // rather than discarding the dirty flag due to stale `modified` state.
+        tex.synchronize_memory();
+        let host_px = tex.with_host_texture(|h| h.expect("host").get_data());
+        assert_eq!(
+            &host_px[0..4],
+            &[0, 0, 255, 255],
+            "invalidate_overlapping_range must allow synchronize_memory to re-upload guest writes"
+        );
     }
 }

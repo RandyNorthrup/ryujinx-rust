@@ -1345,6 +1345,22 @@ impl KernelContext {
         }
     }
 
+    /// Put `current_tid` into timed sleep (identical to `svcSleepThread(timeout > 0)`),
+    /// used when a synchronous HLE IPC service requests an off-core blocking delay
+    /// (such as `bsd:u` `Poll`). The caller schedules the corresponding timer wakeup.
+    pub fn sleep_thread_timed(&mut self, current_tid: ThreadId) {
+        self.sleeping_threads.insert(current_tid);
+        self.block_thread_timed(current_tid, true);
+    }
+
+    /// Rotate `current_tid` to the tail of its active core's priority queue
+    /// (identical to `svcSleepThread(0)`), modeling Horizon's IPC block-and-reenqueue
+    /// so a thread looping on non-blocking `svcSendSyncRequest` cannot starve
+    /// equal-priority peers on the same core.
+    pub fn yield_same_priority_on_core(&mut self, current_tid: ThreadId) {
+        self.yield_thread_with_mode(current_tid, 0);
+    }
+
     /// Execute Horizon `svcSleepThread(timeout <= 0)` cooperative yields:
     /// `0` = `Yield`, `-1` = `YieldWithLoadBalancing`, `-2` = `YieldToAnyThread`
     /// (mirrors C# `KScheduler.Yield*`).

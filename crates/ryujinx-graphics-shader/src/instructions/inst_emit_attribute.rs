@@ -127,7 +127,8 @@ pub fn ald(context: &mut EmitterContext) {
                 && (0x80..0x280).contains(&attr_offset)
             {
                 let location = ((attr_offset - 0x80) >> 4) as usize;
-                let attr_type = context.definitions.get_attribute_type(location);
+                let attr_type =
+                    context.definitions.get_attribute_type(location) & !AttributeType::ANY_PACKED;
 
                 if attr_type == AttributeType::SSCALED {
                     value = context.i_convert_s32_to_fp32(value);

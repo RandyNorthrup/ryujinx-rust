@@ -422,11 +422,19 @@ impl BufferQueue {
     pub fn dequeue(&mut self) -> Result<usize, BufferQueueError> {
         // Once the producer has preallocated buffers, the dequeuable set is
         // limited to those slots; otherwise any free slot is dequeuable.
+        // Pick the free slot with the smallest `frame_number` (oldest / LRU,
+        // breaking ties by lowest slot index), matching C#
+        // `BufferQueueProducer.WaitForFreeSlotThenRelock` so multi-buffered
+        // NVN swapchains rotate across slots instead of re-acquiring a slot
+        // whose post-present fence has not yet been flushed.
         let gated = self.slots.iter().any(|s| s.preallocated);
         let index = self
             .slots
             .iter()
-            .position(|s| s.state == BufferState::Free && (!gated || s.preallocated))
+            .enumerate()
+            .filter(|(_, s)| s.state == BufferState::Free && (!gated || s.preallocated))
+            .min_by_key(|(i, s)| (s.frame_number, *i))
+            .map(|(i, _)| i)
             .ok_or(BufferQueueError::NoFreeSlot)?;
         self.slots[index].state = BufferState::Dequeued;
         Ok(index)
@@ -708,5 +716,27 @@ mod tests {
         assert_eq!(q.state(slot), Some(BufferState::Free));
         // Cannot queue a slot that is not dequeued.
         assert_eq!(q.queue(slot), Err(BufferQueueError::WrongState));
+    }
+
+    #[test]
+    fn dequeue_rotates_free_slots_by_oldest_frame_number() {
+        let mut q = BufferQueue::new(3);
+        for slot in 0..3 {
+            q.set_preallocated(slot, &[]).unwrap();
+        }
+        // Even when the compositor immediately acquires & releases each queued
+        // frame, DequeueBuffer must cycle through the oldest-used slot
+        // (0 -> 1 -> 2 -> 0 -> 1 -> 2), matching Android SurfaceFlinger /
+        // Horizon BufferQueueProducer.WaitForFreeSlotThenRelock.
+        let mut acquired_order = Vec::new();
+        for _ in 0..6 {
+            let slot = q.dequeue().unwrap();
+            acquired_order.push(slot);
+            q.queue(slot).unwrap();
+            let (acq, _) = q.acquire().unwrap();
+            assert_eq!(acq, slot);
+            q.release(slot).unwrap();
+        }
+        assert_eq!(acquired_order, vec![0, 1, 2, 0, 1, 2]);
     }
 }
