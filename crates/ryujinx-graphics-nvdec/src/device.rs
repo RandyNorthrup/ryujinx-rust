@@ -392,10 +392,7 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             .decode_with_state(&pic, entropy.as_ref(), luma_addrs, &mut frame, &bitstream);
         if !produced || frame.field() != FrameField::Progressive {
             tracing::debug!(
-                width,
-                height,
-                flags = pic.flags,
-                bitstream_size,
+                ?pic,
                 prob_addr = self.registers.vp9_prob_tab_address(),
                 ?luma_addrs,
                 "NVDEC VP9 decode produced no frame"

@@ -37,6 +37,10 @@ use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 use ryujinx_libhac::keys::KeySet;
 
 use crate::config::EmulatorConfig;
+use crate::test_harness::{
+    AudioMetrics, AudioMetricsSnapshot, HarnessOutcome, MetricsAudioDriver, TestHarnessConfig,
+    TestRunReport, spawn_monitor, write_report_json,
+};
 
 /// Supported Switch ROM/homebrew file extensions.
 pub const ROM_EXTENSIONS: &[&str] = &["nsp", "xci", "nsz", "nro", "nso"];
@@ -132,6 +136,8 @@ pub struct LaunchOptions {
     pub rom_path: PathBuf,
     /// Optional update NSP to layer via BKTR.
     pub update_path: Option<PathBuf>,
+    /// Optional explicit DLC NSPs to mount in addition to configured per-title DLCs.
+    pub dlc_paths: Vec<PathBuf>,
     /// Graphics backend identifier (`"vulkan"`, `"opengl"`, `"null"`).
     pub backend: String,
     /// Audio backend identifier (`"cpal"`, `"dummy"`).
@@ -146,6 +152,8 @@ pub struct LaunchOptions {
     pub firmware_dir: Option<PathBuf>,
     /// Optional keys directory override.
     pub keys_dir: Option<PathBuf>,
+    /// Automated testing harness configuration (scripted inputs, multi-screenshots, reports).
+    pub harness: TestHarnessConfig,
 }
 
 /// Outcome of a finished emulation run.
@@ -159,6 +167,12 @@ pub struct RunReport {
     pub exit_reason: ExitReason,
     /// Total frames presented to the GPU window.
     pub presented_frames: u64,
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: u64,
+    /// Audio metrics captured during the run.
+    pub audio: AudioMetricsSnapshot,
+    /// Automated harness outcome (screenshots + scripted input ticks).
+    pub harness: HarnessOutcome,
 }
 
 /// A live booted emulation session ready to run on a background thread while
@@ -182,12 +196,17 @@ pub struct PreparedSession {
     pub applet: SharedApplet,
     /// Live host audio driver for runtime volume/mute control.
     pub audio_driver: Arc<dyn HardwareDeviceDriver>,
+    /// Shared audio submission telemetry counters.
+    pub audio_metrics: Arc<AudioMetrics>,
     /// Live GPU executor handle (for frame stats + shutdown).
     pub gpu: Arc<dyn GpuExecutorHandle>,
     /// Shared Vulkan presentation window handle (if running on Vulkan).
     pub vulkan_window: Option<Arc<VulkanWindow>>,
     /// Cooperative stop flag shared with the CPU executor (`SysmoduleExecutor::stop_handle`).
     pub stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Signal asking the test harness monitor to capture a final screenshot before shutdown.
+    pub final_shot_req: Arc<std::sync::atomic::AtomicBool>,
+    harness: TestHarnessConfig,
     exec: SysmoduleExecutor,
     host: ServiceHost,
     _vsync: VsyncCompositor,
@@ -297,12 +316,13 @@ impl PreparedSession {
             apply_vulkan_window_settings(vw, config);
         }
 
-        let audio_driver: Arc<dyn HardwareDeviceDriver> =
+        let raw_audio_driver: Arc<dyn HardwareDeviceDriver> =
             if opts.audio_backend.eq_ignore_ascii_case("dummy") {
                 Arc::new(ryujinx_audio::backends::DummyHardwareDeviceDriver::new())
             } else {
                 default_audio_driver()
             };
+        let (audio_driver, audio_metrics) = MetricsAudioDriver::wrap(raw_audio_driver);
         let audio_volume = config.audio_volume.clamp(0.0, 1.0);
         audio_driver.set_volume(audio_volume);
 
@@ -336,34 +356,39 @@ impl PreparedSession {
         let mut dlc_ids: Vec<u64> = Vec::new();
         let mut dlc_storages: std::collections::HashMap<u64, Arc<dyn DataStorage>> =
             std::collections::HashMap::new();
-        if let Some(dlc_paths) = config.title_dlc.get(&tid_hex) {
-            for dlc_path in dlc_paths {
-                if !dlc_path.is_file() {
-                    continue;
-                }
-                match map_rom_file(dlc_path).and_then(|mapped| {
-                    let res = load_dlc_from_nsp((*mapped).as_ref(), &mut keys)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    Ok((mapped, res))
-                }) {
-                    Ok((mapped, (dlc_tid, romfs_loc))) => {
-                        dlc_ids.push(dlc_tid);
-                        if let Some(loc) = romfs_loc {
-                            dlc_storages.insert(
-                                dlc_tid,
-                                Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&mapped))),
-                            );
-                        }
-                        rom_backing.push(mapped);
-                        tracing::info!(
-                            dlc_title_id = format_args!("{dlc_tid:016x}"),
-                            path = %dlc_path.display(),
-                            "mounted DLC package"
+        let mut all_dlc_paths: Vec<PathBuf> =
+            config.title_dlc.get(&tid_hex).cloned().unwrap_or_default();
+        for p in &opts.dlc_paths {
+            if !all_dlc_paths.contains(p) {
+                all_dlc_paths.push(p.clone());
+            }
+        }
+        for dlc_path in &all_dlc_paths {
+            if !dlc_path.is_file() {
+                continue;
+            }
+            match map_rom_file(dlc_path).and_then(|mapped| {
+                let res = load_dlc_from_nsp((*mapped).as_ref(), &mut keys)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok((mapped, res))
+            }) {
+                Ok((mapped, (dlc_tid, romfs_loc))) => {
+                    dlc_ids.push(dlc_tid);
+                    if let Some(loc) = romfs_loc {
+                        dlc_storages.insert(
+                            dlc_tid,
+                            Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&mapped))),
                         );
                     }
-                    Err(err) => {
-                        tracing::warn!(path = %dlc_path.display(), error = %err, "failed to mount DLC NSP");
-                    }
+                    rom_backing.push(mapped);
+                    tracing::info!(
+                        dlc_title_id = format_args!("{dlc_tid:016x}"),
+                        path = %dlc_path.display(),
+                        "mounted DLC package"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(path = %dlc_path.display(), error = %err, "failed to mount DLC NSP");
                 }
             }
         }
@@ -427,6 +452,11 @@ impl PreparedSession {
             "Null".to_owned()
         };
 
+        let mut harness = opts.harness.clone();
+        if harness.single_screenshot.is_none() {
+            harness.single_screenshot = parse_screenshot_env();
+        }
+
         Ok(Self {
             title_id,
             title_name,
@@ -437,9 +467,12 @@ impl PreparedSession {
             displays,
             applet,
             audio_driver,
+            audio_metrics,
             gpu,
             vulkan_window,
             stop,
+            final_shot_req: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            harness,
             exec,
             host,
             _vsync: vsync,
@@ -451,61 +484,37 @@ impl PreparedSession {
     /// execution cap expires).
     #[must_use]
     pub fn run_blocking(self) -> RunReport {
+        let start = std::time::Instant::now();
         let title_id = self.title_id;
         let title_name = self.title_name;
         let gpu = Arc::clone(&self.gpu);
-        let shot_spec = parse_screenshot_env();
-        let shot_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let shot_thread = shot_spec.as_ref().and_then(|(target_frame, path)| {
-            let vw = self.vulkan_window.as_ref().map(Arc::clone)?;
-            let gpu = Arc::clone(&gpu);
-            let done = Arc::clone(&shot_done);
-            let target = *target_frame;
-            let path = path.clone();
-            Some(std::thread::spawn(move || {
-                let mut requested = false;
-                while !done.load(std::sync::atomic::Ordering::Acquire) {
-                    let count = gpu.presented_frames();
-                    if !requested && (target <= 1 || count + 1 >= target) {
-                        vw.request_screenshot();
-                        requested = true;
-                    }
-                    if requested {
-                        if let Some(shot) = vw.take_screenshot() {
-                            if let Err(err) = save_screenshot_png(&shot, &path) {
-                                eprintln!(
-                                    "[screenshot] failed to save {}: {err:#}",
-                                    path.display()
-                                );
-                            } else {
-                                eprintln!(
-                                    "[screenshot] saved {}x{} frame #{} -> {}",
-                                    shot.width,
-                                    shot.height,
-                                    gpu.presented_frames(),
-                                    path.display()
-                                );
-                            }
-                            return;
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }))
-        });
+        let audio_metrics = Arc::clone(&self.audio_metrics);
+        let monitor_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let monitor_handle = spawn_monitor(
+            self.harness,
+            Arc::clone(&gpu),
+            self.vulkan_window.as_ref().map(Arc::clone),
+            Arc::clone(&self.hid_state),
+            Arc::clone(&monitor_done),
+            Arc::clone(&self.final_shot_req),
+        );
 
         let (reason, _space) = self.exec.run_threaded(self.host.into_server());
-        shot_done.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(handle) = shot_thread {
-            let _ = handle.join();
-        }
+        monitor_done.store(true, std::sync::atomic::Ordering::Release);
+        let harness_outcome = monitor_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         let presented = gpu.presented_frames();
+        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         gpu.stop();
         RunReport {
             title_id,
             title_name,
             exit_reason: reason,
             presented_frames: presented,
+            elapsed_ms,
+            audio: audio_metrics.snapshot(),
+            harness: harness_outcome,
         }
     }
 
@@ -533,13 +542,18 @@ pub fn run_headless(
     config: &EmulatorConfig,
     data_dir: &Path,
 ) -> Result<RunReport> {
+    let start = std::time::Instant::now();
     let session = PreparedSession::prepare(opts, config, data_dir)?;
     let title_id = session.title_id;
     let title_name = session.title_name.clone();
     let gpu = Arc::clone(&session.gpu);
+    let audio_metrics = Arc::clone(&session.audio_metrics);
+    let final_shot_req = Arc::clone(&session.final_shot_req);
+    let has_shot_dir = session.harness.screenshot_dir.is_some();
+    let report_json_path = opts.harness.report_json.clone();
     let cap = opts.exec_cap_ms;
 
-    if let Some(ms) = cap {
+    let report = if let Some(ms) = cap {
         let stop = Arc::clone(&session.stop);
         let handle = session.spawn()?;
         let deadline = std::time::Instant::now() + Duration::from_millis(ms);
@@ -547,34 +561,81 @@ pub fn run_headless(
             std::thread::sleep(Duration::from_millis(25));
         }
         if !handle.is_finished() {
+            if has_shot_dir && gpu.presented_frames() > 0 {
+                final_shot_req.store(true, std::sync::atomic::Ordering::Release);
+                let shot_wait = std::time::Instant::now() + Duration::from_millis(750);
+                while !handle.is_finished() && std::time::Instant::now() < shot_wait {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
             stop.store(true, std::sync::atomic::Ordering::Release);
             let grace = std::time::Instant::now() + Duration::from_secs(15);
             while !handle.is_finished() && std::time::Instant::now() < grace {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if handle.is_finished() {
-                if let Ok(mut report) = handle.join() {
-                    if matches!(report.exit_reason, ExitReason::Returned) {
-                        report.exit_reason = ExitReason::BudgetExhausted;
+                if let Ok(mut rep) = handle.join() {
+                    if matches!(rep.exit_reason, ExitReason::Returned) {
+                        rep.exit_reason = ExitReason::BudgetExhausted;
                     }
-                    return Ok(report);
+                    rep
+                } else {
+                    let presented = gpu.presented_frames();
+                    gpu.stop();
+                    RunReport {
+                        title_id,
+                        title_name,
+                        exit_reason: ExitReason::BudgetExhausted,
+                        presented_frames: presented,
+                        elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        audio: audio_metrics.snapshot(),
+                        harness: HarnessOutcome::default(),
+                    }
+                }
+            } else {
+                let presented = gpu.presented_frames();
+                gpu.stop();
+                RunReport {
+                    title_id,
+                    title_name,
+                    exit_reason: ExitReason::BudgetExhausted,
+                    presented_frames: presented,
+                    elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    audio: audio_metrics.snapshot(),
+                    harness: HarnessOutcome::default(),
                 }
             }
-            let presented = gpu.presented_frames();
-            gpu.stop();
-            return Ok(RunReport {
-                title_id,
-                title_name,
-                exit_reason: ExitReason::BudgetExhausted,
-                presented_frames: presented,
-            });
+        } else {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("emulation thread panicked"))?
         }
-        return handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("emulation thread panicked"));
+    } else {
+        session.run_blocking()
+    };
+
+    if let Some(ref json_path) = report_json_path {
+        #[allow(clippy::cast_precision_loss)]
+        let avg_fps = if report.elapsed_ms > 0 {
+            (report.presented_frames as f64) * 1000.0 / (report.elapsed_ms as f64)
+        } else {
+            0.0
+        };
+        let json_report = TestRunReport {
+            title_id: format!("{:016x}", report.title_id),
+            title_name: report.title_name.clone(),
+            exit_reason: format!("{:?}", report.exit_reason),
+            presented_frames: report.presented_frames,
+            elapsed_ms: report.elapsed_ms,
+            avg_fps,
+            audio: report.audio,
+            screenshots: report.harness.screenshots.clone(),
+            input_active_ticks: report.harness.input_active_ticks,
+        };
+        write_report_json(json_path, &json_report)?;
     }
 
-    Ok(session.run_blocking())
+    Ok(report)
 }
 
 fn apply_vulkan_window_settings(vw: &VulkanWindow, config: &EmulatorConfig) {

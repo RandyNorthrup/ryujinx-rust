@@ -12,6 +12,7 @@ use crate::cli::{CliArgs, CliAudioBackend};
 use crate::config::{EmulatorConfig, install_firmware, install_keys};
 use crate::emulator::{LaunchOptions, run_headless, scan_game_library};
 use crate::gui::run_gui;
+use crate::test_harness::{InputScript, TestHarnessConfig};
 use crate::window::run_windowed;
 
 /// Initialize logging, parse CLI flags, load `Config.json`, and dispatch to
@@ -109,9 +110,27 @@ pub fn run() -> Result<()> {
             config.docked_mode
         };
 
+        let input_script_spec = args
+            .input_script
+            .or_else(|| std::env::var("RYUJINX_INPUT_SCRIPT").ok());
+        let input_script = match input_script_spec {
+            Some(ref spec) if !spec.trim().is_empty() => Some(InputScript::parse_spec(spec)?),
+            _ => None,
+        };
+        let harness = TestHarnessConfig {
+            screenshot_dir: args.screenshot_dir,
+            screenshot_frames: args.screenshot_frames,
+            screenshot_interval_frames: args.screenshot_interval_frames,
+            screenshot_interval_ms: args.screenshot_interval_ms,
+            single_screenshot: None,
+            input_script,
+            report_json: args.report_json,
+        };
+
         let opts = LaunchOptions {
             rom_path,
             update_path: args.update,
+            dlc_paths: args.dlcs,
             backend,
             audio_backend,
             docked,
@@ -119,6 +138,7 @@ pub fn run() -> Result<()> {
             exec_cap_ms: args.exec_cap_ms,
             firmware_dir: args.firmware,
             keys_dir: args.keys,
+            harness,
         };
 
         if args.headless {

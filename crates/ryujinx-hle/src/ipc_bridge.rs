@@ -22,6 +22,11 @@ use ryujinx_kernel::memory::KMemoryPermission;
 /// (populated by `ldr:ro` `LoadNro` and consulted by the JIT instruction reader).
 pub type DynamicCodeRanges = Arc<RwLock<Vec<(u64, u64)>>>;
 
+/// Callback invoked whenever dynamic guest code is mapped or unmapped (`ldr:ro`
+/// `LoadNro`/`UnloadNro`) so the JIT evicts any stale compiled blocks covering
+/// `[start_va, end_va)` across L1, L2, fast-table, and Tier-1 caches.
+pub type JitRangeInvalidator<'a> = dyn Fn(u64, u64) + Send + Sync + 'a;
+
 /// `NRO0` magic (`"NRO0"` little-endian).
 const NRO0_MAGIC: u32 = 0x304F_524E;
 /// Guard page size placed on both sides of mapped NRO modules.
@@ -47,14 +52,15 @@ struct BridgeMemory<'a, M: MemoryManager> {
     kernel: RefCell<&'a mut KernelContext>,
     pid: u64,
     dynamic_code_ranges: Option<&'a DynamicCodeRanges>,
+    invalidate_jit: Option<&'a JitRangeInvalidator<'a>>,
 }
 
 impl<M: MemoryManager> RequestMemory for BridgeMemory<'_, M> {
     fn read(&self, address: u64, size: usize) -> Vec<u8> {
         let memory = self.memory.borrow();
-        (0..size)
-            .map(|i| memory.read_u8(address.wrapping_add(i as u64)))
-            .collect()
+        let mut bytes = vec![0u8; size];
+        memory.read_bytes(address, &mut bytes);
+        bytes
     }
 
     fn map_nro(
@@ -151,6 +157,9 @@ impl<M: MemoryManager> RequestMemory for BridgeMemory<'_, M> {
                 guard.push((exec_start, exec_end));
             }
         }
+        if let Some(invalidate) = self.invalidate_jit {
+            invalidate(mapped_addr, mapped_addr.saturating_add(total_size));
+        }
 
         Ok(mapped_addr)
     }
@@ -168,6 +177,9 @@ impl<M: MemoryManager> RequestMemory for BridgeMemory<'_, M> {
             if let Ok(mut guard) = ranges.write() {
                 guard.retain(|&(s, _)| s < mapped_addr || s >= end);
             }
+        }
+        if let Some(invalidate) = self.invalidate_jit {
+            invalidate(mapped_addr, end);
         }
         let mut kernel = self.kernel.borrow_mut();
         let Some(proc) = kernel.process_mut(self.pid) else {
@@ -246,13 +258,15 @@ pub fn dispatch_send_sync_request<M: MemoryManager>(
         ipc_buffer_addr,
         handle,
         None,
+        None,
     )
 }
 
 /// Variant of [`dispatch_send_sync_request`] that also updates
-/// `dynamic_code_ranges` when `ldr:ro` maps or unmaps an NRO module so the
-/// JIT instruction reader can immediately decode code inside the NRO.
-pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
+/// `dynamic_code_ranges` and invokes `invalidate_jit` when `ldr:ro` maps or
+/// unmaps an NRO module so the JIT instruction reader and caches stay coherent.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_send_sync_request_with_code_ranges<'a, M: MemoryManager>(
     server: &mut ServerManager,
     kernel: &mut KernelContext,
     pid: u64,
@@ -260,11 +274,10 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
     ipc_buffer_addr: u64,
     handle: u32,
     dynamic_code_ranges: Option<&DynamicCodeRanges>,
+    invalidate_jit: Option<&'a JitRangeInvalidator<'a>>,
 ) -> u32 {
     let mut request = vec![0u8; IPC_BUFFER_SIZE];
-    for (i, byte) in request.iter_mut().enumerate() {
-        *byte = memory.read_u8(ipc_buffer_addr + i as u64);
-    }
+    memory.read_bytes(ipc_buffer_addr, &mut request);
 
     // Resolve the request's input buffers from guest memory (their bytes live at
     // the descriptor addresses, not in the message buffer) so the service can read
@@ -280,9 +293,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
                     let (address, size) = m.in_buffer(i).unwrap_or((0, 0));
                     let len = usize::try_from(size).unwrap_or(0);
                     let mut bytes = vec![0u8; len];
-                    for (j, byte) in bytes.iter_mut().enumerate() {
-                        *byte = memory.read_u8(address + j as u64);
-                    }
+                    memory.read_bytes(address, &mut bytes);
                     bytes
                 })
                 .collect::<Vec<Vec<u8>>>()
@@ -300,6 +311,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
             kernel: RefCell::new(&mut *kernel),
             pid,
             dynamic_code_ranges,
+            invalidate_jit,
         };
         server.process_with_send_buffers(handle, &request, send_data, Some(&bridge_memory))
     };
@@ -329,9 +341,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
         }
     }
     let reply = bridge_event_handles(server, kernel, pid, &request, &out.reply);
-    for (i, &byte) in reply.iter().enumerate() {
-        memory.write_u8(ipc_buffer_addr + i as u64, byte);
-    }
+    memory.write_bytes(ipc_buffer_addr, &reply);
     ipc_trace(handle, &request, &reply);
     // Copy receive-buffer output into guest memory at the request's output-buffer
     // addresses (each truncated to its declared size): `recv_data` -> the first
@@ -364,9 +374,8 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
                     data.len()
                 );
             }
-            for (i, &byte) in data.iter().take(limit).enumerate() {
-                memory.write_u8(address + i as u64, byte);
-            }
+            let write_len = data.len().min(limit);
+            memory.write_bytes(address, &data[..write_len]);
         }
     }
     // Apply any absolute guest-memory writes the command produced beyond the HIPC
@@ -374,9 +383,7 @@ pub fn dispatch_send_sync_request_with_code_ranges<M: MemoryManager>(
     // executed pushbuffer targets, at a GPU VA the service already translated to a
     // process address).
     for (address, bytes) in &out.guest_writes {
-        for (i, &byte) in bytes.iter().enumerate() {
-            memory.write_u8(address.wrapping_add(i as u64), byte);
-        }
+        memory.write_bytes(*address, bytes);
     }
     0
 }

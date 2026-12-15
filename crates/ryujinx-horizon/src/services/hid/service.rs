@@ -427,6 +427,9 @@ pub struct HidState {
     pub npads: NpadDevices,
     /// Optional host gamepad driver (`GilrsGamepadDriver`, SDL3, or mock).
     pub gamepad_driver: Option<Arc<dyn GamepadDriver>>,
+    /// Optional scripted gamepad state injected by automated test harnesses
+    /// (merged into Player 1 / Handheld alongside keyboard/host gamepad input).
+    pub scripted_gamepad: Option<GamepadStateSnapshot>,
     /// Live host keyboard state (written by windowing frontend / tests).
     pub keyboard: KeyboardStateSnapshot,
     /// Live host mouse state (written by windowing frontend / tests).
@@ -482,6 +485,7 @@ impl HidState {
             shared_memory: HidSharedMemory::new(),
             npads: NpadDevices::new(),
             gamepad_driver: None,
+            scripted_gamepad: None,
             keyboard: KeyboardStateSnapshot::default(),
             mouse: MouseStateSnapshot::default(),
             touches: Vec::new(),
@@ -579,6 +583,24 @@ impl HidState {
                     snap.set_stick(StickInputId::Right, krx, kry);
                 } else {
                     snap.set_stick(StickInputId::Right, grx, gry);
+                }
+            }
+
+            if player == 0 || player == 8 {
+                if let Some(ref scripted) = self.scripted_gamepad {
+                    for &btn in &GamepadButtonInputId::ALL {
+                        if scripted.is_pressed(btn) {
+                            snap.set_pressed(btn, true);
+                        }
+                    }
+                    let (slx, sly) = scripted.stick(StickInputId::Left);
+                    if slx != 0.0 || sly != 0.0 {
+                        snap.set_stick(StickInputId::Left, slx, sly);
+                    }
+                    let (srx, sry) = scripted.stick(StickInputId::Right);
+                    if srx != 0.0 || sry != 0.0 {
+                        snap.set_stick(StickInputId::Right, srx, sry);
+                    }
                 }
             }
 

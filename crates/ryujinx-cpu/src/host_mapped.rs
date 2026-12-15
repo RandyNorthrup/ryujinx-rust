@@ -1501,6 +1501,46 @@ impl MemoryManager for HostMappedAddressSpace {
         self.write_u64(va + 8, value.get_u64_e1());
     }
 
+    fn read_bytes(&self, va: u64, dst: &mut [u8]) {
+        if dst.is_empty() {
+            return;
+        }
+        let Ok(start) = usize::try_from(va) else {
+            return;
+        };
+        if start.saturating_add(dst.len()) <= self.reservation.size {
+            // SAFETY: `[va, va + dst.len())` lies within the contiguous host
+            // reservation; mapped pages are plain shared memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.reservation.host_ptr(va),
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                );
+            }
+        }
+    }
+
+    fn write_bytes(&mut self, va: u64, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        let Ok(start) = usize::try_from(va) else {
+            return;
+        };
+        if start.saturating_add(src.len()) <= self.reservation.size {
+            // SAFETY: `[va, va + src.len())` lies within the contiguous host
+            // reservation; mapped pages are plain shared memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    self.reservation.host_ptr(va),
+                    src.len(),
+                );
+            }
+        }
+    }
+
     fn is_mapped(&self, va: u64) -> bool {
         self.reservation.contains(va) && self.reservation.is_mapped(va)
     }

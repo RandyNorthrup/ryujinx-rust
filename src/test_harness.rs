@@ -1,0 +1,990 @@
+//! Automated headless testing harness: scripted HID input injection,
+//! multi-frame screenshot scheduling with image telemetry, audio activity
+//! metrics, and structured JSON test reports.
+
+#![deny(unsafe_code)]
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use ryujinx_audio::common::{AudioBuffer, SampleFormat};
+use ryujinx_audio::integration::{
+    AudioError, AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
+    ResetEvent,
+};
+use ryujinx_graphics_vulkan::VulkanWindow;
+use ryujinx_hle::gpu_executor::GpuExecutorHandle;
+use ryujinx_horizon::services::hid::devices::TouchPoint;
+use ryujinx_horizon::services::hid::service::HidState;
+use ryujinx_input::{GamepadButtonInputId, GamepadStateSnapshot, StickInputId};
+use serde::Serialize;
+
+use crate::emulator::save_screenshot_png;
+
+/// Atomic counters collected by [`MetricsAudioDriver`] across all opened audio
+/// sessions during a run.
+#[derive(Debug, Default)]
+pub struct AudioMetrics {
+    sessions_opened: AtomicU64,
+    buffers_queued: AtomicU64,
+    non_silent_buffers: AtomicU64,
+    bytes_queued: AtomicU64,
+}
+
+/// Serializable snapshot of [`AudioMetrics`].
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct AudioMetricsSnapshot {
+    /// Number of audio device sessions opened by the guest.
+    pub sessions_opened: u64,
+    /// Total output buffers queued to the host audio driver.
+    pub buffers_queued: u64,
+    /// Output buffers containing at least one non-zero sample byte.
+    pub non_silent_buffers: u64,
+    /// Total PCM bytes queued to the host audio driver.
+    pub bytes_queued: u64,
+}
+
+impl AudioMetrics {
+    /// Captures a point-in-time snapshot of all audio counters.
+    #[must_use]
+    pub fn snapshot(&self) -> AudioMetricsSnapshot {
+        AudioMetricsSnapshot {
+            sessions_opened: self.sessions_opened.load(Ordering::Relaxed),
+            buffers_queued: self.buffers_queued.load(Ordering::Relaxed),
+            non_silent_buffers: self.non_silent_buffers.load(Ordering::Relaxed),
+            bytes_queued: self.bytes_queued.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Transparent wrapper around any [`HardwareDeviceDriver`] that counts queued
+/// and non-silent audio buffers without altering audio playback behavior.
+pub struct MetricsAudioDriver {
+    inner: Arc<dyn HardwareDeviceDriver>,
+    metrics: Arc<AudioMetrics>,
+}
+
+impl MetricsAudioDriver {
+    /// Wraps `inner` and returns the wrapped driver together with its shared
+    /// [`AudioMetrics`] handle.
+    #[must_use]
+    pub fn wrap(
+        inner: Arc<dyn HardwareDeviceDriver>,
+    ) -> (Arc<dyn HardwareDeviceDriver>, Arc<AudioMetrics>) {
+        let metrics = Arc::new(AudioMetrics::default());
+        let driver = Arc::new(Self {
+            inner,
+            metrics: Arc::clone(&metrics),
+        });
+        (driver, metrics)
+    }
+}
+
+impl HardwareDeviceDriver for MetricsAudioDriver {
+    fn open_device_session(
+        &self,
+        direction: Direction,
+        memory_manager: Arc<dyn AudioMemoryManager>,
+        sample_format: SampleFormat,
+        sample_rate: u32,
+        channel_count: u32,
+    ) -> Result<Arc<dyn HardwareDeviceSession>, AudioError> {
+        let session = self.inner.open_device_session(
+            direction,
+            memory_manager,
+            sample_format,
+            sample_rate,
+            channel_count,
+        )?;
+        self.metrics.sessions_opened.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(MetricsAudioSession {
+            inner: session,
+            direction,
+            metrics: Arc::clone(&self.metrics),
+        }))
+    }
+
+    fn update_required_event(&self) -> Arc<ResetEvent> {
+        self.inner.update_required_event()
+    }
+
+    fn pause_event(&self) -> Arc<ResetEvent> {
+        self.inner.pause_event()
+    }
+
+    fn supports_direction(&self, direction: Direction) -> bool {
+        self.inner.supports_direction(direction)
+    }
+
+    fn supports_sample_rate(&self, sample_rate: u32) -> bool {
+        self.inner.supports_sample_rate(sample_rate)
+    }
+
+    fn supports_sample_format(&self, sample_format: SampleFormat) -> bool {
+        self.inner.supports_sample_format(sample_format)
+    }
+
+    fn supports_channel_count(&self, channel_count: u32) -> bool {
+        self.inner.supports_channel_count(channel_count)
+    }
+
+    fn volume(&self) -> f32 {
+        self.inner.volume()
+    }
+
+    fn set_volume(&self, volume: f32) {
+        self.inner.set_volume(volume);
+    }
+}
+
+struct MetricsAudioSession {
+    inner: Arc<dyn HardwareDeviceSession>,
+    direction: Direction,
+    metrics: Arc<AudioMetrics>,
+}
+
+impl HardwareDeviceSession for MetricsAudioSession {
+    fn register_buffer(&self, buffer: &mut AudioBuffer) -> bool {
+        self.inner.register_buffer(buffer)
+    }
+
+    fn unregister_buffer(&self, buffer: &AudioBuffer) {
+        self.inner.unregister_buffer(buffer);
+    }
+
+    fn queue_buffer(&self, buffer: AudioBuffer) {
+        if self.direction == Direction::Output {
+            self.metrics.buffers_queued.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .bytes_queued
+                .fetch_add(buffer.data_size, Ordering::Relaxed);
+            if buffer.data.iter().any(|&b| b != 0) {
+                self.metrics
+                    .non_silent_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.inner.queue_buffer(buffer);
+    }
+
+    fn was_buffer_fully_consumed(&self, buffer: &AudioBuffer) -> bool {
+        self.inner.was_buffer_fully_consumed(buffer)
+    }
+
+    fn set_volume(&self, volume: f32) {
+        self.inner.set_volume(volume);
+    }
+
+    fn get_volume(&self) -> f32 {
+        self.inner.get_volume()
+    }
+
+    fn get_played_sample_count(&self) -> u64 {
+        self.inner.get_played_sample_count()
+    }
+
+    fn start(&self) {
+        self.inner.start();
+    }
+
+    fn stop(&self) {
+        self.inner.stop();
+    }
+
+    fn prepare_to_close(&self) {
+        self.inner.prepare_to_close();
+    }
+}
+
+/// One scripted input action applied while its trigger window is active.
+#[derive(Debug, Clone)]
+pub enum InputAction {
+    /// Hold one or more controller buttons.
+    Buttons(Vec<GamepadButtonInputId>),
+    /// Hold a left or right analog stick position (`-1.0..=1.0`).
+    Stick {
+        /// Which stick (`Left` or `Right`).
+        stick: StickInputId,
+        /// Horizontal deflection.
+        x: f32,
+        /// Vertical deflection.
+        y: f32,
+    },
+    /// Hold a touchscreen contact at `(x, y)` in Switch 1280x720 coordinates.
+    Touch {
+        /// Screen X coordinate (`0..=1280`).
+        x: u32,
+        /// Screen Y coordinate (`0..=720`).
+        y: u32,
+    },
+}
+
+/// Trigger window for a scripted [`InputAction`].
+#[derive(Debug, Clone, Copy)]
+pub enum InputTrigger {
+    /// Active for presented frames `start..start + duration`.
+    FrameWindow {
+        /// First active frame (1-indexed).
+        start: u64,
+        /// Duration in frames.
+        duration: u64,
+    },
+    /// Active for wall-clock milliseconds `start_ms..start_ms + duration_ms`.
+    TimeWindow {
+        /// Start time in milliseconds since session launch.
+        start_ms: u64,
+        /// Duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// Repeats every `period` frames starting at `start`, held for `duration`.
+    RepeatFrames {
+        /// First active frame.
+        start: u64,
+        /// Repeat period in frames.
+        period: u64,
+        /// Pulse duration in frames.
+        duration: u64,
+    },
+    /// Repeats every `period_ms` ms starting at `start_ms`, held for `duration_ms`.
+    RepeatTimeMs {
+        /// Start time in ms.
+        start_ms: u64,
+        /// Period in ms.
+        period_ms: u64,
+        /// Pulse duration in ms.
+        duration_ms: u64,
+    },
+}
+
+impl InputTrigger {
+    #[must_use]
+    const fn is_active(self, frame: u64, elapsed_ms: u64) -> bool {
+        match self {
+            Self::FrameWindow { start, duration } => {
+                frame >= start && frame < start.saturating_add(duration)
+            }
+            Self::TimeWindow {
+                start_ms,
+                duration_ms,
+            } => elapsed_ms >= start_ms && elapsed_ms < start_ms.saturating_add(duration_ms),
+            Self::RepeatFrames {
+                start,
+                period,
+                duration,
+            } => {
+                if period == 0 || frame < start {
+                    return false;
+                }
+                (frame - start) % period < duration
+            }
+            Self::RepeatTimeMs {
+                start_ms,
+                period_ms,
+                duration_ms,
+            } => {
+                if period_ms == 0 || elapsed_ms < start_ms {
+                    return false;
+                }
+                (elapsed_ms - start_ms) % period_ms < duration_ms
+            }
+        }
+    }
+}
+
+/// One scheduled scripted input event.
+#[derive(Debug, Clone)]
+pub struct InputEvent {
+    /// When the action is active.
+    pub trigger: InputTrigger,
+    /// Action to apply while active.
+    pub action: InputAction,
+}
+
+/// Parsed automated HID input timeline.
+#[derive(Debug, Clone, Default)]
+pub struct InputScript {
+    /// Ordered list of input events.
+    pub events: Vec<InputEvent>,
+}
+
+impl InputScript {
+    /// Parses a script specification string, preset (`@preset:<name>`), or
+    /// `@<path>` file reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a referenced file cannot be read or an event clause
+    /// has invalid syntax.
+    pub fn parse_spec(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        if let Some(preset) = trimmed.strip_prefix("@preset:") {
+            return Self::from_preset(preset.trim());
+        }
+        let body = if let Some(file_path) = trimmed.strip_prefix('@') {
+            std::fs::read_to_string(file_path)
+                .with_context(|| format!("read input script file {file_path}"))?
+        } else {
+            trimmed.to_owned()
+        };
+
+        let mut events = Vec::new();
+        for raw_line in body.split([';', '\n', '\r']) {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            events.push(parse_event_clause(line)?);
+        }
+        Ok(Self { events })
+    }
+
+    /// Built-in testing presets for universal game progression and gameplay probing.
+    fn from_preset(name: &str) -> Result<Self> {
+        let script = match name.to_ascii_lowercase().as_str() {
+            // Advances past splash logos, language pickers, L+R controller prompts,
+            // "Press Any Button" title screens, new-game menus, and then exercises
+            // movement sticks + camera + action buttons.
+            "auto_advance" => concat!(
+                "every:t2500:8000:220:btn:A;",
+                "every:t5000:11000:220:btn:Plus;",
+                "every:t7500:14000:250:btn:L+R;",
+                "t30000+2500:stick:L:0.0,1.0;",
+                "t33500+1500:stick:L:1.0,0.0;",
+                "t36000+1500:stick:L:-1.0,0.0;",
+                "t38500+1500:stick:R:0.7,0.0;",
+                "t41000+250:btn:B;",
+                "t42500+250:btn:X;",
+                "t44000+250:btn:Y;",
+                "t46000+2500:stick:L:0.0,1.0"
+            ),
+            // Periodic title/menu progression without stick overrides.
+            "mash_a_plus" => concat!(
+                "every:t2200:6000:200:btn:A;",
+                "every:t4800:9500:200:btn:Plus;",
+                "every:t7000:12500:240:btn:L+R"
+            ),
+            // Pure gameplay movement & camera probe (assumes already in-game or near start).
+            "gameplay_probe" => concat!(
+                "every:t4000:4000:200:btn:A;",
+                "t8000+2000:stick:L:0.0,1.0;",
+                "t11000+2000:stick:L:1.0,0.0;",
+                "t14000+2000:stick:L:0.0,-1.0;",
+                "t17000+2000:stick:L:-1.0,0.0;",
+                "t20000+1500:stick:R:0.8,0.0;",
+                "t22000+1500:stick:R:-0.8,0.0;",
+                "t24000+250:btn:B;",
+                "t25000+250:btn:X;",
+                "t26000+250:btn:Y;",
+                "t27000+250:btn:ZR"
+            ),
+            other => anyhow::bail!("unknown input script preset '{other}'"),
+        };
+        Self::parse_spec(script)
+    }
+
+    /// Evaluates active inputs at `(frame, elapsed_ms)`.
+    /// Returns `(gamepad_snapshot, touches, active_count)`.
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        frame: u64,
+        elapsed_ms: u64,
+    ) -> (GamepadStateSnapshot, Vec<TouchPoint>, u64) {
+        let mut snap = GamepadStateSnapshot::default();
+        let mut touches = Vec::new();
+        let mut active = 0u64;
+
+        for ev in &self.events {
+            if !ev.trigger.is_active(frame, elapsed_ms) {
+                continue;
+            }
+            active += 1;
+            match &ev.action {
+                InputAction::Buttons(btns) => {
+                    for &btn in btns {
+                        snap.set_pressed(btn, true);
+                    }
+                }
+                InputAction::Stick { stick, x, y } => {
+                    snap.set_stick(*stick, *x, *y);
+                }
+                InputAction::Touch { x, y } => {
+                    touches.push(TouchPoint {
+                        delta_time: 0,
+                        attributes: 1,
+                        finger_id: u32::try_from(touches.len()).unwrap_or(0),
+                        x: (*x).min(1280),
+                        y: (*y).min(720),
+                        diameter_x: 16,
+                        diameter_y: 16,
+                        angle: 0,
+                    });
+                }
+            }
+        }
+        (snap, touches, active)
+    }
+}
+
+fn parse_event_clause(clause: &str) -> Result<InputEvent> {
+    if let Some(rest) = clause.strip_prefix("every:") {
+        let mut parts = rest.splitn(4, ':');
+        let period_tok = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing period in '{clause}'"))?;
+        let start_tok = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing start in '{clause}'"))?;
+        let dur_tok = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing duration in '{clause}'"))?;
+        let action_tok = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing action in '{clause}'"))?;
+
+        let trigger = if let Some(p) = period_tok.strip_prefix('f') {
+            InputTrigger::RepeatFrames {
+                period: p.parse::<u64>().context("parse repeat frame period")?,
+                start: start_tok
+                    .parse::<u64>()
+                    .context("parse repeat frame start")?,
+                duration: dur_tok
+                    .parse::<u64>()
+                    .context("parse repeat frame duration")?,
+            }
+        } else if let Some(p) = period_tok.strip_prefix('t') {
+            InputTrigger::RepeatTimeMs {
+                period_ms: p.parse::<u64>().context("parse repeat time period")?,
+                start_ms: start_tok
+                    .parse::<u64>()
+                    .context("parse repeat time start")?,
+                duration_ms: dur_tok
+                    .parse::<u64>()
+                    .context("parse repeat time duration")?,
+            }
+        } else {
+            anyhow::bail!("repeat period must start with 'f' or 't' in '{clause}'");
+        };
+        return Ok(InputEvent {
+            trigger,
+            action: parse_action(action_tok)?,
+        });
+    }
+
+    let (win_tok, action_tok) = clause
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("expected '<trigger>:<action>' in '{clause}'"))?;
+
+    let trigger = if let Some(rest) = win_tok.strip_prefix('f') {
+        let (s, d) = rest
+            .split_once('+')
+            .ok_or_else(|| anyhow::anyhow!("expected 'f<start>+<dur>' in '{clause}'"))?;
+        InputTrigger::FrameWindow {
+            start: s.parse::<u64>().context("parse frame start")?,
+            duration: d.parse::<u64>().context("parse frame duration")?,
+        }
+    } else if let Some(rest) = win_tok.strip_prefix('t') {
+        let (s, d) = rest
+            .split_once('+')
+            .ok_or_else(|| anyhow::anyhow!("expected 't<start_ms>+<dur_ms>' in '{clause}'"))?;
+        InputTrigger::TimeWindow {
+            start_ms: s.parse::<u64>().context("parse time start_ms")?,
+            duration_ms: d.parse::<u64>().context("parse time duration_ms")?,
+        }
+    } else {
+        anyhow::bail!("trigger must start with 'f', 't', or 'every:' in '{clause}'");
+    };
+
+    Ok(InputEvent {
+        trigger,
+        action: parse_action(action_tok)?,
+    })
+}
+
+fn parse_action(tok: &str) -> Result<InputAction> {
+    let (kind, rest) = tok
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("expected '<kind>:<arg>' in action '{tok}'"))?;
+    match kind.to_ascii_lowercase().as_str() {
+        "btn" | "press" => {
+            let mut btns = Vec::new();
+            for name in rest.split('+') {
+                btns.push(parse_button(name.trim())?);
+            }
+            if btns.is_empty() {
+                anyhow::bail!("empty button list in '{tok}'");
+            }
+            Ok(InputAction::Buttons(btns))
+        }
+        "stick" => {
+            let (which, coords) = rest
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("expected 'stick:<L|R>:<x>,<y>' in '{tok}'"))?;
+            let stick = match which.to_ascii_uppercase().as_str() {
+                "L" | "LEFT" => StickInputId::Left,
+                "R" | "RIGHT" => StickInputId::Right,
+                other => anyhow::bail!("unknown stick '{other}' in '{tok}'"),
+            };
+            let (xs, ys) = coords
+                .split_once(',')
+                .ok_or_else(|| anyhow::anyhow!("expected '<x>,<y>' in '{tok}'"))?;
+            let x = xs.trim().parse::<f32>().context("parse stick x")?;
+            let y = ys.trim().parse::<f32>().context("parse stick y")?;
+            Ok(InputAction::Stick {
+                stick,
+                x: x.clamp(-1.0, 1.0),
+                y: y.clamp(-1.0, 1.0),
+            })
+        }
+        "touch" => {
+            let (xs, ys) = rest
+                .split_once(',')
+                .ok_or_else(|| anyhow::anyhow!("expected 'touch:<x>,<y>' in '{tok}'"))?;
+            let x = xs.trim().parse::<u32>().context("parse touch x")?;
+            let y = ys.trim().parse::<u32>().context("parse touch y")?;
+            Ok(InputAction::Touch { x, y })
+        }
+        other => anyhow::bail!("unknown input action '{other}' in '{tok}'"),
+    }
+}
+
+fn parse_button(name: &str) -> Result<GamepadButtonInputId> {
+    match name.to_ascii_uppercase().as_str() {
+        "A" => Ok(GamepadButtonInputId::A),
+        "B" => Ok(GamepadButtonInputId::B),
+        "X" => Ok(GamepadButtonInputId::X),
+        "Y" => Ok(GamepadButtonInputId::Y),
+        "L" | "LB" | "LEFTSHOULDER" => Ok(GamepadButtonInputId::LeftShoulder),
+        "R" | "RB" | "RIGHTSHOULDER" => Ok(GamepadButtonInputId::RightShoulder),
+        "ZL" | "LT" | "LEFTTRIGGER" => Ok(GamepadButtonInputId::LeftTrigger),
+        "ZR" | "RT" | "RIGHTTRIGGER" => Ok(GamepadButtonInputId::RightTrigger),
+        "PLUS" | "START" => Ok(GamepadButtonInputId::Plus),
+        "MINUS" | "BACK" | "SELECT" => Ok(GamepadButtonInputId::Minus),
+        "UP" | "DPADUP" => Ok(GamepadButtonInputId::DpadUp),
+        "DOWN" | "DPADDOWN" => Ok(GamepadButtonInputId::DpadDown),
+        "LEFT" | "DPADLEFT" => Ok(GamepadButtonInputId::DpadLeft),
+        "RIGHT" | "DPADRIGHT" => Ok(GamepadButtonInputId::DpadRight),
+        "LS" | "L3" | "LEFTSTICK" => Ok(GamepadButtonInputId::LeftStick),
+        "RS" | "R3" | "RIGHTSTICK" => Ok(GamepadButtonInputId::RightStick),
+        "SL" => Ok(GamepadButtonInputId::SingleLeftTrigger0),
+        "SR" => Ok(GamepadButtonInputId::SingleRightTrigger0),
+        other => anyhow::bail!("unknown gamepad button '{other}'"),
+    }
+}
+
+/// Configuration for automated multi-frame screenshots and input injection.
+#[derive(Debug, Clone, Default)]
+pub struct TestHarnessConfig {
+    /// Directory where scheduled screenshots are written.
+    pub screenshot_dir: Option<PathBuf>,
+    /// Specific 1-indexed frame numbers to capture into `screenshot_dir`.
+    pub screenshot_frames: Vec<u64>,
+    /// Capture a screenshot every `N` presented frames (when `> 0`).
+    pub screenshot_interval_frames: Option<u64>,
+    /// Capture a screenshot every `N` milliseconds (when `> 0`).
+    pub screenshot_interval_ms: Option<u64>,
+    /// Optional legacy single screenshot `(target_frame, path)` from `RYUJINX_SCREENSHOT`.
+    pub single_screenshot: Option<(u64, PathBuf)>,
+    /// Optional scripted input timeline.
+    pub input_script: Option<InputScript>,
+    /// Optional path to write the final JSON [`TestRunReport`].
+    pub report_json: Option<PathBuf>,
+}
+
+impl TestHarnessConfig {
+    /// Returns whether any monitor work (screenshots or scripted inputs) is active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.screenshot_dir.is_some()
+            || self.single_screenshot.is_some()
+            || self
+                .input_script
+                .as_ref()
+                .is_some_and(|s| !s.events.is_empty())
+    }
+}
+
+/// Image-quality metrics computed for one captured screenshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenshotMetrics {
+    /// Presented frame number when the screenshot was captured.
+    pub frame: u64,
+    /// Wall-clock milliseconds since launch.
+    pub elapsed_ms: u64,
+    /// Saved PNG file path.
+    pub path: String,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Mean Rec.709 luminance (`0.0..=255.0`).
+    pub mean_luma: f32,
+    /// Fraction of sampled pixels with `max(R, G, B) > 8` (`0.0..=1.0`).
+    pub non_black_ratio: f32,
+    /// Luma standard deviation (`0.0` for a solid uniform color frame).
+    pub luma_stddev: f32,
+    /// Mean per-pixel RGB L1 delta vs the previous captured screenshot (`0.0..=255.0`).
+    pub diff_from_prev: Option<f32>,
+}
+
+/// Output produced by the background harness monitor thread on shutdown.
+#[derive(Debug, Clone, Default)]
+pub struct HarnessOutcome {
+    /// Metrics for all screenshots saved during the run.
+    pub screenshots: Vec<ScreenshotMetrics>,
+    /// Total ticks where at least one scripted input event was active.
+    pub input_active_ticks: u64,
+}
+
+/// Complete machine-readable JSON report emitted by `--report-json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TestRunReport {
+    /// Booted title ID (`16`-char lowercase hex).
+    pub title_id: String,
+    /// Display title name.
+    pub title_name: String,
+    /// CPU executor stop reason.
+    pub exit_reason: String,
+    /// Total presented frames.
+    pub presented_frames: u64,
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: u64,
+    /// Average presented FPS across the run.
+    pub avg_fps: f64,
+    /// Audio submission metrics.
+    pub audio: AudioMetricsSnapshot,
+    /// Captured screenshots and image telemetry.
+    pub screenshots: Vec<ScreenshotMetrics>,
+    /// Number of 10ms monitor ticks where scripted inputs were active.
+    pub input_active_ticks: u64,
+}
+
+/// Downsampled RGB thumbnail (`64x36`) used for fast frame-to-frame motion delta.
+struct FrameThumb {
+    rgb: Vec<u8>,
+}
+
+const THUMB_W: usize = 64;
+const THUMB_H: usize = 36;
+
+fn analyze_capture(
+    shot: &ryujinx_graphics_gal::ScreenCaptureImageInfo,
+    prev: Option<&FrameThumb>,
+) -> (f32, f32, f32, Option<f32>, FrameThumb) {
+    let w = usize::try_from(shot.width.max(0)).unwrap_or(0);
+    let h = usize::try_from(shot.height.max(0)).unwrap_or(0);
+    if w == 0 || h == 0 || shot.data.len() < w.saturating_mul(h).saturating_mul(4) {
+        return (0.0, 0.0, 0.0, None, FrameThumb { rgb: Vec::new() });
+    }
+
+    let mut thumb = Vec::with_capacity(THUMB_W * THUMB_H * 3);
+    let mut sum_luma = 0.0f64;
+    let mut sum_luma_sq = 0.0f64;
+    let mut non_black = 0u64;
+    let mut count = 0u64;
+
+    for ty in 0..THUMB_H {
+        let sy = (ty * h) / THUMB_H;
+        let src_y = if shot.flip_y { h - 1 - sy } else { sy };
+        for tx in 0..THUMB_W {
+            let sx = (tx * w) / THUMB_W;
+            let src_x = if shot.flip_x { w - 1 - sx } else { sx };
+            let off = (src_y * w + src_x) * 4;
+            let (r, g, b) = if shot.is_bgra {
+                (shot.data[off + 2], shot.data[off + 1], shot.data[off])
+            } else {
+                (shot.data[off], shot.data[off + 1], shot.data[off + 2])
+            };
+            thumb.push(r);
+            thumb.push(g);
+            thumb.push(b);
+            if r > 8 || g > 8 || b > 8 {
+                non_black += 1;
+            }
+            let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+            sum_luma += luma;
+            sum_luma_sq += luma * luma;
+            count += 1;
+        }
+    }
+
+    let count_f = f64::from(u32::try_from(count.max(1)).unwrap_or(1));
+    let mean = sum_luma / count_f;
+    let var = (sum_luma_sq / count_f - mean * mean).max(0.0);
+    let stddev = var.sqrt();
+    let non_black_ratio = f64::from(u32::try_from(non_black).unwrap_or(0)) / count_f;
+
+    let diff = prev.and_then(|p| {
+        if p.rgb.len() != thumb.len() || thumb.is_empty() {
+            return None;
+        }
+        let total: u64 = p
+            .rgb
+            .iter()
+            .zip(thumb.iter())
+            .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+            .sum();
+        let denom = f64::from(u32::try_from(thumb.len()).unwrap_or(1));
+        #[allow(clippy::cast_possible_truncation)]
+        Some((total as f64 / denom) as f32)
+    });
+
+    #[allow(clippy::cast_possible_truncation)]
+    (
+        mean as f32,
+        non_black_ratio as f32,
+        stddev as f32,
+        diff,
+        FrameThumb { rgb: thumb },
+    )
+}
+
+/// Spawns the background harness monitor thread driving scripted inputs and
+/// scheduled screenshot captures until `done` is signalled.
+pub fn spawn_monitor(
+    cfg: TestHarnessConfig,
+    gpu: Arc<dyn GpuExecutorHandle>,
+    vulkan_window: Option<Arc<VulkanWindow>>,
+    hid_state: Arc<Mutex<HidState>>,
+    done: Arc<AtomicBool>,
+    final_shot_req: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<HarnessOutcome>> {
+    if !cfg.is_active() {
+        return None;
+    }
+
+    Some(std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut outcome = HarnessOutcome::default();
+        let mut prev_thumb: Option<FrameThumb> = None;
+
+        // Pending screenshot capture path (at most one in flight on VulkanWindow).
+        let mut pending_shot: Option<PathBuf> = None;
+        let mut single_taken = false;
+        let mut captured_exact: HashSet<u64> = HashSet::new();
+        let mut next_interval_frame = cfg.screenshot_interval_frames.filter(|&n| n > 0);
+        let mut next_interval_ms = cfg.screenshot_interval_ms.filter(|&n| n > 0);
+        let mut final_shot_started = false;
+        let mut shot_seq = 0u64;
+
+        let mut script_was_active = false;
+
+        loop {
+            let is_done = done.load(Ordering::Acquire);
+            let frame = gpu.presented_frames();
+            let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+            // 1. Apply scripted inputs while running.
+            if !is_done {
+                if let Some(ref script) = cfg.input_script {
+                    let (snap, touches, active) = script.evaluate(frame, elapsed_ms);
+                    if active > 0 {
+                        outcome.input_active_ticks += 1;
+                        let mut hid = hid_state.lock();
+                        hid.scripted_gamepad = Some(snap);
+                        hid.touches = touches;
+                        script_was_active = true;
+                    } else if script_was_active {
+                        let mut hid = hid_state.lock();
+                        hid.scripted_gamepad = None;
+                        hid.touches.clear();
+                        script_was_active = false;
+                    }
+                }
+            }
+
+            // 2. Poll any in-flight screenshot capture.
+            if let (Some(vw), Some(path)) = (vulkan_window.as_ref(), pending_shot.as_ref()) {
+                if let Some(shot) = vw.take_screenshot() {
+                    let (mean_luma, non_black_ratio, luma_stddev, diff_from_prev, thumb) =
+                        analyze_capture(&shot, prev_thumb.as_ref());
+                    prev_thumb = Some(thumb);
+                    if let Err(err) = save_screenshot_png(&shot, path) {
+                        eprintln!("[screenshot] failed to save {}: {err:#}", path.display());
+                    } else {
+                        let cur_frame = gpu.presented_frames();
+                        eprintln!(
+                            "[screenshot] saved {}x{} frame #{} luma={mean_luma:.1} nonblack={:.1}% std={luma_stddev:.1} -> {}",
+                            shot.width,
+                            shot.height,
+                            cur_frame,
+                            non_black_ratio * 100.0,
+                            path.display()
+                        );
+                        outcome.screenshots.push(ScreenshotMetrics {
+                            frame: cur_frame,
+                            elapsed_ms,
+                            path: path.display().to_string(),
+                            width: u32::try_from(shot.width.max(0)).unwrap_or(0),
+                            height: u32::try_from(shot.height.max(0)).unwrap_or(0),
+                            mean_luma,
+                            non_black_ratio,
+                            luma_stddev,
+                            diff_from_prev,
+                        });
+                    }
+                    pending_shot = None;
+                }
+            }
+
+            // 3. Schedule next screenshot if none is in flight.
+            if pending_shot.is_none() {
+                if let Some(ref vw) = vulkan_window {
+                    // Legacy single screenshot (`RYUJINX_SCREENSHOT`).
+                    if !single_taken {
+                        if let Some((target, ref path)) = cfg.single_screenshot {
+                            if target <= 1 || frame + 1 >= target {
+                                vw.request_screenshot();
+                                pending_shot = Some(path.clone());
+                                single_taken = true;
+                            }
+                        }
+                    }
+
+                    // Multi-frame screenshot directory captures.
+                    if pending_shot.is_none() {
+                        if let Some(ref dir) = cfg.screenshot_dir {
+                            let mut trigger_label: Option<String> = None;
+
+                            // Exact frame targets.
+                            for &target in &cfg.screenshot_frames {
+                                if !captured_exact.contains(&target)
+                                    && (target <= 1 || frame + 1 >= target)
+                                {
+                                    captured_exact.insert(target);
+                                    trigger_label = Some(format!("f{target:05}"));
+                                    break;
+                                }
+                            }
+
+                            // Frame-interval trigger.
+                            if trigger_label.is_none() {
+                                if let Some(target_f) = next_interval_frame {
+                                    if frame >= target_f {
+                                        let step = cfg.screenshot_interval_frames.unwrap_or(1);
+                                        next_interval_frame =
+                                            Some(frame.saturating_add(step.max(1)));
+                                        trigger_label = Some(format!("f{frame:05}"));
+                                    }
+                                }
+                            }
+
+                            // Time-interval trigger (only when at least 1 frame exists).
+                            if trigger_label.is_none() && frame > 0 {
+                                if let Some(target_ms) = next_interval_ms {
+                                    if elapsed_ms >= target_ms {
+                                        let step = cfg.screenshot_interval_ms.unwrap_or(1000);
+                                        next_interval_ms =
+                                            Some(elapsed_ms.saturating_add(step.max(100)));
+                                        trigger_label =
+                                            Some(format!("t{:05}ms_f{frame:05}", elapsed_ms));
+                                    }
+                                }
+                            }
+
+                            // Final pre-shutdown capture request.
+                            if trigger_label.is_none()
+                                && !final_shot_started
+                                && frame > 0
+                                && final_shot_req.load(Ordering::Acquire)
+                            {
+                                final_shot_started = true;
+                                trigger_label = Some(format!("final_f{frame:05}"));
+                            }
+
+                            if let Some(label) = trigger_label {
+                                shot_seq += 1;
+                                let path = dir.join(format!("shot_{shot_seq:02}_{label}.png"));
+                                vw.request_screenshot();
+                                pending_shot = Some(path);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_done {
+                if script_was_active {
+                    let mut hid = hid_state.lock();
+                    hid.scripted_gamepad = None;
+                    hid.touches.clear();
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        outcome
+    }))
+}
+
+/// Writes a [`TestRunReport`] as pretty JSON to `path`.
+///
+/// # Errors
+///
+/// Returns an error if parent directories cannot be created or writing fails.
+pub fn write_report_json(path: &Path, report: &TestRunReport) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create report dir {}", parent.display()))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(report).context("serialize test run report")?;
+    std::fs::write(path, json).with_context(|| format!("write report {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputScript, parse_button};
+    use ryujinx_input::{GamepadButtonInputId, StickInputId};
+
+    #[test]
+    fn parses_frame_time_and_repeat_input_events() {
+        let script = InputScript::parse_spec(
+            "f10+5:btn:A+Plus; t1000+500:stick:L:0.5,-1.0; every:f60:120:10:btn:L+R; f20+4:touch:640,360",
+        )
+        .expect("parse script");
+        assert_eq!(script.events.len(), 4);
+
+        let (snap, touches, active) = script.evaluate(12, 0);
+        assert_eq!(active, 1);
+        assert!(snap.is_pressed(GamepadButtonInputId::A));
+        assert!(snap.is_pressed(GamepadButtonInputId::Plus));
+        assert!(touches.is_empty());
+
+        let (snap2, _, active2) = script.evaluate(0, 1200);
+        assert_eq!(active2, 1);
+        assert_eq!(snap2.stick(StickInputId::Left), (0.5, -1.0));
+
+        let (snap3, _, active3) = script.evaluate(185, 0);
+        assert_eq!(active3, 1);
+        assert!(snap3.is_pressed(GamepadButtonInputId::LeftShoulder));
+        assert!(snap3.is_pressed(GamepadButtonInputId::RightShoulder));
+
+        let (_, touches4, active4) = script.evaluate(22, 0);
+        assert_eq!(active4, 1);
+        assert_eq!(touches4.len(), 1);
+        assert_eq!((touches4[0].x, touches4[0].y), (640, 360));
+    }
+
+    #[test]
+    fn parses_presets_and_buttons() {
+        let s = InputScript::parse_spec("@preset:auto_advance").expect("preset");
+        assert!(!s.events.is_empty());
+        assert_eq!(
+            parse_button("ZL").unwrap(),
+            GamepadButtonInputId::LeftTrigger
+        );
+        assert_eq!(parse_button("start").unwrap(), GamepadButtonInputId::Plus);
+    }
+}

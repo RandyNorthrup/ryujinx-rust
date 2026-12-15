@@ -45,10 +45,14 @@ pub struct VoiceServerState {
     pub biquad_filters: [BiquadFilterParameter2; 2],
     /// Channel-resource ids for the voice's channels.
     pub channel_resource_ids: [i32; CHANNEL_COUNT_MAX],
-    /// The voice's queued wave buffers.
+    /// The voice's queued wave buffers (4-slot circular ring).
     pub wave_buffers: [WaveBufferInternal; WAVE_BUFFER_COUNT],
+    /// Per-slot validity flags in the 4-slot wave-buffer ring.
+    pub wave_buffer_valid: [bool; WAVE_BUFFER_COUNT],
     /// Total queued wave-buffer count.
     pub wave_buffers_count: u32,
+    /// Decoding-behaviour flags (REV5+; `DECODING_BEHAVIOUR_*`).
+    pub decoding_behaviour: u16,
     /// Decoder-state guest address (GC-ADPCM coefficients).
     pub data_source_state_address: u64,
     /// Sample-rate-conversion quality.
@@ -69,13 +73,24 @@ pub struct VoiceServerState {
 
 impl VoiceServerState {
     /// Folds a guest update parameter into this voice state. A new voice
-    /// (`is_new`) resets the playback progress. Mirrors `StateUpdater.UpdateVoices`.
+    /// (`is_new`) resets playback progress; streaming wave buffers are latched
+    /// into the 4-slot circular ring whenever `sent_to_server == false`, and
+    /// `flush_wave_buffer_count` / `PlayState::Stop` consume active slots.
+    /// Mirrors `VoiceInfo.UpdateParameters` + `UpdateWaveBuffers`.
     pub fn update(&mut self, parameter: &VoiceInParameter) {
+        let prev_play_state = self.play_state;
         if parameter.is_new {
             self.played_sample_count = 0;
             self.played_wave_buffers_count = 0;
             self.voice_drop_flag = false;
+            self.wave_buffers = [WaveBufferInternal::default(); WAVE_BUFFER_COUNT];
+            self.wave_buffer_valid = [false; WAVE_BUFFER_COUNT];
             self.playback = [PlaybackState::default(); CHANNEL_COUNT_MAX];
+            let start_idx =
+                usize::try_from(parameter.wave_buffers_index).unwrap_or(0) % WAVE_BUFFER_COUNT;
+            for pb in &mut self.playback {
+                pb.buffer_index = start_idx;
+            }
             self.biquad_states = [[BiquadState::default(); 2]; CHANNEL_COUNT_MAX];
         }
         if parameter.reset_voice_drop_flag {
@@ -93,10 +108,64 @@ impl VoiceServerState {
         self.splitter_id = parameter.splitter_id;
         self.biquad_filters = parameter.effective_biquad_filters();
         self.channel_resource_ids = parameter.channel_resource_ids;
-        self.wave_buffers = parameter.wave_buffers;
         self.wave_buffers_count = parameter.wave_buffers_count;
+        self.decoding_behaviour = parameter.decoding_behaviour;
         self.data_source_state_address = parameter.data_source_state_address;
         self.src_quality = parameter.src_quality;
+
+        // Latch newly submitted wave buffers (guest clears `sent_to_server`
+        // when pushing a new or refilled slot into the 4-entry ring).
+        for (i, in_wb) in parameter.wave_buffers.iter().enumerate() {
+            if !in_wb.sent_to_server
+                && !self.wave_buffer_valid[i]
+                && in_wb.address != 0
+                && in_wb.size != 0
+            {
+                self.wave_buffers[i] = *in_wb;
+                self.wave_buffer_valid[i] = true;
+            }
+        }
+
+        // Flush requested wave buffers (REV5+).
+        let flush_count = usize::from(parameter.flush_wave_buffer_count).min(WAVE_BUFFER_COUNT);
+        if flush_count > 0 {
+            let mut idx = self.playback[0].buffer_index % WAVE_BUFFER_COUNT;
+            for _ in 0..flush_count {
+                if self.wave_buffer_valid[idx] {
+                    self.wave_buffer_valid[idx] = false;
+                    for pb in &mut self.playback {
+                        pb.buffer_index = (pb.buffer_index + 1) % WAVE_BUFFER_COUNT;
+                        pb.completed_wave_buffers = pb.completed_wave_buffers.wrapping_add(1);
+                        pb.offset = 0;
+                        pb.loops_done = 0;
+                    }
+                }
+                idx = (idx + 1) % WAVE_BUFFER_COUNT;
+            }
+            self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
+        }
+
+        // Transitioning into `PlayState::Stop` flushes all queued wave buffers
+        // and resets playback cursors (mirrors C# `PlayState.Stopping`).
+        if self.play_state == PlayState::Stop && prev_play_state != PlayState::Stop {
+            for i in 0..WAVE_BUFFER_COUNT {
+                if self.wave_buffer_valid[i] {
+                    self.wave_buffer_valid[i] = false;
+                    for pb in &mut self.playback {
+                        pb.buffer_index = (pb.buffer_index + 1) % WAVE_BUFFER_COUNT;
+                        pb.completed_wave_buffers = pb.completed_wave_buffers.wrapping_add(1);
+                    }
+                }
+            }
+            for pb in &mut self.playback {
+                pb.offset = 0;
+                pb.played_sample_count = 0;
+                pb.loops_done = 0;
+                pb.fraction = 0.0;
+            }
+            self.played_sample_count = 0;
+            self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
+        }
     }
 
     /// Whether the voice should currently produce output.

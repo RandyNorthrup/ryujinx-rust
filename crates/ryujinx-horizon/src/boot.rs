@@ -35,7 +35,10 @@ use crate::services::fs_proxy::{
     DataStorage, DataStorageSlot, FileSystemProxy, ProgramIdSlot, SystemDataStorageLoader,
     SystemDataStorageSlot,
 };
-use crate::services::hid::{HidServer, HidState, HidSystemServer};
+use crate::services::hid::{
+    HidDebugServer, HidServer, HidState, HidSystemServer, HidbusServer, IrSensorServer,
+    IrSensorSystemServer,
+};
 use crate::services::hwopus::HardwareOpusDecoderManager;
 use crate::services::lm::{LogManager, LogSink};
 use crate::services::mmnv::MmRequestService;
@@ -1179,6 +1182,30 @@ fn register_audio_and_input(
         "hid:sys",
         Box::new(HidSystemServer::new(Arc::clone(&hid_state))),
     );
+    register_factory(
+        server,
+        order,
+        "hid:dbg",
+        Box::new(|| Box::new(HidDebugServer)),
+    );
+    register_factory(
+        server,
+        order,
+        "irs",
+        Box::new(|| Box::new(IrSensorServer::new())),
+    );
+    register_factory(
+        server,
+        order,
+        "irs:sys",
+        Box::new(|| Box::new(IrSensorSystemServer)),
+    );
+    register_factory(
+        server,
+        order,
+        "hidbus",
+        Box::new(|| Box::new(HidbusServer::new())),
+    );
     // The per-tick host input update (C# `AppHost.UpdateFrame` ->
     // `NpadManager.Update`), driven by the executor through
     // `ServerManager::tick`.
@@ -1312,7 +1339,20 @@ mod tests {
         assert!(order.iter().any(|n| n == "ngc:u"), "missing service ngc:u");
         assert!(order.iter().any(|n| n == "ngct"), "missing service ngct");
         assert!(order.iter().any(|n| n == "ntc"), "missing service ntc");
-        assert_eq!(order.len(), 121);
+        assert!(order.iter().any(|n| n == "irs"), "missing service irs");
+        assert!(
+            order.iter().any(|n| n == "irs:sys"),
+            "missing service irs:sys"
+        );
+        assert!(
+            order.iter().any(|n| n == "hidbus"),
+            "missing service hidbus"
+        );
+        assert!(
+            order.iter().any(|n| n == "hid:dbg"),
+            "missing service hid:dbg"
+        );
+        assert_eq!(order.len(), 125);
     }
 
     #[test]
@@ -1373,7 +1413,7 @@ mod tests {
         use crate::services::pm::command as pm_cmd;
 
         let mut host = headless_boot();
-        assert_eq!(host.boot_order().len(), 121, "all system services booted");
+        assert_eq!(host.boot_order().len(), 125, "all system services booted");
 
         // ns reports the qlaunch application record.
         let (r, out) = call(

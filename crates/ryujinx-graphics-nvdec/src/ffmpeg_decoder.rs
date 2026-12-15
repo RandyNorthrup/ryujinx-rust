@@ -108,6 +108,30 @@ impl FfmpegDecoder {
         })
     }
 
+    /// Sends a framed `bitstream` to the decoder without expecting a visible
+    /// output frame (used for VP9 invisible `show_frame == 0` packets).
+    pub fn send_packet_only(&mut self, bitstream: &[u8]) -> bool {
+        let packet = Packet::copy(bitstream);
+        let Ok(guard) = self.ctx.get_mut() else {
+            return false;
+        };
+        // SAFETY: `guard.0` is an opened `AVCodecContext` exclusively accessed
+        // via `&mut self`, and `packet.as_ptr()` points to a valid `AVPacket`.
+        let send_ret = unsafe {
+            use ffmpeg::packet::Ref;
+            ffi::avcodec_send_packet(guard.0, packet.as_ptr())
+        };
+        if send_ret < 0 {
+            tracing::debug!(
+                send_ret,
+                len = bitstream.len(),
+                "libavcodec send_packet_only failed"
+            );
+            return false;
+        }
+        true
+    }
+
     /// Sends a framed `bitstream` to the decoder, then copies the next available
     /// frame into `output`. Returns whether a frame was produced.
     pub fn decode_into(&mut self, output: &mut FrameBuffer, bitstream: &[u8]) -> bool {
@@ -122,6 +146,11 @@ impl FfmpegDecoder {
             ffi::avcodec_send_packet(guard.0, packet.as_ptr())
         };
         if send_ret < 0 {
+            tracing::debug!(
+                send_ret,
+                len = bitstream.len(),
+                "libavcodec send_packet failed"
+            );
             return false;
         }
         Self::receive_from(guard.0, output)
@@ -162,6 +191,7 @@ impl FfmpegDecoder {
         // points to a valid allocated `AVFrame`.
         let ret = unsafe { ffi::avcodec_receive_frame(ctx, frame.as_mut_ptr()) };
         if ret < 0 {
+            tracing::debug!(ret, "libavcodec receive_frame failed");
             return false;
         }
         if !matches!(frame.format(), Pixel::YUV420P | Pixel::YUVJ420P) {

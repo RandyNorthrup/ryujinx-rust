@@ -4059,13 +4059,16 @@ impl VulkanDevice {
         src_aspect: vk::ImageAspectFlags,
         src_level: u32,
         src_layer: u32,
+        src_z: i32,
         dst: vk::Image,
         dst_layout: vk::ImageLayout,
         dst_aspect: vk::ImageAspectFlags,
         dst_level: u32,
         dst_layer: u32,
+        dst_z: i32,
         width: u32,
         height: u32,
+        depth: u32,
     ) -> Result<(), VulkanError> {
         let device = &self.device;
         let src_sub = vk::ImageSubresourceLayers::default()
@@ -4080,11 +4083,21 @@ impl VulkanDevice {
             .layer_count(1);
         let regions = [vk::ImageCopy::default()
             .src_subresource(src_sub)
+            .src_offset(vk::Offset3D {
+                x: 0,
+                y: 0,
+                z: src_z,
+            })
             .dst_subresource(dst_sub)
+            .dst_offset(vk::Offset3D {
+                x: 0,
+                y: 0,
+                z: dst_z,
+            })
             .extent(vk::Extent3D {
                 width,
                 height,
-                depth: 1,
+                depth: depth.max(1),
             })];
         self.record_batched(|cmd| {
             let to_src = Self::subresource_barrier(
@@ -4163,14 +4176,28 @@ impl VulkanDevice {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn blit_image(
         &self,
-        src: (vk::Image, vk::ImageLayout, vk::ImageAspectFlags, u32, u32),
-        dst: (vk::Image, vk::ImageLayout, vk::ImageAspectFlags, u32, u32),
+        src: (
+            vk::Image,
+            vk::ImageLayout,
+            vk::ImageAspectFlags,
+            u32,
+            u32,
+            i32,
+        ),
+        dst: (
+            vk::Image,
+            vk::ImageLayout,
+            vk::ImageAspectFlags,
+            u32,
+            u32,
+            i32,
+        ),
         src_region: [i32; 4],
         dst_region: [i32; 4],
         linear: bool,
     ) -> Result<(), VulkanError> {
-        let (src, src_layout, src_aspect, src_level, src_layer) = src;
-        let (dst, dst_layout, dst_aspect, dst_level, dst_layer) = dst;
+        let (src, src_layout, src_aspect, src_level, src_layer, src_z) = src;
+        let (dst, dst_layout, dst_aspect, dst_level, dst_layer, dst_z) = dst;
         let device = &self.device;
         let src_sub = vk::ImageSubresourceLayers::default()
             .aspect_mask(src_aspect)
@@ -4188,12 +4215,12 @@ impl VulkanDevice {
                 vk::Offset3D {
                     x: src_region[0],
                     y: src_region[1],
-                    z: 0,
+                    z: src_z,
                 },
                 vk::Offset3D {
                     x: src_region[2],
                     y: src_region[3],
-                    z: 1,
+                    z: src_z.saturating_add(1),
                 },
             ])
             .dst_subresource(dst_sub)
@@ -4201,12 +4228,12 @@ impl VulkanDevice {
                 vk::Offset3D {
                     x: dst_region[0],
                     y: dst_region[1],
-                    z: 0,
+                    z: dst_z,
                 },
                 vk::Offset3D {
                     x: dst_region[2],
                     y: dst_region[3],
-                    z: 1,
+                    z: dst_z.saturating_add(1),
                 },
             ])];
         let filter = if linear && src_aspect == vk::ImageAspectFlags::COLOR {
@@ -4368,6 +4395,7 @@ impl VulkanDevice {
             1,
             0,
             0,
+            0,
             pixels,
         )
     }
@@ -4392,6 +4420,7 @@ impl VulkanDevice {
         depth: u32,
         level: u32,
         layer: u32,
+        z_offset: i32,
         data: &[u8],
     ) -> Result<vk::ImageLayout, VulkanError> {
         let depth = depth.max(1);
@@ -4462,6 +4491,11 @@ impl VulkanDevice {
                     .base_array_layer(layer)
                     .layer_count(1),
             )
+            .image_offset(vk::Offset3D {
+                x: 0,
+                y: 0,
+                z: z_offset,
+            })
             .image_extent(vk::Extent3D {
                 width,
                 height,
@@ -4542,7 +4576,7 @@ impl VulkanDevice {
         vk_format: vk::Format,
         level: u32,
         layer: u32,
-        offset: (i32, i32),
+        offset: (i32, i32, i32),
         width: u32,
         height: u32,
         pixels: &[u8],
@@ -4583,7 +4617,7 @@ impl VulkanDevice {
             .image_offset(vk::Offset3D {
                 x: offset.0,
                 y: offset.1,
-                z: 0,
+                z: offset.2,
             })
             .image_extent(vk::Extent3D {
                 width,
@@ -4647,6 +4681,7 @@ impl VulkanDevice {
         aspect: vk::ImageAspectFlags,
         level: u32,
         layer: u32,
+        z_offset: i32,
         buffer: vk::Buffer,
         buffer_offset: u64,
         width: u32,
@@ -4667,6 +4702,11 @@ impl VulkanDevice {
                     .base_array_layer(layer)
                     .layer_count(1),
             )
+            .image_offset(vk::Offset3D {
+                x: 0,
+                y: 0,
+                z: z_offset,
+            })
             .image_extent(vk::Extent3D {
                 width,
                 height,
@@ -4727,6 +4767,7 @@ impl VulkanDevice {
         levels: u32,
         base_layer: u32,
         layers: u32,
+        z_offset: i32,
     ) -> Result<(Vec<u8>, vk::ImageLayout), VulkanError> {
         let levels = levels.max(1);
         let layers = layers.max(1);
@@ -4775,6 +4816,11 @@ impl VulkanDevice {
                                 .base_array_layer(base_layer + lyr)
                                 .layer_count(1),
                         )
+                        .image_offset(vk::Offset3D {
+                            x: 0,
+                            y: 0,
+                            z: z_offset,
+                        })
                         .image_extent(vk::Extent3D {
                             width: w,
                             height: h,
@@ -4889,9 +4935,11 @@ impl VulkanDevice {
         depth: u32,
         level: u32,
         layer: u32,
+        z_offset: i32,
     ) -> Result<(Vec<u8>, vk::ImageLayout), VulkanError> {
         self.download_image_subresources(
             image, old_layout, aspect, vk_format, width, height, depth, level, 1, layer, 1,
+            z_offset,
         )
     }
 

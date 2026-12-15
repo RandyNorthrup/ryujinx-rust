@@ -497,6 +497,8 @@ struct SvcEnv<'a> {
     shmem: &'a Mutex<Vec<ShmemMapping>>,
     /// Dynamically mapped NRO executable ranges (`ldr:ro` `LoadNro`).
     dynamic_code_ranges: &'a DynamicCodeRanges,
+    /// JIT cache range invalidation hook (invoked on `ldr:ro` `LoadNro`/`UnloadNro`).
+    invalidate_jit: &'a (dyn Fn(u64, u64) + Send + Sync + 'a),
 }
 
 /// One live (non-static) guest `svcMapSharedMemory` mapping kept updated by the
@@ -594,6 +596,7 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
                 env.ipc_buffer,
                 handle,
                 Some(env.dynamic_code_ranges),
+                Some(env.invalidate_jit),
             );
             if result == 0xF601 && std::env::var_os("RYUJINX_SVC_TRACE").is_some() {
                 dump_unrouted_request(env.ctx, env.space, handle);
@@ -1016,6 +1019,23 @@ impl FastJitTable {
         // SAFETY: `idx < self.len` is checked above and `self.ptr` is 8-byte aligned.
         unsafe { (*self.ptr.add(idx)).store(packed, Ordering::Release) };
     }
+
+    fn invalidate_range(&self, start: u64, end: u64) {
+        let image_end = self.image_base.saturating_add(self.image_size);
+        let lo = start.max(self.image_base);
+        let hi = end.min(image_end);
+        if lo >= hi {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let idx_start = ((lo - self.image_base) >> 2) as usize;
+        #[allow(clippy::cast_possible_truncation)]
+        let idx_end = (((hi - self.image_base).div_ceil(4)) as usize).min(self.len);
+        for idx in idx_start..idx_end {
+            // SAFETY: `idx < self.len` and `self.ptr` is 8-byte aligned.
+            unsafe { (*self.ptr.add(idx)).store(0, Ordering::Release) };
+        }
+    }
 }
 
 /// One direct-mapped per-thread L1 JIT cache slot (zero locks, zero hashing).
@@ -1139,6 +1159,10 @@ struct ThreadedShared {
     translator: Arc<Translator>,
     /// Shared L2 compiled-function table (Tier-0 entries upgraded in-place to Tier-1).
     jit_l2: JitL2Cache,
+    /// Monotonic invalidation epoch bumped on dynamic code map/unmap (`ldr:ro`
+    /// `LoadNro`/`UnloadNro`) so every guest thread flushes its private L1 JIT
+    /// cache and in-flight Tier-1 compiles discard stale code.
+    jit_epoch: Arc<AtomicU64>,
     /// Optional lock-free direct-indexed 64-bit dispatch table (`[image_base, image_end)`).
     fast_table: Option<Arc<FastJitTable>>,
     /// Non-blocking queue feeding background Tier-1 optimizing compiler workers.
@@ -1369,6 +1393,7 @@ impl SysmoduleExecutor {
         let (tier1_tx, tier1_rx) = mpsc::sync_channel::<(u64, bool)>(16_384);
         let tier1_queued = Arc::new(Mutex::new(HashSet::with_capacity(8192)));
         let dynamic_code_ranges: DynamicCodeRanges = Arc::new(std::sync::RwLock::new(Vec::new()));
+        let jit_epoch = Arc::new(AtomicU64::new(0));
         let shared = ThreadedShared {
             kernel,
             server: Arc::new(Mutex::new(server)),
@@ -1377,6 +1402,7 @@ impl SysmoduleExecutor {
             stop,
             translator,
             jit_l2,
+            jit_epoch,
             fast_table,
             tier1_tx,
             tier1_queued,
@@ -1458,7 +1484,14 @@ impl SysmoduleExecutor {
         };
         let final_space = Arc::clone(&shared.space);
         if let Some(ref pptc_path) = pptc_cache_path {
-            save_pptc_native_cache(pptc_path, image_fingerprint, build_fp, &shared.jit_l2);
+            save_pptc_native_cache(
+                pptc_path,
+                image_fingerprint,
+                build_fp,
+                image_base,
+                image_end,
+                &shared.jit_l2,
+            );
         }
         // Drop `shared` (closing `tier1_tx`) so Tier-1 workers exit promptly.
         drop(shared);
@@ -1571,15 +1604,24 @@ fn load_pptc_native_cache(
     loaded
 }
 
-/// Atomically persist all compiled native functions in `jit_l2` to `path`.
+/// Atomically persist all compiled native functions in `jit_l2` within the
+/// static image `[image_base, image_end)` to `path` (dynamic NRO addresses are
+/// excluded so NRO relocations across runs never poison the on-disk cache).
 fn save_pptc_native_cache(
     path: &std::path::Path,
     image_fp: u64,
     build_fp: u64,
+    image_base: u64,
+    image_end: u64,
     jit_l2: &JitL2Cache,
 ) {
     let l2 = jit_l2.read().expect("jit_l2");
-    let valid_count = l2.values().filter(|f| !f.code_bytes().is_empty()).count();
+    let valid_count = l2
+        .iter()
+        .filter(|&(&(pc, _), ref f)| {
+            pc >= image_base && pc < image_end && !f.code_bytes().is_empty()
+        })
+        .count();
     if valid_count == 0 {
         return;
     }
@@ -1589,13 +1631,20 @@ fn save_pptc_native_cache(
         }
     }
     let count = u32::try_from(valid_count).unwrap_or(u32::MAX);
-    let total_code: usize = l2.values().map(|f| f.code_bytes().len()).sum();
+    let total_code: usize = l2
+        .iter()
+        .filter(|&(&(pc, _), _)| pc >= image_base && pc < image_end)
+        .map(|(_, f)| f.code_bytes().len())
+        .sum();
     let mut buf = Vec::with_capacity(28 + (count as usize) * 21 + total_code);
     buf.extend_from_slice(PPTC_MAGIC);
     buf.extend_from_slice(&image_fp.to_le_bytes());
     buf.extend_from_slice(&build_fp.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
     for (&(pc, is_thumb), func) in l2.iter() {
+        if pc < image_base || pc >= image_end {
+            continue;
+        }
         let code = func.code_bytes();
         if code.is_empty() {
             continue;
@@ -1631,6 +1680,7 @@ fn spawn_tier1_workers(
             let rx = Arc::clone(&rx);
             let translator = Arc::clone(&shared.translator);
             let jit_l2 = Arc::clone(&shared.jit_l2);
+            let jit_epoch = Arc::clone(&shared.jit_epoch);
             let fast_table = shared.fast_table.clone();
             let stop = Arc::clone(&shared.stop);
             let is_64bit = shared.is_64bit;
@@ -1654,6 +1704,7 @@ fn spawn_tier1_workers(
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
+                        let epoch_before = jit_epoch.load(Ordering::Acquire);
                         let translated =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 if is_64bit {
@@ -1665,6 +1716,9 @@ fn spawn_tier1_workers(
                         if let Ok(Ok(func)) = translated {
                             let fn_ptr = func.func();
                             let mut l2 = jit_l2.write().expect("jit_l2");
+                            if jit_epoch.load(Ordering::Acquire) != epoch_before {
+                                continue;
+                            }
                             l2.insert((pc, is_thumb), Arc::new(func));
                             drop(l2);
                             if let Some(ref ft) = fast_table {
@@ -2441,16 +2495,46 @@ fn queue_tier1_promotion(shared: &ThreadedShared, pc: u64, is_thumb: bool) {
     }
 }
 
+/// Evict all compiled JIT entries overlapping `[start, end)` from L2,
+/// `fast_table`, and `tier1_queued`, and bump `jit_epoch` so every guest thread
+/// flushes its private L1 JIT cache before executing dynamic code again.
+fn invalidate_jit_range(shared: &ThreadedShared, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    {
+        let mut l2 = shared.jit_l2.write().expect("jit_l2");
+        l2.retain(|&(pc, _), func| {
+            let fn_end = pc.saturating_add(func.guest_size().max(4));
+            fn_end <= start || pc >= end
+        });
+    }
+    if let Some(ref ft) = shared.fast_table {
+        ft.invalidate_range(start, end);
+    }
+    {
+        let mut queued = shared.tier1_queued.lock().expect("tier1_queued");
+        queued.retain(|&(pc, _)| pc < start || pc >= end);
+    }
+    shared.jit_epoch.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Resolve `(pc, is_thumb)` via per-thread direct-mapped L1 -> shared L2 ->
 /// Tier-0 compile, triggering background Tier-1 promotion once hot.
 #[inline]
 fn lookup_or_translate(
     l1: &mut [L1CacheEntry; L1_CACHE_SLOTS],
+    l1_epoch: &mut u64,
     pc: u64,
     is_thumb: bool,
     shared: &ThreadedShared,
     read: &impl Fn(u64) -> Option<u32>,
 ) -> Option<(GuestFunction, u64)> {
+    let cur_epoch = shared.jit_epoch.load(Ordering::Acquire);
+    if *l1_epoch != cur_epoch {
+        l1.fill(L1CacheEntry::EMPTY);
+        *l1_epoch = cur_epoch;
+    }
     let key = (pc << 1) | u64::from(is_thumb);
     #[allow(clippy::cast_possible_truncation)]
     let slot_idx = (((pc >> 2) ^ (pc >> 16) ^ u64::from(is_thumb)) as usize) & L1_CACHE_MASK;
@@ -2578,6 +2662,7 @@ fn run_guest_fast_loop(
     let mut pc = start.entry;
     let mut local_blocks: u64 = 0;
     let mut tier0_hits = [0u8; 4096];
+    let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
 
     while !shared.stop.load(Ordering::Relaxed) {
         if activity.pause_requested.load(Ordering::Relaxed) {
@@ -2599,14 +2684,16 @@ fn run_guest_fast_loop(
                 }
                 f
             } else {
-                let Some((f, _)) = lookup_or_translate(l1, pc, false, shared, read) else {
+                let Some((f, _)) = lookup_or_translate(l1, &mut l1_epoch, pc, false, shared, read)
+                else {
                     break;
                 };
                 f
             }
         } else {
             let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
-            let Some((f, _)) = lookup_or_translate(l1, pc, is_thumb, shared, read) else {
+            let Some((f, _)) = lookup_or_translate(l1, &mut l1_epoch, pc, is_thumb, shared, read)
+            else {
                 break;
             };
             f
@@ -2712,6 +2799,7 @@ fn run_guest_host_thread(
 
     let mut spin_buf = vec![(0u64, [0u64; 31]); SPIN_RING];
     let mut spin_pos: usize = 0;
+    let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
     while !shared.stop.load(Ordering::Acquire) {
         if activity.pause_requested.load(Ordering::Relaxed) {
             enter_activity_pause(&activity, pc, &ctx, shared);
@@ -2720,7 +2808,8 @@ fn run_guest_host_thread(
             }
         }
         let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
-        let Some((func, guest_size)) = lookup_or_translate(&mut l1, pc, is_thumb, shared, read)
+        let Some((func, guest_size)) =
+            lookup_or_translate(&mut l1, &mut l1_epoch, pc, is_thumb, shared, read)
         else {
             break;
         };
@@ -3101,6 +3190,7 @@ fn service_threaded_svc(
         let mut exit = shared.exit.lock().expect("exit");
         sync_watch(svc, ctx, tid, &space);
         {
+            let invalidate = |s: u64, e: u64| invalidate_jit_range(shared, s, e);
             let mut env = SvcEnv {
                 server: &mut server,
                 kernel: &mut kernel,
@@ -3112,6 +3202,7 @@ fn service_threaded_svc(
                 exit: &mut exit,
                 shmem: &shared.shmem,
                 dynamic_code_ranges: &shared.dynamic_code_ranges,
+                invalidate_jit: &invalidate,
             };
             handle_svc(svc, &mut env);
         }
@@ -4591,5 +4682,27 @@ mod tests {
             ExitReason::ProcessExited(0x2A),
             "Thumb entry executes MOVS + SVC ExitProcess(0x2A)",
         );
+    }
+
+    /// Regression test for Fix #46: `FastJitTable::invalidate_range` clears only
+    /// entries within `[start, end)` while leaving surrounding static blocks intact.
+    #[test]
+    fn fast_jit_table_invalidate_range_clears_only_target_window() {
+        unsafe extern "C" fn dummy_fn(_ctx: *mut u8) -> u64 {
+            0
+        }
+        let table = super::FastJitTable::new(0x0800_0000, 0x0800_1000).expect("alloc fast table");
+        let f: armeilleure::translation::GuestFunction = dummy_fn;
+        table.insert(0x0800_0000, f, false);
+        table.insert(0x0800_0100, f, true);
+        table.insert(0x0800_01FC, f, false);
+        table.insert(0x0800_0200, f, true);
+
+        table.invalidate_range(0x0800_0100, 0x0800_0200);
+
+        assert!(table.get(0x0800_0000).is_some(), "before range preserved");
+        assert!(table.get(0x0800_0100).is_none(), "start of range cleared");
+        assert!(table.get(0x0800_01FC).is_none(), "end-4 of range cleared");
+        assert!(table.get(0x0800_0200).is_some(), "exclusive end preserved");
     }
 }

@@ -17,6 +17,7 @@ mod config;
 mod emulator;
 mod gui;
 mod locale;
+mod test_harness;
 mod window;
 
 fn main() -> anyhow::Result<()> {

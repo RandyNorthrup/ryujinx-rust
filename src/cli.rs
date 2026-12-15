@@ -80,6 +80,34 @@ pub struct CliArgs {
     #[arg(long)]
     pub update: Option<PathBuf>,
 
+    /// Optional Add-On Content (DLC) package (.nsp) to mount (repeatable).
+    #[arg(long = "dlc")]
+    pub dlcs: Vec<PathBuf>,
+
+    /// Scripted HID input specification, `@preset:<name>`, or `@<file>` for automated testing.
+    #[arg(long)]
+    pub input_script: Option<String>,
+
+    /// Directory to write scheduled screenshots during headless test runs.
+    #[arg(long)]
+    pub screenshot_dir: Option<PathBuf>,
+
+    /// Comma-separated 1-indexed frame numbers to capture into `--screenshot-dir`.
+    #[arg(long, value_delimiter = ',')]
+    pub screenshot_frames: Vec<u64>,
+
+    /// Capture a screenshot into `--screenshot-dir` every N presented frames.
+    #[arg(long)]
+    pub screenshot_interval_frames: Option<u64>,
+
+    /// Capture a screenshot into `--screenshot-dir` every N milliseconds.
+    #[arg(long)]
+    pub screenshot_interval_ms: Option<u64>,
+
+    /// Write a structured JSON test report on exit (headless mode).
+    #[arg(long)]
+    pub report_json: Option<PathBuf>,
+
     /// Directory containing unpacked Switch firmware NCAs (`registered`).
     #[arg(long)]
     pub firmware: Option<PathBuf>,

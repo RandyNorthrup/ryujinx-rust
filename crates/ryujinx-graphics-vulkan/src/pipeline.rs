@@ -49,6 +49,7 @@ struct BoundAttachment {
     base_level: u32,
     base_layer: u32,
     layers: u32,
+    is_3d_image: bool,
     layout: Arc<Mutex<vk::ImageLayout>>,
 }
 
@@ -2397,6 +2398,7 @@ impl Pipeline for VulkanPipeline {
                         base_level: rt.base_level(),
                         base_layer: rt.base_layer(),
                         layers: rt.attachment_layers(),
+                        is_3d_image: rt.is_3d_image(),
                         layout: rt.layout_cell(),
                     })
                 }
@@ -2421,6 +2423,7 @@ impl Pipeline for VulkanPipeline {
                 base_level: ds.base_level(),
                 base_layer: ds.base_layer(),
                 layers: ds.attachment_layers(),
+                is_3d_image: ds.is_3d_image(),
                 layout: ds.layout_cell(),
             })
         });
@@ -3417,12 +3420,23 @@ impl Pipeline for VulkanPipeline {
                     c.height,
                     c.base_level,
                     c.base_layer,
+                    c.is_3d_image,
                     Arc::clone(&c.layout),
                 )
             })
         };
-        let Some((rt, rt_view, rt_aspect, rt_format, rt_w, rt_h, rt_lvl, rt_lyr, rt_layout)) =
-            rt_info
+        let Some((
+            rt,
+            rt_view,
+            rt_aspect,
+            rt_format,
+            rt_w,
+            rt_h,
+            rt_lvl,
+            rt_lyr,
+            rt_is_3d,
+            rt_layout,
+        )) = rt_info
         else {
             return;
         };
@@ -3457,6 +3471,12 @@ impl Pipeline for VulkanPipeline {
         let allow_linear = rt_aspect == vk::ImageAspectFlags::COLOR
             && !crate::format_table::vk_format_is_integer(texture.vk_format())
             && !crate::format_table::vk_format_is_integer(rt_format);
+        let (src_arr, src_z) = texture.resolve_slice_layer_z(0, 0);
+        let (rt_arr, rt_z) = if rt_is_3d {
+            (0, i32::try_from(rt_lyr).unwrap_or(0))
+        } else {
+            (rt_lyr, 0)
+        };
         if self
             .device
             .blit_image(
@@ -3465,9 +3485,10 @@ impl Pipeline for VulkanPipeline {
                     texture.current_layout(),
                     texture.aspect(),
                     texture.base_level(),
-                    texture.base_layer(),
+                    src_arr,
+                    src_z,
                 ),
-                (rt, rt_current, rt_aspect, rt_lvl, rt_lyr),
+                (rt, rt_current, rt_aspect, rt_lvl, rt_arr, rt_z),
                 src,
                 dst,
                 allow_linear,

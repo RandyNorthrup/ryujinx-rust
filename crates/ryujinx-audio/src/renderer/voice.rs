@@ -232,6 +232,132 @@ pub fn render_resampled(
     }
 }
 
+/// Advances a 4-slot circular wave-buffer ring by one source sample, clearing
+/// each slot's validity flag and wrapping `buffer_index` modulo 4 as buffers
+/// complete. Unlike [`next_sample`], hitting an empty/starved slot returns
+/// `None` without permanently freezing `state.finished`, so streaming voices
+/// seamlessly resume when the guest appends new wave buffers.
+fn next_ring_sample<const N: usize>(
+    wave_buffers: &[WaveBuffer; N],
+    valid: &mut [bool; N],
+    state: &mut VoiceState,
+    reset_played_on_loop: bool,
+) -> Option<i16> {
+    if N == 0 {
+        return None;
+    }
+    for _ in 0..(N * 2) {
+        let idx = state.buffer_index % N;
+        if !valid[idx] {
+            return None;
+        }
+        let wave = &wave_buffers[idx];
+        let (region_start, region_end) = if state.loops_done > 0
+            && wave.loop_end > wave.loop_start
+            && wave.loop_end <= wave.samples.len()
+        {
+            (wave.loop_start, wave.loop_end)
+        } else {
+            let start = wave.start.min(wave.samples.len());
+            let end = wave.play_end().max(start);
+            (start, end)
+        };
+        let region_len = region_end.saturating_sub(region_start);
+
+        if state.offset < region_len {
+            let sample = wave
+                .samples
+                .get(region_start + state.offset)
+                .copied()
+                .unwrap_or(0);
+            state.offset += 1;
+            state.played_sample_count += 1;
+            // Immediately finalize/loop when the last sample of the region is
+            // consumed so `completed_wave_buffers` and `valid[idx]` reflect
+            // buffer completion on the very frame it finishes (matching HOS
+            // `DataSourceHelper.ProcessWaveBuffers`).
+            if state.offset >= region_len {
+                state.offset = 0;
+                let can_loop =
+                    wave.should_loop && (wave.loop_count < 0 || state.loops_done < wave.loop_count);
+                if can_loop {
+                    state.loops_done += 1;
+                    if reset_played_on_loop {
+                        state.played_sample_count = 0;
+                    }
+                } else {
+                    valid[idx] = false;
+                    state.loops_done = 0;
+                    state.completed_wave_buffers = state.completed_wave_buffers.wrapping_add(1);
+                    state.buffer_index = (idx + 1) % N;
+                    if wave.is_end_of_stream {
+                        state.played_sample_count = 0;
+                    }
+                }
+            }
+            return Some(sample);
+        }
+
+        // Empty play region: mark consumed immediately and advance to next slot.
+        state.offset = 0;
+        valid[idx] = false;
+        state.loops_done = 0;
+        state.completed_wave_buffers = state.completed_wave_buffers.wrapping_add(1);
+        state.buffer_index = (idx + 1) % N;
+        if wave.is_end_of_stream {
+            state.played_sample_count = 0;
+        }
+    }
+    None
+}
+
+/// Renders `out.len()` samples from a circular wave-buffer ring into `out`,
+/// resampling by `ratio = (source_rate * pitch) / render_rate` when needed and
+/// updating `state` + `valid` without permanently stalling on buffer starvation.
+pub fn render_ring_resampled<const N: usize>(
+    wave_buffers: &[WaveBuffer; N],
+    valid: &mut [bool; N],
+    state: &mut VoiceState,
+    out: &mut [f32],
+    ratio: f32,
+    skip_src: bool,
+    reset_played_on_loop: bool,
+) {
+    if skip_src || (ratio - 1.0).abs() < f32::EPSILON {
+        for slot in out.iter_mut() {
+            *slot = f32::from(
+                next_ring_sample(wave_buffers, valid, state, reset_played_on_loop).unwrap_or(0),
+            );
+        }
+        return;
+    }
+
+    let count_f = f32::from(u16::try_from(out.len()).unwrap_or(u16::MAX));
+    let needed = num_traits::cast::<f32, usize>((count_f * ratio).ceil()).unwrap_or(0) + 2;
+
+    // Probe without mutating real state so resampler look-ahead stays exact.
+    let mut probe_state = *state;
+    let mut probe_valid = *valid;
+    let mut source = vec![0i16; needed];
+    for slot in &mut source {
+        *slot = next_ring_sample(
+            wave_buffers,
+            &mut probe_valid,
+            &mut probe_state,
+            reset_played_on_loop,
+        )
+        .unwrap_or(0);
+    }
+
+    let consumed = resample_low_quality(out, &source, ratio, &mut state.fraction);
+
+    for _ in 0..consumed {
+        if next_ring_sample(wave_buffers, valid, state, reset_played_on_loop).is_none() {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{VoiceState, WaveBuffer, read_source_samples, render, render_resampled};

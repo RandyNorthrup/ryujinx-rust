@@ -8,6 +8,7 @@
 //! layout and the `hid` IPC service.
 
 pub mod devices;
+pub mod irsensor;
 pub mod mapping;
 pub mod npad;
 pub mod npad_devices;
@@ -16,6 +17,7 @@ pub mod service;
 pub mod shared_memory;
 
 pub use devices::{KeyboardState, MouseState, TouchPoint};
+pub use irsensor::{HidDebugServer, HidbusServer, IrSensorServer, IrSensorSystemServer};
 pub use mapping::{GamepadInput, JoystickPosition, map_snapshot};
 pub use npad::{AnalogStickState, NpadAttribute, NpadButton, NpadCommonState};
 pub use npad_devices::{MotionInput, NpadDevices, controller_type, npad_id_to_index};

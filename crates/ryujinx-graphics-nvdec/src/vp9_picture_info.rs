@@ -80,8 +80,14 @@ mod field {
 pub mod frame_flags {
     /// Keyframe (`FrameType::KeyFrame`).
     pub const IS_KEY_FRAME: u32 = 1 << 0;
+    /// Previous decoded frame was a keyframe.
+    pub const LAST_FRAME_IS_KEY_FRAME: u32 = 1 << 1;
+    /// Current frame dimensions differ from previous frame.
+    pub const FRAME_SIZE_CHANGED: u32 = 1 << 2;
     /// Error-resilient mode enabled.
     pub const ERROR_RESILIENT_MODE: u32 = 1 << 3;
+    /// Previous decoded frame was visible (`show_frame == 1`).
+    pub const LAST_SHOW_FRAME: u32 = 1 << 4;
     /// Intra-only inter frame.
     pub const INTRA_ONLY: u32 = 1 << 5;
 }
@@ -238,6 +244,18 @@ impl Vp9PictureSetup {
     pub const fn is_error_resilient(&self) -> bool {
         (self.flags & frame_flags::ERROR_RESILIENT_MODE) != 0
     }
+
+    /// Whether the previous decoded frame may be used for co-located MV
+    /// reference prediction (`UsePrevInFindMvRefs` in Tegra NVDEC / VP9 spec).
+    #[must_use]
+    pub const fn use_prev_frame_mvs(&self) -> bool {
+        !self.is_key_frame()
+            && !self.is_error_resilient()
+            && (self.flags & frame_flags::FRAME_SIZE_CHANGED) == 0
+            && !self.is_intra_only()
+            && (self.flags & frame_flags::LAST_SHOW_FRAME) != 0
+            && (self.flags & frame_flags::LAST_FRAME_IS_KEY_FRAME) == 0
+    }
 }
 
 /// Decoded VP9 entropy probability context parsed from the NVDEC
@@ -318,7 +336,7 @@ impl Vp9EntropyProbs {
                 31, 0, 25, 29, 30, 0,
             ],
             intra_inter_prob: [9, 102, 187, 225],
-            comp_inter_prob: [9, 102, 187, 225, 0],
+            comp_inter_prob: [239, 183, 119, 96, 41],
             single_ref_prob: [33, 16, 77, 74, 142, 142, 172, 170, 238, 247],
             comp_ref_prob: [50, 126, 123, 221, 226],
             tx_32x32_prob: [3, 136, 37, 5, 52, 13],

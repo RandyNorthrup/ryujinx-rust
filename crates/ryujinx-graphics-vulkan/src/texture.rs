@@ -54,6 +54,14 @@ pub struct VulkanTexture {
     attachment_view: vk::ImageView,
     /// Whether `attachment_view` is a distinct handle from `sampled_view`.
     distinct_attachment_view: bool,
+    /// Whether the backing `VkImage` was created with `VK_IMAGE_TYPE_3D`.
+    ///
+    /// Vulkan transfer/barrier commands (`vkCmdCopyImage`, `vkCmdBlitImage`,
+    /// `vkCmdCopyBufferToImage`, `vkCmdCopyImageToBuffer`, `VkImageMemoryBarrier`)
+    /// always require `base_array_layer = 0, layer_count = 1` on `TYPE_3D` images
+    /// and address slices through `offset.z` / `extent.depth`, even when accessed
+    /// through a 2D slice view (`depth == 1, base_layer == z`).
+    is_3d_image: bool,
     width: u32,
     height: u32,
     depth: u32,
@@ -409,6 +417,7 @@ impl VulkanTexture {
             sampled_view,
             attachment_view,
             distinct_attachment_view,
+            is_3d_image: image_type == vk::ImageType::TYPE_3D,
             width,
             height,
             depth: depth.max(1),
@@ -440,6 +449,7 @@ impl VulkanTexture {
             sampled_view: vk::ImageView::null(),
             attachment_view: vk::ImageView::null(),
             distinct_attachment_view: false,
+            is_3d_image: false,
             width: 0,
             height: 0,
             depth: 1,
@@ -558,6 +568,31 @@ impl VulkanTexture {
         self.vk_format
     }
 
+    /// Whether the backing `VkImage` is a `VK_IMAGE_TYPE_3D` volume texture.
+    #[must_use]
+    pub(crate) const fn is_3d_image(&self) -> bool {
+        self.is_3d_image
+    }
+
+    /// Map a GAL slice index (array layer for 2D/cube images, Z slice for 3D
+    /// images) at relative mip `lvl` to Vulkan `(array_layer, z_offset)`.
+    pub(crate) fn resolve_slice_layer_z(&self, rel_slice: i32, lvl: u32) -> (u32, i32) {
+        let slice_count = if self.is_3d_image {
+            (self.depth >> lvl).max(1)
+        } else {
+            self.layers.max(1)
+        };
+        let rel = u32::try_from(rel_slice)
+            .unwrap_or(0)
+            .min(slice_count.saturating_sub(1));
+        let abs_slice = self.base_layer.saturating_add(rel);
+        if self.is_3d_image {
+            (0, i32::try_from(abs_slice).unwrap_or(0))
+        } else {
+            (abs_slice, 0)
+        }
+    }
+
     /// GAL format of this texture.
     #[must_use]
     pub const fn gal_format(&self) -> Format {
@@ -644,6 +679,7 @@ impl VulkanTexture {
             return Ok(());
         }
         let mut layout = *self.layout.lock().expect("layout lock");
+        let (base_arr_layer, base_z_off) = self.resolve_slice_layer_z(0, 0);
         if self.levels <= 1 && self.layers <= 1 {
             let new = self.device.upload_image_bytes(
                 self.image,
@@ -654,7 +690,8 @@ impl VulkanTexture {
                 self.height,
                 self.depth,
                 self.base_level,
-                self.base_layer,
+                base_arr_layer,
+                base_z_off,
                 pixels,
             )?;
             *self.layout.lock().expect("layout lock") = new;
@@ -673,6 +710,11 @@ impl VulkanTexture {
                 if offset + slice_len > pixels.len() {
                     break;
                 }
+                let arr_layer = if self.is_3d_image {
+                    0
+                } else {
+                    self.base_layer + layer
+                };
                 layout = self.device.upload_image_bytes(
                     self.image,
                     layout,
@@ -682,7 +724,8 @@ impl VulkanTexture {
                     h,
                     d,
                     self.base_level + level,
-                    self.base_layer + layer,
+                    arr_layer,
+                    base_z_off,
                     &pixels[offset..offset + slice_len],
                 )?;
                 offset += slice_len;
@@ -707,6 +750,7 @@ impl VulkanTexture {
             return Ok(Vec::new());
         }
         let old = *self.layout.lock().expect("layout lock");
+        let (arr_layer, z_off) = self.resolve_slice_layer_z(0, 0);
         let (data, new) = self.device.download_image_subresources(
             self.image,
             old,
@@ -717,8 +761,9 @@ impl VulkanTexture {
             self.depth,
             self.base_level,
             self.levels,
-            self.base_layer,
+            arr_layer,
             self.layers,
+            z_off,
         )?;
         *self.layout.lock().expect("layout lock") = new;
         Ok(data)
@@ -744,15 +789,12 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         if self.image == vk::Image::null() {
             return Vec::new();
         }
-        let lyr = u32::try_from(layer)
-            .unwrap_or(0)
-            .min(self.layers.saturating_sub(1));
         let lvl = u32::try_from(level)
             .unwrap_or(0)
             .min(self.levels.saturating_sub(1));
+        let (arr_layer, z_off) = self.resolve_slice_layer_z(layer, lvl);
         let w = (self.width >> lvl).max(1);
         let h = (self.height >> lvl).max(1);
-        let d = (self.depth >> lvl).max(1);
         let old = self.current_layout();
         let (data, new) = self
             .device
@@ -763,9 +805,10 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.vk_format,
                 w,
                 h,
-                d,
+                1,
                 self.base_level + lvl,
-                self.base_layer + lyr,
+                arr_layer,
+                z_off,
             )
             .expect("texture download layer/level");
         self.set_layout(new);
@@ -780,15 +823,12 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         if self.image == vk::Image::null() {
             return;
         }
-        let lyr = u32::try_from(layer)
-            .unwrap_or(0)
-            .min(self.layers.saturating_sub(1));
         let lvl = u32::try_from(level)
             .unwrap_or(0)
             .min(self.levels.saturating_sub(1));
+        let (arr_layer, z_off) = self.resolve_slice_layer_z(layer, lvl);
         let w = (self.width >> lvl).max(1);
         let h = (self.height >> lvl).max(1);
-        let d = (self.depth >> lvl).max(1);
         let old = self.current_layout();
         let new = self
             .device
@@ -799,9 +839,10 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.vk_format,
                 w,
                 h,
-                d,
+                1,
                 self.base_level + lvl,
-                self.base_layer + lyr,
+                arr_layer,
+                z_off,
                 &data,
             )
             .expect("texture upload layer/level");
@@ -813,7 +854,34 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
     }
 
     fn copy_to(&self, dest: &Self, first_layer: i32, first_level: i32) {
-        self.copy_to_layer(dest, 0, first_layer, 0, first_level);
+        let dst_first_lvl = u32::try_from(first_level).unwrap_or(0);
+        let dst_first_lyr = u32::try_from(first_layer).unwrap_or(0);
+        let avail_dst_lvls = dest.levels.saturating_sub(dst_first_lvl).max(1);
+        let level_count = self.levels.min(avail_dst_lvls).max(1);
+        for lvl in 0..level_count {
+            let dst_lvl = dst_first_lvl.saturating_add(lvl);
+            let src_slices = if self.is_3d_image {
+                (self.depth >> lvl).max(1)
+            } else {
+                self.layers.max(1)
+            };
+            let dst_total_slices = if dest.is_3d_image {
+                (dest.depth >> dst_lvl).max(1)
+            } else {
+                dest.layers.max(1)
+            };
+            let dst_avail = dst_total_slices.saturating_sub(dst_first_lyr).max(1);
+            let slice_count = src_slices.min(dst_avail).max(1);
+            for slice in 0..slice_count {
+                self.copy_to_layer(
+                    dest,
+                    i32::try_from(slice).unwrap_or(0),
+                    i32::try_from(dst_first_lyr.saturating_add(slice)).unwrap_or(0),
+                    i32::try_from(lvl).unwrap_or(0),
+                    i32::try_from(dst_lvl).unwrap_or(0),
+                );
+            }
+        }
     }
 
     fn copy_to_layer(
@@ -841,12 +909,8 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let d_lvl = u32::try_from(dst_level)
             .unwrap_or(0)
             .min(dest.levels.saturating_sub(1));
-        let s_lyr = u32::try_from(src_layer)
-            .unwrap_or(0)
-            .min(self.layers.saturating_sub(1));
-        let d_lyr = u32::try_from(dst_layer)
-            .unwrap_or(0)
-            .min(dest.layers.saturating_sub(1));
+        let (s_arr, s_z) = self.resolve_slice_layer_z(src_layer, s_lvl);
+        let (d_arr, d_z) = dest.resolve_slice_layer_z(dst_layer, d_lvl);
 
         let sw = (self.width >> s_lvl).max(1);
         let sh = (self.height >> s_lvl).max(1);
@@ -867,14 +931,17 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.current_layout(),
                 self.aspect,
                 self.base_level + s_lvl,
-                self.base_layer + s_lyr,
+                s_arr,
+                s_z,
                 dest.image,
                 dest.current_layout(),
                 dest.aspect,
                 dest.base_level + d_lvl,
-                dest.base_layer + d_lyr,
+                d_arr,
+                d_z,
                 width,
                 height,
+                1,
             )
             .expect("VulkanTexture::copy_to");
         self.set_layout(vk::ImageLayout::GENERAL);
@@ -922,6 +989,8 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             && self.aspect == vk::ImageAspectFlags::COLOR
             && !vk_format_is_integer(self.vk_format)
             && !vk_format_is_integer(dest.vk_format);
+        let (s_arr, s_z) = self.resolve_slice_layer_z(0, 0);
+        let (d_arr, d_z) = dest.resolve_slice_layer_z(0, 0);
         self.device
             .blit_image(
                 (
@@ -929,14 +998,16 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                     self.current_layout(),
                     self.aspect,
                     self.base_level,
-                    self.base_layer,
+                    s_arr,
+                    s_z,
                 ),
                 (
                     dest.image,
                     dest.current_layout(),
                     dest.aspect,
                     dest.base_level,
-                    dest.base_layer,
+                    d_arr,
+                    d_z,
                 ),
                 src_ext,
                 dst_ext,
@@ -964,12 +1035,10 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let Some((buffer, buf_size)) = registry.vk_buffer_marked(range.handle, sub_id) else {
             return;
         };
-        let lyr = u32::try_from(layer)
-            .unwrap_or(0)
-            .min(self.layers.saturating_sub(1));
         let lvl = u32::try_from(level)
             .unwrap_or(0)
             .min(self.levels.saturating_sub(1));
+        let (arr_layer, z_off) = self.resolve_slice_layer_z(layer, lvl);
         let w = (self.width >> lvl).max(1);
         let h = (self.height >> lvl).max(1);
         let buf_off = u64::try_from(range.offset).unwrap_or(0);
@@ -984,7 +1053,8 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.current_layout(),
                 self.aspect,
                 self.base_level + lvl,
-                self.base_layer + lyr,
+                arr_layer,
+                z_off,
                 buffer,
                 buf_off,
                 w,
@@ -1006,7 +1076,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let mip_w = (self.width >> rel_level).max(1);
         let mip_h = (self.height >> rel_level).max(1);
         let mip_d = (self.depth >> rel_level).max(1);
-        let is_3d_parent = self.depth > 1;
+        let is_3d_parent = self.is_3d_image;
         let parent_slices = if is_3d_parent { mip_d } else { self.layers };
         let rel_layer = u32::try_from(first_layer)
             .unwrap_or(0)
@@ -1165,6 +1235,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             sampled_view,
             attachment_view,
             distinct_attachment_view: distinct,
+            is_3d_image: self.is_3d_image,
             width: u32::try_from(info.width).unwrap_or(mip_w).clamp(1, mip_w),
             height: u32::try_from(info.height).unwrap_or(mip_h).clamp(1, mip_h),
             depth: view_depth,
@@ -1193,12 +1264,10 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         if self.image == vk::Image::null() || data.is_empty() {
             return;
         }
-        let lyr = u32::try_from(layer)
-            .unwrap_or(0)
-            .min(self.layers.saturating_sub(1));
         let lvl = u32::try_from(level)
             .unwrap_or(0)
             .min(self.levels.saturating_sub(1));
+        let (arr_layer, z_off) = self.resolve_slice_layer_z(layer, lvl);
         let mip_w = (self.width >> lvl).max(1);
         let mip_h = (self.height >> lvl).max(1);
         let x = region.x.max(0);
@@ -1229,8 +1298,8 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.aspect,
                 self.vk_format,
                 self.base_level + lvl,
-                self.base_layer + lyr,
-                (x, y),
+                arr_layer,
+                (x, y, z_off),
                 width,
                 height,
                 &data,
@@ -1361,6 +1430,117 @@ mod tests {
             pixels,
             "copy_to duplicates the image"
         );
+    }
+
+    #[test]
+    fn copy_to_layer_into_texture_3d_writes_distinct_z_slices() {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, Texture as _, TextureCreateInfo,
+        };
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        let info_3d = TextureCreateInfo {
+            width: 8,
+            height: 8,
+            depth: 8,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::R8G8B8A8Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture3D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let dst_3d =
+            VulkanTexture::from_create_info(Arc::clone(&device), &info_3d).expect("create 3D");
+
+        for z in 0..8i32 {
+            let src_2d = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("create 2D slice");
+            let tag = u8::try_from(z * 30 + 10).unwrap();
+            let slice_pixels: Vec<u8> = std::iter::repeat_n([tag, 255 - tag, tag / 2, 255], 64)
+                .flatten()
+                .collect();
+            src_2d.upload(&slice_pixels).expect("upload slice");
+            src_2d.copy_to_layer(&dst_3d, 0, z, 0, 0);
+        }
+
+        let all = dst_3d.download().expect("download 3D");
+        assert_eq!(all.len(), 8 * 8 * 8 * 4);
+        for z in 0..8usize {
+            let tag = u8::try_from(z * 30 + 10).unwrap();
+            let expected = [tag, 255 - tag, tag / 2, 255];
+            let off = z * 8 * 8 * 4;
+            assert_eq!(
+                &all[off..off + 4],
+                &expected,
+                "3D slice z={z} must keep its own color instead of overwriting z=0"
+            );
+            let single = dst_3d.get_data_layer_level(i32::try_from(z).unwrap(), 0);
+            assert_eq!(single.len(), 8 * 8 * 4);
+            assert_eq!(&single[0..4], &expected, "get_data_layer_level z={z}");
+        }
+    }
+
+    #[test]
+    fn set_data_layer_level_on_texture_3d_writes_distinct_z_slices() {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, Texture as _, TextureCreateInfo,
+        };
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        let info_3d = TextureCreateInfo {
+            width: 4,
+            height: 4,
+            depth: 4,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::R8G8B8A8Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture3D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let tex_3d =
+            VulkanTexture::from_create_info(Arc::clone(&device), &info_3d).expect("create 3D");
+
+        for z in 0..4i32 {
+            let tag = u8::try_from(z * 50 + 25).unwrap();
+            let slice_pixels: Vec<u8> = std::iter::repeat_n([tag, tag + 1, tag + 2, 255], 16)
+                .flatten()
+                .collect();
+            tex_3d.set_data_layer_level(slice_pixels, z, 0);
+        }
+
+        let all = tex_3d.download().expect("download 3D");
+        assert_eq!(all.len(), 4 * 4 * 4 * 4);
+        for z in 0..4usize {
+            let tag = u8::try_from(z * 50 + 25).unwrap();
+            let expected = [tag, tag + 1, tag + 2, 255];
+            let off = z * 4 * 4 * 4;
+            assert_eq!(
+                &all[off..off + 4],
+                &expected,
+                "set_data_layer_level must preserve 3D slice z={z}"
+            );
+        }
     }
 
     #[test]

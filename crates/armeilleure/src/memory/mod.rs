@@ -53,6 +53,20 @@ pub trait MemoryManager {
     /// Write a 128-bit vector to guest memory.
     fn write_v128(&mut self, va: u64, value: V128);
 
+    /// Bulk-read `dst.len()` bytes from guest virtual address `va`.
+    fn read_bytes(&self, va: u64, dst: &mut [u8]) {
+        for (i, byte) in dst.iter_mut().enumerate() {
+            *byte = self.read_u8(va.wrapping_add(i as u64));
+        }
+    }
+
+    /// Bulk-write `src` bytes to guest virtual address `va`.
+    fn write_bytes(&mut self, va: u64, src: &[u8]) {
+        for (i, &byte) in src.iter().enumerate() {
+            self.write_u8(va.wrapping_add(i as u64), byte);
+        }
+    }
+
     /// Check if a virtual address is mapped.
     fn is_mapped(&self, va: u64) -> bool;
 

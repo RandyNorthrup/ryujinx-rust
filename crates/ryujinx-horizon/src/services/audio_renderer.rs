@@ -130,6 +130,70 @@ impl AudioRenderer {
     /// device session.
     fn render_frame(&mut self) {
         let mix = self.system.render_device_output(self.memory.as_ref());
+        if tracing::enabled!(tracing::Level::DEBUG) && self.next_buffer_tag.is_multiple_of(500) {
+            let active_voices: Vec<_> = self
+                .system
+                .voices()
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.in_use)
+                .take(8)
+                .map(|(i, v)| {
+                    let mut sample_head = [0u8; 8];
+                    if let Some(wb) = v.wave_buffers.iter().find(|w| w.address != 0) {
+                        self.memory.read(wb.address, &mut sample_head);
+                    }
+                    format!(
+                        "v{i}(st={:?},fmt={:?},sr={},ch={},p={:.2},vol={:.2},mix={},spl={},valid={:?},wbc={},played={},head={:02x?})",
+                        v.play_state,
+                        v.sample_format,
+                        v.sample_rate,
+                        v.channel_count,
+                        v.pitch,
+                        v.volume,
+                        v.mix_id,
+                        v.splitter_id,
+                        v.wave_buffer_valid,
+                        v.wave_buffers_count,
+                        v.played_sample_count,
+                        sample_head,
+                    )
+                })
+                .collect();
+            let active_effects: Vec<_> = self
+                .system
+                .effects()
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_active())
+                .map(|(i, e)| format!("e{i}({:?},mix={})", e.effect_type, e.mix_id))
+                .collect();
+            let active_mixes: Vec<_> = self
+                .system
+                .mixes()
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.is_used)
+                .map(|(i, m)| {
+                    format!(
+                        "m{i}(vol={:.2},bufs={},dst={},spl={})",
+                        m.volume, m.buffer_count, m.destination_mix_id, m.destination_splitter_id
+                    )
+                })
+                .collect();
+            let peak = mix
+                .iter()
+                .flat_map(|ch| ch.iter())
+                .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            tracing::debug!(
+                tag = self.next_buffer_tag,
+                peak,
+                ?active_voices,
+                ?active_effects,
+                ?active_mixes,
+                "AudioRenderer frame snapshot"
+            );
+        }
         self.push_output(&mix);
     }
 

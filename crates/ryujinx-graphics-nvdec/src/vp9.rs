@@ -38,11 +38,26 @@ const MAP_LUT: [u8; 254] = [
     248, 249, 250, 251, 252, 253, 19,
 ];
 
+/// Minimal valid 64x64 VP9 invisible (`show_frame = 0`) `intra_only` packet
+/// with `refresh_frame_flags = 0x00`, `reset_frame_context = 0`,
+/// `refresh_frame_context = 0`, and `frame_context_idx = 3`.
+///
+/// Emitting this barrier before an inter frame whose Tegra NVDEC flags report
+/// `use_prev_frame_mvs() == false` (for example `LastShowFrame == 0` right
+/// after a hidden AltRef frame) forces `libavcodec` to set
+/// `last_frame_invisible = true` so `use_last_frame_mvs` evaluates to `false`
+/// — without disturbing any of the 8 DPB slots, `frame_contexts[0]`, or the
+/// upcoming frame's `ref_frame_sign_bias`.
+const INVISIBLE_MV_BARRIER_FRAME: [u8; 40] = [
+    0x84, 0x89, 0x30, 0x68, 0x40, 0x00, 0x07, 0xE0, 0x07, 0xE7, 0x00, 0x08, 0x40, 0x00, 0x06, 0x60,
+    0x00, 0x00, 0x67, 0x3F, 0xFF, 0xFE, 0x69, 0x95, 0xFF, 0xFF, 0xFF, 0xFE, 0x99, 0x6B, 0xFF, 0xFF,
+    0xFF, 0xFF, 0x62, 0x98, 0x1D, 0x44, 0xC0, 0x00,
+];
+
 /// A libavcodec-backed VP9 decoder with stateful DPB slot tracking and
 /// frame-context probability synchronization.
 pub struct FfmpegVp9Decoder {
     inner: FfmpegDecoder,
-    prev_probs: Vp9EntropyProbs,
     lf_ref_deltas: [i8; 4],
     lf_mode_deltas: [i8; 2],
     /// Guest luma surface address currently stored in each of `libavcodec`'s 8
@@ -52,6 +67,12 @@ pub struct FfmpegVp9Decoder {
     slot_last_used: [u64; 8],
     /// Whether each DPB slot holds a decoded frame in `libavcodec`.
     slot_valid: [bool; 8],
+    /// Whether the most recently decoded frame in `libavcodec` was a visible,
+    /// non-key, non-intra-only frame that `libavcodec` would consider eligible
+    /// for `use_last_frame_mvs` on the next same-sized inter frame.
+    last_frame_can_supply_mvs: bool,
+    /// Dimensions `(width, height)` of the most recently decoded frame.
+    last_frame_dims: (u16, u16),
     frame_counter: u64,
 }
 
@@ -68,14 +89,21 @@ impl FfmpegVp9Decoder {
             .ok_or_else(|| FfmpegError::Unavailable("VP9: no codec id".to_owned()))?;
         Ok(Self {
             inner: FfmpegDecoder::new(codec_id, "VP9")?,
-            prev_probs: Vp9EntropyProbs::vp9_default(),
             lf_ref_deltas: [1, 0, -1, -1],
             lf_mode_deltas: [0, 0],
             slot_luma_addr: [0; 8],
             slot_last_used: [0; 8],
             slot_valid: [false; 8],
+            last_frame_can_supply_mvs: false,
+            last_frame_dims: (0, 0),
             frame_counter: 0,
         })
+    }
+
+    /// Returns the number of VP9 frames submitted so far.
+    #[must_use]
+    pub const fn frame_counter(&self) -> u64 {
+        self.frame_counter
     }
 
     /// Reconstructs the VP9 uncompressed + compressed headers from `info`
@@ -105,14 +133,53 @@ impl FfmpegVp9Decoder {
         let stamp = self.frame_counter;
         let is_key = info.is_key_frame();
         let intra_only = !is_key && info.is_intra_only();
+        let effective_error_resilient = info.is_error_resilient();
 
-        if is_key {
-            self.prev_probs = Vp9EntropyProbs::vp9_default();
+        // If `libavcodec` would enable `use_last_frame_mvs` for this inter
+        // frame (because we decoded the previous frame synchronously with
+        // `show_frame = 1`), yet Tegra NVDEC flags report
+        // `use_prev_frame_mvs() == false` (e.g. `LastShowFrame == 0` after a
+        // hidden AltRef frame), emit a 40-byte invisible `intra_only` barrier
+        // so `libavcodec` disables `use_last_frame_mvs` without touching any
+        // DPB reference slot, `frame_contexts[0]`, or `ref_frame_sign_bias`.
+        let libav_would_use_prev_mvs = !is_key
+            && !intra_only
+            && !effective_error_resilient
+            && self.last_frame_can_supply_mvs
+            && self.last_frame_dims == (info.width, info.height);
+        if libav_would_use_prev_mvs
+            && !info.use_prev_frame_mvs()
+            && self.inner.send_packet_only(&INVISIBLE_MV_BARRIER_FRAME)
+        {
+            // `intra_only` runs `setup_past_independence()`, resetting
+            // loop-filter deltas in `libavcodec` while leaving `frame_contexts[0]`
+            // and all 8 DPB slots intact.
             self.lf_ref_deltas = [1, 0, -1, -1];
             self.lf_mode_deltas = [0, 0];
+            self.last_frame_can_supply_mvs = false;
+            self.last_frame_dims = (64, 64);
         }
 
-        let target_probs = entropy.cloned().unwrap_or_else(|| self.prev_probs.clone());
+        // Because we emit `refresh_frame_context = 0` on every frame,
+        // `libavcodec`'s `frame_contexts[0]` always stays at `vp9_default()`.
+        // Diffing directly against `vp9_default()` ensures every frame gets its
+        // exact guest entropy table — including even default MV probabilities
+        // that cannot be restored via 7-bit odd `(v << 1) | 1` MV updates when
+        // switching between multiple VP9 frame-context slots (e.g. AltRef vs
+        // visible frames).
+        let mut working_probs = Vp9EntropyProbs::vp9_default();
+        let working_ref_deltas = if is_key || intra_only || effective_error_resilient {
+            [1i8, 0, -1, -1]
+        } else {
+            self.lf_ref_deltas
+        };
+        let working_mode_deltas = if is_key || intra_only || effective_error_resilient {
+            [0i8, 0]
+        } else {
+            self.lf_mode_deltas
+        };
+
+        let target_probs = entropy.cloned().unwrap_or_else(|| working_probs.clone());
 
         // Map [Last, Golden, AltRef] guest luma addresses to `libavcodec`'s 8
         // VP9 reference slots, and choose a write slot that does not clobber
@@ -146,10 +213,11 @@ impl FfmpegVp9Decoder {
         let frame = reconstruct_vp9_frame_with_state(
             info,
             &target_probs,
-            &self.prev_probs,
-            &self.lf_ref_deltas,
-            &self.lf_mode_deltas,
+            &mut working_probs,
+            &working_ref_deltas,
+            &working_mode_deltas,
             show_frame,
+            effective_error_resilient,
             1u8 << write_slot,
             ref_slots,
             tile_bitstream,
@@ -159,7 +227,7 @@ impl FfmpegVp9Decoder {
             // VP9 spec mandates `show_frame == 0` for `intra_only` frames, so
             // decode into `write_slot` and immediately emit it via a 1-byte
             // `show_existing_frame` packet without disturbing other slots.
-            let _ = self.inner.decode_into(output, &frame);
+            let _ = self.inner.send_packet_only(&frame);
             let show_existing = [0x88u8 | (write_slot & 7)];
             self.inner.decode_into(output, &show_existing)
         } else {
@@ -167,14 +235,15 @@ impl FfmpegVp9Decoder {
         };
 
         if produced {
-            // Keep our tracked frame-context & loop-filter state synchronized
-            // with `libavcodec` (`refresh_frame_context = 1, frame_parallel = 1`
-            // persists compressed-header probabilities without backward adapt).
-            self.prev_probs = target_probs;
             if info.mode_ref_delta_enabled {
                 self.lf_ref_deltas = info.ref_deltas;
                 self.lf_mode_deltas = info.mode_deltas;
+            } else if is_key || intra_only || effective_error_resilient {
+                self.lf_ref_deltas = working_ref_deltas;
+                self.lf_mode_deltas = working_mode_deltas;
             }
+            self.last_frame_can_supply_mvs = !is_key && !intra_only;
+            self.last_frame_dims = (info.width, info.height);
             let curr = luma_addrs[3];
             if is_key {
                 self.slot_luma_addr = [curr; 8];
@@ -384,34 +453,41 @@ impl BoolEncoder {
         }
     }
 
-    fn write_prob_update(&mut self, new_prob: u8, old_prob: u8) {
-        let update = new_prob != old_prob && new_prob != 0;
+    fn write_prob_update(&mut self, new_prob: u8, old_prob: &mut u8) {
+        let update = new_prob != *old_prob && new_prob != 0;
         self.write_bool(update, DIFF_UPDATE_PROB);
         if update {
-            let delta = remap_probability(new_prob, old_prob);
+            let delta = remap_probability(new_prob, *old_prob);
             self.encode_term_sub_exp(delta);
+            *old_prob = new_prob;
         }
     }
 
-    fn write_prob_slice(&mut self, new_probs: &[u8], old_probs: &[u8]) {
-        for (&new_p, &old_p) in new_probs.iter().zip(old_probs.iter()) {
+    fn write_prob_slice(&mut self, new_probs: &[u8], old_probs: &mut [u8]) {
+        for (&new_p, old_p) in new_probs.iter().zip(old_probs.iter_mut()) {
             self.write_prob_update(new_p, old_p);
         }
     }
 
-    fn write_prob_aligned4(&mut self, new_probs: &[u8], old_probs: &[u8]) {
-        for (new_c, old_c) in new_probs.chunks_exact(4).zip(old_probs.chunks_exact(4)) {
-            self.write_prob_update(new_c[0], old_c[0]);
-            self.write_prob_update(new_c[1], old_c[1]);
-            self.write_prob_update(new_c[2], old_c[2]);
+    fn write_prob_aligned4(&mut self, new_probs: &[u8], old_probs: &mut [u8]) {
+        for (new_c, old_c) in new_probs.chunks_exact(4).zip(old_probs.chunks_exact_mut(4)) {
+            self.write_prob_update(new_c[0], &mut old_c[0]);
+            self.write_prob_update(new_c[1], &mut old_c[1]);
+            self.write_prob_update(new_c[2], &mut old_c[2]);
         }
     }
 
-    fn write_mv_prob_update(&mut self, new_prob: u8, old_prob: u8) {
-        let update = new_prob != old_prob && new_prob != 0;
+    fn write_mv_prob_update(&mut self, new_prob: u8, old_prob: &mut u8) {
+        // VP9 Spec 6.3.13 decodes the 7-bit literal as `(v << 1) | 1` (always odd).
+        // Default MV probabilities are even (e.g. joints=[32, 64, 96]), so we
+        // MUST compare `new_prob != *old_prob` first to avoid spuriously
+        // updating unchanged even defaults to `default | 1`.
+        let coded = new_prob | 1;
+        let update = new_prob != *old_prob && coded != *old_prob && new_prob != 0;
         self.write_bool(update, DIFF_UPDATE_PROB);
         if update {
             self.write_literal(u32::from(new_prob >> 1), 7);
+            *old_prob = coded;
         }
     }
 
@@ -452,13 +528,32 @@ fn write_coef_prob_updates(
     enc: &mut BoolEncoder,
     max_tx_size: u8,
     new_probs: &[u8; 1728],
-    old_probs: &[u8; 1728],
+    old_probs: &mut [u8; 1728],
 ) {
     const BLOCK_BYTES: usize = 2 * 2 * 6 * 6 * 3;
     let max_idx = usize::from(max_tx_size.min(3));
     for block_idx in 0..=max_idx {
         let base = block_idx * BLOCK_BYTES;
-        let update = new_probs[base..base + BLOCK_BYTES] != old_probs[base..base + BLOCK_BYTES];
+        let mut update = false;
+        let mut check_idx = base;
+        'scan: for _plane in 0..2 {
+            for _ref_type in 0..2 {
+                for band in 0..6 {
+                    for ctx in 0..6 {
+                        if band != 0 || ctx < 3 {
+                            for k in 0..3 {
+                                let np = new_probs[check_idx + k];
+                                if np != old_probs[check_idx + k] && np != 0 {
+                                    update = true;
+                                    break 'scan;
+                                }
+                            }
+                        }
+                        check_idx += 3;
+                    }
+                }
+            }
+        }
         enc.write_bool(update, 128);
         if update {
             let mut idx = base;
@@ -467,9 +562,9 @@ fn write_coef_prob_updates(
                     for band in 0..6 {
                         for ctx in 0..6 {
                             if band != 0 || ctx < 3 {
-                                enc.write_prob_update(new_probs[idx], old_probs[idx]);
-                                enc.write_prob_update(new_probs[idx + 1], old_probs[idx + 1]);
-                                enc.write_prob_update(new_probs[idx + 2], old_probs[idx + 2]);
+                                enc.write_prob_update(new_probs[idx], &mut old_probs[idx]);
+                                enc.write_prob_update(new_probs[idx + 1], &mut old_probs[idx + 1]);
+                                enc.write_prob_update(new_probs[idx + 2], &mut old_probs[idx + 2]);
                             }
                             idx += 3;
                         }
@@ -495,11 +590,13 @@ fn tile_col_log2_bounds(width: u16) -> (u8, u8) {
     (min_log2, max_log2)
 }
 
-/// Builds the VP9 boolean-coded compressed header (VP9 Spec Section 6.3).
+/// Builds the VP9 boolean-coded compressed header (VP9 Spec Section 6.3),
+/// mutating `old_probs` in-place to reflect the exact probability values that
+/// `libavcodec` will hold after parsing this compressed header.
 fn build_compressed_header(
     info: &Vp9PictureSetup,
     new_probs: &Vp9EntropyProbs,
-    old_probs: &Vp9EntropyProbs,
+    old_probs: &mut Vp9EntropyProbs,
 ) -> Vec<u8> {
     let mut enc = BoolEncoder::new();
     let tx_mode = if info.lossless {
@@ -513,9 +610,9 @@ fn build_compressed_header(
             enc.write_bool(tx_mode == 4, 128);
         }
         if tx_mode == 4 {
-            enc.write_prob_slice(&new_probs.tx_8x8_prob, &old_probs.tx_8x8_prob);
-            enc.write_prob_slice(&new_probs.tx_16x16_prob, &old_probs.tx_16x16_prob);
-            enc.write_prob_slice(&new_probs.tx_32x32_prob, &old_probs.tx_32x32_prob);
+            enc.write_prob_slice(&new_probs.tx_8x8_prob, &mut old_probs.tx_8x8_prob);
+            enc.write_prob_slice(&new_probs.tx_16x16_prob, &mut old_probs.tx_16x16_prob);
+            enc.write_prob_slice(&new_probs.tx_32x32_prob, &mut old_probs.tx_32x32_prob);
         }
     }
 
@@ -523,20 +620,20 @@ fn build_compressed_header(
         &mut enc,
         tx_mode.min(3),
         &new_probs.coef_probs,
-        &old_probs.coef_probs,
+        &mut old_probs.coef_probs,
     );
-    enc.write_prob_slice(&new_probs.skip_probs, &old_probs.skip_probs);
+    enc.write_prob_slice(&new_probs.skip_probs, &mut old_probs.skip_probs);
 
     // Inter-frame probability updates (omitted on keyframes / intra-only).
     if !info.is_key_frame() && !info.is_intra_only() {
-        enc.write_prob_aligned4(&new_probs.inter_mode_prob, &old_probs.inter_mode_prob);
+        enc.write_prob_aligned4(&new_probs.inter_mode_prob, &mut old_probs.inter_mode_prob);
         if info.interp_filter == 4 {
             enc.write_prob_slice(
                 &new_probs.switchable_interp_prob,
-                &old_probs.switchable_interp_prob,
+                &mut old_probs.switchable_interp_prob,
             );
         }
-        enc.write_prob_slice(&new_probs.intra_inter_prob, &old_probs.intra_inter_prob);
+        enc.write_prob_slice(&new_probs.intra_inter_prob, &mut old_probs.intra_inter_prob);
 
         // `frame_reference_mode` (VP9 Spec 6.3.1): only coded when reference
         // sign biases allow compound inter prediction.
@@ -555,52 +652,55 @@ fn build_compressed_header(
         };
 
         if ref_mode == 2 {
-            enc.write_prob_slice(&new_probs.comp_inter_prob, &old_probs.comp_inter_prob);
+            enc.write_prob_slice(&new_probs.comp_inter_prob, &mut old_probs.comp_inter_prob);
         }
         if ref_mode != 1 {
-            enc.write_prob_slice(&new_probs.single_ref_prob, &old_probs.single_ref_prob);
+            enc.write_prob_slice(&new_probs.single_ref_prob, &mut old_probs.single_ref_prob);
         }
         if ref_mode != 0 {
-            enc.write_prob_slice(&new_probs.comp_ref_prob, &old_probs.comp_ref_prob);
+            enc.write_prob_slice(&new_probs.comp_ref_prob, &mut old_probs.comp_ref_prob);
         }
 
-        enc.write_prob_slice(&new_probs.y_mode_prob, &old_probs.y_mode_prob);
-        enc.write_prob_aligned4(&new_probs.partition_prob, &old_probs.partition_prob);
+        enc.write_prob_slice(&new_probs.y_mode_prob, &mut old_probs.y_mode_prob);
+        enc.write_prob_aligned4(&new_probs.partition_prob, &mut old_probs.partition_prob);
 
         // `mv_probs` (VP9 Spec 6.3.13): joints, then per-component
         // (sign, classes, class0, bits), then per-component (class0_fr, fr),
         // then (if high-precision) per-component (class0_hp, hp).
         for i in 0..3 {
-            enc.write_mv_prob_update(new_probs.joints[i], old_probs.joints[i]);
+            enc.write_mv_prob_update(new_probs.joints[i], &mut old_probs.joints[i]);
         }
         for comp in 0..2 {
-            enc.write_mv_prob_update(new_probs.sign[comp], old_probs.sign[comp]);
+            enc.write_mv_prob_update(new_probs.sign[comp], &mut old_probs.sign[comp]);
             for j in 0..10 {
                 let idx = comp * 10 + j;
-                enc.write_mv_prob_update(new_probs.classes[idx], old_probs.classes[idx]);
+                enc.write_mv_prob_update(new_probs.classes[idx], &mut old_probs.classes[idx]);
             }
-            enc.write_mv_prob_update(new_probs.class_0[comp], old_probs.class_0[comp]);
+            enc.write_mv_prob_update(new_probs.class_0[comp], &mut old_probs.class_0[comp]);
             for j in 0..10 {
                 let idx = comp * 10 + j;
-                enc.write_mv_prob_update(new_probs.prob_bits[idx], old_probs.prob_bits[idx]);
+                enc.write_mv_prob_update(new_probs.prob_bits[idx], &mut old_probs.prob_bits[idx]);
             }
         }
         for comp in 0..2 {
             for j in 0..6 {
                 let idx = comp * 6 + j;
-                enc.write_mv_prob_update(new_probs.class_0_fr[idx], old_probs.class_0_fr[idx]);
+                enc.write_mv_prob_update(new_probs.class_0_fr[idx], &mut old_probs.class_0_fr[idx]);
             }
             for j in 0..3 {
                 let idx = comp * 3 + j;
-                enc.write_mv_prob_update(new_probs.fr[idx], old_probs.fr[idx]);
+                enc.write_mv_prob_update(new_probs.fr[idx], &mut old_probs.fr[idx]);
             }
         }
         if info.allow_high_precision_mv {
             for comp in 0..2 {
-                enc.write_mv_prob_update(new_probs.class_0_hp[comp], old_probs.class_0_hp[comp]);
+                enc.write_mv_prob_update(
+                    new_probs.class_0_hp[comp],
+                    &mut old_probs.class_0_hp[comp],
+                );
                 enc.write_mv_prob_update(
                     new_probs.high_precision[comp],
-                    old_probs.high_precision[comp],
+                    &mut old_probs.high_precision[comp],
                 );
             }
         }
@@ -685,13 +785,15 @@ fn write_tile_info(bw: &mut BitWriter, info: &Vp9PictureSetup) {
 #[must_use]
 pub fn reconstruct_vp9_frame(info: &Vp9PictureSetup, tile_bitstream: &[u8]) -> Vec<u8> {
     let defaults = Vp9EntropyProbs::vp9_default();
+    let mut working = defaults.clone();
     reconstruct_vp9_frame_with_state(
         info,
         &defaults,
-        &defaults,
+        &mut working,
         &[1, 0, -1, -1],
         &[0, 0],
         !(!info.is_key_frame() && info.is_intra_only()),
+        info.is_error_resilient(),
         0x01,
         [0, 1, 2],
         tile_bitstream,
@@ -703,10 +805,11 @@ pub fn reconstruct_vp9_frame(info: &Vp9PictureSetup, tile_bitstream: &[u8]) -> V
 fn reconstruct_vp9_frame_with_state(
     info: &Vp9PictureSetup,
     new_probs: &Vp9EntropyProbs,
-    old_probs: &Vp9EntropyProbs,
+    old_probs: &mut Vp9EntropyProbs,
     old_ref_deltas: &[i8; 4],
     old_mode_deltas: &[i8; 2],
     show_frame: bool,
+    error_resilient: bool,
     refresh_frame_flags: u8,
     ref_frame_idx: [u8; 3],
     tile_bitstream: &[u8],
@@ -716,7 +819,6 @@ fn reconstruct_vp9_frame_with_state(
 
     let is_key = info.is_key_frame();
     let intra_only = !is_key && info.is_intra_only();
-    let error_resilient = info.is_error_resilient();
 
     // Uncompressed header prefix (VP9 Spec Section 6.2).
     bw.write_bits(0b10, 2); // frame_marker
@@ -773,7 +875,7 @@ fn reconstruct_vp9_frame_with_state(
     }
 
     if !error_resilient {
-        bw.write_bit(true); // refresh_frame_context
+        bw.write_bit(false); // refresh_frame_context: keep slot 0 at vp9_default()
         bw.write_bit(true); // frame_parallel_decoding_mode
     }
     bw.write_bits(0, 2); // frame_context_idx
@@ -933,5 +1035,123 @@ mod tests {
         assert_eq!(decoder.choose_write_slot(0x5000, [0, 1, 2]), 4);
         // New surface skips referenced slots [0, 1, 2] and picks oldest unreferenced slot (3).
         assert_eq!(decoder.choose_write_slot(0x9000, [0, 1, 2]), 3);
+    }
+
+    #[test]
+    fn vp9_default_comp_inter_prob_matches_spec() {
+        let defaults = Vp9EntropyProbs::vp9_default();
+        assert_eq!(defaults.comp_inter_prob, [239, 183, 119, 96, 41]);
+    }
+
+    #[test]
+    fn use_prev_frame_mvs_reflects_nvdec_flags() {
+        let base = Vp9PictureSetup {
+            bitstream_size: 16,
+            width: 1280,
+            height: 720,
+            flags: frame_flags::LAST_SHOW_FRAME,
+            ref_frame_sign_bias: [0; 4],
+            loop_filter_level: 0,
+            sharpness_level: 0,
+            base_q_index: 12,
+            y_dc_delta_q: 0,
+            uv_ac_delta_q: 0,
+            uv_dc_delta_q: 0,
+            lossless: false,
+            tx_mode: 3,
+            allow_high_precision_mv: true,
+            interp_filter: 0,
+            reference_mode: 0,
+            log2_tile_cols: 0,
+            log2_tile_rows: 0,
+            segmentation: Vp9Segmentation::default(),
+            mode_ref_delta_enabled: false,
+            ref_deltas: [1, 0, -1, -1],
+            mode_deltas: [0, 0],
+        };
+        assert!(base.use_prev_frame_mvs());
+
+        let mut hidden_prev = base.clone();
+        hidden_prev.flags = 0; // LAST_SHOW_FRAME == 0 (right after a hidden AltRef)
+        assert!(!hidden_prev.use_prev_frame_mvs());
+
+        for disallowed in [
+            frame_flags::IS_KEY_FRAME,
+            frame_flags::LAST_FRAME_IS_KEY_FRAME,
+            frame_flags::FRAME_SIZE_CHANGED,
+            frame_flags::ERROR_RESILIENT_MODE,
+            frame_flags::INTRA_ONLY,
+        ] {
+            let mut f = base.clone();
+            f.flags |= disallowed;
+            assert!(
+                !f.use_prev_frame_mvs(),
+                "flag {disallowed:#x} must disable use_prev_frame_mvs"
+            );
+        }
+    }
+
+    #[test]
+    fn mv_prob_update_preserves_even_defaults_and_encodes_odd_updates() {
+        use super::BoolEncoder;
+
+        // Unchanged even default (e.g. joints[0] == 32) must NOT emit an update
+        // or corrupt `old_prob` to 33.
+        let mut enc_same = BoolEncoder::new();
+        let mut old = 32u8;
+        enc_same.write_mv_prob_update(32, &mut old);
+        assert_eq!(old, 32);
+
+        // Changing from even default 32 -> odd updated probability 65 must emit
+        // the 7-bit literal and update `old_prob` to 65.
+        let mut enc_diff = BoolEncoder::new();
+        let mut old_diff = 32u8;
+        enc_diff.write_mv_prob_update(65, &mut old_diff);
+        assert_eq!(old_diff, 65);
+        assert!(enc_diff.finish().len() >= enc_same.finish().len());
+    }
+
+    #[test]
+    fn invisible_mv_barrier_decodes_without_disturbing_subsequent_frames() {
+        let tiles = &RED_VP9[21..];
+        let info = Vp9PictureSetup {
+            bitstream_size: u32::try_from(tiles.len()).unwrap(),
+            width: 64,
+            height: 64,
+            flags: frame_flags::IS_KEY_FRAME,
+            ref_frame_sign_bias: [0; 4],
+            loop_filter_level: 0,
+            sharpness_level: 0,
+            base_q_index: 33,
+            y_dc_delta_q: 0,
+            uv_ac_delta_q: 0,
+            uv_dc_delta_q: 0,
+            lossless: false,
+            tx_mode: 3,
+            allow_high_precision_mv: false,
+            interp_filter: 0,
+            reference_mode: 0,
+            log2_tile_cols: 0,
+            log2_tile_rows: 0,
+            segmentation: Vp9Segmentation::default(),
+            mode_ref_delta_enabled: true,
+            ref_deltas: [1, 0, -1, -1],
+            mode_deltas: [0, 0],
+        };
+
+        let mut decoder = FfmpegVp9Decoder::new().expect("open VP9 decoder");
+        let mut out = FrameBuffer::new(64, 64);
+        assert!(decoder.decode(&info, &mut out, tiles));
+        assert!(
+            decoder
+                .inner
+                .send_packet_only(&super::INVISIBLE_MV_BARRIER_FRAME),
+            "invisible MV barrier packet must be accepted cleanly by libavcodec"
+        );
+        assert!(
+            decoder.decode(&info, &mut out, tiles),
+            "subsequent frames must continue decoding cleanly after barrier"
+        );
+        assert_ne!(out.y_plane()[0], 0);
     }
 }
