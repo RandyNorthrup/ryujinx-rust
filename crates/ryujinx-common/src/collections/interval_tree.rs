@@ -646,7 +646,7 @@ mod tests {
 
         let mut results = Vec::new();
         tree.get_at_point(&25, &mut results);
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [&str; 0]);
     }
 
     #[test]

@@ -46,7 +46,7 @@ const UBO_SLOT_COUNT: usize = 7;
 /// Single 2D image slice descriptor passed to [`copy_ms_to_non_ms`] and
 /// [`copy_non_ms_to_ms`].
 #[derive(Clone, Copy)]
-pub(crate) struct MsaaCopySlice {
+pub struct MsaaCopySlice {
     /// Backing Vulkan image handle.
     pub image: vk::Image,
     /// Current Vulkan image layout (`UNDEFINED` or `GENERAL`).
@@ -73,6 +73,7 @@ pub(crate) struct MsaaCopySlice {
     pub is_3d: bool,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MsaaDrawKind {
     ColorToMs,
@@ -90,7 +91,7 @@ struct MsaaGraphicsPipeKey {
 }
 
 /// Cached Vulkan objects for MSAA <-> Non-MSAA sample pack/unpack passes.
-pub(crate) struct MsaaCopyCache {
+pub struct MsaaCopyCache {
     params_buf: vk::Buffer,
     params_alloc: Option<Allocation>,
     sampler_nearest: vk::Sampler,
@@ -114,7 +115,7 @@ pub(crate) struct MsaaCopyCache {
 /// Map a guest sample count to `(samples_in_x_log2, samples_in_y_log2)` matching
 /// Tegra X1's MSAA sample grid and C# `HelperShader.GetSampleCountXYLog2`.
 #[must_use]
-pub(crate) const fn sample_count_xy_log2(samples: u32) -> (i32, i32) {
+pub const fn sample_count_xy_log2(samples: u32) -> (i32, i32) {
     match samples {
         2 => (1, 0),  // 2x1
         4 => (1, 1),  // 2x2
@@ -129,7 +130,7 @@ pub(crate) const fn sample_count_xy_log2(samples: u32) -> (i32, i32) {
 /// Map an uncompressed color format's bytes-per-pixel to a format-compatible
 /// raw unsigned-integer `VkFormat` for bit-exact copy views.
 #[must_use]
-pub(crate) const fn raw_uint_format_for_bpp(bpp: u32) -> Option<vk::Format> {
+pub const fn raw_uint_format_for_bpp(bpp: u32) -> Option<vk::Format> {
     match bpp {
         1 => Some(vk::Format::R8_UINT),
         2 => Some(vk::Format::R16_UINT),
@@ -529,7 +530,7 @@ fn slice_barrier(
 /// # Errors
 ///
 /// Returns [`VulkanError`] if view, pipeline, descriptor, or command recording fails.
-pub(crate) fn copy_ms_to_non_ms(
+pub fn copy_ms_to_non_ms(
     device: &VulkanDevice,
     src: &MsaaCopySlice,
     dst: &MsaaCopySlice,
@@ -551,7 +552,7 @@ pub(crate) fn copy_ms_to_non_ms(
 /// # Errors
 ///
 /// Returns [`VulkanError`] if view, pipeline, descriptor, or command recording fails.
-pub(crate) fn copy_non_ms_to_ms(
+pub fn copy_non_ms_to_ms(
     device: &VulkanDevice,
     src: &MsaaCopySlice,
     dst: &MsaaCopySlice,

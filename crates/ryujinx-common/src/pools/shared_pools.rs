@@ -24,7 +24,7 @@ mod tests {
     fn default_pool_creates() {
         let pool = default_pool::<Vec<u8>>();
         let v = pool.allocate();
-        assert!(v.is_empty());
+        assert_eq!(v, [] as [u8; 0]);
         pool.release(v);
     }
 }

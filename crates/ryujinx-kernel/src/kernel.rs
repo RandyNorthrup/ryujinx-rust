@@ -484,10 +484,12 @@ const SHARED_MEMORY_POOL_BASE: u64 = 0x3_0400_0000;
 const SHARED_MEMORY_POOL_SIZE: u64 = 512 * 1024 * 1024;
 
 /// Maps a Switch DRAM size (`4`, `6`, `8`, or `12` GiB) to the kernel's
-/// application physical memory pool size in bytes, mirroring Horizon's
-/// `KSystemControl::GetApplicationPoolSize` (`MemoryArrange4GiB` = 3285 MiB,
-/// `MemoryArrange6GiB` = 4916 MiB, `MemoryArrange8GiB` = 6964 MiB, and
-/// `MemoryArrange12GiB` = 10240 MiB for HD texture packs / heavy mods).
+/// application physical memory pool size in bytes.
+///
+/// Mirrors Horizon's `KSystemControl::GetApplicationPoolSize`
+/// (`MemoryArrange4GiB` = 3285 MiB, `MemoryArrange6GiB` = 4916 MiB,
+/// `MemoryArrange8GiB` = 6964 MiB, and `MemoryArrange12GiB` = 10240 MiB for
+/// HD texture packs / heavy mods).
 #[must_use]
 pub const fn dram_pool_size_bytes(dram_gib: u32) -> u64 {
     match dram_gib {
@@ -2350,7 +2352,10 @@ impl KernelContext {
             }
             svc::CREATE_TRANSFER_MEMORY => self.svc_create_transfer_memory(guest, pid),
             svc::CREATE_CODE_MEMORY => self.svc_create_code_memory(guest, pid),
-            svc::CONTROL_CODE_MEMORY => self.svc_control_code_memory(guest, pid),
+            svc::CONTROL_CODE_MEMORY => {
+                self.svc_control_code_memory(guest, pid);
+                Ok(())
+            }
             svc::MAP_PHYSICAL_MEMORY => {
                 let address = guest.read_register(0);
                 let size = guest.read_register(1);
@@ -2672,6 +2677,7 @@ impl KernelContext {
 
     /// Writes the `MemoryInfo` for the queried address into guest memory.
     fn svc_query_memory(&self, guest: &mut impl GuestContext, pid: u64) -> Result<(), SvcError> {
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let info_ptr = guest.read_register(0);
         let address = guest.read_register(2);
         let info = self
@@ -2681,7 +2687,6 @@ impl KernelContext {
             .page_table
             .query_memory(address);
 
-        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
             eprintln!(
                 "[querymem] addr={:#x} -> base={:#x} size={:#x} state={} perm={:#x}",
@@ -2707,12 +2712,12 @@ impl KernelContext {
     }
 
     fn svc_output_debug_string(&mut self, guest: &mut impl GuestContext) {
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let ptr = guest.read_register(0);
         let len = guest.read_register(1) as usize;
         let bytes = guest.read_memory(ptr, len);
         let text = String::from_utf8_lossy(&bytes).into_owned();
         // The guest's diagnostic channel; surface it like C# `Logger` does.
-        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
             eprintln!("[guest] {text}");
         }
@@ -2824,25 +2829,22 @@ impl KernelContext {
 
         let id = self.next_object_id;
         self.next_object_id += 1;
-        let handle = match self
+        let Ok(handle) = self
             .processes
             .get_mut(&pid)
             .ok_or(SvcError::NoContext)?
             .handle_table
             .generate_handle(KObjectId::TransferMemory(id))
-        {
-            Ok(h) => h,
-            Err(_) => {
-                if let Some(process) = self.processes.get_mut(&pid) {
-                    let _ = process.page_table.unborrow_transfer_memory(address, size);
-                }
-                guest.write_register(
-                    0,
-                    u64::from(kernel_result::HANDLE_TABLE_FULL.error_code() as u32),
-                );
-                guest.write_register(1, 0);
-                return Ok(());
+        else {
+            if let Some(process) = self.processes.get_mut(&pid) {
+                let _ = process.page_table.unborrow_transfer_memory(address, size);
             }
+            guest.write_register(
+                0,
+                u64::from(kernel_result::HANDLE_TABLE_FULL.error_code() as u32),
+            );
+            guest.write_register(1, 0);
+            return Ok(());
         };
         self.transfer_memories.insert(
             id,
@@ -2904,7 +2906,7 @@ impl KernelContext {
                 && info.permission == KMemoryPermission::READ_AND_WRITE
                 && info.attribute == MemoryAttribute::NONE;
             if is_valid_rw {
-                let fill_chunk = [0xFFu8; 0x10000];
+                let fill_chunk = [0xFFu8; 0x4000];
                 let mut offset = 0u64;
                 while offset < size {
                     let chunk_len = ((size - offset) as usize).min(fill_chunk.len());
@@ -2924,22 +2926,19 @@ impl KernelContext {
 
         let id = self.next_object_id;
         self.next_object_id += 1;
-        let handle = match self
+        let Ok(handle) = self
             .processes
             .get_mut(&pid)
             .ok_or(SvcError::NoContext)?
             .handle_table
             .generate_handle(KObjectId::CodeMemory(id))
-        {
-            Ok(h) => h,
-            Err(_) => {
-                if let Some(process) = self.processes.get_mut(&pid) {
-                    let _ = process.page_table.unborrow_code_memory(address, size);
-                }
-                guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
-                guest.write_register(1, 0);
-                return Ok(());
+        else {
+            if let Some(process) = self.processes.get_mut(&pid) {
+                let _ = process.page_table.unborrow_code_memory(address, size);
             }
+            guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+            guest.write_register(1, 0);
+            return Ok(());
         };
         self.code_memories
             .insert(id, KCodeMemory::new_borrowed(pid, address, page_list));
@@ -2951,11 +2950,7 @@ impl KernelContext {
     /// `svcControlCodeMemory(handle, op, address, size, permission)` (`0x4C`):
     /// map or unmap a `KCodeMemory` object as writable (`Map`/`Unmap`) or
     /// executable (`MapToOwner`/`UnmapFromOwner`). Mirrors C# `Syscall.ControlCodeMemory`.
-    fn svc_control_code_memory(
-        &mut self,
-        guest: &mut impl GuestContext,
-        pid: u64,
-    ) -> Result<(), SvcError> {
+    fn svc_control_code_memory(&mut self, guest: &mut impl GuestContext, pid: u64) {
         use ryujinx_horizon_common::kernel_result;
         let handle = guest.read_register(0) as i32;
         let op = guest.read_register(1) as u32;
@@ -2970,12 +2965,12 @@ impl KernelContext {
             .and_then(|p| p.handle_table.get_object(handle))
         else {
             guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
-            return Ok(());
+            return;
         };
 
         let Some(mut cmem) = self.code_memories.remove(&id) else {
             guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
-            return Ok(());
+            return;
         };
 
         let result = (|| -> Result<(), ryujinx_horizon_common::Result> {
@@ -3052,7 +3047,6 @@ impl KernelContext {
 
         self.code_memories.insert(id, cmem);
         guest.write_register(0, result.err().map_or(0, result_code_x0));
-        Ok(())
     }
 
     /// Map a guest `KCodeMemory` handle for HLE `jit:u` (`CreateJitEnvironment`):
@@ -3300,6 +3294,7 @@ impl KernelContext {
         pid: u64,
         current_tid: ThreadId,
     ) -> Result<(), SvcError> {
+        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let handles_ptr = guest.read_register(1);
         let count = guest.read_register(2) as usize;
 
@@ -3329,7 +3324,6 @@ impl KernelContext {
             targets.push(target);
         }
 
-        static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
             for (chunk, target) in bytes.chunks_exact(4).zip(&targets) {
                 let handle = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -3530,6 +3524,7 @@ impl KernelContext {
     #[allow(clippy::too_many_lines)]
     fn svc_get_info(&mut self, guest: &mut impl GuestContext, pid: u64, current_tid: ThreadId) {
         use ryujinx_horizon_common::kernel_result;
+        static GETINFO_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
         let info_id = guest.read_register(1);
         let handle = guest.read_register(2) as u32 as i32;
@@ -3652,7 +3647,6 @@ impl KernelContext {
                     }
                 });
 
-        static GETINFO_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let getinfo_trace =
             *GETINFO_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GETINFO_TRACE").is_some());
         match outcome {
@@ -6319,7 +6313,7 @@ mod tests {
         kernel.start_thread(tid);
         let mut guest = MockGuest::new();
 
-        let layout = kernel.process(pid).unwrap().page_table.layout().clone();
+        let layout = *kernel.process(pid).unwrap().page_table.layout();
         let heap = layout.heap_region_start;
         guest.memory_base = heap;
         guest.memory = vec![0; 0x2000];
@@ -6341,13 +6335,13 @@ mod tests {
         assert!(guest.memory.iter().all(|&b| b == 0xFF));
 
         // Pick two free regions inside the user address space outside heap & alias.
-        let rw_addr = layout.aslr_region_start;
-        let rx_addr = layout.aslr_region_start + 0x1_0000;
+        let writable_addr = layout.aslr_region_start;
+        let exec_addr = layout.aslr_region_start + 0x1_0000;
 
-        // ControlCodeMemory(handle, Map=0, rw_addr, 0x2000, RW).
+        // ControlCodeMemory(handle, Map=0, writable_addr, 0x2000, RW).
         guest.write_register(0, handle as u64);
         guest.write_register(1, 0);
-        guest.write_register(2, rw_addr);
+        guest.write_register(2, writable_addr);
         guest.write_register(3, 0x2000);
         guest.write_register(4, u64::from(KMemoryPermission::READ_AND_WRITE.bits()));
         kernel
@@ -6359,15 +6353,15 @@ mod tests {
                 .process(pid)
                 .unwrap()
                 .page_table
-                .query_memory(rw_addr)
+                .query_memory(writable_addr)
                 .state,
             MemoryState::CODE_WRITABLE
         );
 
-        // ControlCodeMemory(handle, MapToOwner=1, rx_addr, 0x2000, RX).
+        // ControlCodeMemory(handle, MapToOwner=1, exec_addr, 0x2000, RX).
         guest.write_register(0, handle as u64);
         guest.write_register(1, 1);
-        guest.write_register(2, rx_addr);
+        guest.write_register(2, exec_addr);
         guest.write_register(3, 0x2000);
         guest.write_register(4, u64::from(KMemoryPermission::READ_AND_EXECUTE.bits()));
         kernel
@@ -6379,7 +6373,7 @@ mod tests {
                 .process(pid)
                 .unwrap()
                 .page_table
-                .query_memory(rx_addr)
+                .query_memory(exec_addr)
                 .state,
             MemoryState::CODE_READ_ONLY
         );
@@ -6387,7 +6381,7 @@ mod tests {
         // Unmap both aliases and close the handle -> source heap restored to RW.
         guest.write_register(0, handle as u64);
         guest.write_register(1, 2); // Unmap
-        guest.write_register(2, rw_addr);
+        guest.write_register(2, writable_addr);
         guest.write_register(3, 0x2000);
         guest.write_register(4, 0);
         kernel
@@ -6397,7 +6391,7 @@ mod tests {
 
         guest.write_register(0, handle as u64);
         guest.write_register(1, 3); // UnmapFromOwner
-        guest.write_register(2, rx_addr);
+        guest.write_register(2, exec_addr);
         guest.write_register(3, 0x2000);
         guest.write_register(4, 0);
         kernel

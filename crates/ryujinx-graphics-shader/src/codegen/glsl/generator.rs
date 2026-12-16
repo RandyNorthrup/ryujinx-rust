@@ -36,23 +36,21 @@ pub fn generate(
     declarations::declare(&mut context, info);
 
     // Forward-declare non-main functions.
-    if !info.functions.is_empty() {
-        for i in 1..info.functions.len() {
-            let sig = get_function_signature(&context, &info.functions[i], None);
+    if let Some((main_fn, other_fns)) = info.functions.split_first() {
+        for func in other_fns {
+            let sig = get_function_signature(&context, func, None);
             context.append_line(&format!("{sig};"));
         }
         context.append_line_empty();
 
         // Define non-main functions.
-        for i in 1..info.functions.len() {
-            print_function(&mut context, arena, &info.functions[i], None);
+        for func in other_fns {
+            print_function(&mut context, arena, func, None);
             context.append_line_empty();
         }
-    }
 
-    // Main function.
-    if !info.functions.is_empty() {
-        print_function(&mut context, arena, &info.functions[0], Some("main"));
+        // Main function.
+        print_function(&mut context, arena, main_fn, Some("main"));
     }
 
     context.get_code()

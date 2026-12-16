@@ -54,7 +54,7 @@ struct HostFile {
 
 impl IFile for HostFile {
     fn size(&self) -> u64 {
-        self.file.metadata().map(|m| m.len()).unwrap_or(0)
+        self.file.metadata().map_or(0, |m| m.len())
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {

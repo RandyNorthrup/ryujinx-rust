@@ -52,7 +52,22 @@ struct BoundAttachment {
     layout: Arc<Mutex<vk::ImageLayout>>,
 }
 
+type SeparateTextureArray = (u64, u64, Arc<BTreeMap<usize, TextureArraySlot>>);
+type SeparateImageArray = (u64, u64, Arc<BTreeMap<usize, ImageArraySlot>>);
+type WriteRun = (
+    u32,
+    u32,
+    u32,
+    vk::DescriptorType,
+    u32,
+    u8,
+    usize,
+    usize,
+    bool,
+);
+
 /// Accumulated draw and compute state on [`VulkanPipeline`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 struct PipelineState {
     /// Monotonic id of the bound program (0 when none bound).
@@ -75,10 +90,10 @@ struct PipelineState {
     image_buffers: HashMap<u32, (vk::BufferView, BufferHandle)>,
     /// Separate-set (`set >= 4`) texture/sampler/texel-buffer arrays keyed by
     /// descriptor set index as `(array_id, version, sparse_slots)`.
-    separate_texture_arrays: HashMap<u32, (u64, u64, Arc<BTreeMap<usize, TextureArraySlot>>)>,
+    separate_texture_arrays: HashMap<u32, SeparateTextureArray>,
     /// Separate-set (`set >= 4`) storage-image/buffer-image arrays keyed by
     /// descriptor set index as `(array_id, version, sparse_slots)`.
-    separate_image_arrays: HashMap<u32, (u64, u64, Arc<BTreeMap<usize, ImageArraySlot>>)>,
+    separate_image_arrays: HashMap<u32, SeparateImageArray>,
     /// Uniform-buffer bindings keyed by descriptor binding index.
     uniform_buffers: HashMap<u32, BufferRange>,
     /// Storage-buffer bindings keyed by descriptor binding index.
@@ -220,6 +235,7 @@ impl PipelineState {
                 }
                 ds.format
             });
+        drop(live);
 
         if view_count == 0 {
             return None;
@@ -1337,29 +1353,9 @@ impl VulkanPipeline {
             let mut img_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
             let mut texel_views: Vec<vk::BufferView> = Vec::new();
             // (start_binding, next_binding, dst_array_element, ty, stage_flags_raw, kind, slice_start, slice_len, can_coalesce)
-            let mut write_runs: Vec<(
-                u32,
-                u32,
-                u32,
-                vk::DescriptorType,
-                u32,
-                u8,
-                usize,
-                usize,
-                bool,
-            )> = Vec::with_capacity(8);
+            let mut write_runs: Vec<WriteRun> = Vec::with_capacity(8);
 
-            let push_run = |runs: &mut Vec<(
-                u32,
-                u32,
-                u32,
-                vk::DescriptorType,
-                u32,
-                u8,
-                usize,
-                usize,
-                bool,
-            )>,
+            let push_run = |runs: &mut Vec<WriteRun>,
                             binding: u32,
                             dst_array_element: u32,
                             ty: vk::DescriptorType,
@@ -2270,6 +2266,7 @@ impl VulkanPipeline {
                 )
                 .expect("cached graphics pipeline");
             let retired = cache.drain_retired();
+            drop(cache);
             (pipe, retired)
         };
 
@@ -2662,7 +2659,8 @@ impl VulkanPipeline {
             self.buffers
                 .mark_handles_used(&resolved.used_handles, actual_sub_id);
             if direct_quad_ib.is_some() {
-                if let Some((_, handle)) = *self.quad_ib.lock().expect("quad_ib lock") {
+                let quad_ib = *self.quad_ib.lock().expect("quad_ib lock");
+                if let Some((_, handle)) = quad_ib {
                     self.buffers.mark_handles_used(&[handle], actual_sub_id);
                 }
             }
@@ -3067,6 +3065,7 @@ impl Pipeline for VulkanPipeline {
             pc_bytes[4..8].copy_from_slice(&color.green.to_le_bytes());
             pc_bytes[8..12].copy_from_slice(&color.blue.to_le_bytes());
             pc_bytes[12..16].copy_from_slice(&color.alpha.to_le_bytes());
+            #[allow(clippy::cast_precision_loss)]
             let vp = vk::Viewport {
                 x: 0.0,
                 y: 0.0,
@@ -3201,6 +3200,7 @@ impl Pipeline for VulkanPipeline {
             };
             let mut pc_bytes = [0u8; 16];
             pc_bytes[0..4].copy_from_slice(&depth_value.to_le_bytes());
+            #[allow(clippy::cast_precision_loss)]
             let vp = vk::Viewport {
                 x: 0.0,
                 y: 0.0,

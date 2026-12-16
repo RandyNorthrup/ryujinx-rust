@@ -283,7 +283,7 @@ fn get_block(
 /// Returns `(found, index)` where `index` is the position of the last block
 /// examined (`0` for an empty list) -- the caller uses it as the insertion
 /// anchor exactly like the `out` parameter of the C# `BinarySearch`.
-fn binary_search(arena: &[Block], order: &[usize], address: u64) -> (bool, usize) {
+const fn binary_search(arena: &[Block], order: &[usize], address: u64) -> (bool, usize) {
     let mut index = 0usize;
     let mut left = 0usize;
     let mut right = order.len(); // exclusive
@@ -580,10 +580,10 @@ fn set_user_attribute_uses(
                             );
                         }
                     }
-                    attribute_consts::VIEWPORT_MASK => {
-                        if definitions.stage != ShaderStage::Fragment {
-                            context.set_used_feature(FeatureFlags::VIEWPORT_MASK);
-                        }
+                    attribute_consts::VIEWPORT_MASK
+                        if definitions.stage != ShaderStage::Fragment =>
+                    {
+                        context.set_used_feature(FeatureFlags::VIEWPORT_MASK);
                     }
                     _ => {}
                 }
@@ -594,10 +594,8 @@ fn set_user_attribute_uses(
                             context.set_used_feature(FeatureFlags::FRAG_COORD_XY);
                         }
                     }
-                    attribute_consts::INSTANCE_ID => {
-                        if definitions.stage == ShaderStage::Vertex {
-                            context.set_used_feature(FeatureFlags::INSTANCE_ID);
-                        }
+                    attribute_consts::INSTANCE_ID if definitions.stage == ShaderStage::Vertex => {
+                        context.set_used_feature(FeatureFlags::INSTANCE_ID);
                     }
                     _ => {}
                 }
@@ -872,8 +870,8 @@ fn propagate_push_op(
                 PathBlockState::pop_push_op(branch_stack.len()),
             );
 
-            for index in local_push_op_index..push_ops_count {
-                let current_push_op = blocks[current].push_op_codes[index].op;
+            for push_op in &blocks[current].push_op_codes[local_push_op_index..] {
+                let current_push_op = push_op.op;
                 let push_merge_type = get_merge_type_from_push(current_push_op.name);
                 branch_stack.push((current_push_op.get_absolute_address(), push_merge_type));
             }

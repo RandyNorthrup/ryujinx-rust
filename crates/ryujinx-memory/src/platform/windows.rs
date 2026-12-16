@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Memory::{
 };
 
 /// Convert `MemoryPermission` to Windows memory protection constants.
-fn to_win_protection(perm: MemoryPermission) -> u32 {
+const fn to_win_protection(perm: MemoryPermission) -> u32 {
     if perm.contains(MemoryPermission::EXECUTE) {
         if perm.contains(MemoryPermission::WRITE) {
             PAGE_EXECUTE_READWRITE
@@ -101,7 +101,7 @@ pub fn reprotect(address: *mut u8, size: usize, permission: MemoryPermission) ->
     let mut old_protection: u32 = 0;
 
     // SAFETY: address must be within an allocated region.
-    let ret = unsafe { VirtualProtect(address.cast(), size, protection, &mut old_protection) };
+    let ret = unsafe { VirtualProtect(address.cast(), size, protection, &raw mut old_protection) };
 
     if ret == 0 {
         return Err(MemoryError::ProtectionFailed {
@@ -137,6 +137,6 @@ pub fn get_page_size() -> usize {
 
     let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: GetSystemInfo always succeeds with a valid pointer.
-    unsafe { GetSystemInfo(&mut info) };
+    unsafe { GetSystemInfo(&raw mut info) };
     info.dwPageSize as usize
 }

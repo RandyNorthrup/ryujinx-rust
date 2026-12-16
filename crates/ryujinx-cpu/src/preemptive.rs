@@ -216,14 +216,18 @@ fn condvar_wait_and_park(
     let tag = u32::try_from(ctx.get_x(2) & 0xFFFF_FFFF).unwrap_or(0);
     // `x3` timeout (ns): 0 = don't block, < 0 = wait forever, > 0 = wait with a deadline.
     let timeout = i64::from_ne_bytes(ctx.get_x(3).to_ne_bytes());
-    {
+    let wait_gen = {
         let mut k = kernel.lock().expect("kernel");
         k.condvar_wait(mutex, cond_var, tag, tid, timeout);
         if timeout > 0 {
-            let wait_gen = k.current_wait_generation(tid);
-            let ns = u64::try_from(timeout).unwrap_or(u64::MAX);
-            time_manager.schedule_future_invocation_gen(tid, wait_gen, Duration::from_nanos(ns));
+            Some(k.current_wait_generation(tid))
+        } else {
+            None
         }
+    };
+    if let Some(wait_gen) = wait_gen {
+        let ns = u64::try_from(timeout).unwrap_or(u64::MAX);
+        time_manager.schedule_future_invocation_gen(tid, wait_gen, Duration::from_nanos(ns));
     }
     if timeout != 0 {
         park_until_runnable(kernel, tid);

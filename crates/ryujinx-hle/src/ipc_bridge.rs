@@ -22,9 +22,11 @@ use ryujinx_kernel::memory::KMemoryPermission;
 /// (populated by `ldr:ro` `LoadNro` and consulted by the JIT instruction reader).
 pub type DynamicCodeRanges = Arc<RwLock<Vec<(u64, u64)>>>;
 
-/// Callback invoked whenever dynamic guest code is mapped or unmapped (`ldr:ro`
-/// `LoadNro`/`UnloadNro`) so the JIT evicts any stale compiled blocks covering
-/// `[start_va, end_va)` across L1, L2, fast-table, and Tier-1 caches.
+/// Callback invoked whenever dynamic guest code is mapped or unmapped.
+///
+/// Triggered by `ldr:ro` (`LoadNro`/`UnloadNro`) so the JIT evicts any stale
+/// compiled blocks covering `[start_va, end_va)` across L1, L2, fast-table,
+/// and Tier-1 caches.
 pub type JitRangeInvalidator<'a> = dyn Fn(u64, u64) + Send + Sync + 'a;
 
 /// `NRO0` magic (`"NRO0"` little-endian).
@@ -32,11 +34,11 @@ const NRO0_MAGIC: u32 = 0x304F_524E;
 /// Guard page size placed on both sides of mapped NRO modules.
 const NRO_GUARD_SIZE: u64 = 0x4000;
 /// `RoResult::InsufficientAddressSpace` (module 22, description 2).
-const RO_INSUFFICIENT_ADDRESS_SPACE: u32 = (2 << 9) | 22;
+const RO_INSUFFICIENT_ADDRESS_SPACE: u32 = (2 << 9) | 0x16;
 /// `RoResult::InvalidSize` (module 22, description 1025).
-const RO_INVALID_SIZE: u32 = (1025 << 9) | 22;
+const RO_INVALID_SIZE: u32 = (1025 << 9) | 0x16;
 /// `RoResult::InvalidAddress` (module 22, description 1026).
-const RO_INVALID_ADDRESS: u32 = (1026 << 9) | 22;
+const RO_INVALID_ADDRESS: u32 = (1026 << 9) | 0x16;
 
 /// Size of the per-thread IPC message buffer (Switch TLS message region).
 pub const IPC_BUFFER_SIZE: usize = 0x100;
@@ -508,7 +510,7 @@ fn bridge_event_handles(
         let Some(readable) = server.event_readable(*handle) else {
             continue;
         };
-        let sig = readable.lock().map(|e| e.is_signaled()).unwrap_or(false);
+        let sig = readable.lock().is_ok_and(|e| e.is_signaled());
         if let Ok(kernel_handle) = kernel.register_service_event(pid, readable) {
             if ipc_trace_enabled() {
                 eprintln!(

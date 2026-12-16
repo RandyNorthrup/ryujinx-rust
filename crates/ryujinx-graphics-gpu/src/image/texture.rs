@@ -1890,11 +1890,15 @@ impl<R: Renderer> Texture<R> {
             if bound {
                 storage.active_bind_count.fetch_add(1, Ordering::AcqRel);
             } else {
-                let _ = storage.active_bind_count.try_update(
+                let mut cur = storage.active_bind_count.load(Ordering::Acquire);
+                while let Err(next) = storage.active_bind_count.compare_exchange_weak(
+                    cur,
+                    (cur - 1).max(0),
                     Ordering::AcqRel,
                     Ordering::Acquire,
-                    |c| Some((c - 1).max(0)),
-                );
+                ) {
+                    cur = next;
+                }
             }
         }
         self.with_group(|g| {

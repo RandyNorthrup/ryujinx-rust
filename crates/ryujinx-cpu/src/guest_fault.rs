@@ -468,7 +468,7 @@ unsafe fn report_host_x86_64(
             ] {
                 if val >= 0x800_0000
                     && val.saturating_add(64) <= guest_span
-                    && val.is_multiple_of(8)
+                    && val.trailing_zeros() >= 3
                     && is_host_readable(guest_base.wrapping_add(val), 64)
                 {
                     let mut buf = SigBuf::new();

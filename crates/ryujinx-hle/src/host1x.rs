@@ -40,10 +40,12 @@ struct SmmuState {
     mappings: Vec<SmmuMapping>,
 }
 
-/// 32-bit Host1x SMMU translating DMA addresses used by NVDEC and VIC registers
-/// into guest CPU virtual addresses in [`GuestMemoryView`]. When bound to the
-/// GPU's [`PhysicalMemory`], writes signal GPU memory tracking so the texture
-/// cache re-uploads decoded video surfaces to Vulkan/OpenGL.
+/// 32-bit Host1x SMMU translating DMA addresses into guest virtual addresses.
+///
+/// Translates addresses used by NVDEC and VIC registers into guest CPU virtual
+/// addresses in [`GuestMemoryView`]. When bound to the GPU's
+/// [`PhysicalMemory`], writes signal GPU memory tracking so the texture cache
+/// re-uploads decoded video surfaces to Vulkan/OpenGL.
 #[derive(Clone)]
 pub struct Host1xSmmu {
     view: GuestMemoryView,

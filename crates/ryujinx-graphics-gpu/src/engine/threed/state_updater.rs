@@ -2660,10 +2660,12 @@ fn compute_vertex_buffer_size(
         // For non-indexed draws, we can guess the size from the vertex count
         // and stride, matching C# `StateUpdater.UpdateVertexBufferState`:
         // `size = Math.Min(vbSize, (ulong)((firstInstance + drawFirstVertex + drawVertexCount) * stride));`
-        let guessed = (first_instance as i32)
-            .wrapping_add(draw_state.draw_first_vertex)
-            .wrapping_add(draw_state.draw_vertex_count)
-            .wrapping_mul(stride) as i64 as u64;
+        let guessed = i64::from(
+            (first_instance as i32)
+                .wrapping_add(draw_state.draw_first_vertex)
+                .wrapping_add(draw_state.draw_vertex_count)
+                .wrapping_mul(stride),
+        ) as u64;
 
         let mut size = vb_size.min(guessed);
         if size > VERTEX_BUFFER_SIZE_TO_MAPPED_SIZE_THRESHOLD {

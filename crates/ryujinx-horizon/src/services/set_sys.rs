@@ -347,7 +347,7 @@ mod tests {
             request: &request,
         });
         assert_eq!(missing.result, 0);
-        assert!(missing.output.is_empty());
+        assert_eq!(missing.output, [] as [u8; 0]);
     }
 
     #[test]
@@ -429,7 +429,7 @@ mod tests {
             request: &fw_req,
         });
         assert_eq!(fw.result, 0);
-        assert!(fw.output.is_empty());
+        assert_eq!(fw.output, [] as [u8; 0]);
         assert_eq!(fw.recv_data.len(), 0x100);
         assert_eq!(&fw.recv_data[0..3], &[22, 1, 0]);
 

@@ -947,7 +947,7 @@ mod tests {
         ] {
             let reply = call(&mut svc, id, &[0u8; 16]);
             assert_eq!(reply.result, 0, "cmd {id} acks Success");
-            assert!(reply.output.is_empty());
+            assert_eq!(reply.output, [] as [u8; 0]);
         }
     }
 
@@ -1049,7 +1049,7 @@ mod tests {
             request: &small,
         });
         assert_eq!(load_small.result, super::rc::INVALID_BUFFER_SIZE);
-        assert!(load_small.recv_data.is_empty());
+        assert_eq!(load_small.recv_data, [] as [u8; 0]);
     }
 
     #[test]

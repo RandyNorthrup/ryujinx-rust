@@ -91,7 +91,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
     }
 
     /// Configures the cache's memory and texture-count budgets according to the
-    /// user-selected [`VramUsageMode`] (Conservative / Balanced / Aggressive / HighEnd).
+    /// user-selected [`VramUsageMode`] (Conservative / Balanced / Aggressive / `HighEnd`).
     pub fn initialize_with_mode(
         &mut self,
         maximum_gpu_memory: u64,

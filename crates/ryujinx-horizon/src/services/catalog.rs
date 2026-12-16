@@ -128,11 +128,13 @@ impl IpcService for Ptm {
             }
             ptm_command::SET_MEASUREMENT_MODE => ServiceReply::ok(vec![]),
             ptm_command::OPEN_SESSION => {
+                #[allow(clippy::cast_possible_truncation)]
                 let celsius = (f64::from(self.milli_celsius) / 1000.0) as f32;
                 self.pending.push(Box::new(TsSession { celsius }));
                 ServiceReply::ok(vec![])
             }
             ptm_command::GET_TEMPERATURE_F32 => {
+                #[allow(clippy::cast_possible_truncation)]
                 let celsius = (f64::from(self.milli_celsius) / 1000.0) as f32;
                 ServiceReply::ok(celsius.to_le_bytes().to_vec())
             }
@@ -788,7 +790,7 @@ mod tests {
             &[0u8; 24],
         );
         assert_eq!(h.result, 0);
-        assert!(h.output.is_empty());
+        assert_eq!(h.output, [] as [u8; 0]);
 
         // Rejects buffers smaller than 0x384000 with NullInputBuffer.
         let mut small_req = HipcMessage::default();

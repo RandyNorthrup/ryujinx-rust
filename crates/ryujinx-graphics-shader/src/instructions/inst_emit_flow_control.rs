@@ -121,7 +121,7 @@ pub fn brx(context: &mut EmitterContext) {
         context.branch(lbl);
     } else {
         // Emit branches sequentially (descending by address).
-        targets.sort_by(|a, b| b.1.cmp(&a.1));
+        targets.sort_by_key(|t| std::cmp::Reverse(t.1));
         let mut last_addr = u64::MAX;
         let mut count = 0;
 

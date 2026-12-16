@@ -123,7 +123,7 @@ impl LoadedModule {
     }
 
     /// Trimmed uppercase build ID with trailing zero bytes removed (matching
-    /// IPSwitch `@nsobid-` and `<bid>.ips` filenames).
+    /// `IPSwitch` `@nsobid-` and `<bid>.ips` filenames).
     #[must_use]
     pub fn build_id_trimmed_hex(&self) -> String {
         let end = self
@@ -561,6 +561,6 @@ mod tests {
         assert_eq!(data.size, 0x1000);
         // A bare NSO carries no manifest, so no kernel capabilities -- the
         // executor falls back to a permissive default for it.
-        assert!(img.kernel_capabilities.is_empty());
+        assert_eq!(img.kernel_capabilities, [] as [u32; 0]);
     }
 }

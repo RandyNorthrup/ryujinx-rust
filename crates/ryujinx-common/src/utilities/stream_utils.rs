@@ -43,7 +43,7 @@ mod tests {
     fn stream_to_bytes_empty() {
         let mut cursor = Cursor::new(Vec::<u8>::new());
         let result = stream_to_bytes(&mut cursor).unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [u8; 0]);
     }
 
     #[test]

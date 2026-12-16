@@ -39,6 +39,7 @@ pub fn make_launch_params(user: u128) -> Vec<u8> {
 
 /// How `IApplicationFunctions::ExecuteProgram` selects the next program to launch
 /// (mirrors C# `Ryujinx.Horizon.Sdk.Am.Types.ProgramSpecifyKind`).
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ProgramSpecifyKind {
@@ -63,9 +64,11 @@ impl ProgramSpecifyKind {
     }
 }
 
-/// Persistent user-channel storage stack and program-relaunch state shared
-/// across sub-program launches within a multi-program title (e.g. *Super Mario
-/// 3D All-Stars*). Mirrors C# `Ryujinx.Horizon.Sdk.Am.UserChannelPersistence`.
+/// Persistent user-channel storage stack and program-relaunch state.
+///
+/// Shared across sub-program launches within a multi-program title (e.g.
+/// *Super Mario 3D All-Stars*). Mirrors C#
+/// `Ryujinx.Horizon.Sdk.Am.UserChannelPersistence`.
 #[derive(Debug)]
 pub struct UserChannelPersistence {
     user_channel_storages: Vec<Vec<u8>>,
@@ -122,7 +125,7 @@ impl UserChannelPersistence {
 
     /// Whether the user-channel stack is empty.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.user_channel_storages.is_empty()
     }
 
@@ -1222,7 +1225,7 @@ mod tests {
         ] {
             let reply = call(&mut csg, id, &[]);
             assert_eq!(reply.result, 0, "cmd {id} acks Success");
-            assert!(reply.output.is_empty());
+            assert_eq!(reply.output, [] as [u8; 0]);
         }
     }
 
@@ -1400,7 +1403,7 @@ mod tests {
             &2u32.to_le_bytes(),
         );
         assert_eq!(reply.result, 0);
-        assert!(reply.output.is_empty());
+        assert_eq!(reply.output, [] as [u8; 0]);
         assert_eq!(
             af.take_pending_objects().len(),
             1,
@@ -1494,7 +1497,7 @@ mod tests {
         ] {
             let reply = call(&mut af, id, &[0]);
             assert_eq!(reply.result, 0);
-            assert!(reply.output.is_empty());
+            assert_eq!(reply.output, [] as [u8; 0]);
         }
 
         // Game-play recording state round-trips: set true, then read it back.

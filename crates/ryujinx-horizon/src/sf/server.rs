@@ -1421,7 +1421,7 @@ mod tests {
         let reply = server.process(SM_HANDLE, &get).unwrap();
         let msg = HipcMessage::parse(&reply).unwrap();
         assert_ne!(CmifOutHeader::parse(&msg.raw_data).unwrap().result, 0);
-        assert!(msg.move_handles.is_empty());
+        assert_eq!(msg.move_handles, [] as [u32; 0]);
     }
 
     #[test]

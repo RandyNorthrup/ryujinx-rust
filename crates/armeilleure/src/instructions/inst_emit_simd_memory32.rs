@@ -81,8 +81,8 @@ pub fn emit_vldm(ctx: &mut ArmEmitterContext) {
         set_int_a32(ctx, op.rn as i32, new_n);
     }
 
-    let range = op.register_range;
-    let mut s_reg = if op.double_width {
+    let range = op.register_range as i32;
+    let base_s_reg = if op.double_width {
         (op.vd << 1) as i32
     } else {
         op.vd as i32
@@ -90,13 +90,12 @@ pub fn emit_vldm(ctx: &mut ArmEmitterContext) {
     let byte_size = 4i32;
     let mut offset = 0i32;
 
-    for _ in 0..range {
+    for s_reg in base_s_reg..(base_s_reg + range) {
         let off_op = ctx.ctx.const_i32(offset);
         let address = ctx.ctx.add(base_address, off_op);
         let vec = get_vec_a32(ctx, s_reg >> 2);
         emit_load_simd(ctx, address, vec, s_reg >> 2, s_reg & 3, WORD_SIZE_LOG2);
         offset += byte_size;
-        s_reg += 1;
     }
 }
 
@@ -120,8 +119,8 @@ pub fn emit_vstm(ctx: &mut ArmEmitterContext) {
         set_int_a32(ctx, op.rn as i32, new_n);
     }
 
-    let range = op.register_range;
-    let mut s_reg = if op.double_width {
+    let range = op.register_range as i32;
+    let base_s_reg = if op.double_width {
         (op.vd << 1) as i32
     } else {
         op.vd as i32
@@ -129,12 +128,11 @@ pub fn emit_vstm(ctx: &mut ArmEmitterContext) {
     let byte_size = 4i32;
     let mut offset = 0i32;
 
-    for _ in 0..range {
+    for s_reg in base_s_reg..(base_s_reg + range) {
         let off_op = ctx.ctx.const_i32(offset);
         let address = ctx.ctx.add(base_address, off_op);
         emit_store_simd(ctx, address, s_reg >> 2, s_reg & 3, WORD_SIZE_LOG2);
         offset += byte_size;
-        s_reg += 1;
     }
 }
 

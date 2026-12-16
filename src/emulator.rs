@@ -130,7 +130,7 @@ pub fn scan_game_library(dirs: &[PathBuf], keys_dir: Option<&Path>) -> Vec<Libra
             }
         }
     }
-    entries.sort_by(|a, b| a.meta.name.to_lowercase().cmp(&b.meta.name.to_lowercase()));
+    entries.sort_by_key(|e| e.meta.name.to_lowercase());
     entries
 }
 
@@ -276,7 +276,7 @@ impl LaunchOptions {
             effective.audio_time_stretching = stretch;
         }
         if let Some(ref dev) = self.cli_overrides.audio_output_device {
-            effective.audio_output_device = dev.clone();
+            effective.audio_output_device.clone_from(dev);
         }
         if let Some(port) = self.cli_overrides.gdb_port {
             effective.enable_gdb_stub = true;
@@ -334,7 +334,7 @@ pub struct PreparedSession {
     pub res_scale: f32,
     /// Initial master audio volume (`0.0..=1.0`).
     pub audio_volume: f32,
-    /// Shared live VSync / Turbo / Pause compositor control block.
+    /// Shared live `VSync` / Turbo / Pause compositor control block.
     pub compositor_control: Arc<CompositorControl>,
     /// Shared cooperative pause flag (`F5`) bound to the CPU executor.
     pub pause: Arc<std::sync::atomic::AtomicBool>,
@@ -553,7 +553,7 @@ impl PreparedSession {
                 m.turbo = false;
                 m.turbo_multiplier = config.turbo_speed_multiplier;
                 m.paused = false;
-                m.backend_label = "VULKAN".to_owned();
+                "VULKAN".clone_into(&mut m.backend_label);
             });
         }
 
@@ -594,6 +594,34 @@ impl PreparedSession {
         host.set_docked(config.docked_mode);
 
         let hid_state = host.hid_state();
+        let dsu_client = if config.dsu_enabled {
+            match ryujinx_input::DsuMotionClient::start(
+                &config.dsu_host,
+                config.dsu_port,
+                config.dsu_slot,
+            ) {
+                Ok(client) => {
+                    tracing::info!(
+                        host = %config.dsu_host,
+                        port = config.dsu_port,
+                        slot = config.dsu_slot,
+                        "connected Cemuhook/DSU motion client"
+                    );
+                    Some(Arc::new(client))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        host = %config.dsu_host,
+                        port = config.dsu_port,
+                        error = %err,
+                        "failed to start Cemuhook/DSU motion client"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         {
             let mut hid = hid_state.lock();
             hid.keyboard_as_player1 = config.keyboard_as_player1;
@@ -605,30 +633,8 @@ impl PreparedSession {
             for (btn, key_name) in &config.keyboard_bindings {
                 let _ = hid.keymap.apply_binding(btn, key_name);
             }
-            if config.dsu_enabled {
-                match ryujinx_input::DsuMotionClient::start(
-                    &config.dsu_host,
-                    config.dsu_port,
-                    config.dsu_slot,
-                ) {
-                    Ok(client) => {
-                        tracing::info!(
-                            host = %config.dsu_host,
-                            port = config.dsu_port,
-                            slot = config.dsu_slot,
-                            "connected Cemuhook/DSU motion client"
-                        );
-                        hid.dsu_client = Some(Arc::new(client));
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            host = %config.dsu_host,
-                            port = config.dsu_port,
-                            error = %err,
-                            "failed to start Cemuhook/DSU motion client"
-                        );
-                    }
-                }
+            if let Some(client) = dsu_client {
+                hid.dsu_client = Some(client);
             }
         }
 
@@ -1003,7 +1009,11 @@ pub fn run_headless(
             while !handle.is_finished() && std::time::Instant::now() < overall_deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            if !handle.is_finished() {
+            if handle.is_finished() {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("emulation thread panicked"))?
+            } else {
                 if has_shot_dir && gpu.presented_frames() > 0 {
                     final_shot_req.store(true, std::sync::atomic::Ordering::Release);
                     let shot_wait = std::time::Instant::now() + Duration::from_millis(750);
@@ -1049,10 +1059,6 @@ pub fn run_headless(
                         harness: HarnessOutcome::default(),
                     }
                 }
-            } else {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("emulation thread panicked"))?
             }
         } else {
             session.run_blocking()

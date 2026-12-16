@@ -2,7 +2,7 @@
 //!
 //! Renders a translucent telemetry card (`344 x 128` RGBA8) containing:
 //! - Live FPS, average frametime (ms), and 1% low FPS
-//! - Active VSync / Turbo / Paused badge, Resolution Scale, Docked/Handheld, Backend
+//! - Active `VSync` / Turbo / Paused badge, Resolution Scale, Docked/Handheld, Backend
 //! - Compiled / compiling shader & GPL fast-link count + process resident RAM (MiB)
 //! - 120-frame color-coded frametime sparkline graph (`16.7 ms` & `33.3 ms` guide lines)
 //!
@@ -26,7 +26,7 @@ pub struct HudMetadata {
     pub res_scale: f32,
     /// `true` = Docked (1080p), `false` = Handheld (720p).
     pub docked: bool,
-    /// Short VSync mode label (`"Switch"`, `"Unbound"`, `"120Hz"`).
+    /// Short `VSync` mode label (`"Switch"`, `"Unbound"`, `"120Hz"`).
     pub vsync_label: String,
     /// Whether Turbo Mode (`F4`) is active.
     pub turbo: bool,
@@ -93,7 +93,7 @@ impl HudOverlay {
         self.last_present = Some(now);
     }
 
-    /// Appends one explicit frametime sample in milliseconds (used by [`record_frame`]
+    /// Appends one explicit frametime sample in milliseconds (used by [`Self::record_frame`]
     /// and unit tests).
     pub fn push_frametime_ms(&mut self, dt_ms: f32) {
         if !dt_ms.is_finite() || dt_ms <= 0.0 {
@@ -172,7 +172,7 @@ impl HudOverlay {
         };
 
         // Line 1: FPS + Frametime + 1% Low.
-        let line1 = format!("FPS {:5.1}  {:4.1}ms  1%L {:4.1}", fps, avg_ms, low_1pct);
+        let line1 = format!("FPS {fps:5.1}  {avg_ms:4.1}ms  1%L {low_1pct:4.1}");
         draw_text(&mut self.canvas, 10, 9, &line1, 1, fps_col);
 
         // Status pill on top-right if PAUSED or TURBO.
@@ -211,12 +211,9 @@ impl HudOverlay {
 
         // Line 3: Pipelines/GPL telemetry.
         let line3 = if compiling_pipelines > 0 {
-            format!(
-                "PSO {} (+{})  GPL {}",
-                compiled_pipelines, compiling_pipelines, gpl_fast_links
-            )
+            format!("PSO {compiled_pipelines} (+{compiling_pipelines})  GPL {gpl_fast_links}")
         } else {
-            format!("PSO {} (GPL {})", compiled_pipelines, gpl_fast_links)
+            format!("PSO {compiled_pipelines} (GPL {gpl_fast_links})")
         };
         let pso_col = if compiling_pipelines > 0 {
             [250, 204, 21, 255]
@@ -236,14 +233,11 @@ impl HudOverlay {
                 [125, 211, 252, 255]
             };
             (
-                format!(
-                    "VRAM {}/{}M  RAM {}M",
-                    vram_used_mib, vram_budget_mib, ram_mib
-                ),
+                format!("VRAM {vram_used_mib}/{vram_budget_mib}M  RAM {ram_mib}M"),
                 col,
             )
         } else {
-            (format!("RAM {}M", ram_mib), [148, 163, 184, 255])
+            (format!("RAM {ram_mib}M"), [148, 163, 184, 255])
         };
         draw_text(&mut self.canvas, 10, 57, &vram_str, 1, vram_col);
 

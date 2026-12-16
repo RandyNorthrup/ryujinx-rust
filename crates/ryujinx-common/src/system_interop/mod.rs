@@ -109,7 +109,7 @@ pub fn host_volume_space(_path: &std::path::Path, _free: bool) -> Option<u64> {
 ///
 /// Without this on Windows, every `thread::sleep`, `thread::park_timeout`,
 /// `Condvar::wait_timeout`, and `Receiver::recv_timeout` quantizes to the
-/// 15.625 ms default OS clock tick — halving 60 Hz VSync to 32 Hz and slowing
+/// 15.625 ms default OS clock tick — halving 60 Hz `VSync` to 32 Hz and slowing
 /// 200 Hz (5 ms) `audren` ticks by 3x. On non-Windows hosts this is a zero-cost
 /// no-op.
 #[derive(Debug)]
@@ -122,6 +122,7 @@ impl TimerResolutionGuard {
     /// Request a host timer period of `target_ms` milliseconds (clamped to the
     /// OS-supported range on Windows) until this guard is dropped.
     #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
     pub fn new(target_ms: u32) -> Self {
         #[cfg(windows)]
         {
@@ -160,6 +161,7 @@ impl TimerResolutionGuard {
     /// Returns the active timer period in milliseconds on Windows, or `None`
     /// if inactive / non-Windows.
     #[must_use]
+    #[allow(clippy::unused_self)]
     pub const fn active_period_ms(&self) -> Option<u32> {
         #[cfg(windows)]
         {
@@ -186,9 +188,11 @@ impl Drop for TimerResolutionGuard {
     }
 }
 
-/// High-resolution waitable timer for sub-millisecond frame pacing on Windows
-/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, matching C# `PreciseSleepHelper`),
-/// falling back to `std::thread::park_timeout` on other platforms.
+/// High-resolution waitable timer for sub-millisecond frame pacing.
+///
+/// Uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` on Windows (matching C#
+/// `PreciseSleepHelper`), falling back to `std::thread::park_timeout` on other
+/// platforms.
 #[derive(Debug)]
 pub struct HighResSleepTimer {
     #[cfg(windows)]
@@ -204,6 +208,7 @@ unsafe impl Send for HighResSleepTimer {}
 impl HighResSleepTimer {
     /// Allocate a reusable high-resolution waitable timer handle.
     #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
     pub fn new() -> Self {
         #[cfg(windows)]
         {
@@ -232,6 +237,7 @@ impl HighResSleepTimer {
     }
 
     /// Sleep for approximately `duration` using the high-resolution timer.
+    #[allow(clippy::unused_self)]
     pub fn sleep(&self, duration: std::time::Duration) {
         if duration.is_zero() {
             return;

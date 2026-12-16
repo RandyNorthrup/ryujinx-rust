@@ -229,8 +229,8 @@ fn add_node_to_ast(
         let asg = ctx.arena.alloc_assignment(dest_vec, source);
         ctx.add_node(asg);
 
-        for i in 0..op.dests.len() {
-            let dest = ctx.get_operand(op.dests[i]);
+        for (i, &op_dest) in op.dests.iter().enumerate() {
+            let dest = ctx.get_operand(op_dest);
             let idx = ctx.arena.alloc_operand(OperandType::Constant, i as i32);
             ctx.arena.operand_mut(dest).var_type = dest_elem_type;
             let v_ext = ctx.arena.alloc_operation(

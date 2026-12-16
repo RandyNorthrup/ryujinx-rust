@@ -830,7 +830,7 @@ pub(crate) fn compose_layer_once(
 /// Acquire and post at most one queued buffer across the open layers in
 /// `displays` (newest layer first), returning the buffer's `swap_interval`.
 ///
-/// Called on each VSync cadence tick by [`VsyncCompositor`](super::display::VsyncCompositor)
+/// Called on each `VSync` cadence tick by [`VsyncCompositor`](super::display::VsyncCompositor)
 /// to mirror C# `SurfaceFlinger.Compose` (`SurfaceFlinger.cs:403`).
 pub(crate) fn compose_one_frame(displays: &SharedDisplay) -> Option<i32> {
     let (layer_ids, buffer_event) = {

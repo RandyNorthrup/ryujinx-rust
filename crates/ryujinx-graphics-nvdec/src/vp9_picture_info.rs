@@ -92,19 +92,19 @@ pub mod frame_flags {
     pub const INTRA_ONLY: u32 = 1 << 5;
 }
 
-fn read_u16(buf: &[u8], off: usize) -> u16 {
+const fn read_u16(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
-fn read_i16(buf: &[u8], off: usize) -> i16 {
+const fn read_i16(buf: &[u8], off: usize) -> i16 {
     i16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
-fn read_u32(buf: &[u8], off: usize) -> u32 {
+const fn read_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn read_i8(buf: &[u8], off: usize) -> i8 {
+const fn read_i8(buf: &[u8], off: usize) -> i8 {
     i8::from_ne_bytes([buf[off]])
 }
 

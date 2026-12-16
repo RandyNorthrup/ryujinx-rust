@@ -94,7 +94,7 @@ impl BsdSockAddr {
 
     /// Parse a 16-byte `sockaddr_in` buffer.
     #[must_use]
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    pub const fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 8 {
             return None;
         }

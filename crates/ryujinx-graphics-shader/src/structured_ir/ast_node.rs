@@ -534,7 +534,7 @@ impl AstArena {
     /// Combines the block's condition with `cond` via `LogicalAnd`
     /// (mirrors C# `AstBlock.AndCondition`).
     pub fn and_block_condition(&mut self, block: NodeId, cond: NodeId) {
-        let new_cond = if let Some(existing) = self.block_condition(block) {
+        let new_cond = self.block_condition(block).map_or(cond, |existing| {
             self.alloc_operation(
                 Instruction::LOGICAL_AND,
                 StorageKind::None,
@@ -543,16 +543,14 @@ impl AstArena {
                 vec![existing, cond],
                 2,
             )
-        } else {
-            cond
-        };
+        });
         self.set_block_condition(block, Some(new_cond));
     }
 
     /// Combines the block's condition with `cond` via `LogicalOr`
     /// (mirrors C# `AstBlock.OrCondition`).
     pub fn or_block_condition(&mut self, block: NodeId, cond: NodeId) {
-        let new_cond = if let Some(existing) = self.block_condition(block) {
+        let new_cond = self.block_condition(block).map_or(cond, |existing| {
             self.alloc_operation(
                 Instruction::LOGICAL_OR,
                 StorageKind::None,
@@ -561,9 +559,7 @@ impl AstArena {
                 vec![existing, cond],
                 2,
             )
-        } else {
-            cond
-        };
+        });
         self.set_block_condition(block, Some(new_cond));
     }
 

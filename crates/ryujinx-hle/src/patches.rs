@@ -1,11 +1,11 @@
-//! IPSwitch / Atmosphère `.pchtxt` text-format `ExeFS` patch loader.
+//! `IPSwitch` / Atmosphère `.pchtxt` text-format `ExeFS` patch loader.
 //!
-//! Supports the complete IPSwitch `.pchtxt` syntax used by 60 FPS mods,
+//! Supports the complete `IPSwitch` `.pchtxt` syntax used by 60 FPS mods,
 //! dynamic-resolution mods, ultrawide mods, and bug-fix patches:
 //! - `@nsobid-<hex>` target NSO module build-ID selector
 //! - `@flag offset_shift <hex>` (positive or negative signed hex shift, e.g. `0x100`, `-0x100`)
 //! - `@flag print_values`
-//! - `@enabled` / `@disabled` / `@stop` directives (with blank-line block reset matching IPSwitch)
+//! - `@enabled` / `@disabled` / `@stop` directives (with blank-line block reset matching `IPSwitch`)
 //! - `//` comments and `#` description lines
 //! - `<hex_offset> <hex_bytes>` and `<hex_offset> "ascii string"` null-terminated entries.
 
@@ -32,7 +32,7 @@ pub struct PchtxtPatch {
     pub records: Vec<PchtxtRecord>,
 }
 
-/// Parses an IPSwitch / Atmosphère `.pchtxt` document into a [`PchtxtPatch`].
+/// Parses an `IPSwitch` / Atmosphère `.pchtxt` document into a [`PchtxtPatch`].
 ///
 /// Returns `None` if no `@nsobid-` header is present.
 #[must_use]
@@ -260,13 +260,9 @@ fn split_first_whitespace(s: &str) -> Option<(&str, &str)> {
 
 fn parse_signed_int(tok: &str) -> Option<i64> {
     let t = tok.trim();
-    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = t.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, t)
-    };
+    let (neg, rest) = t
+        .strip_prefix('-')
+        .map_or_else(|| (false, t.strip_prefix('+').unwrap_or(t)), |r| (true, r));
     let val = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
         i64::from_str_radix(hex, 16).ok()?
     } else {

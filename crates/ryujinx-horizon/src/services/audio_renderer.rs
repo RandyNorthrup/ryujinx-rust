@@ -130,7 +130,7 @@ impl AudioRenderer {
     /// device session.
     fn render_frame(&mut self) {
         let mix = self.system.render_device_output(self.memory.as_ref());
-        if tracing::enabled!(tracing::Level::DEBUG) && self.next_buffer_tag.is_multiple_of(500) {
+        if tracing::enabled!(tracing::Level::DEBUG) && self.next_buffer_tag % 500 == 0 {
             let active_voices: Vec<_> = self
                 .system
                 .voices()
@@ -486,14 +486,11 @@ impl AudioDevice {
     }
 
     fn get_volume(&self, ctx: &ServiceContext) -> ServiceReply {
-        let volume = match ctx.request.send_data.first() {
-            Some(raw_name) => {
-                let name = decode_device_name(raw_name);
-                self.find_device_index(name, false)
-                    .map_or(0.0f32, |idx| self.devices[idx].volume)
-            }
-            None => 1.0f32,
-        };
+        let volume = ctx.request.send_data.first().map_or(1.0f32, |raw_name| {
+            let name = decode_device_name(raw_name);
+            self.find_device_index(name, false)
+                .map_or(0.0f32, |idx| self.devices[idx].volume)
+        });
         ServiceReply::ok(volume.to_le_bytes().to_vec())
     }
 }
@@ -569,10 +566,9 @@ impl AudioRendererManager {
         }
     }
 
-    /// Returns a host-side per-tick callback (for [`ServerManager::register_tick_hook`])
+    /// Returns a host-side per-tick callback (for [`crate::sf::server::ServerManager::register_tick_hook`])
     /// that signals `QuerySystemEvent` for every started [`AudioRenderer`] and
     /// prunes closed sessions (mirrors C# `AudioRendererManager.Worker`).
-    #[must_use]
     pub fn tick_hook(&self) -> Box<dyn FnMut() + Send> {
         let renderers = Arc::clone(&self.active_renderers);
         Box::new(move || {
@@ -1015,7 +1011,10 @@ mod tests {
         bad.sample_rate = 44_100;
         let reply = server.process(audren, &req(0, &bad.to_bytes())).unwrap();
         assert_ne!(out_result(&reply), 0);
-        assert!(HipcMessage::parse(&reply).unwrap().move_handles.is_empty());
+        assert_eq!(
+            HipcMessage::parse(&reply).unwrap().move_handles,
+            [] as [u32; 0]
+        );
     }
 
     /// `GetAudioDeviceService` and `GetAudioDeviceServiceWithRevisionInfo`

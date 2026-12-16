@@ -279,11 +279,11 @@ mod tests {
         buf[0x0C] = 0x80; // Application
         put(&mut buf, 0x10, &3u16.to_le_bytes());
 
-        for (i, id_byte) in [(0usize, 0x11u8), (1, 0x22), (2, 0x33)] {
-            let base = 0x20 + i * 0x38;
+        for (i, id_byte) in [(0u8, 0x11u8), (1, 0x22), (2, 0x33)] {
+            let base = 0x20 + usize::from(i) * 0x38;
             put(&mut buf, base + 0x20, &[id_byte; 16]);
             buf[base + 0x36] = 1; // Program
-            buf[base + 0x37] = i as u8; // id_offset
+            buf[base + 0x37] = i; // id_offset
         }
 
         let cnmt = Cnmt::read(&buf).unwrap();

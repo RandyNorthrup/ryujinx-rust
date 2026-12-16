@@ -129,7 +129,7 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
                 sources_count,
                 ..
             } => {
-                let mut new_sources = sources.clone();
+                let mut new_sources = sources;
                 let limit = sources_count.min(new_sources.len());
                 for s in &mut new_sources[..limit] {
                     if *s == prop_var {
@@ -146,10 +146,8 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
             }
             AstNodeData::Assignment {
                 source: asg_src, ..
-            } => {
-                if asg_src == prop_var {
-                    arena.set_assignment_source(use_node, source);
-                }
+            } if asg_src == prop_var => {
+                arena.set_assignment_source(use_node, source);
             }
             _ => {}
         }

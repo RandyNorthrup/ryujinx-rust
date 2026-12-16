@@ -523,7 +523,10 @@ fn scan_titles(firmware_dir: &Path, key_set: &KeySet) -> Result<Vec<TitleMeta>, 
             if let Some(cnmt) = parse_meta_nca(&data, key_set) {
                 titles.push(TitleMeta { cnmt });
             }
-        } else if name.ends_with(".nca") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nca"))
+        {
             registered_candidates.push(path);
         }
     }

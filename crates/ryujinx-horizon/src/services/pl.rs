@@ -324,7 +324,7 @@ mod tests {
         let archive = encrypt_bfttf(&payload);
         assert_eq!(decrypt_bfttf(&archive), payload);
         // A short archive yields nothing rather than panicking.
-        assert!(decrypt_bfttf(&[0u8; 4]).is_empty());
+        assert_eq!(decrypt_bfttf(&[0u8; 4]), [] as [u8; 0]);
     }
 
     #[test]

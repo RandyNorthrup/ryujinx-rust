@@ -28,7 +28,7 @@ pub struct AmiiboPreset {
     pub series_name: &'static str,
 }
 
-/// Curated virtual Amiibo presets covering top Switch titles (*TotK*, *BotW*,
+/// Curated virtual Amiibo presets covering top Switch titles (*`TotK`*, *`BotW`*,
 /// *Mario Odyssey*, *Splatoon 3*, *Animal Crossing*, *Metroid Dread*, *Smash*).
 pub const BUILTIN_AMIIBO_PRESETS: &[AmiiboPreset] = &[
     AmiiboPreset {

@@ -363,7 +363,7 @@ impl DiskCacheHostStorage {
         }
 
         let codegen_matches = header.codegen_version == CODEGEN_VERSION;
-        let toc_len = toc_file.metadata().map(|m| m.len()).unwrap_or(0);
+        let toc_len = toc_file.metadata().map_or(0, |m| m.len());
 
         let mut entries = Vec::new();
         let mut program_index = 0usize;
@@ -377,7 +377,7 @@ impl DiskCacheHostStorage {
             let mut toc_reader = BinarySerializer::new_reader(&mut toc_file);
             let data_offset: u64 = toc_reader.read_pod()?;
 
-            let data_len = data_file.metadata().map(|m| m.len()).unwrap_or(0);
+            let data_len = data_file.metadata().map_or(0, |m| m.len());
             if data_offset >= data_len {
                 return Err(DiskCacheLoadResult::FileCorruptedGeneric.into());
             }
@@ -503,12 +503,12 @@ impl DiskCacheHostStorage {
         let oas_size = core::mem::size_of::<OffsetAndSize>();
         let offset = toc_header_size + program_index * oas_size;
 
-        let toc_len = toc.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+        let toc_len = toc.metadata().map_or(0, |m| m.len()) as usize;
         if offset + oas_size > toc_len {
             return Ok(None);
         }
 
-        let data_len = data.metadata().map(|m| m.len()).unwrap_or(0);
+        let data_len = data.metadata().map_or(0, |m| m.len());
 
         toc.seek(SeekFrom::Start(offset as u64))?;
         let mut toc_reader = BinarySerializer::new_reader(&mut *toc);
@@ -580,8 +580,7 @@ impl DiskCacheHostStorage {
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
 
         // Build compressed section into buffer.
         let mut section_buf = Vec::new();
@@ -618,7 +617,7 @@ impl DiskCacheHostStorage {
                 (&mut toc_owned, &mut data_owned)
             };
 
-            if toc_file.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+            if toc_file.metadata().map_or(0, |m| m.len()) == 0 {
                 Self::create_toc(toc_file, TOCS_MAGIC, CODEGEN_VERSION, timestamp)?;
             }
 
@@ -722,7 +721,7 @@ impl DiskCacheHostStorage {
             (&mut toc_owned, &mut data_owned)
         };
 
-        if toc_file.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+        if toc_file.metadata().map_or(0, |m| m.len()) == 0 {
             Self::create_toc(toc_file, TOCH_MAGIC, 0, timestamp)?;
         }
 
@@ -780,7 +779,7 @@ impl DiskCacheHostStorage {
             reserved: 0,
         };
 
-        if file.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
+        if file.metadata().map_or(0, |m| m.len()) > 0 {
             file.seek(SeekFrom::Start(0))?;
             file.set_len(0)?;
         }
@@ -1071,7 +1070,10 @@ mod tests {
         assert_eq!(restored.textures[0].handle_index, 5);
         assert!(!restored.textures[0].separate);
 
-        assert!(restored.images.is_empty());
+        assert_eq!(
+            restored.images,
+            [] as [ryujinx_graphics_shader::descriptors::TextureDescriptor; 0]
+        );
 
         assert_eq!(restored.stage, ShaderStage::Fragment);
         assert_eq!(restored.geometry_vertices_per_primitive, 3);
@@ -1090,7 +1092,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut writer = BinarySerializer::new_writer(Cursor::new(&mut buf));
         write_shader_program_info(&mut writer, None).unwrap();
-        assert!(buf.is_empty());
+        assert_eq!(buf, [] as [u8; 0]);
     }
 
     #[test]

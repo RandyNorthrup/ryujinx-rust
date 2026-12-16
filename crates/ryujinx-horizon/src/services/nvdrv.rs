@@ -312,7 +312,7 @@ impl NvDrv {
     pub fn close(&mut self, fd: u32) {
         self.fds.remove(&fd);
         if let Some(mut events) = self.ctrl_events.remove(&fd) {
-            for slot in events.iter_mut() {
+            for slot in &mut events {
                 slot.waiter_gen.fetch_add(1, Ordering::AcqRel);
                 let old_state = slot
                     .state
@@ -494,6 +494,7 @@ impl NvDrv {
             0x1C => {
                 static GPU_PTIMER: OnceLock<Instant> = OnceLock::new();
                 let start = GPU_PTIMER.get_or_init(Instant::now);
+                #[allow(clippy::cast_possible_truncation)]
                 let ns = (start.elapsed().as_nanos() as u64) & 0x00ff_ffff_ffff_ffff;
                 write_u64(data, 0, ns);
                 nv_result::SUCCESS
@@ -1289,21 +1290,18 @@ impl NvDrv {
     /// callback seam so it stays graphics-free.
     fn blocking_syncpoint_wait(&self, id: usize, thresh: u32) {
         let (tx, rx) = std::sync::mpsc::channel();
-        match self.syncpoints.register_callback(
+        if let Some(handle) = self.syncpoints.register_callback(
             id,
             thresh,
             Box::new(move || {
                 let _ = tx.send(());
             }),
         ) {
-            None => {}
-            Some(handle) => {
-                if rx
-                    .recv_timeout(std::time::Duration::from_millis(250))
-                    .is_err()
-                {
-                    self.syncpoints.unregister_callback(id, handle);
-                }
+            if rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .is_err()
+            {
+                self.syncpoints.unregister_callback(id, handle);
             }
         }
     }

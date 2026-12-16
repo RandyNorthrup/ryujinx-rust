@@ -238,7 +238,7 @@ impl GpuAccessorTrait for GpuAccessor {
         let cached_end = cached_base.saturating_add((cached_words.len() * 8) as u64);
         if !cached_words.is_empty()
             && address >= cached_base
-            && (address - cached_base).is_multiple_of(8)
+            && (address - cached_base).trailing_zeros() >= 3
             && address.saturating_add(min_bytes as u64) <= cached_end
         {
             let word_off = ((address - cached_base) / 8) as usize;
@@ -250,7 +250,7 @@ impl GpuAccessorTrait for GpuAccessor {
         // Fetch at least the remainder of the current 4 KiB page (page-aligned
         // when `address` is 8-byte aligned so backward/forward instruction
         // accesses within the page hit the cache).
-        let fetch_base = if address.is_multiple_of(8) {
+        let fetch_base = if address.trailing_zeros() >= 3 {
             address & !0xfff
         } else {
             address
@@ -774,7 +774,7 @@ mod tests {
 
         // Unmapped address returns zeros (DummyPhys fills zeros).
         let code = accessor.get_code(0x0, 8);
-        assert!(!code.is_empty());
+        assert_ne!(code, []);
         assert_eq!(code[0], 0);
     }
 

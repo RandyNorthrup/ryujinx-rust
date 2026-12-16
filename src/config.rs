@@ -120,7 +120,7 @@ pub struct EmulatorConfig {
     /// are compiling in the background to eliminate first-seen shader stutter).
     #[serde(default)]
     pub skip_draw_while_compiling: bool,
-    /// Enable ASTC texture recompression (low-VRAM BCn mode for 4 GiB GPUs).
+    /// Enable ASTC texture recompression (low-VRAM `BCn` mode for 4 GiB GPUs).
     #[serde(default)]
     pub enable_texture_recompression: bool,
     /// VRAM texture-cache eviction policy (`Conservative`, `Balanced`, `Aggressive`, `HighEnd`).

@@ -311,6 +311,7 @@ impl MiiDatabaseService {
 }
 
 impl IpcService for MiiDatabaseService {
+    #[allow(clippy::too_many_lines)]
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
             // IsUpdated(0) -> bool
@@ -414,6 +415,7 @@ impl IpcService for MiiDatabaseService {
                     for m in &guard.miis {
                         data.extend_from_slice(&m[..MII_STORE_DATA_SIZE]);
                     }
+                    drop(guard);
                     (count, data)
                 };
                 let mut reply = ServiceReply::ok(count.to_le_bytes().to_vec());
@@ -472,10 +474,9 @@ impl IpcService for MiiDatabaseService {
                     entry[..copy_len].copy_from_slice(&ctx.input[..copy_len]);
                     let full = {
                         let mut guard = self.db.lock();
-                        if let Some(existing) =
-                            guard.miis.iter_mut().find(|m| m[0..16] == entry[0..16])
+                        if let Some(pos) = guard.miis.iter().position(|m| m[0..16] == entry[0..16])
                         {
-                            *existing = entry;
+                            guard.miis[pos] = entry;
                             false
                         } else if guard.miis.len() >= MII_MAX_DATABASE_ENTRIES {
                             true
@@ -1169,8 +1170,6 @@ impl Default for UsbHsService {
 impl IpcService for UsbHsService {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            // BindClientProcess(0) / DestroyInterfaceAvailableEvent(7) -> Success
-            0 | 7 => ServiceReply::ok(vec![]),
             // QueryAllInterfaces(1) / QueryAvailableInterfaces(2) / QueryAcquiredInterfaces(3) -> 0 count
             1..=3 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
             // GetInterfaceStateChangeEvent(4) -> handle<copy>
@@ -1185,6 +1184,7 @@ impl IpcService for UsbHsService {
                 self.available_events.push(ev);
                 ServiceReply::ok(vec![])
             }
+            // BindClientProcess(0) / DestroyInterfaceAvailableEvent(7) / others -> Success
             _ => ServiceReply::ok(vec![]),
         }
     }
@@ -1229,7 +1229,7 @@ impl IpcService for EsService {
 /// Result codes for `friend:*` (module 121).
 mod friend_rc {
     const fn rc(desc: u32) -> u32 {
-        (desc << 9) | 121
+        (desc << 9) | 0x79
     }
     /// `FriendResult::InvalidArgument` (2121-0002).
     pub const INVALID_ARGUMENT: u32 = rc(2);
@@ -1240,7 +1240,7 @@ mod friend_rc {
 /// Result codes for `bcat:*` (module 122).
 mod bcat_rc {
     const fn rc(desc: u32) -> u32 {
-        (desc << 9) | 122
+        (desc << 9) | 0x7A
     }
     /// `BcatResult::TargetNotFound` (2122-0001) when a delivery-cache entry is absent.
     pub const TARGET_NOT_FOUND: u32 = rc(1);
@@ -1318,8 +1318,6 @@ impl IpcService for FriendService {
                 self.pending_events.push(self.completion_event.clone());
                 ServiceReply::ok(vec![])
             }
-            // Cancel()
-            1 => ServiceReply::ok(vec![]),
             // GetFriendListIds(10100) / GetFriendList(10101) / GetBlockedUserListIds(10400) /
             // GetFriendProfileImage(10110) / GetFriendCount(20100) / GetBlockedUserList(20400) /
             // GetPlayHistoryList(20700) / GetFriendRequestList(20201) / GetFriendCandidateList(20300) /
@@ -1351,13 +1349,13 @@ impl IpcService for FriendService {
                 reply.recv_data = vec![0u8; 0xE0];
                 reply
             }
-            // UpdateFriendInfo(10102) / EnsureFriendListAvailable(10121) /
+            // Cancel(1) / UpdateFriendInfo(10102) / EnsureFriendListAvailable(10121) /
             // SendFriendRequestForApplication(10200) / AddFacedFriendRequestForApplication(10211) /
             // EnsureBlockedUserListAvailable(10421) / GetProfileList(10500) /
             // DeclareOpenOnlinePlaySession(10600) / DeclareCloseOnlinePlaySession(10601) /
             // UpdateUserPresence(10610) / AddPlayHistory(10702) / GetProfileImageUrl(11000) /
             // SyncFriendList(20103) / RequestSyncFriendList(20104) / SyncBlockedUserList(20401)
-            10102 | 10121 | 10200 | 10211 | 10421 | 10500 | 10600 | 10601 | 10610 | 10702
+            1 | 10102 | 10121 | 10200 | 10211 | 10421 | 10500 | 10600 | 10601 | 10610 | 10702
             | 11000 | 20103 | 20104 | 20401 => ServiceReply::ok(vec![]),
             // GetRelationship(20501) -> u8 Relationship::None (0)
             20501 => ServiceReply::ok(vec![0]),

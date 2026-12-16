@@ -875,14 +875,13 @@ fn try_generate_multi_target_storage_op(
         );
 
         // If generation failed, skip this target.
-        if let Some(result_val_opt) = result_value {
+        {
+            let result_val_opt = result_value?;
             if let Some(rv) = result_val_opt {
                 ctx.return_val(rv);
             } else {
                 ctx.return_void();
             }
-        } else {
-            return None;
         }
 
         ctx.mark_label(lbl_skip);

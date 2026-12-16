@@ -48,15 +48,15 @@ mod field {
 /// Pixels per macroblock side.
 const MB_SIZE_IN_PIXELS: u32 = 16;
 
-fn read_u32(buf: &[u8], off: usize) -> u32 {
+const fn read_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn read_i32(buf: &[u8], off: usize) -> i32 {
+const fn read_i32(buf: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn read_u64(buf: &[u8], off: usize) -> u64 {
+const fn read_u64(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
         buf[off],
         buf[off + 1],

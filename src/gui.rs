@@ -2346,6 +2346,7 @@ impl RyujinxGui {
         .into()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn view_input(&self) -> Element<'_, Message> {
         let mut slot_bar = row![].spacing(6);
         for (i, &label) in PLAYER_SLOTS.iter().enumerate() {
@@ -3293,6 +3294,7 @@ impl RyujinxGui {
         .into()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn view_profiles(&self) -> Element<'_, Message> {
         let keys_dir = self
             .config

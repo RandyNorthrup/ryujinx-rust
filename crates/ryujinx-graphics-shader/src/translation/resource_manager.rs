@@ -301,8 +301,8 @@ impl ResourceManager {
     /// Tries to look up the constant buffer slot for a given binding.
     #[must_use]
     pub fn try_get_constant_buffer_slot(&self, binding: i32) -> Option<i32> {
-        for slot in 0..self.cb_slot_to_binding.len() {
-            if self.cb_slot_to_binding[slot].binding == binding {
+        for (slot, entry) in self.cb_slot_to_binding.iter().enumerate() {
+            if entry.binding == binding {
                 return Some(slot as i32);
             }
         }

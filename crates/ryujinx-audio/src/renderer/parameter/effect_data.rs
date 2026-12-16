@@ -15,11 +15,11 @@ const EFFECT_PARAMETER_Q_BITS: u32 = 14;
 /// Q14 divisor as `f32`.
 const Q14_DIVISOR: f32 = 16384.0;
 
-fn read_u16(data: &[u8], offset: usize) -> u16 {
+const fn read_u16(data: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([data[offset], data[offset + 1]])
 }
 
-fn read_u32(data: &[u8], offset: usize) -> u32 {
+const fn read_u32(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         data[offset],
         data[offset + 1],
@@ -28,7 +28,7 @@ fn read_u32(data: &[u8], offset: usize) -> u32 {
     ])
 }
 
-fn read_i32(data: &[u8], offset: usize) -> i32 {
+const fn read_i32(data: &[u8], offset: usize) -> i32 {
     i32::from_le_bytes([
         data[offset],
         data[offset + 1],
@@ -47,7 +47,7 @@ fn q14i(value: i32) -> f32 {
     num_traits::cast::<i32, f32>(value).unwrap_or(0.0) / Q14_DIVISOR
 }
 
-fn read_f32(data: &[u8], offset: usize) -> f32 {
+const fn read_f32(data: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes([
         data[offset],
         data[offset + 1],

@@ -41,6 +41,7 @@ pub struct CheatDefinition {
 
 /// Guest address-space base addresses used by Atmosphère memory-type selectors
 /// (`0 = Main`, `1 = Heap`, `2 = Alias`, `3 = ASLR`).
+#[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CheatMemoryRegions {
     /// Base virtual address of the `main` NSO module.
@@ -815,7 +816,6 @@ fn apply_arith(op: u32, lhs: u64, rhs: u64, width: usize) -> u64 {
         6 => l | r,
         7 => !l,
         8 => l ^ r,
-        9 => l,
         10..=13 => {
             if width == 8 {
                 let a = f64::from_bits(l);
@@ -928,10 +928,10 @@ impl CheatEngineHandle {
                             for def in active_cheats.iter().filter(|c| c.master) {
                                 vm.execute(&def.instructions, regions, keys_down, &mut memory);
                             }
-                            let mut reg_idx = 0usize;
-                            for def in active_cheats.iter().filter(|c| !c.master) {
+                            for (reg_idx, def) in
+                                active_cheats.iter().filter(|c| !c.master).enumerate()
+                            {
                                 let is_on = enabled_flags.get(reg_idx).copied().unwrap_or(false);
-                                reg_idx += 1;
                                 if is_on {
                                     vm.execute(&def.instructions, regions, keys_down, &mut memory);
                                 }

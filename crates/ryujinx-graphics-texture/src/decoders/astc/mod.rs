@@ -684,16 +684,17 @@ fn select_partition(
     seed11 *= seed11;
     seed12 *= seed12;
 
-    let seed_hash_1;
-    let seed_hash_2;
-
-    if (seed & 1) != 0 {
-        seed_hash_1 = if (seed & 2) != 0 { 4 } else { 5 };
-        seed_hash_2 = if partition_count == 3 { 6 } else { 5 };
+    let (seed_hash_1, seed_hash_2) = if (seed & 1) != 0 {
+        (
+            if (seed & 2) != 0 { 4 } else { 5 },
+            if partition_count == 3 { 6 } else { 5 },
+        )
     } else {
-        seed_hash_1 = if partition_count == 3 { 6 } else { 5 };
-        seed_hash_2 = if (seed & 2) != 0 { 4 } else { 5 };
-    }
+        (
+            if partition_count == 3 { 6 } else { 5 },
+            if (seed & 2) != 0 { 4 } else { 5 },
+        )
+    };
 
     let seed_hash_3 = if (seed & 0x10) != 0 {
         seed_hash_1

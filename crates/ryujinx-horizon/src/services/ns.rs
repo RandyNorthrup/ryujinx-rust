@@ -184,7 +184,7 @@ mod tests {
             command::LIST_APPLICATION_RECORD,
             &5i32.to_le_bytes(),
         );
-        assert!(r.output.is_empty());
+        assert_eq!(r.output, [] as [u8; 0]);
 
         // Real HIPC receive-buffer wire format: returns count inline and records in recv_data.
         let recv_req = HipcMessage {

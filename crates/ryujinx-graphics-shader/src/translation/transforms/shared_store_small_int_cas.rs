@@ -32,7 +32,7 @@ pub fn run_pass(hfm: &mut HelperFunctionManager, block: &mut BasicBlock) {
         let byte_offset = op.sources[1];
         let value = op.sources[2];
 
-        debug_assert!(memory_id.op_type == OperandType::Constant);
+        debug_assert_eq!(memory_id.op_type, OperandType::Constant);
 
         let function_id = hfm.get_or_create_function_id_with_id(name, memory_id.value);
 

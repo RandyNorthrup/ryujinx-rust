@@ -491,7 +491,7 @@ impl GraphicsPipelineKey {
     /// Normalizes pipeline key fields that are supplied dynamically via
     /// `VK_EXT_extended_dynamic_state` (EDS1) and `VK_EXT_extended_dynamic_state2`
     /// (EDS2), eliminating 5x-10x redundant PSO & GPL shader library compilations.
-    pub fn canonicalize_for_eds(&mut self, eds1: bool, eds2: bool) {
+    pub const fn canonicalize_for_eds(&mut self, eds1: bool, eds2: bool) {
         if eds1 {
             self.topology_raw = canonical_topology_class_raw(self.topology_raw);
             self.cull_mode_raw = vk::CullModeFlags::NONE.as_raw();
@@ -544,6 +544,7 @@ struct GplVertexInputKey {
 }
 
 /// Cache key for a `VK_EXT_graphics_pipeline_library` pre-rasterization shaders library.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct GplPreRastKey {
     program_id: u64,
@@ -562,6 +563,7 @@ struct GplPreRastKey {
 }
 
 /// Cache key for a `VK_EXT_graphics_pipeline_library` fragment shader library.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct GplFragShaderKey {
     program_id: u64,
@@ -1113,16 +1115,16 @@ impl PipelineCacheStore {
                 vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&vi_dyn);
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
-            let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
+            let mut pipe_info = vk::GraphicsPipelineCreateInfo::default()
                 .flags(lib_flags)
                 .vertex_input_state(&vertex_input)
                 .input_assembly_state(&input_assembly)
                 .push_next(&mut gpl_info);
             if !vi_dyn.is_empty() {
-                gp_info = gp_info.dynamic_state(&vi_dynamic_state);
+                pipe_info = pipe_info.dynamic_state(&vi_dynamic_state);
             }
             // SAFETY: valid GPL vertex-input library create info.
-            let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
+            let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
                 .map_err(|(_, e)| VulkanError::Vk(e))?[0];
             self.gpl_vertex_input.insert(vi_key, lib);
             lib
@@ -1313,7 +1315,7 @@ impl PipelineCacheStore {
         };
 
         // 4. Fragment Output Interface library.
-        let fo_key = GplFragOutputKey {
+        let frag_out_key = GplFragOutputKey {
             render_pass_key: key.render_pass_key,
             logic_op_enable: key.logic_op_enable,
             logic_op_raw: key.logic_op_raw,
@@ -1321,7 +1323,7 @@ impl PipelineCacheStore {
             alpha_to_one_enable: key.alpha_to_one_enable,
             color_blends: key.color_blends,
         };
-        let fo_lib = if let Some(&lib) = self.gpl_frag_output.get(&fo_key) {
+        let frag_out_lib = if let Some(&lib) = self.gpl_frag_output.get(&frag_out_key) {
             lib
         } else {
             let multisample = vk::PipelineMultisampleStateCreateInfo::default()
@@ -1348,7 +1350,7 @@ impl PipelineCacheStore {
                 vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fo_dyn);
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
-            let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            let pipe_info = vk::GraphicsPipelineCreateInfo::default()
                 .flags(lib_flags)
                 .multisample_state(&multisample)
                 .color_blend_state(&color_blend)
@@ -1357,14 +1359,14 @@ impl PipelineCacheStore {
                 .subpass(0)
                 .push_next(&mut gpl_info);
             // SAFETY: valid GPL fragment-output library create info referencing live render pass.
-            let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
+            let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
                 .map_err(|(_, e)| VulkanError::Vk(e))?[0];
-            self.gpl_frag_output.insert(fo_key, lib);
+            self.gpl_frag_output.insert(frag_out_key, lib);
             lib
         };
 
         // 5. Instant fast-link combining the 4 cached GPL libraries into a live pipeline.
-        let libs = [vi_lib, pre_lib, fs_lib, fo_lib];
+        let libs = [vi_lib, pre_lib, fs_lib, frag_out_lib];
         let mut link_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libs);
         let fast_gp = vk::GraphicsPipelineCreateInfo::default()
             .layout(key.pipeline_layout)
@@ -1671,7 +1673,7 @@ pub const fn resource_stages_to_vk(stages: ResourceStages) -> vk::ShaderStageFla
 
 /// Build the rasterizer & depth-stencil portion of a [`GraphicsPipelineKey`].
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(crate) const fn make_graphics_pipeline_key(
     program_id: u64,
     pipeline_layout: vk::PipelineLayout,
@@ -1792,7 +1794,7 @@ fn build_gpl_pre_rast_library(
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&pre_dyn);
     let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
-    let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
+    let mut pipe_info = vk::GraphicsPipelineCreateInfo::default()
         .flags(lib_flags)
         .stages(&stages)
         .viewport_state(&viewport_state)
@@ -1803,10 +1805,10 @@ fn build_gpl_pre_rast_library(
         .subpass(0)
         .push_next(&mut gpl_info);
     if pre_key.is_patch_list {
-        gp_info = gp_info.tessellation_state(&tess_state);
+        pipe_info = pipe_info.tessellation_state(&tess_state);
     }
     // SAFETY: valid GPL pre-rasterization library create info referencing live handles.
-    let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
+    let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
     Ok(lib)
 }
@@ -1863,7 +1865,7 @@ fn build_gpl_frag_shader_library(
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fs_dyn);
     let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
-    let gp_info = vk::GraphicsPipelineCreateInfo::default()
+    let pipe_info = vk::GraphicsPipelineCreateInfo::default()
         .flags(lib_flags)
         .stages(&stages)
         .multisample_state(&multisample)
@@ -1874,7 +1876,7 @@ fn build_gpl_frag_shader_library(
         .subpass(0)
         .push_next(&mut gpl_info);
     // SAFETY: valid GPL fragment-shader library create info referencing live handles.
-    let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
+    let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
     Ok(lib)
 }
@@ -2062,14 +2064,18 @@ mod tests {
             render_pass: rp,
         };
 
-        let mut rast_b = RasterizerState::default();
-        rast_b.cull_mode = vk::CullModeFlags::BACK;
-        rast_b.front_face = vk::FrontFace::CLOCKWISE;
-        let mut ds_b = DepthStencilState::default();
-        ds_b.depth_test = true;
-        ds_b.depth_write = true;
-        ds_b.depth_compare = vk::CompareOp::LESS_OR_EQUAL;
-        ds_b.stencil_test = true;
+        let rast_b = RasterizerState {
+            cull_mode: vk::CullModeFlags::BACK,
+            front_face: vk::FrontFace::CLOCKWISE,
+            ..RasterizerState::default()
+        };
+        let ds_b = DepthStencilState {
+            depth_test: true,
+            depth_write: true,
+            depth_compare: vk::CompareOp::LESS_OR_EQUAL,
+            stencil_test: true,
+            ..DepthStencilState::default()
+        };
 
         let key_a = make_graphics_pipeline_key(
             99,

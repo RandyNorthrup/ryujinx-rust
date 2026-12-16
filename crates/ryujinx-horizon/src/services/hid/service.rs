@@ -565,9 +565,13 @@ impl HidState {
             return;
         }
         let scale = self.mouse_panning_sensitivity.clamp(0.1, 4.0) * 0.018;
-        self.mouse_panning_stick.0 = (self.mouse_panning_stick.0 + dx * scale).clamp(-1.0, 1.0);
+        self.mouse_panning_stick.0 = dx
+            .mul_add(scale, self.mouse_panning_stick.0)
+            .clamp(-1.0, 1.0);
         // Host mouse Y is positive-down; Switch right stick Y is positive-up.
-        self.mouse_panning_stick.1 = (self.mouse_panning_stick.1 - dy * scale).clamp(-1.0, 1.0);
+        self.mouse_panning_stick.1 = dy
+            .mul_add(-scale, self.mouse_panning_stick.1)
+            .clamp(-1.0, 1.0);
     }
 
     /// Resets any residual Mouse-to-Stick deflection (e.g. when releasing cursor grab).
@@ -764,7 +768,7 @@ impl HidState {
 }
 
 /// Replaces non-finite sensor readings (`NaN`/`Inf`) with `0.0` and clamps
-/// every axis to `[-max_abs, max_abs]` (SixAxis safety guard).
+/// every axis to `[-max_abs, max_abs]` (`SixAxis` safety guard).
 fn sanitize_vec3(v: [f32; 3], max_abs: f32) -> [f32; 3] {
     [
         if v[0].is_finite() {
@@ -1932,7 +1936,10 @@ mod tests {
             0
         );
         let reply = server.process(hid, &req(502, &0i32.to_le_bytes())).unwrap();
-        assert!(!HipcMessage::parse(&reply).unwrap().copy_handles.is_empty());
+        assert_ne!(
+            HipcMessage::parse(&reply).unwrap().copy_handles,
+            [] as [u32; 0]
+        );
         assert_eq!(
             out_result(&server.process(hid, &req(504, &[0u8; 16])).unwrap()),
             0
@@ -2134,9 +2141,11 @@ mod tests {
         );
         {
             let log = pad.rumble_log.lock();
-            assert_eq!(log.len(), 2);
-            assert!((log[1].0 - 0.375).abs() < 1e-5);
-            assert!((log[1].1 - 0.2).abs() < 1e-5);
+            let entry = (log.len(), log[1]);
+            drop(log);
+            assert_eq!(entry.0, 2);
+            assert!((entry.1.0 - 0.375).abs() < 1e-5);
+            assert!((entry.1.1 - 0.2).abs() < 1e-5);
         }
         state.lock().rumble_strength = 0.0;
         assert_eq!(

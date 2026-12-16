@@ -118,7 +118,7 @@ impl AudioOut {
         }
     }
     /// Command 3/7: read the `AudioUserBuffer` referenced by the input buffer
-    /// (MapAlias `A` or AutoSelect `X` pointer) and queue it on the output session.
+    /// (`MapAlias` `A` or `AutoSelect` `X` pointer) and queue it on the output session.
     fn append_buffer(&self, ctx: &ServiceContext) -> ServiceReply {
         if ctx.input.len() < 8 {
             return ServiceReply::err(INVALID_REQUEST);
@@ -159,7 +159,7 @@ impl AudioOut {
     }
 
     /// Command 5/8: pop released buffer tags into the guest output buffer
-    /// (MapAlias `B` or AutoSelect `C` recv-list).
+    /// (`MapAlias` `B` or `AutoSelect` `C` recv-list).
     fn get_released_buffers(&self, ctx: &ServiceContext) -> ServiceReply {
         // With no receive buffer the C# `GetReleasedBuffer` writes into an empty
         // span and reports a zero count (Success), so mirror that.
@@ -551,11 +551,14 @@ mod tests {
         args.extend_from_slice(&0u16.to_le_bytes());
         let reply = server.process(audout, &req(1, &args)).unwrap();
         assert_ne!(out_result(&reply), 0, "44.1 kHz is rejected");
-        assert!(HipcMessage::parse(&reply).unwrap().move_handles.is_empty());
+        assert_eq!(
+            HipcMessage::parse(&reply).unwrap().move_handles,
+            [] as [u32; 0]
+        );
     }
 
-    /// AutoSelect (`cmd=7` AppendAudioOutBufferAuto + `cmd=8`
-    /// GetReleasedAudioOutBuffersAuto) uses `X` pointer / `C` recv-list
+    /// `AutoSelect` (`cmd=7` `AppendAudioOutBufferAuto` + `cmd=8`
+    /// `GetReleasedAudioOutBuffersAuto`) uses `X` pointer / `C` recv-list
     /// descriptors with zero `A`/`B` placeholders, routed via `send_data` and
     /// `recv_data`.
     #[test]

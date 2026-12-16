@@ -225,19 +225,19 @@ fn try_get_operation<'a>(
     def_map: &HashMap<i32, (usize, usize)>,
     phi_nodes: &[PhiNode],
 ) -> Option<&'a Operation> {
-    if operand.op_type == OperandType::LocalVariable {
-        if find_phi_for_operand(operand, phi_nodes).is_some() {
-            let mut leaves = Vec::new();
-            let mut visited = Vec::new();
-            collect_phi_leaves(operand, phi_nodes, &mut visited, &mut leaves);
-            let &first = leaves.first()?;
-            for &leaf in &leaves[1..] {
-                if !is_same_operand_deep(first, leaf, blocks, def_map) {
-                    return None;
-                }
+    if operand.op_type == OperandType::LocalVariable
+        && find_phi_for_operand(operand, phi_nodes).is_some()
+    {
+        let mut leaves = Vec::new();
+        let mut visited = Vec::new();
+        collect_phi_leaves(operand, phi_nodes, &mut visited, &mut leaves);
+        let &first = leaves.first()?;
+        for &leaf in &leaves[1..] {
+            if !is_same_operand_deep(first, leaf, blocks, def_map) {
+                return None;
             }
-            return find_def_op(blocks, def_map, first);
         }
+        return find_def_op(blocks, def_map, first);
     }
     find_def_op(blocks, def_map, operand)
 }

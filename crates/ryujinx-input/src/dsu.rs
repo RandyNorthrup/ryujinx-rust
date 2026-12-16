@@ -1,7 +1,7 @@
-//! Pure-Rust Cemuhook / DSU (DualShock UDP) v1001 motion sensor client.
+//! Pure-Rust Cemuhook / DSU (`DualShock` UDP) v1001 motion sensor client.
 //!
-//! Connects over UDP to any standard Cemuhook DSU server (DS4Windows,
-//! BetterJoy, SteamDeckGyroDSU, JoyCon-Driver, Android MotionSource) and
+//! Connects over UDP to any standard Cemuhook DSU server (`DS4Windows`,
+//! `BetterJoy`, `SteamDeckGyroDSU`, JoyCon-Driver, Android `MotionSource`) and
 //! streams 6-axis accelerometer + gyroscope samples into Switch HID six-axis
 //! shared memory.
 
@@ -23,7 +23,7 @@ const DSUS_MAGIC: [u8; 4] = *b"DSUS";
 const DSU_VERSION: u16 = 1001;
 /// Message type: request live pad/motion data.
 const MSG_PAD_DATA: u32 = 0x0010_0002;
-/// Header size in bytes (magic 4 + version 2 + len 2 + crc32 4 + client_id 4).
+/// Header size in bytes (magic 4 + version 2 + len 2 + crc32 4 + `client_id` 4).
 const HEADER_LEN: usize = 16;
 /// Minimum `MSG_PAD_DATA` response packet length containing accel + gyro.
 const PAD_DATA_MIN_LEN: usize = 72;

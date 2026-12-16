@@ -182,8 +182,13 @@ impl NativeContext {
     pub fn get_pstate(&self) -> u32 {
         let s = self.storage();
         let mut value = 0u32;
-        for flag in 0..RegisterConsts::FLAGS_COUNT as usize {
-            if s.flags[flag] != 0 {
+        for (flag, &flag_val) in s
+            .flags
+            .iter()
+            .take(RegisterConsts::FLAGS_COUNT as usize)
+            .enumerate()
+        {
+            if flag_val != 0 {
                 value |= 1u32 << flag;
             }
         }
@@ -193,9 +198,14 @@ impl NativeContext {
     /// Write the composite PSTATE value (one bit per flag).
     pub fn set_pstate(&self, value: u32) {
         let s = self.storage_mut();
-        for flag in 0..RegisterConsts::FLAGS_COUNT as usize {
+        for (flag, slot) in s
+            .flags
+            .iter_mut()
+            .take(RegisterConsts::FLAGS_COUNT as usize)
+            .enumerate()
+        {
             let bit = 1u32 << flag;
-            s.flags[flag] = u32::from(value & bit == bit);
+            *slot = u32::from(value & bit == bit);
         }
     }
 
@@ -219,9 +229,14 @@ impl NativeContext {
     pub fn get_fp_state(&self, mask: u32) -> u32 {
         let s = self.storage();
         let mut value = 0u32;
-        for flag in 0..RegisterConsts::FP_FLAGS_COUNT as usize {
+        for (flag, &flag_val) in s
+            .fp_flags
+            .iter()
+            .take(RegisterConsts::FP_FLAGS_COUNT as usize)
+            .enumerate()
+        {
             let bit = 1u32 << flag;
-            if (mask & bit) == bit && s.fp_flags[flag] != 0 {
+            if (mask & bit) == bit && flag_val != 0 {
                 value |= bit;
             }
         }
@@ -231,10 +246,15 @@ impl NativeContext {
     /// Write the composite FP state value (masked).
     pub fn set_fp_state(&self, value: u32, mask: u32) {
         let s = self.storage_mut();
-        for flag in 0..RegisterConsts::FP_FLAGS_COUNT as usize {
+        for (flag, slot) in s
+            .fp_flags
+            .iter_mut()
+            .take(RegisterConsts::FP_FLAGS_COUNT as usize)
+            .enumerate()
+        {
             let bit = 1u32 << flag;
             if (mask & bit) == bit {
-                s.fp_flags[flag] = u32::from(value & bit == bit);
+                *slot = u32::from(value & bit == bit);
             }
         }
     }

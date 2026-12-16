@@ -310,7 +310,10 @@ mod tests {
         // Without an explicit periodic `update()`, GetReleasedAudioOutBuffers must NOT
         // immediately consume and release a newly appended buffer (otherwise dummy-backend
         // guests like Dark Souls Remastered spin at >30k buffers/s and starve lower-prio threads).
-        assert!(system.released_buffer_tags_and_sync_event(4).is_empty());
+        assert_eq!(
+            system.released_buffer_tags_and_sync_event(4),
+            [] as [u64; 0]
+        );
 
         // Once the 5 ms update worker runs `update()`, the buffer is released and popped cleanly.
         system.update();

@@ -133,9 +133,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         state_change_callback: Arc<StateChangeCallback>,
         cancelled: Arc<AtomicBool>,
     ) -> Self {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
 
         Self {
             capabilities,

@@ -1150,10 +1150,10 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         }
         // Vulkan `vkCmdCopyImage` specifies extent in source texels; ensure the
         // destination can fit the converted block extent.
-        let max_src_w_for_dst = dw.div_ceil(dbw).saturating_mul(sbw);
-        let max_src_h_for_dst = dh.div_ceil(dbh).saturating_mul(sbh);
-        let width = sw.min(max_src_w_for_dst);
-        let height = sh.min(max_src_h_for_dst);
+        let max_src_width = dw.div_ceil(dbw).saturating_mul(sbw);
+        let max_src_height = dh.div_ceil(dbh).saturating_mul(sbh);
+        let width = sw.min(max_src_width);
+        let height = sh.min(max_src_height);
         if width == 0 || height == 0 {
             return;
         }
@@ -1180,6 +1180,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         dest.set_layout(vk::ImageLayout::GENERAL);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn copy_to_region(
         &self,
         dest: &Self,
@@ -1486,6 +1487,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         self.set_layout(new);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn create_view(&self, info: TextureCreateInfo, first_layer: i32, first_level: i32) -> Self {
         let rel_level = u32::try_from(first_level)
             .unwrap_or(0)
@@ -1762,23 +1764,21 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 && guard.3 == range
             {
                 guard.4 = buffer.handle;
+                drop(guard);
                 return;
             }
         }
-        match self
-            .device
-            .create_buffer_view(vk_buffer, self.texel_format, offset, range)
+        if let Ok(view) =
+            self.device
+                .create_buffer_view(vk_buffer, self.texel_format, offset, range)
         {
-            Ok(view) => {
-                let old = {
-                    let mut slot = self.buffer_view.lock().expect("buffer-view lock");
-                    std::mem::replace(&mut *slot, (view, vk_buffer, offset, range, buffer.handle)).0
-                };
-                if old != vk::BufferView::null() {
-                    self.device.defer_drop(DeferredResource::BufferView(old), 0);
-                }
+            let old = {
+                let mut slot = self.buffer_view.lock().expect("buffer-view lock");
+                std::mem::replace(&mut *slot, (view, vk_buffer, offset, range, buffer.handle)).0
+            };
+            if old != vk::BufferView::null() {
+                self.device.defer_drop(DeferredResource::BufferView(old), 0);
             }
-            Err(_) => {}
         }
     }
 }

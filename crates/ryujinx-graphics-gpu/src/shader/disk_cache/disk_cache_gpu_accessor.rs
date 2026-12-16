@@ -559,7 +559,7 @@ mod tests {
             false,
         );
         let code = accessor.get_code(64, 8);
-        assert!(code.is_empty());
+        assert_eq!(code, []);
     }
 
     #[test]
@@ -712,7 +712,7 @@ mod tests {
         assert_eq!(accessor.query_transform_feedback_stride(0), 64);
 
         let locs = accessor.query_transform_feedback_varying_locations(0);
-        assert!(!locs.is_empty());
+        assert_ne!(locs, []);
     }
 
     #[test]

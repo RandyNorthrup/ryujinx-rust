@@ -108,6 +108,6 @@ mod tests {
     #[test]
     fn error_is_std_error() {
         let err: Box<dyn std::error::Error> = Box::new(MemoryError::Platform("test".to_string()));
-        assert!(!err.to_string().is_empty());
+        assert_ne!(err.to_string(), "");
     }
 }

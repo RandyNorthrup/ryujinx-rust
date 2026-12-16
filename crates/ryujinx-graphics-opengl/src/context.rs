@@ -1786,7 +1786,7 @@ mod tests {
         match GlContext::new() {
             Ok(ctx) => {
                 eprintln!("GL renderer: {}", ctx.renderer());
-                assert!(!ctx.renderer().is_empty());
+                assert_ne!(ctx.renderer(), "");
             }
             Err(e) => eprintln!("skipping: headless GL unavailable: {e}"),
         }

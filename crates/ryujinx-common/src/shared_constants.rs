@@ -44,9 +44,9 @@ mod tests {
 
     #[test]
     fn urls_are_not_empty() {
-        assert!(!SharedConstants::AMIIBO_TAGS_URL.is_empty());
-        assert!(!SharedConstants::FAQ_WIKI_URL.is_empty());
-        assert!(!SharedConstants::SETUP_GUIDE_WIKI_URL.is_empty());
-        assert!(!SharedConstants::MULTIPLAYER_WIKI_URL.is_empty());
+        assert_ne!(SharedConstants::AMIIBO_TAGS_URL, "");
+        assert_ne!(SharedConstants::FAQ_WIKI_URL, "");
+        assert_ne!(SharedConstants::SETUP_GUIDE_WIKI_URL, "");
+        assert_ne!(SharedConstants::MULTIPLAYER_WIKI_URL, "");
     }
 }

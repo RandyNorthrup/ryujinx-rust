@@ -20,7 +20,7 @@ impl OpusPacketHeader {
 
     /// Parses the header from the start of `data`, or `None` if it is too short.
     #[must_use]
-    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+    pub const fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < Self::SIZE {
             return None;
         }
@@ -118,16 +118,13 @@ fn work_buffer_size_inner(sample_rate: u32, channel_count: u32, frame_size_mono_
     }
     let channels = i32::try_from(channel_count).unwrap_or(0);
     let decoder_size = opus_decoder_size(channels);
-    let sample_rate_ratio = if sample_rate != 0 {
-        i32::try_from(48000 / sample_rate).unwrap_or(0)
-    } else {
-        0
-    };
-    let frame_size = if sample_rate_ratio != 0 {
-        align_up(channels * frame_size_mono_48khz / sample_rate_ratio, 64)
-    } else {
-        0
-    };
+    let sample_rate_ratio = 48000u32
+        .checked_div(sample_rate)
+        .and_then(|r| i32::try_from(r).ok())
+        .unwrap_or(0);
+    let frame_size = (channels * frame_size_mono_48khz)
+        .checked_div(sample_rate_ratio)
+        .map_or(0, |v| align_up(v, 64));
     decoder_size + 1536 + frame_size
 }
 
@@ -205,16 +202,13 @@ fn work_buffer_size_multistream_inner(
     let coupled = i32::try_from(number_of_stereo_streams).unwrap_or(0);
     let decoder_size = opus_multistream_decoder_size(streams, coupled);
     let stream_size = align_up(streams * 1500, 64);
-    let sample_rate_ratio = if sample_rate != 0 {
-        i32::try_from(48000 / sample_rate).unwrap_or(0)
-    } else {
-        0
-    };
-    let frame_size = if sample_rate_ratio != 0 {
-        align_up(channels * frame_size_mono_48khz / sample_rate_ratio, 64)
-    } else {
-        0
-    };
+    let sample_rate_ratio = 48000u32
+        .checked_div(sample_rate)
+        .and_then(|r| i32::try_from(r).ok())
+        .unwrap_or(0);
+    let frame_size = (channels * frame_size_mono_48khz)
+        .checked_div(sample_rate_ratio)
+        .map_or(0, |v| align_up(v, 64));
     decoder_size + stream_size + frame_size
 }
 

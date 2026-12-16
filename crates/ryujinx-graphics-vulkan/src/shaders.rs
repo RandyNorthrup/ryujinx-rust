@@ -658,7 +658,7 @@ pub const CLEAR_COLOR_UINT_FRAG_SPV: &[u32] = &[
 ];
 
 /// Embedded SPIR-V compute shader: unpacks multisampled color texels (set 2, binding 0)
-/// into a non-MSAA storage image (set 3, binding 0) using sample_counts_log2 (set 0, binding 0).
+/// into a non-MSAA storage image (set 3, binding 0) using `sample_counts_log2` (set 0, binding 0).
 pub const MSAA_COLOR_COPY_TO_NON_MS_COMP_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x0008000a, 0x00000086, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
     0x00000032, 0x00020011, 0x00000038, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
@@ -766,7 +766,7 @@ pub const MSAA_DRAW_VERT_SPV: &[u32] = &[
 ];
 
 /// Embedded SPIR-V fragment shader: packs non-MSAA raw-uint texels (set 2, binding 0)
-/// into per-sample MSAA color output (gl_SampleID) using sample_counts_log2 (set 0, binding 0).
+/// into per-sample MSAA color output (`gl_SampleID`) using `sample_counts_log2` (set 0, binding 0).
 pub const MSAA_COLOR_DRAW_TO_MS_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x0008000a, 0x0000005e, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
     0x00000023, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e,
@@ -821,7 +821,7 @@ pub const MSAA_COLOR_DRAW_TO_MS_FRAG_SPV: &[u32] = &[
 ];
 
 /// Embedded SPIR-V fragment shader: packs non-MSAA depth texels (set 2, binding 0)
-/// into per-sample MSAA gl_FragDepth using sample_counts_log2 (set 0, binding 0).
+/// into per-sample MSAA `gl_FragDepth` using `sample_counts_log2` (set 0, binding 0).
 pub const MSAA_DEPTH_DRAW_TO_MS_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x0008000b, 0x0000005e, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
     0x00000023, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e,
@@ -876,7 +876,7 @@ pub const MSAA_DEPTH_DRAW_TO_MS_FRAG_SPV: &[u32] = &[
 ];
 
 /// Embedded SPIR-V fragment shader: unpacks multisampled depth texels (set 2, binding 0)
-/// into non-MSAA gl_FragDepth using sample_counts_log2 (set 0, binding 0).
+/// into non-MSAA `gl_FragDepth` using `sample_counts_log2` (set 0, binding 0).
 pub const MSAA_DEPTH_DRAW_TO_NON_MS_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x0008000b, 0x0000006a, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
@@ -931,7 +931,7 @@ pub const MSAA_DEPTH_DRAW_TO_NON_MS_FRAG_SPV: &[u32] = &[
 ];
 
 /// Embedded SPIR-V fragment shader: packs non-MSAA stencil texels (set 2, binding 0)
-/// into per-sample MSAA gl_FragStencilRefARB (requires VK_EXT_shader_stencil_export).
+/// into per-sample MSAA `gl_FragStencilRefARB` (requires `VK_EXT_shader_stencil_export`).
 pub const MSAA_STENCIL_DRAW_TO_MS_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x0008000b, 0x0000005e, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
     0x00000023, 0x00020011, 0x00001395, 0x0009000a, 0x5f565053, 0x5f545845, 0x64616873, 0x735f7265,
@@ -989,7 +989,7 @@ pub const MSAA_STENCIL_DRAW_TO_MS_FRAG_SPV: &[u32] = &[
 ];
 
 /// Embedded SPIR-V fragment shader: unpacks multisampled stencil texels (set 2, binding 0)
-/// into non-MSAA gl_FragStencilRefARB (requires VK_EXT_shader_stencil_export).
+/// into non-MSAA `gl_FragStencilRefARB` (requires `VK_EXT_shader_stencil_export`).
 pub const MSAA_STENCIL_DRAW_TO_NON_MS_FRAG_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x0008000b, 0x0000006a, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
     0x00001395, 0x0009000a, 0x5f565053, 0x5f545845, 0x64616873, 0x735f7265, 0x636e6574, 0x655f6c69,

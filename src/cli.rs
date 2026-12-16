@@ -74,10 +74,10 @@ pub enum CliAspectRatio {
     Stretched,
 }
 
-/// Emulated VSync pacing mode override.
+/// Emulated `VSync` pacing mode override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliVSyncMode {
-    /// Switch 60 Hz VSync honoring guest swap intervals.
+    /// Switch 60 Hz `VSync` honoring guest swap intervals.
     Switch,
     /// Unbounded frame pacing (uncapped FPS).
     Unbounded,
@@ -122,7 +122,7 @@ pub struct CliArgs {
     #[arg(long, value_enum)]
     pub audio_backend: Option<CliAudioBackend>,
 
-    /// Emulated VSync mode override (`switch`, `unbounded`, `custom`).
+    /// Emulated `VSync` mode override (`switch`, `unbounded`, `custom`).
     #[arg(long, value_enum)]
     pub vsync_mode: Option<CliVSyncMode>,
 

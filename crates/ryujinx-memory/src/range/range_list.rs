@@ -177,7 +177,7 @@ mod tests {
             size: 0x1000,
         });
         let overlaps = list.find_overlaps(0x2000, 0x1000);
-        assert!(overlaps.is_empty());
+        assert_eq!(overlaps, [] as [TestRange; 0]);
     }
 
     #[test]

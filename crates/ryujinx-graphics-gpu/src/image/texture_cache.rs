@@ -1631,7 +1631,6 @@ mod tests {
         use crate::image::TextureDescriptor;
         use crate::image::texture_pool::TexturePool;
         use crate::memory::{MemoryManager, PteKind};
-        use ryujinx_graphics_gal::Texture as _;
         use ryujinx_memory::range::AddressRange;
 
         let ctx = Arc::new(make_test_gpu_context());
@@ -1676,7 +1675,9 @@ mod tests {
         let first = pool.get(0, &mm, &mut cache).expect("slot 0 resolved");
         first.signal_modified();
         assert!(
-            first.with_group(|g| g.any_modified()).unwrap_or(false),
+            first
+                .with_group(super::super::texture_group::TextureGroup::any_modified)
+                .unwrap_or(false),
             "texture group should be marked GPU-modified"
         );
         let seq_before = pool.check_modified(&mut cache);
@@ -1686,7 +1687,9 @@ mod tests {
         let affected = cache.memory_unmapped_handler(&unmap_range);
         assert_eq!(affected.len(), 1);
         assert!(
-            !first.with_group(|g| g.any_modified()).unwrap_or(true),
+            !first
+                .with_group(super::super::texture_group::TextureGroup::any_modified)
+                .unwrap_or(true),
             "unmapping must clear GPU-modified flags on the unmapped range"
         );
         mm.map(0x6000, 0x10_0000, 0x2000, PteKind::Pitch);
@@ -1711,6 +1714,10 @@ mod tests {
         // Ensure the replaced old texture had its host image released cleanly.
         assert!(first.is_disposed());
         // Verify fresh texture has a live host image.
-        assert!(second.with_host_texture(|h| h.map(|t| t.width())).is_some());
+        assert!(
+            second
+                .with_host_texture(|h| h.map(ryujinx_graphics_gal::Texture::width))
+                .is_some()
+        );
     }
 }

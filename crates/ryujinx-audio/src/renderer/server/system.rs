@@ -1451,7 +1451,7 @@ impl AudioRenderSystem {
                 let mut best = dist[i];
                 let mut consider_target = |target_id: i32| {
                     if target_id == 0 {
-                        best = if best == INVALID { 0 } else { best.max(0) };
+                        best = if best == INVALID { 0 } else { best };
                     } else if let Ok(t) = usize::try_from(target_id) {
                         if t < count && dist[t] != INVALID {
                             let cand = dist[t].saturating_add(1);
@@ -1658,7 +1658,7 @@ fn decode_window_from_memory(
                 if wb.context_address != 0 && wb.context_size >= AdpcmLoopContext::SIZE as u64 {
                     let mut ctx_bytes = [0u8; AdpcmLoopContext::SIZE];
                     memory.read(wb.context_address, &mut ctx_bytes);
-                    *adpcm_ctx = AdpcmLoopContext::from_bytes(&ctx_bytes);
+                    *adpcm_ctx = AdpcmLoopContext::from_bytes(ctx_bytes);
                 } else if sample_pos == 0 {
                     *adpcm_ctx = AdpcmLoopContext::default();
                 } else if sample_pos % 14 != 0 {

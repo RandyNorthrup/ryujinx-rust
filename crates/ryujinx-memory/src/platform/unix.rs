@@ -94,8 +94,7 @@ pub fn commit(address: *mut u8, size: usize, for_jit: bool) -> MemoryResult<()> 
     let ret = unsafe { libc::mprotect(address.cast(), size, prot) };
     if ret != 0 {
         return Err(MemoryError::Platform(format!(
-            "mprotect commit failed at {:?}: {}",
-            address,
+            "mprotect commit failed at {address:?}: {}",
             std::io::Error::last_os_error()
         )));
     }
@@ -112,8 +111,7 @@ pub fn decommit(address: *mut u8, size: usize) -> MemoryResult<()> {
         let ret = unsafe { libc::madvise(address.cast(), size, libc::MADV_DONTNEED) };
         if ret != 0 {
             return Err(MemoryError::Platform(format!(
-                "madvise DONTNEED failed at {:?}: {}",
-                address,
+                "madvise DONTNEED failed at {address:?}: {}",
                 std::io::Error::last_os_error()
             )));
         }
@@ -122,8 +120,7 @@ pub fn decommit(address: *mut u8, size: usize) -> MemoryResult<()> {
         let ret = unsafe { libc::mprotect(address.cast(), size, libc::PROT_NONE) };
         if ret != 0 {
             return Err(MemoryError::Platform(format!(
-                "mprotect decommit failed at {:?}: {}",
-                address,
+                "mprotect decommit failed at {address:?}: {}",
                 std::io::Error::last_os_error()
             )));
         }
@@ -144,8 +141,7 @@ pub fn decommit(address: *mut u8, size: usize) -> MemoryResult<()> {
         };
         if ptr == libc::MAP_FAILED {
             return Err(MemoryError::Platform(format!(
-                "mmap decommit failed at {:?}: {}",
-                address,
+                "mmap decommit failed at {address:?}: {}",
                 std::io::Error::last_os_error()
             )));
         }
@@ -180,8 +176,7 @@ pub unsafe fn free(address: *mut u8, size: usize) -> MemoryResult<()> {
     let ret = unsafe { libc::munmap(address.cast(), size) };
     if ret != 0 {
         return Err(MemoryError::Platform(format!(
-            "munmap failed at {:?}: {}",
-            address,
+            "munmap failed at {address:?}: {}",
             std::io::Error::last_os_error()
         )));
     }

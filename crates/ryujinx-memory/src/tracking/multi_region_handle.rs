@@ -225,8 +225,8 @@ impl MultiRegionHandle {
             }
         }
 
-        for i in start..=last {
-            self.handles[i].force_dirty();
+        for handle in &self.handles[start..=last] {
+            handle.force_dirty();
         }
     }
 
@@ -417,8 +417,8 @@ impl MultiRegionHandle {
     ) {
         let (start, last) = self.handle_range(address, size);
 
-        for i in start..=last {
-            self.handles[i].register_action_shared(Arc::clone(&action));
+        for handle in &self.handles[start..=last] {
+            handle.register_action_shared(Arc::clone(&action));
         }
     }
 
@@ -438,9 +438,9 @@ impl MultiRegionHandle {
     ) {
         let (start, last) = self.handle_range(address, size);
 
-        for i in start..=last {
+        for handle in &self.handles[start..=last] {
             let cloned = Arc::clone(&action);
-            self.handles[i].register_precise_action(Box::new(move |a, s, w| cloned(a, s, w)));
+            handle.register_precise_action(Box::new(move |a, s, w| cloned(a, s, w)));
         }
     }
 }

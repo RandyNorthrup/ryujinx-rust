@@ -632,7 +632,7 @@ impl ServiceHost {
         )));
 
         // Networking (bsd, sfdnsres, nifm, nsd, ssl, ldn) and remaining HOS services.
-        register_networking_and_extra(&mut server, &mut boot_order, Arc::clone(&amiibo));
+        register_networking_and_extra(&mut server, &mut boot_order, &amiibo);
 
         Self {
             server,
@@ -885,10 +885,11 @@ impl ServiceHost {
 /// Register networking (`bsd:*`, `sfdnsres`, `nifm:*`, `nsd:*`, `ssl*`, `ldn:*`)
 /// and remaining Horizon OS system services (`mii:*`, `ldr:ro`, `ro:1`, `ncm`,
 /// `lr`, `nfp:*`, `nfc:user`, `nim*`, `olsc:u`, `usb:hs`, `wlan:inf`, `es`).
+#[allow(clippy::too_many_lines)]
 fn register_networking_and_extra(
     server: &mut ServerManager,
     order: &mut Vec<String>,
-    amiibo: SharedAmiiboBridge,
+    amiibo: &SharedAmiiboBridge,
 ) {
     use crate::services::bsd::{BsdClient, BsdSocketTable};
     use crate::services::extra::{
@@ -1003,7 +1004,7 @@ fn register_networking_and_extra(
         Box::new(|| Box::<LrLocationResolverManager>::default()),
     );
     for port in ["nfp:user", "nfp:sys", "nfc:user"] {
-        let bridge = Arc::clone(&amiibo);
+        let bridge = Arc::clone(amiibo);
         register_factory(
             server,
             order,

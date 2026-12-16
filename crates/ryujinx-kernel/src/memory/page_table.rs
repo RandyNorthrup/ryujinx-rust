@@ -409,7 +409,7 @@ impl KPageTable {
         Ok(pages)
     }
 
-    /// Restores a range previously borrowed by [`borrow_transfer_memory`] back
+    /// Restores a range previously borrowed by [`Self::borrow_transfer_memory`] back
     /// to read-write with `MemoryAttribute::NONE` when the `KTransferMemory`
     /// handle is closed. Mirrors C# `KPageTableBase.UnborrowTransferMemory`.
     ///
@@ -494,7 +494,7 @@ impl KPageTable {
         Ok(pages)
     }
 
-    /// Restores a range previously borrowed by [`borrow_code_memory`] back to
+    /// Restores a range previously borrowed by [`Self::borrow_code_memory`] back to
     /// read-write with `MemoryAttribute::NONE` when the `KCodeMemory` handle is
     /// closed. Mirrors C# `KPageTableBase.UnborrowCodeMemory`.
     ///
@@ -645,10 +645,10 @@ impl KPageTable {
         guard_size: u64,
         skip_stack_and_tls: bool,
     ) -> Option<u64> {
+        const ALIGN: u64 = 0x1_0000; // 64 KiB alignment keeps Windows placeholder maps clean.
         if size == 0 || (size & (PAGE_SIZE - 1)) != 0 {
             return None;
         }
-        const ALIGN: u64 = 0x1_0000; // 64 KiB alignment keeps Windows placeholder maps clean.
         let mut reserved = [
             (self.layout.heap_region_start, self.layout.heap_region_end),
             (self.layout.alias_region_start, self.layout.alias_region_end),
@@ -759,7 +759,7 @@ impl KPageTable {
     /// `svcMapProcessCodeMemory`: aliases `size` bytes from `src` (a
     /// `CodeMemoryAllowed` read-write region such as heap) to unmapped `dst`
     /// as `MOD_CODE_STATIC` (initially read-write so `ldr:ro` can zero BSS
-    /// before calling [`set_process_memory_permission`]). Mirrors C#
+    /// before calling `set_process_memory_permission`). Mirrors C#
     /// `KPageTableBase.MapProcessCodeMemory`.
     ///
     /// # Errors
@@ -862,7 +862,7 @@ impl KPageTable {
     }
 
     /// `svcUnmapProcessCodeMemory`: unmaps `dst` (mapped via
-    /// [`map_process_code_memory`]) and restores `src` to read-write.
+    /// [`Self::map_process_code_memory`]) and restores `src` to read-write.
     ///
     /// # Errors
     ///

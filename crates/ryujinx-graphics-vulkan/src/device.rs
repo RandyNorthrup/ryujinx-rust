@@ -571,7 +571,7 @@ bitflags::bitflags! {
 impl DeviceFeatures {
     /// Read which optional features were enabled: the core `features` struct (the
     /// truth of what was turned on at device creation) plus extension features.
-    #[allow(clippy::fn_params_excessive_bools)]
+    #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
     fn from_enabled(
         features: &vk::PhysicalDeviceFeatures,
         depth_clip_control: bool,
@@ -1123,9 +1123,7 @@ impl VulkanDevice {
             compiling_pipelines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             gpl_fast_links: std::sync::atomic::AtomicU64::new(0),
             worker_pool: Some(BackgroundWorkerPool::new(
-                std::thread::available_parallelism()
-                    .map(|n| (n.get() / 8).clamp(1, 2))
-                    .unwrap_or(1),
+                std::thread::available_parallelism().map_or(1, |n| (n.get() / 8).clamp(1, 2)),
             )),
             instance,
             entry,
@@ -1702,9 +1700,11 @@ impl VulkanDevice {
     #[must_use]
     pub fn vram_usage_mib(&self) -> (u64, u64) {
         const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
-        let mut cache = self.vram_budget_cache.lock();
-        if cache.0.elapsed() < REFRESH && cache.2 > 0 {
-            return (cache.1, cache.2);
+        {
+            let cache = self.vram_budget_cache.lock();
+            if cache.0.elapsed() < REFRESH && cache.2 > 0 {
+                return (cache.1, cache.2);
+            }
         }
         let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut mem_props2 = vk::PhysicalDeviceMemoryProperties2::default();
@@ -1730,7 +1730,7 @@ impl VulkanDevice {
             }
             let used_mib = used_bytes / (1024 * 1024);
             let budget_mib = budget_bytes / (1024 * 1024);
-            *cache = (std::time::Instant::now(), used_mib, budget_mib);
+            *self.vram_budget_cache.lock() = (std::time::Instant::now(), used_mib, budget_mib);
             (used_mib, budget_mib)
         } else {
             // SAFETY: `physical_device` came from `instance`.
@@ -1740,16 +1740,13 @@ impl VulkanDevice {
             };
             let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
             let mut total_bytes = 0u64;
-            for i in 0..count {
-                if props.memory_heaps[i]
-                    .flags
-                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-                {
-                    total_bytes = total_bytes.saturating_add(props.memory_heaps[i].size);
+            for heap in &props.memory_heaps[..count] {
+                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    total_bytes = total_bytes.saturating_add(heap.size);
                 }
             }
             let total_mib = total_bytes / (1024 * 1024);
-            *cache = (std::time::Instant::now(), 0, total_mib);
+            *self.vram_budget_cache.lock() = (std::time::Instant::now(), 0, total_mib);
             (0, total_mib)
         }
     }
@@ -1803,7 +1800,7 @@ impl VulkanDevice {
         if samples <= 1 || samples > 64 {
             return vk::SampleCountFlags::TYPE_1;
         }
-        let mut bits = 1u32 << (31 - samples.leading_zeros());
+        let mut bits = 1u32 << samples.ilog2();
         while bits > 1 && (bits & self.supported_sample_counts.as_raw()) == 0 {
             bits >>= 1;
         }
@@ -6410,13 +6407,28 @@ impl VulkanDevice {
         key: SamplerCacheKey,
         info: &vk::SamplerCreateInfo,
     ) -> Result<vk::Sampler, VulkanError> {
-        let mut cache = self.sampler_cache.lock();
-        if let Some((sampler, ref_count)) = cache.get_mut(&key) {
-            *ref_count += 1;
-            return Ok(*sampler);
+        {
+            let mut cache = self.sampler_cache.lock();
+            if let Some((sampler, ref_count)) = cache.get_mut(&key) {
+                *ref_count += 1;
+                return Ok(*sampler);
+            }
         }
         let sampler = self.create_sampler_from(info)?;
-        cache.insert(key, (sampler, 1));
+        let existing = {
+            let mut cache = self.sampler_cache.lock();
+            if let Some((existing, ref_count)) = cache.get_mut(&key) {
+                *ref_count += 1;
+                Some(*existing)
+            } else {
+                cache.insert(key, (sampler, 1));
+                None
+            }
+        };
+        if let Some(out) = existing {
+            self.destroy_sampler(sampler);
+            return Ok(out);
+        }
         Ok(sampler)
     }
 
@@ -6642,7 +6654,8 @@ impl Drop for VulkanDevice {
         // 1. Drain all in-flight command buffers and reclaim deferred drops.
         self.recorder.lock().destroy(self);
         // 2. Destroy cached pipelines, layouts, framebuffers, render passes, and samplers.
-        if let Some(mut msaa_copy) = self.msaa_copy.lock().take() {
+        let msaa_copy = self.msaa_copy.lock().take();
+        if let Some(mut msaa_copy) = msaa_copy {
             msaa_copy.destroy(self);
         }
         self.pso_cache.lock().destroy(self);
@@ -7116,7 +7129,7 @@ mod tests {
         };
         let caps = ctx.query_capabilities();
         assert_eq!(caps.api, TargetApi::Vulkan);
-        assert!(!caps.vendor_name.is_empty());
+        assert_ne!(caps.vendor_name, "");
         assert!(
             caps.maximum_textures_per_stage > 0,
             "device exposes texture slots"
@@ -7490,7 +7503,7 @@ mod tests {
 
         // Reload into a fresh VulkanDevice and verify merge succeeds cleanly.
         let dev2 = VulkanDevice::new().expect("second device");
-        dev2.set_pipeline_cache_path(path.clone());
+        dev2.set_pipeline_cache_path(path);
         drop(dev2);
         let _ = std::fs::remove_dir_all(&dir);
     }

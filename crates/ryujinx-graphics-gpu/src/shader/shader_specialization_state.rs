@@ -568,15 +568,10 @@ impl ShaderSpecializationState {
         state: &TextureSpecializationState,
         descriptor: &D,
     ) -> bool {
-        if state
+        !(state
             .queried_flags
             .contains(QueriedTextureStateFlags::COORD_NORMALIZED)
-            && state.coord_normalized != descriptor.unpack_texture_coord_normalized()
-        {
-            return false;
-        }
-
-        true
+            && state.coord_normalized != descriptor.unpack_texture_coord_normalized())
     }
 
     /// Checks if the recorded texture state for a given texture binding matches a descriptor.

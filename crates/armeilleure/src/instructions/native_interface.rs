@@ -85,14 +85,18 @@ thread_local! {
 /// a pointer to the running [`crate::state::NativeContext`]).
 pub type SupervisorCallHandler = Box<dyn FnMut(u64, i32)>;
 
-/// Handler invoked from [`check_synchronization`] when a guest thread's
-/// synchronization counter reaches zero (e.g., on loop back-edges), allowing
-/// the runtime to preempt or pause tight self-looping JIT blocks in place.
+/// Handler invoked when a guest thread hits a synchronization check.
+///
+/// Called from [`check_synchronization`] when the synchronization counter
+/// reaches zero (e.g., on loop back-edges), allowing the runtime to preempt or
+/// pause tight self-looping JIT blocks in place.
 pub type SynchronizationHandler = Box<dyn FnMut()>;
 
-/// Handler invoked when guest code executes `IC IVAU` ([`invalidate_cache_line`]),
-/// passing `(aligned_address, byte_size)` so the runtime evicts stale compiled
-/// JIT blocks for self-modifying or dynamically generated code (`CodeMemory`).
+/// Handler invoked when guest code executes `IC IVAU`.
+///
+/// Receives `(aligned_address, byte_size)` from `invalidate_cache_line` so the
+/// runtime evicts stale compiled JIT blocks for self-modifying or dynamically
+/// generated code (`CodeMemory`).
 pub type CacheInvalidationHandler = Box<dyn FnMut(u64, u64)>;
 
 thread_local! {
@@ -126,9 +130,11 @@ pub fn clear_synchronization_handler() {
     SYNC_HANDLER.with(|cell| *cell.borrow_mut() = None);
 }
 
-/// Swap the current thread's synchronization-point handler, returning the
-/// previous handler (used when synchronously invoking nested `jit:u` plugin
-/// code on a guest thread without triggering the outer thread's scheduler hook).
+/// Swap the current thread's synchronization-point handler, returning the old one.
+///
+/// Used when synchronously invoking nested `jit:u` plugin code on a guest
+/// thread without triggering the outer thread's scheduler hook.
+#[must_use]
 pub fn swap_synchronization_handler(
     handler: Option<SynchronizationHandler>,
 ) -> Option<SynchronizationHandler> {
@@ -136,7 +142,7 @@ pub fn swap_synchronization_handler(
 }
 
 /// Register the current thread's instruction-cache invalidation handler
-/// (invoked from [`invalidate_cache_line`] when guest code executes `IC IVAU`).
+/// (invoked from `invalidate_cache_line` when guest code executes `IC IVAU`).
 pub fn set_cache_invalidation_handler(handler: CacheInvalidationHandler) {
     ICACHE_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
 }
@@ -449,12 +455,10 @@ pub extern "C" fn invalidate_cache_line(address: u64) {
     let aligned = address & !(DCZ_SIZE_IN_BYTES as u64 - 1);
 
     let handled = ICACHE_HANDLER.with(|cell| {
-        if let Some(handler) = cell.borrow_mut().as_mut() {
+        cell.borrow_mut().as_mut().is_some_and(|handler| {
             handler(aligned, DCZ_SIZE_IN_BYTES as u64);
             true
-        } else {
-            false
-        }
+        })
     });
     if !handled {
         THREAD_CTX.with(|cell| {

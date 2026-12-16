@@ -10,7 +10,7 @@
 //! The original keys waiters on an `IKFutureSchedulerObject` and calls
 //! `obj.TimeUp()`; here a waiter is a [`ThreadId`] and the callback is supplied at
 //! construction (so the CPU runtime can mark the thread runnable and unpark its
-//! host thread). The original's host-tick math is replaced by [`Instant`] /
+//! host thread). The original's host-tick math is replaced by [`std::time::Instant`] /
 //! [`Duration`]; the guest passes nanosecond timeouts.
 
 use std::sync::{Arc, Condvar, Mutex};
@@ -96,7 +96,7 @@ impl KTimeManager {
 
     /// Schedule `tid` to be woken `timeout` from now (mirrors
     /// `ScheduleFutureInvocation`). Absurdly large timeouts saturate rather than
-    /// overflow [`Instant`].
+    /// overflow [`std::time::Instant`].
     ///
     /// # Panics
     ///

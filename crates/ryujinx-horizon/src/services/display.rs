@@ -28,7 +28,7 @@ use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
 pub type SharedDisplay = Arc<Mutex<DisplayManager>>;
 
 /// Live atomic control block shared between the frontend hotkeys and the
-/// running [`VsyncCompositor`] thread for mid-game VSync switching (`F1`),
+/// running [`VsyncCompositor`] thread for mid-game `VSync` switching (`F1`),
 /// Turbo Mode (`F4`), and Pause/Resume (`F5`).
 #[derive(Debug)]
 pub struct CompositorControl {
@@ -87,7 +87,7 @@ impl CompositorControl {
             .store(Self::encode_mode(mode), Ordering::Release);
     }
 
-    /// Cycles VSync mode `Switch -> Unbounded -> Custom -> Switch` and returns
+    /// Cycles `VSync` mode `Switch -> Unbounded -> Custom -> Switch` and returns
     /// the newly active mode.
     pub fn cycle_vsync_mode(&self) -> VSyncMode {
         let next = match self.vsync_mode() {
@@ -156,7 +156,7 @@ impl CompositorControl {
     }
 
     /// Computes the effective `(force_unbounded, wall_frame_interval_ns)` for the
-    /// compositor's next refresh tick, factoring in VSync mode and Turbo Mode.
+    /// compositor's next refresh tick, factoring in `VSync` mode and Turbo Mode.
     #[must_use]
     pub fn effective_pacing(&self) -> (bool, u64) {
         let mode = self.vsync_mode();
@@ -178,7 +178,7 @@ impl CompositorControl {
 /// dedicated thread.
 ///
 /// The analogue of C# `SurfaceFlinger.HandleComposition`, which composes at
-/// most one queued buffer per `swap_interval` VSyncs and pulses the one
+/// most one queued buffer per `swap_interval` `VSyncs` and pulses the one
 /// `Horizon.VsyncEvent` once per 60 Hz refresh. A guest blocked on
 /// `GetDisplayVsyncEvent` or `IHOSBinderDriver`'s buffer-free event paces at
 /// the console's native refresh cadence (`60 Hz / swap_interval`) instead of
@@ -195,8 +195,8 @@ impl VsyncCompositor {
     /// The Switch display refreshes at 60 Hz (16.666 ms per frame).
     const FRAME_INTERVAL_NS: u64 = 16_666_667;
     const FRAME_INTERVAL: Duration = Duration::from_nanos(Self::FRAME_INTERVAL_NS);
-    /// Maximum wall-clock duration a single VSync pulse may be deferred during
-    /// continuous cold-boot JIT compilation so games waiting on VSync always
+    /// Maximum wall-clock duration a single `VSync` pulse may be deferred during
+    /// continuous cold-boot JIT compilation so games waiting on `VSync` always
     /// make forward progress.
     const MAX_JIT_DEFER: Duration = Duration::from_millis(500);
     /// Polling granularity while accumulating JIT-free guest execution time.
@@ -289,7 +289,7 @@ impl VsyncCompositor {
         }
     }
 
-    /// Returns the shared live [`CompositorControl`] handle for mid-game VSync,
+    /// Returns the shared live [`CompositorControl`] handle for mid-game `VSync`,
     /// Turbo, and Pause toggling.
     #[must_use]
     pub fn control(&self) -> Arc<CompositorControl> {
@@ -297,9 +297,9 @@ impl VsyncCompositor {
     }
 
     /// Start the `SurfaceFlinger` compositor thread bound to `displays`,
-    /// composing queued layer buffers in lockstep with 60 Hz VSync and each
+    /// composing queued layer buffers in lockstep with 60 Hz `VSync` and each
     /// buffer's `swap_interval` (`1` = 60 FPS, `2` = 30 FPS, `0` = unbounded)
-    /// while pulsing `displays`'s VSync event every refresh.
+    /// while pulsing `displays`'s `VSync` event every refresh.
     ///
     /// Mirrors C# `SurfaceFlinger.HandleComposition` (`SurfaceFlinger.cs:342`).
     ///
@@ -316,7 +316,7 @@ impl VsyncCompositor {
     }
 
     /// Start the `SurfaceFlinger` compositor thread with an explicit host
-    /// [`VSyncMode`](ryujinx_common::configuration::VSyncMode) (`Switch`,
+    /// [`VSyncMode`] (`Switch`,
     /// `Unbounded`, or `Custom` at `custom_vsync_hz` Hz).
     ///
     /// Mirrors C# `SurfaceFlinger.HandleComposition` + `UpdateVSyncInterval`.
@@ -337,7 +337,7 @@ impl VsyncCompositor {
     }
 
     /// Start the `SurfaceFlinger` compositor thread driven by a live shared
-    /// [`CompositorControl`] block (supporting runtime VSync cycling, Turbo
+    /// [`CompositorControl`] block (supporting runtime `VSync` cycling, Turbo
     /// Mode, and Pause/Resume).
     ///
     /// # Panics
@@ -366,7 +366,7 @@ impl VsyncCompositor {
                     .set_compositor_thread(Some(thread::current()));
                 let (init_unbounded, _) = control_thread.effective_pacing();
                 let init_guest_interval_ns = control_thread.base_guest_interval_ns();
-                let mut swap_interval: i32 = if init_unbounded { 0 } else { 1 };
+                let mut swap_interval: i32 = i32::from(!init_unbounded);
                 let mut swap_interval_delay: i32 = 0;
                 let mut next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
                     .saturating_add(init_guest_interval_ns);
@@ -404,17 +404,15 @@ impl VsyncCompositor {
                             }
                         }
                         vsync.signal();
-                        if force_unbounded || swap_interval == 0 {
-                            if composed.is_none() {
-                                displays_thread.lock().set_unpark_on_queue(true);
-                                let fallback = if force_unbounded {
-                                    Duration::from_millis(1)
-                                } else {
-                                    Self::FRAME_INTERVAL
-                                };
-                                thread::park_timeout(fallback);
-                                displays_thread.lock().set_unpark_on_queue(false);
-                            }
+                        if (force_unbounded || swap_interval == 0) && composed.is_none() {
+                            displays_thread.lock().set_unpark_on_queue(true);
+                            let fallback = if force_unbounded {
+                                Duration::from_millis(1)
+                            } else {
+                                Self::FRAME_INTERVAL
+                            };
+                            thread::park_timeout(fallback);
+                            displays_thread.lock().set_unpark_on_queue(false);
                         }
                         next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
                             .saturating_add(guest_interval_ns);

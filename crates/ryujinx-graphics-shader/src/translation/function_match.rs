@@ -547,21 +547,20 @@ fn find_fsi_get_address(program: &DecodedProgram, external_regs: &mut [u8; 4]) -
         };
 
         let tree = build_tree(blocks);
-        let ext_reg_4;
 
-        if matches_tree(&FSI_GET_ADDRESS_TREE, &tree) {
+        let ext_reg_4 = if matches_tree(&FSI_GET_ADDRESS_TREE, &tree) {
             external_regs[1] = tree[0].get_rd();
             external_regs[2] = tree[2].get_rd();
             external_regs[3] = tree[1].get_rd();
-            ext_reg_4 = tree[3].get_rd();
+            tree[3].get_rd()
         } else if matches_tree(&FSI_GET_ADDRESS_V2_TREE, &tree) {
             external_regs[1] = tree[2].get_rd();
             external_regs[2] = tree[1].get_rd();
             external_regs[3] = tree[0].get_rd();
-            ext_reg_4 = tree[3].get_rd();
+            tree[3].get_rd()
         } else {
             continue;
-        }
+        };
 
         if external_regs[1] != external_regs[2]
             && external_regs[2] != external_regs[3]

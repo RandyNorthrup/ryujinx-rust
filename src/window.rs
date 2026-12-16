@@ -183,7 +183,7 @@ impl WindowRunner {
         }
     }
 
-    fn cycle_vsync(&mut self) {
+    fn cycle_vsync(&self) {
         let next = self.compositor_control.cycle_vsync_mode();
         if let Some(ref vw) = self.vulkan_window {
             let gal_mode = match next {
@@ -201,7 +201,7 @@ impl WindowRunner {
         self.refresh_title(self.gpu.presented_frames());
     }
 
-    fn reload_cheats(&mut self) {
+    fn reload_cheats(&self) {
         if let Some(ref cheats) = self.cheats {
             let count = cheats.reload_from_disk();
             tracing::info!(cheats = count, "hot-reloaded Atmosphère cheats (F2)");
@@ -210,7 +210,7 @@ impl WindowRunner {
         }
     }
 
-    fn toggle_hud(&mut self) {
+    fn toggle_hud(&self) {
         if let Some(ref vw) = self.vulkan_window {
             let visible = vw.toggle_hud();
             tracing::info!(visible, "toggled performance HUD overlay (F3)");
@@ -219,7 +219,7 @@ impl WindowRunner {
         self.refresh_title(self.gpu.presented_frames());
     }
 
-    fn toggle_turbo(&mut self) {
+    fn toggle_turbo(&self) {
         let turbo = self.compositor_control.toggle_turbo();
         tracing::info!(turbo, "toggled Turbo Mode (F4)");
         self.sync_hud_metadata();
@@ -241,7 +241,7 @@ impl WindowRunner {
         self.refresh_title(self.gpu.presented_frames());
     }
 
-    fn toggle_amiibo(&mut self) {
+    fn toggle_amiibo(&self) {
         let scanned = self.amiibo.lock().toggle_tag(self.default_amiibo.clone());
         tracing::info!(
             scanned,
@@ -296,8 +296,8 @@ impl WindowRunner {
         ) {
             Ok(session) => {
                 self.title_id = session.title_id;
-                self.title_name = session.title_name.clone();
-                self.backend_name = session.backend_name.clone();
+                self.title_name.clone_from(&session.title_name);
+                self.backend_name.clone_from(&session.backend_name);
                 self.docked = session.docked;
                 self.res_scale = session.res_scale;
                 self.compositor_control = Arc::clone(&session.compositor_control);
@@ -308,9 +308,9 @@ impl WindowRunner {
                 self.default_amiibo = session.default_amiibo.clone();
                 self.applet = Arc::clone(&session.applet);
                 self.audio_driver = Arc::clone(&session.audio_driver);
-                self.cheats = session.cheats.clone();
+                self.cheats.clone_from(&session.cheats);
                 self.gpu = Arc::clone(&session.gpu);
-                self.vulkan_window = session.vulkan_window.clone();
+                self.vulkan_window.clone_from(&session.vulkan_window);
                 self.stop = Arc::clone(&session.stop);
                 self.last_frame_count = 0;
                 if let Some(ref vw) = self.vulkan_window {

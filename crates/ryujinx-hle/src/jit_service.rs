@@ -4,13 +4,13 @@
 //! All-Stars*'s N64/GC/Wii emulators) request `"jit:u"` from `sm:`, create an
 //! `IJitEnvironment` backed by two `KCodeMemory` handles (`RX` + `RO`), load
 //! their plugin NRO via `LoadPlugin`, configure it via `Control`, and emit
-//! dynamically compiled AArch64 machine code via `GenerateCode`.
+//! dynamically compiled `AArch64` machine code via `GenerateCode`.
 //!
 //! Instead of spawning the firmware `jit` sysmodule process, this HLE
 //! implementation maps the owner `RX`/`RO` views and writable `RW` aliases over
 //! the same backing physical pages inside the process's host-mapped address
 //! space, maps the plugin NRO + stack + scratch heap into an isolated sandbox
-//! range, and executes the plugin's AArch64 callbacks directly on `armeilleure`
+//! range, and executes the plugin's `AArch64` callbacks directly on `armeilleure`
 //! at native JIT speed.
 
 #![allow(unsafe_code)] // Native JIT invocation and direct guest sandbox memory access.
@@ -26,7 +26,7 @@ use ryujinx_horizon::sf::service::{IpcService, RequestMemory, ServiceContext, Se
 /// or a plugin callback reports an error.
 const RESULT_JIT_ERROR: u32 = 0x0000_D801;
 
-/// Alignment of stack frames and scratch-heap allocations (AArch64 AAPCS64).
+/// Alignment of stack frames and scratch-heap allocations (`AArch64` `AAPCS64`).
 const STACK_ALIGN: u64 = 16;
 
 /// Plugin stack size (128 KiB).
@@ -41,7 +41,7 @@ const HELPER_NAMES: [&str; 7] = [
     "_stop", "_resolve", "_panic", "memcpy", "memmove", "memset", "memcmp",
 ];
 
-/// AArch64 `SVC #0; RET` placeholder words written into each 8-byte helper slot.
+/// `AArch64` `SVC #0; RET` placeholder words written into each 8-byte helper slot.
 const HELPER_STUB_WORDS: [u32; 2] = [0xD400_0001, 0xD65F_03C0];
 
 /// `NRO0` magic (`"NRO0"` little-endian).
@@ -59,7 +59,7 @@ const DT_SYMENT: u64 = 11;
 const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
 
-/// ELF AArch64 relocation types.
+/// ELF `AArch64` relocation types.
 const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_GLOB_DAT: u32 = 1025;
 const R_AARCH64_JUMP_SLOT: u32 = 1026;
@@ -105,6 +105,7 @@ impl CodeRange {
 
 /// Plugin memory configuration struct passed to `nnjitpluginOnPrepared`,
 /// `nnjitpluginControl`, and `nnjitpluginGenerateCode`.
+#[allow(clippy::struct_field_names)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct JitConfiguration {
@@ -187,7 +188,7 @@ fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
 }
 
 /// Parse exported ELF symbols and dynamic relocation table bounds from an
-/// AArch64 Switch NRO image via its `MOD0` header.
+/// `AArch64` Switch NRO image via its `MOD0` header.
 fn parse_nro_elf(nro: &[u8]) -> Option<ParsedNroElf> {
     let mod_offset = usize::try_from(read_u32_le(nro, 4)?).ok()?;
     if read_u32_le(nro, mod_offset)? != MOD0_MAGIC {
@@ -205,7 +206,7 @@ fn parse_nro_elf(nro: &[u8]) -> Option<ParsedNroElf> {
     let mut rela_offset = 0usize;
     let mut rela_sz = 0usize;
     let mut relr_offset = 0usize;
-    let mut relr_sz = 0usize;
+    let mut relr_bytes = 0usize;
 
     let mut pos = dyn_start;
     while pos + 16 <= nro.len() {
@@ -220,7 +221,7 @@ fn parse_nro_elf(nro: &[u8]) -> Option<ParsedNroElf> {
             DT_RELA => rela_offset = usize::try_from(val).ok()?,
             DT_RELASZ => rela_sz = usize::try_from(val).ok()?,
             DT_RELR => relr_offset = usize::try_from(val).ok()?,
-            DT_RELRSZ => relr_sz = usize::try_from(val).ok()?,
+            DT_RELRSZ => relr_bytes = usize::try_from(val).ok()?,
             _ => {}
         }
     }
@@ -255,7 +256,7 @@ fn parse_nro_elf(nro: &[u8]) -> Option<ParsedNroElf> {
         rela_offset,
         rela_count: rela_sz / 24,
         relr_offset,
-        relr_count: relr_sz / 8,
+        relr_count: relr_bytes / 8,
         bss_end,
     })
 }
@@ -379,7 +380,7 @@ impl Drop for SuspendSyncGuard {
     }
 }
 
-/// Executes a loaded AArch64 JIT plugin NRO synchronously inside the guest's
+/// Executes a loaded `AArch64` JIT plugin NRO synchronously inside the guest's
 /// host-mapped address space using `armeilleure`.
 struct JitPluginRunner {
     memory_base: u64,
@@ -534,7 +535,7 @@ impl JitPluginRunner {
         Ok(addr)
     }
 
-    fn write_bytes(&self, va: u64, bytes: &[u8]) {
+    const fn write_bytes(&self, va: u64, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -545,7 +546,7 @@ impl JitPluginRunner {
         }
     }
 
-    fn read_bytes(&self, va: u64, out: &mut [u8]) {
+    const fn read_bytes(&self, va: u64, out: &mut [u8]) {
         if out.is_empty() {
             return;
         }
@@ -556,7 +557,7 @@ impl JitPluginRunner {
         }
     }
 
-    fn read_i32(&self, va: u64) -> i32 {
+    const fn read_i32(&self, va: u64) -> i32 {
         let mut buf = [0u8; 4];
         self.read_bytes(va, &mut buf);
         i32::from_le_bytes(buf)
@@ -603,7 +604,7 @@ impl JitPluginRunner {
         };
         let translated = self
             .translator
-            .translate_function(pc, false, &reader)
+            .translate_function(pc, false, reader)
             .map_err(|err| {
                 tracing::error!(pc = format_args!("{pc:#x}"), %err, "jit:u plugin translation failed");
                 RESULT_JIT_ERROR
@@ -613,7 +614,7 @@ impl JitPluginRunner {
         Ok(fn_ptr)
     }
 
-    /// Execute one AArch64 helper stub (`_resolve`, `memcpy`, `memmove`, `memset`, `memcmp`, `_panic`)
+    /// Execute one `AArch64` helper stub (`_resolve`, `memcpy`, `memmove`, `memset`, `memcmp`, `_panic`)
     /// directly in Rust and return `Some(next_pc)` (`None` to stop execution).
     fn handle_helper(&self, pc: u64) -> Option<u64> {
         let lr = self.ctx.get_x(30);
@@ -649,8 +650,7 @@ impl JitPluginRunner {
             let a = self.ctx.get_x(0);
             let b = self.ctx.get_x(1);
             let len = usize::try_from(self.ctx.get_x(2)).unwrap_or(0);
-            let mut cmp = 0i32;
-            if len > 0 {
+            let cmp = if len > 0 {
                 let a_ptr = (self.memory_base.wrapping_add(a)) as *const u8;
                 let b_ptr = (self.memory_base.wrapping_add(b)) as *const u8;
                 // SAFETY: plugin passes valid mapped buffers.
@@ -660,12 +660,14 @@ impl JitPluginRunner {
                         std::slice::from_raw_parts(b_ptr, len),
                     )
                 };
-                cmp = match sa.cmp(sb) {
-                    std::cmp::Ordering::Less => -1,
+                match sa.cmp(sb) {
+                    std::cmp::Ordering::Less => -1i32,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
-                };
-            }
+                }
+            } else {
+                0i32
+            };
             self.ctx
                 .set_x(0, u64::from(u32::from_ne_bytes(cmp.to_ne_bytes())));
             return Some(lr);
@@ -689,7 +691,7 @@ impl JitPluginRunner {
         Some(pc)
     }
 
-    /// Invoke an exported AArch64 plugin callback following AAPCS64 (first 8
+    /// Invoke an exported `AArch64` plugin callback following `AAPCS64` (first 8
     /// integer args in `X0..X7`, remaining args spilled onto the 16-byte-aligned
     /// stack in ascending order).
     fn call_function(&mut self, func_va: u64, args: &[u64]) -> Result<u64, u32> {
@@ -780,17 +782,17 @@ impl IpcService for JitService {
                     return ServiceReply::err(RESULT_JIT_ERROR);
                 };
                 let rx_size = read_u64_le(ctx.input, 0).unwrap_or(0);
-                let ro_size = read_u64_le(ctx.input, 8).unwrap_or(0);
+                let rodata_size = read_u64_le(ctx.input, 8).unwrap_or(0);
                 let rx_handle = i32::from_ne_bytes(ctx.request.copy_handles[1].to_ne_bytes());
-                let ro_handle = i32::from_ne_bytes(ctx.request.copy_handles[2].to_ne_bytes());
+                let rodata_handle = i32::from_ne_bytes(ctx.request.copy_handles[2].to_ne_bytes());
 
                 let (user_rx_va, sys_rx_va) =
                     match mem.map_jit_code_memory(rx_handle, rx_size, true) {
                         Ok(pair) => pair,
                         Err(code) => return ServiceReply::err(code),
                     };
-                let (user_ro_va, sys_ro_va) =
-                    match mem.map_jit_code_memory(ro_handle, ro_size, false) {
+                let (user_rodata_va, sys_rodata_va) =
+                    match mem.map_jit_code_memory(rodata_handle, rodata_size, false) {
                         Ok(pair) => pair,
                         Err(code) => return ServiceReply::err(code),
                     };
@@ -799,9 +801,9 @@ impl IpcService for JitService {
                     user_rx = format_args!("{user_rx_va:#x}"),
                     sys_rx = format_args!("{sys_rx_va:#x}"),
                     rx_size = format_args!("{rx_size:#x}"),
-                    user_ro = format_args!("{user_ro_va:#x}"),
-                    sys_ro = format_args!("{sys_ro_va:#x}"),
-                    ro_size = format_args!("{ro_size:#x}"),
+                    user_ro = format_args!("{user_rodata_va:#x}"),
+                    sys_ro = format_args!("{sys_rodata_va:#x}"),
+                    ro_size = format_args!("{rodata_size:#x}"),
                     "jit:u CreateJitEnvironment mapped RX/RO views"
                 );
 
@@ -812,16 +814,16 @@ impl IpcService for JitService {
                         size: rx_size,
                     },
                     CodeRange {
-                        offset: user_ro_va,
-                        size: ro_size,
+                        offset: user_rodata_va,
+                        size: rodata_size,
                     },
                     CodeRange {
                         offset: sys_rx_va,
                         size: rx_size,
                     },
                     CodeRange {
-                        offset: sys_ro_va,
-                        size: ro_size,
+                        offset: sys_rodata_va,
+                        size: rodata_size,
                     },
                 );
                 self.pending_objects.push(Box::new(env));
@@ -851,18 +853,18 @@ impl JitEnvironment {
     const fn new(
         memory_base: u64,
         user_rx: CodeRange,
-        user_ro: CodeRange,
+        user_rodata: CodeRange,
         sys_rx: CodeRange,
-        sys_ro: CodeRange,
+        sys_rodata: CodeRange,
     ) -> Self {
         Self {
             memory_base,
             config: JitConfiguration {
                 user_rx_memory: user_rx,
-                user_ro_memory: user_ro,
+                user_ro_memory: user_rodata,
                 transfer_memory: CodeRange { offset: 0, size: 0 },
                 sys_rx_memory: sys_rx,
-                sys_ro_memory: sys_ro,
+                sys_ro_memory: sys_rodata,
             },
             callbacks: PluginCallbacks {
                 rtld_init: 0,
@@ -1288,7 +1290,7 @@ mod tests {
     use super::*;
 
     /// Build a minimal synthetic NRO with `MOD0`, `DT_SYMTAB`, `DT_STRTAB`,
-    /// `DT_RELA` (`R_AARCH64_RELATIVE`), and one exported AArch64 function
+    /// `DT_RELA` (`R_AARCH64_RELATIVE`), and one exported `AArch64` function
     /// `nnjitpluginGetVersion` (`mov w0, #1; ret`).
     fn build_synthetic_plugin_nro() -> Vec<u8> {
         let mut buf = vec![0u8; 0x300];
@@ -1371,7 +1373,8 @@ mod tests {
             Some(&0x50)
         );
 
-        let sandbox_size = (PLUGIN_STACK_SIZE + PLUGIN_SCRATCH_SIZE + 0x2000) as usize;
+        let sandbox_size =
+            usize::try_from(PLUGIN_STACK_SIZE + PLUGIN_SCRATCH_SIZE + 0x2000).unwrap();
         let mut backing = vec![0u8; sandbox_size + 0x1000];
         let base_ptr = backing.as_mut_ptr() as u64;
         let sandbox_va = 0x1000u64;

@@ -197,8 +197,7 @@ pub fn rename(blocks: &mut [BasicBlock]) {
             let mut needs_resolve: Vec<(usize, i32, Register)> = Vec::new();
 
             if let Some(operation) = blocks[blk_index].operations[op_index].as_operation() {
-                for src_i in 0..operation.sources.len() {
-                    let src = operation.sources[src_i];
+                for (src_i, &src) in operation.sources.iter().enumerate() {
                     if src.op_type == OperandType::Register {
                         let key = get_key_from_register(src.register());
                         needs_resolve.push((src_i, key, src.register()));

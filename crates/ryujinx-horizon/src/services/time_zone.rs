@@ -411,7 +411,7 @@ fn compare_cstr(s1: &[u8], s2: &[u8]) -> i32 {
 
 /// C# `StringUtils.LengthCstr`: index of the first NUL (panics if none, where
 /// C#'s span indexer throws).
-fn length_cstr(s: &[u8]) -> usize {
+const fn length_cstr(s: &[u8]) -> usize {
     let mut i = 0;
     while s[i] != 0 {
         i += 1;
@@ -453,7 +453,7 @@ struct PosixRule {
 }
 
 /// C# `GetQZName`: advance to the closing delimiter (or NUL).
-fn get_qz_name(name: &[u8], mut position: usize, delimiter: u8) -> usize {
+const fn get_qz_name(name: &[u8], mut position: usize, delimiter: u8) -> usize {
     while name[position] != 0 && name[position] != delimiter {
         position += 1;
     }
@@ -461,7 +461,7 @@ fn get_qz_name(name: &[u8], mut position: usize, delimiter: u8) -> usize {
 }
 
 /// C# `GetTZName`: advance while the byte is not NUL / digit / `,` / `-` / `+`.
-fn get_tz_name(name: &[u8], mut position: usize) -> usize {
+const fn get_tz_name(name: &[u8], mut position: usize) -> usize {
     while name[position] != 0
         && !name[position].is_ascii_digit()
         && name[position] != b','

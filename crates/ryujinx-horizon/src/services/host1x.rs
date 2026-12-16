@@ -493,7 +493,7 @@ mod tests {
         let mut proc = Host1xProcessor::new();
         let mut effects = Vec::new();
         proc.process(&[inc_method(0, 4, 3), 0, 0x6000, 0x33], &mut effects);
-        assert!(effects.is_empty());
+        assert_eq!(effects, [] as [Host1xEffect; 0]);
         proc.process(&[inc_method(0, 7, 1), 2 | (1 << 24)], &mut effects);
         assert_eq!(
             effects,

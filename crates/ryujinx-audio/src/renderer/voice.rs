@@ -311,9 +311,10 @@ fn next_ring_sample<const N: usize>(
     None
 }
 
-/// Renders `out.len()` samples from a circular wave-buffer ring into `out`,
-/// resampling by `ratio = (source_rate * pitch) / render_rate` when needed and
-/// updating `state` + `valid` without permanently stalling on buffer starvation.
+/// Renders `out.len()` samples from a circular wave-buffer ring into `out`.
+///
+/// Resamples by `ratio = (source_rate * pitch) / render_rate` when needed and
+/// updates `state` + `valid` without permanently stalling on buffer starvation.
 pub fn render_ring_resampled<const N: usize>(
     wave_buffers: &[WaveBuffer; N],
     valid: &mut [bool; N],

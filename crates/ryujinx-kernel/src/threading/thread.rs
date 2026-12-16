@@ -10,6 +10,7 @@ use super::thread_sched_state::ThreadSchedState;
 pub const LOWEST_PRIORITY: usize = 63;
 
 /// A schedulable thread.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct KThread {
     /// Scheduler id.

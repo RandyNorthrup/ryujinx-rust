@@ -180,6 +180,7 @@ impl<M: DeviceMemory> VicDevice<M> {
     ///
     /// Bit-for-bit identical to `read_nv12` -> `blend_one` -> `write_nv12`,
     /// without allocating/copying two 16+ MB RGBA16 intermediate surfaces.
+    #[allow(clippy::too_many_lines)]
     fn try_execute_nv12_passthrough(&mut self, config: &ConfigStruct) -> bool {
         let out_cfg = &config.output_surface_config;
         if PixelFormat::from_u32(out_cfg.pixel_format) != Some(PixelFormat::Y8V8U8N420) {
@@ -909,7 +910,7 @@ mod tests {
         cfg[0x20..0x28].copy_from_slice(&out_cfg.to_le_bytes());
         // OutputSurfaceConfig (0x28): pixel_format=68 (Y8V8U8N420), linear (block_kind=0),
         // surface=64x64, luma=128x64, chroma=64x32.
-        let out_w0 = 68u64 | (63u64 << 32) | (63u64 << 46);
+        let out_w0 = 0x44u64 | (63u64 << 32) | (63u64 << 46);
         let out_w1 = 127u64 | (63u64 << 14) | (63u64 << 28) | (31u64 << 42);
         cfg[0x28..0x30].copy_from_slice(&out_w0.to_le_bytes());
         cfg[0x30..0x38].copy_from_slice(&out_w1.to_le_bytes());
@@ -917,7 +918,7 @@ mod tests {
         let slot_w0 = 1u64 | (1023u64 << 42);
         cfg[0x40..0x48].copy_from_slice(&slot_w0.to_le_bytes());
         // Slot 0 surface: NV12 block-linear (block_kind=1, block_height=1 -> gob=2), 64x64.
-        let src_w0 = 68u64 | (1u64 << 15) | (1u64 << 19) | (63u64 << 32) | (63u64 << 46);
+        let src_w0 = 0x44u64 | (1u64 << 15) | (1u64 << 19) | (63u64 << 32) | (63u64 << 46);
         let src_w1 = 63u64 | (63u64 << 14) | (31u64 << 28) | (31u64 << 42);
         cfg[0x70..0x78].copy_from_slice(&src_w0.to_le_bytes());
         cfg[0x78..0x80].copy_from_slice(&src_w1.to_le_bytes());

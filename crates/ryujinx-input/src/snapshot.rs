@@ -48,10 +48,15 @@ impl GamepadStateSnapshot {
 
     /// The `(x, y)` position of `stick` (each axis in `-1.0..=1.0`).
     #[must_use]
-    pub fn stick(&self, stick: StickInputId) -> (f32, f32) {
-        self.joysticks
-            .get(stick.index())
-            .map_or((0.0, 0.0), |axes| (axes[0], axes[1]))
+    #[allow(clippy::tuple_array_conversions)]
+    pub const fn stick(&self, stick: StickInputId) -> (f32, f32) {
+        let index = stick.index();
+        if index < STICK_COUNT {
+            let [x, y] = self.joysticks[index];
+            (x, y)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     /// Sets the `(x, y)` position of `stick` (an out-of-range id is ignored).

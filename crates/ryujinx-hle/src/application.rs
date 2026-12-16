@@ -112,7 +112,7 @@ pub struct ApplicationImage {
     /// Where the program's standard NCA `RomFS` lives in the package (for on-demand reading).
     pub romfs: Option<RomFsLocation>,
     /// True when [`Self::romfs`] points into the update package rather than the base package
-    /// (for non-BKTR full-replacement update RomFS sections).
+    /// (for non-BKTR full-replacement update `RomFS` sections).
     pub romfs_from_update: bool,
     /// Where an `.ncz`-compressed `RomFS` lives inside an `.nsz` package.
     pub ncz_romfs: Option<NczRomFsLocation>,
@@ -1132,7 +1132,7 @@ pub fn load_application_with_update_at_index(
             .iter()
             .find(|s| s.index == patch_romfs_idx);
         if let Some(patch_sec) = patch_sec.filter(|s| s.encryption == EncryptionType::Bktr) {
-            let (base_nca_ref, base_sec_idx, base_nca_offset, base_nca_len, base_ncz_ref) =
+            let (base_nca_ref, base_sec_idx, base_nca_offset, base_nca_len, base_ncz_slice) =
                 if let Some(base_loc) = base_app.romfs.as_ref() {
                     (
                         &base_loc.nca,
@@ -1186,7 +1186,7 @@ pub fn load_application_with_update_at_index(
                             off,
                             out,
                             |phys, slice| {
-                                if let Some(ref base_ncz) = base_ncz_ref {
+                                if let Some(ref base_ncz) = base_ncz_slice {
                                     let abs = base_sec_off
                                         .checked_add(phys)
                                         .ok_or(NcaError::Truncated)?;
@@ -1228,7 +1228,7 @@ pub fn load_application_with_update_at_index(
                 bktr,
                 base_nca_offset,
                 base_nca_len,
-                base_ncz: base_ncz_ref,
+                base_ncz: base_ncz_slice,
                 patch_nca_offset,
                 patch_nca_len: patch_prog_data.len(),
                 patch_ncz: patch_ncz_ref,
@@ -1893,7 +1893,7 @@ mod tests {
         if hbmenu.exists() {
             let raw = Arc::new(std::fs::read(&hbmenu).expect("read hbmenu.nro"));
             let app = load_application_from_nro(&raw, 0).expect("load hbmenu.nro");
-            assert!(!app.program.bytes.is_empty());
+            assert_ne!(app.program.bytes, [] as [u8; 0]);
             let meta = scan_package_metadata(&hbmenu, &raw, &mut keys).expect("scan hbmenu.nro");
             eprintln!(
                 "[NRO] {} v{} icon={}",

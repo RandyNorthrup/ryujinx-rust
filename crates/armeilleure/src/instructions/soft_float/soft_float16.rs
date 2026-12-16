@@ -50,7 +50,8 @@ pub fn fp16_unpack_cv(value_bits: u16, context: &ExecutionContext) -> (FpType, b
         }
     } else {
         // Normal
-        let real = 2.0f64.powi(exp16 as i32 - 15) * (1.0 + f64::from(frac16) * 2.0f64.powi(-10));
+        let real =
+            2.0f64.powi(exp16 as i32 - 15) * f64::from(frac16).mul_add(2.0f64.powi(-10), 1.0);
         (FpType::Nonzero, real)
     };
 

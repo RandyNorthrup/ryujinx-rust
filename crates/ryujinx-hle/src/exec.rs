@@ -1272,7 +1272,7 @@ struct CoreSlot {
 }
 
 impl CoreSlot {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             owner: Mutex::new(None),
             cvar: Condvar::new(),
@@ -1371,6 +1371,7 @@ fn release_held_core(notify: &SchedNotify, tid: ThreadId, activity: &ThreadActiv
         let mut owner = slot.owner.lock().expect("core_slot");
         if *owner == Some(tid) {
             *owner = None;
+            drop(owner);
             slot.cvar.notify_all();
         }
     }
@@ -1973,9 +1974,7 @@ fn save_pptc_native_cache(
     let l2 = jit_l2.read().expect("jit_l2");
     let valid_count = l2
         .iter()
-        .filter(|&(&(pc, _), ref f)| {
-            pc >= image_base && pc < image_end && !f.code_bytes().is_empty()
-        })
+        .filter(|&(&(pc, _), f)| pc >= image_base && pc < image_end && !f.code_bytes().is_empty())
         .count();
     if valid_count == 0 {
         return;
@@ -2180,6 +2179,7 @@ fn run_coordinator(
                     let mut kernel = shared.kernel.lock();
                     kernel.terminate_thread_by_id(tid);
                     reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+                    drop(kernel);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -2866,10 +2866,10 @@ fn install_supervisor_call_handler(
             ctx.stop_running();
             return;
         }
-        if sync_activity.sched_flags.load(Ordering::Relaxed) != 0 {
-            if !wait_until_selected_or_stop(&sync_activity, tid, ctx.get_x(30), ctx, &sync_shared) {
-                ctx.stop_running();
-            }
+        if sync_activity.sched_flags.load(Ordering::Relaxed) != 0
+            && !wait_until_selected_or_stop(&sync_activity, tid, ctx.get_x(30), ctx, &sync_shared)
+        {
+            ctx.stop_running();
         }
     }));
     let icache_shared = shared.clone();
@@ -3098,16 +3098,15 @@ fn run_guest_fast_loop(
     let mut local_blocks: u64 = 0;
     // Direct-mapped exact-tag `(pc_lo32, hits)` table so hash collisions never
     // falsely promote cold functions to background Tier-1 compilation.
-    let mut tier0_hits = [(0u32, 0u16); 4096];
+    let mut tier0_hits = vec![(0u32, 0u16); 4096].into_boxed_slice();
     let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
 
     while !shared.stop.load(Ordering::Relaxed) {
-        if activity.sched_flags.load(Ordering::Relaxed) != 0
-            || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+        if (activity.sched_flags.load(Ordering::Relaxed) != 0
+            || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE)
+            && (!wait_until_selected_or_stop(activity, tid, pc, ctx, shared) || !ctx.get_running())
         {
-            if !wait_until_selected_or_stop(activity, tid, pc, ctx, shared) || !ctx.get_running() {
-                break;
-            }
+            break;
         }
         let func = if let Some(ft) = fast_table {
             if let Some((f, high_cq)) = ft.get(pc) {
@@ -3134,14 +3133,12 @@ fn run_guest_fast_loop(
                 else {
                     break;
                 };
-                if activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
-                    || activity.sched_flags.load(Ordering::Relaxed) != 0
+                if (activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+                    || activity.sched_flags.load(Ordering::Relaxed) != 0)
+                    && (!wait_until_selected_or_stop(activity, tid, pc, ctx, shared)
+                        || !ctx.get_running())
                 {
-                    if !wait_until_selected_or_stop(activity, tid, pc, ctx, shared)
-                        || !ctx.get_running()
-                    {
-                        break;
-                    }
+                    break;
                 }
                 f
             }
@@ -3152,14 +3149,12 @@ fn run_guest_fast_loop(
             else {
                 break;
             };
-            if activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
-                || activity.sched_flags.load(Ordering::Relaxed) != 0
+            if (activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+                || activity.sched_flags.load(Ordering::Relaxed) != 0)
+                && (!wait_until_selected_or_stop(activity, tid, pc, ctx, shared)
+                    || !ctx.get_running())
             {
-                if !wait_until_selected_or_stop(activity, tid, pc, ctx, shared)
-                    || !ctx.get_running()
-                {
-                    break;
-                }
+                break;
             }
             f
         };
@@ -3299,13 +3294,12 @@ fn run_guest_host_thread(
                 break;
             }
         }
-        if activity.sched_flags.load(Ordering::Relaxed) != 0
-            || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+        if (activity.sched_flags.load(Ordering::Relaxed) != 0
+            || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE)
+            && (!wait_until_selected_or_stop(&activity, tid, pc, &ctx, shared)
+                || !ctx.get_running())
         {
-            if !wait_until_selected_or_stop(&activity, tid, pc, &ctx, shared) || !ctx.get_running()
-            {
-                break;
-            }
+            break;
         }
         let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
         let Some((func, guest_size)) = lookup_or_translate(
@@ -3320,13 +3314,12 @@ fn run_guest_host_thread(
         ) else {
             break;
         };
-        if activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
-            || activity.sched_flags.load(Ordering::Relaxed) != 0
+        if (activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+            || activity.sched_flags.load(Ordering::Relaxed) != 0)
+            && (!wait_until_selected_or_stop(&activity, tid, pc, &ctx, shared)
+                || !ctx.get_running())
         {
-            if !wait_until_selected_or_stop(&activity, tid, pc, &ctx, shared) || !ctx.get_running()
-            {
-                break;
-            }
+            break;
         }
         #[cfg(not(feature = "cpu-shadow"))]
         let _ = guest_size;
@@ -3406,6 +3399,7 @@ fn retire_guest_thread(shared: &ThreadedShared, tid: ThreadId) {
         kernel.terminate_thread_by_id(tid);
     }
     reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+    drop(kernel);
 }
 
 /// Dump the spin trace plus the SIMD/FP register state at the stop point. The
@@ -4232,6 +4226,7 @@ fn sync_watch(svc: u32, ctx: &NativeContext, tid: ThreadId, space: &HostMappedAd
             ring.pop_front();
         }
         ring.push_back(line);
+        drop(ring);
         return;
     }
     eprintln!("{line}");
@@ -4889,8 +4884,7 @@ fn build_worker_start(
         *next_tls = tls + TLS_PAGES * PAGE_SIZE;
         let tag = kernel
             .generate_thread_handle(pid, tid)
-            .map(|h| u32::from_ne_bytes(h.to_ne_bytes()))
-            .unwrap_or(0);
+            .map_or(0, |h| u32::from_ne_bytes(h.to_ne_bytes()));
         drop(kernel);
         (entry, arg, stack, tag, tls)
     };

@@ -695,9 +695,10 @@ fn analyze_capture(
     shot: &ryujinx_graphics_gal::ScreenCaptureImageInfo,
     prev: Option<&FrameThumb>,
 ) -> (f32, f32, f32, Option<f32>, FrameThumb) {
-    let w = usize::try_from(shot.width.max(0)).unwrap_or(0);
-    let h = usize::try_from(shot.height.max(0)).unwrap_or(0);
-    if w == 0 || h == 0 || shot.data.len() < w.saturating_mul(h).saturating_mul(4) {
+    let width = usize::try_from(shot.width.max(0)).unwrap_or(0);
+    let height = usize::try_from(shot.height.max(0)).unwrap_or(0);
+    if width == 0 || height == 0 || shot.data.len() < width.saturating_mul(height).saturating_mul(4)
+    {
         return (0.0, 0.0, 0.0, None, FrameThumb { rgb: Vec::new() });
     }
 
@@ -708,33 +709,36 @@ fn analyze_capture(
     let mut count = 0u64;
 
     for ty in 0..THUMB_H {
-        let sy = (ty * h) / THUMB_H;
-        let src_y = if shot.flip_y { h - 1 - sy } else { sy };
+        let sy = (ty * height) / THUMB_H;
+        let src_y = if shot.flip_y { height - 1 - sy } else { sy };
         for tx in 0..THUMB_W {
-            let sx = (tx * w) / THUMB_W;
-            let src_x = if shot.flip_x { w - 1 - sx } else { sx };
-            let off = (src_y * w + src_x) * 4;
-            let (r, g, b) = if shot.is_bgra {
+            let sx = (tx * width) / THUMB_W;
+            let src_x = if shot.flip_x { width - 1 - sx } else { sx };
+            let off = (src_y * width + src_x) * 4;
+            let (red, green, blue) = if shot.is_bgra {
                 (shot.data[off + 2], shot.data[off + 1], shot.data[off])
             } else {
                 (shot.data[off], shot.data[off + 1], shot.data[off + 2])
             };
-            thumb.push(r);
-            thumb.push(g);
-            thumb.push(b);
-            if r > 8 || g > 8 || b > 8 {
+            thumb.push(red);
+            thumb.push(green);
+            thumb.push(blue);
+            if red > 8 || green > 8 || blue > 8 {
                 non_black += 1;
             }
-            let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+            let luma = 0.0722f64.mul_add(
+                f64::from(blue),
+                0.7152f64.mul_add(f64::from(green), 0.2126 * f64::from(red)),
+            );
             sum_luma += luma;
-            sum_luma_sq += luma * luma;
+            sum_luma_sq = luma.mul_add(luma, sum_luma_sq);
             count += 1;
         }
     }
 
     let count_f = f64::from(u32::try_from(count.max(1)).unwrap_or(1));
     let mean = sum_luma / count_f;
-    let var = (sum_luma_sq / count_f - mean * mean).max(0.0);
+    let var = mean.mul_add(-mean, sum_luma_sq / count_f).max(0.0);
     let stddev = var.sqrt();
     let non_black_ratio = f64::from(u32::try_from(non_black).unwrap_or(0)) / count_f;
 
@@ -749,7 +753,7 @@ fn analyze_capture(
             .map(|(&a, &b)| u64::from(a.abs_diff(b)))
             .sum();
         let denom = f64::from(u32::try_from(thumb.len()).unwrap_or(1));
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         Some((total as f64 / denom) as f32)
     });
 
@@ -804,14 +808,18 @@ pub fn spawn_monitor(
                     let (snap, touches, active) = script.evaluate(frame, elapsed_ms);
                     if active > 0 {
                         outcome.input_active_ticks += 1;
-                        let mut hid = hid_state.lock();
-                        hid.scripted_gamepad = Some(snap);
-                        hid.touches = touches;
+                        {
+                            let mut hid = hid_state.lock();
+                            hid.scripted_gamepad = Some(snap);
+                            hid.touches = touches;
+                        }
                         script_was_active = true;
                     } else if script_was_active {
-                        let mut hid = hid_state.lock();
-                        hid.scripted_gamepad = None;
-                        hid.touches.clear();
+                        {
+                            let mut hid = hid_state.lock();
+                            hid.scripted_gamepad = None;
+                            hid.touches.clear();
+                        }
                         script_was_active = false;
                     }
                 }
@@ -901,7 +909,7 @@ pub fn spawn_monitor(
                                         next_interval_ms =
                                             Some(elapsed_ms.saturating_add(step.max(100)));
                                         trigger_label =
-                                            Some(format!("t{:05}ms_f{frame:05}", elapsed_ms));
+                                            Some(format!("t{elapsed_ms:05}ms_f{frame:05}"));
                                     }
                                 }
                             }
@@ -976,7 +984,7 @@ mod tests {
         assert_eq!(active, 1);
         assert!(snap.is_pressed(GamepadButtonInputId::A));
         assert!(snap.is_pressed(GamepadButtonInputId::Plus));
-        assert!(touches.is_empty());
+        assert_eq!(touches, [] as [super::TouchPoint; 0]);
 
         let (snap2, _, active2) = script.evaluate(0, 1200);
         assert_eq!(active2, 1);

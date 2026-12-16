@@ -4,6 +4,7 @@
 //! `x * 1 -> x`, constant conditional selects, etc.
 
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 
 use crate::ir::{Instruction, Operand, OperandType, Operation};
 
@@ -15,7 +16,7 @@ const ALL_ONES: i32 = !0;
 /// Replaces identity/absorbing patterns with `Copy` instructions.
 /// `comparison_defs` lists local-variable IDs defined by comparison operations
 /// so redundant `CompareNotEqual(cmp, 0)` patterns can be folded to `Copy(cmp)`.
-pub fn run_pass(operation: &mut Operation, comparison_defs: &HashSet<i32>) {
+pub fn run_pass<S: BuildHasher>(operation: &mut Operation, comparison_defs: &HashSet<i32, S>) {
     match operation.inst {
         Instruction::ADD | Instruction::BITWISE_EXCLUSIVE_OR => {
             try_eliminate_binary_op_commutative(operation, 0);
@@ -91,7 +92,10 @@ fn try_eliminate_binary_op_commutative(operation: &mut Operation, comparand: i32
 /// Comparison instructions return `0` when false and `-1` when true, so
 /// `CompareNotEqual(cmp, 0)` (or `CompareNotEqual(0, cmp)`) is redundant and
 /// folds directly into `Copy(cmp)`. Mirrors C# `TryEliminateCompareNotEqual`.
-fn try_eliminate_compare_not_equal(operation: &mut Operation, comparison_defs: &HashSet<i32>) {
+fn try_eliminate_compare_not_equal<S: BuildHasher>(
+    operation: &mut Operation,
+    comparison_defs: &HashSet<i32, S>,
+) {
     let mut lhs = operation.sources[0];
     let mut rhs = operation.sources[1];
 

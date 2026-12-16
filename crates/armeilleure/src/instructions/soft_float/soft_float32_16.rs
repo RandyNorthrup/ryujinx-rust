@@ -67,7 +67,8 @@ fn fp32_unpack_cv(value: f32, context: &mut ExecutionContext) -> (f64, FpType, b
         }
     } else {
         // Normal
-        let real = 2.0f64.powi(exp32 as i32 - 127) * (1.0 + f64::from(frac32) * 2.0f64.powi(-23));
+        let real =
+            2.0f64.powi(exp32 as i32 - 127) * f64::from(frac32).mul_add(2.0f64.powi(-23), 1.0);
         (FpType::Nonzero, real)
     };
 

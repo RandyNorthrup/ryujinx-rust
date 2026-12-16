@@ -26,7 +26,7 @@ impl ExponentialMovingAverage {
     /// smoothing, instantly tracks the value), returning the new mean. Mirrors
     /// C# `ExponentialMovingAverage.Update`.
     pub fn update(&mut self, value: f32, alpha: f32) -> f32 {
-        self.mean += alpha * (value - self.mean);
+        self.mean = alpha.mul_add(value - self.mean, self.mean);
         self.mean
     }
 }

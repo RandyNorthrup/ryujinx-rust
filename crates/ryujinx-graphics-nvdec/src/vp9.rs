@@ -44,7 +44,7 @@ const MAP_LUT: [u8; 254] = [
 ///
 /// Emitting this barrier before an inter frame whose Tegra NVDEC flags report
 /// `use_prev_frame_mvs() == false` (for example `LastShowFrame == 0` right
-/// after a hidden AltRef frame) forces `libavcodec` to set
+/// after a hidden `AltRef` frame) forces `libavcodec` to set
 /// `last_frame_invisible = true` so `use_last_frame_mvs` evaluates to `false`
 /// — without disturbing any of the 8 DPB slots, `frame_contexts[0]`, or the
 /// upcoming frame's `ref_frame_sign_bias`.
@@ -214,8 +214,8 @@ impl FfmpegVp9Decoder {
             info,
             &target_probs,
             &mut working_probs,
-            &working_ref_deltas,
-            &working_mode_deltas,
+            working_ref_deltas,
+            working_mode_deltas,
             show_frame,
             effective_error_resilient,
             1u8 << write_slot,
@@ -282,9 +282,9 @@ impl FfmpegVp9Decoder {
         // Otherwise evict the least-recently-used non-active slot.
         let mut best_slot = 0usize;
         let mut best_stamp = u64::MAX;
-        for s in 0..8 {
-            if !is_active_ref(s) && self.slot_last_used[s] < best_stamp {
-                best_stamp = self.slot_last_used[s];
+        for (s, &last_used) in self.slot_last_used.iter().enumerate() {
+            if !is_active_ref(s) && last_used < best_stamp {
+                best_stamp = last_used;
                 best_slot = s;
             }
         }
@@ -433,6 +433,8 @@ impl BoolEncoder {
     }
 
     fn encode_term_sub_exp(&mut self, mut value: u32) {
+        const SIZE: u8 = 8;
+        const MASK: u32 = (1u32 << SIZE) - 191;
         if self.write_less_than(value, 16) {
             self.write_literal(value, 4);
         } else if self.write_less_than(value, 32) {
@@ -441,8 +443,6 @@ impl BoolEncoder {
             self.write_literal(value - 32, 5);
         } else {
             value -= 64;
-            const SIZE: u8 = 8;
-            const MASK: u32 = (1u32 << SIZE) - 191;
             if value < MASK {
                 self.write_literal(value, SIZE - 1);
             } else {
@@ -790,9 +790,9 @@ pub fn reconstruct_vp9_frame(info: &Vp9PictureSetup, tile_bitstream: &[u8]) -> V
         info,
         &defaults,
         &mut working,
-        &[1, 0, -1, -1],
-        &[0, 0],
-        !(!info.is_key_frame() && info.is_intra_only()),
+        [1, 0, -1, -1],
+        [0, 0],
+        info.is_key_frame() || !info.is_intra_only(),
         info.is_error_resilient(),
         0x01,
         [0, 1, 2],
@@ -806,8 +806,8 @@ fn reconstruct_vp9_frame_with_state(
     info: &Vp9PictureSetup,
     new_probs: &Vp9EntropyProbs,
     old_probs: &mut Vp9EntropyProbs,
-    old_ref_deltas: &[i8; 4],
-    old_mode_deltas: &[i8; 2],
+    old_ref_deltas: [i8; 4],
+    old_mode_deltas: [i8; 2],
     show_frame: bool,
     error_resilient: bool,
     refresh_frame_flags: u8,
@@ -885,8 +885,7 @@ fn reconstruct_vp9_frame_with_state(
     bw.write_bits(u32::from(info.sharpness_level & 0x7), 3);
     bw.write_bit(info.mode_ref_delta_enabled);
     if info.mode_ref_delta_enabled {
-        let needs_update =
-            info.ref_deltas != *old_ref_deltas || info.mode_deltas != *old_mode_deltas;
+        let needs_update = info.ref_deltas != old_ref_deltas || info.mode_deltas != old_mode_deltas;
         bw.write_bit(needs_update);
         if needs_update {
             for (&delta, &old) in info.ref_deltas.iter().zip(old_ref_deltas.iter()) {

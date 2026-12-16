@@ -1410,8 +1410,8 @@ const fn convert_texture_flags_tlds(target: TldsTarget) -> TextureFlags {
     }
 }
 
-/// Build initial `TextureFlags` for a TEX/TLD instruction from the LOD mode
-/// and other boolean fields.
+// Build initial `TextureFlags` for a TEX/TLD instruction from the LOD mode
+// and other boolean fields.
 // NOTE: `InstTex.ms()` and `InstTldB.ms()` are not generated in operand_enums
 // but the C# decoder has them. They are decoded from the `lod == Lz` + `ms`
 // path in the original code. The TLD instruction type has `ms()` directly.

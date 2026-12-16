@@ -475,7 +475,7 @@ mod tests {
 
         let mut streamed = Vec::new();
         let total = ncz.decompress_to_writer(&solid, &mut streamed).unwrap();
-        assert_eq!(total as usize, NCZ_HEADER_SIZE + payload.len());
+        assert_eq!(total, (NCZ_HEADER_SIZE + payload.len()) as u64);
         assert_eq!(&streamed[..NCZ_HEADER_SIZE], &solid[..NCZ_HEADER_SIZE]);
         assert_eq!(&streamed[NCZ_HEADER_SIZE..], &payload[..]);
 

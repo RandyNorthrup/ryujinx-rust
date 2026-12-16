@@ -475,7 +475,7 @@ mod tests {
 
         // With no input object, the override sees none and returns empty data.
         let (_, none) = dispatch_parsed(&mut reader, &request, &[], None).unwrap();
-        assert!(none.output.is_empty());
+        assert_eq!(none.output, [] as [u8; 0]);
     }
 
     #[test]

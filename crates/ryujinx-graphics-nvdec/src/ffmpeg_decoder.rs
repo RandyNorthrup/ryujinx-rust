@@ -33,7 +33,7 @@ type AvCodecDecodeFn = unsafe extern "C" fn(
 /// `FFCodec` callback discriminator for simple frame decoders (`cb.decode`).
 const FF_CODEC_CB_TYPE_DECODE: u32 = 1;
 
-/// Prefix of libavcodec's internal `struct FFCodec` in libavcodec 62+ (FFmpeg 8.x),
+/// Prefix of libavcodec's internal `struct FFCodec` in libavcodec 62+ (`FFmpeg` 8.x),
 /// where `init_static_data` has been removed.
 #[repr(C)]
 struct FFCodecV62 {
@@ -48,7 +48,7 @@ struct FFCodecV62 {
 }
 
 /// Prefix of libavcodec's internal `struct FFCodec` in libavcodec 59.25..=61
-/// (FFmpeg 5.1 / 6.x / 7.x), which carries `init_static_data` before `init`.
+/// (`FFmpeg` 5.1 / 6.x / 7.x), which carries `init_static_data` before `init`.
 #[repr(C)]
 struct FFCodecV60 {
     base: ffi::AVCodec,
@@ -91,7 +91,6 @@ unsafe fn resolve_direct_decode_cb(codec: *const ffi::AVCodec) -> Option<AvCodec
             cb_type,
             "unexpected FFCodec v62 callback type; falling back to public decode API"
         );
-        None
     } else if major == 60 || major == 61 || (major == 59 && minor > 24) {
         // SAFETY: In libavcodec 59.25..=61, `FFCodec` embeds `AVCodec` as its
         // first field followed by `FFCodecV60`'s internal header.
@@ -99,10 +98,8 @@ unsafe fn resolve_direct_decode_cb(codec: *const ffi::AVCodec) -> Option<AvCodec
         if ff.priv_data_size > 0 {
             return ff.cb_decode;
         }
-        None
-    } else {
-        None
     }
+    None
 }
 
 /// An error from a libavcodec decoder.

@@ -282,7 +282,7 @@ mod tests {
         // Rasterization disabled (zeroed state): the fragment pass is
         // skipped and no host state is disturbed.
         let dirty = h.draw(&vertex, None, PrimitiveTopology::Triangles, 6, 1, false);
-        assert!(dirty.is_empty());
+        assert_eq!(dirty, [] as [ForcedDirtyState; 0]);
     }
 
     #[test]
@@ -293,7 +293,7 @@ mod tests {
         h.write_state(offset_of!(ThreedClassState, rasterize_enable), 1);
 
         let dirty = h.draw(&vertex, None, PrimitiveTopology::Triangles, 6, 1, false);
-        assert!(dirty.is_empty());
+        assert_eq!(dirty, [] as [ForcedDirtyState; 0]);
     }
 
     #[test]
@@ -336,7 +336,7 @@ mod tests {
             1,
             false,
         );
-        assert!(dirty.is_empty());
+        assert_eq!(dirty, [] as [ForcedDirtyState; 0]);
     }
 
     #[test]
@@ -351,7 +351,7 @@ mod tests {
         h.write_state(ib_state + 16, 1); // index type = UShort
 
         let dirty = h.draw(&vertex, None, PrimitiveTopology::Triangles, 3, 1, true);
-        assert!(dirty.is_empty());
+        assert_eq!(dirty, [] as [ForcedDirtyState; 0]);
     }
 
     #[test]
@@ -380,7 +380,7 @@ mod tests {
         h.write_state(offset_of!(ThreedClassState, rasterize_enable), 1);
 
         let dirty = h.draw(&vertex, None, PrimitiveTopology::Triangles, 3, 1, false);
-        assert!(dirty.is_empty());
+        assert_eq!(dirty, [] as [ForcedDirtyState; 0]);
     }
 
     #[test]
@@ -392,7 +392,7 @@ mod tests {
         // it afterwards; repeated draws must not grow unboundedly or panic.
         for _ in 0..4 {
             let dirty = h.draw(&vertex, None, PrimitiveTopology::Triangles, 6, 1, false);
-            assert!(dirty.is_empty());
+            assert_eq!(dirty, [] as [ForcedDirtyState; 0]);
         }
     }
 

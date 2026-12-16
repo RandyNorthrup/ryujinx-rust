@@ -20,6 +20,8 @@ use crate::device::{VulkanDevice, VulkanError};
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH};
 use crate::shaders::{FXAA_VERT_SPV, PRESENT_BLIT_FRAG_SPV};
 
+type SwapchainImageTargets = (Vec<vk::ImageView>, Vec<vk::Framebuffer>, Vec<vk::Semaphore>);
+
 /// Lazy GPU texture + host-visible staging buffer for the in-window performance HUD.
 struct HudGpuResources {
     image: vk::Image,
@@ -324,7 +326,7 @@ impl PresentResources {
         format: vk::Format,
         extent: vk::Extent2D,
         render_pass: vk::RenderPass,
-    ) -> Result<(Vec<vk::ImageView>, Vec<vk::Framebuffer>, Vec<vk::Semaphore>), VulkanError> {
+    ) -> Result<SwapchainImageTargets, VulkanError> {
         let mut image_views = Vec::with_capacity(images.len());
         let mut framebuffers = Vec::with_capacity(images.len());
         let mut render_finished_sems = Vec::with_capacity(images.len());

@@ -341,7 +341,7 @@ mod tests {
             request: &recv_req,
         });
         assert_eq!(r_buf.result, 0);
-        assert!(r_buf.output.is_empty());
+        assert_eq!(r_buf.output, [] as [u8; 0]);
         assert_eq!(r_buf.recv_data.len(), 64);
         assert!(r_buf.recv_data.iter().any(|&b| b != 0));
     }

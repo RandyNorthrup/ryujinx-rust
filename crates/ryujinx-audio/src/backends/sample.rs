@@ -103,7 +103,7 @@ mod tests {
         };
         let mut buffer = AudioBuffer::new(1, 0, 4);
         assert!(!read_buffer_samples(&memory, &mut buffer));
-        assert!(buffer.data.is_empty());
+        assert_eq!(buffer.data, [] as [u8; 0]);
     }
 
     #[test]

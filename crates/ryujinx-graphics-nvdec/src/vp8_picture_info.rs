@@ -20,11 +20,11 @@ mod field {
     pub const VLD_BUFFER_SIZE: usize = 0x48;
 }
 
-fn read_u16(buf: &[u8], off: usize) -> u16 {
+const fn read_u16(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
-fn read_u32(buf: &[u8], off: usize) -> u32 {
+const fn read_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
@@ -43,7 +43,7 @@ impl PictureInfo {
     /// Parses a VP8 picture-setup struct from `buf`. Returns `None` if `buf` is
     /// shorter than [`PICTURE_INFO_SIZE`].
     #[must_use]
-    pub fn parse(buf: &[u8]) -> Option<Self> {
+    pub const fn parse(buf: &[u8]) -> Option<Self> {
         if buf.len() < PICTURE_INFO_SIZE {
             return None;
         }

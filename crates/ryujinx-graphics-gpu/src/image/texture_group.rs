@@ -478,7 +478,10 @@ impl<R: Renderer> TextureGroup<R> {
 
     /// Whether any tracking handle in the group is currently marked GPU-modified.
     pub(crate) fn any_modified(&self) -> bool {
-        self.handles.lock().iter().any(|g| g.modified())
+        self.handles
+            .lock()
+            .iter()
+            .any(super::texture_group_handle::TextureGroupHandle::modified)
     }
 
     /// Reprotect all dirty CPU tracking handles in the group without uploading.

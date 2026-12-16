@@ -668,9 +668,6 @@ pub fn dispatch(context: &mut EmitterContext, op: &InstOp) {
         InstName::Vadd => {
             context.log("Shader instruction Vadd is not implemented.");
         }
-        InstName::Votevtg => {
-            // Intentional no-op matching upstream C# `InstEmit.Votevtg`.
-        }
         InstName::Vset => {
             context.log("Shader instruction Vset is not implemented.");
         }
@@ -681,8 +678,12 @@ pub fn dispatch(context: &mut EmitterContext, op: &InstOp) {
             context.log("Shader instruction Vshr is not implemented.");
         }
 
-        // -- Internal / unused InstName variants and invalid --------------------
-        InstName::Shf2 | InstName::Shf3 | InstName::Shf4 | InstName::Invalid => {}
+        // -- Intentional no-ops & internal / unused InstName variants -----------
+        InstName::Votevtg
+        | InstName::Shf2
+        | InstName::Shf3
+        | InstName::Shf4
+        | InstName::Invalid => {}
     }
 }
 

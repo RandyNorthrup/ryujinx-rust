@@ -60,7 +60,7 @@ static SPEED_BASE_SCALED_NS: AtomicU64 = AtomicU64::new(0);
 ///
 /// Pauses the virtual guest clock ([`PerformanceCounter::guest_elapsed_nanoseconds`])
 /// across foreground code generation so guest timers (`KTimeManager`), `CNTPCT_EL0`,
-/// `audren` ticks, and VSync pacing do not run ahead while a guest CPU core is
+/// `audren` ticks, and `VSync` pacing do not run ahead while a guest CPU core is
 /// momentarily stalled inside host JIT compilation.
 #[derive(Debug)]
 pub struct JitCompileGuard {
@@ -156,7 +156,7 @@ impl PerformanceCounter {
     ///
     /// Lock-free on the hot path (seqlock over two atomics); eliminates
     /// cross-thread cold-JIT timer skew where `KTimeManager` timeouts,
-    /// `CNTPCT_EL0`, `audren` ticks, or VSync fire prematurely while a guest
+    /// `CNTPCT_EL0`, `audren` ticks, or `VSync` fire prematurely while a guest
     /// core is stalled inside Cranelift codegen.
     #[must_use]
     pub fn guest_elapsed_nanoseconds() -> u64 {
@@ -174,10 +174,10 @@ impl PerformanceCounter {
             let now = Self::elapsed_nanoseconds();
             let seq2 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
             if seq1 == seq2 {
-                let effective_now = if pause_start != NOT_PAUSED {
-                    pause_start.min(now)
-                } else {
+                let effective_now = if pause_start == NOT_PAUSED {
                     now
+                } else {
+                    pause_start.min(now)
                 };
                 let raw_guest_ns = effective_now.saturating_sub(paused_total);
                 if mult_x1000 == 1000 && base_raw == 0 && base_scaled == 0 {
@@ -197,7 +197,7 @@ impl PerformanceCounter {
 
     /// Sets the live CPU tick-rate speed multiplier (`0.25..=4.0`, default
     /// `1.0`) for true Turbo Mode / Slow-Motion across `CNTPCT_EL0`,
-    /// `svcGetSystemTick`, `KTimeManager`, and VSync pacing.
+    /// `svcGetSystemTick`, `KTimeManager`, and `VSync` pacing.
     ///
     /// Strictly monotonic across arbitrary live transitions; no-op fast path
     /// when the rounded multiplier is unchanged.
@@ -223,10 +223,10 @@ impl PerformanceCounter {
         let paused_total = JIT_PAUSED_TOTAL_NS.load(Ordering::Relaxed);
         let pause_start = JIT_PAUSE_START_NS.load(Ordering::Relaxed);
         let now = Self::elapsed_nanoseconds();
-        let effective_now = if pause_start != NOT_PAUSED {
-            pause_start.min(now)
-        } else {
+        let effective_now = if pause_start == NOT_PAUSED {
             now
+        } else {
+            pause_start.min(now)
         };
         let raw_guest_ns = effective_now.saturating_sub(paused_total);
         let old_base_raw = SPEED_BASE_RAW_NS.load(Ordering::Relaxed);

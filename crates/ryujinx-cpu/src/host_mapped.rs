@@ -188,11 +188,12 @@ impl WinMappingState {
 // Host reservation + shared backing store
 // ---------------------------------------------------------------------------
 
-/// Callback invoked when guest virtual memory mappings change:
-/// `(guest_va, byte_size, mapped)` where `mapped == false` fires before an
-/// unmap completes and `mapped == true` fires after a map or guest permission
-/// update completes. Mirrors C# `MemoryManagerHostMapped.Map`/`Unmap`
-/// notifying `MemoryTracking`.
+/// Callback invoked when guest virtual memory mappings change.
+///
+/// Receives `(guest_va, byte_size, mapped)` where `mapped == false` fires
+/// before an unmap completes and `mapped == true` fires after a map or guest
+/// permission update completes. Mirrors C# `MemoryManagerHostMapped.Map`/
+/// `Unmap` notifying `MemoryTracking`.
 pub type MappingObserver = dyn Fn(u64, u64, bool) + Send + Sync;
 
 /// A host-virtual reservation backed by a shared backing object (`memfd` on
@@ -843,9 +844,8 @@ impl HostReservation {
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
         let prot = win_prot_of(permission);
-        let mut current_va = va;
-        let mut to_insert: Vec<(u64, u64)> = Vec::new();
         {
+            let mut current_va = va;
             let mut state = self.win_segments.lock().expect("win_segments poisoned");
             for node in page_list.nodes() {
                 let node_len = node.pages_count * PAGE_SIZE;
@@ -859,11 +859,18 @@ impl HostReservation {
                     prot,
                 )?;
                 state.set_protection(current_va, node_end, prot);
-                for i in 0..node.pages_count {
-                    to_insert.push((current_va + i * PAGE_SIZE, node.address + i * PAGE_SIZE));
-                }
                 current_va = node_end;
             }
+            drop(state);
+        }
+        let mut current_va = va;
+        let mut to_insert: Vec<(u64, u64)> = Vec::new();
+        for node in page_list.nodes() {
+            let node_len = node.pages_count * PAGE_SIZE;
+            for i in 0..node.pages_count {
+                to_insert.push((current_va + i * PAGE_SIZE, node.address + i * PAGE_SIZE));
+            }
+            current_va += node_len;
         }
         self.mappings
             .lock()
@@ -1052,6 +1059,7 @@ impl HostReservation {
             off += chunk;
         }
         if all_mapped {
+            drop(mappings);
             return Ok(());
         }
 
@@ -1074,6 +1082,7 @@ impl HostReservation {
             }
             off += chunk;
         }
+        drop(mappings);
         Err(runs)
     }
 
@@ -1395,7 +1404,7 @@ impl Drop for HostReservation {
                 .expect("win_segments poisoned")
                 .segments;
             let had_multiple = segs.len() > 1;
-            for (&s, seg) in segs.iter() {
+            for (&s, seg) in segs {
                 if seg.backing_pa.is_some() {
                     // SAFETY: `base + s` is a live mapped view within the reservation.
                     unsafe {
@@ -1669,6 +1678,10 @@ impl HostMappedAddressSpace {
     /// over the contiguous physical backing pages currently mapped at
     /// `[guest_va, guest_va + size)`. Returns `None` if the range is not
     /// contiguously mapped, the size/offset is invalid, or mapping fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal guest-mapping table mutex is poisoned.
     #[must_use]
     pub fn map_host_rw_alias(&self, guest_va: u64, size: u64) -> Option<HostSharedMemoryView> {
         let len = usize::try_from(size).ok()?;
@@ -2566,9 +2579,9 @@ mod tests {
         // Map shared memory at VA == colliding_pa (0xC160_4000), backed by a
         // dedicated non-overlapping physical address in the shared-memory pool.
         let shmem_va = colliding_pa;
-        let shmem_pa = 0x3_0400_0000u64;
+        let dedicated_pa = 0x3_0400_0000u64;
         let mut shmem_pages = KPageList::new();
-        shmem_pages.add_range(shmem_pa, 2);
+        shmem_pages.add_range(dedicated_pa, 2);
         space
             .page_table_mut()
             .map_pages(

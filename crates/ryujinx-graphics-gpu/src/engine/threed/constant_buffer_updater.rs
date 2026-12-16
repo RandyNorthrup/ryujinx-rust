@@ -221,13 +221,13 @@ impl ConstantBufferUpdater {
                 for i in 0..regions.count() {
                     let sub = regions.get_sub_range(i);
                     let len = sub.size() as usize;
-                    if sub.address() != PTE_UNMAPPED && len > 0 {
-                        if memory_manager
+                    if sub.address() != PTE_UNMAPPED
+                        && len > 0
+                        && memory_manager
                             .physical()
                             .write_with_redundancy_check(sub.address(), &data[offset..offset + len])
-                        {
-                            any_changed = true;
-                        }
+                    {
+                        any_changed = true;
                     }
                     offset += len;
                 }

@@ -1158,7 +1158,7 @@ mod tests {
     fn get_span_mapped_empty_for_unmapped() {
         let mm = make_mm(4096);
         let result = mm.get_span_mapped(0, 1024, false);
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [u8; 0]);
     }
 
     // -- Unmap event handlers --

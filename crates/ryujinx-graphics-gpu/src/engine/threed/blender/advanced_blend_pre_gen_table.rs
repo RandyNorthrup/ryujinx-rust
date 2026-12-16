@@ -2619,7 +2619,10 @@ mod tests {
         assert_eq!(entry.op, AdvancedBlendOp::PlusClamped);
         assert_eq!(entry.overlap, AdvancedBlendOverlap::Uncorrelated);
         assert!(entry.src_pre_multiplied);
-        assert!(entry.constants.is_empty());
+        assert_eq!(
+            entry.constants,
+            [] as [crate::engine::threed::blender::RgbFloat; 0]
+        );
         assert_eq!(entry.alpha, FixedFunctionAlpha::DISABLED);
     }
 }

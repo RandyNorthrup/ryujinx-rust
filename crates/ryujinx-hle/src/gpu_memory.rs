@@ -97,6 +97,7 @@ impl TrackingPageFlags {
     }
 
     #[inline]
+    #[allow(clippy::cast_possible_truncation)]
     const fn word_masks(start_page: u64, end_page: u64) -> (u64, u64, usize, usize) {
         let start_shift = ((start_page & 31) << 1) as u32;
         let start_mask = u64::MAX << start_shift;
@@ -767,7 +768,7 @@ mod tests {
         // subsequent guest writes still fault and dirty the tracking handle.
         const TOTAL_PAGES: u64 = 32;
         const HALF_PAGES: u64 = 16;
-        let mut space = HostMappedAddressSpace::new(TOTAL_PAGES as usize);
+        let mut space = HostMappedAddressSpace::new(usize::try_from(TOTAL_PAGES).unwrap());
         let src_va = space.guest_base();
         let alias_va = space.page_table().layout().stack_region_start;
         space

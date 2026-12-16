@@ -449,6 +449,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
     }
 
     fn push_entries(&self, channel: u64, entries: &[u64]) {
+        static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let processor = self
             .channels
             .lock()
@@ -458,7 +459,6 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             eprintln!("[gpu-exec] push_entries on unbound channel {channel}; entries dropped");
             return;
         };
-        static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
             let mm = processor.memory_manager();
             for &raw in entries {

@@ -302,8 +302,14 @@ mod tests {
         for i in 0..constants::SHADER_STAGES {
             assert!(bindings.texture_bindings[i].is_empty());
             assert!(bindings.image_bindings[i].is_empty());
-            assert!(bindings.constant_buffer_bindings[i].is_empty());
-            assert!(bindings.storage_buffer_bindings[i].is_empty());
+            assert_eq!(
+                bindings.constant_buffer_bindings[i],
+                [] as [ryujinx_graphics_shader::descriptors::BufferDescriptor; 0]
+            );
+            assert_eq!(
+                bindings.storage_buffer_bindings[i],
+                [] as [ryujinx_graphics_shader::descriptors::BufferDescriptor; 0]
+            );
         }
         assert_eq!(bindings.max_texture_binding, -1);
         assert_eq!(bindings.max_image_binding, -1);

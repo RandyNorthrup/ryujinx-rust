@@ -79,8 +79,8 @@ impl ConcurrentBitmap {
             return true;
         }
 
-        for i in (start_index + 1)..end_index {
-            if self.masks[i].load(Ordering::Acquire) != 0 {
+        for mask in &self.masks[(start_index + 1)..end_index] {
+            if mask.load(Ordering::Acquire) != 0 {
                 return true;
             }
         }

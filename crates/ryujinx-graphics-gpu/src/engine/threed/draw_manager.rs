@@ -2057,6 +2057,9 @@ mod tests {
             let mut engine = engine!(fx);
             fx.dm.clear(&mut engine, &mut deps, 0xf << 2, 1);
         }
-        assert!(recording::take().is_empty());
+        assert_eq!(
+            recording::take(),
+            [] as [crate::null_renderer::recording::PipelineCall; 0]
+        );
     }
 }

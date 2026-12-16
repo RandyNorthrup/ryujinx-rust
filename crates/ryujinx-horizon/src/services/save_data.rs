@@ -768,7 +768,7 @@ impl SaveDataStore {
         extra.data_size = data_size;
         extra.journal_size = journal_size;
         let encoded = extra.encode();
-        let dir = {
+        let (entry_space_id, entry_ty) = {
             let mut state = locked(&self.state);
             self.ensure_loaded(&mut state);
             let target_space = real_space_id(space);
@@ -778,8 +778,11 @@ impl SaveDataStore {
                 .find(|e| e.save_data_id == save_data_id && e.space_id == target_space)
                 .ok_or(rc::TARGET_NOT_FOUND)?;
             entry.size = data_size;
-            self.save_dir(entry.space_id, entry.attribute.ty, save_data_id)?
+            let info = (entry.space_id, entry.attribute.ty);
+            drop(state);
+            info
         };
+        let dir = self.save_dir(entry_space_id, entry_ty, save_data_id)?;
         std::fs::write(dir.join("ExtraData1"), encoded).map_err(|_| rc::DATA_CORRUPTED)?;
         std::fs::write(dir.join("ExtraData0"), encoded).map_err(|_| rc::DATA_CORRUPTED)?;
         Ok(())
@@ -1346,10 +1349,7 @@ impl HostFileSystem {
         }
         let outcome = if recursive {
             std::fs::remove_dir_all(&host)
-        } else if std::fs::read_dir(&host)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
-        {
+        } else if std::fs::read_dir(&host).is_ok_and(|mut d| d.next().is_some()) {
             return ServiceReply::err(rc::DIRECTORY_NOT_EMPTY);
         } else {
             std::fs::remove_dir(&host)

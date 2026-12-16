@@ -147,14 +147,14 @@ pub(crate) fn run_pass_ogl_with_maps(
             continue;
         }
 
-        let Some(shr_op2) = find_def_op(blocks, &def_map, *shr_op.source(0)) else {
+        let Some(shr_op2) = find_def_op(blocks, def_map, *shr_op.source(0)) else {
             continue;
         };
         if shr_op2.inst != Instruction::SHIFT_RIGHT_U32 {
             continue;
         }
 
-        let Some(add_op) = find_def_op(blocks, &def_map, *shr_op2.source(0)) else {
+        let Some(add_op) = find_def_op(blocks, def_map, *shr_op2.source(0)) else {
             continue;
         };
         if add_op.inst != Instruction::ADD {

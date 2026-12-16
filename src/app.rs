@@ -34,7 +34,7 @@ pub fn run() -> Result<()> {
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
     if let Some(ref prof) = args.profile {
         if !prof.trim().is_empty() {
-            config.active_profile = prof.trim().to_owned();
+            prof.trim().clone_into(&mut config.active_profile);
         }
     }
     let cli_vsync = args.vsync_mode.map(|vsync| match vsync {

@@ -193,14 +193,14 @@ impl IpcService for HidbusServer {
             // Matches upstream Ryujinx `HidbusServer.GetBusHandle`: hasHandle = false, busHandle = 0.
             1 => ServiceReply::ok(vec![0u8; 16]),
             // 2: IsExternalDeviceConnected(BusHandle) -> bool (false)
-            2 => ServiceReply::ok(vec![0u8; 4]),
+            // 6: GetExternalDeviceId(BusHandle) -> u32 device_id (0)
+            2 | 6 => ServiceReply::ok(vec![0u8; 4]),
             // 3: Initialize, 4: Finalize, 5: EnableExternalDevice, 7: SendCommandAsync,
             // 11: EnableJoyPollingReceiveMode, 12: DisableJoyPollingReceiveMode, 14: SetStatusManagerType
             3..=5 | 7 | 11 | 12 | 14 => ServiceReply::ok(vec![]),
-            // 6: GetExternalDeviceId(BusHandle) -> u32 device_id (0)
-            6 => ServiceReply::ok(vec![0u8; 4]),
             // 8: GetSendCommandAsynceResult(BusHandle) -> (u64 out_size = 0)
-            8 => ServiceReply::ok(vec![0u8; 8]),
+            // 13: GetPollingData(BusHandle) -> u64 count = 0
+            8 | 13 => ServiceReply::ok(vec![0u8; 8]),
             // 9: SetEventForSendCommandAsycResult(BusHandle) -> handle<copy> event
             9 => {
                 self.send_event.signal();
@@ -212,8 +212,6 @@ impl IpcService for HidbusServer {
                 self.pending_memories.push(self.shared_memory.clone());
                 ServiceReply::ok(vec![])
             }
-            // 13: GetPollingData(BusHandle) -> u64 count = 0
-            13 => ServiceReply::ok(vec![0u8; 8]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

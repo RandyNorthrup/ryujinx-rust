@@ -14,7 +14,7 @@ impl KSlabHeap {
     /// address `pa`.
     #[must_use]
     pub fn new(pa: u64, item_size: u64, size: u64) -> Self {
-        let items_count = if item_size == 0 { 0 } else { size / item_size };
+        let items_count = size.checked_div(item_size).unwrap_or(0);
         let mut items = VecDeque::with_capacity(usize::try_from(items_count).unwrap_or(0));
         let mut address = pa;
         for _ in 0..items_count {

@@ -53,7 +53,7 @@ impl AdpcmLoopContext {
 
     /// Parses a 6-byte little-endian `AdpcmLoopContext` from guest memory.
     #[must_use]
-    pub const fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+    pub const fn from_bytes(bytes: [u8; Self::SIZE]) -> Self {
         Self {
             pred_scale: u16::from_le_bytes([bytes[0], bytes[1]]),
             history0: i16::from_le_bytes([bytes[2], bytes[3]]),
@@ -163,11 +163,12 @@ pub fn decode_adpcm(input: &[u8], coefficients: &[i16], state: &mut AdpcmState) 
     output
 }
 
-/// Incrementally decodes `count` GC-ADPCM samples starting at absolute sample
-/// position `start_sample` into `output`, reading from `input_slice` which MUST
-/// begin at byte offset `nibbles_from_sample_count(start_sample) / 2` in the
-/// wave buffer. Updates `context` in place so the next 5 ms audio frame resumes
-/// seamlessly without re-decoding prior samples. Mirrors C# `AdpcmHelper.Decode`.
+/// Incrementally decodes `count` GC-ADPCM samples starting at `start_sample`.
+///
+/// Reads from `input_slice`, which MUST begin at byte offset
+/// `nibbles_from_sample_count(start_sample) / 2` in the wave buffer, and
+/// updates `context` in place so the next 5 ms audio frame resumes seamlessly
+/// without re-decoding prior samples. Mirrors C# `AdpcmHelper.Decode`.
 pub fn decode_adpcm_slice(
     output: &mut [i16],
     input_slice: &[u8],
@@ -325,7 +326,7 @@ mod tests {
     #[test]
     fn empty_input_decodes_to_nothing() {
         let mut state = AdpcmState::default();
-        assert!(decode_adpcm(&[], &[0; 16], &mut state).is_empty());
+        assert_eq!(decode_adpcm(&[], &[0; 16], &mut state), [] as [i16; 0]);
     }
 
     #[test]
@@ -344,7 +345,8 @@ mod tests {
         }
         let mut coefs = [0i16; 16];
         for (i, c) in coefs.iter_mut().enumerate() {
-            *c = ((i as i16) * 211 - 700).clamp(-2000, 2000);
+            let idx = i16::try_from(i).unwrap_or(0);
+            *c = (idx * 211 - 700).clamp(-2000, 2000);
         }
 
         let mut whole_state = AdpcmState::default();

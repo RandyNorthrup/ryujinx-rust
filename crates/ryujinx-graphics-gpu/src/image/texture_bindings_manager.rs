@@ -476,8 +476,8 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
     /// Resolve and bind every declared texture+sampler and storage image to
     /// `renderer.pipeline()`, updating render-scale slots in `support_buffer_updater`.
     ///
-    /// Mirrors C# `TextureBindingsManager.CommitBindings` (`CommitTextureBindings`
-    /// + `CommitImageBindings` + `CommitRenderScale`) and `TextureBindingsArrayCache`
+    /// Mirrors C# `TextureBindingsManager.CommitBindings` (`CommitTextureBindings`,
+    /// `CommitImageBindings`, and `CommitRenderScale`) and `TextureBindingsArrayCache`
     /// for array descriptors (`array_length > 1`, including separate extra sets 4+).
     ///
     /// `read_cbuf_word(stage_index, cbuf_slot, word_offset)` reads a 32-bit word

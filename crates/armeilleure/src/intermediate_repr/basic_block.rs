@@ -203,13 +203,13 @@ impl<'a> PhiOperation<'a> {
 
     /// Get the block-index operand for the `i`-th incoming edge.
     #[must_use]
-    pub fn get_block_operand(&self, index: usize) -> OperandId {
+    pub const fn get_block_operand(&self, index: usize) -> OperandId {
         self.sources[index * 2]
     }
 
     /// Get the value operand for the `i`-th incoming edge.
     #[must_use]
-    pub fn get_source(&self, index: usize) -> OperandId {
+    pub const fn get_source(&self, index: usize) -> OperandId {
         self.sources[index * 2 + 1]
     }
 }
@@ -233,12 +233,12 @@ impl<'a> PhiOperationMut<'a> {
     }
 
     /// Set the block-index operand for the `i`-th incoming edge.
-    pub fn set_block_operand(&mut self, index: usize, block: OperandId) {
+    pub const fn set_block_operand(&mut self, index: usize, block: OperandId) {
         self.sources[index * 2] = block;
     }
 
     /// Set the value operand for the `i`-th incoming edge.
-    pub fn set_source(&mut self, index: usize, operand: OperandId) {
+    pub const fn set_source(&mut self, index: usize, operand: OperandId) {
         self.sources[index * 2 + 1] = operand;
     }
 }

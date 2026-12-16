@@ -90,6 +90,9 @@ pub(crate) struct ImageArraySlot {
     pub(crate) is_buffer: bool,
 }
 
+type ImageArrayState = (u64, usize, Arc<BTreeMap<usize, ImageArraySlot>>);
+type TextureArrayState = (u64, usize, Arc<BTreeMap<usize, TextureArraySlot>>);
+
 /// Bindable array of storage images or storage texel buffers (`IImageArray`).
 ///
 /// Backed by a sparse `BTreeMap` of populated slots so huge bindless pools
@@ -98,7 +101,7 @@ pub(crate) struct ImageArraySlot {
 pub struct VulkanImageArray {
     id: u64,
     is_buffer: bool,
-    slots: Mutex<(u64, usize, Arc<BTreeMap<usize, ImageArraySlot>>)>,
+    slots: Mutex<ImageArrayState>,
 }
 
 impl Default for VulkanImageArray {
@@ -150,9 +153,12 @@ impl VulkanImageArray {
     /// Materialize a dense snapshot of the current array slots (used for small
     /// inline arrays and tests).
     pub(crate) fn snapshot(&self) -> Vec<ImageArraySlot> {
-        let guard = self.slots.lock().expect("image array lock");
-        let mut out = vec![ImageArraySlot::default(); guard.1];
-        for (&idx, &slot) in guard.2.as_ref() {
+        let (len, sparse) = {
+            let guard = self.slots.lock().expect("image array lock");
+            (guard.1, Arc::clone(&guard.2))
+        };
+        let mut out = vec![ImageArraySlot::default(); len];
+        for (&idx, &slot) in sparse.as_ref() {
             if let Some(dst) = out.get_mut(idx) {
                 *dst = slot;
             }
@@ -196,10 +202,10 @@ impl ImageArray for VulkanImageArray {
                 let idx = start + offset;
                 let is_empty = slot.image_view == vk::ImageView::null()
                     && slot.buffer_view == vk::BufferView::null();
-                match guard.2.get(&idx) {
-                    Some(prev) => is_empty || prev != slot,
-                    None => !is_empty,
-                }
+                guard
+                    .2
+                    .get(&idx)
+                    .map_or(!is_empty, |prev| is_empty || prev != slot)
             });
         if !changed {
             return;
@@ -240,7 +246,7 @@ pub(crate) struct TextureArraySlot {
 pub struct VulkanTextureArray {
     id: u64,
     is_buffer: bool,
-    slots: Mutex<(u64, usize, Arc<BTreeMap<usize, TextureArraySlot>>)>,
+    slots: Mutex<TextureArrayState>,
 }
 
 impl Default for VulkanTextureArray {
@@ -292,9 +298,12 @@ impl VulkanTextureArray {
     /// Materialize a dense snapshot of the current array slots (used for small
     /// inline arrays and tests).
     pub(crate) fn snapshot(&self) -> Vec<TextureArraySlot> {
-        let guard = self.slots.lock().expect("texture array lock");
-        let mut out = vec![TextureArraySlot::default(); guard.1];
-        for (&idx, &slot) in guard.2.as_ref() {
+        let (len, sparse) = {
+            let guard = self.slots.lock().expect("texture array lock");
+            (guard.1, Arc::clone(&guard.2))
+        };
+        let mut out = vec![TextureArraySlot::default(); len];
+        for (&idx, &slot) in sparse.as_ref() {
             if let Some(dst) = out.get_mut(idx) {
                 *dst = slot;
             }
@@ -322,10 +331,10 @@ impl TextureArray for VulkanTextureArray {
             || samplers.iter().enumerate().any(|(offset, sampler)| {
                 let idx = start + offset;
                 let handle = sampler.handle();
-                match guard.2.get(&idx) {
-                    Some(prev) => prev.sampler != handle,
-                    None => handle != vk::Sampler::null(),
-                }
+                guard.2.get(&idx).map_or_else(
+                    || handle != vk::Sampler::null(),
+                    |prev| prev.sampler != handle,
+                )
             });
         if !changed {
             return;
@@ -382,8 +391,9 @@ impl TextureArray for VulkanTextureArray {
                 .enumerate()
                 .any(|(offset, &(iv, bv, bh, is_buf))| {
                     let idx = start + offset;
-                    match guard.2.get(&idx) {
-                        Some(prev) => {
+                    guard.2.get(&idx).map_or_else(
+                        || iv != vk::ImageView::null() || bv != vk::BufferView::null(),
+                        |prev| {
                             let next_empty = iv == vk::ImageView::null()
                                 && bv == vk::BufferView::null()
                                 && prev.sampler == vk::Sampler::null();
@@ -392,9 +402,8 @@ impl TextureArray for VulkanTextureArray {
                                 || prev.buffer_view != bv
                                 || prev.buffer_handle != bh
                                 || prev.is_buffer != is_buf
-                        }
-                        None => iv != vk::ImageView::null() || bv != vk::BufferView::null(),
-                    }
+                        },
+                    )
                 });
         if !changed {
             return;
@@ -1114,13 +1123,12 @@ fn composite_hud_onto_frame(
                 frame[dst_idx] = out_b;
                 frame[dst_idx + 1] = out_g;
                 frame[dst_idx + 2] = out_r;
-                frame[dst_idx + 3] = 255;
             } else {
                 frame[dst_idx] = out_r;
                 frame[dst_idx + 1] = out_g;
                 frame[dst_idx + 2] = out_b;
-                frame[dst_idx + 3] = 255;
             }
+            frame[dst_idx + 3] = 255;
         }
     }
 }

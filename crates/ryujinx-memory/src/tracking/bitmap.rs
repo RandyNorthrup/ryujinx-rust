@@ -80,8 +80,8 @@ impl BitMap {
             return true;
         }
 
-        for i in (start_index + 1)..end_index {
-            if self.masks[i] != 0 {
+        for &mask in &self.masks[(start_index + 1)..end_index] {
+            if mask != 0 {
                 return true;
             }
         }
@@ -123,9 +123,7 @@ impl BitMap {
             self.masks[start_index] |= start_mask & end_mask;
         } else {
             self.masks[start_index] |= start_mask;
-            for i in (start_index + 1)..end_index {
-                self.masks[i] = -1;
-            }
+            self.masks[(start_index + 1)..end_index].fill(-1);
             self.masks[end_index] |= end_mask;
         }
     }
@@ -143,9 +141,7 @@ impl BitMap {
 
     /// Clear all bits.
     pub fn clear(&mut self) {
-        for mask in &mut self.masks {
-            *mask = 0;
-        }
+        self.masks.fill(0);
     }
 }
 

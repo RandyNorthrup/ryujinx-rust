@@ -90,7 +90,7 @@ pub struct AudioIn {
 
 impl AudioIn {
     /// Command 3/7/8/10: queue a capture buffer (read its `AudioUserBuffer`
-    /// from MapAlias `A` or AutoSelect `X` pointer).
+    /// from `MapAlias` `A` or `AutoSelect` `X` pointer).
     fn append_buffer(&mut self, ctx: &ServiceContext) -> ServiceReply {
         if ctx.input.len() < 8 {
             return ServiceReply::err(INVALID_REQUEST);
@@ -135,7 +135,7 @@ impl AudioIn {
 
     /// Command 5/9: pop released capture buffers, filling each with silence (no
     /// real microphone), and write their tags to the guest output buffer
-    /// (MapAlias `B` or AutoSelect `C` recv-list).
+    /// (`MapAlias` `B` or `AutoSelect` `C` recv-list).
     fn get_released_buffers(&mut self, ctx: &ServiceContext) -> ServiceReply {
         // With no receive buffer the C# `GetReleasedBuffers` writes into an empty
         // span and reports a zero count (Success), so mirror that.

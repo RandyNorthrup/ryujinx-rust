@@ -254,7 +254,7 @@ mod tests {
         );
         assert!(settled > 0.0);
         // The analytic steady-state target gain is ~0.299.
-        assert!((settled - level * 0.299).abs() < level * 0.02);
+        assert!(f32::mul_add(level, -0.299, settled).abs() < level * 0.02);
     }
 
     #[test]

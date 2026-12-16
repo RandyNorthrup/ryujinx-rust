@@ -119,7 +119,7 @@ impl AdaptiveTimeStretcher {
         self.input.extend(samples.iter().copied());
     }
 
-    /// Discards excess backlog above [`MAX_BACKLOG_MS`] so audio latency never
+    /// Discards excess backlog above `MAX_BACKLOG_MS` so audio latency never
     /// grows unboundedly during heavy Turbo / pause bursts, returning the number
     /// of guest frames dropped.
     #[allow(
@@ -154,13 +154,16 @@ impl AdaptiveTimeStretcher {
         } else if pending_ms < DEADBAND_LOW_MS {
             // Smoothly slow down as buffer nears empty to prevent crackling.
             let t = (pending_ms / DEADBAND_LOW_MS).clamp(0.0, 1.0);
-            (MIN_RATIO + (1.0 - MIN_RATIO) * t).clamp(MIN_RATIO, 1.0)
+            (1.0 - MIN_RATIO)
+                .mul_add(t, MIN_RATIO)
+                .clamp(MIN_RATIO, 1.0)
         } else {
             // Smoothly speed up when Turbo Mode or catch-up fills the buffer.
             let excess = (pending_ms - TARGET_LATENCY_MS) / TARGET_LATENCY_MS;
-            (1.0 + 0.35 * excess).clamp(1.0, MAX_RATIO)
+            0.35f32.mul_add(excess, 1.0).clamp(1.0, MAX_RATIO)
         };
-        self.smoothed_ratio += (desired - self.smoothed_ratio) * RATIO_SMOOTH_ALPHA;
+        self.smoothed_ratio =
+            (desired - self.smoothed_ratio).mul_add(RATIO_SMOOTH_ALPHA, self.smoothed_ratio);
         if (self.smoothed_ratio - 1.0).abs() < 0.015
             && (DEADBAND_LOW_MS..=DEADBAND_HIGH_MS).contains(&pending_ms)
         {
@@ -206,7 +209,7 @@ impl AdaptiveTimeStretcher {
         let needed_guest_frames = if rate_match {
             out_frames
         } else {
-            ((out_frames as f64) * rate_step + self.resample_phase + 2.0).ceil() as usize
+            ((out_frames as f64).mul_add(rate_step, self.resample_phase) + 2.0).ceil() as usize
         };
 
         let mut consumed_guest_frames = 0usize;
@@ -252,7 +255,7 @@ impl AdaptiveTimeStretcher {
                 for c in 0..ch {
                     let s0 = self.ola_out[idx0 * ch + c];
                     let s1 = self.ola_out[(idx0 + 1) * ch + c];
-                    let s = s0 + (s1 - s0) * frac;
+                    let s = (s1 - s0).mul_add(frac, s0);
                     out[base + c] = s;
                     self.last_frame[c] = s;
                 }
@@ -318,8 +321,8 @@ impl AdaptiveTimeStretcher {
                     for j in (0..hop).step_by(2) {
                         let a = self.prev_tail[j * ch];
                         let b = self.work_in[(off + j) * ch];
-                        corr += a * b;
-                        energy += b * b;
+                        corr = a.mul_add(b, corr);
+                        energy = b.mul_add(b, energy);
                     }
                     let score = corr / energy.sqrt();
                     if score > best_score {
@@ -331,13 +334,13 @@ impl AdaptiveTimeStretcher {
 
             // Overlap-add first half (`0..hop`) with `prev_tail` using Hann window.
             for j in 0..hop {
-                let w_in = self.hann[j];
-                let w_prev = 1.0 - w_in;
+                let weight_in = self.hann[j];
+                let weight_prev = 1.0 - weight_in;
                 let src_base = (best_off + j) * ch;
                 let tail_base = j * ch;
                 for c in 0..ch {
-                    let sample =
-                        self.prev_tail[tail_base + c] * w_prev + self.work_in[src_base + c] * w_in;
+                    let sample = self.work_in[src_base + c]
+                        .mul_add(weight_in, self.prev_tail[tail_base + c] * weight_prev);
                     self.ola_out.push_back(sample);
                 }
             }

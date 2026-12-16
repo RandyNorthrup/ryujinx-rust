@@ -240,16 +240,15 @@ pub fn backup_title_save_to_zip(
         save_dir.display()
     );
 
-    let dest = match explicit_dest {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let dir = save_backups_dir(data_dir);
-            std::fs::create_dir_all(&dir)?;
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            dir.join(format!("{title_id:016x}_{ts}.zip"))
-        }
+    let dest = if let Some(p) = explicit_dest {
+        p.to_path_buf()
+    } else {
+        let dir = save_backups_dir(data_dir);
+        std::fs::create_dir_all(&dir)?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        dir.join(format!("{title_id:016x}_{ts}.zip"))
     };
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
