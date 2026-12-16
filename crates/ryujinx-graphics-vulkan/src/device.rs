@@ -251,6 +251,7 @@ struct OptionalDeviceExtensions {
 
 /// Lowers the current worker thread's OS scheduling priority so background LTO
 /// pipeline compilation never steals CPU time from `GPU.MainThread` or guest cores.
+#[cfg_attr(not(windows), allow(clippy::missing_const_for_fn))]
 fn lower_current_thread_priority() {
     #[cfg(windows)]
     {
