@@ -125,6 +125,8 @@ pub mod svc {
     pub const WAIT_FOR_ADDRESS: u32 = 0x34;
     /// `svcSignalToAddress` (futex-style address arbitration signal).
     pub const SIGNAL_TO_ADDRESS: u32 = 0x35;
+    /// `svcSynchronizePreemptionState` (unpin a preemption-pinned thread).
+    pub const SYNCHRONIZE_PREEMPTION_STATE: u32 = 0x36;
     /// `svcCreateEvent`.
     pub const CREATE_EVENT: u32 = 0x45;
     /// `svcMapPhysicalMemory`.
@@ -1247,15 +1249,186 @@ impl KernelContext {
         }
     }
 
+    /// `true` if `tid` is currently preemption-pinned on any core of `pid`.
+    #[must_use]
+    pub fn is_thread_pinned(&self, pid: u64, tid: ThreadId) -> bool {
+        self.threads
+            .get(&tid)
+            .is_some_and(|t| t.is_pinned && t.owner_process_id == pid)
+            && self
+                .processes
+                .get(&pid)
+                .is_some_and(|p| p.pinned_threads.contains(&Some(tid)))
+    }
+
+    /// Pin `tid` to `core` for Horizon OS user-mode preemption disable
+    /// (`TLS[0x100] UserDisableCount != 0`, mirroring C# `KProcess.PinThread` +
+    /// `KThread.Pin`). Returns `true` iff this call newly pinned `tid` (so the
+    /// caller should set `TLS[0x102] UserInterruptFlag = 1`).
+    pub fn try_pin_thread(&mut self, pid: u64, core: usize, tid: ThreadId) -> bool {
+        let cores = self.scheduler.cores().min(4);
+        if core >= cores {
+            return false;
+        }
+        let Some(allowed_mask) = self.processes.get(&pid).and_then(|p| {
+            p.pinned_threads[core]
+                .is_none()
+                .then_some(p.capabilities.allowed_thread_prios_mask)
+        }) else {
+            return false;
+        };
+        let Some((was_runnable, old_prio, old_core, old_valid, old_mask)) =
+            self.threads.get(&tid).and_then(|t| {
+                (!t.terminated && !t.is_pinned && t.owner_process_id == pid).then_some((
+                    t.is_runnable(),
+                    t.priority,
+                    t.active_core,
+                    t.active_core_valid,
+                    t.affinity_mask,
+                ))
+            })
+        else {
+            return false;
+        };
+        let boost_prio = if allowed_mask != 0 {
+            (allowed_mask.trailing_zeros() as usize).saturating_sub(1)
+        } else {
+            2
+        };
+        if was_runnable {
+            self.dequeue_thread_from_scheduler(tid, old_prio, old_core, old_valid, old_mask);
+        }
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.pinned_threads[core] = Some(tid);
+        }
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.is_pinned = true;
+            thread.pinned_core = Some(core);
+            thread.pinned_saved_base_priority = thread.base_priority;
+            thread.pinned_saved_preferred_core = thread.preferred_core;
+            thread.pinned_saved_affinity_mask = thread.affinity_mask;
+            thread.active_core = core;
+            thread.active_core_valid = true;
+            thread.preferred_core = core;
+            thread.affinity_mask = 1u64 << core;
+            thread.base_priority = thread.base_priority.min(boost_prio);
+            if thread.base_priority < thread.priority {
+                thread.priority = thread.base_priority;
+            }
+        }
+        if was_runnable {
+            self.enqueue_thread_in_scheduler(tid, true);
+        }
+        self.update_priority_inheritance(tid, Some(tid));
+        true
+    }
+
+    /// Unpin a preemption-pinned thread `tid` of process `pid`, restoring its
+    /// saved priority, preferred core, and affinity mask (mirroring Horizon OS
+    /// `KProcess.UnpinThread` + `KThread.Unpin`). Returns `true` if `tid` was
+    /// pinned and has now been unpinned.
+    pub fn unpin_thread(&mut self, pid: u64, tid: ThreadId) -> bool {
+        let Some((
+            was_runnable,
+            old_prio,
+            old_core,
+            old_valid,
+            old_mask,
+            pinned_core,
+            saved_base_prio,
+            saved_pref_core,
+            saved_affinity,
+        )) = self.threads.get(&tid).and_then(|t| {
+            (t.is_pinned && t.owner_process_id == pid).then_some((
+                t.is_runnable(),
+                t.priority,
+                t.active_core,
+                t.active_core_valid,
+                t.affinity_mask,
+                t.pinned_core,
+                t.pinned_saved_base_priority,
+                t.pinned_saved_preferred_core,
+                t.pinned_saved_affinity_mask,
+            ))
+        })
+        else {
+            return false;
+        };
+        if let Some(process) = self.processes.get_mut(&pid) {
+            if let Some(pc) = pinned_core {
+                if pc < process.pinned_threads.len() && process.pinned_threads[pc] == Some(tid) {
+                    process.pinned_threads[pc] = None;
+                }
+            }
+            for slot in &mut process.pinned_threads {
+                if *slot == Some(tid) {
+                    *slot = None;
+                }
+            }
+        }
+        if was_runnable {
+            self.dequeue_thread_from_scheduler(tid, old_prio, old_core, old_valid, old_mask);
+        }
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.is_pinned = false;
+            thread.pinned_core = None;
+            thread.preferred_core = saved_pref_core;
+            thread.affinity_mask = saved_affinity;
+            thread.base_priority = saved_base_prio;
+            thread.priority = saved_base_prio;
+            if saved_affinity != 0
+                && (!thread.active_core_valid || ((saved_affinity >> thread.active_core) & 1) == 0)
+            {
+                if ((saved_affinity >> saved_pref_core) & 1) != 0 {
+                    thread.active_core = saved_pref_core;
+                } else {
+                    thread.active_core = 63 - saved_affinity.leading_zeros() as usize;
+                }
+                thread.active_core_valid = true;
+            }
+        }
+        if was_runnable {
+            self.enqueue_thread_in_scheduler(tid, false);
+        }
+        self.update_priority_inheritance(tid, None);
+        true
+    }
+
+    fn core_has_pinned_for_process(&self, pid: u64, core: usize) -> bool {
+        self.processes
+            .get(&pid)
+            .and_then(|p| p.pinned_threads.get(core).copied().flatten())
+            .is_some()
+    }
+
     /// Run Horizon OS 2-pass multi-core selection (`KScheduler.SelectThreadsImpl`),
     /// selecting at most one runnable thread per virtual core (`0..4`) with
     /// idle-core affinity load-balancing. Returns `[core0, core1, core2, core3]`.
     pub fn select_scheduled_threads(&mut self) -> [Option<ThreadId>; 4] {
         let cores = self.scheduler.cores().min(4);
-        // Pass 1: select highest-priority scheduled thread per core.
+        // Pass 1: select highest-priority scheduled thread per core, respecting
+        // per-core Horizon preemption pinning (`KScheduler.cs:75-91`).
         for core in 0..cores {
             let prev = self.scheduler.current(core);
-            let next = self.scheduler.select(core);
+            let mut next = self.scheduler.select(core);
+            if let Some(sel_tid) = next {
+                if let Some(pid) = self.threads.get(&sel_tid).map(|t| t.owner_process_id) {
+                    if let Some(pinned_tid) = self
+                        .processes
+                        .get(&pid)
+                        .and_then(|p| p.pinned_threads.get(core).copied().flatten())
+                    {
+                        if pinned_tid != sel_tid {
+                            let pinned_runnable = self
+                                .threads
+                                .get(&pinned_tid)
+                                .is_some_and(KThread::is_runnable);
+                            next = pinned_runnable.then_some(pinned_tid);
+                            self.scheduler.set_current(core, next);
+                        }
+                    }
+                }
+            }
             if prev != next {
                 self.sched_clock = self.sched_clock.wrapping_add(1);
                 if let Some(prev_tid) = prev {
@@ -1277,13 +1450,19 @@ impl KernelContext {
             let mut src_cores_highest_prio: Vec<usize> = Vec::with_capacity(cores);
             let mut dst: Option<ThreadId> = None;
             for &s in &suggested {
-                let Some((s_core, s_valid)) = self
-                    .threads
-                    .get(&s)
-                    .map(|t| (t.active_core, t.active_core_valid))
-                else {
+                let Some((s_core, s_valid, s_pinned, s_pid)) = self.threads.get(&s).map(|t| {
+                    (
+                        t.active_core,
+                        t.active_core_valid,
+                        t.is_pinned,
+                        t.owner_process_id,
+                    )
+                }) else {
                     continue;
                 };
+                if s_pinned || self.core_has_pinned_for_process(s_pid, core) {
+                    continue;
+                }
                 if !s_valid || self.scheduler.current(s_core) != Some(s) {
                     dst = Some(s);
                     break;
@@ -1294,7 +1473,11 @@ impl KernelContext {
             }
             if let Some(dst_tid) = dst {
                 // Skip load balancing for kernel-dispatcher priorities < 2.
-                if self.threads.get(&dst_tid).is_some_and(|t| t.priority >= 2) {
+                if self
+                    .threads
+                    .get(&dst_tid)
+                    .is_some_and(|t| t.priority >= 2 && !t.is_pinned)
+                {
                     self.transfer_thread_to_core(dst_tid, Some(core));
                     self.scheduler.select(core);
                 }
@@ -1305,7 +1488,12 @@ impl KernelContext {
             for src_core in src_cores_highest_prio {
                 if let Some(second) = self.scheduler.queue().scheduled_element_at(src_core, 1) {
                     if let Some(orig) = self.scheduler.current(src_core) {
-                        if self.threads.get(&orig).is_some_and(|t| t.priority >= 2) {
+                        let can_migrate = self.threads.get(&orig).is_some_and(|t| {
+                            t.priority >= 2
+                                && !t.is_pinned
+                                && !self.core_has_pinned_for_process(t.owner_process_id, core)
+                        });
+                        if can_migrate {
                             self.transfer_thread_to_core(orig, Some(core));
                             self.scheduler.set_current(src_core, Some(second));
                             self.scheduler.select(core);
@@ -1337,31 +1525,35 @@ impl KernelContext {
                 .and_then(|t| self.threads.get(&t))
                 .map_or(u64::MAX, |t| t.last_scheduled_time);
             // Helper: find first unselected suggested thread eligible for migration.
-            let find_candidate =
-                |k: &Self, predicate: &dyn Fn(usize) -> bool| -> Option<ThreadId> {
-                    for s in k.scheduler.queue().suggested_threads(core) {
-                        let Some(st) = k.threads.get(&s) else {
+            let find_candidate = |k: &Self,
+                                  predicate: &dyn Fn(usize) -> bool|
+             -> Option<ThreadId> {
+                for s in k.scheduler.queue().suggested_threads(core) {
+                    let Some(st) = k.threads.get(&s) else {
+                        continue;
+                    };
+                    if st.is_pinned || k.core_has_pinned_for_process(st.owner_process_id, core) {
+                        continue;
+                    }
+                    if st.active_core_valid {
+                        let first = k.scheduler.queue().highest_scheduled(st.active_core);
+                        let first_prio = first
+                            .and_then(|f| k.threads.get(&f))
+                            .map_or(PRIORITIES_COUNT, |f| f.priority);
+                        if first == Some(s) || first_prio < 2 {
                             continue;
-                        };
-                        if st.active_core_valid {
-                            let first = k.scheduler.queue().highest_scheduled(st.active_core);
-                            let first_prio = first
-                                .and_then(|f| k.threads.get(&f))
-                                .map_or(PRIORITIES_COUNT, |f| f.priority);
-                            if first == Some(s) || first_prio < 2 {
-                                continue;
-                            }
-                        }
-                        if (next == selected
-                            || next.is_none()
-                            || next_last_time >= st.last_scheduled_time)
-                            && predicate(st.priority)
-                        {
-                            return Some(s);
                         }
                     }
-                    None
-                };
+                    if (next == selected
+                        || next.is_none()
+                        || next_last_time >= st.last_scheduled_time)
+                        && predicate(st.priority)
+                    {
+                        return Some(s);
+                    }
+                }
+                None
+            };
             if let Some(dst) = find_candidate(self, &|p| p == prio) {
                 self.transfer_thread_to_core(dst, Some(core));
             }
@@ -1393,12 +1585,13 @@ impl KernelContext {
     /// `0` = `Yield`, `-1` = `YieldWithLoadBalancing`, `-2` = `YieldToAnyThread`
     /// (mirrors C# `KScheduler.Yield*`).
     fn yield_thread_with_mode(&mut self, current_tid: ThreadId, timeout: i64) {
-        let Some((runnable, prio, core, valid)) = self.threads.get(&current_tid).map(|t| {
+        let Some((runnable, prio, core, valid, pinned)) = self.threads.get(&current_tid).map(|t| {
             (
                 t.is_runnable(),
                 t.priority,
                 t.active_core,
                 t.active_core_valid,
+                t.is_pinned,
             )
         }) else {
             return;
@@ -1429,6 +1622,9 @@ impl KernelContext {
                     let Some(st) = self.threads.get(&s) else {
                         continue;
                     };
+                    if st.is_pinned || self.core_has_pinned_for_process(st.owner_process_id, core) {
+                        continue;
+                    }
                     if st.active_core_valid {
                         let sel = self.scheduler.current(st.active_core);
                         let sel_prio = sel
@@ -1451,6 +1647,9 @@ impl KernelContext {
             }
             _ => {
                 // `-2` (or any other negative): `YieldToAnyThread` (`KScheduler.cs:609-670`).
+                if pinned {
+                    return;
+                }
                 self.transfer_thread_to_core(current_tid, None);
                 if !self.scheduler.queue().has_scheduled(core) {
                     let mut candidate: Option<ThreadId> = None;
@@ -1458,7 +1657,10 @@ impl KernelContext {
                         let Some(st) = self.threads.get(&s) else {
                             continue;
                         };
-                        if !st.active_core_valid {
+                        if !st.active_core_valid
+                            || st.is_pinned
+                            || self.core_has_pinned_for_process(st.owner_process_id, core)
+                        {
                             continue;
                         }
                         let first = self.scheduler.queue().highest_scheduled(st.active_core);
@@ -1618,7 +1820,7 @@ impl KernelContext {
             svc::GET_THREAD_PRIORITY => {
                 let handle = guest.read_register(1) as i32;
                 let target = self
-                    .resolve_thread(pid, handle)
+                    .resolve_thread_or_self(pid, current_tid, handle)
                     .ok_or(SvcError::InvalidArgument)?;
                 let prio = self.threads.get(&target).map_or(0, |t| t.priority);
                 guest.write_register(0, 0);
@@ -1629,7 +1831,7 @@ impl KernelContext {
                 let handle = guest.read_register(0) as i32;
                 let prio = guest.read_register(1) as usize;
                 let target = self
-                    .resolve_thread(pid, handle)
+                    .resolve_thread_or_self(pid, current_tid, handle)
                     .ok_or(SvcError::InvalidArgument)?;
                 if prio >= PRIORITIES_COUNT {
                     guest.write_register(
@@ -1639,7 +1841,14 @@ impl KernelContext {
                     return Ok(());
                 }
                 if let Some(thread) = self.threads.get_mut(&target) {
-                    thread.base_priority = prio;
+                    if thread.is_pinned {
+                        thread.pinned_saved_base_priority = prio;
+                        if prio < thread.base_priority {
+                            thread.base_priority = prio;
+                        }
+                    } else {
+                        thread.base_priority = prio;
+                    }
                 }
                 self.update_priority_inheritance(target, Some(current_tid));
                 guest.write_register(0, 0);
@@ -1653,12 +1862,20 @@ impl KernelContext {
             svc::GET_THREAD_CORE_MASK => {
                 let handle = guest.read_register(2) as i32;
                 let target = self
-                    .resolve_thread(pid, handle)
+                    .resolve_thread_or_self(pid, current_tid, handle)
                     .ok_or(SvcError::InvalidArgument)?;
                 let thread = self.threads.get(&target).ok_or(SvcError::InvalidArgument)?;
+                let (pref_core, mask) = if thread.is_pinned {
+                    (
+                        thread.pinned_saved_preferred_core,
+                        thread.pinned_saved_affinity_mask,
+                    )
+                } else {
+                    (thread.preferred_core, thread.affinity_mask)
+                };
                 guest.write_register(0, 0);
-                guest.write_register(1, thread.preferred_core as u64);
-                guest.write_register(2, thread.affinity_mask);
+                guest.write_register(1, pref_core as u64);
+                guest.write_register(2, mask);
                 Ok(())
             }
             svc::SET_THREAD_CORE_MASK => {
@@ -1670,7 +1887,7 @@ impl KernelContext {
                 let raw_core = guest.read_register(1) as u32 as i32;
                 let mut mask = guest.read_register(2);
                 let target = self
-                    .resolve_thread(pid, handle)
+                    .resolve_thread_or_self(pid, current_tid, handle)
                     .ok_or(SvcError::InvalidArgument)?;
                 let default_core = self.processes.get(&pid).map_or(0, |p| p.default_cpu_core);
                 // The preferred-core argument is signed (C# `SetThreadCoreMask`):
@@ -1693,35 +1910,47 @@ impl KernelContext {
                 });
                 let mut sched_changed = false;
                 if let Some(thread) = self.threads.get_mut(&target) {
+                    let current_pref = if thread.is_pinned {
+                        thread.pinned_saved_preferred_core
+                    } else {
+                        thread.preferred_core
+                    };
                     let new_core = match raw_core {
                         IDEAL_CORE_USE_PROCESS_VALUE => Some(default_core),
-                        IDEAL_CORE_DONT_UPDATE => Some(thread.preferred_core),
+                        IDEAL_CORE_DONT_UPDATE => Some(current_pref),
                         IDEAL_CORE_DONT_CARE => None,
                         c if c >= 0 => Some(c as usize),
                         _ => return Err(SvcError::InvalidArgument),
                     };
-                    let old_affinity = thread.affinity_mask;
-                    let old_core = thread.active_core;
-                    let old_valid = thread.active_core_valid;
-                    if let Some(core) = new_core {
-                        thread.preferred_core = core;
+                    if thread.is_pinned {
+                        if let Some(core) = new_core {
+                            thread.pinned_saved_preferred_core = core;
+                        }
+                        thread.pinned_saved_affinity_mask = mask;
+                    } else {
+                        let old_affinity = thread.affinity_mask;
+                        let old_core = thread.active_core;
+                        let old_valid = thread.active_core_valid;
+                        if let Some(core) = new_core {
+                            thread.preferred_core = core;
+                        }
+                        thread.affinity_mask = mask;
+                        // C# `KThread.SetCoreAndAffinityMask`: when the affinity changes
+                        // and the core the thread is currently assigned to is no longer
+                        // permitted, migrate it to the preferred core (or, with no
+                        // preference, the highest permitted core).
+                        if old_affinity != mask
+                            && mask != 0
+                            && (!thread.active_core_valid || (mask >> thread.active_core) & 1 == 0)
+                        {
+                            thread.active_core =
+                                new_core.unwrap_or_else(|| 63 - mask.leading_zeros() as usize);
+                            thread.active_core_valid = true;
+                        }
+                        sched_changed = old_affinity != thread.affinity_mask
+                            || old_core != thread.active_core
+                            || old_valid != thread.active_core_valid;
                     }
-                    thread.affinity_mask = mask;
-                    // C# `KThread.SetCoreAndAffinityMask`: when the affinity changes
-                    // and the core the thread is currently assigned to is no longer
-                    // permitted, migrate it to the preferred core (or, with no
-                    // preference, the highest permitted core).
-                    if old_affinity != mask
-                        && mask != 0
-                        && (!thread.active_core_valid || (mask >> thread.active_core) & 1 == 0)
-                    {
-                        thread.active_core =
-                            new_core.unwrap_or_else(|| 63 - mask.leading_zeros() as usize);
-                        thread.active_core_valid = true;
-                    }
-                    sched_changed = old_affinity != thread.affinity_mask
-                        || old_core != thread.active_core
-                        || old_valid != thread.active_core_valid;
                 }
                 if sched_changed {
                     if let Some((true, prio, old_core, old_valid, old_mask)) = old_sched {
@@ -1994,6 +2223,11 @@ impl KernelContext {
                 let value = guest.read_register(2) as i32;
                 let count = guest.read_register(3) as i32;
                 self.svc_signal_to_address(guest, address, sig_type, value, count);
+                Ok(())
+            }
+            svc::SYNCHRONIZE_PREEMPTION_STATE => {
+                self.unpin_thread(pid, current_tid);
+                guest.write_register(0, 0);
                 Ok(())
             }
             svc::CREATE_TRANSFER_MEMORY => self.svc_create_transfer_memory(guest, pid),
@@ -3332,6 +3566,19 @@ impl KernelContext {
         }
     }
 
+    fn resolve_thread_or_self(
+        &self,
+        pid: u64,
+        current_tid: ThreadId,
+        handle: i32,
+    ) -> Option<ThreadId> {
+        if handle == SELF_THREAD_HANDLE {
+            Some(current_tid)
+        } else {
+            self.resolve_thread(pid, handle)
+        }
+    }
+
     fn resolve_event(&self, pid: u64, handle: i32) -> Option<u64> {
         match self.processes.get(&pid)?.handle_table.get_object(handle)? {
             KObjectId::Event(id) => Some(id),
@@ -4078,6 +4325,13 @@ impl KernelContext {
     }
 
     fn terminate_thread(&mut self, tid: ThreadId) {
+        if let Some(owner_pid) = self
+            .threads
+            .get(&tid)
+            .and_then(|t| t.is_pinned.then_some(t.owner_process_id))
+        {
+            self.unpin_thread(owner_pid, tid);
+        }
         let info = self.threads.get_mut(&tid).and_then(|thread| {
             let was_runnable = thread.is_runnable();
             thread.terminated = true;
@@ -6689,5 +6943,117 @@ mod tests {
         assert!(kernel.thread(waiter).unwrap().is_runnable());
         assert!(!kernel.condvar_timeout_for_generation(waiter, wait_gen));
         assert_eq!(kernel.take_sync_result(waiter), (0, 0));
+    }
+
+    #[test]
+    fn preemption_pinning_prevents_priority_inversion_until_svc_0x36() {
+        let mut kernel = KernelContext::new(4);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        caps.allowed_thread_prios_mask = u64::MAX << 28;
+        let pid = kernel.create_process(1, "pin_test", caps).unwrap();
+        let low = kernel.create_thread(pid, "worker", 0x1000, 0, 0x8000, 58, 0);
+        let high = kernel.create_thread(pid, "main", 0x2000, 0, 0x9000, 44, 0);
+        kernel.start_thread(low);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(low));
+
+        // Higher-priority `high` becomes runnable on core 0 while `low` holds a
+        // user spinlock (`TLS[0x100] != 0`): pinning `low` keeps it running on
+        // core 0 until it issues `svcSynchronizePreemptionState` (`SVC 0x36`).
+        kernel.start_thread(high);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(high));
+        assert!(kernel.try_pin_thread(pid, 0, low));
+        assert!(kernel.is_thread_pinned(pid, low));
+        assert!(!kernel.try_pin_thread(pid, 0, low));
+        assert_eq!(kernel.thread(low).unwrap().priority, 27);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(low));
+
+        // `low` releases the spinlock and calls `SVC 0x36` -> unpinned, priority
+        // restored to 58, and `high` immediately takes core 0.
+        let mut guest = MockGuest::new();
+        kernel
+            .handle_svc(svc::SYNCHRONIZE_PREEMPTION_STATE, &mut guest, low)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert!(!kernel.is_thread_pinned(pid, low));
+        assert_eq!(kernel.thread(low).unwrap().priority, 58);
+        assert_eq!(kernel.select_scheduled_threads()[0], Some(high));
+    }
+
+    #[test]
+    fn preemption_pinning_blocks_migration_and_clears_on_terminate() {
+        let mut kernel = KernelContext::new(4);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        let pid = kernel.create_process(1, "pin_mig", caps).unwrap();
+        let worker = kernel.create_thread(pid, "worker", 0x1000, 0, 0x8000, 50, 0);
+        let sibling = kernel.create_thread(pid, "sibling", 0x2000, 0, 0x9000, 40, 1);
+        kernel.start_thread(worker);
+        kernel.start_thread(sibling);
+        // Allow `sibling` on cores 0 and 1.
+        let mut guest = MockGuest::new();
+        guest.write_register(0, SELF_THREAD_HANDLE as u64);
+        guest.write_register(1, 1);
+        guest.write_register(2, 0b11);
+        kernel
+            .handle_svc(svc::SET_THREAD_CORE_MASK, &mut guest, sibling)
+            .unwrap();
+
+        assert!(kernel.try_pin_thread(pid, 0, worker));
+        // If the pinned thread blocks, core 0 must NOT load-balance `sibling`
+        // onto core 0 while `worker` owns the pin.
+        kernel.sleep_thread_timed(worker);
+        let sel = kernel.select_scheduled_threads();
+        assert_eq!(sel[0], None);
+        assert_eq!(sel[1], Some(sibling));
+
+        // Terminating a pinned thread releases the per-core pin cleanly.
+        kernel.terminate_thread_by_id(worker);
+        assert!(!kernel.is_thread_pinned(pid, worker));
+        assert_eq!(kernel.process(pid).unwrap().pinned_threads[0], None);
+    }
+
+    #[test]
+    fn preemption_pinning_preserves_deferred_priority_and_core_mask_updates() {
+        let mut kernel = KernelContext::new(4);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        caps.allowed_thread_prios_mask = u64::MAX << 28;
+        let pid = kernel.create_process(1, "pin_defer", caps).unwrap();
+        let tid = kernel.create_thread(pid, "worker", 0x1000, 0, 0x8000, 50, 0);
+        kernel.start_thread(tid);
+        assert!(kernel.try_pin_thread(pid, 0, tid));
+
+        let mut guest = MockGuest::new();
+        // Change priority and core mask while pinned: active core stays 0,
+        // `svcGetThreadCoreMask` sees the new saved values, and unpinning
+        // applies both saved values.
+        guest.write_register(0, SELF_THREAD_HANDLE as u64);
+        guest.write_register(1, 42);
+        kernel
+            .handle_svc(svc::SET_THREAD_PRIORITY, &mut guest, tid)
+            .unwrap();
+        guest.write_register(0, SELF_THREAD_HANDLE as u64);
+        guest.write_register(1, 2);
+        guest.write_register(2, 0b0100);
+        kernel
+            .handle_svc(svc::SET_THREAD_CORE_MASK, &mut guest, tid)
+            .unwrap();
+        assert_eq!(kernel.thread(tid).unwrap().active_core, 0);
+        assert_eq!(kernel.thread(tid).unwrap().priority, 27);
+
+        guest.write_register(2, SELF_THREAD_HANDLE as u64);
+        kernel
+            .handle_svc(svc::GET_THREAD_CORE_MASK, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(1), 2);
+        assert_eq!(guest.read_register(2), 0b0100);
+
+        kernel
+            .handle_svc(svc::SYNCHRONIZE_PREEMPTION_STATE, &mut guest, tid)
+            .unwrap();
+        assert_eq!(kernel.thread(tid).unwrap().priority, 42);
+        assert_eq!(kernel.thread(tid).unwrap().active_core, 2);
+        assert_eq!(kernel.thread(tid).unwrap().affinity_mask, 0b0100);
     }
 }

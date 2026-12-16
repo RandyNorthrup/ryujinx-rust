@@ -92,6 +92,11 @@ pub struct KProcess {
     pub thread_ids: Vec<ThreadId>,
     /// The main thread, once created.
     pub main_thread_id: Option<ThreadId>,
+    /// Per-core preemption-pinned threads (`KProcess.PinnedThreads[4]`): when a
+    /// thread has Horizon TLS `UserDisableCount != 0` on a core and is
+    /// interrupted or enters a syscall, it is pinned here until
+    /// `svcSynchronizePreemptionState` (`SVC 0x36`) unpins it.
+    pub pinned_threads: [Option<ThreadId>; 4],
     /// Four 64-bit random entropy words seeded at process creation, returned by
     /// `svcGetInfo(InfoType::RandomEntropy, sub_id = 0..=3)` (C#
     /// `KProcess.RandomEntropy`).
@@ -216,6 +221,7 @@ impl KProcess {
             handle_table,
             thread_ids: Vec::new(),
             main_thread_id: Option::None,
+            pinned_threads: [None; 4],
             random_entropy: generate_process_entropy(pid, title_id),
         })
     }

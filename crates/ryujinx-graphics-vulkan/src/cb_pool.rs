@@ -331,12 +331,37 @@ impl CommandRecorder {
             }
             let signaled = if wait_one {
                 // SAFETY: fence belongs to this device and was submitted.
-                unsafe { dev.wait_for_fences(&[slot.fence], true, u64::MAX) }?;
+                if let Err(err) = unsafe { dev.wait_for_fences(&[slot.fence], true, u64::MAX) } {
+                    static WAIT_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if WAIT_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                        tracing::warn!(
+                            ?err,
+                            sub_id = slot.submission_id,
+                            "Vulkan wait_for_fences failed"
+                        );
+                    }
+                    return Err(err.into());
+                }
                 wait_one = false;
                 true
             } else {
                 // SAFETY: fence belongs to this device.
-                unsafe { dev.get_fence_status(slot.fence) }?
+                match unsafe { dev.get_fence_status(slot.fence) } {
+                    Ok(v) => v,
+                    Err(err) => {
+                        static STATUS_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if STATUS_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                            tracing::warn!(
+                                ?err,
+                                sub_id = slot.submission_id,
+                                "Vulkan get_fence_status failed"
+                            );
+                        }
+                        return Err(err.into());
+                    }
+                }
             };
             if !signaled {
                 break;
@@ -840,7 +865,13 @@ impl CommandRecorder {
         let cmds = [cmd];
         let submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
         // SAFETY: `cmd` is executable and `fence` is unsignaled.
-        unsafe { dev.queue_submit(device.queue(), &[submit_info], fence) }?;
+        if let Err(err) = unsafe { dev.queue_submit(device.queue(), &[submit_info], fence) } {
+            static LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                tracing::warn!(?err, sub_id, "Vulkan queue_submit failed");
+            }
+            return Err(err.into());
+        }
 
         self.slots[idx].in_use = false;
         self.slots[idx].in_flight = true;

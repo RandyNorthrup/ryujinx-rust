@@ -734,22 +734,31 @@ impl VulkanWindow {
             // requests by reading back the presented texture directly and
             // applying `ImageCrop` (matching `Window.cs:366-405`).
             if st.screenshot_requested {
-                if let Ok(pixels) = texture.download() {
-                    let is_bgra = matches!(
-                        texture.vk_format(),
-                        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-                    );
-                    let (cap_w, cap_h, cropped) =
-                        crop_rgba_pixels(pixels, texture.width(), texture.height(), crop);
-                    st.last_screenshot = Some(ScreenCaptureImageInfo {
-                        width: cap_w.try_into().unwrap_or(0),
-                        height: cap_h.try_into().unwrap_or(0),
-                        is_bgra,
-                        data: cropped,
-                        flip_x: crop.flip_x,
-                        flip_y: crop.flip_y,
-                    });
-                    st.screenshot_requested = false;
+                match texture.download() {
+                    Ok(pixels) => {
+                        let is_bgra = matches!(
+                            texture.vk_format(),
+                            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+                        );
+                        let (cap_w, cap_h, cropped) =
+                            crop_rgba_pixels(pixels, texture.width(), texture.height(), crop);
+                        st.last_screenshot = Some(ScreenCaptureImageInfo {
+                            width: cap_w.try_into().unwrap_or(0),
+                            height: cap_h.try_into().unwrap_or(0),
+                            is_bgra,
+                            data: cropped,
+                            flip_x: crop.flip_x,
+                            flip_y: crop.flip_y,
+                        });
+                        st.screenshot_requested = false;
+                    }
+                    Err(err) => {
+                        static DL_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if DL_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                            tracing::warn!(?err, "headless screenshot download failed");
+                        }
+                    }
                 }
             }
             return Ok(false);
@@ -995,7 +1004,13 @@ impl Window for VulkanWindow {
     ) {
         // Best-effort present (a failure must not break the frame loop); always
         // honor the buffer-swap callback contract afterwards.
-        let _ = self.present_texture_cropped(texture, crop);
+        if let Err(err) = self.present_texture_cropped(texture, crop) {
+            static PRESENT_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if PRESENT_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                tracing::warn!(?err, "VulkanWindow::present failed");
+            }
+        }
         swap_buffers();
     }
 

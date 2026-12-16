@@ -30,7 +30,7 @@
 #![allow(unsafe_code)] // JIT execution + the synchronous supervisor-call handler.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -1185,6 +1185,44 @@ const SCHED_FLAG_ACTIVITY_PAUSE: u8 = 1 << 1;
 /// `ThreadActivityState::sched_flags` bit 2: thread was migrated to a different
 /// virtual core and must release its old `CoreSlot` and acquire the new one.
 const SCHED_FLAG_MIGRATE: u8 = 1 << 2;
+/// Horizon OS TLS byte offset of `UserDisableCount` (`u16`, non-zero disables
+/// user-mode preemption on the thread's current core).
+const TLS_USER_DISABLE_COUNT_OFFSET: u64 = 0x100;
+/// Horizon OS TLS byte offset of `UserInterruptFlag` (`u16`, set to `1` when
+/// the kernel pins the thread on an interrupt/SVC while `UserDisableCount != 0`).
+const TLS_USER_INTERRUPT_FLAG_OFFSET: u64 = 0x102;
+
+/// Read the thread's Horizon TLS `UserDisableCount` (`[TPIDRRO_EL0 + 0x100]`).
+#[inline]
+fn read_user_disable_count(memory_base: u64, addr_space_size: u64, ipc_buffer: u64) -> u16 {
+    if ipc_buffer == 0
+        || (ipc_buffer & 1) != 0
+        || ipc_buffer.saturating_add(TLS_USER_DISABLE_COUNT_OFFSET + 2) > addr_space_size
+    {
+        return 0;
+    }
+    let ptr = memory_base
+        .wrapping_add(ipc_buffer)
+        .wrapping_add(TLS_USER_DISABLE_COUNT_OFFSET) as *const AtomicU16;
+    // SAFETY: `ipc_buffer` is a 2-byte-aligned mapped TLS slot within `[0, addr_space_size)`.
+    unsafe { (*ptr).load(Ordering::Acquire) }
+}
+
+/// Write the thread's Horizon TLS `UserInterruptFlag` (`[TPIDRRO_EL0 + 0x102]`).
+#[inline]
+fn write_user_interrupt_flag(memory_base: u64, addr_space_size: u64, ipc_buffer: u64, value: u16) {
+    if ipc_buffer == 0
+        || (ipc_buffer & 1) != 0
+        || ipc_buffer.saturating_add(TLS_USER_INTERRUPT_FLAG_OFFSET + 2) > addr_space_size
+    {
+        return;
+    }
+    let ptr = memory_base
+        .wrapping_add(ipc_buffer)
+        .wrapping_add(TLS_USER_INTERRUPT_FLAG_OFFSET) as *const AtomicU16;
+    // SAFETY: `ipc_buffer` is a 2-byte-aligned mapped TLS slot within `[0, addr_space_size)`.
+    unsafe { (*ptr).store(value, Ordering::Release) };
+}
 
 /// Per-virtual-core execution gate enforcing strict single-thread-per-core
 /// Horizon OS mutual exclusion: at most one host thread may execute guest JIT
@@ -1214,15 +1252,19 @@ struct ThreadActivityState {
     /// or [`NO_HELD_CORE`] when parked / in SVC / compiling.
     held_core: AtomicU8,
     is_paused: AtomicBool,
+    /// Guest TLS / IPC buffer address (`TPIDRRO_EL0`) for Horizon OS
+    /// `UserDisableCount` (`+0x100`) and `UserInterruptFlag` (`+0x102`).
+    ipc_buffer: u64,
     snapshot: Mutex<ThreadContextSnapshot>,
 }
 
 impl ThreadActivityState {
-    fn new() -> Self {
+    fn new(ipc_buffer: u64) -> Self {
         Self {
             sched_flags: AtomicU8::new(SCHED_FLAG_NOT_SELECTED),
             held_core: AtomicU8::new(NO_HELD_CORE),
             is_paused: AtomicBool::new(false),
+            ipc_buffer,
             snapshot: Mutex::new(ThreadContextSnapshot::default()),
         }
     }
@@ -2870,7 +2912,17 @@ fn lookup_l2_or_compile(
     // 2. Release our virtual core during cold Tier-0 Cranelift compilation so
     // another thread preempting this core is never blocked by compilation, and
     // we must re-acquire our virtual core before executing the compiled block.
-    release_held_core(&shared.sched_notify, tid, activity);
+    // Never release the core if Horizon user-mode preemption is disabled
+    // (`TLS[0x100] != 0`), so a higher-priority sibling cannot preempt a
+    // spinlock holder mid-compile.
+    if read_user_disable_count(
+        shared.memory_base,
+        shared.addr_space_size,
+        activity.ipc_buffer,
+    ) == 0
+    {
+        release_held_core(&shared.sched_notify, tid, activity);
+    }
     let compiled = {
         let _jit_guard =
             ryujinx_common::performance_counter::PerformanceCounter::enter_jit_compile();
@@ -3036,7 +3088,7 @@ fn run_guest_host_thread(
     init_thread_registers(&ctx, start, shared);
 
     let (tid, ipc_buffer, is_main) = (start.tid, start.ipc_buffer, start.is_main);
-    let activity = Arc::new(ThreadActivityState::new());
+    let activity = Arc::new(ThreadActivityState::new(ipc_buffer));
     // Register in `thread_activity` and `registry` under `kernel.lock()` while
     // reading `selected_cores`, so `reconcile_schedule_locked` can never race
     // this thread's initial selection state.
@@ -3538,15 +3590,17 @@ fn service_threaded_svc(
         .expect("thread_activity")
         .get(&tid)
         .cloned();
+    let held_core = my_activity
+        .as_ref()
+        .map_or(NO_HELD_CORE, |a| a.held_core.load(Ordering::Acquire));
+    let user_preemption_disabled = svc != ryujinx_kernel::kernel::svc::SYNCHRONIZE_PREEMPTION_STATE
+        && read_user_disable_count(shared.memory_base, shared.addr_space_size, ipc_buffer) != 0;
     if svc == ryujinx_kernel::kernel::svc::GET_CURRENT_PROCESSOR_NUMBER {
         // Mirror C# `Syscall.GetCurrentProcessorNumber` (`Horizon.CurrentThread.CurrentCore`):
         // report the virtual core this thread is *actually executing on* (`held_core`),
         // not `KThread.active_core` which may already reflect a pending migration.
-        let held = my_activity
-            .as_ref()
-            .map_or(NO_HELD_CORE, |a| a.held_core.load(Ordering::Acquire));
-        let core = if held < 4 {
-            u64::from(held)
+        let core = if held_core < 4 {
+            u64::from(held_core)
         } else {
             shared
                 .kernel
@@ -3554,6 +3608,26 @@ fn service_threaded_svc(
                 .thread(tid)
                 .map_or(0, |t| t.active_core as u64)
         };
+        if user_preemption_disabled {
+            let pinned = {
+                let mut kernel = shared.kernel.lock();
+                if kernel.try_pin_thread(shared.pid, usize::try_from(core).unwrap_or(0), tid) {
+                    write_user_interrupt_flag(
+                        shared.memory_base,
+                        shared.addr_space_size,
+                        ipc_buffer,
+                        1,
+                    );
+                    reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+                    true
+                } else {
+                    false
+                }
+            };
+            if pinned {
+                shared.sched_notify.notify_all_core_slots();
+            }
+        }
         ctx.set_x(0, core);
         zero_a32_tail_regs(ctx, shared.is_64bit, 1);
         return;
@@ -3563,11 +3637,13 @@ fn service_threaded_svc(
     if let Some(ref act) = my_activity {
         *act.snapshot.lock().expect("activity snapshot") =
             ThreadContextSnapshot::capture(ctx, ctx.get_x(30));
-        if !is_readonly_nonblocking_svc {
+        if !is_readonly_nonblocking_svc && !user_preemption_disabled {
             // Release exclusive virtual-core ownership before acquiring `kernel`
             // / blocking IPC or rescheduling, so lock ordering stays acyclic and
             // an incoming thread on this core can enter immediately if we block
-            // or get preempted.
+            // or get preempted. When `TLS[0x100] UserDisableCount != 0`, keep
+            // `held_core` until `kernel.try_pin_thread` completes so a sibling
+            // cannot race onto this core before pinning takes effect.
             release_held_core(&shared.sched_notify, tid, act);
         }
     }
@@ -3578,9 +3654,37 @@ fn service_threaded_svc(
     let terminated_after_svc;
     let schedule_timeout;
     let is_terminal;
+    let mut newly_pinned_in_svc = false;
     let new_threads: Vec<ThreadId>;
     {
         let mut kernel = shared.kernel.lock();
+        // Mirror Horizon OS `SyscallHandler.SvcCall` (`SyscallHandler.cs:12-23`)
+        // and `KThread.SynchronizePreemptionState` (`KThread.cs:1440-1452`).
+        if svc == ryujinx_kernel::kernel::svc::SYNCHRONIZE_PREEMPTION_STATE {
+            if kernel.is_thread_pinned(shared.pid, tid) {
+                write_user_interrupt_flag(
+                    shared.memory_base,
+                    shared.addr_space_size,
+                    ipc_buffer,
+                    0,
+                );
+            }
+        } else if user_preemption_disabled {
+            let pin_core = if held_core < 4 {
+                usize::from(held_core)
+            } else {
+                kernel.thread(tid).map_or(0, |t| t.active_core)
+            };
+            if kernel.try_pin_thread(shared.pid, pin_core, tid) {
+                write_user_interrupt_flag(
+                    shared.memory_base,
+                    shared.addr_space_size,
+                    ipc_buffer,
+                    1,
+                );
+                newly_pinned_in_svc = true;
+            }
+        }
         let mut server = shared.server.lock().expect("server");
         let mut space = shared.space.lock().expect("space");
         let mut exit = shared.exit.lock().expect("exit");
@@ -3641,13 +3745,15 @@ fn service_threaded_svc(
             // coordinator tick.
             let _ = kernel.reconcile_sync_waits();
         }
-        if !is_readonly_nonblocking_svc {
+        if !is_readonly_nonblocking_svc || newly_pinned_in_svc {
             reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
         }
         drop(kernel);
     }
     if is_terminal {
         shared.stop.store(true, Ordering::Release);
+        shared.sched_notify.notify_all_core_slots();
+    } else if newly_pinned_in_svc {
         shared.sched_notify.notify_all_core_slots();
     }
     for new_tid in new_threads {
@@ -4499,6 +4605,48 @@ fn tick_services(shared: &ThreadedShared, run_service_hooks: bool, rotate_preemp
     }
 }
 
+/// If `tid` currently holds a virtual core (`held_core < 4`) and has Horizon
+/// user-mode preemption disabled (`TLS[0x100] UserDisableCount != 0`), pin it
+/// to `held_core`, set `TLS[0x102] UserInterruptFlag = 1`, and reconcile the
+/// scheduler so it retains its core until `svcSynchronizePreemptionState`
+/// (`SVC 0x36`). Mirrors C# `KProcess.InterruptHandler` (`KProcess.cs:803-827`).
+#[cold]
+fn try_pin_held_core_if_preemption_disabled(
+    shared: &ThreadedShared,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+    held_core: u8,
+) -> bool {
+    if held_core >= 4
+        || read_user_disable_count(
+            shared.memory_base,
+            shared.addr_space_size,
+            activity.ipc_buffer,
+        ) == 0
+    {
+        return false;
+    }
+    let pinned = {
+        let mut kernel = shared.kernel.lock();
+        if kernel.try_pin_thread(shared.pid, usize::from(held_core), tid) {
+            write_user_interrupt_flag(
+                shared.memory_base,
+                shared.addr_space_size,
+                activity.ipc_buffer,
+                1,
+            );
+            reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+            true
+        } else {
+            false
+        }
+    };
+    if pinned {
+        shared.sched_notify.notify_all_core_slots();
+    }
+    pinned
+}
+
 /// Park this host thread until the 4-core Horizon scheduler selects `tid` (and
 /// it is not activity-paused), and claim exclusive execution ownership of its
 /// assigned virtual core via [`CoreSlot`]. Returns `false` if the run stopped
@@ -4524,7 +4672,13 @@ fn acquire_selected_core_or_park(
         } else {
             None
         };
+        let cur_held = activity.held_core.load(Ordering::Relaxed);
         let Some(core) = selected_core else {
+            if (flags & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+                && try_pin_held_core_if_preemption_disabled(shared, tid, activity, cur_held)
+            {
+                continue;
+            }
             release_held_core(&shared.sched_notify, tid, activity);
             if (flags & SCHED_FLAG_ACTIVITY_PAUSE) == 0
                 && shared
@@ -4538,7 +4692,6 @@ fn acquire_selected_core_or_park(
             thread::park();
             continue;
         };
-        let cur_held = activity.held_core.load(Ordering::Relaxed);
         if usize::from(cur_held) == core {
             if shared.sched_notify.selected_cores[core].load(Ordering::Acquire) == tid {
                 return true;
@@ -4546,6 +4699,11 @@ fn acquire_selected_core_or_park(
             continue;
         }
         if usize::from(cur_held) < 4 {
+            if (flags & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+                && try_pin_held_core_if_preemption_disabled(shared, tid, activity, cur_held)
+            {
+                continue;
+            }
             release_held_core(&shared.sched_notify, tid, activity);
         }
         let slot = &shared.sched_notify.core_slots[core];

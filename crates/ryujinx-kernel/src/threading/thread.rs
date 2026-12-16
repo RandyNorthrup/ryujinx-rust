@@ -59,6 +59,17 @@ pub struct KThread {
     /// `true` only when the thread's current blocked wait has a finite positive
     /// timeout (`timeout > 0`). Infinite waits (`timeout < 0`) keep this `false`.
     pub wait_has_timeout: bool,
+    /// `true` while the thread is preemption-pinned to `pinned_core` (Horizon
+    /// TLS `UserDisableCount != 0` interrupt/syscall pin until `SVC 0x36`).
+    pub is_pinned: bool,
+    /// Virtual core index (`0..4`) on which this thread is currently pinned.
+    pub pinned_core: Option<usize>,
+    /// Original `base_priority` saved before pinning (restored on unpin).
+    pub pinned_saved_base_priority: usize,
+    /// Original `preferred_core` saved before pinning (restored on unpin).
+    pub pinned_saved_preferred_core: usize,
+    /// Original `affinity_mask` saved before pinning (restored on unpin).
+    pub pinned_saved_affinity_mask: u64,
 }
 
 impl KThread {
@@ -97,6 +108,11 @@ impl KThread {
             activity_paused: false,
             wait_generation: 0,
             wait_has_timeout: false,
+            is_pinned: false,
+            pinned_core: None,
+            pinned_saved_base_priority: priority,
+            pinned_saved_preferred_core: preferred_core,
+            pinned_saved_affinity_mask: 1u64 << preferred_core,
         }
     }
 
