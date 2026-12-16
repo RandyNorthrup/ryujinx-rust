@@ -67,6 +67,103 @@ pub trait DebugTarget: Send + Sync {
     fn write_memory(&self, address: u64, data: &[u8]) -> bool;
 }
 
+/// Live [`DebugTarget`] adapter exposing a running Switch process's guest
+/// memory and cooperative pause flag over the GDB Remote Serial Protocol
+/// (`--gdb-port <PORT>` / Settings -> System -> GDB Stub).
+pub struct LiveProcessDebugTarget {
+    is_32bit: bool,
+    thread_id: u64,
+    memory: ryujinx_cpu::GuestMemoryView,
+    pause: Arc<AtomicBool>,
+}
+
+impl LiveProcessDebugTarget {
+    /// Creates a GDB debug target bound to the running guest process.
+    #[must_use]
+    pub const fn new(
+        is_32bit: bool,
+        thread_id: u64,
+        memory: ryujinx_cpu::GuestMemoryView,
+        pause: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            is_32bit,
+            thread_id,
+            memory,
+            pause,
+        }
+    }
+}
+
+impl DebugTarget for LiveProcessDebugTarget {
+    fn is_32bit(&self) -> bool {
+        self.is_32bit
+    }
+
+    fn thread_ids(&self) -> Vec<u64> {
+        vec![self.thread_id.max(1)]
+    }
+
+    fn debug_stop(&self) {
+        self.pause.store(true, Ordering::Release);
+    }
+
+    fn debug_continue(&self) {
+        self.pause.store(false, Ordering::Release);
+    }
+
+    fn debug_step(&self, _thread_id: u64) {
+        // Briefly release pause so the guest executes one slice then re-pauses.
+        self.pause.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(1));
+        self.pause.store(true, Ordering::Release);
+    }
+
+    fn read_register(&self, _thread_id: u64, reg_id: usize) -> Option<Vec<u8>> {
+        if self.is_32bit {
+            match reg_id {
+                0..=15 | 25 => Some(vec![0u8; 4]),
+                16..=23 => Some(vec![0u8; 12]),
+                _ if reg_id < GDB_REG_COUNT_32 => Some(vec![0u8; 8]),
+                _ => None,
+            }
+        } else {
+            match reg_id {
+                0..=32 => Some(vec![0u8; 8]),
+                33 | 66 | 67 => Some(vec![0u8; 4]),
+                34..=65 => Some(vec![0u8; 16]),
+                _ => None,
+            }
+        }
+    }
+
+    fn write_register(&self, _thread_id: u64, _reg_id: usize, _value: &[u8]) -> bool {
+        false
+    }
+
+    fn read_memory(&self, address: u64, out: &mut [u8]) -> bool {
+        if out.is_empty() {
+            return true;
+        }
+        if !self.memory.is_mapped(address) {
+            return false;
+        }
+        self.memory.read(address, out);
+        true
+    }
+
+    fn write_memory(&self, address: u64, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        if !self.memory.is_mapped(address) {
+            return false;
+        }
+        self.memory.write(address, data);
+        true
+    }
+}
+
 /// Manages software breakpoints patched into guest code memory (port of C#
 /// `BreakpointManager`).
 #[derive(Default)]

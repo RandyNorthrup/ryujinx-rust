@@ -22,8 +22,11 @@ use ryujinx_hle::application::{
     load_application_from_xci_at_index, load_application_with_update_at_index, load_dlc_from_nsp,
     scan_package_metadata,
 };
-use ryujinx_hle::audio::{GuestAudioMemory, default_audio_driver};
-use ryujinx_hle::cheats::{CheatEngineHandle, CheatMemoryRegions, discover_title_cheats};
+use ryujinx_hle::audio::{GuestAudioMemory, audio_driver_with_options};
+use ryujinx_hle::cheats::{
+    CheatEngineHandle, CheatMemoryRegions, CheatReloadSource, discover_title_cheats,
+};
+use ryujinx_hle::debugger::{DebugTarget, GdbServer, LiveProcessDebugTarget};
 use ryujinx_hle::exec::{ExitReason, SysmoduleExecutor};
 use ryujinx_hle::firmware::{
     Firmware, build_system_data_loader, load_key_set, load_shared_font, load_time_zone_database,
@@ -43,7 +46,9 @@ use ryujinx_horizon::services::hid::service::HidState;
 use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 use ryujinx_libhac::keys::KeySet;
 
-use crate::config::{EmulatorConfig, sanitize_res_scale};
+use crate::config::{
+    EmulatorConfig, VramUsageModeConfig, sanitize_dram_size_gib, sanitize_res_scale,
+};
 use crate::discord::DiscordRpcGuard;
 use crate::test_harness::{
     AudioMetrics, AudioMetricsSnapshot, HarnessOutcome, MetricsAudioDriver, TestHarnessConfig,
@@ -103,12 +108,26 @@ pub fn scan_game_library(dirs: &[PathBuf], keys_dir: Option<&Path>) -> Vec<Libra
             continue;
         };
         let bytes: &[u8] = (*mapped).as_ref();
-        if let Some(meta) = scan_package_metadata(&path, bytes, &mut keys) {
-            entries.push(LibraryEntry {
-                path,
-                file_size: file_meta.len(),
-                meta,
-            });
+        // Isolate malformed/corrupted ROMs and Super-XCIs so a single bad dump
+        // can never crash library scanning or the desktop GUI.
+        let scan_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_package_metadata(&path, bytes, &mut keys)
+        }));
+        match scan_res {
+            Ok(Some(meta)) => {
+                entries.push(LibraryEntry {
+                    path,
+                    file_size: file_meta.len(),
+                    meta,
+                });
+            }
+            Ok(None) => {}
+            Err(_) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "skipping corrupted or malformed ROM that panicked during metadata scan"
+                );
+            }
         }
     }
     entries.sort_by(|a, b| a.meta.name.to_lowercase().cmp(&b.meta.name.to_lowercase()));
@@ -157,6 +176,24 @@ pub struct CliOverrides {
     pub show_hud: Option<bool>,
     /// Explicit `--no-async-shaders` override (`Some(false)`).
     pub async_shaders: Option<bool>,
+    /// Explicit `--async-skip-draw` override.
+    pub skip_draw_while_compiling: Option<bool>,
+    /// Explicit `--texture-recompression` override.
+    pub texture_recompression: Option<bool>,
+    /// Explicit `--vram-mode` override.
+    pub vram_usage_mode: Option<VramUsageModeConfig>,
+    /// Explicit `--aspect-ratio` override.
+    pub aspect_ratio: Option<ryujinx_common::configuration::AspectRatio>,
+    /// Explicit `--dram-size` override (`4`, `6`, `8`, `12` GiB).
+    pub dram_size_gib: Option<u32>,
+    /// Explicit `--rtc-offset` override in signed seconds.
+    pub rtc_offset_secs: Option<i64>,
+    /// Explicit `--no-audio-stretch` override (`Some(false)`).
+    pub audio_time_stretching: Option<bool>,
+    /// Explicit `--audio-device` override.
+    pub audio_output_device: Option<String>,
+    /// Explicit `--gdb-port` override (enables GDB stub on the specified port).
+    pub gdb_port: Option<u16>,
     /// Explicit `--amiibo` path override.
     pub amiibo_path: Option<PathBuf>,
     /// Explicit `--enable-cheats` flag enabling all discovered cheats for the title.
@@ -215,6 +252,35 @@ impl LaunchOptions {
         }
         if let Some(async_sh) = self.cli_overrides.async_shaders {
             effective.enable_async_shader_compile = async_sh;
+        }
+        if let Some(skip) = self.cli_overrides.skip_draw_while_compiling {
+            effective.skip_draw_while_compiling = skip;
+        }
+        if let Some(recomp) = self.cli_overrides.texture_recompression {
+            effective.enable_texture_recompression = recomp;
+        }
+        if let Some(vram) = self.cli_overrides.vram_usage_mode {
+            effective.vram_usage_mode = vram;
+        }
+        if let Some(aspect) = self.cli_overrides.aspect_ratio {
+            effective.aspect_ratio = aspect;
+        }
+        if let Some(dram) = self.cli_overrides.dram_size_gib {
+            effective.dram_size_gib = sanitize_dram_size_gib(dram);
+        }
+        if let Some(rtc) = self.cli_overrides.rtc_offset_secs {
+            effective.match_system_time = false;
+            effective.custom_rtc_offset_secs = rtc;
+        }
+        if let Some(stretch) = self.cli_overrides.audio_time_stretching {
+            effective.audio_time_stretching = stretch;
+        }
+        if let Some(ref dev) = self.cli_overrides.audio_output_device {
+            effective.audio_output_device = dev.clone();
+        }
+        if let Some(port) = self.cli_overrides.gdb_port {
+            effective.enable_gdb_stub = true;
+            effective.gdb_port = port;
         }
         if let Some(ref amiibo) = self.cli_overrides.amiibo_path {
             effective.selected_amiibo = Some(amiibo.clone());
@@ -296,11 +362,13 @@ pub struct PreparedSession {
     pub user_channel: SharedUserChannelPersistence,
     /// Signal asking the test harness monitor to capture a final screenshot before shutdown.
     pub final_shot_req: Arc<std::sync::atomic::AtomicBool>,
+    /// Live Atmosphère cheat engine handle (supports mid-game `F2` hot-reload).
+    pub cheats: Option<Arc<CheatEngineHandle>>,
     harness: TestHarnessConfig,
     exec: SysmoduleExecutor,
     host: ServiceHost,
     _vsync: VsyncCompositor,
-    _cheats: Option<CheatEngineHandle>,
+    _gdb: Option<GdbServer>,
     _discord: DiscordRpcGuard,
     _rom_backing: Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>,
 }
@@ -410,20 +478,30 @@ impl PreparedSession {
                 |t| t.name.clone(),
             );
 
+        let dram_gib = sanitize_dram_size_gib(config.dram_size_gib);
+        let rtc_offset_secs = if config.match_system_time {
+            0
+        } else {
+            config.custom_rtc_offset_secs
+        };
         tracing::info!(
             title_id = format_args!("{title_id:016x}"),
             program_index,
             title = %title_name,
             docked = config.docked_mode,
             res_scale = config.res_scale,
+            aspect_ratio = ?config.aspect_ratio,
             vsync = ?config.vsync_mode,
+            vram_mode = ?config.vram_usage_mode,
+            dram_gib,
+            rtc_offset_secs,
             per_game_profile = EmulatorConfig::has_game_override(data_dir, title_id),
             enable_all_cheats = opts.cli_overrides.enable_all_cheats,
             exec_cap_ms = ?opts.exec_cap_ms,
             "preparing emulation session"
         );
 
-        let mut exec = SysmoduleExecutor::load(&app.program);
+        let mut exec = SysmoduleExecutor::load_with_dram_gib(&app.program, dram_gib);
         let stop = exec.stop_handle();
         let pause = exec.pause_handle();
         if let Ok(mut uc) = user_channel.lock() {
@@ -443,11 +521,15 @@ impl PreparedSession {
         let gfx_config = GraphicsConfig {
             res_scale,
             max_anisotropy: config.max_anisotropy,
+            enable_texture_recompression: config.enable_texture_recompression,
             enable_macro_hle: config.enable_macro_hle,
             title_id: (title_id != 0).then(|| format!("{title_id:016x}")),
             cache_dir: Some(data_dir.to_path_buf()),
             enable_shader_cache: config.enable_shader_cache,
             enable_async_shader_compile: config.enable_async_shader_compile,
+            skip_draw_while_compiling: config.skip_draw_while_compiling,
+            vram_usage_mode: config.vram_usage_mode.to_gpu(),
+            aspect_ratio: config.aspect_ratio,
             enable_spirv_compilation_on_vulkan: !effective_backend.eq_ignore_ascii_case("opengl"),
             ..GraphicsConfig::default()
         };
@@ -479,7 +561,11 @@ impl PreparedSession {
             if effective_audio_backend.eq_ignore_ascii_case("dummy") {
                 Arc::new(ryujinx_audio::backends::DummyHardwareDeviceDriver::new_paced())
             } else {
-                default_audio_driver()
+                audio_driver_with_options(
+                    (!config.audio_output_device.trim().is_empty())
+                        .then_some(config.audio_output_device.as_str()),
+                    config.audio_time_stretching,
+                )
             };
         let (audio_driver, audio_metrics) = MetricsAudioDriver::wrap(raw_audio_driver);
         let audio_volume = config.audio_volume.clamp(0.0, 1.0);
@@ -489,10 +575,14 @@ impl PreparedSession {
             .as_ref()
             .map_or_else(BootConfig::default, Firmware::boot_config);
         boot_config.use_host_clock = true;
+        boot_config.clock_offset_secs = rtc_offset_secs;
         boot_config.data_root = data_dir.to_path_buf();
         boot_config.app_control = app.application_control();
         boot_config.audio_driver = Arc::clone(&audio_driver);
-        boot_config.audio_memory = Arc::new(GuestAudioMemory::new(view));
+        boot_config.audio_memory = Arc::new(GuestAudioMemory::new(view.clone()));
+        if !config.active_profile.trim().is_empty() {
+            boot_config.keyboard_default_text = Some(config.active_profile.trim().to_owned());
+        }
         if let Ok(driver) = GilrsGamepadDriver::new() {
             boot_config.gamepad_driver = Some(Arc::new(driver));
         }
@@ -509,6 +599,8 @@ impl PreparedSession {
             hid.keyboard_as_player1 = config.keyboard_as_player1;
             hid.stick_deadzone = config.stick_deadzone.clamp(0.0, 0.5);
             hid.gyro_sensitivity = config.gyro_sensitivity.clamp(0.1, 4.0);
+            hid.rumble_strength = config.rumble_strength.clamp(0.0, 1.0);
+            hid.mouse_panning_sensitivity = config.mouse_panning_sensitivity.clamp(0.1, 4.0);
             hid.dsu_slot = config.dsu_slot & 0x3;
             for (btn, key_name) in &config.keyboard_bindings {
                 let _ = hid.keymap.apply_binding(btn, key_name);
@@ -686,13 +778,41 @@ impl PreparedSession {
                 alias_base: layout.alias_region_start,
                 aslr_base: layout.aslr_region_start,
             };
-            Some(CheatEngineHandle::start(
+            Some(Arc::new(CheatEngineHandle::start_with_reload(
                 discovered_cheats,
                 regions,
                 exec.space().memory_view(),
                 cheat_mgr,
                 Arc::clone(&hid_state),
-            ))
+                Some(CheatReloadSource {
+                    data_dir: data_dir.to_path_buf(),
+                    title_id,
+                    build_id_hex: main_bid_hex,
+                    enable_all: opts.cli_overrides.enable_all_cheats,
+                }),
+            )))
+        };
+
+        let gdb_server = if config.enable_gdb_stub {
+            let target: Arc<dyn DebugTarget> = Arc::new(LiveProcessDebugTarget::new(
+                !app.program.is_64bit,
+                exec.pid(),
+                view,
+                Arc::clone(&pause),
+            ));
+            match GdbServer::start(config.gdb_port, target) {
+                Ok(srv) => {
+                    eprintln!("[gdb] listening on {}", srv.local_addr());
+                    tracing::info!(addr = %srv.local_addr(), "started GDB Remote Serial Protocol debugger stub");
+                    Some(srv)
+                }
+                Err(err) => {
+                    tracing::warn!(port = config.gdb_port, error = %err, "failed to start GDB stub");
+                    None
+                }
+            }
+        } else {
+            None
         };
 
         let amiibo = host.amiibo();
@@ -775,11 +895,12 @@ impl PreparedSession {
             stop,
             user_channel,
             final_shot_req: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cheats: cheat_engine,
             harness,
             exec,
             host,
             _vsync: vsync,
-            _cheats: cheat_engine,
+            _gdb: gdb_server,
             _discord: discord,
             _rom_backing: rom_backing,
         })

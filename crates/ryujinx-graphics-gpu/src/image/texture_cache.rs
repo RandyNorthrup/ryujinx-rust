@@ -156,7 +156,9 @@ impl<R: Renderer> TextureCache<R> {
     /// Panics if GPU capabilities are unavailable (call after `set_gpu_thread`).
     pub fn initialize(&mut self, cpu_memory_size: u64) {
         let maximum_gpu_memory = self.context.capabilities().maximum_gpu_memory;
-        self.cache.initialize(maximum_gpu_memory, cpu_memory_size);
+        let mode = self.context.config().vram_usage_mode;
+        self.cache
+            .initialize_with_mode(maximum_gpu_memory, cpu_memory_size, mode);
     }
 
     /// The GPU context this cache belongs to.

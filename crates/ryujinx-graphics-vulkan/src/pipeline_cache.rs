@@ -461,6 +461,61 @@ pub struct GraphicsPipelineKey {
     pub viewport_count: u32,
 }
 
+/// Collapses a Vulkan topology to its canonical topology class for
+/// `VK_EXT_extended_dynamic_state` (`VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY`).
+/// Adjacency topologies stay in their own class so geometry shaders stay VUID-clean.
+#[must_use]
+const fn canonical_topology_class_raw(topology_raw: i32) -> i32 {
+    match vk::PrimitiveTopology::from_raw(topology_raw) {
+        vk::PrimitiveTopology::POINT_LIST => vk::PrimitiveTopology::POINT_LIST.as_raw(),
+        vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP => {
+            vk::PrimitiveTopology::LINE_LIST.as_raw()
+        }
+        vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY
+        | vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY => {
+            vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY.as_raw()
+        }
+        vk::PrimitiveTopology::TRIANGLE_LIST
+        | vk::PrimitiveTopology::TRIANGLE_STRIP
+        | vk::PrimitiveTopology::TRIANGLE_FAN => vk::PrimitiveTopology::TRIANGLE_LIST.as_raw(),
+        vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY
+        | vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY => {
+            vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY.as_raw()
+        }
+        vk::PrimitiveTopology::PATCH_LIST => vk::PrimitiveTopology::PATCH_LIST.as_raw(),
+        other => other.as_raw(),
+    }
+}
+
+impl GraphicsPipelineKey {
+    /// Normalizes pipeline key fields that are supplied dynamically via
+    /// `VK_EXT_extended_dynamic_state` (EDS1) and `VK_EXT_extended_dynamic_state2`
+    /// (EDS2), eliminating 5x-10x redundant PSO & GPL shader library compilations.
+    pub fn canonicalize_for_eds(&mut self, eds1: bool, eds2: bool) {
+        if eds1 {
+            self.topology_raw = canonical_topology_class_raw(self.topology_raw);
+            self.cull_mode_raw = vk::CullModeFlags::NONE.as_raw();
+            self.front_face_raw = vk::FrontFace::COUNTER_CLOCKWISE.as_raw();
+            self.depth_test = false;
+            self.depth_write = false;
+            self.depth_compare_raw = vk::CompareOp::ALWAYS.as_raw();
+            self.stencil_test = false;
+            let zero_stencil = StencilOpKey {
+                fail_op: vk::StencilOp::KEEP.as_raw(),
+                pass_op: vk::StencilOp::KEEP.as_raw(),
+                depth_fail_op: vk::StencilOp::KEEP.as_raw(),
+                compare_op: vk::CompareOp::ALWAYS.as_raw(),
+            };
+            self.stencil_front = zero_stencil;
+            self.stencil_back = zero_stencil;
+        }
+        if eds2 {
+            self.primitive_restart = false;
+            self.depth_bias_enable = false;
+        }
+    }
+}
+
 /// Static inputs needed on a graphics pipeline cache miss (not part of hash
 /// beyond `program_id` + `render_pass_key`).
 pub struct GraphicsPipelineCreateInputs<'a> {
@@ -547,6 +602,14 @@ pub struct PipelineCacheStore {
     ready_lto: Arc<Mutex<Vec<(GraphicsPipelineKey, vk::Pipeline)>>>,
     /// Keys that already have an async background LTO job submitted.
     lto_submitted: HashSet<GraphicsPipelineKey>,
+    /// Background-compiled GPL pre-rasterization shader libraries (used when
+    /// `skip_draw_while_compiling` is enabled).
+    ready_pre_rast: Arc<Mutex<Vec<(GplPreRastKey, vk::Pipeline)>>>,
+    pre_rast_submitted: HashSet<GplPreRastKey>,
+    /// Background-compiled GPL fragment shader libraries (used when
+    /// `skip_draw_while_compiling` is enabled).
+    ready_frag_shader: Arc<Mutex<Vec<(GplFragShaderKey, vk::Pipeline)>>>,
+    frag_shader_submitted: HashSet<GplFragShaderKey>,
     /// Fast-link pipelines superseded by background LTO pipelines, queued for
     /// deferred destruction once the GPU command buffer finishes.
     retired_replaced: Vec<DeferredResource>,
@@ -570,6 +633,10 @@ impl Default for PipelineCacheStore {
             gpl_frag_output: HashMap::new(),
             ready_lto: Arc::new(Mutex::new(Vec::new())),
             lto_submitted: HashSet::new(),
+            ready_pre_rast: Arc::new(Mutex::new(Vec::new())),
+            pre_rast_submitted: HashSet::new(),
+            ready_frag_shader: Arc::new(Mutex::new(Vec::new())),
+            frag_shader_submitted: HashSet::new(),
             retired_replaced: Vec::new(),
             lto_guard: Arc::new(RwLock::new(())),
             evicted_programs: Arc::new(Mutex::new(HashSet::new())),
@@ -579,9 +646,27 @@ impl Default for PipelineCacheStore {
 }
 
 impl PipelineCacheStore {
-    /// Swaps any background-completed LTO pipelines into the live graphics cache,
-    /// queuing superseded fast-link pipelines into `retired_replaced`.
+    /// Swaps any background-completed LTO pipelines and async GPL shader
+    /// libraries into the live caches, queuing superseded pipelines for drop.
     fn absorb_ready_lto(&mut self) {
+        {
+            let mut ready_pre = self.ready_pre_rast.lock();
+            for (key, lib) in ready_pre.drain(..) {
+                self.pre_rast_submitted.remove(&key);
+                if let Some(old) = self.gpl_pre_rast.insert(key, lib) {
+                    self.retired_replaced.push(DeferredResource::Pipeline(old));
+                }
+            }
+        }
+        {
+            let mut ready_fs = self.ready_frag_shader.lock();
+            for (key, lib) in ready_fs.drain(..) {
+                self.frag_shader_submitted.remove(&key);
+                if let Some(old) = self.gpl_frag_shader.insert(key, lib) {
+                    self.retired_replaced.push(DeferredResource::Pipeline(old));
+                }
+            }
+        }
         let mut ready = self.ready_lto.lock();
         if ready.is_empty() {
             return;
@@ -610,30 +695,27 @@ impl PipelineCacheStore {
         )
     }
 
-    /// Get or compile a graphics `VkPipeline` matching `key`.
-    ///
-    /// When `VK_EXT_graphics_pipeline_library` and async pipeline compilation are
-    /// enabled, compiles/reuses the 4 independent GPL sub-libraries, fast-links
-    /// an executable pipeline immediately with zero shader stutter, and queues a
-    /// background `LINK_TIME_OPTIMIZATION` pipeline swap off the GPU thread.
+    /// Get or compile a graphics `VkPipeline` matching `key`, returning
+    /// `Ok(None)` when `device.skip_draw_while_compiling()` is enabled and a
+    /// brand-new GPL shader library was queued onto the background worker pool.
     ///
     /// # Errors
     ///
     /// Returns [`VulkanError`] if `vkCreateGraphicsPipelines` fails.
-    #[allow(clippy::too_many_lines)]
-    pub fn get_or_create_graphics(
+    pub fn get_or_create_graphics_optional(
         &mut self,
         device: &VulkanDevice,
-        key: GraphicsPipelineKey,
+        mut key: GraphicsPipelineKey,
         inputs: &GraphicsPipelineCreateInputs<'_>,
-    ) -> Result<vk::Pipeline, VulkanError> {
+    ) -> Result<Option<vk::Pipeline>, VulkanError> {
+        let eds1 = device.extended_dynamic_state_supported();
+        let eds2 = device.extended_dynamic_state2_supported();
+        key.canonicalize_for_eds(eds1, eds2);
         self.absorb_ready_lto();
         if let Some(&pipe) = self.graphics.get(&key) {
-            return Ok(pipe);
+            return Ok(Some(pipe));
         }
 
-        // Try the zero-stutter `VK_EXT_graphics_pipeline_library` fast-link path
-        // for standard rasterizing pipelines (VS + FS, no rasterizer_discard).
         let has_vertex = inputs.stages.iter().any(|&(s, _)| s == ShaderStage::Vertex);
         let has_fragment = inputs
             .stages
@@ -645,12 +727,71 @@ impl PipelineCacheStore {
             && has_vertex
             && has_fragment
         {
-            if let Ok(pipe) = self.try_create_graphics_gpl(device, &key, inputs) {
+            match self.try_create_graphics_gpl(device, &key, inputs, eds1, eds2) {
+                Ok(Some(pipe)) => {
+                    self.graphics.insert(key, pipe);
+                    return Ok(Some(pipe));
+                }
+                Ok(None) => return Ok(None),
+                Err(_) => {}
+            }
+        }
+
+        self.create_graphics_monolithic(device, key, inputs, eds1, eds2)
+            .map(Some)
+    }
+
+    /// Get or compile a graphics `VkPipeline` matching `key` synchronously
+    /// (ignoring `skip_draw_while_compiling`; used by tests and fallback paths).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if `vkCreateGraphicsPipelines` fails.
+    pub fn get_or_create_graphics(
+        &mut self,
+        device: &VulkanDevice,
+        mut key: GraphicsPipelineKey,
+        inputs: &GraphicsPipelineCreateInputs<'_>,
+    ) -> Result<vk::Pipeline, VulkanError> {
+        let eds1 = device.extended_dynamic_state_supported();
+        let eds2 = device.extended_dynamic_state2_supported();
+        key.canonicalize_for_eds(eds1, eds2);
+        self.absorb_ready_lto();
+        if let Some(&pipe) = self.graphics.get(&key) {
+            return Ok(pipe);
+        }
+
+        let has_vertex = inputs.stages.iter().any(|&(s, _)| s == ShaderStage::Vertex);
+        let has_fragment = inputs
+            .stages
+            .iter()
+            .any(|&(s, _)| s == ShaderStage::Fragment);
+        if device.graphics_pipeline_library_supported()
+            && device.async_pipeline_compile()
+            && !key.rasterizer_discard
+            && has_vertex
+            && has_fragment
+        {
+            if let Ok(Some(pipe)) =
+                self.try_create_graphics_gpl_sync(device, &key, inputs, eds1, eds2)
+            {
                 self.graphics.insert(key, pipe);
                 return Ok(pipe);
             }
         }
 
+        self.create_graphics_monolithic(device, key, inputs, eds1, eds2)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn create_graphics_monolithic(
+        &mut self,
+        device: &VulkanDevice,
+        key: GraphicsPipelineKey,
+        inputs: &GraphicsPipelineCreateInputs<'_>,
+        eds1: bool,
+        eds2: bool,
+    ) -> Result<vk::Pipeline, VulkanError> {
         let stages: Vec<vk::PipelineShaderStageCreateInfo> = inputs
             .stages
             .iter()
@@ -777,27 +918,45 @@ impl PipelineCacheStore {
             .logic_op(vk::LogicOp::from_raw(key.logic_op_raw))
             .attachments(&blend_attachments);
 
-        let full_dynamic_states = [
+        let mut dynamic_states = Vec::with_capacity(20);
+        dynamic_states.extend_from_slice(&[
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::DEPTH_BIAS,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-            vk::DynamicState::STENCIL_REFERENCE,
-        ];
-        let discard_dynamic_states = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::DEPTH_BIAS,
-        ];
-        let dynamic_states: &[vk::DynamicState] = if key.rasterizer_discard {
-            &discard_dynamic_states
-        } else {
-            &full_dynamic_states
-        };
+        ]);
+        if eds1 {
+            dynamic_states.extend_from_slice(&[
+                vk::DynamicState::CULL_MODE,
+                vk::DynamicState::FRONT_FACE,
+                vk::DynamicState::PRIMITIVE_TOPOLOGY,
+            ]);
+        }
+        if eds2 {
+            dynamic_states.extend_from_slice(&[
+                vk::DynamicState::DEPTH_BIAS_ENABLE,
+                vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+            ]);
+        }
+        if !key.rasterizer_discard {
+            dynamic_states.extend_from_slice(&[
+                vk::DynamicState::BLEND_CONSTANTS,
+                vk::DynamicState::STENCIL_COMPARE_MASK,
+                vk::DynamicState::STENCIL_WRITE_MASK,
+                vk::DynamicState::STENCIL_REFERENCE,
+            ]);
+            if eds1 {
+                dynamic_states.extend_from_slice(&[
+                    vk::DynamicState::DEPTH_TEST_ENABLE,
+                    vk::DynamicState::DEPTH_WRITE_ENABLE,
+                    vk::DynamicState::DEPTH_COMPARE_OP,
+                    vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+                    vk::DynamicState::STENCIL_TEST_ENABLE,
+                    vk::DynamicState::STENCIL_OP,
+                ]);
+            }
+        }
         let dynamic_state =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic_states);
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
         let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -843,16 +1002,52 @@ impl PipelineCacheStore {
     }
 
     /// Builds or reuses the 4 `VK_EXT_graphics_pipeline_library` parts, fast-links
-    /// an executable pipeline immediately, and dispatches a background LTO link job.
-    #[allow(clippy::too_many_lines)]
+    /// an executable pipeline immediately, and dispatches a background LTO link job
+    /// on the device's private `lto_pipeline_cache`. When `allow_skip_draw` is true
+    /// and a shader library is not yet compiled, dispatches its compilation off the
+    /// GPU thread and returns `Ok(None)`.
+    fn try_create_graphics_gpl_sync(
+        &mut self,
+        device: &VulkanDevice,
+        key: &GraphicsPipelineKey,
+        inputs: &GraphicsPipelineCreateInputs<'_>,
+        eds1: bool,
+        eds2: bool,
+    ) -> Result<Option<vk::Pipeline>, VulkanError> {
+        self.try_create_graphics_gpl_impl(device, key, inputs, eds1, eds2, false)
+    }
+
     fn try_create_graphics_gpl(
         &mut self,
         device: &VulkanDevice,
         key: &GraphicsPipelineKey,
         inputs: &GraphicsPipelineCreateInputs<'_>,
-    ) -> Result<vk::Pipeline, VulkanError> {
+        eds1: bool,
+        eds2: bool,
+    ) -> Result<Option<vk::Pipeline>, VulkanError> {
+        self.try_create_graphics_gpl_impl(
+            device,
+            key,
+            inputs,
+            eds1,
+            eds2,
+            device.skip_draw_while_compiling(),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_create_graphics_gpl_impl(
+        &mut self,
+        device: &VulkanDevice,
+        key: &GraphicsPipelineKey,
+        inputs: &GraphicsPipelineCreateInputs<'_>,
+        eds1: bool,
+        eds2: bool,
+        allow_skip_draw: bool,
+    ) -> Result<Option<vk::Pipeline>, VulkanError> {
         let dev = device.device();
         let cache = device.pipeline_cache_handle();
+        let lto_cache = device.lto_pipeline_cache_handle();
         let lib_flags = vk::PipelineCreateFlags::LIBRARY_KHR
             | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT;
 
@@ -907,13 +1102,25 @@ impl PipelineCacheStore {
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(topology)
                 .primitive_restart_enable(key.primitive_restart && topology_supports_restart);
+            let mut vi_dyn = Vec::with_capacity(2);
+            if eds1 {
+                vi_dyn.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+            }
+            if eds2 {
+                vi_dyn.push(vk::DynamicState::PRIMITIVE_RESTART_ENABLE);
+            }
+            let vi_dynamic_state =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&vi_dyn);
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
-            let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
                 .flags(lib_flags)
                 .vertex_input_state(&vertex_input)
                 .input_assembly_state(&input_assembly)
                 .push_next(&mut gpl_info);
+            if !vi_dyn.is_empty() {
+                gp_info = gp_info.dynamic_state(&vi_dynamic_state);
+            }
             // SAFETY: valid GPL vertex-input library create info.
             let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
                 .map_err(|(_, e)| VulkanError::Vk(e))?[0];
@@ -939,10 +1146,9 @@ impl PipelineCacheStore {
             depth_bias_enable: key.depth_bias_enable,
             line_width_bits: key.line_width_bits,
         };
-        let pre_lib = if let Some(&lib) = self.gpl_pre_rast.get(&pre_key) {
-            lib
-        } else {
-            let stages: Vec<vk::PipelineShaderStageCreateInfo> = inputs
+        let mut pre_lib_opt = self.gpl_pre_rast.get(&pre_key).copied();
+        if pre_lib_opt.is_none() {
+            let pre_stages_owned: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = inputs
                 .stages
                 .iter()
                 .filter_map(|&(stage, module)| {
@@ -952,71 +1158,76 @@ impl PipelineCacheStore {
                     {
                         return None;
                     }
-                    Some(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(flag)
-                            .module(module)
-                            .name(c"main"),
-                    )
+                    Some((flag, module))
                 })
                 .collect();
-            let tess_state = vk::PipelineTessellationStateCreateInfo::default()
-                .patch_control_points(key.patch_control_points.max(1));
-            let vp_count = key.viewport_count.max(1);
-            let mut depth_clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default()
-                .negative_one_to_one(key.negative_one_to_one);
-            let mut viewport_state = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(vp_count)
-                .scissor_count(vp_count);
-            if device.depth_clip_control_supported() {
-                viewport_state = viewport_state.push_next(&mut depth_clip);
-            }
-            let line_width = f32::from_bits(key.line_width_bits);
-            let polygon_mode = if device.fill_mode_non_solid_supported() {
-                vk::PolygonMode::from_raw(key.polygon_mode_raw)
+            let depth_clip_ctrl = device.depth_clip_control_supported();
+            let fill_non_solid = device.fill_mode_non_solid_supported();
+            let depth_clamp_sup = device.depth_clamp_supported();
+            let wide_lines_sup = device.wide_lines_supported();
+            let render_pass = inputs.render_pass;
+            if allow_skip_draw {
+                if self.pre_rast_submitted.insert(pre_key.clone()) {
+                    let bg_dev = dev.clone();
+                    let bg_key = pre_key.clone();
+                    let bg_ready = Arc::clone(&self.ready_pre_rast);
+                    let bg_guard = Arc::clone(&self.lto_guard);
+                    let bg_evicted = Arc::clone(&self.evicted_programs);
+                    let bg_destroyed = Arc::clone(&self.destroyed);
+                    let bg_prog_id = pre_key.program_id;
+                    device.inc_compiling_pipelines();
+                    let compiling_counter = device.compiling_counter_arc();
+                    device.spawn_background(Box::new(move || {
+                        struct DecGuard(Arc<std::sync::atomic::AtomicU64>);
+                        impl Drop for DecGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        let _dec = DecGuard(compiling_counter);
+                        let _read = bg_guard.read();
+                        if bg_destroyed.load(Ordering::Acquire)
+                            || bg_evicted.lock().contains(&bg_prog_id)
+                        {
+                            return;
+                        }
+                        if let Ok(lib) = build_gpl_pre_rast_library(
+                            &bg_dev,
+                            lto_cache,
+                            lib_flags,
+                            &bg_key,
+                            &pre_stages_owned,
+                            render_pass,
+                            depth_clip_ctrl,
+                            fill_non_solid,
+                            depth_clamp_sup,
+                            wide_lines_sup,
+                            eds1,
+                            eds2,
+                        ) {
+                            bg_ready.lock().push((bg_key, lib));
+                        }
+                    }));
+                }
             } else {
-                vk::PolygonMode::FILL
-            };
-            let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(polygon_mode)
-                .cull_mode(vk::CullModeFlags::from_raw(key.cull_mode_raw))
-                .front_face(vk::FrontFace::from_raw(key.front_face_raw))
-                .rasterizer_discard_enable(false)
-                .depth_clamp_enable(key.depth_clamp && device.depth_clamp_supported())
-                .depth_bias_enable(key.depth_bias_enable)
-                .line_width(if device.wide_lines_supported() || line_width <= 1.0 {
-                    line_width
-                } else {
-                    1.0
-                });
-            let pre_dyn = [
-                vk::DynamicState::VIEWPORT,
-                vk::DynamicState::SCISSOR,
-                vk::DynamicState::DEPTH_BIAS,
-            ];
-            let dynamic_state =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&pre_dyn);
-            let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
-                .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
-            let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
-                .flags(lib_flags)
-                .stages(&stages)
-                .viewport_state(&viewport_state)
-                .rasterization_state(&rasterization)
-                .dynamic_state(&dynamic_state)
-                .layout(key.pipeline_layout)
-                .render_pass(inputs.render_pass)
-                .subpass(0)
-                .push_next(&mut gpl_info);
-            if is_patch_list {
-                gp_info = gp_info.tessellation_state(&tess_state);
+                let lib = build_gpl_pre_rast_library(
+                    dev,
+                    cache,
+                    lib_flags,
+                    &pre_key,
+                    &pre_stages_owned,
+                    render_pass,
+                    depth_clip_ctrl,
+                    fill_non_solid,
+                    depth_clamp_sup,
+                    wide_lines_sup,
+                    eds1,
+                    eds2,
+                )?;
+                self.gpl_pre_rast.insert(pre_key, lib);
+                pre_lib_opt = Some(lib);
             }
-            // SAFETY: valid GPL pre-rasterization library create info referencing live handles.
-            let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
-                .map_err(|(_, e)| VulkanError::Vk(e))?[0];
-            self.gpl_pre_rast.insert(pre_key, lib);
-            lib
-        };
+        }
 
         // 3. Fragment Shader library.
         let fs_key = GplFragShaderKey {
@@ -1032,59 +1243,73 @@ impl PipelineCacheStore {
             alpha_to_coverage_enable: key.alpha_to_coverage_enable,
             alpha_to_one_enable: key.alpha_to_one_enable,
         };
-        let fs_lib = if let Some(&lib) = self.gpl_frag_shader.get(&fs_key) {
-            lib
-        } else {
-            let stages: Vec<vk::PipelineShaderStageCreateInfo> = inputs
+        let mut fs_lib_opt = self.gpl_frag_shader.get(&fs_key).copied();
+        if fs_lib_opt.is_none() {
+            let fs_stages_owned: Vec<vk::ShaderModule> = inputs
                 .stages
                 .iter()
-                .filter_map(|&(stage, module)| {
-                    if stage != ShaderStage::Fragment {
-                        return None;
-                    }
-                    Some(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::FRAGMENT)
-                            .module(module)
-                            .name(c"main"),
-                    )
-                })
+                .filter_map(|&(stage, module)| (stage == ShaderStage::Fragment).then_some(module))
                 .collect();
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(key.render_pass_key.samples)
-                .alpha_to_coverage_enable(key.alpha_to_coverage_enable)
-                .alpha_to_one_enable(key.alpha_to_one_enable && device.alpha_to_one_supported());
-            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(key.depth_test && key.render_pass_key.has_depth_stencil())
-                .depth_write_enable(key.depth_write && key.render_pass_key.has_depth_stencil())
-                .depth_compare_op(vk::CompareOp::from_raw(key.depth_compare_raw))
-                .stencil_test_enable(key.stencil_test && key.render_pass_key.has_depth_stencil())
-                .front(key.stencil_front.to_vk())
-                .back(key.stencil_back.to_vk());
-            let fs_dyn = [
-                vk::DynamicState::STENCIL_COMPARE_MASK,
-                vk::DynamicState::STENCIL_WRITE_MASK,
-                vk::DynamicState::STENCIL_REFERENCE,
-            ];
-            let dynamic_state =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fs_dyn);
-            let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
-                .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
-            let gp_info = vk::GraphicsPipelineCreateInfo::default()
-                .flags(lib_flags)
-                .stages(&stages)
-                .multisample_state(&multisample)
-                .depth_stencil_state(&depth_stencil)
-                .dynamic_state(&dynamic_state)
-                .layout(key.pipeline_layout)
-                .render_pass(inputs.render_pass)
-                .subpass(0)
-                .push_next(&mut gpl_info);
-            // SAFETY: valid GPL fragment-shader library create info referencing live handles.
-            let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
-                .map_err(|(_, e)| VulkanError::Vk(e))?[0];
-            self.gpl_frag_shader.insert(fs_key, lib);
-            lib
+            let alpha_to_one_sup = device.alpha_to_one_supported();
+            let render_pass = inputs.render_pass;
+            if allow_skip_draw {
+                if self.frag_shader_submitted.insert(fs_key.clone()) {
+                    let bg_dev = dev.clone();
+                    let bg_key = fs_key.clone();
+                    let bg_ready = Arc::clone(&self.ready_frag_shader);
+                    let bg_guard = Arc::clone(&self.lto_guard);
+                    let bg_evicted = Arc::clone(&self.evicted_programs);
+                    let bg_destroyed = Arc::clone(&self.destroyed);
+                    let bg_prog_id = fs_key.program_id;
+                    device.inc_compiling_pipelines();
+                    let compiling_counter = device.compiling_counter_arc();
+                    device.spawn_background(Box::new(move || {
+                        struct DecGuard(Arc<std::sync::atomic::AtomicU64>);
+                        impl Drop for DecGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        let _dec = DecGuard(compiling_counter);
+                        let _read = bg_guard.read();
+                        if bg_destroyed.load(Ordering::Acquire)
+                            || bg_evicted.lock().contains(&bg_prog_id)
+                        {
+                            return;
+                        }
+                        if let Ok(lib) = build_gpl_frag_shader_library(
+                            &bg_dev,
+                            lto_cache,
+                            lib_flags,
+                            &bg_key,
+                            &fs_stages_owned,
+                            render_pass,
+                            alpha_to_one_sup,
+                            eds1,
+                        ) {
+                            bg_ready.lock().push((bg_key, lib));
+                        }
+                    }));
+                }
+            } else {
+                let lib = build_gpl_frag_shader_library(
+                    dev,
+                    cache,
+                    lib_flags,
+                    &fs_key,
+                    &fs_stages_owned,
+                    render_pass,
+                    alpha_to_one_sup,
+                    eds1,
+                )?;
+                self.gpl_frag_shader.insert(fs_key, lib);
+                fs_lib_opt = Some(lib);
+            }
+        }
+
+        // If `allow_skip_draw` queued either shader library off-thread, skip this draw cleanly.
+        let (Some(pre_lib), Some(fs_lib)) = (pre_lib_opt, fs_lib_opt) else {
+            return Ok(None);
         };
 
         // 4. Fragment Output Interface library.
@@ -1184,9 +1409,10 @@ impl PipelineCacheStore {
                     .layout(bg_layout)
                     .push_next(&mut lto_link);
                 // SAFETY: `bg_guard.read()` keeps all 4 GPL libraries and layout live;
-                // `VulkanDevice::drop` joins the worker pool before destroying device.
+                // `lto_cache` is private to background workers so foreground `GPU.MainThread`
+                // GPL fast-links never block on the driver's internal `VkPipelineCache` mutex.
                 if let Ok(pipes) =
-                    unsafe { bg_dev.create_graphics_pipelines(cache, &[lto_gp], None) }
+                    unsafe { bg_dev.create_graphics_pipelines(lto_cache, &[lto_gp], None) }
                 {
                     if let Some(&lto_pipe) = pipes.first() {
                         bg_ready.lock().push((bg_key, lto_pipe));
@@ -1195,7 +1421,7 @@ impl PipelineCacheStore {
             }));
         }
 
-        Ok(fast_pipe)
+        Ok(Some(fast_pipe))
     }
 
     /// Get or compile a compute `VkPipeline` matching `key`.
@@ -1263,6 +1489,32 @@ impl PipelineCacheStore {
                 }
             });
         }
+        {
+            let mut ready = self.ready_pre_rast.lock();
+            ready.retain(|(k, pipe)| {
+                if k.program_id == program_id {
+                    retired.push(DeferredResource::Pipeline(*pipe));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.pre_rast_submitted
+            .retain(|k| k.program_id != program_id);
+        {
+            let mut ready = self.ready_frag_shader.lock();
+            ready.retain(|(k, pipe)| {
+                if k.program_id == program_id {
+                    retired.push(DeferredResource::Pipeline(*pipe));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.frag_shader_submitted
+            .retain(|k| k.program_id != program_id);
         self.lto_submitted.retain(|k| k.program_id != program_id);
         self.graphics.retain(|k, &mut pipe| {
             if k.program_id == program_id {
@@ -1317,6 +1569,14 @@ impl PipelineCacheStore {
         let _write = self.lto_guard.write();
         let dev = device.device();
         for (_, pipe) in self.ready_lto.lock().drain(..) {
+            // SAFETY: device is idle during teardown.
+            unsafe { dev.destroy_pipeline(pipe, None) };
+        }
+        for (_, pipe) in self.ready_pre_rast.lock().drain(..) {
+            // SAFETY: device is idle during teardown.
+            unsafe { dev.destroy_pipeline(pipe, None) };
+        }
+        for (_, pipe) in self.ready_frag_shader.lock().drain(..) {
             // SAFETY: device is idle during teardown.
             unsafe { dev.destroy_pipeline(pipe, None) };
         }
@@ -1462,6 +1722,163 @@ pub(crate) const fn make_graphics_pipeline_key(
     }
 }
 
+/// Builds a `PRE_RASTERIZATION_SHADERS` GPL library (shared between synchronous
+/// foreground compilation and optional async skip-draw background compilation).
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn build_gpl_pre_rast_library(
+    dev: &ash::Device,
+    cache: vk::PipelineCache,
+    lib_flags: vk::PipelineCreateFlags,
+    pre_key: &GplPreRastKey,
+    pre_stages: &[(vk::ShaderStageFlags, vk::ShaderModule)],
+    render_pass: vk::RenderPass,
+    depth_clip_ctrl: bool,
+    fill_non_solid: bool,
+    depth_clamp_sup: bool,
+    wide_lines_sup: bool,
+    eds1: bool,
+    eds2: bool,
+) -> Result<vk::Pipeline, VulkanError> {
+    let stages: Vec<vk::PipelineShaderStageCreateInfo> = pre_stages
+        .iter()
+        .map(|&(flag, module)| {
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(flag)
+                .module(module)
+                .name(c"main")
+        })
+        .collect();
+    let tess_state = vk::PipelineTessellationStateCreateInfo::default()
+        .patch_control_points(pre_key.patch_control_points.max(1));
+    let vp_count = pre_key.viewport_count.max(1);
+    let mut depth_clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default()
+        .negative_one_to_one(pre_key.negative_one_to_one);
+    let mut viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(vp_count)
+        .scissor_count(vp_count);
+    if depth_clip_ctrl {
+        viewport_state = viewport_state.push_next(&mut depth_clip);
+    }
+    let line_width = f32::from_bits(pre_key.line_width_bits);
+    let polygon_mode = if fill_non_solid {
+        vk::PolygonMode::from_raw(pre_key.polygon_mode_raw)
+    } else {
+        vk::PolygonMode::FILL
+    };
+    let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(polygon_mode)
+        .cull_mode(vk::CullModeFlags::from_raw(pre_key.cull_mode_raw))
+        .front_face(vk::FrontFace::from_raw(pre_key.front_face_raw))
+        .rasterizer_discard_enable(false)
+        .depth_clamp_enable(pre_key.depth_clamp && depth_clamp_sup)
+        .depth_bias_enable(pre_key.depth_bias_enable)
+        .line_width(if wide_lines_sup || line_width <= 1.0 {
+            line_width
+        } else {
+            1.0
+        });
+    let mut pre_dyn = Vec::with_capacity(6);
+    pre_dyn.extend_from_slice(&[
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::DEPTH_BIAS,
+    ]);
+    if eds1 {
+        pre_dyn.extend_from_slice(&[vk::DynamicState::CULL_MODE, vk::DynamicState::FRONT_FACE]);
+    }
+    if eds2 {
+        pre_dyn.push(vk::DynamicState::DEPTH_BIAS_ENABLE);
+    }
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&pre_dyn);
+    let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+        .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
+    let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(lib_flags)
+        .stages(&stages)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterization)
+        .dynamic_state(&dynamic_state)
+        .layout(pre_key.pipeline_layout)
+        .render_pass(render_pass)
+        .subpass(0)
+        .push_next(&mut gpl_info);
+    if pre_key.is_patch_list {
+        gp_info = gp_info.tessellation_state(&tess_state);
+    }
+    // SAFETY: valid GPL pre-rasterization library create info referencing live handles.
+    let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
+        .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+    Ok(lib)
+}
+
+/// Builds a `FRAGMENT_SHADER` GPL library (shared between synchronous foreground
+/// compilation and optional async skip-draw background compilation).
+#[allow(clippy::too_many_arguments)]
+fn build_gpl_frag_shader_library(
+    dev: &ash::Device,
+    cache: vk::PipelineCache,
+    lib_flags: vk::PipelineCreateFlags,
+    fs_key: &GplFragShaderKey,
+    fs_modules: &[vk::ShaderModule],
+    render_pass: vk::RenderPass,
+    alpha_to_one_sup: bool,
+    eds1: bool,
+) -> Result<vk::Pipeline, VulkanError> {
+    let stages: Vec<vk::PipelineShaderStageCreateInfo> = fs_modules
+        .iter()
+        .map(|&module| {
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(module)
+                .name(c"main")
+        })
+        .collect();
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(fs_key.render_pass_key.samples)
+        .alpha_to_coverage_enable(fs_key.alpha_to_coverage_enable)
+        .alpha_to_one_enable(fs_key.alpha_to_one_enable && alpha_to_one_sup);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(fs_key.depth_test && fs_key.render_pass_key.has_depth_stencil())
+        .depth_write_enable(fs_key.depth_write && fs_key.render_pass_key.has_depth_stencil())
+        .depth_compare_op(vk::CompareOp::from_raw(fs_key.depth_compare_raw))
+        .stencil_test_enable(fs_key.stencil_test && fs_key.render_pass_key.has_depth_stencil())
+        .front(fs_key.stencil_front.to_vk())
+        .back(fs_key.stencil_back.to_vk());
+    let mut fs_dyn = Vec::with_capacity(9);
+    fs_dyn.extend_from_slice(&[
+        vk::DynamicState::STENCIL_COMPARE_MASK,
+        vk::DynamicState::STENCIL_WRITE_MASK,
+        vk::DynamicState::STENCIL_REFERENCE,
+    ]);
+    if eds1 {
+        fs_dyn.extend_from_slice(&[
+            vk::DynamicState::DEPTH_TEST_ENABLE,
+            vk::DynamicState::DEPTH_WRITE_ENABLE,
+            vk::DynamicState::DEPTH_COMPARE_OP,
+            vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+            vk::DynamicState::STENCIL_TEST_ENABLE,
+            vk::DynamicState::STENCIL_OP,
+        ]);
+    }
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&fs_dyn);
+    let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+        .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
+    let gp_info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(lib_flags)
+        .stages(&stages)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth_stencil)
+        .dynamic_state(&dynamic_state)
+        .layout(fs_key.pipeline_layout)
+        .render_pass(render_pass)
+        .subpass(0)
+        .push_next(&mut gpl_info);
+    // SAFETY: valid GPL fragment-shader library create info referencing live handles.
+    let lib = unsafe { dev.create_graphics_pipelines(cache, &[gp_info], None) }
+        .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+    Ok(lib)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -1595,6 +2012,117 @@ mod tests {
 
         let retired = device.pso_cache().evict_program(42);
         assert!(!retired.is_empty());
+        for res in retired {
+            device.recorder().defer_drop(&device, res, 0);
+        }
+        device.destroy_shader_module(vert);
+        device.destroy_shader_module(frag);
+    }
+
+    #[test]
+    fn eds_deduplicates_cull_depth_stencil_and_topology_pipelines() {
+        let Ok(device) = VulkanDevice::new() else {
+            return;
+        };
+        if !device.extended_dynamic_state_supported() {
+            return;
+        }
+        let vert = device
+            .create_shader_module(FXAA_VERT_SPV)
+            .expect("vert module");
+        let frag = device
+            .create_shader_module(PRESENT_BLIT_FRAG_SPV)
+            .expect("frag module");
+        let layout_entry = device
+            .layout_cache()
+            .get_or_create(
+                device.device(),
+                PipelineLayoutKey { sets: vec![vec![]] },
+                false,
+                false,
+            )
+            .expect("empty layout");
+        let mut color_formats = [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS];
+        color_formats[0] = vk::Format::R8G8B8A8_UNORM;
+        let rp_key = RenderPassKey {
+            color_count: 1,
+            color_formats,
+            depth_stencil_format: vk::Format::D32_SFLOAT,
+            samples: vk::SampleCountFlags::TYPE_1,
+        };
+        let rp = device
+            .rp_cache()
+            .get_or_create_render_pass(device.device(), rp_key)
+            .expect("render pass");
+        let blends =
+            [ColorBlendAttachmentKey::from_blend(&BlendState::default()); MAX_COLOR_ATTACHMENTS];
+        let stages = [(ShaderStage::Vertex, vert), (ShaderStage::Fragment, frag)];
+        let inputs = GraphicsPipelineCreateInputs {
+            stages: &stages,
+            render_pass: rp,
+        };
+
+        let mut rast_b = RasterizerState::default();
+        rast_b.cull_mode = vk::CullModeFlags::BACK;
+        rast_b.front_face = vk::FrontFace::CLOCKWISE;
+        let mut ds_b = DepthStencilState::default();
+        ds_b.depth_test = true;
+        ds_b.depth_write = true;
+        ds_b.depth_compare = vk::CompareOp::LESS_OR_EQUAL;
+        ds_b.stencil_test = true;
+
+        let key_a = make_graphics_pipeline_key(
+            99,
+            layout_entry.pipeline_layout,
+            rp_key,
+            vk::PrimitiveTopology::TRIANGLE_LIST,
+            false,
+            1,
+            Vec::new(),
+            Vec::new(),
+            &RasterizerState::default(),
+            &DepthStencilState::default(),
+            false,
+            vk::LogicOp::COPY,
+            false,
+            false,
+            blends,
+            1,
+        );
+        let key_b = make_graphics_pipeline_key(
+            99,
+            layout_entry.pipeline_layout,
+            rp_key,
+            vk::PrimitiveTopology::TRIANGLE_STRIP,
+            device.extended_dynamic_state2_supported(),
+            1,
+            Vec::new(),
+            Vec::new(),
+            &rast_b,
+            &ds_b,
+            false,
+            vk::LogicOp::COPY,
+            false,
+            false,
+            blends,
+            1,
+        );
+
+        let p_a = device
+            .pso_cache()
+            .get_or_create_graphics(&device, key_a, &inputs)
+            .expect("pipeline A");
+        let p_b = device
+            .pso_cache()
+            .get_or_create_graphics(&device, key_b, &inputs)
+            .expect("pipeline B");
+        assert_eq!(
+            p_a, p_b,
+            "EDS1/EDS2 must share a single VkPipeline across cull/front/topology/depth/stencil changes"
+        );
+        assert_eq!(device.pso_cache().graphics_count(), 1);
+
+        let retired = device.pso_cache().evict_program(99);
         for res in retired {
             device.recorder().defer_drop(&device, res, 0);
         }

@@ -41,14 +41,36 @@ impl AudioMemoryManager for GuestAudioMemory {
 /// [`DummyHardwareDeviceDriver`]).
 #[must_use]
 pub fn default_audio_driver() -> Arc<dyn HardwareDeviceDriver> {
+    audio_driver_with_options(None, true)
+}
+
+/// Selects the host audio output driver with an explicit optional output device
+/// name (`None` or empty / `"Auto"` uses the system default device) and
+/// WSOLA adaptive time-stretching toggle.
+#[must_use]
+pub fn audio_driver_with_options(
+    preferred_device: Option<&str>,
+    time_stretching: bool,
+) -> Arc<dyn HardwareDeviceDriver> {
     let choice = std::env::var("RYUJINX_AUDIO").unwrap_or_default();
     if choice.eq_ignore_ascii_case("dummy") {
         eprintln!("[audio] backend: Dummy (RYUJINX_AUDIO=dummy)");
         return Arc::new(DummyHardwareDeviceDriver::new_paced());
     }
     if ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::is_supported() {
-        eprintln!("[audio] backend: cpal");
-        Arc::new(ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::new())
+        let dev = preferred_device
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        eprintln!(
+            "[audio] backend: cpal (device={}, time_stretch={time_stretching})",
+            dev.unwrap_or("default")
+        );
+        Arc::new(
+            ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::with_options(
+                dev.map(str::to_owned),
+                time_stretching,
+            ),
+        )
     } else {
         eprintln!("[audio] no host output device detected; backend: Dummy (real-time paced)");
         Arc::new(DummyHardwareDeviceDriver::new_paced())

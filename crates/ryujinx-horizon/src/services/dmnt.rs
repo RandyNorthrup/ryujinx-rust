@@ -135,6 +135,11 @@ impl CheatManager {
         self.cheats.len()
     }
 
+    /// Replaces the active cheat entry list in place (used for live cheat hot-reload).
+    pub fn replace_cheats(&mut self, cheats: Vec<CheatEntry>) {
+        self.cheats = cheats;
+    }
+
     /// The loaded cheats. Mirrors `GetCheats`.
     #[allow(clippy::missing_const_for_fn)]
     #[must_use]

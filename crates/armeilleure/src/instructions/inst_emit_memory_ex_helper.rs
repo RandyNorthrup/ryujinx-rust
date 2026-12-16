@@ -141,6 +141,10 @@ pub fn emit_store_exclusive(
             ctx.ctx.add(arg0, off)
         };
         let ex_addr = ctx.ctx.load(OperandType::I64, ex_addr_ptr);
+        // ARMv7/ARMv8 architecture: STREX/STXR unconditionally clears the local
+        // exclusive monitor regardless of whether the store succeeds or fails.
+        let invalid_ex = ctx.ctx.const_i64(-1i64);
+        ctx.ctx.store(ex_addr_ptr, invalid_ex);
 
         // STEP 1: Check if we have exclusive access.
         let address64 = if ctx.ctx.operand(address).ty == OperandType::I32 {

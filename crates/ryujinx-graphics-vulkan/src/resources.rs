@@ -768,9 +768,17 @@ impl VulkanWindow {
             if hud.enabled {
                 let (compiled, compiling, gpl_links) = self.device.pipeline_stats();
                 let ram_mib = ryujinx_common::system_interop::process_resident_memory_mib();
+                let (vram_used, vram_budget) = self.device.vram_usage_mib();
                 Some(
-                    hud.render_rgba(compiled, compiling, gpl_links, ram_mib)
-                        .to_vec(),
+                    hud.render_rgba(
+                        compiled,
+                        compiling,
+                        gpl_links,
+                        ram_mib,
+                        vram_used,
+                        vram_budget,
+                    )
+                    .to_vec(),
                 )
             } else {
                 None
@@ -790,8 +798,9 @@ impl VulkanWindow {
                             texture.vk_format(),
                             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
                         );
-                        let (cap_w, cap_h, mut cropped) =
+                        let (cap_w, cap_h, cropped) =
                             crop_rgba_pixels(pixels, texture.width(), texture.height(), crop);
+                        let mut cropped = apply_aspect_ratio_letterbox(cropped, cap_w, cap_h, crop);
                         if let Some(ref hud_bytes) = hud_rgba {
                             composite_hud_onto_frame(
                                 &mut cropped,
@@ -987,6 +996,57 @@ fn crop_rgba_pixels(
         cropped.extend_from_slice(&pixels[row_off..row_off + dst_stride]);
     }
     (out_w, out_h, cropped)
+}
+
+/// Applies `crop.aspect_ratio_x / crop.aspect_ratio_y` letterboxing or
+/// pillarboxing on headless CPU readback frames so `--aspect-ratio 21:9` /
+/// `4:3` / `32:9` screenshots match live swapchain presentation.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn apply_aspect_ratio_letterbox(pixels: Vec<u8>, w: u32, h: u32, crop: ImageCrop) -> Vec<u8> {
+    if crop.is_stretched
+        || crop.aspect_ratio_x <= 0.0
+        || crop.aspect_ratio_y <= 0.0
+        || w == 0
+        || h == 0
+    {
+        return pixels;
+    }
+    let src_ratio = w as f32 / h as f32;
+    let target_ratio = crop.aspect_ratio_x / crop.aspect_ratio_y;
+    if (src_ratio - target_ratio).abs() < 0.02 {
+        return pixels;
+    }
+    let ratio_x = (h as f32 * crop.aspect_ratio_x / (w as f32 * crop.aspect_ratio_y)).min(1.0);
+    let ratio_y = (w as f32 * crop.aspect_ratio_y / (h as f32 * crop.aspect_ratio_x)).min(1.0);
+    let out_w = ((w as f32 * ratio_x).round() as u32).clamp(1, w);
+    let out_h = ((h as f32 * ratio_y).round() as u32).clamp(1, h);
+    let pad_x = (w - out_w) / 2;
+    let pad_y = (h - out_h) / 2;
+    let expected = (w as usize) * (h as usize) * 4;
+    if pixels.len() < expected {
+        return pixels;
+    }
+    let mut canvas = vec![0u8; expected];
+    // Opaque black letterbox bars (alpha = 255).
+    for px in canvas.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    for dy in 0..out_h {
+        let sy = ((dy as f32 + 0.5) * (h as f32) / (out_h as f32)) as u32;
+        let sy = sy.min(h - 1);
+        for dx in 0..out_w {
+            let sx = ((dx as f32 + 0.5) * (w as f32) / (out_w as f32)) as u32;
+            let sx = sx.min(w - 1);
+            let src_i = ((sy * w + sx) as usize) * 4;
+            let dst_i = (((pad_y + dy) * w + (pad_x + dx)) as usize) * 4;
+            canvas[dst_i..dst_i + 4].copy_from_slice(&pixels[src_i..src_i + 4]);
+        }
+    }
+    canvas
 }
 
 /// Alpha-blends the `HUD_WIDTH x HUD_HEIGHT` RGBA8 overlay onto a headless

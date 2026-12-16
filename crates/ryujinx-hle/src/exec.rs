@@ -48,8 +48,8 @@ use ryujinx_horizon::sf::memory::ServiceMemory;
 use ryujinx_horizon::sf::server::ServerManager;
 use ryujinx_kernel::kernel::{GuestContext, KernelContext};
 use ryujinx_kernel::memory::{
-    KMemoryPermission, MemoryState, PAGE_SIZE, program_address_space_layout,
-    program_address_space_layout_32, program_address_space_layout_64_deprecated,
+    KMemoryPermission, MemoryState, PAGE_SIZE, program_address_space_layout_32,
+    program_address_space_layout_64_deprecated_with_dram, program_address_space_layout_with_dram,
 };
 use ryujinx_kernel::process::KProcessCapabilities;
 use ryujinx_kernel::threading::{KThread, KTimeManager, ThreadId};
@@ -266,9 +266,22 @@ impl SysmoduleExecutor {
     /// Panics if the address space cannot be mapped or the kernel process cannot
     /// be created (internal invariants).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn load(image: &ProgramImage) -> Self {
+        Self::load_with_dram_gib(image, 8)
+    }
+
+    /// Lay `image` out into a guest process address space with an explicit
+    /// Switch DRAM size (`4`, `6`, `8`, or `12` GiB).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the address space cannot be mapped or the kernel process cannot
+    /// be created (internal invariants).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn load_with_dram_gib(image: &ProgramImage, dram_gib: u32) -> Self {
         let is_64bit = image.is_64bit;
+        let memory_12gib = dram_gib >= 12;
         let title_id = if image.title_id != 0 {
             image.title_id
         } else {
@@ -281,9 +294,9 @@ impl SysmoduleExecutor {
         // buffer descriptor addresses to 36 bits.
         let is_64bit_deprecated = is_64bit && image.address_space_type == 1;
         let layout = if is_64bit_deprecated {
-            program_address_space_layout_64_deprecated(image.size())
+            program_address_space_layout_64_deprecated_with_dram(image.size(), memory_12gib)
         } else if is_64bit {
-            program_address_space_layout(image.size())
+            program_address_space_layout_with_dram(image.size(), memory_12gib)
         } else {
             let has_alias = image.address_space_type != 2;
             program_address_space_layout_32(image.size(), has_alias)
@@ -335,7 +348,7 @@ impl SysmoduleExecutor {
         // A kernel process for this guest, its page table bound to the same
         // backing store the JIT executes against (and the same layout). Its main
         // thread is the context SVCs run under, and its handle is what X1 holds.
-        let mut kernel = KernelContext::new(GUEST_CORES);
+        let mut kernel = KernelContext::with_dram_gib(GUEST_CORES, dram_gib);
         let capabilities = parse_process_capabilities(image);
         let pid = kernel
             .create_process_with_backend_and_layout(
@@ -981,6 +994,7 @@ fn map_shared_memory(
         .space
         .map_host_rw_alias(address, size)
         .ok_or(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY)?;
+    alias.as_mut_slice().fill(0);
     memory.copy_into(alias.as_mut_slice());
 
     if memory.is_static() {
@@ -1787,9 +1801,37 @@ impl SysmoduleExecutor {
     }
 }
 
-/// Magic header for on-disk native-code PPTC caches (version 2: stores
-/// position-independent native machine code directly for zero-compile warm boots).
-const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC3";
+/// Magic header for on-disk native-code PPTC caches (version 4: stores
+/// position-independent native machine code directly for zero-compile warm
+/// boots, guarded by a trailing 64-bit FNV-1a integrity checksum for automatic
+/// corruption quarantine and recovery).
+const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC4";
+
+/// 64-bit FNV-1a checksum over PPTC payload bytes for corruption detection.
+fn pptc_checksum(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Quarantines a corrupted or truncated `pptc.bin` cache file (renaming to
+/// `pptc.bin.corrupt.bak`, or deleting if rename fails) so the title cleanly
+/// rebuilds its JIT cache instead of crashing or boot-looping.
+fn quarantine_corrupt_pptc(path: &std::path::Path, reason: &str) {
+    let backup = path.with_extension("bin.corrupt.bak");
+    tracing::warn!(
+        path = %path.display(),
+        backup = %backup.display(),
+        reason,
+        "quarantining corrupted PPTC cache for clean rebuild"
+    );
+    if std::fs::rename(path, &backup).is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// Fingerprint the running host binary so native PPTC caches automatically
 /// invalidate across rebuilds or ABI changes.
@@ -1844,7 +1886,24 @@ fn load_pptc_native_cache(
     let Ok(bytes) = std::fs::read(path) else {
         return 0;
     };
-    if bytes.len() < 28 || &bytes[0..8] != PPTC_MAGIC {
+    if bytes.len() < 36 {
+        quarantine_corrupt_pptc(path, "file shorter than PPTC header + checksum");
+        return 0;
+    }
+    if &bytes[0..8] != PPTC_MAGIC {
+        // Older PPTC schema versions (e.g. RYUPPTC3) simply invalidate cleanly.
+        if bytes[0..7].eq(b"RYUPPTC") {
+            let _ = std::fs::remove_file(path);
+        } else {
+            quarantine_corrupt_pptc(path, "unrecognized PPTC magic header");
+        }
+        return 0;
+    }
+    let payload_end = bytes.len() - 8;
+    let stored_checksum = u64::from_le_bytes(bytes[payload_end..].try_into().unwrap());
+    let computed_checksum = pptc_checksum(&bytes[..payload_end]);
+    if stored_checksum != computed_checksum {
+        quarantine_corrupt_pptc(path, "FNV-1a integrity checksum mismatch");
         return 0;
     }
     let image_fp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -1854,11 +1913,11 @@ fn load_pptc_native_cache(
     }
     let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
     let mut pos = 28usize;
-    let mut l2 = jit_l2.write().expect("jit_l2");
-    let mut loaded = 0usize;
+    let mut staged: Vec<(u64, u64, bool, bool, &[u8])> = Vec::with_capacity(count.min(65_536));
     for _ in 0..count {
-        if pos + 21 > bytes.len() {
-            break;
+        if pos + 21 > payload_end {
+            quarantine_corrupt_pptc(path, "truncated PPTC record header");
+            return 0;
         }
         let pc = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
         let guest_size = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
@@ -1867,23 +1926,34 @@ fn load_pptc_native_cache(
         let high_cq = (flags & 2) != 0;
         let code_len = u32::from_le_bytes(bytes[pos + 17..pos + 21].try_into().unwrap()) as usize;
         pos += 21;
-        if code_len == 0 || pos + code_len > bytes.len() {
-            break;
+        if code_len == 0 || pos + code_len > payload_end {
+            quarantine_corrupt_pptc(path, "truncated or empty PPTC code payload");
+            return 0;
         }
         let code = &bytes[pos..pos + code_len];
         pos += code_len;
         if pc >= image_base && pc < image_end {
-            // SAFETY: `build_fp` verified this file was produced by the exact
-            // same binary and ISA, and `image_fp` verified the same guest image.
-            let func = unsafe { translator.load_cached_function(code, guest_size, high_cq) };
-            if let Some(ft) = fast_table {
-                if !is_thumb {
-                    ft.insert(pc, func.func(), high_cq);
-                }
-            }
-            l2.insert((pc, is_thumb), Arc::new(func));
-            loaded += 1;
+            staged.push((pc, guest_size, is_thumb, high_cq, code));
         }
+    }
+    if pos != payload_end {
+        quarantine_corrupt_pptc(path, "unexpected trailing bytes in PPTC payload");
+        return 0;
+    }
+    let mut l2 = jit_l2.write().expect("jit_l2");
+    let mut loaded = 0usize;
+    for (pc, guest_size, is_thumb, high_cq, code) in staged {
+        // SAFETY: `build_fp` verified this file was produced by the exact
+        // same binary and ISA, `image_fp` verified the same guest image, and
+        // the trailing FNV-1a checksum verified bit-exact integrity.
+        let func = unsafe { translator.load_cached_function(code, guest_size, high_cq) };
+        if let Some(ft) = fast_table {
+            if !is_thumb {
+                ft.insert(pc, func.func(), high_cq);
+            }
+        }
+        l2.insert((pc, is_thumb), Arc::new(func));
+        loaded += 1;
     }
     drop(l2);
     loaded
@@ -1921,7 +1991,7 @@ fn save_pptc_native_cache(
         .filter(|&(&(pc, _), _)| pc >= image_base && pc < image_end)
         .map(|(_, f)| f.code_bytes().len())
         .sum();
-    let mut buf = Vec::with_capacity(28 + (count as usize) * 21 + total_code);
+    let mut buf = Vec::with_capacity(36 + (count as usize) * 21 + total_code);
     buf.extend_from_slice(PPTC_MAGIC);
     buf.extend_from_slice(&image_fp.to_le_bytes());
     buf.extend_from_slice(&build_fp.to_le_bytes());
@@ -1945,6 +2015,8 @@ fn save_pptc_native_cache(
         buf.extend_from_slice(code);
     }
     drop(l2);
+    let checksum = pptc_checksum(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
     let tmp = path.with_extension("bin.tmp");
     if std::fs::write(&tmp, &buf).is_ok() {
         let _ = std::fs::rename(&tmp, path);
@@ -2992,6 +3064,7 @@ fn wait_until_selected_or_stop(
     ctx: &NativeContext,
     shared: &ThreadedShared,
 ) -> bool {
+    ctx.clear_exclusive_address();
     *activity.snapshot.lock().expect("activity snapshot") = ThreadContextSnapshot::capture(ctx, pc);
     activity.is_paused.store(true, Ordering::Release);
     let acquired = acquire_selected_core_or_park(shared, tid, activity);
@@ -3607,6 +3680,7 @@ fn service_threaded_svc(
     shared: &ThreadedShared,
     spawn_tx: &mpsc::Sender<ThreadId>,
 ) {
+    ctx.clear_exclusive_address();
     svc_trace(svc, ctx, tid);
     if svc == ryujinx_kernel::kernel::svc::SET_THREAD_ACTIVITY {
         handle_set_thread_activity_svc(ctx, tid, shared);
@@ -5443,5 +5517,43 @@ mod tests {
         assert!(table.get(0x0800_0100).is_none(), "start of range cleared");
         assert!(table.get(0x0800_01FC).is_none(), "end-4 of range cleared");
         assert!(table.get(0x0800_0200).is_some(), "exclusive end preserved");
+    }
+
+    #[test]
+    fn corrupted_pptc_cache_is_quarantined_and_recovered() {
+        let dir = std::env::temp_dir().join(format!("ryujinx_pptc_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pptc = dir.join("pptc.bin");
+
+        // Write a syntactically valid RYUPPTC4 header with a tampered checksum.
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(super::PPTC_MAGIC);
+        corrupt.extend_from_slice(&0x1111_2222_u64.to_le_bytes());
+        corrupt.extend_from_slice(&0x3333_4444_u64.to_le_bytes());
+        corrupt.extend_from_slice(&1u32.to_le_bytes());
+        corrupt.extend_from_slice(&0xDEAD_BEEF_CAFE_BABE_u64.to_le_bytes());
+        std::fs::write(&pptc, &corrupt).unwrap();
+
+        let translator = armeilleure::translation::Translator::new();
+        let l2: super::JitL2Cache =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        let loaded = super::load_pptc_native_cache(
+            &pptc,
+            0x1111_2222,
+            0x3333_4444,
+            0x0800_0000,
+            0x0900_0000,
+            &translator,
+            &l2,
+            None,
+        );
+        assert_eq!(loaded, 0, "corrupted PPTC must load 0 entries");
+        assert!(!pptc.exists(), "corrupted pptc.bin must be moved aside");
+        assert!(
+            pptc.with_extension("bin.corrupt.bak").exists(),
+            "corrupted pptc.bin must be quarantined to .corrupt.bak"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

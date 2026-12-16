@@ -134,16 +134,34 @@ impl CompositorControl {
         self.paused.store(paused, Ordering::Release);
     }
 
-    /// Computes the effective `(force_unbounded, frame_interval_ns)` for the
+    /// Returns the base unscaled guest-time frame interval in nanoseconds
+    /// (`16.666 ms` for Switch, `1e9 / custom_hz` for Custom).
+    #[must_use]
+    pub fn base_guest_interval_ns(&self) -> u64 {
+        match self.vsync_mode() {
+            VSyncMode::Custom => 1_000_000_000 / u64::from(self.custom_vsync_hz()),
+            VSyncMode::Switch | VSyncMode::Unbounded => VsyncCompositor::FRAME_INTERVAL_NS,
+        }
+    }
+
+    /// Returns the active CPU tick-rate speed multiplier (`1.0` normally,
+    /// `turbo_multiplier()` when Turbo Mode is active).
+    #[must_use]
+    pub fn active_speed_multiplier(&self) -> f32 {
+        if self.turbo_enabled() {
+            self.turbo_multiplier()
+        } else {
+            1.0
+        }
+    }
+
+    /// Computes the effective `(force_unbounded, wall_frame_interval_ns)` for the
     /// compositor's next refresh tick, factoring in VSync mode and Turbo Mode.
     #[must_use]
     pub fn effective_pacing(&self) -> (bool, u64) {
         let mode = self.vsync_mode();
         let turbo = self.turbo_enabled();
-        let base_ns = match mode {
-            VSyncMode::Custom => 1_000_000_000 / u64::from(self.custom_vsync_hz()),
-            VSyncMode::Switch | VSyncMode::Unbounded => VsyncCompositor::FRAME_INTERVAL_NS,
-        };
+        let base_ns = self.base_guest_interval_ns();
         if mode == VSyncMode::Unbounded {
             return (true, base_ns);
         }
@@ -196,9 +214,9 @@ impl VsyncCompositor {
         use ryujinx_common::performance_counter::PerformanceCounter;
         let frame_start = std::time::Instant::now();
         // Sleep via a high-resolution waitable timer for the bulk of the
-        // interval and briefly spin for the final ~1.5 ms when no JIT compile
-        // is active so OS wake jitter never pushes a 16.67 ms frame past 17 ms.
-        let spin_margin_ns: u64 = 1_500_000;
+        // interval and briefly spin for the final ~0.25 ms when no JIT compile
+        // is active so OS wake jitter stays < 0.2 ms without burning 1.5 ms/f CPU.
+        let spin_margin_ns: u64 = 250_000;
         while !stop.load(Ordering::Acquire) {
             let guest_now = PerformanceCounter::guest_elapsed_nanoseconds();
             let remaining_ns = next_vsync_guest_ns.saturating_sub(guest_now);
@@ -211,8 +229,10 @@ impl VsyncCompositor {
             if wall_left.is_zero() {
                 break;
             }
-            if remaining_ns > spin_margin_ns {
-                let sleep = Duration::from_nanos(remaining_ns - spin_margin_ns).min(wall_left);
+            let speed_x1000 = u64::from(PerformanceCounter::speed_multiplier_x1000().max(250));
+            let remaining_wall_ns = remaining_ns.saturating_mul(1000) / speed_x1000;
+            if remaining_wall_ns > spin_margin_ns {
+                let sleep = Duration::from_nanos(remaining_wall_ns - spin_margin_ns).min(wall_left);
                 timer.sleep(sleep);
             } else if PerformanceCounter::active_jit_compiles() > 0 {
                 timer.sleep(Self::DEFER_POLL.min(wall_left));
@@ -344,22 +364,32 @@ impl VsyncCompositor {
                 displays_thread
                     .lock()
                     .set_compositor_thread(Some(thread::current()));
-                let (init_unbounded, init_interval_ns) = control_thread.effective_pacing();
+                let (init_unbounded, _) = control_thread.effective_pacing();
+                let init_guest_interval_ns = control_thread.base_guest_interval_ns();
                 let mut swap_interval: i32 = if init_unbounded { 0 } else { 1 };
                 let mut swap_interval_delay: i32 = 0;
                 let mut next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
-                    .saturating_add(init_interval_ns);
+                    .saturating_add(init_guest_interval_ns);
 
                 while !stop_thread.load(Ordering::Acquire) {
                     if control_thread.paused() {
+                        PerformanceCounter::set_speed_multiplier(1.0);
                         thread::sleep(Duration::from_millis(10));
-                        let (_, interval_ns) = control_thread.effective_pacing();
+                        let guest_interval_ns = control_thread.base_guest_interval_ns();
                         next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
-                            .saturating_add(interval_ns);
+                            .saturating_add(guest_interval_ns);
                         continue;
                     }
 
-                    let (force_unbounded, frame_interval_ns) = control_thread.effective_pacing();
+                    // Keep the global guest CPU tick-rate (`CNTPCT_EL0`,
+                    // `svcGetSystemTick`, `KTimeManager`) in lockstep with
+                    // Turbo Mode so game logic, timers, and VSync accelerate
+                    // coherently without double-scaling.
+                    PerformanceCounter::set_speed_multiplier(
+                        control_thread.active_speed_multiplier(),
+                    );
+                    let (force_unbounded, _) = control_thread.effective_pacing();
+                    let guest_interval_ns = control_thread.base_guest_interval_ns();
                     let turbo_active = control_thread.turbo_enabled();
 
                     if force_unbounded || swap_interval == 0 {
@@ -387,7 +417,7 @@ impl VsyncCompositor {
                             }
                         }
                         next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
-                            .saturating_add(frame_interval_ns);
+                            .saturating_add(guest_interval_ns);
                         continue;
                     }
 
@@ -408,11 +438,12 @@ impl VsyncCompositor {
                     Self::wait_next_vsync(
                         &stop_thread,
                         &mut next_vsync_guest_ns,
-                        frame_interval_ns,
+                        guest_interval_ns,
                         &sleep_timer,
                     );
                 }
 
+                PerformanceCounter::set_speed_multiplier(1.0);
                 displays_thread.lock().set_compositor_thread(None);
             })
             .expect("spawn vsync compositor thread");
@@ -433,6 +464,7 @@ impl Drop for VsyncCompositor {
             handle.thread().unpark();
             let _ = handle.join();
         }
+        ryujinx_common::performance_counter::PerformanceCounter::set_speed_multiplier(1.0);
         if let Some(displays) = self.displays.take() {
             let mut d = displays.lock();
             d.set_compositor_active(false);

@@ -15,7 +15,7 @@ use std::time::Instant;
 /// HUD overlay surface width in pixels.
 pub const HUD_WIDTH: u32 = 344;
 /// HUD overlay surface height in pixels.
-pub const HUD_HEIGHT: u32 = 128;
+pub const HUD_HEIGHT: u32 = 144;
 /// Number of recent frame times retained for the sparkline and 1% low metric.
 const HISTORY_LEN: usize = 120;
 
@@ -138,6 +138,8 @@ impl HudOverlay {
         compiling_pipelines: u64,
         gpl_fast_links: u64,
         ram_mib: u64,
+        vram_used_mib: u64,
+        vram_budget_mib: u64,
     ) -> &[u8] {
         // Clear translucent card background.
         fill_rect(
@@ -207,17 +209,14 @@ impl HudOverlay {
         );
         draw_text(&mut self.canvas, 10, 25, &line2, 1, [226, 232, 240, 255]);
 
-        // Line 3: Pipelines/GPL + RAM.
+        // Line 3: Pipelines/GPL telemetry.
         let line3 = if compiling_pipelines > 0 {
             format!(
-                "PSO {} (+{}) GPL {}  RAM {}M",
-                compiled_pipelines, compiling_pipelines, gpl_fast_links, ram_mib
+                "PSO {} (+{})  GPL {}",
+                compiled_pipelines, compiling_pipelines, gpl_fast_links
             )
         } else {
-            format!(
-                "PSO {} (GPL {})  RAM {}M",
-                compiled_pipelines, gpl_fast_links, ram_mib
-            )
+            format!("PSO {} (GPL {})", compiled_pipelines, gpl_fast_links)
         };
         let pso_col = if compiling_pipelines > 0 {
             [250, 204, 21, 255]
@@ -226,9 +225,31 @@ impl HudOverlay {
         };
         draw_text(&mut self.canvas, 10, 41, &line3, 1, pso_col);
 
-        // Divider + Frametime Sparkline Box (x = 10..334, y = 58..118).
+        // Line 4: Live GPU VRAM (`VK_EXT_memory_budget`) + Process Resident RAM.
+        let (vram_str, vram_col) = if vram_budget_mib > 0 {
+            let pct = (vram_used_mib as f32) / (vram_budget_mib as f32);
+            let col = if pct >= 0.88 {
+                [248, 113, 113, 255]
+            } else if pct >= 0.70 {
+                [250, 204, 21, 255]
+            } else {
+                [125, 211, 252, 255]
+            };
+            (
+                format!(
+                    "VRAM {}/{}M  RAM {}M",
+                    vram_used_mib, vram_budget_mib, ram_mib
+                ),
+                col,
+            )
+        } else {
+            (format!("RAM {}M", ram_mib), [148, 163, 184, 255])
+        };
+        draw_text(&mut self.canvas, 10, 57, &vram_str, 1, vram_col);
+
+        // Divider + Frametime Sparkline Box (x = 10..334, y = 74..134).
         let gx = 10u32;
-        let gy = 58u32;
+        let gy = 74u32;
         let gw = 324u32;
         let gh = 60u32;
         fill_rect(&mut self.canvas, gx, gy, gw, gh, [6, 9, 16, 210]);
@@ -400,7 +421,7 @@ mod tests {
         assert!((avg_ms - 16.83).abs() < 0.2, "avg={avg_ms}");
         assert!((low_1pct - 30.0).abs() < 0.5, "1pct={low_1pct}");
 
-        let rgba = hud.render_rgba(128, 2, 120, 1024);
+        let rgba = hud.render_rgba(128, 2, 120, 1024, 1536, 8192);
         assert_eq!(rgba.len(), (HUD_WIDTH * HUD_HEIGHT * 4) as usize);
         // Check that border, text glyphs, and green sparkline pixels are present.
         let green_pixels = rgba

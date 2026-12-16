@@ -97,6 +97,12 @@ impl NativeContext {
         self.set_counter(0);
     }
 
+    /// Clear the local exclusive monitor (`LDREX`/`STREX`, `LDXR`/`STXR`) on
+    /// exception entry (`SVC`) or thread preemption, matching ARMv7/ARMv8.
+    pub fn clear_exclusive_address(&self) {
+        self.storage_mut().exclusive_address = u64::MAX;
+    }
+
     /// Raw pointer to the start of the native context storage.
     ///
     /// This pointer is passed to JIT-compiled guest functions.

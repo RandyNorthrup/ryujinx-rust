@@ -20,6 +20,48 @@ pub const MAX_RES_SCALE: f32 = 8.0;
 /// Preset resolution scale multipliers surfaced in the UI.
 pub const RES_SCALE_PRESETS: &[f32] = &[0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
 
+/// Persistent VRAM texture-cache eviction policy (`Config.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VramUsageModeConfig {
+    /// Strict eviction for 2-4 GiB GPUs / handhelds (prevents OOM).
+    Conservative,
+    /// Default balanced eviction budget.
+    #[default]
+    Balanced,
+    /// Relaxed 1.5x budget for 8+ GiB discrete GPUs.
+    Aggressive,
+    /// High-End / Leak-Guarded 2x budget (max 12 GiB).
+    HighEnd,
+}
+
+impl VramUsageModeConfig {
+    /// Converts to the GPU layer's [`ryujinx_hle::gpu_executor::VramUsageMode`].
+    #[must_use]
+    pub const fn to_gpu(self) -> ryujinx_hle::gpu_executor::VramUsageMode {
+        match self {
+            Self::Conservative => ryujinx_hle::gpu_executor::VramUsageMode::Conservative,
+            Self::Balanced => ryujinx_hle::gpu_executor::VramUsageMode::Balanced,
+            Self::Aggressive => ryujinx_hle::gpu_executor::VramUsageMode::Aggressive,
+            Self::HighEnd => ryujinx_hle::gpu_executor::VramUsageMode::HighEnd,
+        }
+    }
+}
+
+/// Supported Switch DRAM sizes (`4`, `6`, `8`, or `12` GiB).
+pub const DRAM_SIZE_OPTIONS: &[u32] = &[4, 6, 8, 12];
+
+/// Normalizes a DRAM size in GiB to one of the supported arrangements (`4`, `6`, `8`, `12`).
+#[must_use]
+pub const fn sanitize_dram_size_gib(gib: u32) -> u32 {
+    match gib {
+        4 => 4,
+        6 => 6,
+        12 => 12,
+        _ => 8,
+    }
+}
+
 /// Sanitizes a resolution scale factor into `[MIN_RES_SCALE, MAX_RES_SCALE]`,
 /// falling back to `1.0` for non-finite or non-positive values.
 #[must_use]
@@ -74,10 +116,35 @@ pub struct EmulatorConfig {
     /// Enable background/async shader & pipeline compilation (`VK_EXT_graphics_pipeline_library`).
     #[serde(default = "default_true")]
     pub enable_async_shader_compile: bool,
+    /// Optional async skip-draw shader compilation (skips draws whose shaders
+    /// are compiling in the background to eliminate first-seen shader stutter).
+    #[serde(default)]
+    pub skip_draw_while_compiling: bool,
+    /// Enable ASTC texture recompression (low-VRAM BCn mode for 4 GiB GPUs).
+    #[serde(default)]
+    pub enable_texture_recompression: bool,
+    /// VRAM texture-cache eviction policy (`Conservative`, `Balanced`, `Aggressive`, `HighEnd`).
+    #[serde(default)]
+    pub vram_usage_mode: VramUsageModeConfig,
     /// Enable high-level emulation of NVN GPU macros (`MacroHLE`).
     pub enable_macro_hle: bool,
     /// Enable Profiled Translation Cache (PTC).
     pub enable_ptc: bool,
+    /// Extended Switch DRAM pool size in GiB (`4`, `6`, `8`, or `12`; default `8`).
+    #[serde(default = "default_dram_size_gib")]
+    pub dram_size_gib: u32,
+    /// Match host system time (`true`) or shift Switch RTC by `custom_rtc_offset_secs`.
+    #[serde(default = "default_true")]
+    pub match_system_time: bool,
+    /// Signed custom RTC offset in seconds (applied when `match_system_time` is `false`).
+    #[serde(default)]
+    pub custom_rtc_offset_secs: i64,
+    /// Enable the GDB Remote Serial Protocol debugger stub on launch.
+    #[serde(default)]
+    pub enable_gdb_stub: bool,
+    /// TCP port for the GDB Remote Serial Protocol stub (`127.0.0.1:<port>`, default `5555`).
+    #[serde(default = "default_gdb_port")]
+    pub gdb_port: u16,
     /// Show the in-window Vulkan performance HUD overlay on launch (`F3` toggles).
     #[serde(default)]
     pub show_hud: bool,
@@ -86,6 +153,12 @@ pub struct EmulatorConfig {
     pub turbo_speed_multiplier: f32,
     /// Audio backend name (`"cpal"` or `"dummy"`).
     pub audio_backend: String,
+    /// Preferred host audio output device name (`""` / `"Auto"` = system default).
+    #[serde(default)]
+    pub audio_output_device: String,
+    /// Enable WSOLA adaptive audio time-stretching to prevent crackling on frame dips.
+    #[serde(default = "default_true")]
+    pub audio_time_stretching: bool,
     /// Master audio volume (`0.0..=1.0`).
     pub audio_volume: f32,
     /// System UI language name (e.g. `"AmericanEnglish"`).
@@ -104,6 +177,12 @@ pub struct EmulatorConfig {
     /// Motion / gyroscope sensitivity scale (`0.1..=4.0`).
     #[serde(default = "default_gyro_sensitivity")]
     pub gyro_sensitivity: f32,
+    /// Host controller rumble strength multiplier (`0.0..=1.0`).
+    #[serde(default = "default_rumble_strength")]
+    pub rumble_strength: f32,
+    /// Mouse-to-Stick Panning (`F7`) right-stick sensitivity (`0.1..=4.0`).
+    #[serde(default = "default_mouse_panning_sensitivity")]
+    pub mouse_panning_sensitivity: f32,
     /// Enable Cemuhook / DSU UDP motion server client.
     #[serde(default)]
     pub dsu_enabled: bool,
@@ -201,11 +280,21 @@ impl Default for EmulatorConfig {
             aspect_ratio: AspectRatio::Fixed16x9,
             enable_shader_cache: true,
             enable_async_shader_compile: true,
+            skip_draw_while_compiling: false,
+            enable_texture_recompression: false,
+            vram_usage_mode: VramUsageModeConfig::Balanced,
             enable_macro_hle: true,
             enable_ptc: true,
+            dram_size_gib: default_dram_size_gib(),
+            match_system_time: true,
+            custom_rtc_offset_secs: 0,
+            enable_gdb_stub: false,
+            gdb_port: default_gdb_port(),
             show_hud: false,
             turbo_speed_multiplier: default_turbo_multiplier(),
             audio_backend: "cpal".to_owned(),
+            audio_output_device: String::new(),
+            audio_time_stretching: true,
             audio_volume: 1.0,
             system_language: "AmericanEnglish".to_owned(),
             language_code: "en_US".to_owned(),
@@ -214,6 +303,8 @@ impl Default for EmulatorConfig {
             keyboard_as_player1: true,
             stick_deadzone: default_stick_deadzone(),
             gyro_sensitivity: default_gyro_sensitivity(),
+            rumble_strength: default_rumble_strength(),
+            mouse_panning_sensitivity: default_mouse_panning_sensitivity(),
             dsu_enabled: false,
             dsu_host: default_dsu_host(),
             dsu_port: default_dsu_port(),
@@ -269,6 +360,22 @@ const fn default_dsu_port() -> u16 {
     26760
 }
 
+const fn default_dram_size_gib() -> u32 {
+    8
+}
+
+const fn default_gdb_port() -> u16 {
+    5555
+}
+
+const fn default_rumble_strength() -> f32 {
+    1.0
+}
+
+const fn default_mouse_panning_sensitivity() -> f32 {
+    1.0
+}
+
 /// Optional per-game configuration overrides persisted to
 /// `<data_dir>/games/<title_id_hex>/Config.json`.
 ///
@@ -312,12 +419,24 @@ pub struct GameConfigOverride {
     /// Override async/background shader & pipeline compilation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_async_shader_compile: Option<bool>,
+    /// Override optional async skip-draw shader compilation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_draw_while_compiling: Option<bool>,
+    /// Override ASTC texture recompression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_texture_recompression: Option<bool>,
+    /// Override VRAM usage mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_usage_mode: Option<VramUsageModeConfig>,
     /// Override NVN `MacroHLE`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_macro_hle: Option<bool>,
     /// Override PPTC persistent CPU cache.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_ptc: Option<bool>,
+    /// Override extended DRAM pool size (`4`, `6`, `8`, `12` GiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dram_size_gib: Option<u32>,
     /// Override master audio volume (`0.0..=1.0`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_volume: Option<f32>,
@@ -345,8 +464,12 @@ impl GameConfigOverride {
             && self.aspect_ratio.is_none()
             && self.enable_shader_cache.is_none()
             && self.enable_async_shader_compile.is_none()
+            && self.skip_draw_while_compiling.is_none()
+            && self.enable_texture_recompression.is_none()
+            && self.vram_usage_mode.is_none()
             && self.enable_macro_hle.is_none()
             && self.enable_ptc.is_none()
+            && self.dram_size_gib.is_none()
             && self.audio_volume.is_none()
             && self.turbo_speed_multiplier.is_none()
             && self.show_hud.is_none()
@@ -466,11 +589,23 @@ impl GameConfigOverride {
         if let Some(v) = self.enable_async_shader_compile {
             out.enable_async_shader_compile = v;
         }
+        if let Some(v) = self.skip_draw_while_compiling {
+            out.skip_draw_while_compiling = v;
+        }
+        if let Some(v) = self.enable_texture_recompression {
+            out.enable_texture_recompression = v;
+        }
+        if let Some(v) = self.vram_usage_mode {
+            out.vram_usage_mode = v;
+        }
         if let Some(v) = self.enable_macro_hle {
             out.enable_macro_hle = v;
         }
         if let Some(v) = self.enable_ptc {
             out.enable_ptc = v;
+        }
+        if let Some(v) = self.dram_size_gib {
+            out.dram_size_gib = sanitize_dram_size_gib(v);
         }
         if let Some(v) = self.audio_volume {
             out.audio_volume = v.clamp(0.0, 1.0);
@@ -560,6 +695,9 @@ impl EmulatorConfig {
                 parsed.turbo_speed_multiplier = parsed.turbo_speed_multiplier.clamp(1.25, 4.0);
                 parsed.stick_deadzone = parsed.stick_deadzone.clamp(0.0, 0.5);
                 parsed.gyro_sensitivity = parsed.gyro_sensitivity.clamp(0.1, 4.0);
+                parsed.rumble_strength = parsed.rumble_strength.clamp(0.0, 1.0);
+                parsed.mouse_panning_sensitivity = parsed.mouse_panning_sensitivity.clamp(0.1, 4.0);
+                parsed.dram_size_gib = sanitize_dram_size_gib(parsed.dram_size_gib);
                 return Ok(parsed);
             }
             // Fall back to tolerant field-by-field migration from upstream C#
@@ -886,6 +1024,58 @@ pub fn install_firmware(source: &Path, data_dir: &Path) -> Result<(PathBuf, usiz
     Ok((dest_dir, count))
 }
 
+/// Safely extracts a Switch mod `.zip` archive into a title's mods folder
+/// (`<data_dir>/mods/contents/<base_tid>/<mod_name>/`), rejecting path
+/// traversal (`..`) entries via [`zip::read::ZipFile::enclosed_name`].
+///
+/// Returns `(installed_mod_name, extracted_file_count)`.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be opened, is empty, or fails I/O.
+pub fn install_mod_zip(zip_path: &Path, data_dir: &Path, title_id: u64) -> Result<(String, usize)> {
+    let base_tid = title_id & !0xF;
+    let mod_name = zip_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ImportedMod")
+        .to_owned();
+    let mods_root = EmulatorConfig::title_mods_dir(data_dir, base_tid);
+    let dest_root = mods_root.join(&mod_name);
+    std::fs::create_dir_all(&dest_root)?;
+
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("open mod zip {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("read mod zip {}", zip_path.display()))?;
+    let mut extracted = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = dest_root.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out_file = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+            extracted += 1;
+        }
+    }
+    anyhow::ensure!(
+        extracted > 0,
+        "mod archive {} contained no extractable files",
+        zip_path.display()
+    );
+    Ok((mod_name, extracted))
+}
+
 #[cfg(test)]
 mod tests {
     use ryujinx_common::configuration::{GraphicsBackend, LaunchMode, ScalingFilter, VSyncMode};
@@ -984,6 +1174,41 @@ mod tests {
                 .ends_with("amiibo")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_mod_zip_extracts_files_and_blocks_path_traversal() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("ryujinx_mod_zip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("60fps_mod.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("exefs/1.0.0.pchtxt", opts).unwrap();
+            zw.write_all(b"@enabled\n00000000 00000000\n").unwrap();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let tid = 0x0100_1234_5678_0000_u64;
+        let (mod_name, count) = super::install_mod_zip(&zip_path, &dir, tid).expect("install mod");
+        assert_eq!(mod_name, "60fps_mod");
+        assert_eq!(count, 1, "path-traversal entry must be rejected");
+        assert!(
+            EmulatorConfig::title_mods_dir(&dir, tid)
+                .join("60fps_mod/exefs/1.0.0.pchtxt")
+                .is_file()
+        );
+        assert!(
+            !EmulatorConfig::title_mods_dir(&dir, tid)
+                .join("escape.txt")
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

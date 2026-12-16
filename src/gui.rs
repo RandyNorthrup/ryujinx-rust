@@ -36,8 +36,9 @@ use ryujinx_input::GamepadDriver;
 use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 
 use crate::config::{
-    EmulatorConfig, GameConfigOverride, MAX_RES_SCALE, MIN_RES_SCALE, RES_SCALE_PRESETS,
-    install_firmware, install_keys, sanitize_res_scale,
+    DRAM_SIZE_OPTIONS, EmulatorConfig, GameConfigOverride, MAX_RES_SCALE, MIN_RES_SCALE,
+    RES_SCALE_PRESETS, VramUsageModeConfig, install_firmware, install_keys, install_mod_zip,
+    sanitize_dram_size_gib, sanitize_res_scale,
 };
 use crate::emulator::{LibraryEntry, scan_game_library};
 use crate::locale::{LocaleKey, LocaleManager, SUPPORTED_LOCALES};
@@ -242,6 +243,7 @@ enum UiAspect {
     Fixed16x9,
     Fixed16x10,
     Fixed21x9,
+    Fixed32x9,
     Stretched,
 }
 
@@ -251,6 +253,7 @@ impl UiAspect {
         Self::Fixed16x9,
         Self::Fixed16x10,
         Self::Fixed21x9,
+        Self::Fixed32x9,
         Self::Stretched,
     ];
 
@@ -260,7 +263,8 @@ impl UiAspect {
             AspectRatio::Fixed16x9 => Self::Fixed16x9,
             AspectRatio::Fixed16x10 => Self::Fixed16x10,
             AspectRatio::Fixed21x9 => Self::Fixed21x9,
-            AspectRatio::Fixed32x9 | AspectRatio::Stretched => Self::Stretched,
+            AspectRatio::Fixed32x9 => Self::Fixed32x9,
+            AspectRatio::Stretched => Self::Stretched,
         }
     }
 
@@ -270,6 +274,7 @@ impl UiAspect {
             Self::Fixed16x9 => AspectRatio::Fixed16x9,
             Self::Fixed16x10 => AspectRatio::Fixed16x10,
             Self::Fixed21x9 => AspectRatio::Fixed21x9,
+            Self::Fixed32x9 => AspectRatio::Fixed32x9,
             Self::Stretched => AspectRatio::Stretched,
         }
     }
@@ -282,7 +287,54 @@ impl fmt::Display for UiAspect {
             Self::Fixed16x9 => f.write_str("16:9 (Native)"),
             Self::Fixed16x10 => f.write_str("16:10"),
             Self::Fixed21x9 => f.write_str("21:9 Ultrawide"),
+            Self::Fixed32x9 => f.write_str("32:9 Super Ultrawide"),
             Self::Stretched => f.write_str("Stretch to Fit"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiVramMode {
+    Conservative,
+    Balanced,
+    Aggressive,
+    HighEnd,
+}
+
+impl UiVramMode {
+    const ALL: &'static [Self] = &[
+        Self::Conservative,
+        Self::Balanced,
+        Self::Aggressive,
+        Self::HighEnd,
+    ];
+
+    const fn from_cfg(v: VramUsageModeConfig) -> Self {
+        match v {
+            VramUsageModeConfig::Conservative => Self::Conservative,
+            VramUsageModeConfig::Balanced => Self::Balanced,
+            VramUsageModeConfig::Aggressive => Self::Aggressive,
+            VramUsageModeConfig::HighEnd => Self::HighEnd,
+        }
+    }
+
+    const fn to_cfg(self) -> VramUsageModeConfig {
+        match self {
+            Self::Conservative => VramUsageModeConfig::Conservative,
+            Self::Balanced => VramUsageModeConfig::Balanced,
+            Self::Aggressive => VramUsageModeConfig::Aggressive,
+            Self::HighEnd => VramUsageModeConfig::HighEnd,
+        }
+    }
+}
+
+impl fmt::Display for UiVramMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conservative => f.write_str("Conservative (Low VRAM / Handheld)"),
+            Self::Balanced => f.write_str("Balanced (Default)"),
+            Self::Aggressive => f.write_str("Aggressive (8 GiB+ GPU)"),
+            Self::HighEnd => f.write_str("High-End (12 GiB+ / Leak-Guarded)"),
         }
     }
 }
@@ -472,13 +524,24 @@ enum Message {
     ResScaleChanged(f32),
     CustomVsyncHzChanged(u32),
     ToggleAsyncShaders(bool),
+    ToggleSkipDraw(bool),
+    ToggleTextureRecompression(bool),
+    SelectVramMode(UiVramMode),
     ToggleShowHud(bool),
     ToggleDiscordRpc(bool),
     TurboMultiplierChanged(f32),
     ToggleShaderCache(bool),
     ToggleMacroHle(bool),
     TogglePtc(bool),
+    SelectDramSize(u32),
+    ToggleMatchSystemTime(bool),
+    AdjustRtcOffsetSecs(i64),
+    ResetRtcOffset,
+    ToggleGdbStub(bool),
+    GdbPortChanged(String),
     SelectAudio(UiAudio),
+    SelectAudioDevice(String),
+    ToggleAudioTimeStretch(bool),
     VolumeChanged(f32),
     SelectSystemRegion(&'static str),
     SelectSystemLanguage(&'static str),
@@ -502,6 +565,8 @@ enum Message {
     ToggleKeyboardP1(bool),
     DeadzoneChanged(f32),
     GyroSensitivityChanged(f32),
+    RumbleStrengthChanged(f32),
+    MousePanningSensChanged(f32),
     ToggleDsu(bool),
     DsuHostChanged(String),
     DsuPortChanged(String),
@@ -524,6 +589,7 @@ enum Message {
     RemoveDlcNsp(String, usize),
     ToggleMod(String, String, bool),
     CreateModsFolder(u64),
+    InstallModZip(u64, String),
     ToggleCheat(String, String, bool),
     CreateCheatsFolder(u64),
     PurgeTitlePptc(u64),
@@ -536,6 +602,10 @@ enum Message {
     GameOvScaling(Option<UiScaling>),
     GameOvAa(Option<UiAa>),
     GameOvAsyncShaders(Option<bool>),
+    GameOvSkipDraw(Option<bool>),
+    GameOvTextureRecomp(Option<bool>),
+    GameOvVramMode(Option<UiVramMode>),
+    GameOvDramSize(Option<u32>),
     GameOvShaderCache(Option<bool>),
     GameOvMacroHle(Option<bool>),
     GameOvPtc(Option<bool>),
@@ -562,6 +632,7 @@ struct RyujinxGui {
     selected_player: usize,
     capturing_binding: Option<String>,
     connected_gamepads: Vec<String>,
+    audio_output_devices: Vec<String>,
     external_emulators: Vec<ExternalEmulatorInstall>,
     status: String,
 }
@@ -580,6 +651,12 @@ impl RyujinxGui {
             }
         }
         let locale = LocaleManager::load(&config.language_code);
+        let mut audio_output_devices = vec!["Auto (System Default)".to_owned()];
+        for dev in ryujinx_audio::backends::cpal::CpalHardwareDeviceDriver::list_output_devices() {
+            if !audio_output_devices.contains(&dev) {
+                audio_output_devices.push(dev);
+            }
+        }
         let mut gui = Self {
             data_dir,
             cli_keys,
@@ -598,6 +675,7 @@ impl RyujinxGui {
             selected_player: 0,
             capturing_binding: None,
             connected_gamepads: Vec::new(),
+            audio_output_devices,
             external_emulators: Vec::new(),
             status: "Ready".to_owned(),
         };
@@ -866,6 +944,11 @@ impl RyujinxGui {
                 self.config.custom_vsync_interval = hz.clamp(15, 360);
             }
             Message::ToggleAsyncShaders(v) => self.config.enable_async_shader_compile = v,
+            Message::ToggleSkipDraw(v) => self.config.skip_draw_while_compiling = v,
+            Message::ToggleTextureRecompression(v) => {
+                self.config.enable_texture_recompression = v;
+            }
+            Message::SelectVramMode(m) => self.config.vram_usage_mode = m.to_cfg(),
             Message::ToggleShowHud(v) => self.config.show_hud = v,
             Message::ToggleDiscordRpc(v) => {
                 self.config.enable_discord_rpc = v;
@@ -877,7 +960,34 @@ impl RyujinxGui {
             Message::ToggleShaderCache(v) => self.config.enable_shader_cache = v,
             Message::ToggleMacroHle(v) => self.config.enable_macro_hle = v,
             Message::TogglePtc(v) => self.config.enable_ptc = v,
+            Message::SelectDramSize(gib) => {
+                self.config.dram_size_gib = sanitize_dram_size_gib(gib);
+            }
+            Message::ToggleMatchSystemTime(v) => self.config.match_system_time = v,
+            Message::AdjustRtcOffsetSecs(delta) => {
+                self.config.match_system_time = false;
+                self.config.custom_rtc_offset_secs =
+                    self.config.custom_rtc_offset_secs.saturating_add(delta);
+            }
+            Message::ResetRtcOffset => {
+                self.config.custom_rtc_offset_secs = 0;
+                self.config.match_system_time = true;
+            }
+            Message::ToggleGdbStub(v) => self.config.enable_gdb_stub = v,
+            Message::GdbPortChanged(p) => {
+                if let Ok(port) = p.trim().parse::<u16>() {
+                    self.config.gdb_port = port;
+                }
+            }
             Message::SelectAudio(a) => a.as_str().clone_into(&mut self.config.audio_backend),
+            Message::SelectAudioDevice(dev) => {
+                if dev == "Auto (System Default)" {
+                    self.config.audio_output_device.clear();
+                } else {
+                    self.config.audio_output_device = dev;
+                }
+            }
+            Message::ToggleAudioTimeStretch(v) => self.config.audio_time_stretching = v,
             Message::VolumeChanged(v) => self.config.audio_volume = v,
             Message::SelectSystemRegion(r) => r.clone_into(&mut self.config.system_region),
             Message::SelectSystemLanguage(l) => l.clone_into(&mut self.config.system_language),
@@ -1025,6 +1135,12 @@ impl RyujinxGui {
             }
             Message::GyroSensitivityChanged(v) => {
                 self.config.gyro_sensitivity = ((v * 20.0).round() / 20.0).clamp(0.1, 4.0);
+            }
+            Message::RumbleStrengthChanged(v) => {
+                self.config.rumble_strength = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
+            }
+            Message::MousePanningSensChanged(v) => {
+                self.config.mouse_panning_sensitivity = ((v * 20.0).round() / 20.0).clamp(0.1, 4.0);
             }
             Message::ToggleDsu(v) => self.config.dsu_enabled = v,
             Message::DsuHostChanged(h) => self.config.dsu_host = h,
@@ -1197,6 +1313,26 @@ impl RyujinxGui {
                     Err(err) => self.status = format!("Failed to create mods dir: {err}"),
                 }
             }
+            Message::InstallModZip(tid, tid_hex) => {
+                if let Some(zip_path) = rfd::FileDialog::new()
+                    .set_title("Install Switch Mod (.zip)")
+                    .add_filter("ZIP Mod Archive", &["zip"])
+                    .pick_file()
+                {
+                    match install_mod_zip(&zip_path, &self.data_dir, tid) {
+                        Ok((mod_name, count)) => {
+                            let list = self.config.enabled_mods.entry(tid_hex).or_default();
+                            if !list.contains(&mod_name) {
+                                list.push(mod_name.clone());
+                            }
+                            let _ = self.config.save(&self.data_dir);
+                            self.status =
+                                format!("Installed and enabled mod '{mod_name}' ({count} file(s))");
+                        }
+                        Err(err) => self.status = format!("Mod install failed: {err}"),
+                    }
+                }
+            }
             Message::ToggleCheat(tid, cheat_name, enabled) => {
                 let list = self.config.enabled_cheats.entry(tid).or_default();
                 if enabled {
@@ -1247,6 +1383,18 @@ impl RyujinxGui {
             }
             Message::GameOvAsyncShaders(v) => {
                 self.selected_game_override.enable_async_shader_compile = v;
+            }
+            Message::GameOvSkipDraw(v) => {
+                self.selected_game_override.skip_draw_while_compiling = v;
+            }
+            Message::GameOvTextureRecomp(v) => {
+                self.selected_game_override.enable_texture_recompression = v;
+            }
+            Message::GameOvVramMode(m) => {
+                self.selected_game_override.vram_usage_mode = m.map(UiVramMode::to_cfg);
+            }
+            Message::GameOvDramSize(d) => {
+                self.selected_game_override.dram_size_gib = d.map(sanitize_dram_size_gib);
             }
             Message::GameOvShaderCache(v) => self.selected_game_override.enable_shader_cache = v,
             Message::GameOvMacroHle(v) => self.selected_game_override.enable_macro_hle = v,
@@ -1838,6 +1986,68 @@ impl RyujinxGui {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
+                text("Extended Switch Memory (DRAM) & Custom RTC").size(18),
+                {
+                    let mut dram_row = row![text("DRAM Size:").width(160)]
+                        .spacing(6)
+                        .align_y(Alignment::Center);
+                    for &gib in DRAM_SIZE_OPTIONS {
+                        let lbl = match gib {
+                            8 => "8 GiB (Default)".to_owned(),
+                            12 => "12 GiB (HD Mods)".to_owned(),
+                            _ => format!("{gib} GiB"),
+                        };
+                        dram_row = dram_row.push(
+                            button(text(lbl).size(12))
+                                .style(if self.config.dram_size_gib == gib {
+                                    button::primary
+                                } else {
+                                    button::secondary
+                                })
+                                .on_press(Message::SelectDramSize(gib)),
+                        );
+                    }
+                    dram_row
+                },
+                checkbox(self.config.match_system_time)
+                    .label("Match Host System Clock (uncheck for Custom RTC Offset)")
+                    .on_toggle(Message::ToggleMatchSystemTime),
+                row![
+                    text(format!(
+                        "RTC Offset ({:+}h):",
+                        self.config.custom_rtc_offset_secs / 3600
+                    ))
+                    .width(160),
+                    button(text("-24h").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::AdjustRtcOffsetSecs(-86_400)),
+                    button(text("-1h").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::AdjustRtcOffsetSecs(-3_600)),
+                    button(text("Reset").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::ResetRtcOffset),
+                    button(text("+1h").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::AdjustRtcOffsetSecs(3_600)),
+                    button(text("+24h").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::AdjustRtcOffsetSecs(86_400)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text("Developer & Debugging (GDB Remote Stub)").size(18),
+                row![
+                    checkbox(self.config.enable_gdb_stub)
+                        .label("Enable GDB RSP Debugger Server (127.0.0.1)")
+                        .on_toggle(Message::ToggleGdbStub),
+                    text("Port:").width(45),
+                    text_input("5555", &self.config.gdb_port.to_string())
+                        .on_input(Message::GdbPortChanged)
+                        .width(80),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
                 text("Firmware & Cryptographic Keys").size(18),
                 row![
                     button(text("Install Firmware (Folder)").size(13))
@@ -2007,12 +2217,28 @@ impl RyujinxGui {
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
+                    row![
+                        text("VRAM Usage Mode:").width(180),
+                        pick_list(
+                            UiVramMode::ALL,
+                            Some(UiVramMode::from_cfg(self.config.vram_usage_mode)),
+                            Message::SelectVramMode,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
                     checkbox(self.config.enable_shader_cache)
                         .label("Enable Persistent Disk Shader Cache")
                         .on_toggle(Message::ToggleShaderCache),
                     checkbox(self.config.enable_async_shader_compile)
                         .label("Enable Async / Background Shader & GPL Pipeline Compilation")
                         .on_toggle(Message::ToggleAsyncShaders),
+                    checkbox(self.config.skip_draw_while_compiling)
+                        .label("Async Skip-Draw Shaders (Eliminate First-Seen Stutter; Brief Pop-In)")
+                        .on_toggle(Message::ToggleSkipDraw),
+                    checkbox(self.config.enable_texture_recompression)
+                        .label("Enable ASTC Texture Recompression (Low-VRAM Mode for 4 GiB GPUs)")
+                        .on_toggle(Message::ToggleTextureRecompression),
                     checkbox(self.config.enable_macro_hle)
                         .label("Enable NVN GPU Macro High-Level Emulation (MacroHLE)")
                         .on_toggle(Message::ToggleMacroHle),
@@ -2035,6 +2261,23 @@ impl RyujinxGui {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
+                row![
+                    text("Output Device:").width(180),
+                    pick_list(
+                        self.audio_output_devices.as_slice(),
+                        Some(if self.config.audio_output_device.trim().is_empty() {
+                            "Auto (System Default)".to_owned()
+                        } else {
+                            self.config.audio_output_device.clone()
+                        }),
+                        Message::SelectAudioDevice,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                checkbox(self.config.audio_time_stretching)
+                    .label("Enable WSOLA Adaptive Audio Time-Stretching (Eliminates Crackling on Frame Dips)")
+                    .on_toggle(Message::ToggleAudioTimeStretch),
                 row![
                     text(format!("Master Volume ({:.0}%):", self.config.audio_volume * 100.0))
                         .width(180),
@@ -2220,6 +2463,38 @@ impl RyujinxGui {
                         0.25_f32..=3.0_f32,
                         self.config.gyro_sensitivity,
                         Message::GyroSensitivityChanged
+                    )
+                    .step(0.05_f32)
+                    .width(240),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "Rumble Strength ({:.0}%):",
+                        self.config.rumble_strength * 100.0
+                    ))
+                    .width(180),
+                    slider(
+                        0.0_f32..=1.0_f32,
+                        self.config.rumble_strength,
+                        Message::RumbleStrengthChanged
+                    )
+                    .step(0.05_f32)
+                    .width(240),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "Mouse Panning F7 ({:.2}x):",
+                        self.config.mouse_panning_sensitivity
+                    ))
+                    .width(180),
+                    slider(
+                        0.25_f32..=3.0_f32,
+                        self.config.mouse_panning_sensitivity,
+                        Message::MousePanningSensChanged
                     )
                     .step(0.05_f32)
                     .width(240),
@@ -2520,6 +2795,9 @@ impl RyujinxGui {
                 .size(12)
                 .color(self.muted_text_color()),
             row![
+                button(text("Install Mod (.zip)...").size(13))
+                    .style(button::primary)
+                    .on_press(Message::InstallModZip(tid, tid_hex.clone())),
                 button(text("Ensure Mods Folder").size(13))
                     .style(button::secondary)
                     .on_press(Message::CreateModsFolder(tid)),
@@ -2898,6 +3176,77 @@ impl RyujinxGui {
                     "Disabled",
                     Message::GameOvAsyncShaders
                 ),
+                tri_bool(
+                    "Async Skip-Draw:",
+                    ov.skip_draw_while_compiling,
+                    "Enabled",
+                    "Disabled",
+                    Message::GameOvSkipDraw
+                ),
+                tri_bool(
+                    "ASTC Recompression:",
+                    ov.enable_texture_recompression,
+                    "Enabled",
+                    "Disabled",
+                    Message::GameOvTextureRecomp
+                ),
+                {
+                    let mut vram_row = row![text("VRAM Mode:").width(160)]
+                        .spacing(6)
+                        .align_y(Alignment::Center);
+                    vram_row = vram_row.push(
+                        button(text("Global").size(12))
+                            .style(if ov.vram_usage_mode.is_none() {
+                                button::primary
+                            } else {
+                                button::secondary
+                            })
+                            .on_press(Message::GameOvVramMode(None)),
+                    );
+                    for (m, lbl) in [
+                        (UiVramMode::Conservative, "Low"),
+                        (UiVramMode::Balanced, "Balanced"),
+                        (UiVramMode::Aggressive, "8G+"),
+                        (UiVramMode::HighEnd, "High-End"),
+                    ] {
+                        vram_row = vram_row.push(
+                            button(text(lbl).size(12))
+                                .style(if ov.vram_usage_mode == Some(m.to_cfg()) {
+                                    button::primary
+                                } else {
+                                    button::secondary
+                                })
+                                .on_press(Message::GameOvVramMode(Some(m))),
+                        );
+                    }
+                    vram_row
+                },
+                {
+                    let mut dram_row = row![text("Extended DRAM:").width(160)]
+                        .spacing(6)
+                        .align_y(Alignment::Center);
+                    dram_row = dram_row.push(
+                        button(text("Global").size(12))
+                            .style(if ov.dram_size_gib.is_none() {
+                                button::primary
+                            } else {
+                                button::secondary
+                            })
+                            .on_press(Message::GameOvDramSize(None)),
+                    );
+                    for &gib in DRAM_SIZE_OPTIONS {
+                        dram_row = dram_row.push(
+                            button(text(format!("{gib} GiB")).size(12))
+                                .style(if ov.dram_size_gib == Some(gib) {
+                                    button::primary
+                                } else {
+                                    button::secondary
+                                })
+                                .on_press(Message::GameOvDramSize(Some(gib))),
+                        );
+                    }
+                    dram_row
+                },
                 tri_bool(
                     "Disk Shader Cache:",
                     ov.enable_shader_cache,

@@ -85,10 +85,34 @@ impl VulkanRenderer {
         self.device.set_async_pipeline_compile(enabled);
     }
 
+    /// Enables or disables optional Eden/Yuzu-style skip-draw while new GPL
+    /// shader libraries compile off the GPU thread.
+    pub fn set_skip_draw_while_compiling(&self, enabled: bool) {
+        self.device.set_skip_draw_while_compiling(enabled);
+    }
+
     /// Returns whether `VK_EXT_graphics_pipeline_library` is active on this device.
     #[must_use]
     pub fn graphics_pipeline_library_supported(&self) -> bool {
         self.device.graphics_pipeline_library_supported()
+    }
+
+    /// Returns whether `VK_EXT_extended_dynamic_state` (EDS1) is active.
+    #[must_use]
+    pub fn extended_dynamic_state_supported(&self) -> bool {
+        self.device.extended_dynamic_state_supported()
+    }
+
+    /// Returns whether `VK_EXT_extended_dynamic_state2` (EDS2) is active.
+    #[must_use]
+    pub fn extended_dynamic_state2_supported(&self) -> bool {
+        self.device.extended_dynamic_state2_supported()
+    }
+
+    /// Returns whether `VK_EXT_memory_budget` live VRAM telemetry is active.
+    #[must_use]
+    pub fn memory_budget_supported(&self) -> bool {
+        self.device.memory_budget_supported()
     }
 }
 

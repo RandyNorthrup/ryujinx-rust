@@ -1586,19 +1586,17 @@ impl HostMappedAddressSpace {
     #[must_use]
     pub fn with_layout(layout: AddressSpaceLayout) -> Self {
         // The reservation spans the whole guest virtual address space, while
-        // the backing object must be at least large enough for BOTH the virtual
-        // reservation (identity-backed code/stack/shared-memory regions) AND
-        // the kernel's full 8 GiB-arrangement physical application pool
-        // (`APPLICATION_POOL_BASE + APPLICATION_POOL_SIZE` = `0x8400_0000 +
-        // 6964 MiB` = `0x2_3740_0000`). A 32-bit guest (`Addr32Bit*`) has only
-        // a 4 GiB VA reservation (`0x1_0000_0000`), so sizing the backing
-        // store to `reservation_size` truncated the physical pool at 4 GiB and
-        // caused large 32-bit heaps (e.g. Pikmin 3 Deluxe's 0x7ce0_0000 heap
-        // starting at PA 0x8400_0000 -> end 0x1_00e0_0000) to fail
-        // `MapViewOfFile3` on Windows (and risk SIGBUS on Linux). Both the
-        // reservation and backing store are sparse, so unused space costs no
-        // physical memory.
-        const MIN_BACKING_SIZE: usize = 0x2_4000_0000;
+        // the backing object must be at least large enough for:
+        // - the virtual reservation (identity-backed code/stack/TLS regions),
+        // - the kernel's maximum 12 GiB-arrangement physical application pool
+        //   (`APPLICATION_POOL_BASE + 10240 MiB` = `0x8400_0000 + 0x2_8000_0000`
+        //   = `0x3_0400_0000`), and
+        // - the dedicated 512 MiB shared-memory physical pool
+        //   (`0x3_0400_0000 .. 0x3_2400_0000`), which keeps `svcMapSharedMemory`
+        //   disjoint from live application heap pages on 32-bit and 64-bit titles.
+        // Both the reservation and backing store are sparse, so unused space
+        // costs no physical memory.
+        const MIN_BACKING_SIZE: usize = 0x3_2400_0000;
         let reservation_size = usize::try_from(layout.addr_space_end)
             .expect("guest address-space size fits the host address space");
         let backing_size = reservation_size.max(MIN_BACKING_SIZE);
@@ -1668,21 +1666,34 @@ impl HostMappedAddressSpace {
     }
 
     /// Create an independent host `PROT_READ | PROT_WRITE` `MAP_SHARED` alias
-    /// over the physical `memfd` pages backing identity-mapped guest shared
-    /// memory `[guest_va, guest_va + size)`. Returns `None` if the size/offset
-    /// is invalid or `mmap` fails.
+    /// over the contiguous physical backing pages currently mapped at
+    /// `[guest_va, guest_va + size)`. Returns `None` if the range is not
+    /// contiguously mapped, the size/offset is invalid, or mapping fails.
     #[must_use]
     pub fn map_host_rw_alias(&self, guest_va: u64, size: u64) -> Option<HostSharedMemoryView> {
         let len = usize::try_from(size).ok()?;
-        if len == 0 || len % PAGE != 0 {
+        if len == 0 || len % PAGE != 0 || guest_va % PAGE_SIZE != 0 {
             return None;
         }
-        if (guest_va as usize).saturating_add(len) > self.reservation.backing_size {
+        let pages = size / PAGE_SIZE;
+        let backing_pa = {
+            let mappings = self.reservation.mappings.lock().expect("mappings poisoned");
+            let first_pa = *mappings.get(&guest_va)?;
+            for i in 1..pages {
+                if mappings.get(&(guest_va + i * PAGE_SIZE)).copied()
+                    != Some(first_pa + i * PAGE_SIZE)
+                {
+                    return None;
+                }
+            }
+            first_pa
+        };
+        if (backing_pa as usize).saturating_add(len) > self.reservation.backing_size {
             return None;
         }
         #[cfg(unix)]
         {
-            let offset = libc::off_t::try_from(guest_va).ok()?;
+            let offset = libc::off_t::try_from(backing_pa).ok()?;
             // SAFETY: `self.reservation.backing_fd` is a valid `memfd` sized to
             // `backing_size`; mapping `[offset, offset + len)` with `MAP_SHARED`
             // yields an independent host RW alias sharing the exact same physical
@@ -1716,8 +1727,8 @@ impl HostMappedAddressSpace {
             // Without `MEM_REPLACE_PLACEHOLDER`, `MapViewOfFile3` requires
             // 64 KiB section-offset alignment. Round down and slice from `lead`.
             const GRANULARITY: u64 = 0x1_0000;
-            let aligned_off = guest_va & !(GRANULARITY - 1);
-            let lead = usize::try_from(guest_va - aligned_off).ok()?;
+            let aligned_off = backing_pa & !(GRANULARITY - 1);
+            let lead = usize::try_from(backing_pa - aligned_off).ok()?;
             let map_len = len.checked_add(lead)?;
             // SAFETY: maps an independent RW view over `backing_handle`.
             let view = unsafe {
@@ -2514,5 +2525,73 @@ mod tests {
         let mut guest_buf = [0u8; 4];
         space.read_bytes(va, &mut guest_buf);
         assert_eq!(guest_buf, [0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn host_rw_alias_uses_mapped_physical_backing_without_aliasing_heap() {
+        use super::{
+            AddressSpaceConfig, AddressSpaceType, KPageList, MemoryState, create_user_address_space,
+        };
+        let layout = create_user_address_space(&AddressSpaceConfig {
+            as_type: AddressSpaceType::Addr32BitWithoutAlias,
+            addr_space_start: 0x20_0000,
+            addr_space_end: 0x1_0000_0000,
+            code_address: 0x20_0000,
+            code_size: 0x200_0000,
+            memory_12gib: false,
+            reserved_address_space_size: 0x1_0000_0000,
+            enable_alias_region_extra_size: false,
+            aslr_offsets: [0; 4],
+        })
+        .expect("32-bit layout");
+        let mut space = HostMappedAddressSpace::with_layout(layout);
+
+        // Simulate MK8D: heap page at VA 0x7D60_4000 backed by PA 0xC160_4000
+        // (inside APPLICATION_POOL_BASE 0x8400_0000..0xFC00_0000).
+        let heap_va = 0x7D60_4000u64;
+        let colliding_pa = 0xC160_4000u64;
+        let mut heap_pages = KPageList::new();
+        heap_pages.add_range(colliding_pa, 1);
+        space
+            .page_table_mut()
+            .map_pages(
+                heap_va,
+                &heap_pages,
+                MemoryState::HEAP,
+                KMemoryPermission::READ_AND_WRITE,
+            )
+            .expect("map heap page");
+        space.write_bytes(heap_va, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // Map shared memory at VA == colliding_pa (0xC160_4000), backed by a
+        // dedicated non-overlapping physical address in the shared-memory pool.
+        let shmem_va = colliding_pa;
+        let shmem_pa = 0x3_0400_0000u64;
+        let mut shmem_pages = KPageList::new();
+        shmem_pages.add_range(shmem_pa, 2);
+        space
+            .page_table_mut()
+            .map_pages(
+                shmem_va,
+                &shmem_pages,
+                MemoryState::SHARED_MEMORY,
+                KMemoryPermission::READ_AND_WRITE,
+            )
+            .expect("map shared memory");
+
+        let mut alias = space
+            .map_host_rw_alias(shmem_va, 2 * PAGE_SIZE)
+            .expect("host RW alias over dedicated physical backing");
+        alias.as_mut_slice()[..4].copy_from_slice(&[0x17, 0x07, 0x36, 0x35]);
+
+        // Guest sees the shared-memory write at `shmem_va`, and the live heap
+        // page whose PA equals `shmem_va` is completely untouched.
+        let mut shmem_out = [0u8; 4];
+        space.read_bytes(shmem_va, &mut shmem_out);
+        assert_eq!(shmem_out, [0x17, 0x07, 0x36, 0x35]);
+
+        let mut heap_out = [0u8; 4];
+        space.read_bytes(heap_va, &mut heap_out);
+        assert_eq!(heap_out, [0xDE, 0xAD, 0xBE, 0xEF]);
     }
 }

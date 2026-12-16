@@ -105,5 +105,5 @@ mod class_id;
 
 pub use class_id::ClassId;
 pub use constants::*;
-pub use graphics_config::GraphicsConfig;
+pub use graphics_config::{GraphicsConfig, VramUsageMode};
 pub use null_renderer::NullRenderer;

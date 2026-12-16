@@ -1,0 +1,482 @@
+//! Pure-Rust adaptive WSOLA (Waveform Similarity Overlap-Add) audio
+//! time-stretcher and rate converter.
+//!
+//! Eliminates audio crackling/pops during frame-rate dips (<100% speed),
+//! keeps audio pitch-accurate and synchronized during Turbo Mode (>100% speed),
+//! handles guest/host sample-rate mismatches (e.g. 48 kHz -> 44.1 kHz), and
+//! caps maximum audio latency so cutscenes never drift behind video.
+
+#![deny(unsafe_code)]
+
+use std::collections::VecDeque;
+
+/// Target buffered latency in milliseconds (healthy operating point).
+const TARGET_LATENCY_MS: f32 = 40.0;
+/// Lower bound of the unity-speed deadband (ms): above this and below
+/// `DEADBAND_HIGH_MS` with matching sample rates, audio passes through 1:1.
+const DEADBAND_LOW_MS: f32 = 18.0;
+/// Upper bound of the unity-speed deadband (ms).
+const DEADBAND_HIGH_MS: f32 = 85.0;
+/// Maximum retained input backlog (ms); excess samples beyond this are dropped
+/// cleanly so audio never drifts seconds behind video.
+const MAX_BACKLOG_MS: f32 = 220.0;
+/// Minimum allowed playback speed multiplier (slow-down floor).
+const MIN_RATIO: f32 = 0.50;
+/// Maximum allowed playback speed multiplier (fast-forward / Turbo ceiling).
+const MAX_RATIO: f32 = 2.00;
+/// Exponential smoothing coefficient for speed ratio adjustments per callback.
+const RATIO_SMOOTH_ALPHA: f32 = 0.12;
+/// WSOLA synthesis hop size in milliseconds.
+const WSOLA_HOP_MS: f32 = 8.0;
+/// WSOLA search half-window in milliseconds for phase-coherent overlap matching.
+const WSOLA_SEARCH_MS: f32 = 4.0;
+
+/// Real-time adaptive WSOLA audio time-stretcher with zero-pop underrun decay
+/// and optional guest-to-host sample-rate adaptation.
+pub struct AdaptiveTimeStretcher {
+    guest_rate: u32,
+    host_rate: u32,
+    channels: usize,
+    /// Interleaved guest `f32` input queue.
+    input: VecDeque<f32>,
+    /// Pre-synthesized interleaved `f32` output queue (at `guest_rate`, before
+    /// any host sample-rate conversion).
+    ola_out: VecDeque<f32>,
+    /// Overlap-add tail from the previous synthesis window (`hop_frames * channels`).
+    prev_tail: Vec<f32>,
+    /// Precomputed Hann window (`2 * hop_frames` entries).
+    hann: Vec<f32>,
+    /// Synthesis hop length in frames.
+    hop_frames: usize,
+    /// WSOLA cross-correlation search tolerance in frames.
+    search_frames: usize,
+    /// Smoothed time-stretch ratio (`1.0` = real-time, `< 1.0` = slower, `> 1.0` = faster).
+    smoothed_ratio: f32,
+    /// Fractional read cursor for sample-rate conversion (`guest_rate != host_rate`).
+    resample_phase: f64,
+    /// Last output frame (for smooth exponential decay on genuine underrun).
+    last_frame: [f32; 8],
+    /// Pre-allocated linear working slice for WSOLA search (zero callback allocations).
+    work_in: Vec<f32>,
+}
+
+impl AdaptiveTimeStretcher {
+    /// Creates a new time-stretcher converting `guest_rate` -> `host_rate` for
+    /// `channels` interleaved channels (`1..=8`).
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn new(guest_rate: u32, host_rate: u32, channels: usize) -> Self {
+        let guest_rate = guest_rate.max(8_000);
+        let host_rate = host_rate.max(8_000);
+        let channels = channels.clamp(1, 8);
+        let hop_frames = (((guest_rate as f32) * WSOLA_HOP_MS / 1000.0).round() as usize).max(64);
+        let win_frames = hop_frames * 2;
+        let search_frames =
+            (((guest_rate as f32) * WSOLA_SEARCH_MS / 1000.0).round() as usize).max(16);
+
+        let mut hann = Vec::with_capacity(win_frames);
+        for i in 0..win_frames {
+            let phase = core::f32::consts::TAU * (i as f32) / (win_frames as f32);
+            hann.push(0.5 * (1.0 - phase.cos()));
+        }
+
+        let max_buf_samples = ((guest_rate as usize) / 2) * channels;
+        Self {
+            guest_rate,
+            host_rate,
+            channels,
+            input: VecDeque::with_capacity(max_buf_samples),
+            ola_out: VecDeque::with_capacity(win_frames * 4 * channels),
+            prev_tail: vec![0.0; hop_frames * channels],
+            hann,
+            hop_frames,
+            search_frames,
+            smoothed_ratio: 1.0,
+            resample_phase: 0.0,
+            last_frame: [0.0; 8],
+            work_in: Vec::with_capacity((win_frames + search_frames * 3) * channels),
+        }
+    }
+
+    /// Current smoothed time-stretch ratio (`1.0` = unity).
+    #[must_use]
+    pub const fn current_ratio(&self) -> f32 {
+        self.smoothed_ratio
+    }
+
+    /// Number of guest frames currently queued inside the stretcher's input buffer.
+    #[must_use]
+    pub fn buffered_input_frames(&self) -> usize {
+        self.input.len() / self.channels
+    }
+
+    /// Pushes interleaved guest `f32` samples into the stretcher.
+    pub fn push_input(&mut self, samples: &[f32]) {
+        self.input.extend(samples.iter().copied());
+    }
+
+    /// Discards excess backlog above [`MAX_BACKLOG_MS`] so audio latency never
+    /// grows unboundedly during heavy Turbo / pause bursts, returning the number
+    /// of guest frames dropped.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn trim_excess_backlog(&mut self) -> usize {
+        let max_frames = ((self.guest_rate as f32) * MAX_BACKLOG_MS / 1000.0) as usize;
+        let cur_frames = self.buffered_input_frames();
+        if cur_frames <= max_frames {
+            return 0;
+        }
+        let target_frames = ((self.guest_rate as f32) * TARGET_LATENCY_MS / 1000.0) as usize;
+        let drop_frames = cur_frames.saturating_sub(target_frames);
+        let drop_samples = (drop_frames * self.channels).min(self.input.len());
+        self.input.drain(..drop_samples);
+        drop_frames
+    }
+
+    /// Updates [`smoothed_ratio`](Self::current_ratio) from total pending guest
+    /// frames (`ring_buffer_frames + internal_frames`) when `stretching_enabled`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn update_ratio(&mut self, total_pending_frames: usize, stretching_enabled: bool) {
+        if !stretching_enabled {
+            self.smoothed_ratio = 1.0;
+            return;
+        }
+        let pending_ms = (total_pending_frames as f32) * 1000.0 / (self.guest_rate as f32);
+        let desired = if (DEADBAND_LOW_MS..=DEADBAND_HIGH_MS).contains(&pending_ms) {
+            1.0
+        } else if pending_ms < DEADBAND_LOW_MS {
+            // Smoothly slow down as buffer nears empty to prevent crackling.
+            let t = (pending_ms / DEADBAND_LOW_MS).clamp(0.0, 1.0);
+            (MIN_RATIO + (1.0 - MIN_RATIO) * t).clamp(MIN_RATIO, 1.0)
+        } else {
+            // Smoothly speed up when Turbo Mode or catch-up fills the buffer.
+            let excess = (pending_ms - TARGET_LATENCY_MS) / TARGET_LATENCY_MS;
+            (1.0 + 0.35 * excess).clamp(1.0, MAX_RATIO)
+        };
+        self.smoothed_ratio += (desired - self.smoothed_ratio) * RATIO_SMOOTH_ALPHA;
+        if (self.smoothed_ratio - 1.0).abs() < 0.015
+            && (DEADBAND_LOW_MS..=DEADBAND_HIGH_MS).contains(&pending_ms)
+        {
+            self.smoothed_ratio = 1.0;
+        }
+    }
+
+    /// Generates `out_frames` interleaved frames into `out` (`out.len() >= out_frames * channels`),
+    /// returning `(guest_frames_consumed, produced_non_silent_frames)`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn process(&mut self, out: &mut [f32], stretching_enabled: bool) -> usize {
+        let ch = self.channels;
+        let out_frames = out.len() / ch;
+        if out_frames == 0 {
+            return 0;
+        }
+
+        let rate_match = self.guest_rate == self.host_rate;
+        let unity_stretch = !stretching_enabled || (self.smoothed_ratio - 1.0).abs() < 1e-4;
+
+        // Fast 1:1 passthrough path when rates match and ratio is unity.
+        if rate_match && unity_stretch && self.ola_out.is_empty() {
+            let avail_frames = self.input.len() / ch;
+            let take_frames = out_frames.min(avail_frames);
+            for frame in 0..take_frames {
+                let base = frame * ch;
+                for c in 0..ch {
+                    let s = self.input.pop_front().unwrap_or(0.0);
+                    out[base + c] = s;
+                    self.last_frame[c] = s;
+                }
+            }
+            self.fill_underrun_decay(&mut out[take_frames * ch..out_frames * ch]);
+            return take_frames;
+        }
+
+        // Compute how many guest-rate frames we need in `ola_out` to produce `out_frames`.
+        let rate_step = f64::from(self.guest_rate) / f64::from(self.host_rate);
+        let needed_guest_frames = if rate_match {
+            out_frames
+        } else {
+            ((out_frames as f64) * rate_step + self.resample_phase + 2.0).ceil() as usize
+        };
+
+        let mut consumed_guest_frames = 0usize;
+        if unity_stretch {
+            while self.ola_out.len() / ch < needed_guest_frames {
+                if self.input.len() < ch {
+                    break;
+                }
+                for _ in 0..ch {
+                    if let Some(s) = self.input.pop_front() {
+                        self.ola_out.push_back(s);
+                    }
+                }
+                consumed_guest_frames += 1;
+            }
+        } else {
+            consumed_guest_frames += self.synthesize_wsola_until(needed_guest_frames);
+        }
+
+        // Emit to `out` (either direct pop if `rate_match`, or linear interpolation resampling).
+        if rate_match {
+            let avail = self.ola_out.len() / ch;
+            let take = out_frames.min(avail);
+            for frame in 0..take {
+                let base = frame * ch;
+                for c in 0..ch {
+                    let s = self.ola_out.pop_front().unwrap_or(0.0);
+                    out[base + c] = s;
+                    self.last_frame[c] = s;
+                }
+            }
+            self.fill_underrun_decay(&mut out[take * ch..out_frames * ch]);
+        } else {
+            let mut produced = 0usize;
+            for frame in 0..out_frames {
+                let idx0 = self.resample_phase.floor() as usize;
+                let frac = (self.resample_phase - (idx0 as f64)) as f32;
+                let avail_frames = self.ola_out.len() / ch;
+                if idx0 + 1 >= avail_frames {
+                    break;
+                }
+                let base = frame * ch;
+                for c in 0..ch {
+                    let s0 = self.ola_out[idx0 * ch + c];
+                    let s1 = self.ola_out[(idx0 + 1) * ch + c];
+                    let s = s0 + (s1 - s0) * frac;
+                    out[base + c] = s;
+                    self.last_frame[c] = s;
+                }
+                self.resample_phase += rate_step;
+                produced += 1;
+            }
+            let drop_frames = (self.resample_phase.floor() as usize).min(self.ola_out.len() / ch);
+            if drop_frames > 0 {
+                self.ola_out.drain(..drop_frames * ch);
+                self.resample_phase -= drop_frames as f64;
+            }
+            self.fill_underrun_decay(&mut out[produced * ch..out_frames * ch]);
+        }
+
+        consumed_guest_frames
+    }
+
+    /// Synthesizes Hann-windowed WSOLA overlap-add hops into `self.ola_out`
+    /// until `self.ola_out` holds at least `target_frames` frames (or input is
+    /// exhausted), returning the number of guest input frames consumed.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn synthesize_wsola_until(&mut self, target_frames: usize) -> usize {
+        let ch = self.channels;
+        let hop = self.hop_frames;
+        let win = hop * 2;
+        let analysis_hop = (((hop as f32) * self.smoothed_ratio).round() as usize).max(16);
+        let mut total_consumed = 0usize;
+
+        while self.ola_out.len() / ch < target_frames {
+            let avail_frames = self.input.len() / ch;
+            if avail_frames < win {
+                // Not enough frames for a full WSOLA window; drain remaining smoothly.
+                if avail_frames > 0 && self.ola_out.is_empty() {
+                    for _ in 0..(avail_frames * ch) {
+                        if let Some(s) = self.input.pop_front() {
+                            self.ola_out.push_back(s);
+                        }
+                    }
+                    total_consumed += avail_frames;
+                }
+                break;
+            }
+
+            let max_search = self.search_frames.min(avail_frames.saturating_sub(win));
+            let copy_frames = (win + max_search).min(avail_frames);
+            self.work_in.clear();
+            for i in 0..(copy_frames * ch) {
+                self.work_in.push(self.input[i]);
+            }
+
+            // Pick the offset in `0..=max_search` maximizing normalized waveform
+            // similarity against `prev_tail` (using channel 0 stride-2 for speed).
+            let mut best_off = 0usize;
+            if max_search > 0 {
+                let mut best_score = f32::NEG_INFINITY;
+                for off in (0..=max_search).step_by(2) {
+                    let mut corr = 0.0f32;
+                    let mut energy = 1e-6f32;
+                    for j in (0..hop).step_by(2) {
+                        let a = self.prev_tail[j * ch];
+                        let b = self.work_in[(off + j) * ch];
+                        corr += a * b;
+                        energy += b * b;
+                    }
+                    let score = corr / energy.sqrt();
+                    if score > best_score {
+                        best_score = score;
+                        best_off = off;
+                    }
+                }
+            }
+
+            // Overlap-add first half (`0..hop`) with `prev_tail` using Hann window.
+            for j in 0..hop {
+                let w_in = self.hann[j];
+                let w_prev = 1.0 - w_in;
+                let src_base = (best_off + j) * ch;
+                let tail_base = j * ch;
+                for c in 0..ch {
+                    let sample =
+                        self.prev_tail[tail_base + c] * w_prev + self.work_in[src_base + c] * w_in;
+                    self.ola_out.push_back(sample);
+                }
+            }
+
+            // Save second half (`hop..win`) as the next hop's overlap tail.
+            for j in 0..hop {
+                let src_base = (best_off + hop + j) * ch;
+                let tail_base = j * ch;
+                for c in 0..ch {
+                    self.prev_tail[tail_base + c] = self.work_in[src_base + c];
+                }
+            }
+
+            // Advance input queue by `analysis_hop`.
+            let advance = analysis_hop.min(avail_frames);
+            self.input.drain(..advance * ch);
+            total_consumed += advance;
+        }
+
+        total_consumed
+    }
+
+    /// Fills any trailing underrun region with a short exponential decay from
+    /// `last_frame` to `0.0` so genuine silence transitions never produce a click.
+    fn fill_underrun_decay(&mut self, tail: &mut [f32]) {
+        if tail.is_empty() {
+            return;
+        }
+        let ch = self.channels;
+        let frames = tail.len() / ch;
+        for f in 0..frames {
+            let base = f * ch;
+            for c in 0..ch {
+                self.last_frame[c] *= 0.96;
+                if self.last_frame[c].abs() < 1e-5 {
+                    self.last_frame[c] = 0.0;
+                }
+                tail[base + c] = self.last_frame[c];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdaptiveTimeStretcher;
+
+    fn sine_stereo(rate: u32, frames: usize, freq_hz: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            #[allow(clippy::cast_precision_loss)]
+            let s = (core::f32::consts::TAU * freq_hz * (i as f32) / (rate as f32)).sin() * 0.5;
+            out.push(s);
+            out.push(s);
+        }
+        out
+    }
+
+    #[test]
+    fn unity_passthrough_is_bit_exact() {
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let src = sine_stereo(48_000, 2048, 440.0);
+        st.push_input(&src);
+        st.update_ratio(2048, true);
+        assert!((st.current_ratio() - 1.0).abs() < 1e-4);
+
+        let mut out = vec![0.0f32; 512 * 2];
+        let consumed = st.process(&mut out, true);
+        assert_eq!(consumed, 512);
+        assert_eq!(&out[..], &src[..512 * 2]);
+    }
+
+    #[test]
+    fn slow_down_stretches_smoothly_without_clicks() {
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let src = sine_stereo(48_000, 4800, 440.0);
+        st.push_input(&src);
+        // Simulate low buffer (5 ms) several times so ratio smoothly drops below 1.0.
+        for _ in 0..15 {
+            st.update_ratio(240, true);
+        }
+        assert!(
+            st.current_ratio() < 0.85,
+            "expected slow-down ratio < 0.85, got {}",
+            st.current_ratio()
+        );
+
+        let mut out = vec![0.0f32; 1920 * 2];
+        let consumed = st.process(&mut out, true);
+        assert!(
+            consumed < 1920,
+            "stretching should consume fewer guest frames ({consumed}) than output (1920)"
+        );
+        // Check waveform stays bounded and smooth (no wild spike > 1.0).
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn turbo_fast_forward_and_backlog_trim_bound_latency() {
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        let huge = sine_stereo(48_000, 24_000, 440.0); // 500 ms
+        st.push_input(&huge);
+        let dropped = st.trim_excess_backlog();
+        assert!(
+            dropped > 10_000,
+            "excess backlog above 220ms must be trimmed"
+        );
+        assert!(st.buffered_input_frames() <= 4800);
+
+        for _ in 0..15 {
+            st.update_ratio(6000, true); // 125 ms buffered -> speed up
+        }
+        assert!(
+            st.current_ratio() > 1.2,
+            "expected speedup ratio > 1.2, got {}",
+            st.current_ratio()
+        );
+    }
+
+    #[test]
+    fn sample_rate_mismatch_48khz_to_44100hz_produces_clean_audio() {
+        let mut st = AdaptiveTimeStretcher::new(48_000, 44_100, 2);
+        let src = sine_stereo(48_000, 4800, 440.0);
+        st.push_input(&src);
+        let mut out = vec![0.0f32; 1024 * 2];
+        let consumed = st.process(&mut out, false);
+        assert!(consumed >= 1100);
+        let energy: f32 = out.iter().map(|s| s * s).sum();
+        assert!(energy > 10.0, "expected audible resampled signal");
+    }
+
+    #[test]
+    fn underrun_fades_smoothly_to_zero() {
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        st.push_input(&[0.8, 0.8, 0.8, 0.8]);
+        let mut out = vec![0.0f32; 256 * 2];
+        let _ = st.process(&mut out, true);
+        assert!((out[0] - 0.8).abs() < 1e-4);
+        assert!(out[4].abs() > 0.5 && out[4].abs() < 0.8);
+        assert!(out[out.len() - 1].abs() < 1e-3);
+    }
+}

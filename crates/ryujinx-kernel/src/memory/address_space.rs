@@ -305,13 +305,28 @@ pub fn create_user_address_space(
 /// mappable regions -- impossible for any real program image.
 #[must_use]
 pub fn program_address_space_layout(code_size: u64) -> AddressSpaceLayout {
+    program_address_space_layout_with_dram(code_size, false)
+}
+
+/// Builds the 64-bit user address-space layout with optional 12 GiB extended
+/// DRAM heap sizing (`0x3_0000_0000` virtual heap region instead of 6 GiB).
+///
+/// # Panics
+///
+/// Panics only if `code_size` is so large the code region cannot fit the
+/// mappable regions -- impossible for any real program image.
+#[must_use]
+pub fn program_address_space_layout_with_dram(
+    code_size: u64,
+    memory_12gib: bool,
+) -> AddressSpaceLayout {
     create_user_address_space(&AddressSpaceConfig {
         as_type: AddressSpaceType::Addr64Bit,
         addr_space_start: 0,
         addr_space_end: PROGRAM_ADDRESS_SPACE_END,
         code_address: PROGRAM_CODE_BASE,
         code_size,
-        memory_12gib: false,
+        memory_12gib,
         reserved_address_space_size: u64::MAX,
         enable_alias_region_extra_size: false,
         aslr_offsets: [0; 4],
@@ -333,13 +348,27 @@ pub fn program_address_space_layout(code_size: u64) -> AddressSpaceLayout {
 /// Panics only if `code_size` exceeds the 36-bit code region.
 #[must_use]
 pub fn program_address_space_layout_64_deprecated(code_size: u64) -> AddressSpaceLayout {
+    program_address_space_layout_64_deprecated_with_dram(code_size, false)
+}
+
+/// Builds the 36-bit ("64-bit deprecated") user address-space layout with
+/// optional 12 GiB extended DRAM heap sizing.
+///
+/// # Panics
+///
+/// Panics only if `code_size` exceeds the 36-bit code region.
+#[must_use]
+pub fn program_address_space_layout_64_deprecated_with_dram(
+    code_size: u64,
+    memory_12gib: bool,
+) -> AddressSpaceLayout {
     create_user_address_space(&AddressSpaceConfig {
         as_type: AddressSpaceType::Addr64BitDeprecated,
         addr_space_start: 0,
         addr_space_end: 0x10_0000_0000,
         code_address: PROGRAM_CODE_BASE,
         code_size,
-        memory_12gib: false,
+        memory_12gib,
         reserved_address_space_size: u64::MAX,
         enable_alias_region_extra_size: false,
         aslr_offsets: [0; 4],

@@ -39,6 +39,41 @@ pub enum CliAudioBackend {
     Dummy,
 }
 
+/// VRAM texture cache eviction policy (`--vram-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliVramMode {
+    /// Strict eviction for 2-4 GiB GPUs / handhelds (prevents OOM).
+    Conservative,
+    /// Default balanced eviction budget.
+    Balanced,
+    /// Relaxed 1.5x budget for 8+ GiB discrete GPUs.
+    Aggressive,
+    /// High-End / Leak-Guarded 2x budget (max 12 GiB).
+    HighEnd,
+}
+
+/// Display aspect ratio override (`--aspect-ratio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliAspectRatio {
+    /// 4:3 classic aspect ratio.
+    #[value(name = "4:3")]
+    Fixed4x3,
+    /// 16:9 native Switch widescreen.
+    #[value(name = "16:9")]
+    Fixed16x9,
+    /// 16:10 laptop / Steam Deck aspect ratio.
+    #[value(name = "16:10")]
+    Fixed16x10,
+    /// 21:9 ultrawide aspect ratio.
+    #[value(name = "21:9")]
+    Fixed21x9,
+    /// 32:9 super ultrawide aspect ratio.
+    #[value(name = "32:9")]
+    Fixed32x9,
+    /// Stretch to fill the presentation window.
+    Stretched,
+}
+
 /// Emulated VSync pacing mode override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliVSyncMode {
@@ -106,6 +141,42 @@ pub struct CliArgs {
     /// Disable background/async shader and GPL pipeline compilation (force synchronous compile).
     #[arg(long)]
     pub no_async_shaders: bool,
+
+    /// Enable optional async skip-draw shader compilation (skips draws whose shaders are compiling in background).
+    #[arg(long)]
+    pub async_skip_draw: bool,
+
+    /// Enable ASTC texture recompression (BCn/low-VRAM mode for 4 GiB GPUs and handhelds).
+    #[arg(long)]
+    pub texture_recompression: bool,
+
+    /// VRAM texture-cache budget policy (`conservative`, `balanced`, `aggressive`, `high-end`).
+    #[arg(long, value_enum)]
+    pub vram_mode: Option<CliVramMode>,
+
+    /// Display aspect ratio override (`4:3`, `16:9`, `16:10`, `21:9`, `32:9`, `stretched`).
+    #[arg(long, value_enum)]
+    pub aspect_ratio: Option<CliAspectRatio>,
+
+    /// Extended Switch DRAM pool size in GiB (`4`, `6`, `8`, or `12`).
+    #[arg(long)]
+    pub dram_size: Option<u32>,
+
+    /// Signed custom RTC clock offset in seconds (e.g. `86400` = +1 day, `-3600` = -1 hour).
+    #[arg(long, allow_hyphen_values = true)]
+    pub rtc_offset: Option<i64>,
+
+    /// Disable WSOLA adaptive audio time-stretching (raw buffer playback).
+    #[arg(long)]
+    pub no_audio_stretch: bool,
+
+    /// Explicit host audio output device name (`cpal` backend; omit or `auto` for default).
+    #[arg(long)]
+    pub audio_device: Option<String>,
+
+    /// Enable the GDB Remote Serial Protocol debugger stub on `127.0.0.1:<PORT>` (`0` = ephemeral port).
+    #[arg(long)]
+    pub gdb_port: Option<u16>,
 
     /// Path to an Amiibo `.bin` dump or virtual Amiibo `.json` to pre-load for `nfp:user`.
     #[arg(long)]
@@ -229,11 +300,32 @@ mod tests {
             "--show-hud",
             "--no-async-shaders",
             "--enable-cheats",
+            "--vram-mode",
+            "conservative",
+            "--aspect-ratio",
+            "21:9",
+            "--dram-size",
+            "12",
+            "--rtc-offset",
+            "-86400",
+            "--async-skip-draw",
+            "--texture-recompression",
+            "--no-audio-stretch",
+            "--gdb-port",
+            "5555",
         ])
         .expect("parse extended flags");
         assert!((args.resolution_scale.unwrap() - 1.5).abs() < 1e-5);
         assert!(args.show_hud);
         assert!(args.no_async_shaders);
         assert!(args.enable_cheats);
+        assert_eq!(args.vram_mode, Some(super::CliVramMode::Conservative));
+        assert_eq!(args.aspect_ratio, Some(super::CliAspectRatio::Fixed21x9));
+        assert_eq!(args.dram_size, Some(12));
+        assert_eq!(args.rtc_offset, Some(-86_400));
+        assert!(args.async_skip_draw);
+        assert!(args.texture_recompression);
+        assert!(args.no_audio_stretch);
+        assert_eq!(args.gdb_port, Some(5555));
     }
 }

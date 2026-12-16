@@ -334,10 +334,12 @@ impl<R: Renderer> GpuContext<R> {
         if let Some(existing) = map.get(&key) {
             return Arc::clone(existing);
         }
-        let created = Arc::new(Mutex::new(TextureCache::new(
-            Arc::clone(self),
-            Arc::clone(physical_memory),
-        )));
+        let mut tc = TextureCache::new(Arc::clone(self), Arc::clone(physical_memory));
+        if self.capabilities.lock().is_some() {
+            let cpu_bytes = ryujinx_common::system_interop::total_physical_memory_bytes();
+            tc.initialize(cpu_bytes);
+        }
+        let created = Arc::new(Mutex::new(tc));
         map.insert(key, Arc::clone(&created));
         created
     }

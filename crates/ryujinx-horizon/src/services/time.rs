@@ -164,6 +164,9 @@ pub struct TimeShared {
     /// Steady-clock time point (seconds) at which automatic correction was last
     /// updated.
     automatic_correction_updated_time: AtomicI64,
+    /// Signed custom RTC offset (in seconds) added on top of the backing clock
+    /// (`0` = match host system time).
+    clock_offset_secs: AtomicI64,
     /// Device time-zone state (C# `TimeZoneManager` + the `TimeZoneContentManager`
     /// location cache).
     time_zone: parking_lot::Mutex<TimeZoneState>,
@@ -201,8 +204,21 @@ impl TimeShared {
             steady_origin: Instant::now(),
             automatic_correction_enabled: AtomicBool::new(false),
             automatic_correction_updated_time: AtomicI64::new(0),
+            clock_offset_secs: AtomicI64::new(0),
             time_zone: parking_lot::Mutex::new(TimeZoneState::default()),
         }
+    }
+
+    /// Sets the signed custom RTC offset (in seconds) applied to all system,
+    /// local, network, and RTC clocks (`0` = match host system time).
+    pub fn set_clock_offset_secs(&self, offset_secs: i64) {
+        self.clock_offset_secs.store(offset_secs, Ordering::Release);
+    }
+
+    /// Returns the active signed custom RTC offset in seconds.
+    #[must_use]
+    pub fn clock_offset_secs(&self) -> i64 {
+        self.clock_offset_secs.load(Ordering::Acquire)
     }
 
     /// Install the firmware `TimeZoneBinary` database and set the device zone.
@@ -238,9 +254,12 @@ impl TimeShared {
         true
     }
 
-    /// The current POSIX time, as the signed seconds the protocol uses.
+    /// The current POSIX time, as the signed seconds the protocol uses,
+    /// shifted by the configured custom RTC offset.
     fn posix(&self) -> i64 {
-        i64::try_from(self.clock.posix()).unwrap_or(i64::MAX)
+        let base = i64::try_from(self.clock.posix()).unwrap_or(i64::MAX);
+        let offset = self.clock_offset_secs.load(Ordering::Acquire);
+        base.saturating_add(offset).max(0)
     }
 
     /// The steady-clock current time point in seconds (host-monotonic since the
@@ -535,7 +554,8 @@ impl IpcService for TimeService {
         }
         // GetStandardSteadyClockRtcValue (51, 9.0.0+) -> u64.
         if ctx.command_id == command::GET_STANDARD_STEADY_CLOCK_RTC_VALUE {
-            return ServiceReply::ok(self.shared.clock.posix().to_le_bytes().to_vec());
+            let rtc = u64::try_from(self.shared.posix()).unwrap_or(0);
+            return ServiceReply::ok(rtc.to_le_bytes().to_vec());
         }
         // IsStandardUserSystemClockAutomaticCorrectionEnabled (100) -> bool.
         if ctx.command_id == command::IS_STANDARD_USER_SYSTEM_CLOCK_AUTOMATIC_CORRECTION_ENABLED {
@@ -1582,5 +1602,25 @@ mod tests {
             super::calculate_span_between(&s1, &s2),
             Ok(32 * 1_000_000_000)
         );
+    }
+
+    #[test]
+    fn custom_rtc_clock_offset_shifts_posix_rtc_and_shared_memory() {
+        let ts = shared();
+        let base_posix = ts.posix();
+        let day: i64 = 86_400;
+        ts.set_clock_offset_secs(day);
+        assert_eq!(ts.clock_offset_secs(), day);
+        assert_eq!(ts.posix(), base_posix + day);
+
+        let mut svc = TimeService::new(Arc::clone(&ts), permission::USER);
+        let rtc = call(&mut svc, command::GET_STANDARD_STEADY_CLOCK_RTC_VALUE, &[]);
+        assert_eq!(rtc.result, 0);
+        let rtc_secs = u64::from_le_bytes(rtc.output[0..8].try_into().unwrap());
+        assert_eq!(rtc_secs, u64::try_from(base_posix + day).unwrap());
+
+        // Negative offsets are supported too (e.g. Animal Crossing time travel).
+        ts.set_clock_offset_secs(-day);
+        assert_eq!(ts.posix(), base_posix - day);
     }
 }

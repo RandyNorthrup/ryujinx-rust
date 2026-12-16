@@ -363,6 +363,16 @@ pub struct KernelContext {
     /// Monotonic context-switch tick incremented whenever a core's selected
     /// thread changes (used for `KThread.last_scheduled_time` in load-balancing).
     sched_clock: u64,
+    /// Configured application physical memory pool size in bytes (`4/6/8/12 GiB`
+    /// DRAM arrangement).
+    application_pool_size: u64,
+    /// Free contiguous physical spans inside `SHARED_MEMORY_POOL_BASE` for
+    /// `svcMapSharedMemory` backing so shared-memory regions never physically
+    /// alias `APPLICATION_POOL_BASE` heap pages.
+    shared_memory_free: Vec<(u64, u64)>,
+    /// Active `(pid, va) -> (pa, size)` shared-memory physical backing records
+    /// so `unmap_shared_memory` reclaims physical spans cleanly.
+    shared_memory_mappings: HashMap<(u64, u64), (u64, u64)>,
 }
 
 /// Bit 30 of a userspace mutex lock word: set when threads are still queued
@@ -461,13 +471,47 @@ const APPLICATION_POOL_BASE: u64 = 0x8400_0000;
 /// The backing object is sparse, so the unused tail costs no host memory.
 const APPLICATION_POOL_SIZE: u64 = 6964 * 1024 * 1024;
 
+/// Physical base of the dedicated shared-memory backing pool (`512 MiB` above
+/// the maximum 12 GiB application pool `0x8400_0000 + 10240 MiB = 0x3_0400_0000`).
+/// Disjoint from both identity-backed code/stack/TLS regions (32-bit `< 1 GiB`,
+/// 36-bit `< 2 GiB`, 39-bit code `< 2 GiB` and stack/TLS `>= 64 GiB`) and the
+/// application heap pool (`0x8400_0000..0x3_0400_0000`), preventing shared
+/// memory mapped at ASLR addresses (e.g. `0xB800_0000..0xFC00_0000` on 32-bit
+/// titles like *Mario Kart 8 Deluxe*) from physically overwriting live heap RAM.
+const SHARED_MEMORY_POOL_BASE: u64 = 0x3_0400_0000;
+
+/// Size of the dedicated shared-memory backing pool (`512 MiB`, sparse).
+const SHARED_MEMORY_POOL_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Maps a Switch DRAM size (`4`, `6`, `8`, or `12` GiB) to the kernel's
+/// application physical memory pool size in bytes, mirroring Horizon's
+/// `KSystemControl::GetApplicationPoolSize` (`MemoryArrange4GiB` = 3285 MiB,
+/// `MemoryArrange6GiB` = 4916 MiB, `MemoryArrange8GiB` = 6964 MiB, and
+/// `MemoryArrange12GiB` = 10240 MiB for HD texture packs / heavy mods).
+#[must_use]
+pub const fn dram_pool_size_bytes(dram_gib: u32) -> u64 {
+    match dram_gib {
+        4 => 3285 * 1024 * 1024,
+        6 => 4916 * 1024 * 1024,
+        12 => 10_240 * 1024 * 1024,
+        _ => APPLICATION_POOL_SIZE,
+    }
+}
+
 impl KernelContext {
-    /// Creates a kernel context for `cores` CPU cores.
+    /// Creates a kernel context for `cores` CPU cores using the default 8 GiB
+    /// DRAM arrangement.
     #[must_use]
     pub fn new(cores: usize) -> Self {
-        // A single application memory pool (8 GiB arrangement) for heap/process
-        // pages -- large enough to back a game's full physical-memory heap arena.
-        let pool = KMemoryRegionManager::new(APPLICATION_POOL_BASE, APPLICATION_POOL_SIZE);
+        Self::with_dram_gib(cores, 8)
+    }
+
+    /// Creates a kernel context for `cores` CPU cores with an explicit Switch
+    /// DRAM size (`4`, `6`, `8`, or `12` GiB).
+    #[must_use]
+    pub fn with_dram_gib(cores: usize, dram_gib: u32) -> Self {
+        let application_pool_size = dram_pool_size_bytes(dram_gib);
+        let pool = KMemoryRegionManager::new(APPLICATION_POOL_BASE, application_pool_size);
         Self {
             scheduler: KScheduler::new(cores),
             memory_manager: KMemoryManager::new(vec![pool]),
@@ -492,7 +536,63 @@ impl KernelContext {
             next_object_id: 1,
             system_tick: 0,
             sched_clock: 0,
+            application_pool_size,
+            shared_memory_free: vec![(SHARED_MEMORY_POOL_BASE, SHARED_MEMORY_POOL_SIZE)],
+            shared_memory_mappings: HashMap::new(),
         }
+    }
+
+    /// Allocate a contiguous `size`-byte physical run from the dedicated
+    /// shared-memory backing pool (first-fit).
+    fn alloc_shared_memory_pa(&mut self, size: u64) -> Result<u64, ryujinx_horizon_common::Result> {
+        for idx in 0..self.shared_memory_free.len() {
+            let (base, len) = self.shared_memory_free[idx];
+            if len >= size {
+                if len == size {
+                    self.shared_memory_free.remove(idx);
+                } else {
+                    self.shared_memory_free[idx] = (base + size, len - size);
+                }
+                return Ok(base);
+            }
+        }
+        Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY)
+    }
+
+    /// Return a previously allocated `[pa, pa + size)` span to the shared-memory
+    /// free list, coalescing adjacent spans.
+    fn free_shared_memory_pa(&mut self, pa: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let pos = self
+            .shared_memory_free
+            .partition_point(|&(start, _)| start < pa);
+        self.shared_memory_free.insert(pos, (pa, size));
+        // Coalesce with next span.
+        if pos + 1 < self.shared_memory_free.len() {
+            let (cur_s, cur_l) = self.shared_memory_free[pos];
+            let (next_s, next_l) = self.shared_memory_free[pos + 1];
+            if cur_s + cur_l == next_s {
+                self.shared_memory_free[pos] = (cur_s, cur_l + next_l);
+                self.shared_memory_free.remove(pos + 1);
+            }
+        }
+        // Coalesce with previous span.
+        if pos > 0 {
+            let (prev_s, prev_l) = self.shared_memory_free[pos - 1];
+            let (cur_s, cur_l) = self.shared_memory_free[pos];
+            if prev_s + prev_l == cur_s {
+                self.shared_memory_free[pos - 1] = (prev_s, prev_l + cur_l);
+                self.shared_memory_free.remove(pos);
+            }
+        }
+    }
+
+    /// Configured application physical memory pool size in bytes.
+    #[must_use]
+    pub const fn application_pool_size(&self) -> u64 {
+        self.application_pool_size
     }
 
     /// Current monotonic 19.2 MHz Switch system tick (`CNTFREQ_EL0`).
@@ -964,12 +1064,10 @@ impl KernelContext {
     }
 
     /// Maps a service-owned shared-memory region into `pid`'s address space at
-    /// `va` as [`MemoryState::SHARED_MEMORY`] (`svcMapSharedMemory`). The region's
-    /// physical pages are identity-backed (like
-    /// [`map_process_region`](Self::map_process_region)) so committing them here
-    /// makes the range accessible to the JIT, and the process page table becomes
-    /// the single authority on the `SharedMemory` state a later `svcQueryMemory`
-    /// reports.
+    /// `va` as [`MemoryState::SHARED_MEMORY`] (`svcMapSharedMemory`). The region
+    /// is backed by contiguous physical pages allocated from the dedicated
+    /// `SHARED_MEMORY_POOL_BASE` pool (disjoint from the application heap pool)
+    /// so ASLR shared-memory mappings can never physically alias live heap pages.
     ///
     /// The pages are mapped **read-write** so the owning service can populate the
     /// region; the caller tightens the protection to the guest's requested
@@ -979,7 +1077,8 @@ impl KernelContext {
     /// # Errors
     ///
     /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown,
-    /// `size` is not a non-zero page multiple, or the target range is not free.
+    /// `size` is not a non-zero page multiple, the shared-memory pool is full,
+    /// or the target range is not free.
     pub fn map_shared_memory(
         &mut self,
         pid: u64,
@@ -989,13 +1088,29 @@ impl KernelContext {
         if size == 0 || size % PAGE_SIZE != 0 {
             return Err(ryujinx_horizon_common::kernel_result::INVALID_SIZE);
         }
-        self.map_process_region(
-            pid,
-            va,
-            size / PAGE_SIZE,
-            MemoryState::SHARED_MEMORY,
-            KMemoryPermission::READ_AND_WRITE,
-        )
+        if !self.processes.contains_key(&pid) {
+            return Err(ryujinx_horizon_common::kernel_result::INVALID_HANDLE);
+        }
+        let pa = self.alloc_shared_memory_pa(size)?;
+        let mut list = KPageList::new();
+        list.add_range(pa, size / PAGE_SIZE);
+        let map_res = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?
+            .page_table
+            .map_pages(
+                va,
+                &list,
+                MemoryState::SHARED_MEMORY,
+                KMemoryPermission::READ_AND_WRITE,
+            );
+        if let Err(err) = map_res {
+            self.free_shared_memory_pa(pa, size);
+            return Err(err);
+        }
+        self.shared_memory_mappings.insert((pid, va), (pa, size));
+        Ok(())
     }
 
     /// Sets the protection of a mapped region in `pid` to `permission` -- used to
@@ -1048,8 +1163,11 @@ impl KernelContext {
             .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
         process
             .page_table
-            .unmap_pages(va, size / PAGE_SIZE, MemoryState::SHARED_MEMORY)
-            .map(|_| ())
+            .unmap_pages(va, size / PAGE_SIZE, MemoryState::SHARED_MEMORY)?;
+        if let Some((pa, mapped_size)) = self.shared_memory_mappings.remove(&(pid, va)) {
+            self.free_shared_memory_pa(pa, mapped_size);
+        }
+        Ok(())
     }
 
     /// Creates a thread in `pid` (initially paused) and registers it.
@@ -3433,7 +3551,8 @@ impl KernelContext {
                 .get(&pid)
                 .map_or(Err(kernel_result::INVALID_HANDLE), |process| {
                     let layout = process.page_table.layout();
-                    let total_memory = layout.heap_region_end - layout.heap_region_start;
+                    let total_memory = (layout.heap_region_end - layout.heap_region_start)
+                        .min(self.application_pool_size);
                     let used_memory = process.image_and_stack_size + process.heap_size;
                     let system_resource = process.system_resource_size;
                     match info_id {
@@ -6381,6 +6500,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_memory_pool_allocates_disjoint_from_application_heap_and_coalesces() {
+        let (mut kernel, pid, _tid) = kernel_with_thread();
+        let va1 = kernel
+            .process(pid)
+            .unwrap()
+            .page_table
+            .layout()
+            .stack_region_start;
+        let va2 = va1 + 0x4000;
+
+        kernel
+            .map_shared_memory(pid, va1, 0x2000)
+            .expect("map first shmem");
+        kernel
+            .map_shared_memory(pid, va2, 0x4000)
+            .expect("map second shmem");
+
+        let (pa1, sz1) = kernel.shared_memory_mappings[&(pid, va1)];
+        let (pa2, sz2) = kernel.shared_memory_mappings[&(pid, va2)];
+        assert!(pa1 >= super::SHARED_MEMORY_POOL_BASE);
+        assert_eq!(sz1, 0x2000);
+        assert_eq!(pa2, pa1 + 0x2000);
+        assert_eq!(sz2, 0x4000);
+
+        // Unmapping both regions returns and coalesces the entire pool.
+        kernel
+            .unmap_shared_memory(pid, va1, 0x2000)
+            .expect("unmap first");
+        kernel
+            .unmap_shared_memory(pid, va2, 0x4000)
+            .expect("unmap second");
+        assert_eq!(
+            kernel.shared_memory_free,
+            vec![(
+                super::SHARED_MEMORY_POOL_BASE,
+                super::SHARED_MEMORY_POOL_SIZE
+            )]
+        );
+    }
+
+    #[test]
     fn create_session_and_core_mask_via_svc() {
         let (mut kernel, pid, tid) = kernel_with_thread();
         let mut guest = MockGuest::new();
@@ -7055,5 +7215,42 @@ mod tests {
         assert_eq!(kernel.thread(tid).unwrap().priority, 42);
         assert_eq!(kernel.thread(tid).unwrap().active_core, 2);
         assert_eq!(kernel.thread(tid).unwrap().affinity_mask, 0b0100);
+    }
+
+    #[test]
+    fn extended_dram_modes_configure_pool_and_get_info() {
+        for (dram_gib, expected_pool) in [
+            (4, 3285 * 1024 * 1024),
+            (6, 4916 * 1024 * 1024),
+            (8, 6964 * 1024 * 1024),
+            (12, 10_240 * 1024 * 1024),
+        ] {
+            let mut kernel = KernelContext::with_dram_gib(4, dram_gib);
+            assert_eq!(kernel.application_pool_size(), expected_pool);
+            let mut caps = KProcessCapabilities::default();
+            caps.svc_access_mask.fill(0xFF);
+            let layout =
+                crate::memory::program_address_space_layout_with_dram(0x20_0000, dram_gib >= 12);
+            let pid = kernel
+                .create_process_with_backend_and_layout(
+                    1,
+                    "dram_test",
+                    caps,
+                    Box::new(crate::memory::NullBackend),
+                    layout,
+                )
+                .unwrap();
+            let tid = kernel.create_thread(pid, "main", 0x1000, 0, 0x8000, 44, 0);
+            kernel.start_thread(tid);
+            let mut guest = MockGuest::new();
+            guest.write_register(1, super::info::TOTAL_MEMORY_SIZE);
+            guest.write_register(2, SELF_PROCESS_HANDLE as u64);
+            guest.write_register(3, 0);
+            kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0);
+            let expected_total =
+                (layout.heap_region_end - layout.heap_region_start).min(expected_pool);
+            assert_eq!(guest.read_register(1), expected_total);
+        }
     }
 }

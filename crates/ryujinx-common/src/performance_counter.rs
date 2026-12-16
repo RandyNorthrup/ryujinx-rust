@@ -41,8 +41,20 @@ static JIT_PAUSED_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 /// [`NOT_PAUSED`] when no foreground JIT compile is active.
 static JIT_PAUSE_START_NS: AtomicU64 = AtomicU64::new(NOT_PAUSED);
 
-/// Serializes `0 -> 1` and `1 -> 0` pause transitions on the cold JIT compile path.
+/// Serializes `0 -> 1` and `1 -> 0` pause transitions and speed-multiplier
+/// changes on the guest virtual clock.
 static JIT_CLOCK_LOCK: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+
+/// Guest clock speed multiplier encoded in thousandths (`1000` = `1.000x`,
+/// clamped to `250..=4000` = `0.25x..=4.00x`). Protected for writes by
+/// [`JIT_CLOCK_LOCK`] + [`JIT_CLOCK_SEQ`].
+static SPEED_MULT_X1000: AtomicU32 = AtomicU32::new(1000);
+
+/// Unscaled JIT-free guest nanoseconds at the last speed-multiplier transition.
+static SPEED_BASE_RAW_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Scaled virtual guest nanoseconds at the last speed-multiplier transition.
+static SPEED_BASE_SCALED_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Lock-free RAII guard tracking an active foreground Tier-0 JIT compilation.
 ///
@@ -156,6 +168,9 @@ impl PerformanceCounter {
             }
             let paused_total = JIT_PAUSED_TOTAL_NS.load(Ordering::Acquire);
             let pause_start = JIT_PAUSE_START_NS.load(Ordering::Acquire);
+            let mult_x1000 = SPEED_MULT_X1000.load(Ordering::Acquire);
+            let base_raw = SPEED_BASE_RAW_NS.load(Ordering::Acquire);
+            let base_scaled = SPEED_BASE_SCALED_NS.load(Ordering::Acquire);
             let now = Self::elapsed_nanoseconds();
             let seq2 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
             if seq1 == seq2 {
@@ -164,9 +179,83 @@ impl PerformanceCounter {
                 } else {
                     now
                 };
-                return effective_now.saturating_sub(paused_total);
+                let raw_guest_ns = effective_now.saturating_sub(paused_total);
+                if mult_x1000 == 1000 && base_raw == 0 && base_scaled == 0 {
+                    return raw_guest_ns;
+                }
+                let delta = raw_guest_ns.saturating_sub(base_raw);
+                let scaled_delta = if mult_x1000 == 1000 {
+                    delta
+                } else {
+                    u64::try_from(u128::from(delta).saturating_mul(u128::from(mult_x1000)) / 1000)
+                        .unwrap_or(u64::MAX)
+                };
+                return base_scaled.saturating_add(scaled_delta);
             }
         }
+    }
+
+    /// Sets the live CPU tick-rate speed multiplier (`0.25..=4.0`, default
+    /// `1.0`) for true Turbo Mode / Slow-Motion across `CNTPCT_EL0`,
+    /// `svcGetSystemTick`, `KTimeManager`, and VSync pacing.
+    ///
+    /// Strictly monotonic across arbitrary live transitions; no-op fast path
+    /// when the rounded multiplier is unchanged.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn set_speed_multiplier(multiplier: f32) {
+        let clamped = if multiplier.is_finite() {
+            multiplier.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let new_mult_x1000 = ((clamped * 1000.0).round() as u32).clamp(250, 4000);
+        if SPEED_MULT_X1000.load(Ordering::Acquire) == new_mult_x1000 {
+            return;
+        }
+        let _active = JIT_CLOCK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old_mult_x1000 = SPEED_MULT_X1000.load(Ordering::Relaxed);
+        if old_mult_x1000 == new_mult_x1000 {
+            return;
+        }
+        JIT_CLOCK_SEQ.fetch_add(1, Ordering::AcqRel);
+        let paused_total = JIT_PAUSED_TOTAL_NS.load(Ordering::Relaxed);
+        let pause_start = JIT_PAUSE_START_NS.load(Ordering::Relaxed);
+        let now = Self::elapsed_nanoseconds();
+        let effective_now = if pause_start != NOT_PAUSED {
+            pause_start.min(now)
+        } else {
+            now
+        };
+        let raw_guest_ns = effective_now.saturating_sub(paused_total);
+        let old_base_raw = SPEED_BASE_RAW_NS.load(Ordering::Relaxed);
+        let old_base_scaled = SPEED_BASE_SCALED_NS.load(Ordering::Relaxed);
+        let delta = raw_guest_ns.saturating_sub(old_base_raw);
+        let scaled_delta = if old_mult_x1000 == 1000 {
+            delta
+        } else {
+            u64::try_from(u128::from(delta).saturating_mul(u128::from(old_mult_x1000)) / 1000)
+                .unwrap_or(u64::MAX)
+        };
+        let current_scaled = old_base_scaled.saturating_add(scaled_delta);
+        SPEED_BASE_RAW_NS.store(raw_guest_ns, Ordering::Release);
+        SPEED_BASE_SCALED_NS.store(current_scaled, Ordering::Release);
+        SPEED_MULT_X1000.store(new_mult_x1000, Ordering::Release);
+        JIT_CLOCK_SEQ.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns the active CPU tick-rate speed multiplier (`0.25..=4.0`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn speed_multiplier() -> f32 {
+        SPEED_MULT_X1000.load(Ordering::Acquire) as f32 / 1000.0
+    }
+
+    /// Returns the active CPU tick-rate speed multiplier in thousandths (`1000` = `1.0x`).
+    #[must_use]
+    pub fn speed_multiplier_x1000() -> u32 {
+        SPEED_MULT_X1000.load(Ordering::Acquire)
     }
 
     /// Unified monotonic 19.2 MHz Switch system counter shared by both
@@ -354,5 +443,30 @@ mod tests {
             "guest_elapsed_nanoseconds must resume advancing once JIT compile finishes"
         );
         assert!(!PerformanceCounter::is_jit_compile_burst_active(1_000_000));
+    }
+
+    #[test]
+    fn speed_multiplier_scales_guest_clock_monotonically() {
+        let _lock = JIT_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PerformanceCounter::set_speed_multiplier(1.0);
+        let t0 = PerformanceCounter::guest_elapsed_nanoseconds();
+        PerformanceCounter::set_speed_multiplier(2.0);
+        assert!((PerformanceCounter::speed_multiplier() - 2.0).abs() < 1e-3);
+        let t1 = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert!(t1 >= t0, "transition 1x -> 2x must be monotonic");
+        let wall_start = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let wall_ns = u64::try_from(wall_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let t2 = PerformanceCounter::guest_elapsed_nanoseconds();
+        let guest_delta = t2.saturating_sub(t1);
+        assert!(
+            guest_delta > wall_ns.saturating_mul(3) / 2,
+            "at 2.0x speed, guest delta ({guest_delta}ns) must clearly exceed 1.5x wall ({wall_ns}ns)"
+        );
+        PerformanceCounter::set_speed_multiplier(1.0);
+        let t3 = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert!(t3 >= t2, "transition 2x -> 1x must be monotonic");
     }
 }

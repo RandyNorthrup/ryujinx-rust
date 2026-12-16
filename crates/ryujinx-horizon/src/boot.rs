@@ -137,6 +137,9 @@ pub struct BootConfig {
     /// rather than a frozen [`FixedClock`]. Defaults to `false` for deterministic
     /// tests; real firmware/application boots enable it.
     pub use_host_clock: bool,
+    /// Signed custom RTC offset (in seconds) applied on top of the system clock
+    /// (`0` = match host system time).
+    pub clock_offset_secs: i64,
     /// Registered account users.
     pub users: Vec<UserId>,
     /// The loaded application's control (`control.nacp`) properties.
@@ -176,6 +179,9 @@ pub struct BootConfig {
     /// Optional persistent user-channel stack + program-relaunch state shared
     /// across sub-program launches (`ExecuteProgram` / `UnpopToUserChannel`).
     pub user_channel: Option<crate::services::am::SharedUserChannelPersistence>,
+    /// Optional default text supplied to the Software Keyboard (`swkbd`) applet
+    /// (typically the active user's profile nickname instead of `"Ryujinx"`).
+    pub keyboard_default_text: Option<String>,
 }
 
 /// A placeholder guest-memory accessor for the audio services.
@@ -207,6 +213,7 @@ impl Default for BootConfig {
             },
             posix_time: 1_700_000_000,
             use_host_clock: false,
+            clock_offset_secs: 0,
             users: vec![0x1111_1111_1111_1111_1111_1111_1111_1111],
             app_control: ApplicationControl::default(),
             restrictions: false,
@@ -220,6 +227,7 @@ impl Default for BootConfig {
             gpu_syncpoints: None,
             gamepad_driver: None,
             user_channel: None,
+            keyboard_default_text: None,
         }
     }
 }
@@ -339,6 +347,7 @@ impl ServiceHost {
         let (displays, vsync_event) = build_display_stack(&config);
         let applet_context = AppletContext {
             selected_user: config.users.first().copied(),
+            keyboard_text: config.keyboard_default_text.clone(),
             ..Default::default()
         };
         // The save-data store + running-application program id, shared between
@@ -374,6 +383,7 @@ impl ServiceHost {
             &mut boot_order,
             config.posix_time,
             config.use_host_clock,
+            config.clock_offset_secs,
         );
         register(
             &mut server,
@@ -715,6 +725,11 @@ impl ServiceHost {
     ) -> bool {
         self.time_shared
             .set_time_zone_database(location_names, blobs, config_location)
+    }
+
+    /// Sets the signed custom RTC offset in seconds (`0` = match host system time).
+    pub fn set_clock_offset_secs(&self, offset_secs: i64) {
+        self.time_shared.set_clock_offset_secs(offset_secs);
     }
 
     /// A clone of the display vsync event (`Horizon.VsyncEvent`). Pass it to
@@ -1121,6 +1136,7 @@ fn register_time(
     order: &mut Vec<String>,
     posix_time: u64,
     use_host_clock: bool,
+    clock_offset_secs: i64,
 ) -> Arc<TimeShared> {
     let clock: Box<dyn Clock> = if use_host_clock {
         Box::new(HostClock)
@@ -1128,6 +1144,9 @@ fn register_time(
         Box::new(FixedClock(posix_time))
     };
     let time_shared = Arc::new(TimeShared::new(clock));
+    if clock_offset_secs != 0 {
+        time_shared.set_clock_offset_secs(clock_offset_secs);
+    }
     for (port, permissions) in [
         ("time:a", time_permission::ADMIN),
         ("time:r", time_permission::REPAIR),

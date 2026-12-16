@@ -74,11 +74,11 @@ pub const fn emit_csdb_32(_ctx: &mut ArmEmitterContext) {
     // No-op.
 }
 
-pub const fn emit_dmb_32(ctx: &mut ArmEmitterContext) {
+pub fn emit_dmb_32(ctx: &mut ArmEmitterContext) {
     emit_barrier(ctx);
 }
 
-pub const fn emit_dsb_32(ctx: &mut ArmEmitterContext) {
+pub fn emit_dsb_32(ctx: &mut ArmEmitterContext) {
     emit_barrier(ctx);
 }
 
@@ -311,6 +311,6 @@ fn emit_ex_store(ctx: &mut ArmEmitterContext, size: i32, acc_type: AccessType) {
     }
 }
 
-const fn emit_barrier(_ctx: &mut ArmEmitterContext) {
-    // Note: This barrier is most likely not necessary for software MMU.
+fn emit_barrier(ctx: &mut ArmEmitterContext) {
+    ctx.ctx.memory_barrier();
 }

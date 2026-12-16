@@ -15,17 +15,20 @@ use std::sync::Arc;
 
 use ryujinx_graphics_gal::Renderer;
 
+use crate::graphics_config::VramUsageMode;
 use crate::image::lru_list::LruList;
 use crate::image::texture::Texture;
 
 /// Minimum number of cached textures before memory-pressure eviction kicks in.
 const MIN_COUNT_FOR_DELETION: usize = 32;
-/// Hard cap on the number of cached textures.
+/// Default hard cap on the number of cached textures.
 const MAX_CAPACITY: usize = 2048;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Cache size floor.
 const MIN_TEXTURE_SIZE_CAPACITY: u64 = 512 * 1024 * 1024;
+/// Cache size floor in conservative VRAM mode.
+const CONSERVATIVE_MIN_TEXTURE_SIZE_CAPACITY: u64 = 256 * 1024 * 1024;
 /// Cache size used when host memory is small / unknown.
 const DEFAULT_TEXTURE_SIZE_CAPACITY: u64 = GIB;
 /// Cache size ceilings by host memory tier.
@@ -43,6 +46,8 @@ pub struct AutoDeleteCache<R: Renderer> {
     total_size: u64,
     /// Soft cap on `total_size` above which eviction is triggered.
     max_cache_memory_usage: u64,
+    /// Hard cap on the number of cached textures (tuned by [`VramUsageMode`]).
+    max_capacity: usize,
 }
 
 impl<R: Renderer> Default for AutoDeleteCache<R> {
@@ -51,6 +56,7 @@ impl<R: Renderer> Default for AutoDeleteCache<R> {
             textures: LruList::new(),
             total_size: 0,
             max_cache_memory_usage: DEFAULT_TEXTURE_SIZE_CAPACITY,
+            max_capacity: MAX_CAPACITY,
         }
     }
 }
@@ -81,6 +87,41 @@ impl<R: Renderer> AutoDeleteCache<R> {
 
         let cache_memory = (maximum_gpu_memory as f32 * MEMORY_SCALE_FACTOR) as u64;
         self.max_cache_memory_usage = cache_memory.clamp(MIN_TEXTURE_SIZE_CAPACITY, max_capacity);
+        self.max_capacity = MAX_CAPACITY;
+    }
+
+    /// Configures the cache's memory and texture-count budgets according to the
+    /// user-selected [`VramUsageMode`] (Conservative / Balanced / Aggressive / HighEnd).
+    pub fn initialize_with_mode(
+        &mut self,
+        maximum_gpu_memory: u64,
+        cpu_memory_size: u64,
+        mode: VramUsageMode,
+    ) {
+        let (scale_factor, min_cap, max_cap, count_cap) = match mode {
+            VramUsageMode::Conservative => (
+                0.25_f32,
+                CONSERVATIVE_MIN_TEXTURE_SIZE_CAPACITY,
+                1536 * 1024 * 1024,
+                768,
+            ),
+            VramUsageMode::Balanced => (0.40_f32, MIN_TEXTURE_SIZE_CAPACITY, 4 * GIB, 1536),
+            VramUsageMode::Aggressive => (0.60_f32, MIN_TEXTURE_SIZE_CAPACITY, 6 * GIB, 2048),
+            VramUsageMode::HighEnd => (0.75_f32, GIB, 12 * GIB, 4096),
+        };
+        let cpu_cap = if cpu_memory_size > 0 {
+            (cpu_memory_size / 3).max(min_cap)
+        } else {
+            max_cap
+        };
+        let effective_max = max_cap.min(cpu_cap).max(min_cap);
+        let budget = if maximum_gpu_memory == 0 {
+            DEFAULT_TEXTURE_SIZE_CAPACITY.min(effective_max)
+        } else {
+            ((maximum_gpu_memory as f32) * scale_factor) as u64
+        };
+        self.max_cache_memory_usage = budget.clamp(min_cap, effective_max);
+        self.max_capacity = count_cap;
     }
 
     /// Add `texture` to the cache unconditionally (even if already present --
@@ -95,7 +136,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
         let node = self.textures.push_back(Arc::clone(texture));
         texture.set_cache_node(Some(node));
 
-        if self.textures.len() > MAX_CAPACITY
+        if self.textures.len() > self.max_capacity
             || (self.total_size > self.max_cache_memory_usage
                 && self.textures.len() >= MIN_COUNT_FOR_DELETION)
         {
@@ -343,5 +384,28 @@ mod tests {
             first.cache_node().is_none(),
             "the oldest texture was evicted"
         );
+    }
+
+    #[test]
+    fn vram_usage_modes_scale_budgets_monotonically() {
+        use crate::graphics_config::VramUsageMode;
+        let gpu = 8 * 1024 * 1024 * 1024u64;
+        let cpu = 32 * 1024 * 1024 * 1024u64;
+
+        let mut c = AutoDeleteCache::<MockRenderer>::new();
+        c.initialize_with_mode(gpu, cpu, VramUsageMode::Conservative);
+        let mut b = AutoDeleteCache::<MockRenderer>::new();
+        b.initialize_with_mode(gpu, cpu, VramUsageMode::Balanced);
+        let mut a = AutoDeleteCache::<MockRenderer>::new();
+        a.initialize_with_mode(gpu, cpu, VramUsageMode::Aggressive);
+        let mut h = AutoDeleteCache::<MockRenderer>::new();
+        h.initialize_with_mode(gpu, cpu, VramUsageMode::HighEnd);
+
+        assert!(c.max_cache_memory_usage < b.max_cache_memory_usage);
+        assert!(b.max_cache_memory_usage < a.max_cache_memory_usage);
+        assert!(a.max_cache_memory_usage <= h.max_cache_memory_usage);
+        assert!(c.max_capacity < b.max_capacity);
+        assert!(b.max_capacity < a.max_capacity);
+        assert!(a.max_capacity < h.max_capacity);
     }
 }

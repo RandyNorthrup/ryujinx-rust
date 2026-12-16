@@ -27,6 +27,35 @@ const STANDARD_GRAVITY: f32 = 9.80665;
 /// Radian-to-degree conversion factor for SDL3 gyroscope readings -> Switch HID deg/s.
 const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
 
+/// Maximum plausible accelerometer magnitude in `g` (Switch IMU ±16 g full-scale).
+const MAX_ACCEL_G: f32 = 16.0;
+/// Maximum plausible gyroscope angular rate in `deg/s` (Switch IMU ±2000 deg/s).
+const MAX_GYRO_DEG_PER_SEC: f32 = 2000.0;
+
+/// Sanitizes a raw 3-axis SDL3 IMU reading by rejecting `NaN`/`Inf` values,
+/// multiplying by `scale`, and clamping each axis to `[-max_abs, max_abs]`.
+/// Prevents broken/hot-unplugged controller IMU packets from injecting `NaN`
+/// into guest camera or physics math.
+fn sanitize_sensor_vec(raw: [f32; 3], scale: f32, max_abs: f32) -> [f32; 3] {
+    [
+        if raw[0].is_finite() {
+            (raw[0] * scale).clamp(-max_abs, max_abs)
+        } else {
+            0.0
+        },
+        if raw[1].is_finite() {
+            (raw[1] * scale).clamp(-max_abs, max_abs)
+        } else {
+            0.0
+        },
+        if raw[2].is_finite() {
+            (raw[2] * scale).clamp(-max_abs, max_abs)
+        } else {
+            0.0
+        },
+    ]
+}
+
 /// Rumble command posted from [`Sdl3Gamepad::rumble`] to the SDL3 owner thread.
 struct RumbleCommand {
     id: String,
@@ -230,71 +259,75 @@ fn run_owner_thread(
 
     let mut open: Vec<(sdl3::joystick::JoystickId, sdl3::gamepad::Gamepad)> = Vec::new();
     while !stop.load(Ordering::Acquire) {
-        subsystem.update();
-        let ids = subsystem.gamepads().unwrap_or_default();
-        open.retain(|(id, _)| ids.contains(id));
-        for id in &ids {
-            if !open.iter().any(|(open_id, _)| open_id == id) {
-                if let Ok(gamepad) = subsystem.open(*id) {
-                    // Enable hardware 6-axis IMU sensors (DualSense, DS4, Switch Pro, Joy-Con).
-                    let _ = gamepad.sensor_set_enabled(SensorType::Accelerometer, true);
-                    let _ = gamepad.sensor_set_enabled(SensorType::Gyroscope, true);
-                    open.push((*id, gamepad));
+        // Isolate SDL3 hot-plug / disconnect glitches so a flaky Bluetooth or
+        // USB controller disconnect can never unwind and kill the input thread.
+        let poll_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            subsystem.update();
+            let ids = subsystem.gamepads().unwrap_or_default();
+            open.retain(|(id, pad)| ids.contains(id) && pad.connected());
+            for id in &ids {
+                if !open.iter().any(|(open_id, _)| open_id == id) {
+                    if let Ok(gamepad) = subsystem.open(*id) {
+                        // Enable hardware 6-axis IMU sensors (DualSense, DS4, Switch Pro, Joy-Con).
+                        let _ = gamepad.sensor_set_enabled(SensorType::Accelerometer, true);
+                        let _ = gamepad.sensor_set_enabled(SensorType::Gyroscope, true);
+                        open.push((*id, gamepad));
+                    }
                 }
             }
-        }
 
-        // Dispatch any queued host rumble updates on the SDL owner thread.
-        while let Ok(cmd) = rumble_rx.try_recv() {
-            if let Some((_, pad)) = open
-                .iter_mut()
-                .find(|(id, _)| format!("{}", id.0) == cmd.id)
-            {
-                let _ = pad.set_rumble(cmd.low, cmd.high, cmd.duration_ms);
+            // Dispatch any queued host rumble updates on the SDL owner thread.
+            while let Ok(cmd) = rumble_rx.try_recv() {
+                if let Some((_, pad)) = open
+                    .iter_mut()
+                    .find(|(id, pad)| pad.connected() && format!("{}", id.0) == cmd.id)
+                {
+                    let _ = pad.set_rumble(cmd.low, cmd.high, cmd.duration_ms);
+                }
             }
-        }
 
-        let cached = open
-            .iter()
-            .map(|(id, gamepad)| {
-                let mut features = GamepadFeaturesFlag::RUMBLE;
-                let mut accel = [0.0f32; 3];
-                let mut gyro = [0.0f32; 3];
-                if gamepad.sensor_enabled(SensorType::Accelerometer)
-                    && gamepad
-                        .sensor_get_data(SensorType::Accelerometer, &mut accel)
-                        .is_ok()
-                {
-                    features |= GamepadFeaturesFlag::MOTION;
-                    accel = [
-                        accel[0] / STANDARD_GRAVITY,
-                        accel[1] / STANDARD_GRAVITY,
-                        accel[2] / STANDARD_GRAVITY,
-                    ];
-                }
-                if gamepad.sensor_enabled(SensorType::Gyroscope)
-                    && gamepad
-                        .sensor_get_data(SensorType::Gyroscope, &mut gyro)
-                        .is_ok()
-                {
-                    features |= GamepadFeaturesFlag::MOTION;
-                    gyro = [
-                        gyro[0] * RAD_TO_DEG,
-                        gyro[1] * RAD_TO_DEG,
-                        gyro[2] * RAD_TO_DEG,
-                    ];
-                }
-                CachedGamepad {
-                    id: format!("{}", id.0),
-                    name: gamepad.name().unwrap_or_default(),
-                    features,
-                    snapshot: snapshot_of(gamepad),
-                    accel,
-                    gyro,
-                }
-            })
-            .collect();
-        state.lock().gamepads = cached;
+            let cached = open
+                .iter()
+                .filter(|(_, gamepad)| gamepad.connected())
+                .map(|(id, gamepad)| {
+                    let mut features = GamepadFeaturesFlag::RUMBLE;
+                    let mut accel = [0.0f32; 3];
+                    let mut gyro = [0.0f32; 3];
+                    if gamepad.sensor_enabled(SensorType::Accelerometer)
+                        && gamepad
+                            .sensor_get_data(SensorType::Accelerometer, &mut accel)
+                            .is_ok()
+                    {
+                        features |= GamepadFeaturesFlag::MOTION;
+                        accel = sanitize_sensor_vec(accel, 1.0 / STANDARD_GRAVITY, MAX_ACCEL_G);
+                    }
+                    if gamepad.sensor_enabled(SensorType::Gyroscope)
+                        && gamepad
+                            .sensor_get_data(SensorType::Gyroscope, &mut gyro)
+                            .is_ok()
+                    {
+                        features |= GamepadFeaturesFlag::MOTION;
+                        gyro = sanitize_sensor_vec(gyro, RAD_TO_DEG, MAX_GYRO_DEG_PER_SEC);
+                    }
+                    CachedGamepad {
+                        id: format!("{}", id.0),
+                        name: gamepad.name().unwrap_or_default(),
+                        features,
+                        snapshot: snapshot_of(gamepad),
+                        accel,
+                        gyro,
+                    }
+                })
+                .collect();
+            state.lock().gamepads = cached;
+        }));
+        if poll_res.is_err() {
+            tracing::warn!(
+                "recovered from unexpected SDL3 gamepad poll panic; resetting open handles"
+            );
+            open.clear();
+            state.lock().gamepads.clear();
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
 }
@@ -356,12 +389,24 @@ fn snapshot_of(gamepad: &sdl3::gamepad::Gamepad) -> GamepadStateSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::scale_axis;
+    use super::{MAX_ACCEL_G, STANDARD_GRAVITY, sanitize_sensor_vec, scale_axis};
 
     #[test]
     fn axis_scaling_is_normalized() {
         assert!((scale_axis(32767) - 1.0).abs() < 1e-4);
         assert!((scale_axis(-32767) + 1.0).abs() < 1e-4);
         assert!(scale_axis(0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_sensor_vec_filters_nan_inf_and_clamps() {
+        let out = sanitize_sensor_vec(
+            [f32::NAN, f32::INFINITY, -STANDARD_GRAVITY * 40.0],
+            1.0 / STANDARD_GRAVITY,
+            MAX_ACCEL_G,
+        );
+        assert!(out[0].abs() < 1e-6);
+        assert!(out[1].abs() < 1e-6);
+        assert!((out[2] + MAX_ACCEL_G).abs() < 1e-4);
     }
 }

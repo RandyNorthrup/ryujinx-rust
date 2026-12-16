@@ -7,8 +7,8 @@ use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::{CliArgs, CliAudioBackend};
-use crate::config::{EmulatorConfig, install_firmware, install_keys};
+use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliVramMode};
+use crate::config::{EmulatorConfig, VramUsageModeConfig, install_firmware, install_keys};
 use crate::emulator::{CliOverrides, LaunchOptions, run_headless, scan_game_library};
 use crate::gui::run_gui;
 use crate::test_harness::{InputScript, TestHarnessConfig};
@@ -32,6 +32,11 @@ pub fn run() -> Result<()> {
     let (data_dir, mode) =
         EmulatorConfig::resolve_data_dir(args.root_data_dir.as_deref(), args.portable);
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
+    if let Some(ref prof) = args.profile {
+        if !prof.trim().is_empty() {
+            config.active_profile = prof.trim().to_owned();
+        }
+    }
     let cli_vsync = args.vsync_mode.map(|vsync| match vsync {
         crate::cli::CliVSyncMode::Switch => ryujinx_common::configuration::VSyncMode::Switch,
         crate::cli::CliVSyncMode::Unbounded => ryujinx_common::configuration::VSyncMode::Unbounded,
@@ -128,6 +133,29 @@ pub fn run() -> Result<()> {
             resolution_scale: args.resolution_scale,
             show_hud: args.show_hud.then_some(true),
             async_shaders: args.no_async_shaders.then_some(false),
+            skip_draw_while_compiling: args.async_skip_draw.then_some(true),
+            texture_recompression: args.texture_recompression.then_some(true),
+            vram_usage_mode: args.vram_mode.map(|m| match m {
+                CliVramMode::Conservative => VramUsageModeConfig::Conservative,
+                CliVramMode::Balanced => VramUsageModeConfig::Balanced,
+                CliVramMode::Aggressive => VramUsageModeConfig::Aggressive,
+                CliVramMode::HighEnd => VramUsageModeConfig::HighEnd,
+            }),
+            aspect_ratio: args.aspect_ratio.map(|a| match a {
+                CliAspectRatio::Fixed4x3 => ryujinx_common::configuration::AspectRatio::Fixed4x3,
+                CliAspectRatio::Fixed16x9 => ryujinx_common::configuration::AspectRatio::Fixed16x9,
+                CliAspectRatio::Fixed16x10 => {
+                    ryujinx_common::configuration::AspectRatio::Fixed16x10
+                }
+                CliAspectRatio::Fixed21x9 => ryujinx_common::configuration::AspectRatio::Fixed21x9,
+                CliAspectRatio::Fixed32x9 => ryujinx_common::configuration::AspectRatio::Fixed32x9,
+                CliAspectRatio::Stretched => ryujinx_common::configuration::AspectRatio::Stretched,
+            }),
+            dram_size_gib: args.dram_size,
+            rtc_offset_secs: args.rtc_offset,
+            audio_time_stretching: args.no_audio_stretch.then_some(false),
+            audio_output_device: args.audio_device,
+            gdb_port: args.gdb_port,
             amiibo_path: args.amiibo,
             enable_all_cheats: args.enable_cheats,
         };

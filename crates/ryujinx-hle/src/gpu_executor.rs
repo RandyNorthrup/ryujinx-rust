@@ -34,13 +34,13 @@ use ryujinx_common::configuration::DirtyHacks;
 use ryujinx_cpu::GuestMemoryView;
 use ryujinx_graphics_gal::multithreading::ThreadedRenderer;
 use ryujinx_graphics_gal::{Format, ImageCrop, Renderer};
-pub use ryujinx_graphics_gpu::GraphicsConfig;
 use ryujinx_graphics_gpu::engine::channel_context::ChannelProcessorContext;
 use ryujinx_graphics_gpu::engine::gpfifo::gpfifo_device::{FifoProcessor, GPFifoDevice};
 use ryujinx_graphics_gpu::gpu_channel::GpuChannel;
 use ryujinx_graphics_gpu::gpu_context::GpuContext;
 use ryujinx_graphics_gpu::memory::{MemoryManager, PteKind};
 use ryujinx_graphics_gpu::null_renderer::NullRenderer;
+pub use ryujinx_graphics_gpu::{GraphicsConfig, VramUsageMode};
 use ryujinx_graphics_opengl::GlRenderer;
 use ryujinx_graphics_vulkan::{VulkanRenderer, VulkanWindow};
 use ryujinx_horizon::services::gpu_backend::{DisplayFrameRequest, GpuChannelBackend};
@@ -123,6 +123,7 @@ pub fn start_with_backend_and_config(
     match VulkanRenderer::new_present_capable().or_else(|_| VulkanRenderer::new()) {
         Ok(renderer) => {
             renderer.set_async_pipeline_compile(config.enable_async_shader_compile);
+            renderer.set_skip_draw_while_compiling(config.skip_draw_while_compiling);
             if config.enable_shader_cache {
                 if let (Some(cache_dir), Some(title_id)) = (&config.cache_dir, &config.title_id) {
                     let pso_path = cache_dir
@@ -135,10 +136,15 @@ pub fn start_with_backend_and_config(
                 }
             }
             let gpl = renderer.graphics_pipeline_library_supported();
+            let eds1 = renderer.extended_dynamic_state_supported();
+            let eds2 = renderer.extended_dynamic_state2_supported();
+            let vram_budget = renderer.memory_budget_supported();
             let win = renderer.window_arc();
             eprintln!(
-                "[gpu] backend: Vulkan (GPL={}, async_pipelines={})",
-                gpl, config.enable_async_shader_compile
+                "[gpu] backend: Vulkan (GPL={gpl}, EDS1={eds1}, EDS2={eds2}, VRAM_budget={vram_budget}, async_pipelines={}, skip_draw={}, vram_mode={:?})",
+                config.enable_async_shader_compile,
+                config.skip_draw_while_compiling,
+                config.vram_usage_mode,
             );
             (
                 GpuExecutor::start_with_config(renderer, view, config),
@@ -501,9 +507,19 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         release: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let (format, bpp) = map_display_color_format(frame.color_format);
-        let (aspect_x, aspect_y) = match (u16::try_from(frame.width), u16::try_from(frame.height)) {
-            (Ok(w), Ok(h)) if w > 0 && h > 0 => (f32::from(w), f32::from(h)),
-            _ => (16.0, 9.0),
+        let cfg_aspect = self.context.config().aspect_ratio;
+        let (is_stretched, aspect_x, aspect_y) = match cfg_aspect {
+            ryujinx_common::configuration::AspectRatio::Stretched => (true, 0.0, 0.0),
+            ryujinx_common::configuration::AspectRatio::Fixed4x3 => (false, 4.0, 3.0),
+            ryujinx_common::configuration::AspectRatio::Fixed16x10 => (false, 16.0, 10.0),
+            ryujinx_common::configuration::AspectRatio::Fixed21x9 => (false, 21.0, 9.0),
+            ryujinx_common::configuration::AspectRatio::Fixed32x9 => (false, 32.0, 9.0),
+            ryujinx_common::configuration::AspectRatio::Fixed16x9 => {
+                match (u16::try_from(frame.width), u16::try_from(frame.height)) {
+                    (Ok(w), Ok(h)) if w > 0 && h > 0 => (false, f32::from(w), f32::from(h)),
+                    _ => (false, 16.0, 9.0),
+                }
+            }
         };
         let crop = ImageCrop {
             left: frame.crop_left,
@@ -512,7 +528,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             bottom: frame.crop_bottom,
             flip_x: frame.flip_x,
             flip_y: frame.flip_y,
-            is_stretched: false,
+            is_stretched,
             aspect_ratio_x: aspect_x,
             aspect_ratio_y: aspect_y,
         };

@@ -244,6 +244,28 @@ struct OptionalDeviceExtensions {
     subgroup_size_control: bool,
     shader_stencil_export: bool,
     graphics_pipeline_library: bool,
+    extended_dynamic_state: bool,
+    extended_dynamic_state2: bool,
+    memory_budget: bool,
+}
+
+/// Lowers the current worker thread's OS scheduling priority so background LTO
+/// pipeline compilation never steals CPU time from `GPU.MainThread` or guest cores.
+fn lower_current_thread_priority() {
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        // SAFETY: `GetCurrentThread` returns a pseudo-handle for the calling thread;
+        // `SetThreadPriority` with `THREAD_PRIORITY_BELOW_NORMAL` is always valid.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
 }
 
 /// Bounded background thread pool owned by [`VulkanDevice`] for async shader
@@ -255,7 +277,7 @@ pub(crate) struct BackgroundWorkerPool {
 
 impl BackgroundWorkerPool {
     fn new(num_threads: usize) -> Self {
-        let count = num_threads.clamp(1, 4);
+        let count = num_threads.clamp(1, 2);
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let shared_rx = Arc::new(Mutex::new(rx));
         let mut workers = Vec::with_capacity(count);
@@ -264,6 +286,7 @@ impl BackgroundWorkerPool {
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("Ryujinx.VkWorker{idx}"))
                 .spawn(move || {
+                    lower_current_thread_priority();
                     loop {
                         let job = {
                             let Ok(guard) = rx_clone.lock() else {
@@ -403,10 +426,14 @@ pub struct VulkanDevice {
     dummy: DummyResources,
     /// Device-memory allocator (dropped before the device).
     allocator: Option<Mutex<Allocator>>,
-    /// Driver-level pipeline-state-object cache: reused across all graphics +
-    /// compute pipeline creation so the driver can reuse compiled state (the PSO
-    /// cache). Destroyed in `Drop`.
+    /// Driver-level pipeline-state-object cache: reused across all foreground
+    /// graphics + compute pipeline creation so the driver can reuse compiled state.
+    /// Destroyed in `Drop`.
     pipeline_cache: vk::PipelineCache,
+    /// Dedicated background-LTO `VkPipelineCache` so async GPL link-time
+    /// optimization never contends on the driver's internal `pipeline_cache`
+    /// mutex with `GPU.MainThread`. Merged into `pipeline_cache` at shutdown.
+    lto_pipeline_cache: vk::PipelineCache,
     /// Optional on-disk persistence path for `pipeline_cache` (`vulkan_pso.bin`),
     /// loaded via `vkMergePipelineCaches` at session start and saved on `Drop`.
     pipeline_cache_path: parking_lot::Mutex<Option<std::path::PathBuf>>,
@@ -428,6 +455,15 @@ pub struct VulkanDevice {
     /// The `VK_EXT_transform_feedback` command loader, present iff the device
     /// supports transform feedback (capturing vertex-stage outputs).
     transform_feedback: Option<ash::ext::transform_feedback::Device>,
+    /// The `VK_EXT_extended_dynamic_state` command loader (dynamic cull/front/
+    /// topology/depth/stencil), eliminating 5x-10x PSO permutations.
+    extended_dynamic_state: Option<ash::ext::extended_dynamic_state::Device>,
+    /// The `VK_EXT_extended_dynamic_state2` command loader (dynamic depth-bias
+    /// enable and primitive-restart enable).
+    extended_dynamic_state2: Option<ash::ext::extended_dynamic_state2::Device>,
+    /// Cached `(last_sample_instant, used_mib, budget_mib)` for `VK_EXT_memory_budget`
+    /// so HUD and VRAM eviction checks stay zero-overhead per frame.
+    vram_budget_cache: parking_lot::Mutex<(std::time::Instant, u64, u64)>,
     /// Hardware-counter query capabilities (precise occlusion, pipeline
     /// statistics, and transform-feedback-stream queries).
     counter_caps: CounterCapabilities,
@@ -451,6 +487,9 @@ pub struct VulkanDevice {
     supported_sample_counts: vk::SampleCountFlags,
     /// Toggle for async/GPL fast-link pipeline compilation (configurable per game).
     async_pipeline_compile: std::sync::atomic::AtomicBool,
+    /// Optional Eden/Yuzu-style async skip-draw toggle: skip drawing for 1 frame
+    /// while a brand-new GPL shader library compiles off the GPU thread.
+    skip_draw_while_compiling: std::sync::atomic::AtomicBool,
     /// Total graphics/compute pipelines compiled this session (HUD telemetry).
     compiled_pipelines: std::sync::atomic::AtomicU64,
     /// Number of background pipeline/LTO compile jobs currently running.
@@ -520,6 +559,12 @@ bitflags::bitflags! {
         const GRAPHICS_PIPELINE_LIBRARY = 1 << 20;
         /// Driver guarantees fast linking for GPL libraries (`graphicsPipelineLibraryFastLinking`).
         const GPL_FAST_LINKING = 1 << 21;
+        /// `VK_EXT_extended_dynamic_state` (EDS1).
+        const EXTENDED_DYNAMIC_STATE = 1 << 22;
+        /// `VK_EXT_extended_dynamic_state2` (EDS2).
+        const EXTENDED_DYNAMIC_STATE2 = 1 << 23;
+        /// `VK_EXT_memory_budget` (real-time per-heap VRAM usage & budget).
+        const MEMORY_BUDGET = 1 << 24;
     }
 }
 
@@ -544,6 +589,9 @@ impl DeviceFeatures {
         shader_stencil_export: bool,
         graphics_pipeline_library: bool,
         gpl_fast_linking: bool,
+        extended_dynamic_state: bool,
+        extended_dynamic_state2: bool,
+        memory_budget: bool,
     ) -> Self {
         let mut set = Self::empty();
         set.set(Self::DEPTH_CLAMP, features.depth_clamp != 0);
@@ -586,6 +634,9 @@ impl DeviceFeatures {
         set.set(Self::SHADER_STENCIL_EXPORT, shader_stencil_export);
         set.set(Self::GRAPHICS_PIPELINE_LIBRARY, graphics_pipeline_library);
         set.set(Self::GPL_FAST_LINKING, gpl_fast_linking);
+        set.set(Self::EXTENDED_DYNAMIC_STATE, extended_dynamic_state);
+        set.set(Self::EXTENDED_DYNAMIC_STATE2, extended_dynamic_state2);
+        set.set(Self::MEMORY_BUDGET, memory_budget);
         set
     }
 }
@@ -732,6 +783,9 @@ impl VulkanDevice {
         let subgroup_size_control_ext = exts.subgroup_size_control;
         let shader_stencil_export_ext = exts.shader_stencil_export;
         let gpl_ext = exts.graphics_pipeline_library;
+        let eds1_ext = exts.extended_dynamic_state;
+        let eds2_ext = exts.extended_dynamic_state2;
+        let memory_budget_ext = exts.memory_budget;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -758,6 +812,8 @@ impl VulkanDevice {
             vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT::default();
         let mut gpl_features_query =
             vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+        let mut eds1_query = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+        let mut eds2_query = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
         let mut feats2_query = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut vk11_supported)
             .push_next(&mut vk12_supported);
@@ -775,6 +831,12 @@ impl VulkanDevice {
         }
         if gpl_ext {
             feats2_query = feats2_query.push_next(&mut gpl_features_query);
+        }
+        if eds1_ext {
+            feats2_query = feats2_query.push_next(&mut eds1_query);
+        }
+        if eds2_ext {
+            feats2_query = feats2_query.push_next(&mut eds2_query);
         }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_features2(physical_device, &mut feats2_query) };
@@ -799,6 +861,8 @@ impl VulkanDevice {
         let gpl_supported = gpl_ext && gpl_features_query.graphics_pipeline_library != 0;
         let gpl_fast_linking =
             gpl_supported && gpl_props.graphics_pipeline_library_fast_linking != 0;
+        let eds1_supported = eds1_ext && eds1_query.extended_dynamic_state != 0;
+        let eds2_supported = eds2_ext && eds2_query.extended_dynamic_state2 != 0;
         let subgroup_size = subgroup_props.subgroup_size.max(1);
         let compute_required_subgroup_size = (subgroup_size_control_ext
             && subgroup_size_ctrl_query.subgroup_size_control != 0
@@ -889,6 +953,10 @@ impl VulkanDevice {
                 );
         let mut gpl_enabled = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
             .graphics_pipeline_library(gpl_supported);
+        let mut eds1_enabled = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
+            .extended_dynamic_state(eds1_supported);
+        let mut eds2_enabled = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
+            .extended_dynamic_state2(eds2_supported);
 
         // Counter-query + core graphics features gated on device support.
         let (enabled_features, counter_caps) =
@@ -923,6 +991,12 @@ impl VulkanDevice {
         if gpl_supported {
             device_info = device_info.push_next(&mut gpl_enabled);
         }
+        if eds1_supported {
+            device_info = device_info.push_next(&mut eds1_enabled);
+        }
+        if eds2_supported {
+            device_info = device_info.push_next(&mut eds2_enabled);
+        }
 
         // SAFETY: the create info is valid and outlives the call; the device is
         // owned and destroyed on drop.
@@ -935,10 +1009,14 @@ impl VulkanDevice {
             }
         };
 
-        // The transform-feedback command loader (present iff the extension was
-        // enabled above).
+        // The transform-feedback and extended dynamic state command loaders
+        // (present iff each extension was enabled above).
         let transform_feedback =
             tf_supported.then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
+        let extended_dynamic_state = eds1_supported
+            .then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
+        let extended_dynamic_state2 = eds2_supported
+            .then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
 
         // SAFETY: `queue_family_index` was validated by `select_device` and
         // requested above; index 0 always exists for a created queue.
@@ -948,9 +1026,13 @@ impl VulkanDevice {
         let dummy = DummyResources::new(&device, &mut allocator)?;
         let recorder = crate::cb_pool::CommandRecorder::new(&device, queue_family_index)?;
 
-        // Driver pipeline-state-object cache (empty initial data).
+        // Driver pipeline-state-object caches: foreground cache + dedicated
+        // background LTO cache (eliminates driver mutex contention on Intel/AMD).
         // SAFETY: valid create info; destroyed in `Drop` before the device.
         let pipeline_cache =
+            unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+                .unwrap_or(vk::PipelineCache::null());
+        let lto_pipeline_cache =
             unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
                 .unwrap_or(vk::PipelineCache::null());
 
@@ -987,6 +1069,7 @@ impl VulkanDevice {
             dummy,
             allocator: Some(Mutex::new(allocator)),
             pipeline_cache,
+            lto_pipeline_cache,
             pipeline_cache_path: parking_lot::Mutex::new(None),
             device,
             queue,
@@ -996,6 +1079,15 @@ impl VulkanDevice {
             swapchain_supported,
             headless_surface_supported: headless_supported,
             transform_feedback,
+            extended_dynamic_state,
+            extended_dynamic_state2,
+            vram_budget_cache: parking_lot::Mutex::new((
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now),
+                0,
+                0,
+            )),
             counter_caps,
             features: DeviceFeatures::from_enabled(
                 &enabled_features,
@@ -1014,6 +1106,9 @@ impl VulkanDevice {
                 shader_stencil_export_ext,
                 gpl_supported,
                 gpl_fast_linking,
+                eds1_supported,
+                eds2_supported,
+                memory_budget_ext,
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
@@ -1023,13 +1118,14 @@ impl VulkanDevice {
             vertex_format_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
             supported_sample_counts,
             async_pipeline_compile: std::sync::atomic::AtomicBool::new(true),
+            skip_draw_while_compiling: std::sync::atomic::AtomicBool::new(false),
             compiled_pipelines: std::sync::atomic::AtomicU64::new(0),
             compiling_pipelines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             gpl_fast_links: std::sync::atomic::AtomicU64::new(0),
             worker_pool: Some(BackgroundWorkerPool::new(
                 std::thread::available_parallelism()
-                    .map(|n| (n.get() / 4).clamp(2, 4))
-                    .unwrap_or(2),
+                    .map(|n| (n.get() / 8).clamp(1, 2))
+                    .unwrap_or(1),
             )),
             instance,
             entry,
@@ -1095,6 +1191,11 @@ impl VulkanDevice {
         let graphics_pipeline_library =
             has_extension(&device_exts, ash::khr::pipeline_library::NAME)
                 && has_extension(&device_exts, ash::ext::graphics_pipeline_library::NAME);
+        let extended_dynamic_state =
+            has_extension(&device_exts, ash::ext::extended_dynamic_state::NAME);
+        let extended_dynamic_state2 =
+            has_extension(&device_exts, ash::ext::extended_dynamic_state2::NAME);
+        let memory_budget = has_extension(&device_exts, ash::ext::memory_budget::NAME);
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -1127,6 +1228,15 @@ impl VulkanDevice {
             ptrs.push(ash::khr::pipeline_library::NAME.as_ptr());
             ptrs.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
         }
+        if extended_dynamic_state {
+            ptrs.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
+        }
+        if extended_dynamic_state2 {
+            ptrs.push(ash::ext::extended_dynamic_state2::NAME.as_ptr());
+        }
+        if memory_budget {
+            ptrs.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -1139,6 +1249,9 @@ impl VulkanDevice {
             subgroup_size_control,
             shader_stencil_export,
             graphics_pipeline_library,
+            extended_dynamic_state,
+            extended_dynamic_state2,
+            memory_budget,
         }
     }
 
@@ -1520,6 +1633,42 @@ impl VulkanDevice {
         self.features.contains(DeviceFeatures::GPL_FAST_LINKING)
     }
 
+    /// Whether `VK_EXT_extended_dynamic_state` (EDS1) is enabled.
+    #[must_use]
+    pub const fn extended_dynamic_state_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::EXTENDED_DYNAMIC_STATE)
+    }
+
+    /// Whether `VK_EXT_extended_dynamic_state2` (EDS2) is enabled.
+    #[must_use]
+    pub const fn extended_dynamic_state2_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::EXTENDED_DYNAMIC_STATE2)
+    }
+
+    /// Whether `VK_EXT_memory_budget` is enabled for live VRAM monitoring.
+    #[must_use]
+    pub const fn memory_budget_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::MEMORY_BUDGET)
+    }
+
+    /// The `VK_EXT_extended_dynamic_state` loader, if enabled.
+    #[must_use]
+    pub(crate) const fn extended_dynamic_state_loader(
+        &self,
+    ) -> Option<&ash::ext::extended_dynamic_state::Device> {
+        self.extended_dynamic_state.as_ref()
+    }
+
+    /// The `VK_EXT_extended_dynamic_state2` loader, if enabled.
+    #[must_use]
+    pub(crate) const fn extended_dynamic_state2_loader(
+        &self,
+    ) -> Option<&ash::ext::extended_dynamic_state2::Device> {
+        self.extended_dynamic_state2.as_ref()
+    }
+
     /// Enables or disables async/GPL fast-link pipeline compilation.
     pub fn set_async_pipeline_compile(&self, enabled: bool) {
         self.async_pipeline_compile
@@ -1531,6 +1680,78 @@ impl VulkanDevice {
     pub fn async_pipeline_compile(&self) -> bool {
         self.async_pipeline_compile
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Enables or disables optional skip-draw while brand-new GPL shader libraries
+    /// compile asynchronously off the GPU thread.
+    pub fn set_skip_draw_while_compiling(&self, enabled: bool) {
+        self.skip_draw_while_compiling
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Returns whether skip-draw-while-compiling mode is active.
+    #[must_use]
+    pub fn skip_draw_while_compiling(&self) -> bool {
+        self.skip_draw_while_compiling
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns live `(used_vram_mib, budget_vram_mib)` across device-local heaps
+    /// (queried via `VK_EXT_memory_budget` at up to 4 Hz, falling back to heap
+    /// sizes when the extension is unavailable).
+    #[must_use]
+    pub fn vram_usage_mib(&self) -> (u64, u64) {
+        const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
+        let mut cache = self.vram_budget_cache.lock();
+        if cache.0.elapsed() < REFRESH && cache.2 > 0 {
+            return (cache.1, cache.2);
+        }
+        let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut mem_props2 = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.memory_budget_supported() {
+            mem_props2 = mem_props2.push_next(&mut budget_props);
+            // SAFETY: `physical_device` came from `instance`.
+            unsafe {
+                self.instance
+                    .get_physical_device_memory_properties2(self.physical_device, &mut mem_props2);
+            }
+            let props = mem_props2.memory_properties;
+            let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+            let mut used_bytes = 0u64;
+            let mut budget_bytes = 0u64;
+            for i in 0..count {
+                if props.memory_heaps[i]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                {
+                    used_bytes = used_bytes.saturating_add(budget_props.heap_usage[i]);
+                    budget_bytes = budget_bytes.saturating_add(budget_props.heap_budget[i]);
+                }
+            }
+            let used_mib = used_bytes / (1024 * 1024);
+            let budget_mib = budget_bytes / (1024 * 1024);
+            *cache = (std::time::Instant::now(), used_mib, budget_mib);
+            (used_mib, budget_mib)
+        } else {
+            // SAFETY: `physical_device` came from `instance`.
+            let props = unsafe {
+                self.instance
+                    .get_physical_device_memory_properties(self.physical_device)
+            };
+            let count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+            let mut total_bytes = 0u64;
+            for i in 0..count {
+                if props.memory_heaps[i]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                {
+                    total_bytes = total_bytes.saturating_add(props.memory_heaps[i].size);
+                }
+            }
+            let total_mib = total_bytes / (1024 * 1024);
+            *cache = (std::time::Instant::now(), 0, total_mib);
+            (0, total_mib)
+        }
     }
 
     /// Submits a background task to this device's bounded worker pool.
@@ -1605,10 +1826,17 @@ impl VulkanDevice {
         self.transform_feedback.as_ref()
     }
 
-    /// The driver-level `VkPipelineCache` handle.
+    /// The driver-level foreground `VkPipelineCache` handle.
     #[must_use]
     pub(crate) const fn pipeline_cache_handle(&self) -> vk::PipelineCache {
         self.pipeline_cache
+    }
+
+    /// Dedicated background-LTO `VkPipelineCache` handle (never shared with
+    /// foreground `GPU.MainThread` calls, eliminating driver mutex stalls).
+    #[must_use]
+    pub(crate) const fn lto_pipeline_cache_handle(&self) -> vk::PipelineCache {
+        self.lto_pipeline_cache
     }
 
     /// Configures an on-disk persistence file for the driver's `VkPipelineCache`.
@@ -6427,12 +6655,25 @@ impl Drop for VulkanDevice {
         if let Some(allocator) = self.allocator.as_ref() {
             self.dummy.destroy(&self.device, allocator);
         }
-        // 4. Persist driver PSO cache before tearing down `pipeline_cache`.
+        // 4. Merge background LTO cache into the foreground cache (all workers
+        //    were joined in step 0) and persist `vulkan_pso.bin` before teardown.
+        if self.pipeline_cache != vk::PipelineCache::null()
+            && self.lto_pipeline_cache != vk::PipelineCache::null()
+        {
+            let srcs = [self.lto_pipeline_cache];
+            // SAFETY: both caches belong to `self.device` and all workers have exited.
+            let _ = unsafe {
+                self.device
+                    .merge_pipeline_caches(self.pipeline_cache, &srcs)
+            };
+        }
         self.save_pipeline_cache();
         // 5. The allocator must be dropped before the device it allocated from.
         self.allocator = None;
         // SAFETY: GPU is completely idle and all child objects are destroyed.
         unsafe {
+            self.device
+                .destroy_pipeline_cache(self.lto_pipeline_cache, None);
             self.device
                 .destroy_pipeline_cache(self.pipeline_cache, None);
             self.device.destroy_device(None);

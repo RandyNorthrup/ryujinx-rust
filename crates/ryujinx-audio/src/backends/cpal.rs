@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -25,23 +25,60 @@ use crate::integration::{
 
 use super::ring_buffer::DynamicRingBuffer;
 use super::sample::{read_buffer_samples, to_f32_samples};
+use super::time_stretcher::AdaptiveTimeStretcher;
 
 /// The cpal-backed hardware-device driver (output only).
 pub struct CpalHardwareDeviceDriver {
     update_event: Arc<ResetEvent>,
     pause_event: Arc<ResetEvent>,
     volume: Mutex<f32>,
+    preferred_device: Option<String>,
+    time_stretching: Arc<AtomicBool>,
 }
 
 impl CpalHardwareDeviceDriver {
-    /// Creates a cpal driver.
+    /// Creates a cpal driver using the default output device and adaptive
+    /// WSOLA time-stretching enabled.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_options(None, true)
+    }
+
+    /// Creates a cpal driver with an optional preferred host output device name
+    /// and configurable WSOLA adaptive time-stretching.
+    #[must_use]
+    pub fn with_options(preferred_device: Option<String>, time_stretching: bool) -> Self {
         Self {
             update_event: Arc::new(ResetEvent::new(false)),
             pause_event: Arc::new(ResetEvent::new(true)),
             volume: Mutex::new(1.0),
+            preferred_device: preferred_device.filter(|s| !s.trim().is_empty()),
+            time_stretching: Arc::new(AtomicBool::new(time_stretching)),
         }
+    }
+
+    /// Toggles adaptive WSOLA audio time-stretching at runtime.
+    pub fn set_time_stretching(&self, enabled: bool) {
+        self.time_stretching.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Lists available host audio output device names for Settings UI selection.
+    #[must_use]
+    pub fn list_output_devices() -> Vec<String> {
+        let host = cpal::default_host();
+        let Ok(devices) = host.output_devices() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for dev in devices {
+            if let Ok(desc) = dev.description() {
+                let name = desc.name().to_owned();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
     }
 
     /// Whether a default host output device is available.
@@ -87,6 +124,8 @@ impl HardwareDeviceDriver for CpalHardwareDeviceDriver {
             written_frames: AtomicU64::new(0),
             queued_buffers: Mutex::new(VecDeque::new()),
             volume: Arc::new(Mutex::new(*self.volume.lock())),
+            preferred_device: self.preferred_device.clone(),
+            time_stretching: Arc::clone(&self.time_stretching),
             owner: Mutex::new(None),
         }))
     }
@@ -143,6 +182,7 @@ struct StreamShared {
     ring_buffer: Arc<DynamicRingBuffer>,
     played_frames: Arc<AtomicU64>,
     volume: Arc<Mutex<f32>>,
+    time_stretching: Arc<AtomicBool>,
     update_event: Arc<ResetEvent>,
     control: Arc<(Mutex<StreamControl>, Condvar)>,
 }
@@ -167,6 +207,8 @@ struct CpalSession {
     /// Pending queued buffers as `(buffer_tag, end_frame)` pairs in FIFO order.
     queued_buffers: Mutex<VecDeque<(u64, u64)>>,
     volume: Arc<Mutex<f32>>,
+    preferred_device: Option<String>,
+    time_stretching: Arc<AtomicBool>,
     owner: Mutex<Option<StreamOwner>>,
 }
 
@@ -182,11 +224,13 @@ impl CpalSession {
             ring_buffer: Arc::clone(&self.ring_buffer),
             played_frames: Arc::clone(&self.played_frames),
             volume: Arc::clone(&self.volume),
+            time_stretching: Arc::clone(&self.time_stretching),
             update_event: Arc::clone(&self.update_event),
             control: Arc::clone(&control),
         };
         let channel_count = self.channel_count;
         let sample_rate = self.sample_rate;
+        let preferred_device = self.preferred_device.clone();
 
         let handle = std::thread::Builder::new()
             .name("ryujinx-audio-cpal".to_owned())
@@ -203,6 +247,7 @@ impl CpalSession {
                     let stream = match build_output_stream(
                         sample_rate,
                         channel_count,
+                        preferred_device.as_deref(),
                         shared.clone(),
                     ) {
                         Ok(stream) => {
@@ -422,67 +467,96 @@ fn remix_frame(src: &[f32], dst: &mut [f32], gain: f32) {
     }
 }
 
-/// Builds a cpal f32 stream targeting `out_config`, reading `guest_channels`-wide
-/// frames from `ring_buffer` and remixing into `out_config.channels` if needed.
+/// Builds a cpal f32 stream targeting `out_config`, draining `ring_buffer`
+/// through a zero-allocation [`AdaptiveTimeStretcher`] and remixing into
+/// `out_config.channels` if needed.
 fn build_stream_with_config(
     device: &cpal::Device,
     out_config: &cpal::StreamConfig,
+    guest_sample_rate: u32,
     guest_channels: usize,
     shared: StreamShared,
 ) -> Result<cpal::Stream, String> {
     let out_channels = usize::from(out_config.channels).max(1);
+    let host_sample_rate = out_config.sample_rate;
     let StreamShared {
         ring_buffer,
         played_frames,
         volume,
+        time_stretching,
         update_event,
         control,
     } = shared;
+    let mut stretcher =
+        AdaptiveTimeStretcher::new(guest_sample_rate, host_sample_rate, guest_channels);
+    // Pre-allocated scratch buffers eliminate heap allocations on the real-time
+    // WASAPI/CoreAudio callback thread.
+    let mut scratch_bytes = vec![0u8; 4096 * guest_channels * 4];
+    let mut scratch_f32 = vec![0.0f32; 4096 * guest_channels];
+    let mut stretched_out = vec![0.0f32; 4096 * guest_channels];
+
     let data_callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
         let frames_requested = out.len() / out_channels;
-        let guest_samples_requested = frames_requested * guest_channels;
-        let mut bytes = vec![0u8; guest_samples_requested * 4];
-        let read = ring_buffer.read(&mut bytes);
-        let filled_frames = (read / 4) / guest_channels;
+        if frames_requested == 0 {
+            return;
+        }
+        let stretch_on = time_stretching.load(Ordering::Relaxed);
+        let frame_bytes = guest_channels * 4;
+
+        // Pull all currently queued guest audio from the ring buffer into the
+        // stretcher so its latency controller sees the true backlog.
+        let avail_bytes = ring_buffer.len();
+        if avail_bytes >= frame_bytes {
+            let to_read = (avail_bytes / frame_bytes) * frame_bytes;
+            if scratch_bytes.len() < to_read {
+                scratch_bytes.resize(to_read, 0);
+            }
+            let read = ring_buffer.read(&mut scratch_bytes[..to_read]);
+            let sample_count = (read / frame_bytes) * guest_channels;
+            scratch_f32.clear();
+            scratch_f32.reserve(sample_count);
+            for i in 0..sample_count {
+                let off = i * 4;
+                scratch_f32.push(f32::from_le_bytes([
+                    scratch_bytes[off],
+                    scratch_bytes[off + 1],
+                    scratch_bytes[off + 2],
+                    scratch_bytes[off + 3],
+                ]));
+            }
+            stretcher.push_input(&scratch_f32);
+        }
+
+        let dropped_frames = stretcher.trim_excess_backlog();
+        stretcher.update_ratio(stretcher.buffered_input_frames(), stretch_on);
+
+        let guest_out_samples = frames_requested * guest_channels;
+        if stretched_out.len() < guest_out_samples {
+            stretched_out.resize(guest_out_samples, 0.0);
+        }
+        let consumed_frames =
+            stretcher.process(&mut stretched_out[..guest_out_samples], stretch_on);
+
         let gain = *volume.lock();
         if guest_channels == out_channels {
-            let filled_samples = filled_frames * out_channels;
-            for (i, slot) in out.iter_mut().enumerate() {
-                if i < filled_samples {
-                    let b = [
-                        bytes[i * 4],
-                        bytes[i * 4 + 1],
-                        bytes[i * 4 + 2],
-                        bytes[i * 4 + 3],
-                    ];
-                    *slot = f32::from_le_bytes(b) * gain;
-                } else {
-                    *slot = 0.0;
-                }
+            for (dst, &src) in out
+                .iter_mut()
+                .zip(stretched_out[..guest_out_samples].iter())
+            {
+                *dst = src * gain;
             }
         } else {
-            let mut frame_in = [0.0f32; 8];
-            let clamped_in = guest_channels.min(frame_in.len());
             for frame in 0..frames_requested {
+                let src = &stretched_out[frame * guest_channels..(frame + 1) * guest_channels];
                 let dst = &mut out[frame * out_channels..(frame + 1) * out_channels];
-                if frame < filled_frames {
-                    let base = frame * guest_channels * 4;
-                    for (c, slot) in frame_in[..clamped_in].iter_mut().enumerate() {
-                        let off = base + c * 4;
-                        *slot = f32::from_le_bytes([
-                            bytes[off],
-                            bytes[off + 1],
-                            bytes[off + 2],
-                            bytes[off + 3],
-                        ]);
-                    }
-                    remix_frame(&frame_in[..clamped_in], dst, gain);
-                } else {
-                    dst.fill(0.0);
-                }
+                remix_frame(src, dst, gain);
             }
         }
-        played_frames.fetch_add(filled_frames as u64, Ordering::AcqRel);
+
+        let total_advanced = (consumed_frames + dropped_frames) as u64;
+        if total_advanced > 0 {
+            played_frames.fetch_add(total_advanced, Ordering::AcqRel);
+        }
         // Ask the renderer to provide more data.
         update_event.set();
     };
@@ -498,17 +572,35 @@ fn build_stream_with_config(
         .map_err(|e| e.to_string())
 }
 
+/// Resolves the preferred host output device by name, falling back to the
+/// system default output device if unspecified or disconnected.
+fn select_output_device(preferred_name: Option<&str>) -> Result<cpal::Device, String> {
+    let host = cpal::default_host();
+    if let Some(target) = preferred_name.filter(|s| !s.trim().is_empty()) {
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                if let Ok(desc) = dev.description() {
+                    if desc.name().eq_ignore_ascii_case(target) {
+                        return Ok(dev);
+                    }
+                }
+            }
+        }
+    }
+    host.default_output_device()
+        .ok_or_else(|| "no default output device".to_owned())
+}
+
 /// Builds the f32 output stream on the calling (owner) thread, falling back to
 /// the host device's default channel count / sample rate if the guest's exact
 /// stream format (e.g. 6-channel 5.1 on a stereo laptop) is unsupported.
 fn build_output_stream(
     sample_rate: u32,
     channel_count: u32,
+    preferred_device: Option<&str>,
     shared: StreamShared,
 ) -> Result<cpal::Stream, String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| "no default output device".to_owned())?;
+    let device = select_output_device(preferred_device)?;
 
     let guest_channels = channel_count.max(1) as usize;
     let requested = cpal::StreamConfig {
@@ -517,7 +609,13 @@ fn build_output_stream(
         buffer_size: cpal::BufferSize::Default,
     };
 
-    match build_stream_with_config(&device, &requested, guest_channels, shared.clone()) {
+    match build_stream_with_config(
+        &device,
+        &requested,
+        sample_rate,
+        guest_channels,
+        shared.clone(),
+    ) {
         Ok(stream) => Ok(stream),
         Err(primary_err) => {
             let Ok(default_cfg) = device.default_output_config() else {
@@ -540,7 +638,7 @@ fn build_output_stream(
                 fallback_rate = fallback.sample_rate,
                 "cpal: falling back to host default output config"
             );
-            build_stream_with_config(&device, &fallback, guest_channels, shared)
+            build_stream_with_config(&device, &fallback, sample_rate, guest_channels, shared)
         }
     }
 }
@@ -636,6 +734,8 @@ mod tests {
             written_frames: std::sync::atomic::AtomicU64::new(0),
             queued_buffers: Mutex::new(std::collections::VecDeque::new()),
             volume: Arc::new(Mutex::new(1.0)),
+            preferred_device: None,
+            time_stretching: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             owner: Mutex::new(None),
         };
         for tag in 1..=4u64 {

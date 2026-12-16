@@ -25,11 +25,12 @@ use ryujinx_input::{Key, MouseButton};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{
-    ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+    DeviceEvent, DeviceId, ElementState, MouseButton as WinitMouseButton, MouseScrollDelta,
+    TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::config::EmulatorConfig;
 use crate::emulator::{LaunchOptions, PreparedSession, RunReport};
@@ -76,6 +77,7 @@ struct WindowRunner {
     volume: f32,
     muted: bool,
     paused: bool,
+    mouse_panning: bool,
     ctrl_held: bool,
     start_fullscreen: bool,
     screenshots_dir: PathBuf,
@@ -87,6 +89,7 @@ struct WindowRunner {
     default_amiibo: AmiiboTag,
     applet: SharedApplet,
     audio_driver: Arc<dyn HardwareDeviceDriver>,
+    cheats: Option<Arc<ryujinx_hle::cheats::CheatEngineHandle>>,
     gpu: Arc<dyn ryujinx_hle::gpu_executor::GpuExecutorHandle>,
     vulkan_window: Option<Arc<VulkanWindow>>,
     stop: Arc<AtomicBool>,
@@ -125,6 +128,7 @@ impl WindowRunner {
             volume: session.audio_volume,
             muted: session.audio_volume <= 0.0,
             paused: false,
+            mouse_panning: false,
             ctrl_held: false,
             start_fullscreen,
             screenshots_dir,
@@ -136,6 +140,7 @@ impl WindowRunner {
             default_amiibo: session.default_amiibo.clone(),
             applet: Arc::clone(&session.applet),
             audio_driver: Arc::clone(&session.audio_driver),
+            cheats: session.cheats.clone(),
             gpu: Arc::clone(&session.gpu),
             vulkan_window: session.vulkan_window.clone(),
             stop: Arc::clone(&session.stop),
@@ -196,6 +201,15 @@ impl WindowRunner {
         self.refresh_title(self.gpu.presented_frames());
     }
 
+    fn reload_cheats(&mut self) {
+        if let Some(ref cheats) = self.cheats {
+            let count = cheats.reload_from_disk();
+            tracing::info!(cheats = count, "hot-reloaded Atmosphère cheats (F2)");
+        } else {
+            tracing::info!("no active cheat engine for this title (F2)");
+        }
+    }
+
     fn toggle_hud(&mut self) {
         if let Some(ref vw) = self.vulkan_window {
             let visible = vw.toggle_hud();
@@ -237,6 +251,33 @@ impl WindowRunner {
         self.refresh_title(self.gpu.presented_frames());
     }
 
+    fn set_mouse_panning(&mut self, enabled: bool) {
+        self.mouse_panning = enabled;
+        {
+            let mut hid = self.hid_state.lock();
+            hid.mouse_panning_enabled = enabled;
+            if !enabled {
+                hid.reset_mouse_panning();
+            }
+        }
+        if let Some(ref win) = self.window {
+            if enabled {
+                let grabbed = win
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
+                if let Err(err) = grabbed {
+                    tracing::debug!(error = %err, "cursor grab unavailable; mouse panning still active");
+                }
+                win.set_cursor_visible(false);
+            } else {
+                let _ = win.set_cursor_grab(CursorGrabMode::None);
+                win.set_cursor_visible(true);
+            }
+        }
+        tracing::info!(enabled, "toggled Mouse-to-Stick Panning (F7)");
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
     fn restart_session(&mut self, program_index: u8) -> bool {
         let keep_hud = self
             .vulkan_window
@@ -267,6 +308,7 @@ impl WindowRunner {
                 self.default_amiibo = session.default_amiibo.clone();
                 self.applet = Arc::clone(&session.applet);
                 self.audio_driver = Arc::clone(&session.audio_driver);
+                self.cheats = session.cheats.clone();
                 self.gpu = Arc::clone(&session.gpu);
                 self.vulkan_window = session.vulkan_window.clone();
                 self.stop = Arc::clone(&session.stop);
@@ -368,8 +410,9 @@ impl WindowRunner {
             } else {
                 ""
             };
+            let pan_tag = if self.mouse_panning { " [PAN]" } else { "" };
             win.set_title(&format!(
-                "Ryujinx (Rust) - {}{state_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F8:Shot F9:Dock F10:Mute F11:Full Ctrl+R:Reset]",
+                "Ryujinx (Rust) - {}{state_tag}{pan_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full Ctrl+R:Reset]",
                 self.title_name, self.last_fps, ms, self.backend_name, self.res_scale, mode
             ));
         }
@@ -377,6 +420,7 @@ impl WindowRunner {
 
     fn shutdown_surface(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.cheats = None;
         if let Some(ref vw) = self.vulkan_window {
             vw.detach_surface();
         }
@@ -531,6 +575,9 @@ impl ApplicationHandler for WindowRunner {
                             KeyCode::F1 => {
                                 self.cycle_vsync();
                             }
+                            KeyCode::F2 => {
+                                self.reload_cheats();
+                            }
                             KeyCode::F3 => {
                                 self.toggle_hud();
                             }
@@ -542,6 +589,9 @@ impl ApplicationHandler for WindowRunner {
                             }
                             KeyCode::F6 => {
                                 self.toggle_amiibo();
+                            }
+                            KeyCode::F7 => {
+                                self.set_mouse_panning(!self.mouse_panning);
                             }
                             KeyCode::KeyR if self.ctrl_held => {
                                 tracing::info!("Ctrl+R instant restart requested");
@@ -572,6 +622,9 @@ impl ApplicationHandler for WindowRunner {
                                 self.toggle_mute();
                             }
                             KeyCode::Escape => {
+                                if self.mouse_panning {
+                                    self.set_mouse_panning(false);
+                                }
                                 if let Some(ref win) = self.window {
                                     if win.fullscreen().is_some() {
                                         win.set_fullscreen(None);
@@ -586,13 +639,18 @@ impl ApplicationHandler for WindowRunner {
                     }
                 }
             }
+            WindowEvent::Focused(false) => {
+                if self.mouse_panning {
+                    self.set_mouse_panning(false);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     self.hid_state.lock().mouse.position = (position.x as f32, position.y as f32);
                 }
-                if self.left_mouse_down {
+                if self.left_mouse_down && !self.mouse_panning {
                     self.update_mouse_touch();
                 }
             }
@@ -601,7 +659,9 @@ impl ApplicationHandler for WindowRunner {
                 let mapped = match button {
                     WinitMouseButton::Left => {
                         self.left_mouse_down = pressed;
-                        self.update_mouse_touch();
+                        if !self.mouse_panning {
+                            self.update_mouse_touch();
+                        }
                         Some(MouseButton::Button1)
                     }
                     WinitMouseButton::Right => Some(MouseButton::Button2),
@@ -620,9 +680,7 @@ impl ApplicationHandler for WindowRunner {
                     #[allow(clippy::cast_possible_truncation)]
                     MouseScrollDelta::PixelDelta(pos) => (pos.x as f32 / 32.0, pos.y as f32 / 32.0),
                 };
-                let mut hid = self.hid_state.lock();
-                hid.mouse.scroll.0 += dx;
-                hid.mouse.scroll.1 += dy;
+                self.hid_state.lock().apply_mouse_wheel_delta(dx, dy);
             }
             WindowEvent::Touch(touch) => {
                 if let Some(ref win) = self.window {
@@ -648,6 +706,22 @@ impl ApplicationHandler for WindowRunner {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if self.mouse_panning {
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                #[allow(clippy::cast_possible_truncation)]
+                self.hid_state
+                    .lock()
+                    .apply_mouse_panning_delta(dx as f32, dy as f32);
+            }
         }
     }
 

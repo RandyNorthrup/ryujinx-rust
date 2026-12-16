@@ -7,6 +7,7 @@
 pub mod dummy;
 mod ring_buffer;
 pub mod sample;
+pub mod time_stretcher;
 
 #[cfg(feature = "backend-cpal")]
 pub mod cpal;
@@ -16,3 +17,4 @@ pub mod sdl3;
 
 pub use dummy::DummyHardwareDeviceDriver;
 pub use ring_buffer::DynamicRingBuffer;
+pub use time_stretcher::AdaptiveTimeStretcher;

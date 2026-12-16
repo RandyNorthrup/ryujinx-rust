@@ -844,10 +844,27 @@ fn apply_arith(op: u32, lhs: u64, rhs: u64, width: usize) -> u64 {
     mask_width(res, width)
 }
 
+/// Reload source metadata allowing [`CheatEngineHandle::reload_from_disk`] to
+/// hot-reload edited Atmosphère `.txt` cheat files mid-game without restarting.
+#[derive(Debug, Clone)]
+pub struct CheatReloadSource {
+    /// Emulator root data directory (`mods/contents/` & `games/`).
+    pub data_dir: PathBuf,
+    /// Running application title ID.
+    pub title_id: u64,
+    /// Short hex build ID of the running `main` NSO (when known).
+    pub build_id_hex: Option<String>,
+    /// When `true`, newly discovered cheats are enabled automatically on reload.
+    pub enable_all: bool,
+}
+
 /// Live 60 Hz background thread executing enabled Atmosphère cheats against
 /// guest memory, synchronized with the Horizon `dmnt:cht` service.
 pub struct CheatEngineHandle {
     stop: Arc<AtomicBool>,
+    cheats: Arc<Mutex<Vec<CheatDefinition>>>,
+    cheat_manager: SharedCheatManager,
+    reload_source: Option<CheatReloadSource>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -858,40 +875,66 @@ impl CheatEngineHandle {
     pub fn start(
         cheats: Vec<CheatDefinition>,
         regions: CheatMemoryRegions,
-        mut memory: GuestMemoryView,
+        memory: GuestMemoryView,
         cheat_manager: SharedCheatManager,
         hid_state: Arc<Mutex<HidState>>,
     ) -> Self {
+        Self::start_with_reload(cheats, regions, memory, cheat_manager, hid_state, None)
+    }
+
+    /// Spawns the background cheat execution loop with live disk hot-reload
+    /// support via [`reload_from_disk`](Self::reload_from_disk).
+    #[must_use]
+    pub fn start_with_reload(
+        cheats: Vec<CheatDefinition>,
+        regions: CheatMemoryRegions,
+        mut memory: GuestMemoryView,
+        cheat_manager: SharedCheatManager,
+        hid_state: Arc<Mutex<HidState>>,
+        reload_source: Option<CheatReloadSource>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        if cheats.is_empty() {
-            return Self { stop, thread: None };
+        let shared_cheats = Arc::new(Mutex::new(cheats));
+        if shared_cheats.lock().is_empty() && reload_source.is_none() {
+            return Self {
+                stop,
+                cheats: shared_cheats,
+                cheat_manager,
+                reload_source,
+                thread: None,
+            };
         }
         let stop_bg = Arc::clone(&stop);
+        let cheats_bg = Arc::clone(&shared_cheats);
+        let mgr_bg = Arc::clone(&cheat_manager);
         let thread = std::thread::Builder::new()
             .name("Ryujinx.CheatEngine".to_owned())
             .spawn(move || {
                 let mut vm = CheatVm::new();
                 while !stop_bg.load(Ordering::Acquire) {
                     let (paused, enabled_flags): (bool, Vec<bool>) = {
-                        let mgr = cheat_manager.lock();
+                        let mgr = mgr_bg.lock();
                         (
                             mgr.is_paused(),
                             mgr.cheats().iter().map(|c| c.enabled).collect(),
                         )
                     };
                     if !paused {
-                        let keys_down = hid_state.lock().player1_buttons_mask();
-                        vm.reset_tick_state();
-                        // Run master codes first, then enabled regular cheats.
-                        for def in cheats.iter().filter(|c| c.master) {
-                            vm.execute(&def.instructions, regions, keys_down, &mut memory);
-                        }
-                        let mut reg_idx = 0usize;
-                        for def in cheats.iter().filter(|c| !c.master) {
-                            let is_on = enabled_flags.get(reg_idx).copied().unwrap_or(false);
-                            reg_idx += 1;
-                            if is_on {
+                        let active_cheats = cheats_bg.lock().clone();
+                        if !active_cheats.is_empty() {
+                            let keys_down = hid_state.lock().player1_buttons_mask();
+                            vm.reset_tick_state();
+                            // Run master codes first, then enabled regular cheats.
+                            for def in active_cheats.iter().filter(|c| c.master) {
                                 vm.execute(&def.instructions, regions, keys_down, &mut memory);
+                            }
+                            let mut reg_idx = 0usize;
+                            for def in active_cheats.iter().filter(|c| !c.master) {
+                                let is_on = enabled_flags.get(reg_idx).copied().unwrap_or(false);
+                                reg_idx += 1;
+                                if is_on {
+                                    vm.execute(&def.instructions, regions, keys_down, &mut memory);
+                                }
                             }
                         }
                     }
@@ -899,7 +942,51 @@ impl CheatEngineHandle {
                 }
             })
             .ok();
-        Self { stop, thread }
+        Self {
+            stop,
+            cheats: shared_cheats,
+            cheat_manager,
+            reload_source,
+            thread,
+        }
+    }
+
+    /// Hot-reloads Atmosphère `.txt` cheats from disk into the running cheat
+    /// engine and `dmnt:cht` manager without restarting the game.
+    ///
+    /// Preserves the enabled/disabled state of existing cheats by name and
+    /// returns the total number of loaded cheat definitions (including master codes).
+    #[must_use]
+    pub fn reload_from_disk(&self) -> usize {
+        let Some(ref src) = self.reload_source else {
+            return self.cheats.lock().len();
+        };
+        let fresh = discover_title_cheats(&src.data_dir, src.title_id, src.build_id_hex.as_deref());
+        let mut mgr = self.cheat_manager.lock();
+        let prev_enabled: std::collections::HashSet<String> = mgr
+            .cheats()
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.name.clone())
+            .collect();
+        let new_entries: Vec<ryujinx_horizon::services::dmnt::CheatEntry> = fresh
+            .iter()
+            .filter(|c| !c.master)
+            .map(|c| ryujinx_horizon::services::dmnt::CheatEntry {
+                name: c.name.clone(),
+                enabled: src.enable_all || prev_enabled.contains(&c.name),
+            })
+            .collect();
+        mgr.replace_cheats(new_entries);
+        drop(mgr);
+        let count = fresh.len();
+        *self.cheats.lock() = fresh;
+        tracing::info!(
+            title_id = format_args!("{:016x}", src.title_id),
+            cheats = count,
+            "hot-reloaded Atmosphère cheats from disk"
+        );
+        count
     }
 
     /// Stops the cheat engine thread cooperatively.
@@ -1082,5 +1169,71 @@ mod tests {
         let read_static = [0xC300_0003]; // read static[0] -> R3
         vm.execute(&read_static, regions, 0, &mut mem);
         assert_eq!(vm.reg(3), 42);
+    }
+
+    #[test]
+    fn cheat_engine_hot_reloads_edited_file_from_disk() {
+        use super::{CheatEngineHandle, CheatReloadSource};
+        use ryujinx_cpu::HostMappedAddressSpace;
+        use ryujinx_horizon::services::dmnt::{CheatEntry, CheatManager, CheatProcessMetadata};
+        use ryujinx_horizon::services::hid::service::HidState;
+        use ryujinx_kernel::memory::KMemoryPermission;
+
+        let dir = std::env::temp_dir().join(format!("ryujinx_cheat_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tid = 0x0100_1234_5678_0000_u64;
+        let cheat_dir = dir.join(format!("games/{tid:016x}/cheats"));
+        std::fs::create_dir_all(&cheat_dir).unwrap();
+        let cheat_file = cheat_dir.join("0123456789ABCDEF.txt");
+        std::fs::write(&cheat_file, "[Coins]\n04000000 00000010 00000042\n").unwrap();
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 1, KMemoryPermission::READ_AND_WRITE)
+            .unwrap();
+        let mgr = std::sync::Arc::new(parking_lot::Mutex::new(CheatManager::new()));
+        mgr.lock().attach(
+            CheatProcessMetadata {
+                title_id: tid,
+                process_id: 1,
+                build_id: [0; 32],
+                main_module_address: base,
+                main_module_size: 0x1000,
+            },
+            vec![CheatEntry {
+                name: "Coins".to_owned(),
+                enabled: true,
+            }],
+        );
+        let hid = std::sync::Arc::new(parking_lot::Mutex::new(HidState::new()));
+        let regions = CheatMemoryRegions {
+            main_base: base,
+            heap_base: base,
+            alias_base: base,
+            aslr_base: base,
+        };
+        let mut engine = CheatEngineHandle::start_with_reload(
+            super::discover_title_cheats(&dir, tid, Some("0123456789ABCDEF")),
+            regions,
+            space.memory_view(),
+            std::sync::Arc::clone(&mgr),
+            hid,
+            Some(CheatReloadSource {
+                data_dir: dir.clone(),
+                title_id: tid,
+                build_id_hex: Some("0123456789ABCDEF".to_owned()),
+                enable_all: false,
+            }),
+        );
+        // Edit the cheat file on disk to write 0x00000099 instead of 0x42 and hot-reload.
+        std::fs::write(&cheat_file, "[Coins]\n04000000 00000010 00000099\n").unwrap();
+        assert_eq!(engine.reload_from_disk(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut out = [0u8; 4];
+        space.memory_view().read(base + 0x10, &mut out);
+        assert_eq!(u32::from_le_bytes(out), 0x99);
+        engine.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

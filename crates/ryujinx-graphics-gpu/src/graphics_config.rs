@@ -1,3 +1,20 @@
+use ryujinx_common::configuration::AspectRatio;
+
+/// GPU texture-cache VRAM eviction strategy (mirrors Eden / Citron VRAM modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VramUsageMode {
+    /// Tight eviction budget (25% VRAM, max 1.5 GiB) for 4–8 GiB GPUs / iGPUs
+    /// and leak prevention during long play sessions.
+    Conservative,
+    /// Default balanced budget (40% VRAM, max 4 GiB).
+    #[default]
+    Balanced,
+    /// Keeps more textures resident (60% VRAM, max 6 GiB) to minimize re-uploads.
+    Aggressive,
+    /// High-capacity budget (75% VRAM, max 12 GiB) for 2x–4x scaling & HD texture packs.
+    HighEnd,
+}
+
 /// General GPU and graphics configuration.
 ///
 /// In Rust this is a plain struct rather than C#'s static class. Passed by
@@ -32,6 +49,9 @@ pub struct GraphicsConfig {
     pub enable_shader_cache: bool,
     /// Enables background/async shader & `VK_EXT_graphics_pipeline_library` pipeline compilation.
     pub enable_async_shader_compile: bool,
+    /// Optional Eden/Yuzu-style async skip-draw mode: skips drawing for 1 frame
+    /// while a brand-new GPL shader library compiles off the GPU thread.
+    pub skip_draw_while_compiling: bool,
     /// Enables shader SPIR-V compilation on Vulkan.
     pub enable_spirv_compilation_on_vulkan: bool,
     /// Enables recompression of compressed textures not natively supported by
@@ -39,6 +59,10 @@ pub struct GraphicsConfig {
     pub enable_texture_recompression: bool,
     /// Enables color space passthrough, if available.
     pub enable_color_space_passthrough: bool,
+    /// VRAM cache budget & eviction mode.
+    pub vram_usage_mode: VramUsageMode,
+    /// Target presentation aspect ratio (`4:3`, `16:9`, `16:10`, `21:9`, `32:9`, `Stretched`).
+    pub aspect_ratio: AspectRatio,
 }
 
 impl Default for GraphicsConfig {
@@ -55,9 +79,12 @@ impl Default for GraphicsConfig {
             cache_dir: None,
             enable_shader_cache: false,
             enable_async_shader_compile: true,
+            skip_draw_while_compiling: false,
             enable_spirv_compilation_on_vulkan: true,
             enable_texture_recompression: false,
             enable_color_space_passthrough: false,
+            vram_usage_mode: VramUsageMode::Balanced,
+            aspect_ratio: AspectRatio::Fixed16x9,
         }
     }
 }

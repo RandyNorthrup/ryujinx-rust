@@ -353,9 +353,76 @@ pub fn process_resident_memory_mib() -> u64 {
     }
 }
 
+/// Returns the host system's total physical RAM in bytes (or `0` if unavailable).
+#[must_use]
+pub fn total_physical_memory_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        #[allow(unsafe_code)]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: u32::try_from(core::mem::size_of::<MemoryStatusEx>()).unwrap_or(0),
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `status.dw_length` is initialized to `size_of::<MemoryStatusEx>()`.
+        let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+        if ok != 0 {
+            return status.ull_total_phys;
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kib) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kib.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HighResSleepTimer, TimerResolutionGuard, process_resident_memory_mib};
+    use super::{
+        HighResSleepTimer, TimerResolutionGuard, process_resident_memory_mib,
+        total_physical_memory_bytes,
+    };
 
     #[test]
     fn timer_resolution_guard_activates_and_drops() {
@@ -390,5 +457,17 @@ mod tests {
         assert!(mib > 0, "expected resident memory > 0 MiB, got {mib}");
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = mib;
+    }
+
+    #[test]
+    fn total_physical_memory_reports_nonzero() {
+        let bytes = total_physical_memory_bytes();
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(
+            bytes >= 512 * 1024 * 1024,
+            "expected host RAM >= 512 MiB, got {bytes}"
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = bytes;
     }
 }

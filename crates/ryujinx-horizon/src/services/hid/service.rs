@@ -435,6 +435,15 @@ pub struct HidState {
     pub stick_deadzone: f32,
     /// Gyroscope angular velocity multiplier (`0.1..=4.0`, default `1.0`).
     pub gyro_sensitivity: f32,
+    /// Host controller rumble strength multiplier (`0.0..=1.0`, default `1.0`).
+    pub rumble_strength: f32,
+    /// Whether cursor-captured Mouse-to-Stick Panning (`F7`) is active, mapping
+    /// raw mouse movement onto Player 1's right analog stick for camera control.
+    pub mouse_panning_enabled: bool,
+    /// Sensitivity multiplier for Mouse-to-Stick Panning (`0.1..=4.0`, default `1.0`).
+    pub mouse_panning_sensitivity: f32,
+    /// Smoothed right-stick deflection synthesized from relative mouse motion.
+    mouse_panning_stick: (f32, f32),
     /// Optional scripted gamepad state injected by automated test harnesses
     /// (merged into Player 1 / Handheld alongside keyboard/host gamepad input).
     pub scripted_gamepad: Option<GamepadStateSnapshot>,
@@ -497,6 +506,10 @@ impl HidState {
             dsu_slot: 0,
             stick_deadzone: 0.15,
             gyro_sensitivity: 1.0,
+            rumble_strength: 1.0,
+            mouse_panning_enabled: false,
+            mouse_panning_sensitivity: 1.0,
+            mouse_panning_stick: (0.0, 0.0),
             scripted_gamepad: None,
             keyboard: KeyboardStateSnapshot::default(),
             mouse: MouseStateSnapshot::default(),
@@ -544,6 +557,42 @@ impl HidState {
         driver.gamepad(id)
     }
 
+    /// Feeds a relative host mouse motion delta `(dx, dy)` into the virtual
+    /// right analog stick when [`mouse_panning_enabled`](Self::mouse_panning_enabled)
+    /// is active (`F7`). Non-finite deltas are ignored.
+    pub fn apply_mouse_panning_delta(&mut self, dx: f32, dy: f32) {
+        if !self.mouse_panning_enabled || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let scale = self.mouse_panning_sensitivity.clamp(0.1, 4.0) * 0.018;
+        self.mouse_panning_stick.0 = (self.mouse_panning_stick.0 + dx * scale).clamp(-1.0, 1.0);
+        // Host mouse Y is positive-down; Switch right stick Y is positive-up.
+        self.mouse_panning_stick.1 = (self.mouse_panning_stick.1 - dy * scale).clamp(-1.0, 1.0);
+    }
+
+    /// Resets any residual Mouse-to-Stick deflection (e.g. when releasing cursor grab).
+    pub const fn reset_mouse_panning(&mut self) {
+        self.mouse_panning_stick = (0.0, 0.0);
+    }
+
+    /// Feeds a sanitized, clamped host mouse wheel scroll delta into the Switch
+    /// HID mouse snapshot (consumed on the next [`tick_input`](Self::tick_input)).
+    pub fn apply_mouse_wheel_delta(&mut self, dx: f32, dy: f32) {
+        const MAX_SCROLL_STEP: f32 = 12.0;
+        let sx = if dx.is_finite() {
+            dx.clamp(-MAX_SCROLL_STEP, MAX_SCROLL_STEP)
+        } else {
+            0.0
+        };
+        let sy = if dy.is_finite() {
+            dy.clamp(-MAX_SCROLL_STEP, MAX_SCROLL_STEP)
+        } else {
+            0.0
+        };
+        self.mouse.scroll.0 = (self.mouse.scroll.0 + sx).clamp(-MAX_SCROLL_STEP, MAX_SCROLL_STEP);
+        self.mouse.scroll.1 = (self.mouse.scroll.1 + sy).clamp(-MAX_SCROLL_STEP, MAX_SCROLL_STEP);
+    }
+
     /// Apply a guest vibration value to `player` and forward rumble to any
     /// mapped host gamepad when vibration is permitted.
     fn apply_vibration(&mut self, player: usize, value: VibrationValue) {
@@ -551,11 +600,16 @@ impl HidState {
             return;
         }
         self.vibration_values[player] = value;
-        if self.flags.vibration_permitted {
+        let strength = if self.rumble_strength.is_finite() {
+            self.rumble_strength.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if self.flags.vibration_permitted && strength > 0.0 {
             if let Some(pad) = self.player_gamepad(player) {
                 pad.rumble(
-                    value.amplitude_low.clamp(0.0, 1.0),
-                    value.amplitude_high.clamp(0.0, 1.0),
+                    (value.amplitude_low.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
+                    (value.amplitude_high.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
                     50,
                 );
             }
@@ -581,8 +635,8 @@ impl HidState {
                         let (rx, ry) = apply_radial_deadzone(s.stick(StickInputId::Right), dz);
                         s.set_stick(StickInputId::Left, lx, ly);
                         s.set_stick(StickInputId::Right, rx, ry);
-                        let accel = pad.motion(MotionInputId::Accelerometer);
-                        let gyro = pad.motion(MotionInputId::Gyroscope);
+                        let accel = sanitize_vec3(pad.motion(MotionInputId::Accelerometer), 16.0);
+                        let gyro = sanitize_vec3(pad.motion(MotionInputId::Gyroscope), 2000.0);
                         let sens = self.gyro_sensitivity.clamp(0.1, 4.0);
                         if accel.iter().any(|&v| v != 0.0) || gyro.iter().any(|&v| v != 0.0) {
                             motions.push((
@@ -606,16 +660,14 @@ impl HidState {
                 if let Some(ref dsu) = self.dsu_client {
                     if let Some(sample) = dsu.latest_sample(self.dsu_slot) {
                         let sens = self.gyro_sensitivity.clamp(0.1, 4.0);
+                        let accel = sanitize_vec3(sample.acceleration, 16.0);
+                        let gyro = sanitize_vec3(sample.angular_velocity, 2000.0);
                         motions.retain(|&(p, _)| p != player);
                         motions.push((
                             player,
                             MotionInput {
-                                acceleration: sample.acceleration,
-                                angular_velocity: [
-                                    sample.angular_velocity[0] * sens,
-                                    sample.angular_velocity[1] * sens,
-                                    sample.angular_velocity[2] * sens,
-                                ],
+                                acceleration: accel,
+                                angular_velocity: [gyro[0] * sens, gyro[1] * sens, gyro[2] * sens],
                                 ..MotionInput::default()
                             },
                         ));
@@ -643,6 +695,18 @@ impl HidState {
                     snap.set_stick(StickInputId::Right, krx, kry);
                 } else {
                     snap.set_stick(StickInputId::Right, grx, gry);
+                }
+            }
+
+            if (player == 0 || player == 8) && self.mouse_panning_enabled {
+                let (px, py) = self.mouse_panning_stick;
+                if px.abs() > 1e-4 || py.abs() > 1e-4 {
+                    let (rx, ry) = snap.stick(StickInputId::Right);
+                    snap.set_stick(
+                        StickInputId::Right,
+                        (rx + px).clamp(-1.0, 1.0),
+                        (ry + py).clamp(-1.0, 1.0),
+                    );
                 }
             }
 
@@ -680,8 +744,45 @@ impl HidState {
         }
         self.shared_memory.update_keyboard(&self.keyboard);
         self.shared_memory.update_mouse(&self.mouse);
+        // Mouse wheel delta is a per-sample impulse on Switch HID; clear after
+        // publishing so a single wheel notch does not keep scrolling forever.
+        self.mouse.scroll = (0.0, 0.0);
+        // Smoothly decay mouse-panning right-stick velocity back to neutral so
+        // camera panning tracks motion immediately and centers cleanly at rest.
+        if self.mouse_panning_enabled {
+            self.mouse_panning_stick.0 *= 0.35;
+            self.mouse_panning_stick.1 *= 0.35;
+            if self.mouse_panning_stick.0.abs() < 0.005 {
+                self.mouse_panning_stick.0 = 0.0;
+            }
+            if self.mouse_panning_stick.1.abs() < 0.005 {
+                self.mouse_panning_stick.1 = 0.0;
+            }
+        }
         self.shared_memory.update_debug_pad();
     }
+}
+
+/// Replaces non-finite sensor readings (`NaN`/`Inf`) with `0.0` and clamps
+/// every axis to `[-max_abs, max_abs]` (SixAxis safety guard).
+fn sanitize_vec3(v: [f32; 3], max_abs: f32) -> [f32; 3] {
+    [
+        if v[0].is_finite() {
+            v[0].clamp(-max_abs, max_abs)
+        } else {
+            0.0
+        },
+        if v[1].is_finite() {
+            v[1].clamp(-max_abs, max_abs)
+        } else {
+            0.0
+        },
+        if v[2].is_finite() {
+            v[2].clamp(-max_abs, max_abs)
+        } else {
+            0.0
+        },
+    ]
 }
 
 /// Applies a smooth radial inner deadzone `[0.0, 0.5]` to a normalized stick vector.
@@ -2024,5 +2125,65 @@ mod tests {
         let parsed = VibrationValue::from_bytes(&readback).expect("16B vibration value");
         assert!((parsed.amplitude_low - 0.75).abs() < 1e-5);
         assert!((parsed.amplitude_high - 0.4).abs() < 1e-5);
+
+        // Rumble strength scaling (0.5x scales forwarded host rumble linearly; 0.0 silences it).
+        state.lock().rumble_strength = 0.5;
+        assert_eq!(
+            out_result(&server.process(hid, &req(201, &vib_args)).unwrap()),
+            0
+        );
+        {
+            let log = pad.rumble_log.lock();
+            assert_eq!(log.len(), 2);
+            assert!((log[1].0 - 0.375).abs() < 1e-5);
+            assert!((log[1].1 - 0.2).abs() < 1e-5);
+        }
+        state.lock().rumble_strength = 0.0;
+        assert_eq!(
+            out_result(&server.process(hid, &req(201, &vib_args)).unwrap()),
+            0
+        );
+        assert_eq!(pad.rumble_log.lock().len(), 2);
+    }
+
+    #[test]
+    fn mouse_panning_and_wheel_delta_update_and_decay_cleanly() {
+        use crate::services::hid::npad_devices::controller_type;
+
+        let mut st = HidState::new();
+        st.npads.active = true;
+        st.npads.supported_style_sets = NpadStyleTag::FULL_KEY.bits();
+        st.npads.configure(0, controller_type::PRO_CONTROLLER);
+
+        st.mouse_panning_enabled = true;
+        st.mouse_panning_sensitivity = 2.0;
+        st.apply_mouse_panning_delta(20.0, -10.0);
+        st.apply_mouse_wheel_delta(f32::NAN, 3.0);
+        st.tick_input();
+
+        let stick = st.shared_memory.npads[0].full_key.latest().analog_stick_r;
+        assert!(
+            stick.x > 10_000,
+            "mouse +dx must pan right stick +X, got {}",
+            stick.x
+        );
+        assert!(
+            stick.y > 5_000,
+            "mouse -dy must pan right stick +Y, got {}",
+            stick.y
+        );
+        assert!(st.mouse.scroll.0.abs() < 1e-6);
+        assert!(
+            st.mouse.scroll.1.abs() < 1e-6,
+            "wheel delta must clear after tick"
+        );
+
+        // After several neutral ticks, mouse-panning stick must smoothly return to center.
+        for _ in 0..10 {
+            st.tick_input();
+        }
+        let rested = st.shared_memory.npads[0].full_key.latest().analog_stick_r;
+        assert_eq!(rested.x, 0);
+        assert_eq!(rested.y, 0);
     }
 }

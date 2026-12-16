@@ -2260,7 +2260,7 @@ impl VulkanPipeline {
         let (vk_pipeline, retired_pipes) = {
             let mut cache = self.device.pso_cache();
             let pipe = cache
-                .get_or_create_graphics(
+                .get_or_create_graphics_optional(
                     &self.device,
                     pso_key,
                     &GraphicsPipelineCreateInputs {
@@ -2280,6 +2280,11 @@ impl VulkanPipeline {
         for res in retired_pipes {
             rec.defer_drop(&self.device, res, 0);
         }
+
+        // Optional Eden/Yuzu skip-draw mode: shader library is compiling off-thread.
+        let Some(vk_pipeline) = vk_pipeline else {
+            return;
+        };
 
         let est_uab = Self::estimated_uab_descriptors(&rec, &layout_entry, &state, &resolved);
         if est_uab > 0 {
@@ -2310,6 +2315,21 @@ impl VulkanPipeline {
 
         // Emit dynamic states matching the bound pipeline's dynamic state set.
         let bias = state.rasterizer.depth_bias;
+        let has_ds = rp_key.has_depth_stencil();
+        let topology_supports_restart = if self.device.primitive_topology_list_restart_supported() {
+            self.device
+                .primitive_topology_patch_list_restart_supported()
+                || topology != vk::PrimitiveTopology::PATCH_LIST
+        } else {
+            matches!(
+                topology,
+                vk::PrimitiveTopology::LINE_STRIP
+                    | vk::PrimitiveTopology::TRIANGLE_STRIP
+                    | vk::PrimitiveTopology::TRIANGLE_FAN
+                    | vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY
+                    | vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY
+            )
+        };
         // SAFETY: `cmd` is recording; bound graphics pipeline enables these dynamic states.
         unsafe {
             dev.cmd_set_viewport(cmd, 0, &viewports);
@@ -2320,6 +2340,46 @@ impl VulkanPipeline {
                 bias.map_or(0.0, |b| b.clamp),
                 bias.map_or(0.0, |b| b.slope_factor),
             );
+            if let Some(eds1) = self.device.extended_dynamic_state_loader() {
+                eds1.cmd_set_cull_mode(cmd, state.rasterizer.cull_mode);
+                eds1.cmd_set_front_face(cmd, state.rasterizer.front_face);
+                eds1.cmd_set_primitive_topology(cmd, topology);
+                if !state.rasterizer.discard {
+                    eds1.cmd_set_depth_test_enable(cmd, state.depth_stencil.depth_test && has_ds);
+                    eds1.cmd_set_depth_write_enable(cmd, state.depth_stencil.depth_write && has_ds);
+                    eds1.cmd_set_depth_compare_op(cmd, state.depth_stencil.depth_compare);
+                    eds1.cmd_set_depth_bounds_test_enable(cmd, false);
+                    eds1.cmd_set_stencil_test_enable(
+                        cmd,
+                        state.depth_stencil.stencil_test && has_ds,
+                    );
+                    let sf = state.depth_stencil.stencil_front;
+                    let sb = state.depth_stencil.stencil_back;
+                    eds1.cmd_set_stencil_op(
+                        cmd,
+                        vk::StencilFaceFlags::FRONT,
+                        sf.fail_op,
+                        sf.pass_op,
+                        sf.depth_fail_op,
+                        sf.compare_op,
+                    );
+                    eds1.cmd_set_stencil_op(
+                        cmd,
+                        vk::StencilFaceFlags::BACK,
+                        sb.fail_op,
+                        sb.pass_op,
+                        sb.depth_fail_op,
+                        sb.compare_op,
+                    );
+                }
+            }
+            if let Some(eds2) = self.device.extended_dynamic_state2_loader() {
+                eds2.cmd_set_depth_bias_enable(cmd, bias.is_some());
+                eds2.cmd_set_primitive_restart_enable(
+                    cmd,
+                    primitive_restart && topology_supports_restart,
+                );
+            }
             if !state.rasterizer.discard {
                 dev.cmd_set_blend_constants(cmd, &state.blend_constant);
                 dev.cmd_set_stencil_compare_mask(
