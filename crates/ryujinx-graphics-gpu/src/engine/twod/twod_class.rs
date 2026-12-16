@@ -30,7 +30,8 @@ use crate::constants::GOB_ALIGNMENT;
 use crate::gpu_context::GpuContext;
 use crate::image::FormatInfo;
 use crate::image::texture_cache::{CopyTextureParams, TextureCache};
-use crate::memory::MemoryManager;
+use crate::memory::{MemoryManager, PTE_UNMAPPED};
+use ryujinx_memory::range::AddressRange as _;
 
 /// The 2D engine, performing texture blits driven by register writes.
 pub struct TwodClass<R: Renderer + 'static> {
@@ -196,6 +197,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
             if can_direct_copy {
                 self.unscaled_full_copy(
                     memory,
+                    texture_cache,
                     &src_copy_texture,
                     &dst_copy_texture,
                     src_x2,
@@ -277,9 +279,11 @@ impl<R: Renderer + 'static> TwodClass<R> {
     /// Performs a full data copy between two textures by reading and writing
     /// guest memory directly (mirrors C# `TwodClass.UnscaledFullCopy`). The
     /// textures must have a matching layout, size and bytes-per-pixel.
+    #[allow(clippy::too_many_arguments)]
     fn unscaled_full_copy(
         &self,
         memory: &MemoryManager,
+        texture_cache: &TextureCache<R>,
         src: &TwodTexture,
         dst: &TwodTexture,
         w: i32,
@@ -297,6 +301,14 @@ impl<R: Renderer + 'static> TwodClass<R> {
         let src_gpu_va = src.address.pack();
         let dst_gpu_va = dst.address.pack();
 
+        // Flush any overlapping GPU-modified textures on source before CPU read
+        // and on destination before overwriting/patching (mirrors C#
+        // `memoryManager.GetSpan(..., tracked: true)` / `Write` /
+        // `GetWritableRegion(..., tracked: true)` triggering `FlushAction`
+        // before the guest memory access).
+        flush_texture_range_gpu_va(memory, src_gpu_va, src_size as u64, texture_cache);
+        flush_texture_range_gpu_va(memory, dst_gpu_va, src_size as u64, texture_cache);
+
         let src_span = memory.get_span(src_gpu_va, src_size, true);
 
         let height = src.height;
@@ -309,52 +321,97 @@ impl<R: Renderer + 'static> TwodClass<R> {
         if w == width && h == height {
             // Full copy: write the source span straight to the destination.
             memory.write(dst_gpu_va, &src_span);
-            return;
-        }
-
-        // Partial copy: read-modify-write the destination region (the C#
-        // `GetWritableRegion`), copying only the covered bytes.
-        let mut dst_buf = memory.get_span(dst_gpu_va, src_size, true);
-
-        if src_linear {
-            let stride = src.stride as usize;
-            let line_size = (width * bpp) as usize;
-            let mut offset = 0usize;
-            for _ in 0..height {
-                let end = offset + line_size;
-                if end <= src_span.len() && end <= dst_buf.len() {
-                    dst_buf[offset..end].copy_from_slice(&src_span[offset..end]);
-                }
-                offset += stride;
-            }
         } else {
-            // Block-linear: recreate the calculator with bpp 1 (byte addressing).
-            let stride = w * bpp;
-            let mut calc = OffsetCalculator::new(stride, h, 0, false, gob_y, gob_z, 1);
-            let stride_trunc = align_down_i32(stride, 16);
+            // Partial copy: read-modify-write the destination region (the C#
+            // `GetWritableRegion`), copying only the covered bytes.
+            let mut dst_buf = memory.get_span(dst_gpu_va, src_size, true);
 
-            for y in 0..h {
-                calc.set_y(y);
-                let mut x = 0;
-                while x < stride_trunc {
-                    let byte_off = ((calc.get_offset(x) >> 4) * 16) as usize;
-                    if byte_off + 16 <= src_span.len() && byte_off + 16 <= dst_buf.len() {
-                        dst_buf[byte_off..byte_off + 16]
-                            .copy_from_slice(&src_span[byte_off..byte_off + 16]);
+            if src_linear {
+                let stride = src.stride as usize;
+                let line_size = (width * bpp) as usize;
+                let mut offset = 0usize;
+                for _ in 0..height {
+                    let end = offset + line_size;
+                    if end <= src_span.len() && end <= dst_buf.len() {
+                        dst_buf[offset..end].copy_from_slice(&src_span[offset..end]);
                     }
-                    x += 16;
+                    offset += stride;
                 }
-                while x < stride {
-                    let byte_off = calc.get_offset(x) as usize;
-                    if byte_off < src_span.len() && byte_off < dst_buf.len() {
-                        dst_buf[byte_off] = src_span[byte_off];
+            } else {
+                // Block-linear: recreate the calculator with bpp 1 (byte addressing).
+                let stride = w * bpp;
+                let mut calc = OffsetCalculator::new(stride, h, 0, false, gob_y, gob_z, 1);
+                let stride_trunc = align_down_i32(stride, 16);
+
+                for y in 0..h {
+                    calc.set_y(y);
+                    let mut x = 0;
+                    while x < stride_trunc {
+                        let byte_off = ((calc.get_offset(x) >> 4) * 16) as usize;
+                        if byte_off + 16 <= src_span.len() && byte_off + 16 <= dst_buf.len() {
+                            dst_buf[byte_off..byte_off + 16]
+                                .copy_from_slice(&src_span[byte_off..byte_off + 16]);
+                        }
+                        x += 16;
                     }
-                    x += 1;
+                    while x < stride {
+                        let byte_off = calc.get_offset(x) as usize;
+                        if byte_off < src_span.len() && byte_off < dst_buf.len() {
+                            dst_buf[byte_off] = src_span[byte_off];
+                        }
+                        x += 1;
+                    }
                 }
             }
+
+            memory.write(dst_gpu_va, &dst_buf);
         }
 
-        memory.write(dst_gpu_va, &dst_buf);
+        // Invalidate cached textures overlapping the written destination so
+        // stale GPU-modified flags are cleared (preventing a subsequent
+        // overlapping DMA flush from clobbering these bytes) and live textures
+        // re-upload on next use.
+        invalidate_texture_range_gpu_va(memory, dst_gpu_va, src_size as u64, texture_cache);
+    }
+}
+
+/// Flush GPU-modified cached textures overlapping a GPU VA range back to guest
+/// memory before a CPU-side 2D copy reads or partially patches the range.
+fn flush_texture_range_gpu_va<R: Renderer>(
+    memory: &MemoryManager,
+    gpu_va: u64,
+    size: u64,
+    texture_cache: &TextureCache<R>,
+) {
+    if size == 0 {
+        return;
+    }
+    let range = memory.get_physical_regions(gpu_va, size);
+    for i in 0..range.count() {
+        let sub = range.get_sub_range(i);
+        if sub.address() != PTE_UNMAPPED {
+            texture_cache.flush_overlapping_range(sub.address(), sub.size());
+        }
+    }
+}
+
+/// Invalidate cached textures overlapping a GPU VA range after a CPU-side 2D
+/// copy writes fresh data into guest memory.
+fn invalidate_texture_range_gpu_va<R: Renderer>(
+    memory: &MemoryManager,
+    gpu_va: u64,
+    size: u64,
+    texture_cache: &TextureCache<R>,
+) {
+    if size == 0 {
+        return;
+    }
+    let range = memory.get_physical_regions(gpu_va, size);
+    for i in 0..range.count() {
+        let sub = range.get_sub_range(i);
+        if sub.address() != PTE_UNMAPPED {
+            texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
+        }
     }
 }
 
@@ -583,6 +640,144 @@ mod tests {
             mm.get_span(0x2000, 32, false),
             pattern,
             "the unscaled full copy moved the source bytes to the destination",
+        );
+    }
+
+    /// Regression test (Fix #94B-2 / MK1 streamed ASTC mip-tail clobbering):
+    /// when a transient GPU-modified render target previously occupied a pool
+    /// region `[0x2000..0x2400)` and `TwodClass::unscaled_full_copy` copies a
+    /// mip tail into `[0x2200..0x2220)` inside that region, the old render
+    /// target's GPU-modified flag must be flushed/cleared BEFORE the write and
+    /// invalidated AFTER so a subsequent `flush_overlapping_range` (e.g. from
+    /// a `Dma2D` upload of mip 0 at `0x2000`) does NOT overwrite the mip tail
+    /// with stale zero/render-target pixels.
+    #[test]
+    fn unscaled_full_copy_invalidates_overlapping_gpu_modified_texture() {
+        use crate::image::{FormatInfo, TextureInfo, TextureSearchFlags};
+        use ryujinx_graphics_gal::{Format, Target, Texture as _};
+        use ryujinx_memory::range::MultiRange;
+
+        let ctx = Arc::new(GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        ctx.set_gpu_thread();
+        let mut twod = TwodClass::new(Arc::clone(&ctx));
+
+        let phys = Arc::new(make_test_physical_memory(0x10000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(0x1000, 0x1000, 0x4000, PteKind::Pitch);
+        let mut texture_cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&phys));
+
+        // 1. Create an old GPU-modified render target spanning [0x2000..0x2400)
+        //    (16x16 linear RGBA8 = 1024 bytes) cleared to all zeros on GPU.
+        let rt_info = TextureInfo {
+            gpu_address: 0x2000,
+            width: 16,
+            height: 16,
+            depth_or_layers: 1,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 64,
+            is_linear: true,
+            gob_blocks_in_y: 1,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            target: Target::Texture2D,
+            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
+            ..TextureInfo::default()
+        };
+        let rt = texture_cache
+            .find_or_create_texture(
+                0x2000,
+                rt_info,
+                TextureSearchFlags::FOR_COPY | TextureSearchFlags::DISCARD_DATA,
+                Some(MultiRange::single(0x2000, 1024)),
+                0,
+            )
+            .expect("rt created");
+        rt.with_host_texture(|h| h.expect("host").set_data(vec![0u8; 1024]));
+        rt.signal_modified();
+
+        // 2. Populate source at 0x1000 with non-zero mip-tail bytes (4x2 RGBA8 = 32B).
+        let mip_tail: Vec<u8> = (1..=32u8).map(|i| i.wrapping_mul(5)).collect();
+        mm.write(0x1000, &mip_tail);
+
+        // 3. TwodClass unscaled_full_copy from 0x1000 -> 0x2200 (inside old RT).
+        let regs: &[(usize, u32)] = &[
+            (
+                core::mem::offset_of!(TwodClassState, set_dst_format),
+                ColorFormat::R8G8B8A8Unorm as u32,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_dst_memory_layout),
+                1,
+            ),
+            (core::mem::offset_of!(TwodClassState, set_dst_depth), 1),
+            (core::mem::offset_of!(TwodClassState, set_dst_pitch), 16),
+            (core::mem::offset_of!(TwodClassState, set_dst_width), 4),
+            (core::mem::offset_of!(TwodClassState, set_dst_height), 2),
+            (
+                core::mem::offset_of!(TwodClassState, set_dst_offset_lower),
+                0x2200,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_src_format),
+                ColorFormat::R8G8B8A8Unorm as u32,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_src_memory_layout),
+                1,
+            ),
+            (core::mem::offset_of!(TwodClassState, set_src_depth), 1),
+            (core::mem::offset_of!(TwodClassState, set_src_pitch), 16),
+            (core::mem::offset_of!(TwodClassState, set_src_width), 4),
+            (core::mem::offset_of!(TwodClassState, set_src_height), 2),
+            (
+                core::mem::offset_of!(TwodClassState, set_src_offset_lower),
+                0x1000,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_du_dx_int),
+                1,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_dv_dy_int),
+                1,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_dst_width),
+                4,
+            ),
+            (
+                core::mem::offset_of!(TwodClassState, set_pixels_from_memory_dst_height),
+                2,
+            ),
+        ];
+        for &(field_offset, value) in regs {
+            twod.write(off(field_offset), value as i32, &mm, &mut texture_cache);
+        }
+        twod.write(
+            off(core::mem::offset_of!(
+                TwodClassState,
+                pixels_from_memory_src_y0_int
+            )),
+            0,
+            &mm,
+            &mut texture_cache,
+        );
+        assert_eq!(mm.get_span(0x2200, 32, false), mip_tail);
+
+        // 4. Subsequent DMA upload at mip 0 (0x2000..0x2100) triggers
+        //    flush_overlapping_range on the same pool; the old RT must NOT
+        //    re-flush zeros over the mip tail at 0x2200!
+        texture_cache.flush_overlapping_range(0x2000, 0x100);
+        assert_eq!(
+            mm.get_span(0x2200, 32, false),
+            mip_tail,
+            "stale GPU-modified RT must not clobber TwodRaw mip-tail bytes on later flush",
         );
     }
 }

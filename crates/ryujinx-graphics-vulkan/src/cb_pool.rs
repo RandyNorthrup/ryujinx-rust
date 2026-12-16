@@ -308,6 +308,12 @@ impl CommandRecorder {
         self.bound_graphics_pipeline = Some(pipeline);
     }
 
+    /// Clear the tracked bound graphics pipeline handle (e.g. after a helper
+    /// shader binds an internal pipeline directly on the command buffer).
+    pub const fn clear_bound_graphics_pipeline(&mut self) {
+        self.bound_graphics_pipeline = None;
+    }
+
     /// Currently bound compute pipeline handle inside the active command buffer.
     #[must_use]
     pub const fn bound_compute_pipeline(&self) -> Option<vk::Pipeline> {
@@ -317,6 +323,12 @@ impl CommandRecorder {
     /// Update the tracked bound compute pipeline handle.
     pub const fn set_bound_compute_pipeline(&mut self, pipeline: vk::Pipeline) {
         self.bound_compute_pipeline = Some(pipeline);
+    }
+
+    /// Clear the tracked bound compute pipeline handle (e.g. after a helper
+    /// compute pass binds an internal pipeline directly on the command buffer).
+    pub const fn clear_bound_compute_pipeline(&mut self) {
+        self.bound_compute_pipeline = None;
     }
 
     /// Reclaim any submitted command buffers whose fences have already signaled;

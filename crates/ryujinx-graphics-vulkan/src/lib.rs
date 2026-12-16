@@ -19,6 +19,7 @@ pub mod cb_pool;
 pub mod device;
 pub mod effects;
 pub mod format_table;
+mod msaa_copy;
 pub mod pipeline;
 pub mod pipeline_cache;
 pub mod program;

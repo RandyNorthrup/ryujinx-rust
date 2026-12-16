@@ -141,6 +141,9 @@ pub struct CodeGenContext<'a> {
     pub is_main_function: bool,
     /// Whether the main function may have already returned.
     pub may_have_returned: bool,
+    /// Barrier statement [`NodeId`]s in `main` proven workgroup-uniform (populated
+    /// when `!host_capabilities.supports_shader_barrier_divergence`).
+    pub uniform_barriers: std::collections::HashSet<NodeId>,
     /// Whether `SPV_EXT_descriptor_indexing` and its non-uniform capabilities
     /// have already been added to this SPIR-V module.
     pub was_non_uniform_access_declared: bool,
@@ -183,6 +186,7 @@ impl<'a> CodeGenContext<'a> {
             current_block: None,
             is_main_function: false,
             may_have_returned: false,
+            uniform_barriers: std::collections::HashSet::new(),
             was_non_uniform_access_declared: false,
         }
     }

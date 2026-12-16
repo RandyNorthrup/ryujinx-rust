@@ -1581,6 +1581,50 @@ mod tests {
     }
 
     #[test]
+    fn flush_overlapping_range_does_not_clobber_post_gpu_cpu_writes() {
+        use crate::image::TextureSearchFlags;
+        use ryujinx_graphics_gal::Texture as _;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let mut cache = TextureCache::new(ctx, Arc::clone(&pm));
+
+        let mut tex_info = info(4, 4, 1, Target::Texture2D, rgba8());
+        tex_info.is_linear = true;
+        tex_info.stride = 16;
+        let range = MultiRange::single(0x1000, 64);
+
+        let tex = cache
+            .find_or_create_texture(
+                0x1000,
+                tex_info,
+                TextureSearchFlags::DISCARD_DATA,
+                Some(range),
+                0,
+            )
+            .expect("linear texture created");
+
+        // GPU clears texture to black and signals modification.
+        tex.with_host_texture(|h| h.expect("host").set_data(vec![0u8; 64]));
+        tex.signal_modified();
+
+        // Guest CPU subsequently writes fresh non-zero bytes into the same pool.
+        let fresh: Vec<u8> = [0x11u8, 0x22, 0x33, 0x44].repeat(16);
+        pm.write(0x1000, &fresh);
+
+        // A later flush_overlapping_range must NOT overwrite the newer CPU
+        // bytes with stale GPU zeros, and must clear the GPU-modified flag.
+        cache.flush_overlapping_range(0x1000, 16);
+        assert_eq!(
+            &pm.get_span(0x1000, 4, false),
+            &[0x11, 0x22, 0x33, 0x44],
+            "flush_overlapping_range must not overwrite newer CPU writes with stale GPU data"
+        );
+        assert!(!tex.is_gpu_modified());
+    }
+
+    #[test]
     fn memory_unmapped_handler_evicts_pool_slot_and_clears_gpu_modified() {
         use crate::image::TextureDescriptor;
         use crate::image::texture_pool::TexturePool;

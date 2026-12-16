@@ -71,6 +71,8 @@ pub struct VulkanTexture {
     layers: u32,
     vk_format: vk::Format,
     gal_format: Format,
+    /// Guest-requested sample count (`1`, `2`, `4`, `8`, `16`, ...).
+    requested_samples: u32,
     samples: vk::SampleCountFlags,
     /// The image's current layout, updated by uploads/downloads/draws.
     layout: Arc<Mutex<vk::ImageLayout>>,
@@ -174,17 +176,6 @@ const fn component_mapping_for_format(
     }
 }
 
-/// Map a GAL sample count integer to `vk::SampleCountFlags`.
-const fn samples_to_vk(samples: i32) -> vk::SampleCountFlags {
-    match samples {
-        2 => vk::SampleCountFlags::TYPE_2,
-        4 => vk::SampleCountFlags::TYPE_4,
-        8 => vk::SampleCountFlags::TYPE_8,
-        16 => vk::SampleCountFlags::TYPE_16,
-        _ => vk::SampleCountFlags::TYPE_1,
-    }
-}
-
 /// Map a GAL [`Format`] to a valid texel buffer view `vk::Format`.
 const fn texel_vk_format(format: Format) -> vk::Format {
     let f = gal_to_vk_format(format);
@@ -222,8 +213,9 @@ impl VulkanTexture {
             usage,
             vk::ImageAspectFlags::COLOR,
             vk::ImageAspectFlags::COLOR,
+            1,
             vk::SampleCountFlags::TYPE_1,
-            vk::ImageCreateFlags::empty(),
+            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
             vk::ComponentMapping::default(),
         )
     }
@@ -335,11 +327,28 @@ impl VulkanTexture {
         let max_dim = width.max(height).max(depth);
         let max_levels = (32 - max_dim.leading_zeros()).max(1);
         let clamped_levels = levels.min(max_levels);
-        let samples = if clamped_levels > 1 || image_type != vk::ImageType::TYPE_2D {
-            vk::SampleCountFlags::TYPE_1
-        } else {
-            samples_to_vk(info.samples)
-        };
+        let (requested_samples, samples) =
+            if clamped_levels > 1 || image_type != vk::ImageType::TYPE_2D {
+                (1, vk::SampleCountFlags::TYPE_1)
+            } else {
+                let req = u32::try_from(info.samples).unwrap_or(1).max(1);
+                (req, device.clamp_sample_count(req))
+            };
+        // Uncompressed color images carry `MUTABLE_FORMAT | EXTENDED_USAGE`, so
+        // 1x images can be written through raw-uint storage views (`CopyMSToNonMS`)
+        // and MSAA images can be rendered through raw-uint attachment views (`CopyNonMSToMS`).
+        let mut usage = usage;
+        if aspect == vk::ImageAspectFlags::COLOR
+            && !vk_format_is_compressed(vk_format)
+            && crate::msaa_copy::raw_uint_format_for_bpp(vk_format_block_info(vk_format).2)
+                .is_some()
+        {
+            if samples == vk::SampleCountFlags::TYPE_1 {
+                usage |= vk::ImageUsageFlags::STORAGE;
+            } else {
+                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            }
+        }
 
         Self::create_image_texture(
             device,
@@ -355,6 +364,7 @@ impl VulkanTexture {
             usage,
             aspect,
             sampled_aspect,
+            requested_samples,
             samples,
             flags,
             swizzle,
@@ -376,6 +386,7 @@ impl VulkanTexture {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
         sampled_aspect: vk::ImageAspectFlags,
+        requested_samples: u32,
         samples: vk::SampleCountFlags,
         flags: vk::ImageCreateFlags,
         swizzle: vk::ComponentMapping,
@@ -481,6 +492,7 @@ impl VulkanTexture {
             layers,
             vk_format,
             gal_format,
+            requested_samples,
             samples,
             layout: Arc::new(Mutex::new(vk::ImageLayout::GENERAL)),
             buffers: None,
@@ -519,6 +531,7 @@ impl VulkanTexture {
             layers: 1,
             vk_format: vk::Format::UNDEFINED,
             gal_format: format,
+            requested_samples: 1,
             samples: vk::SampleCountFlags::TYPE_1,
             layout: Arc::new(Mutex::new(vk::ImageLayout::UNDEFINED)),
             buffers: None,
@@ -567,8 +580,13 @@ impl VulkanTexture {
             usage,
             aspect,
             sampled_aspect,
+            1,
             vk::SampleCountFlags::TYPE_1,
-            vk::ImageCreateFlags::empty(),
+            if aspect == vk::ImageAspectFlags::COLOR {
+                vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+            } else {
+                vk::ImageCreateFlags::empty()
+            },
             vk::ComponentMapping::default(),
         )
     }
@@ -966,6 +984,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn copy_to_layer(
         &self,
         dest: &Self,
@@ -975,14 +994,6 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         dst_level: i32,
     ) {
         if self.image == vk::Image::null() || dest.image == vk::Image::null() {
-            return;
-        }
-        if self.aspect != dest.aspect {
-            return;
-        }
-        let (sbw, sbh, sbpb) = vk_format_block_info(self.vk_format);
-        let (dbw, dbh, dbpb) = vk_format_block_info(dest.vk_format);
-        if sbpb != dbpb {
             return;
         }
         let s_lvl = u32::try_from(src_level)
@@ -998,6 +1009,80 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let sh = (self.height >> s_lvl).max(1);
         let dw = (dest.width >> d_lvl).max(1);
         let dh = (dest.height >> d_lvl).max(1);
+
+        let (sbw, sbh, sbpb) = vk_format_block_info(self.vk_format);
+        let (dbw, dbh, dbpb) = vk_format_block_info(dest.vk_format);
+
+        if self.samples != dest.samples {
+            // Tegra X1 MSAA <-> Non-MSAA sample pack/unpack copy
+            // (mirrors C# `TextureView.CopyTo` -> `HelperShader.CopyMSToNonMS` / `CopyNonMSToMS`).
+            let is_color = self.aspect.contains(vk::ImageAspectFlags::COLOR);
+            if is_color != dest.aspect.contains(vk::ImageAspectFlags::COLOR) {
+                return;
+            }
+            if is_color && sbpb != dbpb {
+                return;
+            }
+            let src_slice = crate::msaa_copy::MsaaCopySlice {
+                image: self.image,
+                layout: self.current_layout(),
+                aspect: self.aspect,
+                vk_format: self.vk_format,
+                bytes_per_pixel: sbpb,
+                requested_samples: self.requested_samples,
+                samples: self.samples,
+                level: self.base_level + s_lvl,
+                layer: if self.is_3d_image {
+                    u32::try_from(s_z).unwrap_or(0)
+                } else {
+                    s_arr
+                },
+                width: sw,
+                height: sh,
+                is_3d: self.is_3d_image,
+            };
+            let dst_slice = crate::msaa_copy::MsaaCopySlice {
+                image: dest.image,
+                layout: dest.current_layout(),
+                aspect: dest.aspect,
+                vk_format: dest.vk_format,
+                bytes_per_pixel: dbpb,
+                requested_samples: dest.requested_samples,
+                samples: dest.samples,
+                level: dest.base_level + d_lvl,
+                layer: if dest.is_3d_image {
+                    u32::try_from(d_z).unwrap_or(0)
+                } else {
+                    d_arr
+                },
+                width: dw,
+                height: dh,
+                is_3d: dest.is_3d_image,
+            };
+            if self.samples != vk::SampleCountFlags::TYPE_1
+                && dest.samples == vk::SampleCountFlags::TYPE_1
+            {
+                crate::msaa_copy::copy_ms_to_non_ms(&self.device, &src_slice, &dst_slice)
+                    .expect("VulkanTexture::copy_to_layer copy_ms_to_non_ms");
+                self.set_layout(vk::ImageLayout::GENERAL);
+                dest.set_layout(vk::ImageLayout::GENERAL);
+            } else if self.samples == vk::SampleCountFlags::TYPE_1
+                && dest.samples != vk::SampleCountFlags::TYPE_1
+            {
+                crate::msaa_copy::copy_non_ms_to_ms(&self.device, &src_slice, &dst_slice)
+                    .expect("VulkanTexture::copy_to_layer copy_non_ms_to_ms");
+                self.set_layout(vk::ImageLayout::GENERAL);
+                dest.set_layout(vk::ImageLayout::GENERAL);
+            }
+            return;
+        }
+
+        if self.aspect != dest.aspect {
+            return;
+        }
+        if sbpb != dbpb {
+            return;
+        }
         // Vulkan `vkCmdCopyImage` specifies extent in source texels; ensure the
         // destination can fit the converted block extent.
         let max_src_w_for_dst = dw.div_ceil(dbw).saturating_mul(sbw);
@@ -1005,96 +1090,6 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let width = sw.min(max_src_w_for_dst);
         let height = sh.min(max_src_h_for_dst);
         if width == 0 || height == 0 {
-            return;
-        }
-        if self.samples != dest.samples {
-            // Color MSAA resolve (`samples > 1 -> 1x`).
-            if self.samples != vk::SampleCountFlags::TYPE_1
-                && dest.samples == vk::SampleCountFlags::TYPE_1
-                && self.aspect == vk::ImageAspectFlags::COLOR
-            {
-                if self.vk_format == dest.vk_format {
-                    self.device
-                        .resolve_image(
-                            (
-                                self.image,
-                                self.current_layout(),
-                                self.base_level + s_lvl,
-                                s_arr,
-                                0,
-                                0,
-                                s_z,
-                            ),
-                            (
-                                dest.image,
-                                dest.current_layout(),
-                                dest.base_level + d_lvl,
-                                d_arr,
-                                0,
-                                0,
-                                d_z,
-                            ),
-                            width,
-                            height,
-                            1,
-                        )
-                        .expect("VulkanTexture::copy_to_layer resolve");
-                } else if let Ok((tmp_img, tmp_alloc)) = self.device.create_image_2d(
-                    width,
-                    height,
-                    1,
-                    vk::ImageType::TYPE_2D,
-                    self.vk_format,
-                    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
-                    1,
-                    1,
-                    vk::SampleCountFlags::TYPE_1,
-                    vk::ImageCreateFlags::empty(),
-                ) {
-                    self.device
-                        .resolve_image(
-                            (
-                                self.image,
-                                self.current_layout(),
-                                self.base_level + s_lvl,
-                                s_arr,
-                                0,
-                                0,
-                                s_z,
-                            ),
-                            (tmp_img, vk::ImageLayout::UNDEFINED, 0, 0, 0, 0, 0),
-                            width,
-                            height,
-                            1,
-                        )
-                        .expect("VulkanTexture::copy_to_layer temp resolve");
-                    self.device
-                        .copy_image(
-                            tmp_img,
-                            vk::ImageLayout::GENERAL,
-                            vk::ImageAspectFlags::COLOR,
-                            0,
-                            0,
-                            0,
-                            dest.image,
-                            dest.current_layout(),
-                            dest.aspect,
-                            dest.base_level + d_lvl,
-                            d_arr,
-                            d_z,
-                            width,
-                            height,
-                            1,
-                        )
-                        .expect("VulkanTexture::copy_to_layer resolved copy");
-                    self.device.defer_drop(
-                        crate::cb_pool::DeferredResource::Image(tmp_img, Some(tmp_alloc)),
-                        u64::from(width) * u64::from(height) * u64::from(sbpb),
-                    );
-                }
-                self.set_layout(vk::ImageLayout::GENERAL);
-                dest.set_layout(vk::ImageLayout::GENERAL);
-            }
             return;
         }
         self.device
@@ -1579,6 +1574,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             layers: view_layers,
             vk_format: view_vk_format,
             gal_format: info.format,
+            requested_samples: self.requested_samples,
             samples: self.samples,
             layout: Arc::clone(&self.layout),
             buffers: self.buffers.clone(),
@@ -1680,17 +1676,20 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 return;
             }
         }
-        if let Ok(view) =
-            self.device
-                .create_buffer_view(vk_buffer, self.texel_format, offset, range)
+        match self
+            .device
+            .create_buffer_view(vk_buffer, self.texel_format, offset, range)
         {
-            let old = {
-                let mut slot = self.buffer_view.lock().expect("buffer-view lock");
-                std::mem::replace(&mut *slot, (view, vk_buffer, offset, range, buffer.handle)).0
-            };
-            if old != vk::BufferView::null() {
-                self.device.defer_drop(DeferredResource::BufferView(old), 0);
+            Ok(view) => {
+                let old = {
+                    let mut slot = self.buffer_view.lock().expect("buffer-view lock");
+                    std::mem::replace(&mut *slot, (view, vk_buffer, offset, range, buffer.handle)).0
+                };
+                if old != vk::BufferView::null() {
+                    self.device.defer_drop(DeferredResource::BufferView(old), 0);
+                }
             }
+            Err(_) => {}
         }
     }
 }
@@ -2225,5 +2224,151 @@ mod tests {
         assert_eq!(bgr565.g, vk::ComponentSwizzle::G);
         assert_eq!(bgr565.b, vk::ComponentSwizzle::B);
         assert_eq!(bgr565.a, vk::ComponentSwizzle::ONE);
+    }
+
+    #[test]
+    fn msaa_pack_unpack_roundtrip_color_bit_exact() {
+        use ryujinx_graphics_gal::traits::Texture as _;
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo,
+        };
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        for (name, format, bpp) in [
+            ("R8G8B8A8Unorm", Format::R8G8B8A8Unorm, 4i32),
+            ("R32Uint", Format::R32Uint, 4i32),
+            ("R8G8B8A8Srgb", Format::R8G8B8A8Srgb, 4i32),
+            ("R16G16B16A16Float", Format::R16G16B16A16Float, 8i32),
+        ] {
+            let single_info = TextureCreateInfo {
+                width: 16,
+                height: 16,
+                depth: 1,
+                levels: 1,
+                samples: 1,
+                block_width: 1,
+                block_height: 1,
+                bytes_per_pixel: bpp,
+                format,
+                depth_stencil_mode: DepthStencilMode::Depth,
+                target: Target::Texture2D,
+                swizzle_r: SwizzleComponent::Red,
+                swizzle_g: SwizzleComponent::Green,
+                swizzle_b: SwizzleComponent::Blue,
+                swizzle_a: SwizzleComponent::Alpha,
+            };
+            let msaa_info = TextureCreateInfo {
+                width: 8,
+                height: 8,
+                samples: 4,
+                target: Target::Texture2DMultisample,
+                ..single_info
+            };
+
+            let src_1x = VulkanTexture::from_create_info(Arc::clone(&device), &single_info)
+                .expect("create 1x src");
+            let mid_4x = VulkanTexture::from_create_info(Arc::clone(&device), &msaa_info)
+                .expect("create 4x msaa");
+            let dst_1x = VulkanTexture::from_create_info(Arc::clone(&device), &single_info)
+                .expect("create 1x dst");
+
+            let bpp_usize = usize::try_from(bpp).unwrap();
+            let mut expected = vec![0u8; 16 * 16 * bpp_usize];
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let base = (y * 16 + x) * bpp_usize;
+                    for b in 0..bpp_usize {
+                        expected[base + b] =
+                            u8::try_from((x * 13 + y * 29 + b * 53 + 7) & 0xff).unwrap();
+                    }
+                }
+            }
+
+            src_1x.set_data(expected.clone());
+            // Pack 16x16 @ 1x -> 8x8 @ 4x MSAA, then unpack 8x8 @ 4x MSAA -> 16x16 @ 1x.
+            src_1x.copy_to(&mid_4x, 0, 0);
+            mid_4x.copy_to(&dst_1x, 0, 0);
+
+            let got = dst_1x.get_data();
+            assert_eq!(
+                got, expected,
+                "{name}: 1x -> 4x MSAA -> 1x round-trip must preserve every sample bit-exactly"
+            );
+        }
+    }
+
+    #[test]
+    fn msaa_pack_unpack_roundtrip_depth() {
+        use ryujinx_graphics_gal::traits::Texture as _;
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo,
+        };
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        let single_info = TextureCreateInfo {
+            width: 16,
+            height: 16,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::D32Float,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let msaa_info = TextureCreateInfo {
+            width: 8,
+            height: 8,
+            samples: 4,
+            target: Target::Texture2DMultisample,
+            ..single_info
+        };
+
+        let src_1x = VulkanTexture::from_create_info(Arc::clone(&device), &single_info)
+            .expect("create 1x depth src");
+        let mid_4x = VulkanTexture::from_create_info(Arc::clone(&device), &msaa_info)
+            .expect("create 4x depth msaa");
+        let dst_1x = VulkanTexture::from_create_info(Arc::clone(&device), &single_info)
+            .expect("create 1x depth dst");
+
+        let mut expected = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                #[allow(clippy::cast_precision_loss)]
+                let d = ((y * 16 + x) as f32 + 0.5) / 256.0;
+                expected.extend_from_slice(&d.to_le_bytes());
+            }
+        }
+
+        src_1x.set_data(expected.clone());
+        src_1x.copy_to(&mid_4x, 0, 0);
+        mid_4x.copy_to(&dst_1x, 0, 0);
+
+        let got = dst_1x.get_data();
+        assert_eq!(got.len(), expected.len());
+        for i in 0..(16 * 16) {
+            let exp_f = f32::from_le_bytes(expected[i * 4..i * 4 + 4].try_into().unwrap());
+            let got_f = f32::from_le_bytes(got[i * 4..i * 4 + 4].try_into().unwrap());
+            assert!(
+                (exp_f - got_f).abs() < 1e-5,
+                "depth pixel {i}: expected {exp_f}, got {got_f}"
+            );
+        }
     }
 }

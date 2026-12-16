@@ -58,16 +58,21 @@ pub fn generate(context: &mut CodeGenContext<'_>, node: NodeId) -> OperationResu
             storage_kind,
             force_precise,
             index,
-        } => dispatch(
-            context,
-            *inst,
-            sources,
-            *sources_count,
-            *storage_kind,
-            *force_precise,
-            *index,
-            None,
-        ),
+        } => {
+            if inst.opcode() == Instruction::BARRIER.opcode() {
+                return gen_barrier(context, node);
+            }
+            dispatch(
+                context,
+                *inst,
+                sources,
+                *sources_count,
+                *storage_kind,
+                *force_precise,
+                *index,
+                None,
+            )
+        }
         AstNodeData::TextureOperation {
             inst,
             sources,
@@ -223,7 +228,7 @@ fn dispatch(
     } else if op == Instruction::BALLOT.opcode() {
         gen_ballot(ctx, sources, index)
     } else if op == Instruction::BARRIER.opcode() {
-        gen_barrier(ctx)
+        gen_barrier(ctx, NodeId::INVALID)
     } else if op == Instruction::BIT_COUNT.opcode() {
         gen_unary_s32(ctx, sources, Module::bit_count)
     } else if op == Instruction::BITFIELD_EXTRACT_S32.opcode() {
@@ -947,14 +952,11 @@ fn gen_ballot(ctx: &mut CodeGenContext<'_>, sources: &[NodeId], index: i32) -> O
     OperationResult::new(AggregateType::U32, result)
 }
 
-fn gen_barrier(ctx: &mut CodeGenContext<'_>) -> OperationResult {
-    if !ctx.host_capabilities.supports_shader_barrier_divergence {
-        if let Some(block) = ctx.current_block {
-            let block_type = ctx.arena.block_type(block);
-            if block_type != AstBlockType::Main || ctx.may_have_returned || !ctx.is_main_function {
-                return OperationResult::INVALID;
-            }
-        }
+fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
+    if !ctx.host_capabilities.supports_shader_barrier_divergence
+        && (!ctx.is_main_function || !ctx.uniform_barriers.contains(&node))
+    {
+        return OperationResult::INVALID;
     }
 
     let u32_ty = ctx.type_u32();

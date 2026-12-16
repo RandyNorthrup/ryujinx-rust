@@ -1393,9 +1393,18 @@ impl<R: Renderer> Texture<R> {
     /// Flushes this texture back to guest memory if its tracking group records
     /// GPU modifications (mirrors C# `Texture.FlushModified` before eviction or
     /// incompatible overlap).
+    ///
+    /// If guest memory was already overwritten by the CPU after the GPU
+    /// modification (`check_modified(false)`), flushing stale GPU pixels would
+    /// clobber the newer CPU data; in that case clear the GPU-modified flag
+    /// without writing back so subsequent uses reload from guest memory.
     pub fn flush_if_modified(&self) {
         let is_modified = self.with_group(TextureGroup::any_modified).unwrap_or(false);
         if is_modified {
+            if self.check_modified(false) {
+                self.with_group(TextureGroup::clear_modified_all);
+                return;
+            }
             self.flush();
             self.with_group(|g| {
                 g.clear_modified_all();

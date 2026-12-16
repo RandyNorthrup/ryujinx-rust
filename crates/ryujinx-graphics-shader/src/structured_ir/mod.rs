@@ -19,6 +19,7 @@ pub mod structured_function;
 pub mod structured_program;
 pub mod structured_program_context;
 pub mod structured_program_info;
+pub mod uniformity;
 
 pub use ast_node::{
     AstArena, AstBlockType, AstNodeData, AstOperandData, AstTextureOperationData, NodeId,

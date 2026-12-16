@@ -73,7 +73,19 @@ fn print_function<'a>(
     declarations::declare_locals(context, function, arena);
 
     let is_main = func_name == Some("main");
-    print_block(context, arena, function.main_block, is_main);
+    let uniform_barriers =
+        if is_main && !context.host_capabilities.supports_shader_barrier_divergence {
+            crate::structured_ir::uniformity::analyze_uniform_barriers(arena, function.main_block)
+        } else {
+            std::collections::HashSet::new()
+        };
+    print_block(
+        context,
+        arena,
+        function.main_block,
+        is_main,
+        &uniform_barriers,
+    );
 
     context.leave_scope("");
     context.current_function = None;
@@ -111,6 +123,7 @@ fn print_block(
     arena: &AstArena,
     block: NodeId,
     is_main_function: bool,
+    uniform_barriers: &std::collections::HashSet<NodeId>,
 ) {
     let children: Vec<NodeId> = arena.block_children(block);
 
@@ -141,7 +154,7 @@ fn print_block(
                 }
 
                 context.enter_scope();
-                print_block(context, arena, child, is_main_function);
+                print_block(context, arena, child, is_main_function, uniform_barriers);
                 context.leave_scope("");
 
                 // Do-while condition.
@@ -154,8 +167,9 @@ fn print_block(
             AstNodeData::Operation { inst, .. } => {
                 if !context.host_capabilities.supports_shader_barrier_divergence
                     && *inst == crate::ir::Instruction::BARRIER
+                    && (!is_main_function || !uniform_barriers.contains(&child))
                 {
-                    // Skip barriers on divergent paths.
+                    // Skip barriers on potentially divergent paths.
                     continue;
                 }
 

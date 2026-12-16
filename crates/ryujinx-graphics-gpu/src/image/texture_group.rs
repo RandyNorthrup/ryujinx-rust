@@ -583,6 +583,11 @@ impl<R: Renderer> TextureGroup<R> {
                 let handles = self.handles.lock();
                 for i in 0..region_count {
                     if let Some(group) = handles.get((base + i) as usize) {
+                        for handle in group.handles() {
+                            if handle.dirty() {
+                                handle.reprotect(false);
+                            }
+                        }
                         // SAFETY: each handle's dependency pointers are owned by
                         // this group and remain valid for the call.
                         unsafe {
@@ -617,6 +622,11 @@ impl<R: Renderer> TextureGroup<R> {
                 let handles = self.handles.lock();
                 for i in 0..region_count {
                     if let Some(group) = handles.get((base + i) as usize) {
+                        for handle in group.handles() {
+                            if handle.dirty() {
+                                handle.reprotect(false);
+                            }
+                        }
                         // SAFETY: as `signal_modified_range`.
                         unsafe {
                             group.signal_modifying(bound, sync_number);

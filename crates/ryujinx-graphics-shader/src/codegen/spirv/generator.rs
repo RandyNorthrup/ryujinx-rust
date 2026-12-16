@@ -207,6 +207,14 @@ fn generate_function(context: &mut CodeGenContext<'_>, func_index: usize) {
     // NOTE: In rspirv, we need a different approach - we generate inline.
     // For now, we generate the function body. The function was already declared.
     context.start_function(func_index == 0);
+    if func_index == 0 && !context.host_capabilities.supports_shader_barrier_divergence {
+        context.uniform_barriers = crate::structured_ir::uniformity::analyze_uniform_barriers(
+            context.arena,
+            function.main_block,
+        );
+    } else {
+        context.uniform_barriers.clear();
+    }
 
     // Rebuild function (rspirv requires sequential build)
     let ret_type = context.get_type(function.return_type, 1);

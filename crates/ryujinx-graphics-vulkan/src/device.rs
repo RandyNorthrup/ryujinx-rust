@@ -242,6 +242,7 @@ struct OptionalDeviceExtensions {
     custom_border_color: bool,
     primitive_topology_list_restart: bool,
     subgroup_size_control: bool,
+    shader_stencil_export: bool,
 }
 
 /// Lock guard over [`VulkanDevice`]'s live descriptor/attachment handle sets,
@@ -332,6 +333,8 @@ pub struct VulkanDevice {
     layout_cache: parking_lot::Mutex<crate::pipeline_cache::PipelineLayoutCache>,
     /// Application-level graphics and compute pipeline cache.
     pso_cache: parking_lot::Mutex<crate::pipeline_cache::PipelineCacheStore>,
+    /// Lazy MSAA <-> Non-MSAA sample pack/unpack helper cache.
+    msaa_copy: parking_lot::Mutex<Option<crate::msaa_copy::MsaaCopyCache>>,
     /// Fallback dummy resources for unbound shader bindings and zero vertex attrs.
     dummy: DummyResources,
     /// Device-memory allocator (dropped before the device).
@@ -380,6 +383,8 @@ pub struct VulkanDevice {
     /// Cached GAL [`Format`] -> host-supported `VERTEX_BUFFER` `VkFormat` mapping.
     vertex_format_cache:
         parking_lot::Mutex<std::collections::HashMap<ryujinx_graphics_gal::Format, vk::Format>>,
+    /// Intersection of physical-device color, depth, and stencil sample counts.
+    supported_sample_counts: vk::SampleCountFlags,
     /// Vulkan instance.
     instance: Instance,
     /// The Vulkan loader entry (kept alive for the instance's lifetime).
@@ -435,6 +440,8 @@ bitflags::bitflags! {
         const SHADER_OUTPUT_LAYER = 1 << 17;
         /// Vulkan 1.2 `shaderOutputViewportIndex` (vertex/tessellation `gl_ViewportIndex`).
         const SHADER_OUTPUT_VIEWPORT_INDEX = 1 << 18;
+        /// `VK_EXT_shader_stencil_export` (fragment `gl_FragStencilRefARB` output).
+        const SHADER_STENCIL_EXPORT = 1 << 19;
     }
 }
 
@@ -456,6 +463,7 @@ impl DeviceFeatures {
         primitive_topology_patch_list_restart: bool,
         shader_output_layer: bool,
         shader_output_viewport_index: bool,
+        shader_stencil_export: bool,
     ) -> Self {
         let mut set = Self::empty();
         set.set(Self::DEPTH_CLAMP, features.depth_clamp != 0);
@@ -495,6 +503,7 @@ impl DeviceFeatures {
             Self::SHADER_OUTPUT_VIEWPORT_INDEX,
             shader_output_viewport_index,
         );
+        set.set(Self::SHADER_STENCIL_EXPORT, shader_stencil_export);
         set
     }
 }
@@ -639,6 +648,7 @@ impl VulkanDevice {
         let custom_border_ext = exts.custom_border_color;
         let list_restart_ext = exts.primitive_topology_list_restart;
         let subgroup_size_control_ext = exts.subgroup_size_control;
+        let shader_stencil_export_ext = exts.shader_stencil_export;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -859,6 +869,10 @@ impl VulkanDevice {
             };
         let max_sampler_anisotropy = phys_props.limits.max_sampler_anisotropy.max(1.0);
         let max_sampler_lod_bias = phys_props.limits.max_sampler_lod_bias.max(0.0);
+        let supported_sample_counts = (phys_props.limits.framebuffer_color_sample_counts
+            & phys_props.limits.framebuffer_depth_sample_counts
+            & phys_props.limits.framebuffer_stencil_sample_counts)
+            | vk::SampleCountFlags::TYPE_1;
 
         let result = Self {
             recorder: parking_lot::Mutex::new(recorder),
@@ -869,6 +883,7 @@ impl VulkanDevice {
                 crate::pipeline_cache::PipelineLayoutCache::default(),
             ),
             pso_cache: parking_lot::Mutex::new(crate::pipeline_cache::PipelineCacheStore::default()),
+            msaa_copy: parking_lot::Mutex::new(None),
             dummy,
             allocator: Some(Mutex::new(allocator)),
             pipeline_cache,
@@ -896,6 +911,7 @@ impl VulkanDevice {
                 patch_list_restart_supported,
                 vk12_supported.shader_output_layer != 0,
                 vk12_supported.shader_output_viewport_index != 0,
+                shader_stencil_export_ext,
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
@@ -903,6 +919,7 @@ impl VulkanDevice {
             subgroup_size,
             compute_required_subgroup_size,
             vertex_format_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            supported_sample_counts,
             instance,
             entry,
         };
@@ -962,6 +979,8 @@ impl VulkanDevice {
         );
         let subgroup_size_control =
             has_extension(&device_exts, ash::ext::subgroup_size_control::NAME);
+        let shader_stencil_export =
+            has_extension(&device_exts, ash::ext::shader_stencil_export::NAME);
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -987,6 +1006,9 @@ impl VulkanDevice {
         if subgroup_size_control {
             ptrs.push(ash::ext::subgroup_size_control::NAME.as_ptr());
         }
+        if shader_stencil_export {
+            ptrs.push(ash::ext::shader_stencil_export::NAME.as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -997,6 +1019,7 @@ impl VulkanDevice {
             custom_border_color,
             primitive_topology_list_restart,
             subgroup_size_control,
+            shader_stencil_export,
         }
     }
 
@@ -1355,6 +1378,36 @@ impl VulkanDevice {
     pub(crate) const fn descriptor_partially_bound_supported(&self) -> bool {
         self.features
             .contains(DeviceFeatures::DESCRIPTOR_PARTIALLY_BOUND)
+    }
+
+    /// Whether `VK_EXT_shader_stencil_export` is enabled on this device.
+    #[must_use]
+    pub(crate) const fn shader_stencil_export_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::SHADER_STENCIL_EXPORT)
+    }
+
+    /// Clamp a requested MSAA sample count to the largest power-of-two sample
+    /// count supported for color, depth, and stencil attachments on this device
+    /// (mirrors C# `TextureStorage.ConvertToSampleCountFlags`).
+    #[must_use]
+    pub(crate) const fn clamp_sample_count(&self, samples: u32) -> vk::SampleCountFlags {
+        if samples <= 1 || samples > 64 {
+            return vk::SampleCountFlags::TYPE_1;
+        }
+        let mut bits = 1u32 << (31 - samples.leading_zeros());
+        while bits > 1 && (bits & self.supported_sample_counts.as_raw()) == 0 {
+            bits >>= 1;
+        }
+        let clamped = if bits == 0 { 1 } else { bits };
+        vk::SampleCountFlags::from_raw(clamped)
+    }
+
+    /// Lock the lazy MSAA <-> Non-MSAA copy helper cache.
+    pub(crate) fn msaa_copy_cache(
+        &self,
+    ) -> parking_lot::MutexGuard<'_, Option<crate::msaa_copy::MsaaCopyCache>> {
+        self.msaa_copy.lock()
     }
 
     /// The transform-feedback extension command loader, if supported.
@@ -6101,6 +6154,9 @@ impl Drop for VulkanDevice {
         // 1. Drain all in-flight command buffers and reclaim deferred drops.
         self.recorder.lock().destroy(self);
         // 2. Destroy cached pipelines, layouts, framebuffers, render passes, and samplers.
+        if let Some(mut msaa_copy) = self.msaa_copy.lock().take() {
+            msaa_copy.destroy(self);
+        }
         self.pso_cache.lock().destroy(self);
         self.layout_cache.lock().destroy(self);
         self.rp_cache.lock().destroy(self);

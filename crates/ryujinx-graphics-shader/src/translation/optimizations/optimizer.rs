@@ -15,7 +15,7 @@
 //! propagation, DCE, folding) are confluent, so both formulations reach the
 //! same fixpoint.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::enums::ShaderStage;
 use crate::ir::{
@@ -151,6 +151,23 @@ fn run_optimization_passes(blocks: &mut [BasicBlock], resource_manager: &Resourc
     loop {
         let mut modified = false;
 
+        // Track locals defined by comparison ops so `Simplification` can fold
+        // `CompareNotEqual(cmp, 0)` -> `Copy(cmp)` (mirrors C# `TryEliminateCompareNotEqual`).
+        let mut comparison_defs: HashSet<i32> = HashSet::new();
+        for block in blocks.iter() {
+            for node in &block.operations {
+                if let Some(op) = node.as_operation() {
+                    if op.inst.is_comparison() {
+                        if let Some(dest) = op.dest() {
+                            if dest.op_type == OperandType::LocalVariable {
+                                comparison_defs.insert(dest.value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Constant folding + simplification (C# runs them per visited node).
         for block in blocks.iter_mut() {
             for node in &mut block.operations {
@@ -158,7 +175,7 @@ fn run_optimization_passes(blocks: &mut [BasicBlock], resource_manager: &Resourc
                 // folding/simplification no-op on texture instructions.
                 if let Some(op) = node.as_operation_mut() {
                     constant_folding::run_pass(resource_manager, op);
-                    simplification::run_pass(op);
+                    simplification::run_pass(op, &comparison_defs);
                 }
             }
         }
