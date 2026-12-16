@@ -467,8 +467,8 @@ mod tests {
 
         op.remove_assignment(op_a);
         op.remove_use(op_b);
-        assert!(op.assignments.is_empty());
-        assert!(op.uses.is_empty());
+        assert_eq!(op.assignments, []);
+        assert_eq!(op.uses, []);
     }
 
     #[test]

@@ -3402,7 +3402,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
-        assert!(!result.unwrap().code().is_empty());
+        assert_ne!(result.unwrap().code(), &[]);
     }
 
     #[test]
@@ -3457,7 +3457,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
-        assert!(!result.unwrap().code().is_empty());
+        assert_ne!(result.unwrap().code(), &[]);
     }
 
     #[test]

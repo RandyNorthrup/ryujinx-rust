@@ -62,8 +62,8 @@ mod tests {
         let code = vec![0xCC, 0x90, 0xC3];
         let cf = CompiledFunction::new(code.clone(), UnwindInfo::default(), RelocInfo::EMPTY);
         assert_eq!(cf.code(), &code[..]);
-        assert!(cf.unwind_info().push_entries.is_empty());
-        assert!(cf.reloc_info().entries().is_empty());
+        assert_eq!(cf.unwind_info().push_entries, []);
+        assert_eq!(cf.reloc_info().entries(), &[]);
     }
 
     #[test]

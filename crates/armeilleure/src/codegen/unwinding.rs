@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn unwind_info_default_empty() {
         let info = UnwindInfo::default();
-        assert!(info.push_entries.is_empty());
+        assert_eq!(info.push_entries, []);
         assert_eq!(info.prolog_size, 0);
     }
 
