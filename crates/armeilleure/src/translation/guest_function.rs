@@ -10,7 +10,17 @@ use crate::state::ExecutionMode;
 /// The function takes a raw pointer to the native CPU context and returns
 /// the guest address to resume execution at (or 0 for exit).
 ///
+/// On `x86_64` (including Windows), guest functions use the `sysv64` calling
+/// convention (`CallConv::SystemV`), which treats all `XMM0..XMM15` registers
+/// as caller-saved and avoids saving/restoring 160 bytes of `XMM6..XMM15` +
+/// `RSI`/`RDI` across every guest call/return boundary on Windows x64.
+///
 /// In the C# source this was `delegate ulong GuestFunction(nint nativeContextPtr)`.
+#[cfg(target_arch = "x86_64")]
+pub type GuestFunction = unsafe extern "sysv64" fn(*mut u8) -> u64;
+
+/// Type alias for a compiled guest function entry point on non-`x86_64` hosts.
+#[cfg(not(target_arch = "x86_64"))]
 pub type GuestFunction = unsafe extern "C" fn(*mut u8) -> u64;
 
 /// A request to re-compile a guest function at higher optimization quality.

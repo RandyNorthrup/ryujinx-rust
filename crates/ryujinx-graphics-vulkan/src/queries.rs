@@ -16,7 +16,7 @@ use crate::device::VulkanDevice;
 
 /// Number of query slots allocated per counter type so draws can batch without
 /// stalling on every draw.
-const QUERY_POOL_SLOTS: u32 = 64;
+const QUERY_POOL_SLOTS: u32 = 1024;
 
 /// The Vulkan query type and pipeline-statistic flags that record `counter_type`.
 #[must_use]
@@ -472,19 +472,9 @@ impl VulkanCounters {
     ///
     /// Panics if the counter lock is poisoned.
     pub fn reset(&self, counter_type: CounterType) {
-        let has_used = {
-            let inner = self.inner.lock().expect("counter lock");
-            match counter_type {
-                CounterType::SamplesPassed => inner.occlusion.used_slots > 0,
-                CounterType::PrimitivesGenerated => inner.primitives.used_slots > 0,
-                CounterType::TransformFeedbackPrimitivesWritten => {
-                    inner.transform_feedback.used_slots > 0
-                }
-            }
-        };
-        if has_used {
-            let _ = self.device.flush_and_wait();
-        }
+        // Discarding a counter span does not need a synchronous CPU-GPU stall:
+        // resetting `used_slots = 0` and setting `needs_reset = true` schedules
+        // an asynchronous `vkCmdResetQueryPool` outside the next render pass.
         let mut inner = self.inner.lock().expect("counter lock");
         match counter_type {
             CounterType::SamplesPassed => inner.occlusion.reset(),

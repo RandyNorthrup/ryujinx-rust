@@ -84,7 +84,10 @@ pub(crate) fn emit_synchronization(ctx: &mut ArmEmitterContext) {
 }
 
 /// Upper bound on instructions decoded into one Tier-1 (`high_cq = true`) unit.
-const MAX_BLOCK_INSTRUCTIONS: usize = 4096;
+/// Bounded to 1,024 instructions so mid-function `BL` return suffixes cannot
+/// balloon into multi-dozen-KiB duplicate machine code that thrashes L1i/L2
+/// caches and background Tier-1 compile time.
+const MAX_BLOCK_INSTRUCTIONS: usize = 1024;
 /// Upper bound on instructions decoded into one Tier-0 (`high_cq = false`) unit
 /// so cold boot functions compile in microseconds without regalloc blow-up.
 const MAX_TIER0_INSTRUCTIONS: usize = 96;
@@ -522,9 +525,9 @@ impl Translator {
     ) -> Result<TranslatedFunction, TranslateError> {
         let cfg = ctx.ctx.into_control_flow_graph();
         let options = if high_cq {
-            CompilerOptions::OPTIMIZE
+            CompilerOptions::OPTIMIZE | CompilerOptions::GUEST_ABI
         } else {
-            CompilerOptions::empty()
+            CompilerOptions::GUEST_ABI
         };
         let mut cctx = CompilerContext::new(cfg, vec![OperandType::I64], OperandType::I64, options);
         let compiled = compile(&mut cctx, host_architecture())

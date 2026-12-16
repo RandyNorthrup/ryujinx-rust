@@ -8,7 +8,7 @@
 //! cached framebuffers referencing its attachment view and defers Vulkan
 //! resource destruction until in-flight GPU submissions retire.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo};
@@ -54,6 +54,10 @@ pub struct VulkanTexture {
     attachment_view: vk::ImageView,
     /// Whether `attachment_view` is a distinct handle from `sampled_view`.
     distinct_attachment_view: bool,
+    /// Lazily created non-sRGB `UNORM` 2D identity-swizzle view for swapchain
+    /// presentation when `vk_format` is sRGB (prevents `x^2.2` double-linearization
+    /// when blitting sRGB-encoded guest framebuffers to a `UNORM` swapchain).
+    present_unorm_view: OnceLock<vk::ImageView>,
     /// Whether the backing `VkImage` was created with `VK_IMAGE_TYPE_3D`.
     ///
     /// Vulkan transfer/barrier commands (`vkCmdCopyImage`, `vkCmdBlitImage`,
@@ -482,6 +486,7 @@ impl VulkanTexture {
             sampled_view,
             attachment_view,
             distinct_attachment_view,
+            present_unorm_view: OnceLock::new(),
             is_3d_image: image_type == vk::ImageType::TYPE_3D,
             width,
             height,
@@ -521,6 +526,7 @@ impl VulkanTexture {
             sampled_view: vk::ImageView::null(),
             attachment_view: vk::ImageView::null(),
             distinct_attachment_view: false,
+            present_unorm_view: OnceLock::new(),
             is_3d_image: false,
             width: 0,
             height: 0,
@@ -699,6 +705,65 @@ impl VulkanTexture {
     #[must_use]
     pub(crate) const fn attachment_view(&self) -> vk::ImageView {
         self.attachment_view
+    }
+
+    /// Persistent 2D `VkImageView` for swapchain presentation that interprets
+    /// sRGB guest framebuffers as raw `UNORM` bytes (matching Nintendo Switch
+    /// `nvdisp` hardware scanout and C# `SurfaceFlinger` + `HelperShader.BlitColor`)
+    /// so sRGB-encoded pixels are never double-linearized (`x^2.2`) into a `UNORM`
+    /// swapchain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if creating the cached `UNORM` alias view fails.
+    pub(crate) fn present_view(&self) -> Result<vk::ImageView, VulkanError> {
+        let unorm_override = match self.vk_format {
+            vk::Format::R8G8B8A8_SRGB => Some(vk::Format::R8G8B8A8_UNORM),
+            vk::Format::B8G8R8A8_SRGB => Some(vk::Format::B8G8R8A8_UNORM),
+            vk::Format::A8B8G8R8_SRGB_PACK32 => Some(vk::Format::A8B8G8R8_UNORM_PACK32),
+            _ => None,
+        };
+        if let Some(unorm_fmt) = unorm_override {
+            if let Some(&cached) = self.present_unorm_view.get() {
+                return Ok(cached);
+            }
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(self.image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(unorm_fmt)
+                .components(vk::ComponentMapping::default())
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(self.base_level)
+                        .level_count(1)
+                        .base_array_layer(self.base_layer)
+                        .layer_count(1),
+                );
+            // SAFETY: backing image carries `MUTABLE_FORMAT | EXTENDED_USAGE` and
+            // remains alive for the lifetime of `self`; retired in `Drop`.
+            let created = unsafe { self.device.device().create_image_view(&view_info, None) }?;
+            if self.present_unorm_view.set(created).is_ok() {
+                return Ok(created);
+            }
+            // Another thread raced to initialize; retire our duplicate safely.
+            self.device
+                .defer_drop(DeferredResource::ImageView(created), 0);
+            return Ok(*self.present_unorm_view.get().expect("initialized above"));
+        }
+        // 16-bit packed formats require the packed channel swizzle on `sampled_view`;
+        // all other color formats use identity-swizzle `attachment_view`.
+        if matches!(
+            self.vk_format,
+            vk::Format::R5G6B5_UNORM_PACK16
+                | vk::Format::R4G4B4A4_UNORM_PACK16
+                | vk::Format::A1R5G5B5_UNORM_PACK16
+                | vk::Format::R5G5B5A1_UNORM_PACK16
+        ) {
+            Ok(self.sampled_view)
+        } else {
+            Ok(self.attachment_view)
+        }
     }
 
     /// The underlying Vulkan image handle.
@@ -1564,6 +1629,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             sampled_view,
             attachment_view,
             distinct_attachment_view: distinct,
+            present_unorm_view: OnceLock::new(),
             is_3d_image: self.is_3d_image,
             width: u32::try_from(info.width).unwrap_or(mip_w).clamp(1, mip_w),
             height: u32::try_from(info.height).unwrap_or(mip_h).clamp(1, mip_h),
@@ -1707,6 +1773,11 @@ impl Drop for VulkanTexture {
             if self.distinct_attachment_view {
                 self.device
                     .defer_drop(DeferredResource::ImageView(self.attachment_view), 0);
+            }
+        }
+        if let Some(&view) = self.present_unorm_view.get() {
+            if view != vk::ImageView::null() {
+                self.device.defer_drop(DeferredResource::ImageView(view), 0);
             }
         }
         if self.sampled_view != vk::ImageView::null() {

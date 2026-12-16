@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.2.1",
+  "layer": {
+    "name": "VK_LAYER_RYU_bench",
+    "type": "GLOBAL",
+    "library_path": ".\\vk_bench_layer.dll",
+    "api_version": "1.4.323",
+    "implementation_version": "1",
+    "description": "Zero-overhead vkQueuePresentKHR frame-timing layer for apples-to-apples benchmarking",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "ryu_bench_negotiate"
+    }
+  }
+}

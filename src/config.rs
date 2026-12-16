@@ -35,6 +35,9 @@ pub struct EmulatorConfig {
     pub graphics_backend: GraphicsBackend,
     /// Presentation `VSync` mode.
     pub vsync_mode: VSyncMode,
+    /// Custom refresh rate (Hz) when `vsync_mode == VSyncMode::Custom`.
+    #[serde(default = "default_custom_vsync_interval")]
+    pub custom_vsync_interval: u32,
     /// Resolution scale multiplier (`1` = native, `2` = 2x, etc.).
     pub res_scale: i32,
     /// Maximum anisotropic filtering (`-1.0` = Auto, `2.0`, `4.0`, `8.0`, `16.0`).
@@ -125,6 +128,7 @@ impl Default for EmulatorConfig {
             docked_mode: true,
             graphics_backend: GraphicsBackend::Vulkan,
             vsync_mode: VSyncMode::Switch,
+            custom_vsync_interval: default_custom_vsync_interval(),
             res_scale: 1,
             max_anisotropy: -1.0,
             anti_aliasing: AntiAliasing::None,
@@ -154,6 +158,10 @@ impl Default for EmulatorConfig {
             keyboard_bindings,
         }
     }
+}
+
+const fn default_custom_vsync_interval() -> u32 {
+    60
 }
 
 /// Discovers sensible default ROM folders if present on the machine.
@@ -274,6 +282,12 @@ impl EmulatorConfig {
             } else {
                 VSyncMode::Unbounded
             };
+        }
+        if let Some(n) = val
+            .get("custom_vsync_interval")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.custom_vsync_interval = u32::try_from(n).unwrap_or(60).clamp(1, 1000);
         }
         if let Some(n) = val.get("res_scale").and_then(serde_json::Value::as_i64) {
             cfg.res_scale = i32::try_from(n).unwrap_or(1).clamp(1, 4);

@@ -3,6 +3,9 @@
 *.so
 *.dylib
 *.dll
+*.lib
+*.exp
+*.pdb
 *.profraw
 *.profdata
 lcov.info

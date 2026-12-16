@@ -25,6 +25,8 @@ bitflags! {
         const LSRA        = 1 << 2;
         /// Emit relocatable code.
         const RELOCATABLE = 1 << 3;
+        /// Emit using the guest JIT calling convention (`CallConv::SystemV` on `x86_64`).
+        const GUEST_ABI   = 1 << 4;
     }
 }
 

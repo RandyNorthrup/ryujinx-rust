@@ -33,6 +33,18 @@ pub fn run() -> Result<()> {
     let (data_dir, mode) =
         EmulatorConfig::resolve_data_dir(args.root_data_dir.as_deref(), args.portable);
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
+    if let Some(vsync) = args.vsync_mode {
+        config.vsync_mode = match vsync {
+            crate::cli::CliVSyncMode::Switch => ryujinx_common::configuration::VSyncMode::Switch,
+            crate::cli::CliVSyncMode::Unbounded => {
+                ryujinx_common::configuration::VSyncMode::Unbounded
+            }
+            crate::cli::CliVSyncMode::Custom => ryujinx_common::configuration::VSyncMode::Custom,
+        };
+    }
+    if let Some(hz) = args.custom_refresh_rate {
+        config.custom_vsync_interval = hz.clamp(1, 1000);
+    }
 
     if let Some(ref keys_src) = args.install_keys {
         let dest = install_keys(keys_src, &data_dir)?;

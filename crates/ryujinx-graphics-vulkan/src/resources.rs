@@ -946,9 +946,11 @@ fn submit_or_recreate(
         sc.format(),
         vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
     );
+    let present_view = present_tex.present_view()?;
     let present_result = if *screenshot_requested {
-        sc.present_cropped_and_read_back(
+        sc.present_view_cropped_and_read_back(
             present_tex.image(),
+            present_view,
             present_tex.current_layout(),
             present_extent,
             present_crop,
@@ -966,8 +968,9 @@ fn submit_or_recreate(
             *screenshot_requested = false;
         })
     } else {
-        sc.present_cropped(
+        sc.present_view_cropped(
             present_tex.image(),
+            present_view,
             present_tex.current_layout(),
             present_extent,
             present_crop,
@@ -980,8 +983,9 @@ fn submit_or_recreate(
         present_result
     {
         sc.recreate(target_w, target_h, vsync_mode, color_space_passthrough)?;
-        sc.present_cropped(
+        sc.present_view_cropped(
             present_tex.image(),
+            present_view,
             present_tex.current_layout(),
             present_extent,
             present_crop,

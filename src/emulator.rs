@@ -478,7 +478,11 @@ impl PreparedSession {
         let _ = host.bind_application(title_id, &save_sizes);
         let displays = host.displays();
         let applet = host.applet();
-        let vsync = VsyncCompositor::start_for_displays(host.displays());
+        let vsync = VsyncCompositor::start_for_displays_with_mode(
+            host.displays(),
+            config.vsync_mode,
+            config.custom_vsync_interval,
+        );
 
         let backend_name = if opts.backend.eq_ignore_ascii_case("null") {
             "Null".to_owned()

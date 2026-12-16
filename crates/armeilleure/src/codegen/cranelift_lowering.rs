@@ -222,6 +222,10 @@ struct CodeGenState {
     /// prevents SIMD-heavy Tier-1 functions from allocating multi-KiB dead
     /// stack frames (which blow past Windows' 4 KiB guard page).
     v128_call_slots: Vec<cranelift_codegen::ir::StackSlot>,
+    /// Host `extern "C"` calling convention for Rust helper / SVC callbacks
+    /// (`WindowsFastcall` on Windows x64, `SystemV` on Unix x64, etc.), distinct
+    /// from the guest JIT entry point calling convention (`SystemV` on x64).
+    host_call_conv: cranelift_codegen::isa::CallConv,
 }
 
 impl CodeGenState {
@@ -236,6 +240,7 @@ impl CodeGenState {
             ctx_ptr: None,
             param_block: None,
             v128_call_slots: Vec::with_capacity(4),
+            host_call_conv: cranelift_codegen::isa::CallConv::SystemV,
         }
     }
 
@@ -350,7 +355,12 @@ pub fn compile_with_isa(
     isa: Arc<dyn TargetIsa>,
 ) -> Result<CompiledFunction, CodeGenError> {
     // -- 1. Build function signature -----------------------------------------
-    let call_conv = isa.default_call_conv();
+    let call_conv =
+        if cctx.options.contains(CompilerOptions::GUEST_ABI) && cfg!(target_arch = "x86_64") {
+            cranelift_codegen::isa::CallConv::SystemV
+        } else {
+            isa.default_call_conv()
+        };
     let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
 
     for &arg_ty in &cctx.func_arg_types {
@@ -373,6 +383,7 @@ pub fn compile_with_isa(
         cl_ctx.clear();
         cl_ctx.func.signature = sig;
         state.reset();
+        state.host_call_conv = isa.default_call_conv();
 
         {
             let mut builder = FunctionBuilder::new(&mut cl_ctx.func, builder_ctx);
@@ -2029,9 +2040,7 @@ fn call_v128_helper(
     let out_slot = state.get_v128_call_slot(0, builder);
     let out_ptr = builder.ins().stack_addr(types::I64, out_slot, 0);
 
-    let mut sig = builder.func.signature.clone();
-    sig.params.clear();
-    sig.returns.clear();
+    let mut sig = cranelift_codegen::ir::Signature::new(state.host_call_conv);
     sig.params.push(AbiParam::new(types::I64));
 
     let mut args = Vec::with_capacity(1 + inputs.len() + usize::from(imm.is_some()));
@@ -2220,9 +2229,7 @@ fn lower_helper_intrinsic(
                     builder.ins().ireduce(types::I32, val)
                 };
             }
-            let mut sig = builder.func.signature.clone();
-            sig.params.clear();
-            sig.returns.clear();
+            let mut sig = cranelift_codegen::ir::Signature::new(state.host_call_conv);
             sig.params.push(AbiParam::new(ty));
             sig.params.push(AbiParam::new(ty));
             sig.returns.push(AbiParam::new(ty));
@@ -2999,10 +3006,8 @@ fn lower_call(
     op: &crate::intermediate_repr::OperationData,
     dest_id: OperandId,
 ) -> Result<(), CodeGenError> {
-    // Build the callee signature from the argument types.
-    let mut sig = builder.func.signature.clone();
-    sig.params.clear();
-    sig.returns.clear();
+    // Build the callee signature for the Rust `extern "C"` host helper.
+    let mut sig = cranelift_codegen::ir::Signature::new(state.host_call_conv);
 
     // Determine return type first (needed before arguments on Win64 where a
     // 16-byte `#[repr(C)]` `V128` return value injects a hidden `sret` pointer

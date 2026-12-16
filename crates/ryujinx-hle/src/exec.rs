@@ -979,9 +979,9 @@ const L1_CACHE_MASK: usize = L1_CACHE_SLOTS - 1;
 const L1_EMPTY_KEY: u64 = u64::MAX;
 /// Number of executions of a Tier-0 function before requesting background Tier-1
 /// optimizing recompilation (`opt_level = "speed"` + full SSA register promotion).
-const TIER1_PROMOTE_HITS: u32 = 64;
-/// Byte threshold for per-thread Tier-0 hit counters on the flat fast-table path.
-const TIER1_PROMOTE_HITS_U8: u8 = 64;
+const TIER1_PROMOTE_HITS: u32 = 256;
+/// Exact-tag hit threshold for per-thread Tier-0 counters on the flat fast-table path.
+const TIER1_PROMOTE_HITS_U16: u16 = 256;
 /// How often a Tier-0 L1 entry peeks L2 for a completed Tier-1 upgrade.
 const TIER1_REFRESH_MASK: u32 = 0xFF;
 
@@ -1758,7 +1758,7 @@ impl SysmoduleExecutor {
 
 /// Magic header for on-disk native-code PPTC caches (version 2: stores
 /// position-independent native machine code directly for zero-compile warm boots).
-const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC2";
+const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC3";
 
 /// Fingerprint the running host binary so native PPTC caches automatically
 /// invalidate across rebuilds or ABI changes.
@@ -2992,7 +2992,9 @@ fn run_guest_fast_loop(
     let track_main = is_main && track_cap;
     let mut pc = start.entry;
     let mut local_blocks: u64 = 0;
-    let mut tier0_hits = [0u8; 4096];
+    // Direct-mapped exact-tag `(pc_lo32, hits)` table so hash collisions never
+    // falsely promote cold functions to background Tier-1 compilation.
+    let mut tier0_hits = [(0u32, 0u16); 4096];
     let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
 
     while !shared.stop.load(Ordering::Relaxed) {
@@ -3007,11 +3009,18 @@ fn run_guest_fast_loop(
             if let Some((f, high_cq)) = ft.get(pc) {
                 if !high_cq {
                     #[allow(clippy::cast_possible_truncation)]
-                    let hidx = ((pc >> 2) as usize) & 0xFFF;
-                    let c = tier0_hits[hidx].wrapping_add(1);
-                    tier0_hits[hidx] = c;
-                    if c == TIER1_PROMOTE_HITS_U8 {
-                        queue_tier1_promotion(shared, pc, false);
+                    let hidx = (((pc >> 2) ^ (pc >> 14)) as usize) & 0xFFF;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let tag = (pc >> 2) as u32;
+                    let entry = &mut tier0_hits[hidx];
+                    if entry.0 == tag {
+                        let c = entry.1.saturating_add(1);
+                        entry.1 = c;
+                        if c == TIER1_PROMOTE_HITS_U16 {
+                            queue_tier1_promotion(shared, pc, false);
+                        }
+                    } else {
+                        *entry = (tag, 1);
                     }
                 }
                 f
@@ -5374,6 +5383,11 @@ mod tests {
     /// entries within `[start, end)` while leaving surrounding static blocks intact.
     #[test]
     fn fast_jit_table_invalidate_range_clears_only_target_window() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "sysv64" fn dummy_fn(_ctx: *mut u8) -> u64 {
+            0
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         unsafe extern "C" fn dummy_fn(_ctx: *mut u8) -> u64 {
             0
         }

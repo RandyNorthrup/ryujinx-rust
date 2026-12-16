@@ -1576,6 +1576,54 @@ impl VulkanDevice {
         self.recorder.lock().flush_and_wait(self)
     }
 
+    /// Block until submission `sub_id` has retired on the GPU (no-op if already
+    /// retired or `sub_id == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if waiting on a fence fails.
+    pub(crate) fn wait_submission(&self, sub_id: u64) -> Result<(), VulkanError> {
+        self.recorder.lock().wait_submission(self, sub_id)
+    }
+
+    /// Flush any pending rendering commands asynchronously, record a pipelined
+    /// swapchain presentation pass onto a fresh recycled command buffer slot
+    /// (allocating its descriptor set from that slot's pool), and submit it
+    /// asynchronously with `wait_sems` / `signal_sems`.
+    ///
+    /// Returns the presentation submission id (`Some(sub_id)`) so callers can
+    /// track semaphore reuse without stalling the CPU-GPU pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if recording or submission fails.
+    pub(crate) fn submit_present_pass<F>(
+        &self,
+        set_layout: vk::DescriptorSetLayout,
+        wait_sems: &[vk::Semaphore],
+        wait_stages: &[vk::PipelineStageFlags],
+        signal_sems: &[vk::Semaphore],
+        record: F,
+    ) -> Result<Option<u64>, VulkanError>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer, vk::DescriptorSet),
+    {
+        let mut rec = self.recorder.lock();
+        // Flush pending frame rendering first so all draw/compute work begins
+        // immediately on the GPU without waiting on `image_available`.
+        let _ = rec.flush(self)?;
+        let (_slot, cmd) = rec.ensure_recording(self)?;
+        let ds = rec.allocate_descriptor_set(
+            self,
+            set_layout,
+            1,
+            false,
+            &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+        )?;
+        record(self.device(), cmd, ds);
+        rec.flush_with_semaphores(self, wait_sems, wait_stages, signal_sems)
+    }
+
     /// Lock the live descriptor/attachment handle registry for batched checks.
     pub(crate) fn lock_live_handles(&self) -> LiveHandlesGuard<'_> {
         LiveHandlesGuard {

@@ -39,6 +39,17 @@ pub enum CliAudioBackend {
     Dummy,
 }
 
+/// Emulated VSync pacing mode override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliVSyncMode {
+    /// Switch 60 Hz VSync honoring guest swap intervals.
+    Switch,
+    /// Unbounded frame pacing (uncapped FPS).
+    Unbounded,
+    /// Custom target refresh rate (`--custom-refresh-rate`).
+    Custom,
+}
+
 /// Ryujinx -- Nintendo Switch emulator written in Rust.
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -75,6 +86,14 @@ pub struct CliArgs {
     /// Audio backend override (`cpal`, `dummy`).
     #[arg(long, value_enum)]
     pub audio_backend: Option<CliAudioBackend>,
+
+    /// Emulated VSync mode override (`switch`, `unbounded`, `custom`).
+    #[arg(long, value_enum)]
+    pub vsync_mode: Option<CliVSyncMode>,
+
+    /// Custom target refresh rate in Hz when `--vsync-mode custom` is active.
+    #[arg(long)]
+    pub custom_refresh_rate: Option<u32>,
 
     /// Optional title update package (.nsp) to layer via BKTR over the base ROM.
     #[arg(long)]

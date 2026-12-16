@@ -22,9 +22,14 @@ use crate::render_pass::RenderPassKey;
 /// `CommandBufferPool.MaxCommandBuffers`).
 pub const MAX_COMMAND_BUFFERS: usize = 16;
 
-/// Auto-flush threshold for commands recorded into one command buffer so GPU
-/// work streams smoothly without stalling or accumulating unbounded work.
-pub const MAX_COMMANDS_PER_CB: u32 = 256;
+/// Auto-flush threshold for commands recorded into one command buffer when no
+/// render pass is open (avoids excessive WDDM submissions and mid-render-pass
+/// state invalidations on heavy 3D frames).
+pub const MAX_COMMANDS_PER_CB: u32 = 2048;
+
+/// Hard upper bound on commands per command buffer even inside a single huge
+/// render pass.
+const MAX_COMMANDS_IN_RENDER_PASS: u32 = 4096;
 
 /// Auto-flush threshold for memory weight of deferred-drop resources referenced
 /// by the active command buffer (256 MiB, matches C# `PipelineFull.MinByteWeightForFlush`).
@@ -532,7 +537,9 @@ impl CommandRecorder {
             (device.max_uab_descriptors_in_all_pools().saturating_mul(3) / 4).max(65_536);
         let should_flush = if let Some(idx) = self.active_slot {
             self.slots[idx].cmd_count += 1;
-            self.slots[idx].cmd_count >= MAX_COMMANDS_PER_CB
+            let count = self.slots[idx].cmd_count;
+            (self.active_render_pass.is_none() && count >= MAX_COMMANDS_PER_CB)
+                || count >= MAX_COMMANDS_IN_RENDER_PASS
                 || self.slots[idx].uab_reserved_descriptors >= uab_slot_cap
         } else {
             false
@@ -860,6 +867,23 @@ impl CommandRecorder {
     ///
     /// Returns [`VulkanError`] if ending or submitting fails.
     pub fn flush(&mut self, device: &VulkanDevice) -> Result<Option<u64>, VulkanError> {
+        self.flush_with_semaphores(device, &[], &[], &[])
+    }
+
+    /// Submit the currently recording command buffer asynchronously with
+    /// optional Vulkan wait/signal semaphores (used by pipelined swapchain
+    /// presentation), returning its submission id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if ending or submitting fails.
+    pub fn flush_with_semaphores(
+        &mut self,
+        device: &VulkanDevice,
+        wait_sems: &[vk::Semaphore],
+        wait_stages: &[vk::PipelineStageFlags],
+        signal_sems: &[vk::Semaphore],
+    ) -> Result<Option<u64>, VulkanError> {
         let Some(idx) = self.active_slot else {
             self.reclaim(device, false)?;
             return Ok(None);
@@ -875,7 +899,15 @@ impl CommandRecorder {
         unsafe { dev.end_command_buffer(cmd) }?;
 
         let cmds = [cmd];
-        let submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
+        let mut submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
+        if !wait_sems.is_empty() {
+            submit_info = submit_info
+                .wait_semaphores(wait_sems)
+                .wait_dst_stage_mask(wait_stages);
+        }
+        if !signal_sems.is_empty() {
+            submit_info = submit_info.signal_semaphores(signal_sems);
+        }
         // SAFETY: `cmd` is executable and `fence` is unsignaled.
         if let Err(err) = unsafe { dev.queue_submit(device.queue(), &[submit_info], fence) } {
             static LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -896,6 +928,27 @@ impl CommandRecorder {
 
         self.reclaim(device, false)?;
         Ok(Some(sub_id))
+    }
+
+    /// Block until submission `sub_id` has retired on the GPU (no-op if already
+    /// retired or `sub_id == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if waiting on a fence fails.
+    pub fn wait_submission(
+        &mut self,
+        device: &VulkanDevice,
+        sub_id: u64,
+    ) -> Result<(), VulkanError> {
+        if sub_id == 0 || self.retired_submission_id >= sub_id {
+            return Ok(());
+        }
+        self.reclaim(device, false)?;
+        while self.retired_submission_id < sub_id && !self.queued.is_empty() {
+            self.reclaim(device, true)?;
+        }
+        Ok(())
     }
 
     /// Flush any active command buffer and wait until every submitted command

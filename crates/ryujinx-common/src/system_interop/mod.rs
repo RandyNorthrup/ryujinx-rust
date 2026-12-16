@@ -186,9 +186,107 @@ impl Drop for TimerResolutionGuard {
     }
 }
 
+/// High-resolution waitable timer for sub-millisecond frame pacing on Windows
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, matching C# `PreciseSleepHelper`),
+/// falling back to `std::thread::park_timeout` on other platforms.
+#[derive(Debug)]
+pub struct HighResSleepTimer {
+    #[cfg(windows)]
+    handle: Option<windows_sys::Win32::Foundation::HANDLE>,
+}
+
+// SAFETY: `HANDLE` is a Win32 waitable timer owned solely by one pacing thread
+// and closed on drop.
+#[allow(unsafe_code)]
+#[cfg(windows)]
+unsafe impl Send for HighResSleepTimer {}
+
+impl HighResSleepTimer {
+    /// Allocate a reusable high-resolution waitable timer handle.
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+            };
+            const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+            // SAFETY: null security attributes and unnamed timer; closed in `Drop`.
+            #[allow(unsafe_code)]
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            Self {
+                handle: (!handle.is_null()).then_some(handle),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    /// Sleep for approximately `duration` using the high-resolution timer.
+    pub fn sleep(&self, duration: std::time::Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(handle) = self.handle {
+            use windows_sys::Win32::System::Threading::{
+                INFINITE, SetWaitableTimer, WaitForSingleObject,
+            };
+            // Negative due time is relative in 100-nanosecond intervals.
+            let ticks_100ns = i64::try_from(duration.as_nanos() / 100)
+                .unwrap_or(i64::MAX)
+                .max(1);
+            let due_time = -ticks_100ns;
+            // SAFETY: `handle` is a live waitable timer created in `new`.
+            #[allow(unsafe_code)]
+            let ok = unsafe {
+                SetWaitableTimer(handle, &raw const due_time, 0, None, std::ptr::null(), 0)
+            };
+            if ok != 0 {
+                // SAFETY: `handle` is live and armed above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = WaitForSingleObject(handle, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::park_timeout(duration);
+    }
+}
+
+impl Default for HighResSleepTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HighResSleepTimer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(handle) = self.handle.take() {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            // SAFETY: `handle` was created by `CreateWaitableTimerExW` and is closed once.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TimerResolutionGuard;
+    use super::{HighResSleepTimer, TimerResolutionGuard};
 
     #[test]
     fn timer_resolution_guard_activates_and_drops() {
@@ -201,5 +299,18 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(guard.active_period_ms(), None);
         drop(guard);
+    }
+
+    #[test]
+    fn high_res_sleep_timer_sleeps_accurately() {
+        let timer = HighResSleepTimer::new();
+        let start = std::time::Instant::now();
+        timer.sleep(std::time::Duration::from_millis(5));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(3)
+                && elapsed < std::time::Duration::from_millis(50),
+            "unexpected sleep duration: {elapsed:?}"
+        );
     }
 }
