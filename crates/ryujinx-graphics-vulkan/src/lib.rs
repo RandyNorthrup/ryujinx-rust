@@ -19,6 +19,7 @@ pub mod cb_pool;
 pub mod device;
 pub mod effects;
 pub mod format_table;
+pub mod hud;
 mod msaa_copy;
 pub mod pipeline;
 pub mod pipeline_cache;
@@ -34,6 +35,7 @@ pub mod texture;
 
 pub use buffer::VulkanBuffer;
 pub use device::{VulkanDevice, VulkanError};
+pub use hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
 pub use pipeline::VulkanPipeline;
 pub use program::VulkanProgram;
 pub use queries::{DrawQuery, VulkanCounters, VulkanQueryPool};

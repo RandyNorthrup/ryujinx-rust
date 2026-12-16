@@ -13,6 +13,24 @@ use ryujinx_common::configuration::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Minimum supported internal resolution scale (`0.5x` handheld/low-power).
+pub const MIN_RES_SCALE: f32 = 0.5;
+/// Maximum supported internal resolution scale (`8.0x` 8K+ supersampling).
+pub const MAX_RES_SCALE: f32 = 8.0;
+/// Preset resolution scale multipliers surfaced in the UI.
+pub const RES_SCALE_PRESETS: &[f32] = &[0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+
+/// Sanitizes a resolution scale factor into `[MIN_RES_SCALE, MAX_RES_SCALE]`,
+/// falling back to `1.0` for non-finite or non-positive values.
+#[must_use]
+pub fn sanitize_res_scale(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        1.0
+    } else {
+        scale.clamp(MIN_RES_SCALE, MAX_RES_SCALE)
+    }
+}
+
 /// Persistent top-level configuration serialized to `<data_dir>/Config.json`.
 ///
 /// Field names match upstream C# Ryujinx `Config.json` (`snake_case`) so an
@@ -38,8 +56,9 @@ pub struct EmulatorConfig {
     /// Custom refresh rate (Hz) when `vsync_mode == VSyncMode::Custom`.
     #[serde(default = "default_custom_vsync_interval")]
     pub custom_vsync_interval: u32,
-    /// Resolution scale multiplier (`1` = native, `2` = 2x, etc.).
-    pub res_scale: i32,
+    /// Resolution scale multiplier (`0.5`..=`8.0`; `1.0` = native, `2.0` = 2x/4K).
+    #[serde(default = "default_res_scale")]
+    pub res_scale: f32,
     /// Maximum anisotropic filtering (`-1.0` = Auto, `2.0`, `4.0`, `8.0`, `16.0`).
     pub max_anisotropy: f32,
     /// Post-processing anti-aliasing mode.
@@ -52,10 +71,19 @@ pub struct EmulatorConfig {
     pub aspect_ratio: AspectRatio,
     /// Enable on-disk shader cache.
     pub enable_shader_cache: bool,
+    /// Enable background/async shader & pipeline compilation (`VK_EXT_graphics_pipeline_library`).
+    #[serde(default = "default_true")]
+    pub enable_async_shader_compile: bool,
     /// Enable high-level emulation of NVN GPU macros (`MacroHLE`).
     pub enable_macro_hle: bool,
     /// Enable Profiled Translation Cache (PTC).
     pub enable_ptc: bool,
+    /// Show the in-window Vulkan performance HUD overlay on launch (`F3` toggles).
+    #[serde(default)]
+    pub show_hud: bool,
+    /// Target speed multiplier when Turbo Mode (`F4`) is toggled (`1.25`..=`4.0`).
+    #[serde(default = "default_turbo_multiplier")]
+    pub turbo_speed_multiplier: f32,
     /// Audio backend name (`"cpal"` or `"dummy"`).
     pub audio_backend: String,
     /// Master audio volume (`0.0..=1.0`).
@@ -70,6 +98,27 @@ pub struct EmulatorConfig {
     pub system_time_zone: String,
     /// Whether host keyboard keys drive Player 1's Pro Controller.
     pub keyboard_as_player1: bool,
+    /// Analog stick inner deadzone (`0.0..=0.5`).
+    #[serde(default = "default_stick_deadzone")]
+    pub stick_deadzone: f32,
+    /// Motion / gyroscope sensitivity scale (`0.1..=4.0`).
+    #[serde(default = "default_gyro_sensitivity")]
+    pub gyro_sensitivity: f32,
+    /// Enable Cemuhook / DSU UDP motion server client.
+    #[serde(default)]
+    pub dsu_enabled: bool,
+    /// Cemuhook / DSU server hostname or IP address.
+    #[serde(default = "default_dsu_host")]
+    pub dsu_host: String,
+    /// Cemuhook / DSU server UDP port (default `26760`).
+    #[serde(default = "default_dsu_port")]
+    pub dsu_port: u16,
+    /// Cemuhook / DSU controller slot index (`0..=3`).
+    #[serde(default)]
+    pub dsu_slot: u8,
+    /// Enable Discord Rich Presence while running games.
+    #[serde(default)]
+    pub enable_discord_rpc: bool,
     /// Dark vs Light desktop theme (`true` = Dark, `false` = Light).
     pub dark_theme: bool,
     /// Library view layout (`true` = Grid cards, `false` = Detailed list).
@@ -88,10 +137,19 @@ pub struct EmulatorConfig {
     pub title_updates: BTreeMap<String, PathBuf>,
     /// Per-title enabled mod folder names, keyed by lowercase 16-hex title ID.
     pub enabled_mods: BTreeMap<String, Vec<String>>,
+    /// Per-title enabled Atmosphere cheat names, keyed by lowercase 16-hex title ID.
+    #[serde(default)]
+    pub enabled_cheats: BTreeMap<String, Vec<String>>,
     /// Per-title attached DLC NSP paths, keyed by lowercase 16-hex title ID.
     pub title_dlc: BTreeMap<String, Vec<PathBuf>>,
     /// Pro Controller keyboard bindings (`button_name -> key_name`).
     pub keyboard_bindings: BTreeMap<String, String>,
+    /// Pro Controller host gamepad button remappings (`switch_button -> host_button`).
+    #[serde(default)]
+    pub gamepad_bindings: BTreeMap<String, String>,
+    /// Last selected Amiibo `.bin` or virtual Amiibo JSON path for quick `F6` scanning.
+    #[serde(default)]
+    pub selected_amiibo: Option<PathBuf>,
 }
 
 impl Default for EmulatorConfig {
@@ -106,6 +164,8 @@ impl Default for EmulatorConfig {
             ("R", "E"),
             ("ZL", "1"),
             ("ZR", "3"),
+            ("L3", "F"),
+            ("R3", "G"),
             ("Plus", "Enter"),
             ("Minus", "Backspace"),
             ("DpadUp", "Up"),
@@ -116,6 +176,10 @@ impl Default for EmulatorConfig {
             ("LeftStickDown", "S"),
             ("LeftStickLeft", "A"),
             ("LeftStickRight", "D"),
+            ("RightStickUp", "I"),
+            ("RightStickDown", "K"),
+            ("RightStickLeft", "J"),
+            ("RightStickRight", "L"),
         ] {
             keyboard_bindings.insert(btn.to_owned(), key.to_owned());
         }
@@ -129,15 +193,18 @@ impl Default for EmulatorConfig {
             graphics_backend: GraphicsBackend::Vulkan,
             vsync_mode: VSyncMode::Switch,
             custom_vsync_interval: default_custom_vsync_interval(),
-            res_scale: 1,
+            res_scale: default_res_scale(),
             max_anisotropy: -1.0,
             anti_aliasing: AntiAliasing::None,
             scaling_filter: ScalingFilter::Bilinear,
             scaling_filter_level: 80,
             aspect_ratio: AspectRatio::Fixed16x9,
             enable_shader_cache: true,
+            enable_async_shader_compile: true,
             enable_macro_hle: true,
             enable_ptc: true,
+            show_hud: false,
+            turbo_speed_multiplier: default_turbo_multiplier(),
             audio_backend: "cpal".to_owned(),
             audio_volume: 1.0,
             system_language: "AmericanEnglish".to_owned(),
@@ -145,6 +212,13 @@ impl Default for EmulatorConfig {
             system_region: "USA".to_owned(),
             system_time_zone: "UTC".to_owned(),
             keyboard_as_player1: true,
+            stick_deadzone: default_stick_deadzone(),
+            gyro_sensitivity: default_gyro_sensitivity(),
+            dsu_enabled: false,
+            dsu_host: default_dsu_host(),
+            dsu_port: default_dsu_port(),
+            dsu_slot: 0,
+            enable_discord_rpc: false,
             dark_theme: true,
             library_grid_view: false,
             active_profile: "RyuPlayer".to_owned(),
@@ -154,14 +228,261 @@ impl Default for EmulatorConfig {
             playtime_secs: BTreeMap::new(),
             title_updates: BTreeMap::new(),
             enabled_mods: BTreeMap::new(),
+            enabled_cheats: BTreeMap::new(),
             title_dlc: BTreeMap::new(),
             keyboard_bindings,
+            gamepad_bindings: BTreeMap::new(),
+            selected_amiibo: None,
         }
     }
 }
 
 const fn default_custom_vsync_interval() -> u32 {
     60
+}
+
+const fn default_res_scale() -> f32 {
+    1.0
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_turbo_multiplier() -> f32 {
+    2.0
+}
+
+const fn default_stick_deadzone() -> f32 {
+    0.15
+}
+
+const fn default_gyro_sensitivity() -> f32 {
+    1.0
+}
+
+fn default_dsu_host() -> String {
+    "127.0.0.1".to_owned()
+}
+
+const fn default_dsu_port() -> u16 {
+    26760
+}
+
+/// Optional per-game configuration overrides persisted to
+/// `<data_dir>/games/<title_id_hex>/Config.json`.
+///
+/// Any `None` field inherits the global [`EmulatorConfig`] setting.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameConfigOverride {
+    /// Override docked vs handheld mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docked_mode: Option<bool>,
+    /// Override graphics backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics_backend: Option<GraphicsBackend>,
+    /// Override `VSync` pacing mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vsync_mode: Option<VSyncMode>,
+    /// Override custom refresh rate in Hz.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_vsync_interval: Option<u32>,
+    /// Override internal resolution scale (`0.5`..=`8.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub res_scale: Option<f32>,
+    /// Override maximum anisotropic filtering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_anisotropy: Option<f32>,
+    /// Override post-processing anti-aliasing mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anti_aliasing: Option<AntiAliasing>,
+    /// Override output scaling filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scaling_filter: Option<ScalingFilter>,
+    /// Override FSR sharpness level (`0..=100`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scaling_filter_level: Option<i32>,
+    /// Override display aspect ratio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<AspectRatio>,
+    /// Override disk shader cache enablement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_shader_cache: Option<bool>,
+    /// Override async/background shader & pipeline compilation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_async_shader_compile: Option<bool>,
+    /// Override NVN `MacroHLE`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_macro_hle: Option<bool>,
+    /// Override PPTC persistent CPU cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_ptc: Option<bool>,
+    /// Override master audio volume (`0.0..=1.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_volume: Option<f32>,
+    /// Override Turbo Mode multiplier (`1.25..=4.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turbo_speed_multiplier: Option<f32>,
+    /// Override initial HUD overlay visibility.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_hud: Option<bool>,
+}
+
+impl GameConfigOverride {
+    /// Returns `true` when no field overrides the global configuration.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.docked_mode.is_none()
+            && self.graphics_backend.is_none()
+            && self.vsync_mode.is_none()
+            && self.custom_vsync_interval.is_none()
+            && self.res_scale.is_none()
+            && self.max_anisotropy.is_none()
+            && self.anti_aliasing.is_none()
+            && self.scaling_filter.is_none()
+            && self.scaling_filter_level.is_none()
+            && self.aspect_ratio.is_none()
+            && self.enable_shader_cache.is_none()
+            && self.enable_async_shader_compile.is_none()
+            && self.enable_macro_hle.is_none()
+            && self.enable_ptc.is_none()
+            && self.audio_volume.is_none()
+            && self.turbo_speed_multiplier.is_none()
+            && self.show_hud.is_none()
+    }
+
+    /// Canonical per-game profile file path (`<data_dir>/games/<base_tid>/Config.json`).
+    #[must_use]
+    pub fn path(data_dir: &Path, title_id: u64) -> PathBuf {
+        let base_tid = title_id & !0xF;
+        data_dir.join(format!("games/{base_tid:016x}/Config.json"))
+    }
+
+    /// Loads a per-game configuration override if present for `title_id` (or its base title ID).
+    #[must_use]
+    pub fn load(data_dir: &Path, title_id: u64) -> Option<Self> {
+        if title_id == 0 {
+            return None;
+        }
+        let exact = data_dir.join(format!("games/{title_id:016x}/Config.json"));
+        let base = Self::path(data_dir, title_id);
+        let path = if exact.is_file() {
+            exact
+        } else if base.is_file() {
+            base
+        } else {
+            return None;
+        };
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let mut parsed: Self = serde_json::from_str(&raw).ok()?;
+        if let Some(scale) = parsed.res_scale {
+            parsed.res_scale = Some(sanitize_res_scale(scale));
+        }
+        if let Some(hz) = parsed.custom_vsync_interval {
+            parsed.custom_vsync_interval = Some(hz.clamp(1, 1000));
+        }
+        if let Some(vol) = parsed.audio_volume {
+            parsed.audio_volume = Some(vol.clamp(0.0, 1.0));
+        }
+        if let Some(turbo) = parsed.turbo_speed_multiplier {
+            parsed.turbo_speed_multiplier = Some(turbo.clamp(1.25, 4.0));
+        }
+        Some(parsed)
+    }
+
+    /// Persists this per-game override (or removes the override file when empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if directory creation, serialization, or file I/O fails.
+    pub fn save(&self, data_dir: &Path, title_id: u64) -> Result<()> {
+        if self.is_empty() {
+            return Self::delete(data_dir, title_id);
+        }
+        let path = Self::path(data_dir, title_id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Deletes any saved per-game override for `title_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if removing an existing file fails.
+    pub fn delete(data_dir: &Path, title_id: u64) -> Result<()> {
+        let exact = data_dir.join(format!("games/{title_id:016x}/Config.json"));
+        let base = Self::path(data_dir, title_id);
+        for path in [exact, base] {
+            if path.is_file() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("remove {}", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies non-`None` fields on top of `base`, returning the merged [`EmulatorConfig`].
+    #[must_use]
+    pub fn apply_to(&self, base: &EmulatorConfig) -> EmulatorConfig {
+        let mut out = base.clone();
+        if let Some(v) = self.docked_mode {
+            out.docked_mode = v;
+        }
+        if let Some(v) = self.graphics_backend {
+            out.graphics_backend = v;
+        }
+        if let Some(v) = self.vsync_mode {
+            out.vsync_mode = v;
+        }
+        if let Some(v) = self.custom_vsync_interval {
+            out.custom_vsync_interval = v.clamp(1, 1000);
+        }
+        if let Some(v) = self.res_scale {
+            out.res_scale = sanitize_res_scale(v);
+        }
+        if let Some(v) = self.max_anisotropy {
+            out.max_anisotropy = v;
+        }
+        if let Some(v) = self.anti_aliasing {
+            out.anti_aliasing = v;
+        }
+        if let Some(v) = self.scaling_filter {
+            out.scaling_filter = v;
+        }
+        if let Some(v) = self.scaling_filter_level {
+            out.scaling_filter_level = v.clamp(0, 100);
+        }
+        if let Some(v) = self.aspect_ratio {
+            out.aspect_ratio = v;
+        }
+        if let Some(v) = self.enable_shader_cache {
+            out.enable_shader_cache = v;
+        }
+        if let Some(v) = self.enable_async_shader_compile {
+            out.enable_async_shader_compile = v;
+        }
+        if let Some(v) = self.enable_macro_hle {
+            out.enable_macro_hle = v;
+        }
+        if let Some(v) = self.enable_ptc {
+            out.enable_ptc = v;
+        }
+        if let Some(v) = self.audio_volume {
+            out.audio_volume = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.turbo_speed_multiplier {
+            out.turbo_speed_multiplier = v.clamp(1.25, 4.0);
+        }
+        if let Some(v) = self.show_hud {
+            out.show_hud = v;
+        }
+        out
+    }
 }
 
 /// Discovers sensible default ROM folders if present on the machine.
@@ -219,7 +540,26 @@ impl EmulatorConfig {
         if cfg_path.is_file() {
             let raw = std::fs::read_to_string(&cfg_path)
                 .with_context(|| format!("read {}", cfg_path.display()))?;
-            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                // Support upstream C# custom resolution scale (`res_scale == -1`, `res_scale_custom`).
+                if parsed.res_scale <= 0.0 {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(custom) = val
+                            .get("res_scale_custom")
+                            .and_then(serde_json::Value::as_f64)
+                        {
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                parsed.res_scale = custom as f32;
+                            }
+                        }
+                    }
+                }
+                parsed.res_scale = sanitize_res_scale(parsed.res_scale);
+                parsed.custom_vsync_interval = parsed.custom_vsync_interval.clamp(1, 1000);
+                parsed.turbo_speed_multiplier = parsed.turbo_speed_multiplier.clamp(1.25, 4.0);
+                parsed.stick_deadzone = parsed.stick_deadzone.clamp(0.0, 0.5);
+                parsed.gyro_sensitivity = parsed.gyro_sensitivity.clamp(0.1, 4.0);
                 return Ok(parsed);
             }
             // Fall back to tolerant field-by-field migration from upstream C#
@@ -289,8 +629,23 @@ impl EmulatorConfig {
         {
             cfg.custom_vsync_interval = u32::try_from(n).unwrap_or(60).clamp(1, 1000);
         }
-        if let Some(n) = val.get("res_scale").and_then(serde_json::Value::as_i64) {
-            cfg.res_scale = i32::try_from(n).unwrap_or(1).clamp(1, 4);
+        if let Some(v) = val.get("res_scale").and_then(serde_json::Value::as_f64) {
+            if v <= 0.0 {
+                if let Some(custom) = val
+                    .get("res_scale_custom")
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        cfg.res_scale = sanitize_res_scale(custom as f32);
+                    }
+                }
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    cfg.res_scale = sanitize_res_scale(v as f32);
+                }
+            }
         }
         if let Some(b) = val
             .get("enable_shader_cache")
@@ -398,6 +753,35 @@ impl EmulatorConfig {
     pub fn title_saves_dir(data_dir: &Path, title_id: u64) -> PathBuf {
         data_dir.join(format!("bis/user/save/{title_id:016x}"))
     }
+
+    /// Directory where per-title Atmosphere cheats live
+    /// (`<data_dir>/mods/contents/<base_title_id>/cheats`).
+    #[must_use]
+    pub fn title_cheats_dir(data_dir: &Path, title_id: u64) -> PathBuf {
+        let base_tid = title_id & !0xF;
+        data_dir.join(format!("mods/contents/{base_tid:016x}/cheats"))
+    }
+
+    /// Directory where virtual Amiibo files and persistent app areas live
+    /// (`<data_dir>/system/amiibo`).
+    #[must_use]
+    pub fn amiibo_dir(data_dir: &Path) -> PathBuf {
+        data_dir.join("system/amiibo")
+    }
+
+    /// Returns `true` if a non-empty per-game override exists for `title_id`.
+    #[must_use]
+    pub fn has_game_override(data_dir: &Path, title_id: u64) -> bool {
+        GameConfigOverride::load(data_dir, title_id).is_some_and(|ov| !ov.is_empty())
+    }
+
+    /// Computes the effective configuration for `title_id` by layering any
+    /// per-game `<data_dir>/games/<tid>/Config.json` overrides over `self`.
+    #[must_use]
+    pub fn effective_for_title(&self, data_dir: &Path, title_id: u64) -> Self {
+        GameConfigOverride::load(data_dir, title_id)
+            .map_or_else(|| self.clone(), |ov| ov.apply_to(self))
+    }
 }
 
 /// Installs `prod.keys` (and optional `title.keys`) from a file or directory
@@ -504,7 +888,9 @@ pub fn install_firmware(source: &Path, data_dir: &Path) -> Result<(PathBuf, usiz
 
 #[cfg(test)]
 mod tests {
-    use super::EmulatorConfig;
+    use ryujinx_common::configuration::{GraphicsBackend, LaunchMode, ScalingFilter, VSyncMode};
+
+    use super::{EmulatorConfig, GameConfigOverride, sanitize_res_scale};
 
     #[test]
     fn config_json_round_trip_and_csharp_migration() {
@@ -523,14 +909,81 @@ mod tests {
         std::fs::write(dir.join("Config.json"), legacy).unwrap();
 
         let cfg =
-            EmulatorConfig::load_or_create(&dir, ryujinx_common::configuration::LaunchMode::Custom)
-                .expect("load legacy config");
+            EmulatorConfig::load_or_create(&dir, LaunchMode::Custom).expect("load legacy config");
         assert!(!cfg.docked_mode);
-        assert_eq!(cfg.res_scale, 2);
+        assert!((cfg.res_scale - 2.0).abs() < 1e-5);
         assert!((cfg.audio_volume - 0.75).abs() < 1e-5);
         assert_eq!(cfg.system_time_zone, "UTC"); // defaulted cleanly
+        assert!(cfg.enable_async_shader_compile);
+
+        // Upstream C# custom scale (`res_scale == -1` + `res_scale_custom`).
+        let csharp_custom = r#"{
+            "res_scale": -1,
+            "res_scale_custom": 1.5
+        }"#;
+        std::fs::write(dir.join("Config.json"), csharp_custom).unwrap();
+        let cfg2 =
+            EmulatorConfig::load_or_create(&dir, LaunchMode::Custom).expect("load custom scale");
+        assert!((cfg2.res_scale - 1.5).abs() < 1e-5);
 
         cfg.save(&dir).expect("save config");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_game_config_override_round_trip_and_layering() {
+        let dir =
+            std::env::temp_dir().join(format!("ryujinx_game_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tid = 0x0100_0000_0001_0000_u64;
+        let global = EmulatorConfig::default();
+        assert!(!EmulatorConfig::has_game_override(&dir, tid));
+
+        let ov = GameConfigOverride {
+            docked_mode: Some(false),
+            graphics_backend: Some(GraphicsBackend::Vulkan),
+            vsync_mode: Some(VSyncMode::Unbounded),
+            res_scale: Some(2.5),
+            scaling_filter: Some(ScalingFilter::Fsr),
+            show_hud: Some(true),
+            enable_async_shader_compile: Some(false),
+            ..GameConfigOverride::default()
+        };
+        ov.save(&dir, tid).expect("save game override");
+        assert!(EmulatorConfig::has_game_override(&dir, tid));
+
+        let effective = global.effective_for_title(&dir, tid);
+        assert!(!effective.docked_mode);
+        assert_eq!(effective.vsync_mode, VSyncMode::Unbounded);
+        assert!((effective.res_scale - 2.5).abs() < 1e-5);
+        assert_eq!(effective.scaling_filter, ScalingFilter::Fsr);
+        assert!(effective.show_hud);
+        assert!(!effective.enable_async_shader_compile);
+        // Unspecified fields inherit global defaults.
+        assert!(effective.enable_ptc);
+        assert!(effective.enable_shader_cache);
+
+        // Saving an empty override deletes the file cleanly.
+        GameConfigOverride::default()
+            .save(&dir, tid)
+            .expect("delete via empty save");
+        assert!(!EmulatorConfig::has_game_override(&dir, tid));
+        assert!((sanitize_res_scale(0.1) - 0.5).abs() < 1e-5);
+        assert!((sanitize_res_scale(99.0) - 8.0).abs() < 1e-5);
+        assert!((sanitize_res_scale(f32::NAN) - 1.0).abs() < 1e-5);
+        assert!(
+            EmulatorConfig::title_cheats_dir(&dir, tid)
+                .to_string_lossy()
+                .ends_with("cheats")
+        );
+        assert!(
+            EmulatorConfig::amiibo_dir(&dir)
+                .to_string_lossy()
+                .ends_with("amiibo")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

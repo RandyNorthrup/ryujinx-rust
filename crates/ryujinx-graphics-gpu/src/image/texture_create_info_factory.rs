@@ -23,17 +23,30 @@ pub fn get_create_info(info: &TextureInfo, caps: &Capabilities, scale: f32) -> T
     let mut width = info.width / info.samples_in_x;
     let mut height = info.height / info.samples_in_y;
     let depth = info.get_depth() * info.get_layers();
+    let mut levels = info.levels;
 
-    if scale != 1.0 {
-        width = (width as f32 * scale).ceil() as i32;
-        height = (height as f32 * scale).ceil() as i32;
+    if (scale - 1.0).abs() > f32::EPSILON {
+        width = ((width as f32 * scale).ceil() as i32).max(1);
+        height = ((height as f32 * scale).ceil() as i32).max(1);
+        if scale < 1.0 && levels > 1 {
+            let max_dim = width
+                .max(height)
+                .max(if info.target == Target::Texture3D {
+                    info.get_depth()
+                } else {
+                    1
+                })
+                .max(1);
+            let max_levels = (32 - max_dim.leading_zeros()) as i32;
+            levels = levels.min(max_levels).max(1);
+        }
     }
 
     TextureCreateInfo {
         width,
         height,
         depth,
-        levels: info.levels,
+        levels,
         samples: info.samples(),
         block_width: i32::from(format_info.block_width),
         block_height: i32::from(format_info.block_height),
@@ -179,6 +192,24 @@ mod tests {
 
         assert_eq!(ci.width, 200);
         assert_eq!(ci.height, 100);
+    }
+
+    #[test]
+    fn create_info_with_fractional_downscale_clamps_mips() {
+        let mut info = make_info(1280, 720, Target::Texture2D, Format::R8G8B8A8Unorm);
+        info.levels = 11;
+        let caps = default_caps();
+        let ci = get_create_info(&info, &caps, 0.5);
+
+        assert_eq!(ci.width, 640);
+        assert_eq!(ci.height, 360);
+        // floor(log2(640)) + 1 = 10; must clamp below 11 for Vulkan validity.
+        assert_eq!(ci.levels, 10);
+
+        let ci_75 = get_create_info(&info, &caps, 0.75);
+        assert_eq!(ci_75.width, 960);
+        assert_eq!(ci_75.height, 540);
+        assert_eq!(ci_75.levels, 10);
     }
 
     #[test]

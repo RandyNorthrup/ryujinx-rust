@@ -313,8 +313,8 @@ impl KeyboardProKeymap {
             "ZR" => self.zr = key,
             "Plus" => self.plus = key,
             "Minus" => self.minus = key,
-            "LeftStick" => self.left_stick_btn = key,
-            "RightStick" => self.right_stick_btn = key,
+            "LeftStick" | "L3" => self.left_stick_btn = key,
+            "RightStick" | "R3" => self.right_stick_btn = key,
             "LeftStickUp" => self.left_stick_up = key,
             "LeftStickDown" => self.left_stick_down = key,
             "LeftStickLeft" => self.left_stick_left = key,
@@ -427,6 +427,14 @@ pub struct HidState {
     pub npads: NpadDevices,
     /// Optional host gamepad driver (`GilrsGamepadDriver`, SDL3, or mock).
     pub gamepad_driver: Option<Arc<dyn GamepadDriver>>,
+    /// Optional Cemuhook / DSU UDP motion client feeding 6-axis gyro/accel.
+    pub dsu_client: Option<Arc<ryujinx_input::DsuMotionClient>>,
+    /// Remote DSU controller slot index (`0..=3`) mapped to Player 1 / Handheld.
+    pub dsu_slot: u8,
+    /// Analog stick radial inner deadzone (`0.0..=0.5`, default `0.15`).
+    pub stick_deadzone: f32,
+    /// Gyroscope angular velocity multiplier (`0.1..=4.0`, default `1.0`).
+    pub gyro_sensitivity: f32,
     /// Optional scripted gamepad state injected by automated test harnesses
     /// (merged into Player 1 / Handheld alongside keyboard/host gamepad input).
     pub scripted_gamepad: Option<GamepadStateSnapshot>,
@@ -485,6 +493,10 @@ impl HidState {
             shared_memory: HidSharedMemory::new(),
             npads: NpadDevices::new(),
             gamepad_driver: None,
+            dsu_client: None,
+            dsu_slot: 0,
+            stick_deadzone: 0.15,
+            gyro_sensitivity: 1.0,
             scripted_gamepad: None,
             keyboard: KeyboardStateSnapshot::default(),
             mouse: MouseStateSnapshot::default(),
@@ -505,6 +517,22 @@ impl HidState {
     /// Attach a host [`GamepadDriver`] (such as `GilrsGamepadDriver`).
     pub fn set_gamepad_driver(&mut self, driver: Arc<dyn GamepadDriver>) {
         self.gamepad_driver = Some(driver);
+    }
+
+    /// Returns the combined Player 1 + Handheld Switch button bitmask from the
+    /// latest HID shared-memory snapshot (used by the Atmosphère Cheat VM
+    /// keypad conditional opcode `0x8`).
+    #[must_use]
+    pub fn player1_buttons_mask(&self) -> u64 {
+        let p1 = self
+            .shared_memory
+            .npads
+            .first()
+            .map_or(0, |n| n.full_key.latest().buttons.bits());
+        let hh = self.shared_memory.npads.get(8).map_or(0, |n| {
+            (n.handheld.latest().buttons | n.full_key.latest().buttons).bits()
+        });
+        p1 | hh
     }
 
     /// Look up the connected host gamepad mapped to `player` (`0..MAX_CONTROLLERS`).
@@ -547,21 +575,53 @@ impl HidState {
             let mut snap =
                 self.player_gamepad(player)
                     .map_or_else(GamepadStateSnapshot::default, |pad| {
-                        let s = read_live_gamepad(pad.as_ref());
+                        let mut s = read_live_gamepad(pad.as_ref());
+                        let dz = self.stick_deadzone.clamp(0.0, 0.5);
+                        let (lx, ly) = apply_radial_deadzone(s.stick(StickInputId::Left), dz);
+                        let (rx, ry) = apply_radial_deadzone(s.stick(StickInputId::Right), dz);
+                        s.set_stick(StickInputId::Left, lx, ly);
+                        s.set_stick(StickInputId::Right, rx, ry);
                         let accel = pad.motion(MotionInputId::Accelerometer);
                         let gyro = pad.motion(MotionInputId::Gyroscope);
+                        let sens = self.gyro_sensitivity.clamp(0.1, 4.0);
                         if accel.iter().any(|&v| v != 0.0) || gyro.iter().any(|&v| v != 0.0) {
                             motions.push((
                                 player,
                                 MotionInput {
                                     acceleration: accel,
-                                    angular_velocity: gyro,
+                                    angular_velocity: [
+                                        gyro[0] * sens,
+                                        gyro[1] * sens,
+                                        gyro[2] * sens,
+                                    ],
                                     ..MotionInput::default()
                                 },
                             ));
                         }
                         s
                     });
+
+            // Feed live Cemuhook / DSU UDP 6-axis motion to Player 1 / Handheld.
+            if player == 0 || player == 8 {
+                if let Some(ref dsu) = self.dsu_client {
+                    if let Some(sample) = dsu.latest_sample(self.dsu_slot) {
+                        let sens = self.gyro_sensitivity.clamp(0.1, 4.0);
+                        motions.retain(|&(p, _)| p != player);
+                        motions.push((
+                            player,
+                            MotionInput {
+                                acceleration: sample.acceleration,
+                                angular_velocity: [
+                                    sample.angular_velocity[0] * sens,
+                                    sample.angular_velocity[1] * sens,
+                                    sample.angular_velocity[2] * sens,
+                                ],
+                                ..MotionInput::default()
+                            },
+                        ));
+                    }
+                }
+            }
 
             if (player == 0 || player == 8) && self.keyboard_as_player1 {
                 let kb_snap = keyboard_to_gamepad_snapshot(&self.keyboard, &self.keymap);
@@ -622,6 +682,20 @@ impl HidState {
         self.shared_memory.update_mouse(&self.mouse);
         self.shared_memory.update_debug_pad();
     }
+}
+
+/// Applies a smooth radial inner deadzone `[0.0, 0.5]` to a normalized stick vector.
+fn apply_radial_deadzone((x, y): (f32, f32), deadzone: f32) -> (f32, f32) {
+    if deadzone <= 0.0 {
+        return (x, y);
+    }
+    let mag = x.hypot(y);
+    if mag <= deadzone {
+        return (0.0, 0.0);
+    }
+    let rescaled = ((mag - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+    let factor = rescaled / mag;
+    ((x * factor).clamp(-1.0, 1.0), (y * factor).clamp(-1.0, 1.0))
 }
 
 /// The `hid` service (`IHidServer`).

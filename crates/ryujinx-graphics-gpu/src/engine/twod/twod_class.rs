@@ -234,11 +234,9 @@ impl<R: Renderer + 'static> TwodClass<R> {
             return;
         };
 
-        // NOTE: when either texture is multisampled, C# calls
-        // `srcTexture.PropagateScale(dstTexture)` to reconcile resolution scaling.
-        // Resolution upscaling is not yet implemented in this port (the `Texture`
-        // model has no scaled storage), so every texture's scale factor is 1.0
-        // and `PropagateScale` would be a no-op; the regions below use scale 1.0.
+        if src_texture.info().samples() > 1 || dst_texture.info().samples() > 1 {
+            src_texture.propagate_scale(&dst_texture);
+        }
         let scale = src_texture.scale_factor();
         let dst_scale = dst_texture.scale_factor();
 

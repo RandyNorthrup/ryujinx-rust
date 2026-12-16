@@ -436,10 +436,12 @@ impl<R: Renderer> GpuContext<R> {
                 let tex_info = texture.info();
                 if tex_info.width > pt.info.width || tex_info.height > pt.info.height {
                     if crop.top == 0 && crop.bottom == 0 {
-                        crop.bottom = tex_info.height.min(pt.info.height);
+                        crop.bottom =
+                            (tex_info.height.min(pt.info.height) as f32 * scale).ceil() as i32;
                     }
                     if crop.left == 0 && crop.right == 0 {
-                        crop.right = tex_info.width.min(pt.info.width);
+                        crop.right =
+                            (tex_info.width.min(pt.info.width) as f32 * scale).ceil() as i32;
                     }
                 }
 
@@ -700,9 +702,31 @@ pub(crate) mod tests {
     /// `get_data` round-trip data exactly like a real host texture. The texture
     /// upload (`synchronize_full`) and flush (`flush_texture_data_to_guest`)
     /// paths use this to validate the full guest -> host -> guest round-trip.
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     pub struct MockTexture {
+        width: i32,
+        height: i32,
         data: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Default for MockTexture {
+        fn default() -> Self {
+            Self {
+                width: 1,
+                height: 1,
+                data: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl MockTexture {
+        fn from_info(info: &TextureCreateInfo) -> Self {
+            Self {
+                width: info.width.max(1),
+                height: info.height.max(1),
+                data: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
     pub struct MockProgram;
     pub struct MockSampler;
@@ -924,10 +948,10 @@ pub(crate) mod tests {
 
     impl Texture for MockTexture {
         fn width(&self) -> i32 {
-            1
+            self.width
         }
         fn height(&self) -> i32 {
-            1
+            self.height
         }
         fn copy_to(&self, _dest: &Self, _first_layer: i32, _first_level: i32) {}
         fn copy_to_layer(
@@ -950,11 +974,15 @@ pub(crate) mod tests {
         fn copy_to_buffer(&self, _range: BufferRange, _layer: i32, _level: i32, _stride: i32) {}
         fn create_view(
             &self,
-            _info: TextureCreateInfo,
+            info: TextureCreateInfo,
             _first_layer: i32,
             _first_level: i32,
         ) -> Self {
-            Self::default()
+            Self {
+                width: info.width.max(1),
+                height: info.height.max(1),
+                data: Arc::clone(&self.data),
+            }
         }
         fn get_data(&self) -> Vec<u8> {
             self.data.lock().clone()
@@ -1078,8 +1106,8 @@ pub(crate) mod tests {
         fn create_sampler(&self, _info: SamplerCreateInfo) -> Self::Sampler {
             MockSampler
         }
-        fn create_texture(&self, _info: TextureCreateInfo) -> Self::Texture {
-            MockTexture::default()
+        fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture {
+            MockTexture::from_info(&info)
         }
         fn create_texture_array(&self, _size: i32, _is_buffer: bool) -> Self::TextureArray {
             MockTextureArray

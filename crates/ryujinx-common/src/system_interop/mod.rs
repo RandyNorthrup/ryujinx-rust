@@ -284,9 +284,78 @@ impl Drop for HighResSleepTimer {
     }
 }
 
+/// Returns the current process's resident set size (working set) in MiB,
+/// or `0` if unavailable on this platform.
+#[must_use]
+pub fn process_resident_memory_mib() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut counters = ProcessMemoryCounters {
+            cb: u32::try_from(core::mem::size_of::<ProcessMemoryCounters>()).unwrap_or(0),
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for the current process,
+        // and `counters` has valid size `counters.cb`.
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
+        if ok != 0 {
+            return (counters.working_set_size as u64) / (1024 * 1024);
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            if let Some(rss_pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                return rss_pages.saturating_mul(4096) / (1024 * 1024);
+            }
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HighResSleepTimer, TimerResolutionGuard};
+    use super::{HighResSleepTimer, TimerResolutionGuard, process_resident_memory_mib};
 
     #[test]
     fn timer_resolution_guard_activates_and_drops() {
@@ -312,5 +381,14 @@ mod tests {
                 && elapsed < std::time::Duration::from_millis(50),
             "unexpected sleep duration: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn process_resident_memory_reports_nonzero() {
+        let mib = process_resident_memory_mib();
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(mib > 0, "expected resident memory > 0 MiB, got {mib}");
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = mib;
     }
 }

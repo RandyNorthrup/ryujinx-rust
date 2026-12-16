@@ -79,6 +79,17 @@ impl VulkanRenderer {
     pub fn set_pipeline_cache_path(&self, path: std::path::PathBuf) {
         self.device.set_pipeline_cache_path(path);
     }
+
+    /// Enables or disables async/GPL fast-link pipeline compilation.
+    pub fn set_async_pipeline_compile(&self, enabled: bool) {
+        self.device.set_async_pipeline_compile(enabled);
+    }
+
+    /// Returns whether `VK_EXT_graphics_pipeline_library` is active on this device.
+    #[must_use]
+    pub fn graphics_pipeline_library_supported(&self) -> bool {
+        self.device.graphics_pipeline_library_supported()
+    }
 }
 
 impl BackendRenderer for VulkanRenderer {
@@ -110,13 +121,12 @@ impl BackendRenderer for VulkanRenderer {
 
     fn initialize(&mut self, _log_level: GraphicsDebugLevel) {}
 
-    fn background_context_action(
-        &self,
-        action: Box<dyn FnOnce() + Send>,
-        _always_background: bool,
-    ) {
-        // No separate background context yet; run inline.
-        action();
+    fn background_context_action(&self, action: Box<dyn FnOnce() + Send>, always_background: bool) {
+        if always_background || self.device.async_pipeline_compile() {
+            self.device.spawn_background(action);
+        } else {
+            action();
+        }
     }
 
     // -- Resource creation (functional) --

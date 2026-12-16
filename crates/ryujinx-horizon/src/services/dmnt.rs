@@ -8,8 +8,26 @@
 //!
 //! Mirrors C# `Ryujinx.HLE.HOS.Services.Dmnt.ICheatInterface`.
 
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
 use crate::services::{UNKNOWN_COMMAND, result};
 use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+
+/// Shared thread-safe handle to the running process's [`CheatManager`],
+/// shared between the Horizon `dmnt:cht` IPC service and the live cheat VM.
+pub type SharedCheatManager = Arc<Mutex<CheatManager>>;
+
+/// Thin `IpcService` adapter delegating `dmnt:cht` IPC requests to a
+/// [`SharedCheatManager`].
+pub struct SharedCheatService(pub SharedCheatManager);
+
+impl IpcService for SharedCheatService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        self.0.lock().dispatch(ctx)
+    }
+}
 
 /// `dmnt:cht` command ids (Atmosphere / C# `ICheatInterface`).
 pub mod command {

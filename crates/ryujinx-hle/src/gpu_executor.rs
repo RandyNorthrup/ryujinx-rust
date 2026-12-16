@@ -122,6 +122,7 @@ pub fn start_with_backend_and_config(
     }
     match VulkanRenderer::new_present_capable().or_else(|_| VulkanRenderer::new()) {
         Ok(renderer) => {
+            renderer.set_async_pipeline_compile(config.enable_async_shader_compile);
             if config.enable_shader_cache {
                 if let (Some(cache_dir), Some(title_id)) = (&config.cache_dir, &config.title_id) {
                     let pso_path = cache_dir
@@ -133,8 +134,12 @@ pub fn start_with_backend_and_config(
                     renderer.set_pipeline_cache_path(pso_path);
                 }
             }
+            let gpl = renderer.graphics_pipeline_library_supported();
             let win = renderer.window_arc();
-            eprintln!("[gpu] backend: Vulkan");
+            eprintln!(
+                "[gpu] backend: Vulkan (GPL={}, async_pipelines={})",
+                gpl, config.enable_async_shader_compile
+            );
             (
                 GpuExecutor::start_with_config(renderer, view, config),
                 Some(win),

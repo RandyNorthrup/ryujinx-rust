@@ -22,6 +22,19 @@ const AXIS_SCALE: f32 = 32767.0;
 /// Trigger-axis value past which `ZL`/`ZR` register as pressed (half travel).
 const TRIGGER_THRESHOLD: i16 = 16384;
 
+/// Standard gravity (m/s^2) used to normalize SDL3 accelerometer readings to `g`.
+const STANDARD_GRAVITY: f32 = 9.80665;
+/// Radian-to-degree conversion factor for SDL3 gyroscope readings -> Switch HID deg/s.
+const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
+
+/// Rumble command posted from [`Sdl3Gamepad::rumble`] to the SDL3 owner thread.
+struct RumbleCommand {
+    id: String,
+    low: u16,
+    high: u16,
+    duration_ms: u32,
+}
+
 /// A connected gamepad's cached state, published by the owner thread.
 #[derive(Debug, Clone)]
 struct CachedGamepad {
@@ -29,6 +42,8 @@ struct CachedGamepad {
     name: String,
     features: GamepadFeaturesFlag,
     snapshot: GamepadStateSnapshot,
+    accel: [f32; 3],
+    gyro: [f32; 3],
 }
 
 /// The shared state the owner thread publishes and the driver/gamepads read.
@@ -40,6 +55,7 @@ struct SharedState {
 /// An SDL3-backed [`GamepadDriver`].
 pub struct Sdl3GamepadDriver {
     state: Arc<Mutex<SharedState>>,
+    rumble_tx: std::sync::mpsc::Sender<RumbleCommand>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -55,17 +71,19 @@ impl Sdl3GamepadDriver {
         let state = Arc::new(Mutex::new(SharedState::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (rumble_tx, rumble_rx) = std::sync::mpsc::channel::<RumbleCommand>();
 
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("ryujinx-input-sdl3".to_owned())
-            .spawn(move || run_owner_thread(&thread_state, &thread_stop, &result_tx))
+            .spawn(move || run_owner_thread(&thread_state, &thread_stop, &result_tx, &rumble_rx))
             .map_err(|e| e.to_string())?;
 
         match result_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 state,
+                rumble_tx,
                 stop,
                 thread: Some(thread),
             }),
@@ -112,6 +130,7 @@ impl GamepadDriver for Sdl3GamepadDriver {
                     id: g.id.clone(),
                     name: g.name.clone(),
                     state: Arc::clone(&self.state),
+                    rumble_tx: self.rumble_tx.clone(),
                 })
             })
     }
@@ -122,6 +141,7 @@ struct Sdl3Gamepad {
     id: String,
     name: String,
     state: Arc<Mutex<SharedState>>,
+    rumble_tx: std::sync::mpsc::Sender<RumbleCommand>,
 }
 
 impl Sdl3Gamepad {
@@ -160,17 +180,30 @@ impl Gamepad for Sdl3Gamepad {
         self.with_cached((0.0, 0.0), |g| g.snapshot.stick(stick))
     }
 
-    fn motion(&self, _source: MotionInputId) -> [f32; 3] {
-        [0.0; 3]
+    fn motion(&self, source: MotionInputId) -> [f32; 3] {
+        self.with_cached([0.0; 3], |g| match source {
+            MotionInputId::Accelerometer => g.accel,
+            MotionInputId::Gyroscope => g.gyro,
+            MotionInputId::Invalid
+            | MotionInputId::SecondAccelerometer
+            | MotionInputId::SecondGyroscope => [0.0; 3],
+        })
     }
 
     fn set_trigger_threshold(&self, _threshold: f32) {}
 
     fn set_led(&self, _packed_rgb: u32) {}
 
-    fn rumble(&self, _low_frequency: f32, _high_frequency: f32, _duration_ms: u32) {
-        // Rumble through the SDL gamepad (which lives on the owner thread) is a
-        // follow-up.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn rumble(&self, low_frequency: f32, high_frequency: f32, duration_ms: u32) {
+        let low = (low_frequency.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+        let high = (high_frequency.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+        let _ = self.rumble_tx.send(RumbleCommand {
+            id: self.id.clone(),
+            low,
+            high,
+            duration_ms,
+        });
     }
 }
 
@@ -180,7 +213,10 @@ fn run_owner_thread(
     state: &Arc<Mutex<SharedState>>,
     stop: &Arc<AtomicBool>,
     result_tx: &std::sync::mpsc::Sender<Result<(), String>>,
+    rumble_rx: &std::sync::mpsc::Receiver<RumbleCommand>,
 ) {
+    use sdl3::sensor::SensorType;
+
     let subsystem = match sdl3::init().and_then(|sdl| sdl.gamepad()) {
         Ok(subsystem) => {
             let _ = result_tx.send(Ok(()));
@@ -200,18 +236,62 @@ fn run_owner_thread(
         for id in &ids {
             if !open.iter().any(|(open_id, _)| open_id == id) {
                 if let Ok(gamepad) = subsystem.open(*id) {
+                    // Enable hardware 6-axis IMU sensors (DualSense, DS4, Switch Pro, Joy-Con).
+                    let _ = gamepad.sensor_set_enabled(SensorType::Accelerometer, true);
+                    let _ = gamepad.sensor_set_enabled(SensorType::Gyroscope, true);
                     open.push((*id, gamepad));
                 }
             }
         }
 
+        // Dispatch any queued host rumble updates on the SDL owner thread.
+        while let Ok(cmd) = rumble_rx.try_recv() {
+            if let Some((_, pad)) = open
+                .iter_mut()
+                .find(|(id, _)| format!("{}", id.0) == cmd.id)
+            {
+                let _ = pad.set_rumble(cmd.low, cmd.high, cmd.duration_ms);
+            }
+        }
+
         let cached = open
             .iter()
-            .map(|(id, gamepad)| CachedGamepad {
-                id: format!("{}", id.0),
-                name: gamepad.name().unwrap_or_default(),
-                features: GamepadFeaturesFlag::RUMBLE,
-                snapshot: snapshot_of(gamepad),
+            .map(|(id, gamepad)| {
+                let mut features = GamepadFeaturesFlag::RUMBLE;
+                let mut accel = [0.0f32; 3];
+                let mut gyro = [0.0f32; 3];
+                if gamepad.sensor_enabled(SensorType::Accelerometer)
+                    && gamepad
+                        .sensor_get_data(SensorType::Accelerometer, &mut accel)
+                        .is_ok()
+                {
+                    features |= GamepadFeaturesFlag::MOTION;
+                    accel = [
+                        accel[0] / STANDARD_GRAVITY,
+                        accel[1] / STANDARD_GRAVITY,
+                        accel[2] / STANDARD_GRAVITY,
+                    ];
+                }
+                if gamepad.sensor_enabled(SensorType::Gyroscope)
+                    && gamepad
+                        .sensor_get_data(SensorType::Gyroscope, &mut gyro)
+                        .is_ok()
+                {
+                    features |= GamepadFeaturesFlag::MOTION;
+                    gyro = [
+                        gyro[0] * RAD_TO_DEG,
+                        gyro[1] * RAD_TO_DEG,
+                        gyro[2] * RAD_TO_DEG,
+                    ];
+                }
+                CachedGamepad {
+                    id: format!("{}", id.0),
+                    name: gamepad.name().unwrap_or_default(),
+                    features,
+                    snapshot: snapshot_of(gamepad),
+                    accel,
+                    gyro,
+                }
             })
             .collect();
         state.lock().gamepads = cached;

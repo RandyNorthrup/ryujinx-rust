@@ -328,16 +328,23 @@ impl<R: Renderer> DmaClass<R> {
                             dst_gob_y,
                             dst_gob_z,
                         ) {
-                            let copied = source.with_host_texture(|src_host| {
-                                target.with_host_texture(|dst_host| {
-                                    if let (Some(s), Some(d)) = (src_host, dst_host) {
-                                        s.copy_to(d, 0, 0);
-                                        true
-                                    } else {
-                                        false
-                                    }
+                            source.propagate_scale(&target);
+                            let copied = if (source.scale_factor() - target.scale_factor()).abs()
+                                <= f32::EPSILON
+                            {
+                                source.with_host_texture(|src_host| {
+                                    target.with_host_texture(|dst_host| {
+                                        if let (Some(s), Some(d)) = (src_host, dst_host) {
+                                            s.copy_to(d, 0, 0);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
                                 })
-                            });
+                            } else {
+                                source.copy_slice_to(&target, 0, 0, 0, 0)
+                            };
                             if copied {
                                 target.signal_modified();
                                 return;

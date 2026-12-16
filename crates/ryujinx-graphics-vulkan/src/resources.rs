@@ -22,6 +22,7 @@ use ryujinx_graphics_gal::{
 
 use crate::device::{VulkanDevice, VulkanError};
 use crate::effects::{AreaScalingEffect, FsrScalingEffect, FxaaEffect, SmaaEffect, SmaaQuality};
+use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
 use crate::swapchain::{VulkanSwapchain, compute_present_regions};
 use crate::{VulkanSampler, VulkanTexture};
 
@@ -580,6 +581,8 @@ impl WindowState {
 pub struct VulkanWindow {
     device: Arc<VulkanDevice>,
     state: Mutex<WindowState>,
+    /// In-window performance HUD overlay state (`F3` toggle).
+    hud: parking_lot::Mutex<HudOverlay>,
     /// Count of frames actually presented through the swapchain (diagnostics +
     /// test observability).
     presented_frames: AtomicU64,
@@ -588,12 +591,43 @@ pub struct VulkanWindow {
 impl VulkanWindow {
     /// Create a window bound to `device`.
     #[must_use]
-    pub const fn new(device: Arc<VulkanDevice>) -> Self {
+    pub fn new(device: Arc<VulkanDevice>) -> Self {
         Self {
             device,
             state: Mutex::new(WindowState::new()),
+            hud: parking_lot::Mutex::new(HudOverlay::new()),
             presented_frames: AtomicU64::new(0),
         }
+    }
+
+    /// Shows or hides the in-window Vulkan performance HUD overlay.
+    pub fn set_hud_enabled(&self, enabled: bool) {
+        self.hud.lock().enabled = enabled;
+    }
+
+    /// Returns whether the in-window performance HUD overlay is currently visible.
+    #[must_use]
+    pub fn hud_enabled(&self) -> bool {
+        self.hud.lock().enabled
+    }
+
+    /// Toggles the in-window performance HUD overlay (`F3`) and returns the new visibility.
+    pub fn toggle_hud(&self) -> bool {
+        let mut hud = self.hud.lock();
+        hud.enabled = !hud.enabled;
+        hud.enabled
+    }
+
+    /// Updates live runtime metadata displayed on the performance HUD overlay.
+    pub fn update_hud_metadata(&self, f: impl FnOnce(&mut HudMetadata)) {
+        f(&mut self.hud.lock().meta);
+    }
+
+    /// Returns `(compiled_pipelines, compiling_pipelines, gpl_fast_links)` from
+    /// the underlying Vulkan device (used by the in-window performance HUD).
+    #[must_use]
+    pub fn pipeline_stats(&self) -> (u64, u64, u64) {
+        self.device.pipeline_stats()
     }
 
     /// Attach a native OS window surface (from `winit` / `raw-window-handle`)
@@ -727,6 +761,22 @@ impl VulkanWindow {
             return Ok(false);
         }
 
+        // Update rolling frametime stats and optionally rasterize the HUD overlay.
+        let hud_rgba: Option<Vec<u8>> = {
+            let mut hud = self.hud.lock();
+            hud.record_frame();
+            if hud.enabled {
+                let (compiled, compiling, gpl_links) = self.device.pipeline_stats();
+                let ram_mib = ryujinx_common::system_interop::process_resident_memory_mib();
+                Some(
+                    hud.render_rgba(compiled, compiling, gpl_links, ram_mib)
+                        .to_vec(),
+                )
+            } else {
+                None
+            }
+        };
+
         let mut st = self.state.lock().expect("window state lock");
         if st.swapchain.is_none() && !self.device.headless_surface_supported() {
             // Even when the host Vulkan driver does not expose
@@ -740,8 +790,19 @@ impl VulkanWindow {
                             texture.vk_format(),
                             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
                         );
-                        let (cap_w, cap_h, cropped) =
+                        let (cap_w, cap_h, mut cropped) =
                             crop_rgba_pixels(pixels, texture.width(), texture.height(), crop);
+                        if let Some(ref hud_bytes) = hud_rgba {
+                            composite_hud_onto_frame(
+                                &mut cropped,
+                                cap_w,
+                                cap_h,
+                                is_bgra,
+                                crop.flip_x,
+                                crop.flip_y,
+                                hud_bytes,
+                            );
+                        }
                         st.last_screenshot = Some(ScreenCaptureImageInfo {
                             width: cap_w.try_into().unwrap_or(0),
                             height: cap_h.try_into().unwrap_or(0),
@@ -851,6 +912,7 @@ impl VulkanWindow {
             present_extent,
             present_crop,
             linear_filter,
+            hud_rgba.as_deref(),
             screenshot_requested,
             last_screenshot,
             target_w,
@@ -927,6 +989,82 @@ fn crop_rgba_pixels(
     (out_w, out_h, cropped)
 }
 
+/// Alpha-blends the `HUD_WIDTH x HUD_HEIGHT` RGBA8 overlay onto a headless
+/// CPU screenshot buffer so `--headless --show-hud` matches live GPU presents.
+fn composite_hud_onto_frame(
+    frame: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    is_bgra: bool,
+    flip_x: bool,
+    flip_y: bool,
+    hud_rgba: &[u8],
+) {
+    if frame_w < 32 || frame_h < 32 || hud_rgba.len() < (HUD_WIDTH * HUD_HEIGHT * 4) as usize {
+        return;
+    }
+    let margin = 12u32;
+    let draw_w = HUD_WIDTH.min(frame_w.saturating_sub(margin));
+    let draw_h = HUD_HEIGHT.min(frame_h.saturating_sub(margin));
+    for hy in 0..draw_h {
+        let dst_y = if flip_y {
+            frame_h.saturating_sub(1 + margin + hy)
+        } else {
+            margin + hy
+        };
+        for hx in 0..draw_w {
+            let dst_x = if flip_x {
+                frame_w.saturating_sub(1 + margin + hx)
+            } else {
+                margin + hx
+            };
+            let src_idx = ((hy * HUD_WIDTH + hx) * 4) as usize;
+            let dst_idx = ((dst_y * frame_w + dst_x) * 4) as usize;
+            if dst_idx + 4 > frame.len() {
+                continue;
+            }
+            let sr = u16::from(hud_rgba[src_idx]);
+            let sg = u16::from(hud_rgba[src_idx + 1]);
+            let sb = u16::from(hud_rgba[src_idx + 2]);
+            let sa = u16::from(hud_rgba[src_idx + 3]);
+            if sa == 0 {
+                continue;
+            }
+            let inv = 255 - sa;
+            let (dr, dg, db) = if is_bgra {
+                (
+                    u16::from(frame[dst_idx + 2]),
+                    u16::from(frame[dst_idx + 1]),
+                    u16::from(frame[dst_idx]),
+                )
+            } else {
+                (
+                    u16::from(frame[dst_idx]),
+                    u16::from(frame[dst_idx + 1]),
+                    u16::from(frame[dst_idx + 2]),
+                )
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let out_r = ((sr * sa + dr * inv) / 255) as u8;
+            #[allow(clippy::cast_possible_truncation)]
+            let out_g = ((sg * sa + dg * inv) / 255) as u8;
+            #[allow(clippy::cast_possible_truncation)]
+            let out_b = ((sb * sa + db * inv) / 255) as u8;
+            if is_bgra {
+                frame[dst_idx] = out_b;
+                frame[dst_idx + 1] = out_g;
+                frame[dst_idx + 2] = out_r;
+                frame[dst_idx + 3] = 255;
+            } else {
+                frame[dst_idx] = out_r;
+                frame[dst_idx + 1] = out_g;
+                frame[dst_idx + 2] = out_b;
+                frame[dst_idx + 3] = 255;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_or_recreate(
     sc: &mut VulkanSwapchain,
@@ -934,6 +1072,7 @@ fn submit_or_recreate(
     present_extent: vk::Extent2D,
     present_crop: ImageCrop,
     linear_filter: bool,
+    hud_rgba: Option<&[u8]>,
     screenshot_requested: &mut bool,
     last_screenshot: &mut Option<ScreenCaptureImageInfo>,
     target_w: u32,
@@ -948,13 +1087,14 @@ fn submit_or_recreate(
     );
     let present_view = present_tex.present_view()?;
     let present_result = if *screenshot_requested {
-        sc.present_view_cropped_and_read_back(
+        sc.present_view_cropped_and_read_back_with_hud(
             present_tex.image(),
             present_view,
             present_tex.current_layout(),
             present_extent,
             present_crop,
             linear_filter,
+            hud_rgba,
         )
         .map(|(_, pixels)| {
             *last_screenshot = Some(ScreenCaptureImageInfo {
@@ -968,13 +1108,14 @@ fn submit_or_recreate(
             *screenshot_requested = false;
         })
     } else {
-        sc.present_view_cropped(
+        sc.present_view_cropped_with_hud(
             present_tex.image(),
             present_view,
             present_tex.current_layout(),
             present_extent,
             present_crop,
             linear_filter,
+            hud_rgba,
         )
         .map(|_| ())
     };
@@ -983,13 +1124,14 @@ fn submit_or_recreate(
         present_result
     {
         sc.recreate(target_w, target_h, vsync_mode, color_space_passthrough)?;
-        sc.present_view_cropped(
+        sc.present_view_cropped_with_hud(
             present_tex.image(),
             present_view,
             present_tex.current_layout(),
             present_extent,
             present_crop,
             linear_filter,
+            hud_rgba,
         )?;
         Ok(())
     } else {

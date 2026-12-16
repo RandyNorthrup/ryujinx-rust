@@ -28,16 +28,24 @@ use iced::widget::{
     button, checkbox, column, container, image, pick_list, row, scrollable, slider, text,
     text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Theme};
 use ryujinx_common::configuration::{
     AntiAliasing, AspectRatio, GraphicsBackend, ScalingFilter, VSyncMode,
 };
 use ryujinx_input::GamepadDriver;
 use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 
-use crate::config::{EmulatorConfig, install_firmware, install_keys};
+use crate::config::{
+    EmulatorConfig, GameConfigOverride, MAX_RES_SCALE, MIN_RES_SCALE, RES_SCALE_PRESETS,
+    install_firmware, install_keys, sanitize_res_scale,
+};
 use crate::emulator::{LibraryEntry, scan_game_library};
 use crate::locale::{LocaleKey, LocaleManager, SUPPORTED_LOCALES};
+use crate::save_manager::{
+    ExternalEmulatorInstall, backup_title_save_to_zip, delete_title_save,
+    detect_external_emulators, find_external_title_save, import_keys_and_firmware,
+    import_title_save_from_external, restore_title_save_from_zip, save_backups_dir, save_dir_stats,
+};
 
 /// Active top-level navigation page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,7 +469,12 @@ enum Message {
     SelectAa(UiAa),
     SelectScaling(UiScaling),
     FsrLevelChanged(i32),
-    ResScaleChanged(i32),
+    ResScaleChanged(f32),
+    CustomVsyncHzChanged(u32),
+    ToggleAsyncShaders(bool),
+    ToggleShowHud(bool),
+    ToggleDiscordRpc(bool),
+    TurboMultiplierChanged(f32),
     ToggleShaderCache(bool),
     ToggleMacroHle(bool),
     TogglePtc(bool),
@@ -474,6 +487,9 @@ enum Message {
     LdnPassphraseChanged(String),
     SelectLogLevel(&'static str),
     ProfileNameChanged(String),
+    PickAmiiboFile,
+    SelectAmiiboPreset(usize),
+    ClearSelectedAmiibo,
     InstallFirmwareDir,
     InstallFirmwareZip,
     InstallKeysFile,
@@ -484,8 +500,23 @@ enum Message {
     SelectPlayerSlot(usize),
     RefreshGamepads,
     ToggleKeyboardP1(bool),
+    DeadzoneChanged(f32),
+    GyroSensitivityChanged(f32),
+    ToggleDsu(bool),
+    DsuHostChanged(String),
+    DsuPortChanged(String),
+    DsuSlotChanged(u8),
+    StartCaptureBinding(String),
+    KeyboardCaptured(iced::keyboard::Event),
     BindingChanged(String, String),
     ResetKeybindings,
+    // Save manager & cross-emulator sync
+    BackupTitleSave(u64),
+    RestoreTitleSave(u64),
+    DeleteTitleSave(u64),
+    ImportExternalSave(usize, u64),
+    ImportExternalKeysFw(usize),
+    RescanExternalEmulators,
     // Content manager
     PickUpdateNsp(String),
     ClearUpdateNsp(String),
@@ -493,8 +524,24 @@ enum Message {
     RemoveDlcNsp(String, usize),
     ToggleMod(String, String, bool),
     CreateModsFolder(u64),
+    ToggleCheat(String, String, bool),
+    CreateCheatsFolder(u64),
     PurgeTitlePptc(u64),
     PurgeTitleShaders(u64),
+    // Per-game custom config overrides
+    GameOvDocked(Option<bool>),
+    GameOvBackend(Option<UiBackend>),
+    GameOvVsync(Option<UiVsync>),
+    GameOvResScale(Option<f32>),
+    GameOvScaling(Option<UiScaling>),
+    GameOvAa(Option<UiAa>),
+    GameOvAsyncShaders(Option<bool>),
+    GameOvShaderCache(Option<bool>),
+    GameOvMacroHle(Option<bool>),
+    GameOvPtc(Option<bool>),
+    GameOvShowHud(Option<bool>),
+    SaveGameOverride(u64),
+    ResetGameOverride(u64),
 }
 
 struct RyujinxGui {
@@ -511,8 +558,11 @@ struct RyujinxGui {
     games: Vec<LibraryEntry>,
     icons: Vec<Option<image::Handle>>,
     selected_game: Option<usize>,
+    selected_game_override: GameConfigOverride,
     selected_player: usize,
+    capturing_binding: Option<String>,
     connected_gamepads: Vec<String>,
+    external_emulators: Vec<ExternalEmulatorInstall>,
     status: String,
 }
 
@@ -544,13 +594,25 @@ impl RyujinxGui {
             games: Vec::new(),
             icons: Vec::new(),
             selected_game: None,
+            selected_game_override: GameConfigOverride::default(),
             selected_player: 0,
+            capturing_binding: None,
             connected_gamepads: Vec::new(),
+            external_emulators: Vec::new(),
             status: "Ready".to_owned(),
         };
         gui.refresh_library();
         gui.refresh_gamepads();
+        gui.external_emulators = detect_external_emulators(&gui.data_dir);
         gui
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        if self.capturing_binding.is_some() {
+            iced::keyboard::listen().map(Message::KeyboardCaptured)
+        } else {
+            Subscription::none()
+        }
     }
 
     const fn theme(&self) -> Theme {
@@ -688,21 +750,7 @@ impl RyujinxGui {
             }
         };
         let mut cmd = Command::new(exe);
-        cmd.arg(rom_path)
-            .arg("--root-data-dir")
-            .arg(&self.data_dir)
-            .arg("--backend")
-            .arg(match self.config.graphics_backend {
-                GraphicsBackend::Vulkan => "vulkan",
-                GraphicsBackend::OpenGl => "opengl",
-            })
-            .arg("--audio-backend")
-            .arg(&self.config.audio_backend);
-        if self.config.docked_mode {
-            cmd.arg("--docked");
-        } else {
-            cmd.arg("--handheld");
-        }
+        cmd.arg(rom_path).arg("--root-data-dir").arg(&self.data_dir);
         if let Some(ref k) = self.cli_keys {
             cmd.arg("--keys").arg(k);
         }
@@ -792,7 +840,10 @@ impl RyujinxGui {
             }
             Message::ManageTitle(idx) => {
                 if idx < self.games.len() {
+                    let tid = self.games[idx].meta.title_id;
                     self.selected_game = Some(idx);
+                    self.selected_game_override =
+                        GameConfigOverride::load(&self.data_dir, tid).unwrap_or_default();
                     self.tab = Tab::Content;
                 }
             }
@@ -808,7 +859,21 @@ impl RyujinxGui {
             Message::SelectAa(aa) => self.config.anti_aliasing = aa.to_cfg(),
             Message::SelectScaling(s) => self.config.scaling_filter = s.to_cfg(),
             Message::FsrLevelChanged(v) => self.config.scaling_filter_level = v,
-            Message::ResScaleChanged(v) => self.config.res_scale = v,
+            Message::ResScaleChanged(v) => {
+                self.config.res_scale = sanitize_res_scale((v * 4.0).round() / 4.0);
+            }
+            Message::CustomVsyncHzChanged(hz) => {
+                self.config.custom_vsync_interval = hz.clamp(15, 360);
+            }
+            Message::ToggleAsyncShaders(v) => self.config.enable_async_shader_compile = v,
+            Message::ToggleShowHud(v) => self.config.show_hud = v,
+            Message::ToggleDiscordRpc(v) => {
+                self.config.enable_discord_rpc = v;
+                let _ = self.config.save(&self.data_dir);
+            }
+            Message::TurboMultiplierChanged(v) => {
+                self.config.turbo_speed_multiplier = ((v * 4.0).round() / 4.0).clamp(1.25, 4.0);
+            }
             Message::ToggleShaderCache(v) => self.config.enable_shader_cache = v,
             Message::ToggleMacroHle(v) => self.config.enable_macro_hle = v,
             Message::TogglePtc(v) => self.config.enable_ptc = v,
@@ -825,6 +890,55 @@ impl RyujinxGui {
             Message::LdnPassphraseChanged(p) => self.config.ldn_passphrase = p,
             Message::SelectLogLevel(lvl) => lvl.clone_into(&mut self.config.log_level),
             Message::ProfileNameChanged(name) => self.config.active_profile = name,
+            Message::PickAmiiboFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Select Amiibo (.bin dump or virtual .json)")
+                    .add_filter("Amiibo Files", &["bin", "json"])
+                    .pick_file()
+                {
+                    match ryujinx_horizon::services::amiibo::AmiiboTag::load_from_file(&path) {
+                        Ok(tag) => {
+                            self.status = format!(
+                                "Selected Amiibo: {} ({}) -- press F6 in-game to scan",
+                                tag.nickname,
+                                tag.amiibo_id_hex()
+                            );
+                            self.config.selected_amiibo = Some(path);
+                            let _ = self.config.save(&self.data_dir);
+                        }
+                        Err(err) => {
+                            self.status = format!("Invalid Amiibo file: {err}");
+                        }
+                    }
+                }
+            }
+            Message::SelectAmiiboPreset(idx) => {
+                if let Some(preset) =
+                    ryujinx_horizon::services::amiibo::BUILTIN_AMIIBO_PRESETS.get(idx)
+                {
+                    let tag = ryujinx_horizon::services::amiibo::AmiiboTag::from_preset(preset);
+                    let amiibo_dir = EmulatorConfig::amiibo_dir(&self.data_dir);
+                    match tag.save_persisted_state(&amiibo_dir) {
+                        Ok(()) => {
+                            let path = amiibo_dir.join(format!("{}.json", tag.amiibo_id_hex()));
+                            self.config.selected_amiibo = Some(path);
+                            let _ = self.config.save(&self.data_dir);
+                            self.status = format!(
+                                "Selected Virtual Amiibo: {} (press F6 in-game to scan)",
+                                preset.name
+                            );
+                        }
+                        Err(err) => {
+                            self.status = format!("Failed to save virtual Amiibo: {err}");
+                        }
+                    }
+                }
+            }
+            Message::ClearSelectedAmiibo => {
+                self.config.selected_amiibo = None;
+                let _ = self.config.save(&self.data_dir);
+                "Cleared selected Amiibo (F6 defaults to Link - TotK)".clone_into(&mut self.status);
+            }
             Message::InstallFirmwareDir => {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_title("Select Unpacked Firmware Directory")
@@ -906,13 +1020,125 @@ impl RyujinxGui {
                 self.status = format!("Detected {} controller(s)", self.connected_gamepads.len());
             }
             Message::ToggleKeyboardP1(v) => self.config.keyboard_as_player1 = v,
+            Message::DeadzoneChanged(v) => {
+                self.config.stick_deadzone = ((v * 100.0).round() / 100.0).clamp(0.0, 0.5);
+            }
+            Message::GyroSensitivityChanged(v) => {
+                self.config.gyro_sensitivity = ((v * 20.0).round() / 20.0).clamp(0.1, 4.0);
+            }
+            Message::ToggleDsu(v) => self.config.dsu_enabled = v,
+            Message::DsuHostChanged(h) => self.config.dsu_host = h,
+            Message::DsuPortChanged(p) => {
+                if let Ok(port) = p.trim().parse::<u16>() {
+                    self.config.dsu_port = port;
+                }
+            }
+            Message::DsuSlotChanged(slot) => self.config.dsu_slot = slot & 0x3,
+            Message::StartCaptureBinding(btn) => {
+                self.status = format!("Press any key to bind '{btn}' (Esc to cancel)...");
+                self.capturing_binding = Some(btn);
+            }
+            Message::KeyboardCaptured(ev) => {
+                if let iced::keyboard::Event::KeyPressed { key, .. } = ev {
+                    if let Some(btn) = self.capturing_binding.take() {
+                        if let Some(key_name) = iced_key_to_binding_name(&key) {
+                            if key_name == "Escape" {
+                                self.status = format!("Cancelled binding for '{btn}'");
+                            } else {
+                                self.config
+                                    .keyboard_bindings
+                                    .insert(btn.clone(), key_name.clone());
+                                let _ = self.config.save(&self.data_dir);
+                                self.status = format!("Bound '{btn}' -> '{key_name}'");
+                            }
+                        } else {
+                            self.status = format!("Unsupported key for '{btn}'; try another key");
+                        }
+                    }
+                }
+            }
             Message::BindingChanged(btn, key) => {
                 self.config.keyboard_bindings.insert(btn, key);
             }
             Message::ResetKeybindings => {
+                self.capturing_binding = None;
                 self.config.keyboard_bindings = EmulatorConfig::default().keyboard_bindings;
                 let _ = self.config.save(&self.data_dir);
                 "Reset keyboard bindings to defaults".clone_into(&mut self.status);
+            }
+            Message::BackupTitleSave(tid) => {
+                match backup_title_save_to_zip(&self.data_dir, tid, None) {
+                    Ok((path, count)) => {
+                        self.status =
+                            format!("Backed up {count} save file(s) to {}", path.display());
+                    }
+                    Err(err) => self.status = format!("Save backup failed: {err}"),
+                }
+            }
+            Message::RestoreTitleSave(tid) => {
+                if let Some(zip_path) = rfd::FileDialog::new()
+                    .set_title("Select Save Backup ZIP Archive")
+                    .add_filter("ZIP Save Backup", &["zip"])
+                    .pick_file()
+                {
+                    match restore_title_save_from_zip(&self.data_dir, tid, &zip_path) {
+                        Ok(count) => {
+                            self.status = format!(
+                                "Restored {count} save file(s) for {tid:016x} (previous save backed up)"
+                            );
+                        }
+                        Err(err) => self.status = format!("Save restore failed: {err}"),
+                    }
+                }
+            }
+            Message::DeleteTitleSave(tid) => match delete_title_save(&self.data_dir, tid) {
+                Ok(true) => self.status = format!("Deleted save data for {tid:016x}"),
+                Ok(false) => self.status = format!("No save data exists for {tid:016x}"),
+                Err(err) => self.status = format!("Delete save failed: {err}"),
+            },
+            Message::ImportExternalSave(ext_idx, tid) => {
+                if let Some(ext) = self.external_emulators.get(ext_idx) {
+                    match import_title_save_from_external(ext, &self.data_dir, tid) {
+                        Ok(count) => {
+                            self.status = format!(
+                                "Imported {count} save file(s) from {} for {tid:016x}",
+                                ext.kind.label()
+                            );
+                        }
+                        Err(err) => self.status = format!("External save import failed: {err}"),
+                    }
+                }
+            }
+            Message::ImportExternalKeysFw(ext_idx) => {
+                if let Some(ext) = self.external_emulators.get(ext_idx).cloned() {
+                    match import_keys_and_firmware(&ext, &self.data_dir) {
+                        Ok((keys_ok, fw_n)) => {
+                            if keys_ok {
+                                self.config.keys_dir = Some(self.data_dir.join("system"));
+                            }
+                            if fw_n > 0 {
+                                self.config.firmware_dir =
+                                    Some(self.data_dir.join("bis/system/Contents/registered"));
+                            }
+                            let _ = self.config.save(&self.data_dir);
+                            self.refresh_library();
+                            self.status = format!(
+                                "Imported from {}: keys={}, firmware={} NCAs",
+                                ext.kind.label(),
+                                if keys_ok { "OK" } else { "none" },
+                                fw_n
+                            );
+                        }
+                        Err(err) => self.status = format!("Migration failed: {err}"),
+                    }
+                }
+            }
+            Message::RescanExternalEmulators => {
+                self.external_emulators = detect_external_emulators(&self.data_dir);
+                self.status = format!(
+                    "Detected {} sibling Switch emulator installation(s)",
+                    self.external_emulators.len()
+                );
             }
             Message::PickUpdateNsp(tid) => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -971,6 +1197,24 @@ impl RyujinxGui {
                     Err(err) => self.status = format!("Failed to create mods dir: {err}"),
                 }
             }
+            Message::ToggleCheat(tid, cheat_name, enabled) => {
+                let list = self.config.enabled_cheats.entry(tid).or_default();
+                if enabled {
+                    if !list.contains(&cheat_name) {
+                        list.push(cheat_name);
+                    }
+                } else {
+                    list.retain(|c| c != &cheat_name);
+                }
+                let _ = self.config.save(&self.data_dir);
+            }
+            Message::CreateCheatsFolder(tid) => {
+                let dir = EmulatorConfig::title_cheats_dir(&self.data_dir, tid);
+                match std::fs::create_dir_all(&dir) {
+                    Ok(()) => self.status = format!("Cheats directory ready: {}", dir.display()),
+                    Err(err) => self.status = format!("Failed to create cheats dir: {err}"),
+                }
+            }
             Message::PurgeTitlePptc(tid) => {
                 let dir = self.data_dir.join(format!("games/{tid:016x}/cache/cpu"));
                 match std::fs::remove_dir_all(&dir) {
@@ -984,6 +1228,46 @@ impl RyujinxGui {
                     Ok(()) => self.status = format!("Purged shader cache for {tid:016x}"),
                     Err(_) => self.status = format!("No shader cache present for {tid:016x}"),
                 }
+            }
+            Message::GameOvDocked(v) => self.selected_game_override.docked_mode = v,
+            Message::GameOvBackend(b) => {
+                self.selected_game_override.graphics_backend = b.map(UiBackend::to_cfg);
+            }
+            Message::GameOvVsync(v) => {
+                self.selected_game_override.vsync_mode = v.map(UiVsync::to_cfg);
+            }
+            Message::GameOvResScale(s) => {
+                self.selected_game_override.res_scale = s.map(sanitize_res_scale);
+            }
+            Message::GameOvScaling(s) => {
+                self.selected_game_override.scaling_filter = s.map(UiScaling::to_cfg);
+            }
+            Message::GameOvAa(aa) => {
+                self.selected_game_override.anti_aliasing = aa.map(UiAa::to_cfg);
+            }
+            Message::GameOvAsyncShaders(v) => {
+                self.selected_game_override.enable_async_shader_compile = v;
+            }
+            Message::GameOvShaderCache(v) => self.selected_game_override.enable_shader_cache = v,
+            Message::GameOvMacroHle(v) => self.selected_game_override.enable_macro_hle = v,
+            Message::GameOvPtc(v) => self.selected_game_override.enable_ptc = v,
+            Message::GameOvShowHud(v) => self.selected_game_override.show_hud = v,
+            Message::SaveGameOverride(tid) => {
+                match self.selected_game_override.save(&self.data_dir, tid) {
+                    Ok(()) => {
+                        self.status = if self.selected_game_override.is_empty() {
+                            format!("Cleared custom profile for {tid:016x} (using global settings)")
+                        } else {
+                            format!("Saved custom profile for {tid:016x}")
+                        };
+                    }
+                    Err(err) => self.status = format!("Save per-game profile failed: {err}"),
+                }
+            }
+            Message::ResetGameOverride(tid) => {
+                self.selected_game_override = GameConfigOverride::default();
+                let _ = GameConfigOverride::delete(&self.data_dir, tid);
+                self.status = format!("Reset {tid:016x} to global settings");
             }
         }
     }
@@ -1077,9 +1361,9 @@ impl RyujinxGui {
             });
         let gfx_pill = container(
             text(format!(
-                "{} {}x | {}",
+                "{} {} | {}",
                 UiBackend::from_cfg(self.config.graphics_backend),
-                self.config.res_scale,
+                format_scale(self.config.res_scale),
                 if self.config.docked_mode {
                     "1080p Docked"
                 } else {
@@ -1308,6 +1592,21 @@ impl RyujinxGui {
                     .style(Self::badge_style),
             );
         }
+        let cheat_count = self.config.enabled_cheats.get(&tid_hex).map_or(0, Vec::len);
+        if cheat_count > 0 {
+            badges = badges.push(
+                container(text(format!("CHEAT x{cheat_count}")).size(11))
+                    .padding([2, 6])
+                    .style(Self::badge_style),
+            );
+        }
+        if EmulatorConfig::has_game_override(&self.data_dir, entry.meta.title_id) {
+            badges = badges.push(
+                container(text("CUSTOM").size(11))
+                    .padding([2, 6])
+                    .style(Self::ok_badge_style),
+            );
+        }
 
         let publisher = if entry.meta.publisher.is_empty() {
             "Unknown Publisher"
@@ -1481,6 +1780,9 @@ impl RyujinxGui {
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
+                    checkbox(self.config.enable_discord_rpc)
+                        .label("Enable Discord Rich Presence while playing Switch titles")
+                        .on_toggle(Message::ToggleDiscordRpc),
                     dirs_col,
                     row![
                         button(text("Open Data Directory").size(13))
@@ -1566,95 +1868,161 @@ impl RyujinxGui {
             ]
             .spacing(12)
             .into(),
-            SettingsTab::Graphics => column![
-                text("GPU Renderer & Presentation").size(18),
-                row![
-                    text("Graphics Backend:").width(180),
-                    pick_list(
-                        UiBackend::ALL,
-                        Some(UiBackend::from_cfg(self.config.graphics_backend)),
-                        Message::SelectBackend,
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text("VSync Mode:").width(180),
-                    pick_list(
-                        UiVsync::ALL,
-                        Some(UiVsync::from_cfg(self.config.vsync_mode)),
-                        Message::SelectVsync,
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(format!("Resolution Scale ({}x):", self.config.res_scale)).width(180),
-                    slider(1..=4, self.config.res_scale, Message::ResScaleChanged).width(240),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text("Anisotropic Filtering:").width(180),
-                    pick_list(
-                        UiAnisotropy::ALL,
-                        Some(UiAnisotropy::from_cfg(self.config.max_anisotropy)),
-                        Message::SelectAnisotropy,
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text("Aspect Ratio:").width(180),
-                    pick_list(
-                        UiAspect::ALL,
-                        Some(UiAspect::from_cfg(self.config.aspect_ratio)),
-                        Message::SelectAspect,
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text("Anti-Aliasing:").width(180),
-                    pick_list(
-                        UiAa::ALL,
-                        Some(UiAa::from_cfg(self.config.anti_aliasing)),
-                        Message::SelectAa,
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text("Scaling Filter:").width(180),
-                    pick_list(
-                        UiScaling::ALL,
-                        Some(UiScaling::from_cfg(self.config.scaling_filter)),
-                        Message::SelectScaling,
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(format!("FSR Sharpness ({}%):", self.config.scaling_filter_level))
+            SettingsTab::Graphics => {
+                let mut preset_row = row![].spacing(4);
+                for &preset in RES_SCALE_PRESETS {
+                    let active = (self.config.res_scale - preset).abs() < 0.01;
+                    preset_row = preset_row.push(
+                        button(text(format_scale(preset)).size(12))
+                            .style(if active {
+                                button::primary
+                            } else {
+                                button::secondary
+                            })
+                            .on_press(Message::ResScaleChanged(preset)),
+                    );
+                }
+
+                column![
+                    text("GPU Renderer & Presentation").size(18),
+                    row![
+                        text("Graphics Backend:").width(180),
+                        pick_list(
+                            UiBackend::ALL,
+                            Some(UiBackend::from_cfg(self.config.graphics_backend)),
+                            Message::SelectBackend,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text("VSync Mode:").width(180),
+                        pick_list(
+                            UiVsync::ALL,
+                            Some(UiVsync::from_cfg(self.config.vsync_mode)),
+                            Message::SelectVsync,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!(
+                            "Custom Refresh ({} Hz):",
+                            self.config.custom_vsync_interval
+                        ))
                         .width(180),
-                    slider(
-                        0..=100,
-                        self.config.scaling_filter_level,
-                        Message::FsrLevelChanged
-                    )
-                    .width(240),
+                        slider(
+                            15..=360,
+                            self.config.custom_vsync_interval.clamp(15, 360),
+                            Message::CustomVsyncHzChanged
+                        )
+                        .width(240),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!(
+                            "Resolution Scale ({}):",
+                            format_scale(self.config.res_scale)
+                        ))
+                        .width(180),
+                        slider(
+                            MIN_RES_SCALE..=MAX_RES_SCALE,
+                            self.config.res_scale,
+                            Message::ResScaleChanged
+                        )
+                        .step(0.25_f32)
+                        .width(240),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![text("Scale Presets:").width(180), preset_row]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    row![
+                        text("Anisotropic Filtering:").width(180),
+                        pick_list(
+                            UiAnisotropy::ALL,
+                            Some(UiAnisotropy::from_cfg(self.config.max_anisotropy)),
+                            Message::SelectAnisotropy,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text("Aspect Ratio:").width(180),
+                        pick_list(
+                            UiAspect::ALL,
+                            Some(UiAspect::from_cfg(self.config.aspect_ratio)),
+                            Message::SelectAspect,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text("Anti-Aliasing:").width(180),
+                        pick_list(
+                            UiAa::ALL,
+                            Some(UiAa::from_cfg(self.config.anti_aliasing)),
+                            Message::SelectAa,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text("Scaling Filter:").width(180),
+                        pick_list(
+                            UiScaling::ALL,
+                            Some(UiScaling::from_cfg(self.config.scaling_filter)),
+                            Message::SelectScaling,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!("FSR Sharpness ({}%):", self.config.scaling_filter_level))
+                            .width(180),
+                        slider(
+                            0..=100,
+                            self.config.scaling_filter_level,
+                            Message::FsrLevelChanged
+                        )
+                        .width(240),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!(
+                            "Turbo Speed ({:.2}x):",
+                            self.config.turbo_speed_multiplier
+                        ))
+                        .width(180),
+                        slider(
+                            1.25_f32..=4.0_f32,
+                            self.config.turbo_speed_multiplier,
+                            Message::TurboMultiplierChanged
+                        )
+                        .step(0.25_f32)
+                        .width(240),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    checkbox(self.config.enable_shader_cache)
+                        .label("Enable Persistent Disk Shader Cache")
+                        .on_toggle(Message::ToggleShaderCache),
+                    checkbox(self.config.enable_async_shader_compile)
+                        .label("Enable Async / Background Shader & GPL Pipeline Compilation")
+                        .on_toggle(Message::ToggleAsyncShaders),
+                    checkbox(self.config.enable_macro_hle)
+                        .label("Enable NVN GPU Macro High-Level Emulation (MacroHLE)")
+                        .on_toggle(Message::ToggleMacroHle),
+                    checkbox(self.config.show_hud)
+                        .label("Show In-Window Performance HUD Overlay on Launch (F3 toggles)")
+                        .on_toggle(Message::ToggleShowHud),
                 ]
                 .spacing(10)
-                .align_y(Alignment::Center),
-                checkbox(self.config.enable_shader_cache)
-                    .label("Enable Persistent Disk Shader Cache")
-                    .on_toggle(Message::ToggleShaderCache),
-                checkbox(self.config.enable_macro_hle)
-                    .label("Enable NVN GPU Macro High-Level Emulation (MacroHLE)")
-                    .on_toggle(Message::ToggleMacroHle),
-            ]
-            .spacing(10)
-            .into(),
+                .into()
+            }
             SettingsTab::Audio => column![
                 text("Audio Output").size(18),
                 row![
@@ -1808,17 +2176,186 @@ impl RyujinxGui {
             bindings_grid = bindings_grid.push(r);
         }
 
+        let mut dsu_slot_row = row![text("DSU Slot:").width(160)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        for slot in 0u8..4 {
+            dsu_slot_row = dsu_slot_row.push(
+                button(text(format!("Slot {slot}")).size(12))
+                    .style(if self.config.dsu_slot == slot {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::DsuSlotChanged(slot)),
+            );
+        }
+
+        let motion_card = container(
+            column![
+                text("Analog Stick & 6-Axis Motion / Gyro (SDL3 + Cemuhook DSU)").size(17),
+                row![
+                    text(format!(
+                        "Stick Deadzone ({:.0}%):",
+                        self.config.stick_deadzone * 100.0
+                    ))
+                    .width(180),
+                    slider(
+                        0.0_f32..=0.45_f32,
+                        self.config.stick_deadzone,
+                        Message::DeadzoneChanged
+                    )
+                    .step(0.01_f32)
+                    .width(240),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "Gyro Sensitivity ({:.2}x):",
+                        self.config.gyro_sensitivity
+                    ))
+                    .width(180),
+                    slider(
+                        0.25_f32..=3.0_f32,
+                        self.config.gyro_sensitivity,
+                        Message::GyroSensitivityChanged
+                    )
+                    .step(0.05_f32)
+                    .width(240),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                checkbox(self.config.dsu_enabled)
+                    .label("Enable Cemuhook / DSU UDP Motion Server (DS4Windows, BetterJoy, SteamDeckGyroDSU, Phone)")
+                    .on_toggle(Message::ToggleDsu),
+                row![
+                    text("DSU Host:").width(160),
+                    text_input("127.0.0.1", &self.config.dsu_host)
+                        .on_input(Message::DsuHostChanged)
+                        .width(180),
+                    text("Port:").width(45),
+                    text_input("26760", &self.config.dsu_port.to_string())
+                        .on_input(Message::DsuPortChanged)
+                        .width(90),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                dsu_slot_row,
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(Self::card_style);
+
+        let bind_pill = |btn: &'static str, label: &'static str| -> Element<'_, Message> {
+            let is_capturing = self.capturing_binding.as_deref() == Some(btn);
+            let cur = self
+                .config
+                .keyboard_bindings
+                .get(btn)
+                .map_or("Unbound", String::as_str);
+            let caption = if is_capturing {
+                format!("{label}: [Press Key...]")
+            } else {
+                format!("{label}: {cur}")
+            };
+            button(text(caption).size(12))
+                .style(if is_capturing {
+                    button::danger
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::StartCaptureBinding(btn.to_owned()))
+                .into()
+        };
+
+        let visual_pad = container(
+            column![
+                row![
+                    text(format!(
+                        "Interactive Pro Controller Mapper ({})",
+                        PLAYER_SLOTS
+                            .get(self.selected_player)
+                            .copied()
+                            .unwrap_or("Player 1")
+                    ))
+                    .size(17),
+                    text("Click any button below, then press a key (Esc cancels)")
+                        .size(12)
+                        .color(self.muted_text_color()),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("Left Side").size(13).color(self.muted_text_color()),
+                        row![bind_pill("ZL", "ZL"), bind_pill("L", "L")].spacing(6),
+                        row![bind_pill("DpadUp", "D-Up")].spacing(6),
+                        row![
+                            bind_pill("DpadLeft", "D-Left"),
+                            bind_pill("DpadRight", "D-Right")
+                        ]
+                        .spacing(6),
+                        row![bind_pill("DpadDown", "D-Down")].spacing(6),
+                        text("Left Stick").size(12).color(self.muted_text_color()),
+                        row![bind_pill("LeftStickUp", "LS Up"), bind_pill("L3", "L3")].spacing(6),
+                        row![
+                            bind_pill("LeftStickLeft", "LS Left"),
+                            bind_pill("LeftStickRight", "LS Right")
+                        ]
+                        .spacing(6),
+                        row![bind_pill("LeftStickDown", "LS Down")].spacing(6),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                    column![
+                        text("System").size(13).color(self.muted_text_color()),
+                        bind_pill("Minus", "Minus (-)"),
+                        bind_pill("Plus", "Plus (+)"),
+                    ]
+                    .spacing(8)
+                    .align_x(Alignment::Center),
+                    column![
+                        text("Right Side").size(13).color(self.muted_text_color()),
+                        row![bind_pill("R", "R"), bind_pill("ZR", "ZR")].spacing(6),
+                        row![bind_pill("X", "X")].spacing(6),
+                        row![bind_pill("Y", "Y"), bind_pill("A", "A")].spacing(6),
+                        row![bind_pill("B", "B")].spacing(6),
+                        text("Right Stick").size(12).color(self.muted_text_color()),
+                        row![bind_pill("RightStickUp", "RS Up"), bind_pill("R3", "R3")].spacing(6),
+                        row![
+                            bind_pill("RightStickLeft", "RS Left"),
+                            bind_pill("RightStickRight", "RS Right")
+                        ]
+                        .spacing(6),
+                        row![bind_pill("RightStickDown", "RS Down")].spacing(6),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                ]
+                .spacing(16),
+            ]
+            .spacing(10),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(Self::card_style);
+
         let content = column![
             slot_bar,
             container(pads_col)
                 .padding(14)
                 .width(Length::Fill)
                 .style(Self::card_style),
+            motion_card,
             container(
                 column![
                     checkbox(self.config.keyboard_as_player1)
                         .label("Use Host Keyboard as Player 1 Pro Controller")
                         .on_toggle(Message::ToggleKeyboardP1),
+                    visual_pad,
                     bindings_grid,
                 ]
                 .spacing(12)
@@ -1978,7 +2515,7 @@ impl RyujinxGui {
         let mods_dir = EmulatorConfig::title_mods_dir(&self.data_dir, tid);
         let enabled_mods = self.config.enabled_mods.get(&tid_hex);
         let mut mods_col = column![
-            text("Mods (ExeFS IPS / IPS32)").size(16),
+            text("Mods (ExeFS IPS / IPS32 / IPSwitch .pchtxt)").size(16),
             text(mods_dir.display().to_string())
                 .size(12)
                 .color(self.muted_text_color()),
@@ -2023,16 +2560,33 @@ impl RyujinxGui {
             .style(Self::card_style);
 
         let saves_dir = EmulatorConfig::title_saves_dir(&self.data_dir, tid);
+        let backups_dir = save_backups_dir(&self.data_dir);
+        let (save_files, save_bytes) = save_dir_stats(&self.data_dir, tid);
         let pptc_file = self
             .data_dir
             .join(format!("games/{tid:016x}/cache/cpu/pptc.bin"));
         let pptc_size = std::fs::metadata(&pptc_file).map_or(0, |m| m.len());
+        let mut ext_import_row = row![].spacing(8);
+        for (ext_idx, ext) in self.external_emulators.iter().enumerate() {
+            if find_external_title_save(ext, tid).is_some() {
+                ext_import_row = ext_import_row.push(
+                    button(text(format!("Import Save from {}", ext.kind.label())).size(12))
+                        .style(button::primary)
+                        .on_press(Message::ImportExternalSave(ext_idx, tid)),
+                );
+            }
+        }
         let cache_card = container(
             column![
-                text("Saves & Per-Title Caches").size(16),
-                text(format!("Save Data: {}", saves_dir.display()))
-                    .size(12)
-                    .color(self.muted_text_color()),
+                text("Save Manager (.zip Backup/Restore) & Per-Title Caches").size(16),
+                text(format!(
+                    "Save Data: {} ({} file(s), {})",
+                    saves_dir.display(),
+                    save_files,
+                    format_bytes(save_bytes)
+                ))
+                .size(12)
+                .color(self.muted_text_color()),
                 text(format!(
                     "PPTC Cache: {}",
                     if pptc_size > 0 {
@@ -2044,9 +2598,25 @@ impl RyujinxGui {
                 .size(12)
                 .color(self.muted_text_color()),
                 row![
+                    button(text("Backup Save (.zip)").size(13))
+                        .style(button::primary)
+                        .on_press(Message::BackupTitleSave(tid)),
+                    button(text("Restore Save (.zip)...").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::RestoreTitleSave(tid)),
                     button(text("Open Save Folder").size(13))
                         .style(button::secondary)
                         .on_press(Message::OpenFolder(saves_dir)),
+                    button(text("Open Backups").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenFolder(backups_dir)),
+                    button(text("Delete Save").size(13))
+                        .style(button::danger)
+                        .on_press(Message::DeleteTitleSave(tid)),
+                ]
+                .spacing(8),
+                ext_import_row,
+                row![
                     button(text("Purge PPTC Cache").size(13))
                         .style(button::danger)
                         .on_press(Message::PurgeTitlePptc(tid)),
@@ -2062,9 +2632,316 @@ impl RyujinxGui {
         .width(Length::Fill)
         .style(Self::card_style);
 
-        let content =
-            column![header_card, update_card, dlc_card, mods_card, cache_card].spacing(12);
+        let cheats_dir = EmulatorConfig::title_cheats_dir(&self.data_dir, tid);
+        let discovered_cheats =
+            ryujinx_hle::cheats::discover_title_cheats(&self.data_dir, tid, None);
+        let enabled_cheats = self.config.enabled_cheats.get(&tid_hex);
+        let mut cheats_col = column![
+            text("Cheats (Atmosphère cheats/<build_id>.txt)").size(16),
+            text(cheats_dir.display().to_string())
+                .size(12)
+                .color(self.muted_text_color()),
+            row![
+                button(text("Ensure Cheats Folder").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::CreateCheatsFolder(tid)),
+                button(text("Open Cheats Folder").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::OpenFolder(cheats_dir)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(6);
+
+        let regular_cheats: Vec<_> = discovered_cheats.iter().filter(|c| !c.master).collect();
+        if regular_cheats.is_empty() {
+            cheats_col = cheats_col.push(
+                text("No Atmosphère cheat .txt files found for this title.")
+                    .size(12)
+                    .color(self.muted_text_color()),
+            );
+        } else {
+            for def in regular_cheats {
+                let is_on = enabled_cheats.is_some_and(|v| v.contains(&def.name));
+                let tid_c = tid_hex.clone();
+                let cheat_c = def.name.clone();
+                cheats_col =
+                    cheats_col.push(checkbox(is_on).label(def.name.clone()).on_toggle(move |v| {
+                        Message::ToggleCheat(tid_c.clone(), cheat_c.clone(), v)
+                    }));
+            }
+        }
+        let cheats_card = container(cheats_col)
+            .padding(14)
+            .width(Length::Fill)
+            .style(Self::card_style);
+
+        let profile_override_card = self.view_game_override_card(tid);
+
+        let content = column![
+            header_card,
+            profile_override_card,
+            update_card,
+            dlc_card,
+            mods_card,
+            cheats_card,
+            cache_card
+        ]
+        .spacing(12);
         scrollable(content).height(Length::Fill).into()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn view_game_override_card(&self, tid: u64) -> Element<'_, Message> {
+        let ov = &self.selected_game_override;
+        let has_saved = EmulatorConfig::has_game_override(&self.data_dir, tid);
+        let ov_path = GameConfigOverride::path(&self.data_dir, tid);
+
+        let tri_bool = |label: &'static str,
+                        cur: Option<bool>,
+                        on_label: &'static str,
+                        off_label: &'static str,
+                        mk: fn(Option<bool>) -> Message| {
+            row![
+                text(label).width(170),
+                button(text("Global").size(12))
+                    .style(if cur.is_none() {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(mk(None)),
+                button(text(on_label).size(12))
+                    .style(if cur == Some(true) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(mk(Some(true))),
+                button(text(off_label).size(12))
+                    .style(if cur == Some(false) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(mk(Some(false))),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+        };
+
+        let mut scale_row = row![
+            text("Resolution Scale:").width(170),
+            button(text("Global").size(12))
+                .style(if ov.res_scale.is_none() {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::GameOvResScale(None)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        for &preset in RES_SCALE_PRESETS {
+            let active = ov.res_scale.is_some_and(|s| (s - preset).abs() < 0.01);
+            scale_row = scale_row.push(
+                button(text(format_scale(preset)).size(11))
+                    .style(if active {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::GameOvResScale(Some(preset))),
+            );
+        }
+
+        let mut vsync_row = row![
+            text("VSync Mode:").width(170),
+            button(text("Global").size(12))
+                .style(if ov.vsync_mode.is_none() {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::GameOvVsync(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for &mode in UiVsync::ALL {
+            let active = ov.vsync_mode == Some(mode.to_cfg());
+            vsync_row = vsync_row.push(
+                button(text(mode.to_string()).size(12))
+                    .style(if active {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::GameOvVsync(Some(mode))),
+            );
+        }
+
+        let mut backend_row = row![
+            text("Graphics Backend:").width(170),
+            button(text("Global").size(12))
+                .style(if ov.graphics_backend.is_none() {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::GameOvBackend(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for &b in UiBackend::ALL {
+            let active = ov.graphics_backend == Some(b.to_cfg());
+            backend_row = backend_row.push(
+                button(text(b.to_string()).size(12))
+                    .style(if active {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::GameOvBackend(Some(b))),
+            );
+        }
+
+        let mut scaling_row = row![
+            text("Scaling Filter:").width(170),
+            button(text("Global").size(12))
+                .style(if ov.scaling_filter.is_none() {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::GameOvScaling(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for &s in UiScaling::ALL {
+            let active = ov.scaling_filter == Some(s.to_cfg());
+            scaling_row = scaling_row.push(
+                button(text(s.to_string()).size(12))
+                    .style(if active {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::GameOvScaling(Some(s))),
+            );
+        }
+
+        let mut aa_row = row![
+            text("Anti-Aliasing:").width(170),
+            button(text("Global").size(12))
+                .style(if ov.anti_aliasing.is_none() {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::GameOvAa(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for &aa in UiAa::ALL {
+            let active = ov.anti_aliasing == Some(aa.to_cfg());
+            aa_row = aa_row.push(
+                button(text(aa.to_string()).size(11))
+                    .style(if active {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::GameOvAa(Some(aa))),
+            );
+        }
+
+        container(
+            column![
+                row![
+                    text("Per-Game Custom Profile").size(16),
+                    container(
+                        text(if has_saved {
+                            "CUSTOM ACTIVE"
+                        } else {
+                            "INHERITING GLOBAL"
+                        })
+                        .size(11)
+                    )
+                    .padding([2, 6])
+                    .style(if has_saved {
+                        Self::ok_badge_style
+                    } else {
+                        Self::badge_style
+                    }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                text(ov_path.display().to_string())
+                    .size(12)
+                    .color(self.muted_text_color()),
+                tri_bool(
+                    "Console Mode:",
+                    ov.docked_mode,
+                    "Docked",
+                    "Handheld",
+                    Message::GameOvDocked
+                ),
+                backend_row,
+                vsync_row,
+                scale_row,
+                scaling_row,
+                aa_row,
+                tri_bool(
+                    "Async Shaders / GPL:",
+                    ov.enable_async_shader_compile,
+                    "Enabled",
+                    "Disabled",
+                    Message::GameOvAsyncShaders
+                ),
+                tri_bool(
+                    "Disk Shader Cache:",
+                    ov.enable_shader_cache,
+                    "Enabled",
+                    "Disabled",
+                    Message::GameOvShaderCache
+                ),
+                tri_bool(
+                    "MacroHLE:",
+                    ov.enable_macro_hle,
+                    "Enabled",
+                    "Disabled",
+                    Message::GameOvMacroHle
+                ),
+                tri_bool(
+                    "PPTC CPU Cache:",
+                    ov.enable_ptc,
+                    "Enabled",
+                    "Disabled",
+                    Message::GameOvPtc
+                ),
+                tri_bool(
+                    "Performance HUD:",
+                    ov.show_hud,
+                    "Show",
+                    "Hide",
+                    Message::GameOvShowHud
+                ),
+                row![
+                    button(text("Save Per-Game Profile").size(13))
+                        .style(button::primary)
+                        .on_press(Message::SaveGameOverride(tid)),
+                    button(text("Reset to Global").size(13))
+                        .style(button::danger)
+                        .on_press(Message::ResetGameOverride(tid)),
+                ]
+                .spacing(10),
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(Self::card_style)
+        .into()
     }
 
     fn view_profiles(&self) -> Element<'_, Message> {
@@ -2136,10 +3013,107 @@ impl RyujinxGui {
         .width(Length::Fill)
         .style(Self::card_style);
 
+        let amiibo_dir = EmulatorConfig::amiibo_dir(&self.data_dir);
+        let selected_amiibo_label = self.config.selected_amiibo.as_ref().map_or_else(
+            || "Default preset: Link (Tears of the Kingdom)".to_owned(),
+            |p| p.display().to_string(),
+        );
+        let mut preset_rows = column![].spacing(6);
+        for chunk in ryujinx_horizon::services::amiibo::BUILTIN_AMIIBO_PRESETS
+            .iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+            .chunks(3)
+        {
+            let mut r = row![].spacing(6);
+            for &(idx, preset) in chunk {
+                r = r.push(
+                    button(text(preset.name).size(12))
+                        .style(button::secondary)
+                        .on_press(Message::SelectAmiiboPreset(idx)),
+                );
+            }
+            preset_rows = preset_rows.push(r);
+        }
+        let amiibo_card = container(
+            column![
+                text("Virtual Amiibo & NFC Manager (nfp:user -- Press F6 In-Game)").size(18),
+                text(format!("Active Amiibo: {selected_amiibo_label}"))
+                    .size(13)
+                    .color(self.muted_text_color()),
+                row![
+                    button(text("Load Amiibo .bin / .json...").size(13))
+                        .style(button::primary)
+                        .on_press(Message::PickAmiiboFile),
+                    button(text("Open Amiibo Folder").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenFolder(amiibo_dir)),
+                    button(text("Clear Selection").size(13))
+                        .style(button::danger)
+                        .on_press(Message::ClearSelectedAmiibo),
+                ]
+                .spacing(8),
+                text("Built-In Virtual Amiibo Presets (click to equip for F6):").size(13),
+                preset_rows,
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(Self::card_style);
+
+        let mut sync_col = column![
+            row![
+                text("Cross-Emulator Sync (Ryubing / Eden / Yuzu / Citron / Sudachi)").size(18),
+                button(text("Rescan").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::RescanExternalEmulators),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+        if self.external_emulators.is_empty() {
+            sync_col = sync_col.push(
+                text("No sibling Switch emulator user folders detected automatically.")
+                    .size(13)
+                    .color(self.muted_text_color()),
+            );
+        } else {
+            for (idx, ext) in self.external_emulators.iter().enumerate() {
+                sync_col = sync_col.push(
+                    row![
+                        column![
+                            text(ext.kind.label()).size(14),
+                            text(format!(
+                                "{} | Keys: {} | FW: {} | Saves: {}",
+                                ext.root_dir.display(),
+                                if ext.has_keys { "Yes" } else { "No" },
+                                if ext.has_firmware { "Yes" } else { "No" },
+                                if ext.has_saves { "Yes" } else { "No" },
+                            ))
+                            .size(12)
+                            .color(self.muted_text_color()),
+                        ]
+                        .width(Length::Fill),
+                        button(text("Import Keys & Firmware").size(12))
+                            .style(button::primary)
+                            .on_press(Message::ImportExternalKeysFw(idx)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        let sync_card = container(sync_col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(Self::card_style);
+
         let about_card = container(
             column![
                 text("About Ryujinx (Rust Edition)").size(18),
-                text("Native Rust Nintendo Switch emulator -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell GPU + SPIR-V/GLSL shader translator, Vulkan & OpenGL GAL backends, Horizon HOS kernel/services, audio renderer (REV1-15), and native NSP/XCI/NSZ/NRO/BKTR loader.")
+                text("Native Rust Nintendo Switch emulator -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell GPU + SPIR-V/GLSL shader translator, Vulkan (GPL fast-link + async LTO) & OpenGL GAL backends, Horizon HOS kernel/services, Atmosphère cheats/PCHTXT, Virtual Amiibo, DSU/SDL3 motion, audio renderer (REV1-15), and native NSP/XCI/NSZ/NRO/BKTR loader.")
                     .size(13)
                     .color(self.muted_text_color()),
             ]
@@ -2149,9 +3123,70 @@ impl RyujinxGui {
         .width(Length::Fill)
         .style(Self::card_style);
 
-        scrollable(column![profile_card, system_card, about_card].spacing(12))
-            .height(Length::Fill)
-            .into()
+        scrollable(
+            column![
+                profile_card,
+                amiibo_card,
+                sync_card,
+                system_card,
+                about_card
+            ]
+            .spacing(12),
+        )
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+fn iced_key_to_binding_name(key: &iced::keyboard::Key) -> Option<String> {
+    use iced::keyboard::Key;
+    use iced::keyboard::key::Named;
+    match key {
+        Key::Character(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() == 1 {
+                let ch = trimmed.chars().next()?;
+                if ch.is_ascii_alphanumeric() {
+                    return Some(ch.to_ascii_uppercase().to_string());
+                }
+                return match ch {
+                    ',' => Some("Comma".to_owned()),
+                    '.' => Some("Period".to_owned()),
+                    '/' => Some("Slash".to_owned()),
+                    ';' => Some("Semicolon".to_owned()),
+                    '-' => Some("Minus".to_owned()),
+                    '=' | '+' => Some("Plus".to_owned()),
+                    _ => None,
+                };
+            }
+            None
+        }
+        Key::Named(named) => match named {
+            Named::ArrowUp => Some("Up".to_owned()),
+            Named::ArrowDown => Some("Down".to_owned()),
+            Named::ArrowLeft => Some("Left".to_owned()),
+            Named::ArrowRight => Some("Right".to_owned()),
+            Named::Enter => Some("Enter".to_owned()),
+            Named::Space => Some("Space".to_owned()),
+            Named::Tab => Some("Tab".to_owned()),
+            Named::Backspace => Some("Backspace".to_owned()),
+            Named::Escape => Some("Escape".to_owned()),
+            Named::Shift => Some("Shift".to_owned()),
+            Named::Control => Some("Ctrl".to_owned()),
+            Named::Alt => Some("Alt".to_owned()),
+            _ => None,
+        },
+        Key::Unidentified => None,
+    }
+}
+
+fn format_scale(scale: f32) -> String {
+    if (scale.fract()).abs() < 0.01 {
+        format!("{scale:.0}x")
+    } else if ((scale * 10.0).fract()).abs() < 0.01 {
+        format!("{scale:.1}x")
+    } else {
+        format!("{scale:.2}x")
     }
 }
 
@@ -2196,6 +3231,7 @@ pub fn run_gui(
         RyujinxGui::view,
     )
     .title("Ryujinx (Rust)")
+    .subscription(RyujinxGui::subscription)
     .theme(RyujinxGui::theme)
     .window_size((1280.0, 820.0))
     .run()

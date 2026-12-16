@@ -84,6 +84,86 @@ pub struct Segment {
     pub size: u64,
 }
 
+/// One laid-out NSO/NRO module recorded inside [`ProgramImage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModule {
+    /// Module name in `ExeFS` (e.g. `"rtld"`, `"main"`, `"subsdk0"`, `"sdk"`).
+    pub name: String,
+    /// 32-byte NSO/NRO GNU build ID (`module_id`).
+    pub build_id: [u8; 32],
+    /// Byte offset of this module's start inside [`ProgramImage::bytes`].
+    pub offset: usize,
+    /// Byte length of this module's laid-out slice inside [`ProgramImage::bytes`].
+    pub size: usize,
+    /// Guest virtual base address (`ProgramImage::base + offset`).
+    pub base_addr: u64,
+}
+
+impl LoadedModule {
+    /// Full 64-character uppercase hex representation of `build_id`.
+    #[must_use]
+    pub fn build_id_hex(&self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in &self.build_id {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02X}");
+        }
+        s
+    }
+
+    /// Standard 16-character uppercase Atmosphère short build ID (first 8 bytes).
+    #[must_use]
+    pub fn build_id_short_hex(&self) -> String {
+        let mut s = String::with_capacity(16);
+        for b in &self.build_id[..8] {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02X}");
+        }
+        s
+    }
+
+    /// Trimmed uppercase build ID with trailing zero bytes removed (matching
+    /// IPSwitch `@nsobid-` and `<bid>.ips` filenames).
+    #[must_use]
+    pub fn build_id_trimmed_hex(&self) -> String {
+        let end = self
+            .build_id
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |idx| idx + 1);
+        let mut s = String::with_capacity(end * 2);
+        for b in &self.build_id[..end] {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02X}");
+        }
+        s
+    }
+
+    /// Returns `true` if `hex_query` matches this module's build ID (case-insensitive,
+    /// ignoring trailing zero padding, supporting 16-char BIDs and full 64-char IDs).
+    #[must_use]
+    pub fn matches_build_id(&self, hex_query: &str) -> bool {
+        let clean: String = hex_query
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if clean.len() < 8 {
+            return false;
+        }
+        let full = self.build_id_hex();
+        let trimmed = self.build_id_trimmed_hex();
+        let query_trimmed = clean.trim_end_matches('0');
+        if full.starts_with(&clean) {
+            return true;
+        }
+        !trimmed.is_empty() && trimmed.trim_end_matches('0') == query_trimmed
+    }
+}
+
 /// A program laid out and ready to map into a guest address space.
 #[derive(Debug, Clone)]
 pub struct ProgramImage {
@@ -96,6 +176,8 @@ pub struct ProgramImage {
     pub bytes: Vec<u8>,
     /// Per-segment layout/permission metadata.
     pub segments: Vec<Segment>,
+    /// Per-NSO/NRO module metadata (name, build ID, image offset/size).
+    pub loaded_modules: Vec<LoadedModule>,
     /// Number of NSO modules laid out.
     pub modules: usize,
     /// The granted kernel-capability descriptors from the `ExeFS` `main.npdm`
@@ -143,17 +225,43 @@ impl ProgramImage {
         len.div_ceil(PAGE_SIZE) * PAGE_SIZE
     }
 
+    /// Returns the primary `"main"` NSO module (or the first loaded module if
+    /// no module is explicitly named `"main"`).
+    #[must_use]
+    pub fn main_module(&self) -> Option<&LoadedModule> {
+        self.loaded_modules
+            .iter()
+            .find(|m| m.name == "main")
+            .or_else(|| self.loaded_modules.first())
+    }
+
+    /// Finds the loaded NSO/NRO module whose build ID matches `bid_hex`.
+    #[must_use]
+    pub fn find_module_by_build_id(&self, bid_hex: &str) -> Option<&LoadedModule> {
+        self.loaded_modules
+            .iter()
+            .find(|m| m.matches_build_id(bid_hex))
+    }
+
     /// Build an image from a single already-parsed NSO at `base`.
     #[must_use]
     pub fn from_nso(nso: &Nso, base: u64) -> Self {
         let mut bytes = Vec::new();
         let mut segments = Vec::new();
         place_module(nso, base, base, &mut bytes, &mut segments);
+        let size = bytes.len();
         Self {
             base,
             entry: base,
             bytes,
             segments,
+            loaded_modules: vec![LoadedModule {
+                name: "main".to_owned(),
+                build_id: nso.module_id,
+                offset: 0,
+                size,
+                base_addr: base,
+            }],
             modules: 1,
             kernel_capabilities: Vec::new(),
             main_thread_stack_size: 0,
@@ -194,11 +302,19 @@ impl ProgramImage {
                 size: align_up(data_size),
             });
         }
+        let size = bytes.len();
         Self {
             base,
             entry: base,
             bytes,
             segments,
+            loaded_modules: vec![LoadedModule {
+                name: "main".to_owned(),
+                build_id: nro.module_id,
+                offset: 0,
+                size,
+                base_addr: base,
+            }],
             modules: 1,
             kernel_capabilities: Vec::new(),
             main_thread_stack_size: 0x0010_0000,
@@ -262,6 +378,7 @@ impl ProgramImage {
 
         let mut bytes = Vec::new();
         let mut segments = Vec::new();
+        let mut loaded_modules = Vec::new();
         let mut modules = 0;
         let mut module_base = base;
         for name in EXEFS_MODULE_ORDER {
@@ -292,6 +409,14 @@ impl ProgramImage {
                     }
                 }
             }
+            let mod_size = bytes.len().saturating_sub(mod_start);
+            loaded_modules.push(LoadedModule {
+                name: (*name).to_owned(),
+                build_id: nso.module_id,
+                offset: mod_start,
+                size: mod_size,
+                base_addr: module_base,
+            });
             module_base = base + align_up(bytes.len() as u64);
             modules += 1;
         }
@@ -316,6 +441,7 @@ impl ProgramImage {
             entry: base,
             bytes,
             segments,
+            loaded_modules,
             modules,
             kernel_capabilities,
             main_thread_stack_size,

@@ -95,6 +95,26 @@ pub struct CliArgs {
     #[arg(long)]
     pub custom_refresh_rate: Option<u32>,
 
+    /// Internal resolution scale multiplier (`0.5`..=`8.0`, e.g. `0.75`, `1.5`, `2.0`, `4.0`).
+    #[arg(long)]
+    pub resolution_scale: Option<f32>,
+
+    /// Show the in-window Vulkan performance HUD overlay (`F3` toggles at runtime).
+    #[arg(long)]
+    pub show_hud: bool,
+
+    /// Disable background/async shader and GPL pipeline compilation (force synchronous compile).
+    #[arg(long)]
+    pub no_async_shaders: bool,
+
+    /// Path to an Amiibo `.bin` dump or virtual Amiibo `.json` to pre-load for `nfp:user`.
+    #[arg(long)]
+    pub amiibo: Option<PathBuf>,
+
+    /// Enable all discovered Atmosphere cheats for the launched title.
+    #[arg(long)]
+    pub enable_cheats: bool,
+
     /// Optional title update package (.nsp) to layer via BKTR over the base ROM.
     #[arg(long)]
     pub update: Option<PathBuf>,
@@ -197,5 +217,23 @@ mod tests {
     fn rejects_conflicting_docked_and_handheld() {
         let res = CliArgs::try_parse_from(["ryujinx", "--docked", "--handheld"]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn parses_resolution_scale_hud_and_async_shader_flags() {
+        let args = CliArgs::try_parse_from([
+            "ryujinx",
+            "/games/totk.nsp",
+            "--resolution-scale",
+            "1.5",
+            "--show-hud",
+            "--no-async-shaders",
+            "--enable-cheats",
+        ])
+        .expect("parse extended flags");
+        assert!((args.resolution_scale.unwrap() - 1.5).abs() < 1e-5);
+        assert!(args.show_hud);
+        assert!(args.no_async_shaders);
+        assert!(args.enable_cheats);
     }
 }

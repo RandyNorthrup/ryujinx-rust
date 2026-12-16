@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ash::vk::Handle as _;
 use ash::{Device, Entry, Instance, vk};
@@ -243,6 +243,70 @@ struct OptionalDeviceExtensions {
     primitive_topology_list_restart: bool,
     subgroup_size_control: bool,
     shader_stencil_export: bool,
+    graphics_pipeline_library: bool,
+}
+
+/// Bounded background thread pool owned by [`VulkanDevice`] for async shader
+/// work (`background_context_action`) and background GPL link-time optimization.
+pub(crate) struct BackgroundWorkerPool {
+    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundWorkerPool {
+    fn new(num_threads: usize) -> Self {
+        let count = num_threads.clamp(1, 4);
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let rx_clone = Arc::clone(&shared_rx);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("Ryujinx.VkWorker{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_clone.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(task) => task(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+            {
+                workers.push(handle);
+            }
+        }
+        Self {
+            tx: Some(tx),
+            workers,
+        }
+    }
+
+    pub(crate) fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(job);
+        } else {
+            job();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.tx = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for BackgroundWorkerPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// Lock guard over [`VulkanDevice`]'s live descriptor/attachment handle sets,
@@ -385,6 +449,16 @@ pub struct VulkanDevice {
         parking_lot::Mutex<std::collections::HashMap<ryujinx_graphics_gal::Format, vk::Format>>,
     /// Intersection of physical-device color, depth, and stencil sample counts.
     supported_sample_counts: vk::SampleCountFlags,
+    /// Toggle for async/GPL fast-link pipeline compilation (configurable per game).
+    async_pipeline_compile: std::sync::atomic::AtomicBool,
+    /// Total graphics/compute pipelines compiled this session (HUD telemetry).
+    compiled_pipelines: std::sync::atomic::AtomicU64,
+    /// Number of background pipeline/LTO compile jobs currently running.
+    compiling_pipelines: Arc<std::sync::atomic::AtomicU64>,
+    /// Number of pipelines created via `VK_EXT_graphics_pipeline_library` fast-link.
+    gpl_fast_links: std::sync::atomic::AtomicU64,
+    /// Bounded worker pool for async shader & GPL LTO tasks (joined first in `Drop`).
+    worker_pool: Option<BackgroundWorkerPool>,
     /// Vulkan instance.
     instance: Instance,
     /// The Vulkan loader entry (kept alive for the instance's lifetime).
@@ -442,6 +516,10 @@ bitflags::bitflags! {
         const SHADER_OUTPUT_VIEWPORT_INDEX = 1 << 18;
         /// `VK_EXT_shader_stencil_export` (fragment `gl_FragStencilRefARB` output).
         const SHADER_STENCIL_EXPORT = 1 << 19;
+        /// `VK_EXT_graphics_pipeline_library` + `VK_KHR_pipeline_library`.
+        const GRAPHICS_PIPELINE_LIBRARY = 1 << 20;
+        /// Driver guarantees fast linking for GPL libraries (`graphicsPipelineLibraryFastLinking`).
+        const GPL_FAST_LINKING = 1 << 21;
     }
 }
 
@@ -464,6 +542,8 @@ impl DeviceFeatures {
         shader_output_layer: bool,
         shader_output_viewport_index: bool,
         shader_stencil_export: bool,
+        graphics_pipeline_library: bool,
+        gpl_fast_linking: bool,
     ) -> Self {
         let mut set = Self::empty();
         set.set(Self::DEPTH_CLAMP, features.depth_clamp != 0);
@@ -504,6 +584,8 @@ impl DeviceFeatures {
             shader_output_viewport_index,
         );
         set.set(Self::SHADER_STENCIL_EXPORT, shader_stencil_export);
+        set.set(Self::GRAPHICS_PIPELINE_LIBRARY, graphics_pipeline_library);
+        set.set(Self::GPL_FAST_LINKING, gpl_fast_linking);
         set
     }
 }
@@ -649,6 +731,7 @@ impl VulkanDevice {
         let list_restart_ext = exts.primitive_topology_list_restart;
         let subgroup_size_control_ext = exts.subgroup_size_control;
         let shader_stencil_export_ext = exts.shader_stencil_export;
+        let gpl_ext = exts.graphics_pipeline_library;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -673,6 +756,8 @@ impl VulkanDevice {
             vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
         let mut subgroup_size_ctrl_query =
             vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT::default();
+        let mut gpl_features_query =
+            vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
         let mut feats2_query = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut vk11_supported)
             .push_next(&mut vk12_supported);
@@ -688,6 +773,9 @@ impl VulkanDevice {
         if subgroup_size_control_ext {
             feats2_query = feats2_query.push_next(&mut subgroup_size_ctrl_query);
         }
+        if gpl_ext {
+            feats2_query = feats2_query.push_next(&mut gpl_features_query);
+        }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_features2(physical_device, &mut feats2_query) };
         // Query subgroup properties & optional subgroup-size-control properties
@@ -695,6 +783,7 @@ impl VulkanDevice {
         // width) on variable-SIMD GPUs (e.g. Intel Xe SIMD8/16/32) when legal.
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT::default();
+        let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
         let mut props2_pre = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut vk12_props)
@@ -702,8 +791,14 @@ impl VulkanDevice {
         if subgroup_size_control_ext {
             props2_pre = props2_pre.push_next(&mut subgroup_ctrl_props);
         }
+        if gpl_ext {
+            props2_pre = props2_pre.push_next(&mut gpl_props);
+        }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2_pre) };
+        let gpl_supported = gpl_ext && gpl_features_query.graphics_pipeline_library != 0;
+        let gpl_fast_linking =
+            gpl_supported && gpl_props.graphics_pipeline_library_fast_linking != 0;
         let subgroup_size = subgroup_props.subgroup_size.max(1);
         let compute_required_subgroup_size = (subgroup_size_control_ext
             && subgroup_size_ctrl_query.subgroup_size_control != 0
@@ -792,6 +887,8 @@ impl VulkanDevice {
                     subgroup_size_ctrl_supported
                         && subgroup_size_ctrl_query.compute_full_subgroups != 0,
                 );
+        let mut gpl_enabled = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
+            .graphics_pipeline_library(gpl_supported);
 
         // Counter-query + core graphics features gated on device support.
         let (enabled_features, counter_caps) =
@@ -822,6 +919,9 @@ impl VulkanDevice {
         }
         if subgroup_size_ctrl_supported {
             device_info = device_info.push_next(&mut subgroup_size_ctrl_enabled);
+        }
+        if gpl_supported {
+            device_info = device_info.push_next(&mut gpl_enabled);
         }
 
         // SAFETY: the create info is valid and outlives the call; the device is
@@ -912,6 +1012,8 @@ impl VulkanDevice {
                 vk12_supported.shader_output_layer != 0,
                 vk12_supported.shader_output_viewport_index != 0,
                 shader_stencil_export_ext,
+                gpl_supported,
+                gpl_fast_linking,
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
@@ -920,6 +1022,15 @@ impl VulkanDevice {
             compute_required_subgroup_size,
             vertex_format_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
             supported_sample_counts,
+            async_pipeline_compile: std::sync::atomic::AtomicBool::new(true),
+            compiled_pipelines: std::sync::atomic::AtomicU64::new(0),
+            compiling_pipelines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            gpl_fast_links: std::sync::atomic::AtomicU64::new(0),
+            worker_pool: Some(BackgroundWorkerPool::new(
+                std::thread::available_parallelism()
+                    .map(|n| (n.get() / 4).clamp(2, 4))
+                    .unwrap_or(2),
+            )),
             instance,
             entry,
         };
@@ -981,6 +1092,9 @@ impl VulkanDevice {
             has_extension(&device_exts, ash::ext::subgroup_size_control::NAME);
         let shader_stencil_export =
             has_extension(&device_exts, ash::ext::shader_stencil_export::NAME);
+        let graphics_pipeline_library =
+            has_extension(&device_exts, ash::khr::pipeline_library::NAME)
+                && has_extension(&device_exts, ash::ext::graphics_pipeline_library::NAME);
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -1009,6 +1123,10 @@ impl VulkanDevice {
         if shader_stencil_export {
             ptrs.push(ash::ext::shader_stencil_export::NAME.as_ptr());
         }
+        if graphics_pipeline_library {
+            ptrs.push(ash::khr::pipeline_library::NAME.as_ptr());
+            ptrs.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -1020,6 +1138,7 @@ impl VulkanDevice {
             primitive_topology_list_restart,
             subgroup_size_control,
             shader_stencil_export,
+            graphics_pipeline_library,
         }
     }
 
@@ -1387,6 +1506,74 @@ impl VulkanDevice {
             .contains(DeviceFeatures::SHADER_STENCIL_EXPORT)
     }
 
+    /// Whether `VK_EXT_graphics_pipeline_library` (+ `VK_KHR_pipeline_library`)
+    /// is enabled on this logical device.
+    #[must_use]
+    pub const fn graphics_pipeline_library_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::GRAPHICS_PIPELINE_LIBRARY)
+    }
+
+    /// Whether the physical device reports fast GPL pipeline linking.
+    #[must_use]
+    pub const fn gpl_fast_linking_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::GPL_FAST_LINKING)
+    }
+
+    /// Enables or disables async/GPL fast-link pipeline compilation.
+    pub fn set_async_pipeline_compile(&self, enabled: bool) {
+        self.async_pipeline_compile
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Returns whether async/GPL fast-link pipeline compilation is enabled.
+    #[must_use]
+    pub fn async_pipeline_compile(&self) -> bool {
+        self.async_pipeline_compile
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Submits a background task to this device's bounded worker pool.
+    pub(crate) fn spawn_background(&self, job: Box<dyn FnOnce() + Send>) {
+        if let Some(ref pool) = self.worker_pool {
+            pool.spawn(job);
+        } else {
+            job();
+        }
+    }
+
+    pub(crate) fn record_pipeline_compiled(&self) {
+        self.compiled_pipelines
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_gpl_fast_link(&self) {
+        self.gpl_fast_links
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn inc_compiling_pipelines(&self) {
+        self.compiling_pipelines
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn compiling_counter_arc(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.compiling_pipelines)
+    }
+
+    /// Returns `(compiled_pipelines, compiling_pipelines, gpl_fast_links)`.
+    #[must_use]
+    pub fn pipeline_stats(&self) -> (u64, u64, u64) {
+        (
+            self.compiled_pipelines
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.compiling_pipelines
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.gpl_fast_links
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Clamp a requested MSAA sample count to the largest power-of-two sample
     /// count supported for color, depth, and stencil attachments on this device
     /// (mirrors C# `TextureStorage.ConvertToSampleCountFlags`).
@@ -1600,13 +1787,14 @@ impl VulkanDevice {
     pub(crate) fn submit_present_pass<F>(
         &self,
         set_layout: vk::DescriptorSetLayout,
+        need_hud_ds: bool,
         wait_sems: &[vk::Semaphore],
         wait_stages: &[vk::PipelineStageFlags],
         signal_sems: &[vk::Semaphore],
         record: F,
     ) -> Result<Option<u64>, VulkanError>
     where
-        F: FnOnce(&ash::Device, vk::CommandBuffer, vk::DescriptorSet),
+        F: FnOnce(&ash::Device, vk::CommandBuffer, vk::DescriptorSet, Option<vk::DescriptorSet>),
     {
         let mut rec = self.recorder.lock();
         // Flush pending frame rendering first so all draw/compute work begins
@@ -1620,7 +1808,18 @@ impl VulkanDevice {
             false,
             &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
         )?;
-        record(self.device(), cmd, ds);
+        let hud_ds = if need_hud_ds {
+            Some(rec.allocate_descriptor_set(
+                self,
+                set_layout,
+                1,
+                false,
+                &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+            )?)
+        } else {
+            None
+        };
+        record(self.device(), cmd, ds, hud_ds);
         rec.flush_with_semaphores(self, wait_sems, wait_stages, signal_sems)
     }
 
@@ -4398,16 +4597,25 @@ impl VulkanDevice {
         use gpu_allocator::MemoryLocation;
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
+        let w = width.max(1);
+        let h = height.max(1);
+        let d = depth.max(1);
+        let max_extent = w.max(h).max(if image_type == vk::ImageType::TYPE_3D {
+            d
+        } else {
+            1
+        });
+        let max_mips = (32 - max_extent.leading_zeros()).max(1);
         let info = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(image_type)
             .format(format)
             .extent(vk::Extent3D {
-                width: width.max(1),
-                height: height.max(1),
-                depth: depth.max(1),
+                width: w,
+                height: h,
+                depth: d,
             })
-            .mip_levels(levels.max(1))
+            .mip_levels(levels.clamp(1, max_mips))
             .array_layers(layers.max(1))
             .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -6199,6 +6407,10 @@ impl VulkanDevice {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
+        // 0. Join background worker threads before destroying any Vulkan handles.
+        if let Some(mut pool) = self.worker_pool.take() {
+            pool.shutdown();
+        }
         // 1. Drain all in-flight command buffers and reclaim deferred drops.
         self.recorder.lock().destroy(self);
         // 2. Destroy cached pipelines, layouts, framebuffers, render passes, and samplers.

@@ -12,6 +12,7 @@ pub mod am_applet;
 pub mod am_controllers;
 pub mod am_proxy;
 pub mod am_storage;
+pub mod amiibo;
 pub mod aoc;
 pub mod apm;
 pub mod audio_in;

@@ -17,7 +17,80 @@ use ash::vk;
 use ryujinx_graphics_gal::{ImageCrop, VSyncMode};
 
 use crate::device::{VulkanDevice, VulkanError};
+use crate::hud::{HUD_HEIGHT, HUD_WIDTH};
 use crate::shaders::{FXAA_VERT_SPV, PRESENT_BLIT_FRAG_SPV};
+
+/// Lazy GPU texture + host-visible staging buffer for the in-window performance HUD.
+struct HudGpuResources {
+    image: vk::Image,
+    image_alloc: gpu_allocator::vulkan::Allocation,
+    view: vk::ImageView,
+    staging_buf: vk::Buffer,
+    staging_alloc: gpu_allocator::vulkan::Allocation,
+}
+
+impl HudGpuResources {
+    fn create(device: &VulkanDevice) -> Result<Self, VulkanError> {
+        let (image, image_alloc) = device.create_image_2d(
+            HUD_WIDTH,
+            HUD_HEIGHT,
+            1,
+            vk::ImageType::TYPE_2D,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            1,
+            1,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageCreateFlags::empty(),
+        )?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        // SAFETY: `image` was created above on this device.
+        let view = match unsafe { device.device().create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                device.destroy_image_alloc(image, image_alloc);
+                return Err(e.into());
+            }
+        };
+        let byte_len = (HUD_WIDTH * HUD_HEIGHT * 4) as usize;
+        let (staging_buf, staging_alloc) = match device.create_host_buffer(
+            byte_len,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            gpu_allocator::MemoryLocation::CpuToGpu,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `view` created above and unused.
+                unsafe { device.device().destroy_image_view(view, None) };
+                device.destroy_image_alloc(image, image_alloc);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            image,
+            image_alloc,
+            view,
+            staging_buf,
+            staging_alloc,
+        })
+    }
+
+    fn destroy(self, device: &VulkanDevice) {
+        // SAFETY: caller ensured `device_wait_idle` before tearing down HUD resources.
+        unsafe { device.device().destroy_image_view(self.view, None) };
+        device.destroy_image_alloc(self.image, self.image_alloc);
+        device.destroy_buffer_alloc(self.staging_buf, self.staging_alloc);
+    }
+}
 
 /// Number of recycled `acquire_next_image` semaphores kept in a ring so
 /// pipelined presentation never blocks waiting on the previous frame's
@@ -30,6 +103,8 @@ struct PresentResources {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    hud_pipeline: vk::Pipeline,
+    hud_gpu: Option<HudGpuResources>,
     linear_sampler: vk::Sampler,
     nearest_sampler: vk::Sampler,
     image_views: Vec<vk::ImageView>,
@@ -162,15 +237,42 @@ impl PresentResources {
             .layout(pipeline_layout)
             .render_pass(render_pass)
             .subpass(0);
-        // SAFETY: valid pipeline state referencing live shader modules, layout, and render pass.
-        let pipeline_res =
-            unsafe { dev.create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info], None) };
+        let hud_blend_att = vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let hud_blend_atts = [hud_blend_att];
+        let hud_blending =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&hud_blend_atts);
+        let hud_gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisampling)
+            .color_blend_state(&hud_blending)
+            .dynamic_state(&dynamic_state)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        // SAFETY: valid pipeline states referencing live shader modules, layout, and render pass.
+        let pipeline_res = unsafe {
+            dev.create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info, hud_gp_info], None)
+        };
         // SAFETY: shader modules are no longer needed once pipeline creation returns.
         unsafe {
             dev.destroy_shader_module(frag_mod, None);
             dev.destroy_shader_module(vert_mod, None);
         }
-        let pipeline = pipeline_res.map_err(|(_, e)| VulkanError::Vk(e))?[0];
+        let pipelines = pipeline_res.map_err(|(_, e)| VulkanError::Vk(e))?;
+        let pipeline = pipelines[0];
+        let hud_pipeline = pipelines[1];
 
         let make_sampler = |filter: vk::Filter| -> Result<vk::Sampler, VulkanError> {
             let info = vk::SamplerCreateInfo::default()
@@ -204,6 +306,8 @@ impl PresentResources {
             set_layout,
             pipeline_layout,
             pipeline,
+            hud_pipeline,
+            hud_gpu: None,
             linear_sampler,
             nearest_sampler,
             image_views,
@@ -272,7 +376,11 @@ impl PresentResources {
         }
     }
 
-    fn destroy(&mut self, dev: &ash::Device) {
+    fn destroy(&mut self, device: &VulkanDevice) {
+        let dev = device.device();
+        if let Some(hud_gpu) = self.hud_gpu.take() {
+            hud_gpu.destroy(device);
+        }
         self.destroy_image_targets(dev);
         // SAFETY: caller ensured `device_wait_idle` before destroying pipeline resources.
         unsafe {
@@ -285,6 +393,7 @@ impl PresentResources {
             }
             dev.destroy_sampler(self.linear_sampler, None);
             dev.destroy_sampler(self.nearest_sampler, None);
+            dev.destroy_pipeline(self.hud_pipeline, None);
             dev.destroy_pipeline(self.pipeline, None);
             dev.destroy_pipeline_layout(self.pipeline_layout, None);
             dev.destroy_descriptor_set_layout(self.set_layout, None);
@@ -568,7 +677,7 @@ impl VulkanSwapchain {
                 *sub = 0;
             }
         } else {
-            self.present_res.destroy(device);
+            self.present_res.destroy(&self.device);
             self.present_res =
                 PresentResources::create(&self.device, &built.images, built.format, built.extent)?;
         }
@@ -827,6 +936,34 @@ impl VulkanSwapchain {
         crop: ImageCrop,
         linear_filter: bool,
     ) -> Result<u32, VulkanError> {
+        self.present_view_cropped_with_hud(
+            source,
+            source_view,
+            source_layout,
+            src_extent,
+            crop,
+            linear_filter,
+            None,
+        )
+    }
+
+    /// Pipelined shader presentation with optional RGBA8 performance HUD
+    /// overlay (`HUD_WIDTH x HUD_HEIGHT`) alpha-blended in the top-left corner.
+    ///
+    /// # Errors
+    ///
+    /// [`VulkanError`] if acquisition, upload, submission, or present fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_view_cropped_with_hud(
+        &mut self,
+        source: vk::Image,
+        source_view: vk::ImageView,
+        source_layout: vk::ImageLayout,
+        src_extent: vk::Extent2D,
+        crop: ImageCrop,
+        linear_filter: bool,
+        hud_rgba: Option<&[u8]>,
+    ) -> Result<u32, VulkanError> {
         let regions = compute_present_regions(src_extent, self.extent, crop);
         self.present_shader_inner(
             source,
@@ -835,6 +972,7 @@ impl VulkanSwapchain {
             src_extent,
             regions,
             linear_filter,
+            hud_rgba,
             None,
         )
     }
@@ -858,6 +996,38 @@ impl VulkanSwapchain {
         crop: ImageCrop,
         linear_filter: bool,
     ) -> Result<(u32, Vec<u8>), VulkanError> {
+        self.present_view_cropped_and_read_back_with_hud(
+            source,
+            source_view,
+            source_layout,
+            src_extent,
+            crop,
+            linear_filter,
+            None,
+        )
+    }
+
+    /// Shader-blit presentation with optional HUD overlay and synchronous host
+    /// readback of the final presented pixels.
+    ///
+    /// # Errors
+    ///
+    /// [`VulkanError`] if any step fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host readback allocation is not mapped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_view_cropped_and_read_back_with_hud(
+        &mut self,
+        source: vk::Image,
+        source_view: vk::ImageView,
+        source_layout: vk::ImageLayout,
+        src_extent: vk::Extent2D,
+        crop: ImageCrop,
+        linear_filter: bool,
+        hud_rgba: Option<&[u8]>,
+    ) -> Result<(u32, Vec<u8>), VulkanError> {
         let regions = compute_present_regions(src_extent, self.extent, crop);
         let byte_len = self.extent.width as usize * self.extent.height as usize * 4;
         let (readback, readback_alloc) = self.device.create_host_buffer(
@@ -872,6 +1042,7 @@ impl VulkanSwapchain {
             src_extent,
             regions,
             linear_filter,
+            hud_rgba,
             Some(readback),
         );
         let out = result.map(|index| {
@@ -886,7 +1057,11 @@ impl VulkanSwapchain {
         out
     }
 
-    #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
     fn present_shader_inner(
         &mut self,
         source: vk::Image,
@@ -895,8 +1070,26 @@ impl VulkanSwapchain {
         src_extent: vk::Extent2D,
         regions: PresentRegions,
         linear_filter: bool,
+        hud_rgba: Option<&[u8]>,
         readback: Option<vk::Buffer>,
     ) -> Result<u32, VulkanError> {
+        // Lazily initialize HUD GPU texture + staging buffer only when HUD is active.
+        let hud_expected = (HUD_WIDTH * HUD_HEIGHT * 4) as usize;
+        let hud_handles = if let Some(rgba) = hud_rgba.filter(|b| b.len() >= hud_expected) {
+            if self.present_res.hud_gpu.is_none() {
+                self.present_res.hud_gpu = Some(HudGpuResources::create(&self.device)?);
+            }
+            if let Some(ref mut hud_gpu) = self.present_res.hud_gpu {
+                if let Some(slice) = hud_gpu.staging_alloc.mapped_slice_mut() {
+                    slice[..hud_expected].copy_from_slice(&rgba[..hud_expected]);
+                }
+                Some((hud_gpu.image, hud_gpu.view, hud_gpu.staging_buf))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let sem_slot = self.present_res.acquire_idx;
         let (acquire_sem, last_sub_id) = self.present_res.acquire_sems[sem_slot];
         // Wait only if the submission from `ACQUIRE_SEM_COUNT` frames ago has
@@ -923,6 +1116,8 @@ impl VulkanSwapchain {
         let set_layout = self.present_res.set_layout;
         let pipeline_layout = self.present_res.pipeline_layout;
         let pipeline = self.present_res.pipeline;
+        let hud_pipeline = self.present_res.hud_pipeline;
+        let hud_sampler = self.present_res.nearest_sampler;
         let sampler = if linear_filter {
             self.present_res.linear_sampler
         } else {
@@ -959,10 +1154,11 @@ impl VulkanSwapchain {
 
         let sub_id = self.device.submit_present_pass(
             set_layout,
+            hud_handles.is_some(),
             &wait_sems,
             &wait_stages,
             &signal_sems,
-            |dev, cmd, ds| {
+            |dev, cmd, ds, hud_ds_opt| {
                 let img_info = vk::DescriptorImageInfo::default()
                     .sampler(sampler)
                     .image_view(source_view)
@@ -975,6 +1171,69 @@ impl VulkanSwapchain {
                     .image_info(&img_infos);
                 // SAFETY: `ds` was freshly allocated from this slot's pool and `source_view` is live.
                 unsafe { dev.update_descriptor_sets(&[write], &[]) };
+
+                if let (Some((hud_img, hud_view, hud_staging)), Some(hud_ds)) =
+                    (hud_handles, hud_ds_opt)
+                {
+                    let hud_img_info = vk::DescriptorImageInfo::default()
+                        .sampler(hud_sampler)
+                        .image_view(hud_view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    let hud_infos = [hud_img_info];
+                    let hud_write = vk::WriteDescriptorSet::default()
+                        .dst_set(hud_ds)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&hud_infos);
+                    // SAFETY: `hud_ds` and `hud_view` are live; `hud_staging` holds HUD RGBA8 bytes.
+                    unsafe {
+                        dev.update_descriptor_sets(&[hud_write], &[]);
+                        barrier_stage(
+                            dev,
+                            cmd,
+                            hud_img,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::empty(),
+                            vk::AccessFlags::TRANSFER_WRITE,
+                        );
+                        let copy = vk::BufferImageCopy::default()
+                            .buffer_offset(0)
+                            .buffer_row_length(0)
+                            .buffer_image_height(0)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: HUD_WIDTH,
+                                height: HUD_HEIGHT,
+                                depth: 1,
+                            });
+                        dev.cmd_copy_buffer_to_image(
+                            cmd,
+                            hud_staging,
+                            hud_img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[copy],
+                        );
+                        barrier_stage(
+                            dev,
+                            cmd,
+                            hud_img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        );
+                    }
+                }
 
                 // Transition source image to SHADER_READ_ONLY_OPTIMAL for fragment sampling.
                 // SAFETY: `cmd` is recording outside any render pass.
@@ -1051,6 +1310,52 @@ impl VulkanSwapchain {
                         &pc_bytes,
                     );
                     dev.cmd_draw(cmd, 3, 1, 0, 0);
+
+                    // Draw translucent performance HUD in top-left corner inside the same pass.
+                    if let Some(hud_ds) = hud_ds_opt {
+                        let hud_w = (HUD_WIDTH as f32)
+                            .min(extent.width.saturating_sub(16) as f32)
+                            .max(1.0);
+                        let hud_h = (HUD_HEIGHT as f32)
+                            .min(extent.height.saturating_sub(16) as f32)
+                            .max(1.0);
+                        let hud_vp = vk::Viewport {
+                            x: 12.0,
+                            y: 12.0,
+                            width: hud_w,
+                            height: hud_h,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        };
+                        let hud_uv: [u8; 16] = [
+                            0.0_f32.to_ne_bytes(),
+                            0.0_f32.to_ne_bytes(),
+                            1.0_f32.to_ne_bytes(),
+                            1.0_f32.to_ne_bytes(),
+                        ]
+                        .concat()
+                        .try_into()
+                        .expect("4 f32s = 16 bytes");
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, hud_pipeline);
+                        dev.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline_layout,
+                            0,
+                            &[hud_ds],
+                            &[],
+                        );
+                        dev.cmd_set_viewport(cmd, 0, &[hud_vp]);
+                        dev.cmd_push_constants(
+                            cmd,
+                            pipeline_layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            &hud_uv,
+                        );
+                        dev.cmd_draw(cmd, 3, 1, 0, 0);
+                    }
+
                     dev.cmd_end_render_pass(cmd);
 
                     // Restore `source` back to GENERAL for subsequent draws/uploads.
@@ -1374,7 +1679,10 @@ impl Drop for VulkanSwapchain {
         // SAFETY: ensure no present/submit is in flight before teardown.
         unsafe {
             let _ = device.device_wait_idle();
-            self.present_res.destroy(device);
+        }
+        self.present_res.destroy(&self.device);
+        // SAFETY: `present_res` destroyed above; swapchain and surface are idle.
+        unsafe {
             self.swapchain_fn.destroy_swapchain(self.swapchain, None);
             self.surface_fn.destroy_surface(self.surface, None);
         }

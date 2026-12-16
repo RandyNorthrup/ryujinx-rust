@@ -17,7 +17,8 @@ use ryujinx_audio::integration::HardwareDeviceDriver;
 use ryujinx_graphics_gal::{ScreenCaptureImageInfo, Window as GalWindow};
 use ryujinx_graphics_vulkan::VulkanWindow;
 use ryujinx_horizon::services::am::{OperationMode, SharedApplet};
-use ryujinx_horizon::services::display::SharedDisplay;
+use ryujinx_horizon::services::amiibo::{AmiiboTag, SharedAmiiboBridge};
+use ryujinx_horizon::services::display::{CompositorControl, SharedDisplay};
 use ryujinx_horizon::services::hid::devices::TouchPoint;
 use ryujinx_horizon::services::hid::service::HidState;
 use ryujinx_input::{Key, MouseButton};
@@ -71,12 +72,19 @@ struct WindowRunner {
     title_name: String,
     backend_name: String,
     docked: bool,
+    res_scale: f32,
     volume: f32,
     muted: bool,
+    paused: bool,
+    ctrl_held: bool,
     start_fullscreen: bool,
     screenshots_dir: PathBuf,
+    compositor_control: Arc<CompositorControl>,
+    pause: Arc<AtomicBool>,
     hid_state: Arc<Mutex<HidState>>,
     displays: SharedDisplay,
+    amiibo: SharedAmiiboBridge,
+    default_amiibo: AmiiboTag,
     applet: SharedApplet,
     audio_driver: Arc<dyn HardwareDeviceDriver>,
     gpu: Arc<dyn ryujinx_hle::gpu_executor::GpuExecutorHandle>,
@@ -113,12 +121,19 @@ impl WindowRunner {
             title_name: session.title_name.clone(),
             backend_name: session.backend_name.clone(),
             docked: session.docked,
+            res_scale: session.res_scale,
             volume: session.audio_volume,
             muted: session.audio_volume <= 0.0,
+            paused: false,
+            ctrl_held: false,
             start_fullscreen,
             screenshots_dir,
+            compositor_control: Arc::clone(&session.compositor_control),
+            pause: Arc::clone(&session.pause),
             hid_state: Arc::clone(&session.hid_state),
             displays: Arc::clone(&session.displays),
+            amiibo: Arc::clone(&session.amiibo),
+            default_amiibo: session.default_amiibo.clone(),
             applet: Arc::clone(&session.applet),
             audio_driver: Arc::clone(&session.audio_driver),
             gpu: Arc::clone(&session.gpu),
@@ -141,6 +156,164 @@ impl WindowRunner {
         }
     }
 
+    fn sync_hud_metadata(&self) {
+        if let Some(ref vw) = self.vulkan_window {
+            let mode = self.compositor_control.vsync_mode();
+            let custom_hz = self.compositor_control.custom_vsync_hz();
+            let turbo = self.compositor_control.turbo_enabled();
+            let turbo_mult = self.compositor_control.turbo_multiplier();
+            let vsync_label = match mode {
+                ryujinx_common::configuration::VSyncMode::Switch => "Switch".to_owned(),
+                ryujinx_common::configuration::VSyncMode::Unbounded => "Unbound".to_owned(),
+                ryujinx_common::configuration::VSyncMode::Custom => format!("{custom_hz}Hz"),
+            };
+            vw.update_hud_metadata(|m| {
+                m.res_scale = self.res_scale;
+                m.docked = self.docked;
+                m.vsync_label = vsync_label;
+                m.turbo = turbo;
+                m.turbo_multiplier = turbo_mult;
+                m.paused = self.paused;
+            });
+        }
+    }
+
+    fn cycle_vsync(&mut self) {
+        let next = self.compositor_control.cycle_vsync_mode();
+        if let Some(ref vw) = self.vulkan_window {
+            let gal_mode = match next {
+                ryujinx_common::configuration::VSyncMode::Switch
+                | ryujinx_common::configuration::VSyncMode::Custom => {
+                    ryujinx_graphics_gal::VSyncMode::Switch
+                }
+                ryujinx_common::configuration::VSyncMode::Unbounded => {
+                    ryujinx_graphics_gal::VSyncMode::Unbounded
+                }
+            };
+            vw.change_vsync_mode(gal_mode);
+        }
+        self.sync_hud_metadata();
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn toggle_hud(&mut self) {
+        if let Some(ref vw) = self.vulkan_window {
+            let visible = vw.toggle_hud();
+            tracing::info!(visible, "toggled performance HUD overlay (F3)");
+        }
+        self.sync_hud_metadata();
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn toggle_turbo(&mut self) {
+        let turbo = self.compositor_control.toggle_turbo();
+        tracing::info!(turbo, "toggled Turbo Mode (F4)");
+        self.sync_hud_metadata();
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.pause.store(self.paused, Ordering::Release);
+        self.compositor_control.set_paused(self.paused);
+        let effective_vol = if self.paused || self.muted {
+            0.0
+        } else {
+            self.volume
+        };
+        self.audio_driver.set_volume(effective_vol);
+        tracing::info!(paused = self.paused, "toggled Pause/Resume (F5)");
+        self.sync_hud_metadata();
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn toggle_amiibo(&mut self) {
+        let scanned = self.amiibo.lock().toggle_tag(self.default_amiibo.clone());
+        tracing::info!(
+            scanned,
+            amiibo = %self.default_amiibo.nickname,
+            "toggled virtual Amiibo NFC tag (F6)"
+        );
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn restart_session(&mut self, program_index: u8) -> bool {
+        let keep_hud = self
+            .vulkan_window
+            .as_ref()
+            .is_some_and(|vw| vw.hud_enabled());
+        self.paused = false;
+        self.pause.store(false, Ordering::Release);
+        self.compositor_control.set_paused(false);
+        self.shutdown_surface();
+        match PreparedSession::prepare_with_program_index(
+            &self.launch_opts,
+            &self.emulator_config,
+            &self.data_dir,
+            program_index,
+            Arc::clone(&self.user_channel),
+        ) {
+            Ok(session) => {
+                self.title_id = session.title_id;
+                self.title_name = session.title_name.clone();
+                self.backend_name = session.backend_name.clone();
+                self.docked = session.docked;
+                self.res_scale = session.res_scale;
+                self.compositor_control = Arc::clone(&session.compositor_control);
+                self.pause = Arc::clone(&session.pause);
+                self.hid_state = Arc::clone(&session.hid_state);
+                self.displays = Arc::clone(&session.displays);
+                self.amiibo = Arc::clone(&session.amiibo);
+                self.default_amiibo = session.default_amiibo.clone();
+                self.applet = Arc::clone(&session.applet);
+                self.audio_driver = Arc::clone(&session.audio_driver);
+                self.gpu = Arc::clone(&session.gpu);
+                self.vulkan_window = session.vulkan_window.clone();
+                self.stop = Arc::clone(&session.stop);
+                self.last_frame_count = 0;
+                if let Some(ref vw) = self.vulkan_window {
+                    if keep_hud {
+                        vw.set_hud_enabled(true);
+                    }
+                }
+                if let (Some(win), Some(vw)) = (&self.window, &self.vulkan_window) {
+                    let size = win.inner_size();
+                    if let (Ok(dh), Ok(wh)) = (win.display_handle(), win.window_handle()) {
+                        #[allow(unsafe_code)]
+                        // SAFETY: `win` outlives the surface detached in `shutdown_surface`.
+                        let res = unsafe {
+                            vw.attach_surface(
+                                dh.as_raw(),
+                                wh.as_raw(),
+                                size.width.max(1),
+                                size.height.max(1),
+                            )
+                        };
+                        if let Err(err) = res {
+                            tracing::warn!(error = %err, "failed to re-attach Vulkan surface on restart");
+                        }
+                    }
+                }
+                self.sync_hud_metadata();
+                self.refresh_title(0);
+                match session.spawn() {
+                    Ok(handle) => {
+                        self.emu_thread = Some(handle);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to spawn restarted emulation thread");
+                        false
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, program_index, "failed to prepare restarted session");
+                false
+            }
+        }
+    }
+
     fn toggle_docked(&mut self) {
         self.docked = !self.docked;
         let mode = if self.docked {
@@ -153,12 +326,17 @@ impl WindowRunner {
         }
         self.displays.lock().set_docked(self.docked);
         self.hid_state.lock().npads.docked = self.docked;
+        self.sync_hud_metadata();
         self.refresh_title(self.gpu.presented_frames());
     }
 
     fn toggle_mute(&mut self) {
         self.muted = !self.muted;
-        let effective = if self.muted { 0.0 } else { self.volume };
+        let effective = if self.muted || self.paused {
+            0.0
+        } else {
+            self.volume
+        };
         self.audio_driver.set_volume(effective);
         self.refresh_title(self.gpu.presented_frames());
     }
@@ -176,9 +354,23 @@ impl WindowRunner {
             } else {
                 format!("{:.0}%", self.volume * 100.0)
             };
+            let vsync = match self.compositor_control.vsync_mode() {
+                ryujinx_common::configuration::VSyncMode::Switch => "VSync:Switch".to_owned(),
+                ryujinx_common::configuration::VSyncMode::Unbounded => "VSync:Off".to_owned(),
+                ryujinx_common::configuration::VSyncMode::Custom => {
+                    format!("VSync:{}Hz", self.compositor_control.custom_vsync_hz())
+                }
+            };
+            let state_tag = if self.paused {
+                " [PAUSED]"
+            } else if self.compositor_control.turbo_enabled() {
+                " [TURBO]"
+            } else {
+                ""
+            };
             win.set_title(&format!(
-                "Ryujinx (Rust) - {} | {:.1} FPS ({:.1} ms) | {} | {} | Vol {} | {}f [F8:Shot F9:Dock F10:Mute F11:Full]",
-                self.title_name, self.last_fps, ms, self.backend_name, mode, vol, frames
+                "Ryujinx (Rust) - {}{state_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F8:Shot F9:Dock F10:Mute F11:Full Ctrl+R:Reset]",
+                self.title_name, self.last_fps, ms, self.backend_name, self.res_scale, mode
             ));
         }
     }
@@ -331,8 +523,33 @@ impl ApplicationHandler for WindowRunner {
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 let pressed = key_ev.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
+                    if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
+                        self.ctrl_held = pressed;
+                    }
                     if pressed && !key_ev.repeat {
                         match code {
+                            KeyCode::F1 => {
+                                self.cycle_vsync();
+                            }
+                            KeyCode::F3 => {
+                                self.toggle_hud();
+                            }
+                            KeyCode::F4 => {
+                                self.toggle_turbo();
+                            }
+                            KeyCode::F5 => {
+                                self.toggle_pause();
+                            }
+                            KeyCode::F6 => {
+                                self.toggle_amiibo();
+                            }
+                            KeyCode::KeyR if self.ctrl_held => {
+                                tracing::info!("Ctrl+R instant restart requested");
+                                if !self.restart_session(0) {
+                                    event_loop.exit();
+                                }
+                                return;
+                            }
                             KeyCode::F11 => {
                                 if let Some(ref win) = self.window {
                                     let next = if win.fullscreen().is_some() {
@@ -469,63 +686,13 @@ impl ApplicationHandler for WindowRunner {
                 .ok()
                 .and_then(|mut uc| uc.take_pending_restart());
             if let Some(next_idx) = next_program {
-                self.shutdown_surface();
                 let program_index = u8::try_from(next_idx).unwrap_or(0);
                 tracing::info!(
                     program_index,
                     "ExecuteProgram requested in-window relaunch into sub-program"
                 );
-                match PreparedSession::prepare_with_program_index(
-                    &self.launch_opts,
-                    &self.emulator_config,
-                    &self.data_dir,
-                    program_index,
-                    Arc::clone(&self.user_channel),
-                ) {
-                    Ok(session) => {
-                        self.title_id = session.title_id;
-                        self.title_name = session.title_name.clone();
-                        self.backend_name = session.backend_name.clone();
-                        self.hid_state = Arc::clone(&session.hid_state);
-                        self.displays = Arc::clone(&session.displays);
-                        self.applet = Arc::clone(&session.applet);
-                        self.audio_driver = Arc::clone(&session.audio_driver);
-                        self.gpu = Arc::clone(&session.gpu);
-                        self.vulkan_window = session.vulkan_window.clone();
-                        self.stop = Arc::clone(&session.stop);
-                        self.last_frame_count = 0;
-                        if let (Some(win), Some(vw)) = (&self.window, &self.vulkan_window) {
-                            let size = win.inner_size();
-                            if let (Ok(dh), Ok(wh)) = (win.display_handle(), win.window_handle()) {
-                                #[allow(unsafe_code)]
-                                // SAFETY: `win` outlives the surface detached in `shutdown_surface`.
-                                let res = unsafe {
-                                    vw.attach_surface(
-                                        dh.as_raw(),
-                                        wh.as_raw(),
-                                        size.width.max(1),
-                                        size.height.max(1),
-                                    )
-                                };
-                                if let Err(err) = res {
-                                    tracing::warn!(error = %err, "failed to re-attach Vulkan surface after ExecuteProgram");
-                                }
-                            }
-                        }
-                        self.refresh_title(0);
-                        match session.spawn() {
-                            Ok(handle) => {
-                                self.emu_thread = Some(handle);
-                                return;
-                            }
-                            Err(err) => {
-                                tracing::error!(error = %err, "failed to spawn relaunched sub-program");
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, program_index, "failed to prepare relaunched sub-program");
-                    }
+                if self.restart_session(program_index) {
+                    return;
                 }
             }
             self.shutdown_surface();

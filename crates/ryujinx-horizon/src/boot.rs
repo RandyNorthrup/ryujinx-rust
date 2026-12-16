@@ -18,6 +18,7 @@ use crate::services::am::{AppletStateMachine, SharedApplet};
 use crate::services::am_proxy::{
     AppletProxyState, IAllSystemAppletProxiesService, IApplicationProxyService,
 };
+use crate::services::amiibo::{AmiiboBridge, SharedAmiiboBridge};
 use crate::services::aoc::{AddOnContentManager, SharedAocRegistry};
 use crate::services::apm::ApmManager;
 use crate::services::audio_in::AudioInManager;
@@ -28,7 +29,7 @@ use crate::services::bluetooth::{
 };
 use crate::services::catalog::{Caps, Fatal, Lbl, Prepo, Psm, Ptm};
 use crate::services::display::{DisplayManager, SharedDisplay, ViPort, ViService};
-use crate::services::dmnt::CheatManager;
+use crate::services::dmnt::{CheatManager, SharedCheatManager, SharedCheatService};
 use crate::services::ectx::ErrorContextWriter;
 use crate::services::erpt::ErrorReport;
 use crate::services::fs_proxy::{
@@ -264,6 +265,10 @@ pub struct ServiceHost {
     displays: SharedDisplay,
     /// Shared Add-On Content (DLC) title ID registry for `aoc:u`.
     aoc_titles: SharedAocRegistry,
+    /// Shared `dmnt:cht` cheat manager synchronized with the live Atmosphère Cheat VM.
+    cheat_manager: SharedCheatManager,
+    /// Shared virtual Amiibo / NFC tag bridge (`nfp:user` / `nfp:sys` / `nfc:user`).
+    amiibo: SharedAmiiboBridge,
 }
 
 /// Register `svc` under `name` and append `name` to the boot order.
@@ -422,11 +427,13 @@ impl ServiceHost {
             pm.register(*pid, *title_id, *is_app);
         }
         register(&mut server, &mut boot_order, "pm:info", Box::new(pm));
+        let cheat_manager: SharedCheatManager =
+            Arc::new(parking_lot::Mutex::new(CheatManager::new()));
         register(
             &mut server,
             &mut boot_order,
             "dmnt:cht",
-            Box::new(CheatManager::new()),
+            Box::new(SharedCheatService(Arc::clone(&cheat_manager))),
         );
         register(&mut server, &mut boot_order, "lm", Box::new(log_mgr));
         register(
@@ -610,8 +617,12 @@ impl ServiceHost {
             config.gamepad_driver.as_ref(),
         );
 
+        let amiibo: SharedAmiiboBridge = Arc::new(parking_lot::Mutex::new(AmiiboBridge::new(
+            config.data_root.join("system/amiibo"),
+        )));
+
         // Networking (bsd, sfdnsres, nifm, nsd, ssl, ldn) and remaining HOS services.
-        register_networking_and_extra(&mut server, &mut boot_order);
+        register_networking_and_extra(&mut server, &mut boot_order, Arc::clone(&amiibo));
 
         Self {
             server,
@@ -630,7 +641,22 @@ impl ServiceHost {
             hid_state,
             displays,
             aoc_titles,
+            cheat_manager,
+            amiibo,
         }
+    }
+
+    /// Clone the shared virtual Amiibo / NFC tag bridge (`nfp:user` / `nfp:sys` / `nfc:user`).
+    #[must_use]
+    pub fn amiibo(&self) -> SharedAmiiboBridge {
+        Arc::clone(&self.amiibo)
+    }
+
+    /// Clone the shared `dmnt:cht` [`CheatManager`] so the frontend/executor
+    /// can attach loaded cheats and toggle them live.
+    #[must_use]
+    pub fn cheat_manager(&self) -> SharedCheatManager {
+        Arc::clone(&self.cheat_manager)
     }
 
     /// Clone the shared [`HidState`] so the windowing frontend can inject live
@@ -844,7 +870,11 @@ impl ServiceHost {
 /// Register networking (`bsd:*`, `sfdnsres`, `nifm:*`, `nsd:*`, `ssl*`, `ldn:*`)
 /// and remaining Horizon OS system services (`mii:*`, `ldr:ro`, `ro:1`, `ncm`,
 /// `lr`, `nfp:*`, `nfc:user`, `nim*`, `olsc:u`, `usb:hs`, `wlan:inf`, `es`).
-fn register_networking_and_extra(server: &mut ServerManager, order: &mut Vec<String>) {
+fn register_networking_and_extra(
+    server: &mut ServerManager,
+    order: &mut Vec<String>,
+    amiibo: SharedAmiiboBridge,
+) {
     use crate::services::bsd::{BsdClient, BsdSocketTable};
     use crate::services::extra::{
         EsService, LrLocationResolverManager, MiiDatabaseState, MiiStaticService,
@@ -958,11 +988,12 @@ fn register_networking_and_extra(server: &mut ServerManager, order: &mut Vec<Str
         Box::new(|| Box::<LrLocationResolverManager>::default()),
     );
     for port in ["nfp:user", "nfp:sys", "nfc:user"] {
+        let bridge = Arc::clone(&amiibo);
         register_factory(
             server,
             order,
             port,
-            Box::new(|| Box::<NfpManager>::default()),
+            Box::new(move || Box::new(NfpManager::new(Arc::clone(&bridge)))),
         );
     }
     for port in ["nim", "nim:eca"] {

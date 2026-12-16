@@ -14,6 +14,7 @@
 
 pub mod application;
 pub mod audio;
+pub mod cheats;
 pub mod content;
 /// Diagnostic-only per-dispatch-unit Unicorn differential (`cpu-shadow` feature).
 #[cfg(feature = "cpu-shadow")]
@@ -30,3 +31,4 @@ pub mod ipc_bridge;
 pub mod jit_service;
 pub mod loader;
 pub mod mods;
+pub mod patches;

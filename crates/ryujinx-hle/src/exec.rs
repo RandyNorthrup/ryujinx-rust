@@ -221,6 +221,8 @@ pub struct SysmoduleExecutor {
     kernel: KernelContext,
     /// The owning process id (the main thread's process).
     pid: u64,
+    /// Virtual address space layout (code, heap, alias, stack, TLS, ASLR bounds).
+    layout: ryujinx_kernel::memory::AddressSpaceLayout,
     /// The guest threads the executor schedules; `threads[0]` is the main thread.
     threads: Vec<GuestThread>,
     /// Next per-thread TLS page to hand out (the main thread took the first slot).
@@ -230,6 +232,8 @@ pub struct SysmoduleExecutor {
     /// Shared cooperative stop flag so external callers (window close, GUI stop,
     /// headless cap) can cleanly halt all guest CPU threads.
     stop: Arc<AtomicBool>,
+    /// Shared cooperative pause flag (`F5`) parking guest CPU threads until resumed.
+    pause: Arc<AtomicBool>,
     /// Deterministic fingerprint of the loaded program image bytes (used to
     /// validate on-disk PPTC hot-function profiles across game updates).
     image_fingerprint: u64,
@@ -429,6 +433,7 @@ impl SysmoduleExecutor {
             title_id,
             kernel,
             pid,
+            layout,
             threads: vec![main_thread],
             // The main thread took the first TLS slot and the user
             // exception-context page the one after it; the next thread takes the
@@ -436,6 +441,7 @@ impl SysmoduleExecutor {
             next_tls: user_exception_context + TLS_PAGES * PAGE_SIZE,
             tls_region_end: layout.tls_io_region_end,
             stop: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
             image_fingerprint,
             pptc_cache_path: None,
         }
@@ -456,6 +462,13 @@ impl SysmoduleExecutor {
         Arc::clone(&self.stop)
     }
 
+    /// Shared cooperative pause flag (`F5`) suspending all guest CPU threads
+    /// until cleared.
+    #[must_use]
+    pub fn pause_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pause)
+    }
+
     /// Read-only access to the kernel servicing this process (for tests/setup).
     #[must_use]
     pub const fn kernel(&self) -> &KernelContext {
@@ -466,6 +479,18 @@ impl SysmoduleExecutor {
     #[must_use]
     pub const fn image_base(&self) -> u64 {
         self.image_base
+    }
+
+    /// The owning kernel process ID.
+    #[must_use]
+    pub const fn pid(&self) -> u64 {
+        self.pid
+    }
+
+    /// Virtual address space layout (code, heap, alias, stack, TLS, ASLR bounds).
+    #[must_use]
+    pub const fn layout(&self) -> ryujinx_kernel::memory::AddressSpaceLayout {
+        self.layout
     }
 
     /// Guest entry-point PC.
@@ -1390,6 +1415,9 @@ struct ThreadedShared {
     /// Set once any thread records a terminal condition; every dispatcher loop
     /// checks it between blocks and unwinds, and parked threads wake and stop.
     stop: Arc<AtomicBool>,
+    /// Set when the frontend pauses emulation (`F5`); guest threads sleep cleanly
+    /// between blocks until resumed or stopped.
+    pause: Arc<AtomicBool>,
     /// Shared JIT translator & executable code cache across all guest threads
     /// (eliminates per-thread 128 MiB mmaps and duplicate cross-thread compiles).
     translator: Arc<Translator>,
@@ -1583,6 +1611,7 @@ impl SysmoduleExecutor {
             space,
             kernel,
             pid,
+            layout: _,
             threads,
             mut next_tls,
             tls_region_end,
@@ -1592,6 +1621,7 @@ impl SysmoduleExecutor {
             title_id,
             entry: _,
             stop,
+            pause,
             image_fingerprint,
             pptc_cache_path,
         } = self;
@@ -1642,6 +1672,7 @@ impl SysmoduleExecutor {
             space,
             exit: Arc::new(Mutex::new(ExitState::default())),
             stop,
+            pause,
             translator,
             jit_l2,
             jit_epoch,
@@ -3187,6 +3218,14 @@ fn run_guest_host_thread(
     let mut spin_pos: usize = 0;
     let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
     while !shared.stop.load(Ordering::Acquire) {
+        if shared.pause.load(Ordering::Acquire) {
+            while shared.pause.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+        }
         if activity.sched_flags.load(Ordering::Relaxed) != 0
             || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
         {

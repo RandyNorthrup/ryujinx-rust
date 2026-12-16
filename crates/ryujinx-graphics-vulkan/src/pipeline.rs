@@ -2257,23 +2257,29 @@ impl VulkanPipeline {
             color_blends,
             u32::try_from(vp_count).unwrap_or(1),
         );
-        let vk_pipeline = self
-            .device
-            .pso_cache()
-            .get_or_create_graphics(
-                &self.device,
-                pso_key,
-                &GraphicsPipelineCreateInputs {
-                    stages: &state.modules,
-                    render_pass: target.render_pass,
-                },
-            )
-            .expect("cached graphics pipeline");
+        let (vk_pipeline, retired_pipes) = {
+            let mut cache = self.device.pso_cache();
+            let pipe = cache
+                .get_or_create_graphics(
+                    &self.device,
+                    pso_key,
+                    &GraphicsPipelineCreateInputs {
+                        stages: &state.modules,
+                        render_pass: target.render_pass,
+                    },
+                )
+                .expect("cached graphics pipeline");
+            let retired = cache.drain_retired();
+            (pipe, retired)
+        };
 
         // 7. Record into the batched command buffer.
         let dev = self.device.device();
         let tf_ext = self.device.transform_feedback_loader();
         let mut rec = self.device.recorder();
+        for res in retired_pipes {
+            rec.defer_drop(&self.device, res, 0);
+        }
 
         let est_uab = Self::estimated_uab_descriptors(&rec, &layout_entry, &state, &resolved);
         if est_uab > 0 {

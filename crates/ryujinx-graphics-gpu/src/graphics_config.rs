@@ -30,6 +30,8 @@ pub struct GraphicsConfig {
     pub cache_dir: Option<std::path::PathBuf>,
     /// Enables the shader cache.
     pub enable_shader_cache: bool,
+    /// Enables background/async shader & `VK_EXT_graphics_pipeline_library` pipeline compilation.
+    pub enable_async_shader_compile: bool,
     /// Enables shader SPIR-V compilation on Vulkan.
     pub enable_spirv_compilation_on_vulkan: bool,
     /// Enables recompression of compressed textures not natively supported by
@@ -52,6 +54,7 @@ impl Default for GraphicsConfig {
             title_id: None,
             cache_dir: None,
             enable_shader_cache: false,
+            enable_async_shader_compile: true,
             enable_spirv_compilation_on_vulkan: true,
             enable_texture_recompression: false,
             enable_color_space_passthrough: false,

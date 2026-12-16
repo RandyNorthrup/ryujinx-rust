@@ -23,23 +23,28 @@ use ryujinx_hle::application::{
     scan_package_metadata,
 };
 use ryujinx_hle::audio::{GuestAudioMemory, default_audio_driver};
+use ryujinx_hle::cheats::{CheatEngineHandle, CheatMemoryRegions, discover_title_cheats};
 use ryujinx_hle::exec::{ExitReason, SysmoduleExecutor};
 use ryujinx_hle::firmware::{
     Firmware, build_system_data_loader, load_key_set, load_shared_font, load_time_zone_database,
 };
 use ryujinx_hle::gpu_executor::{GpuExecutorHandle, GraphicsConfig, start_with_backend_and_config};
+use ryujinx_hle::patches::apply_pchtxt_mod_patches;
 use ryujinx_horizon::boot::{ApplicationSaveSizes, BootConfig, ServiceHost};
 use ryujinx_horizon::services::am::{
     SharedApplet, SharedUserChannelPersistence, UserChannelPersistence,
 };
-use ryujinx_horizon::services::display::{SharedDisplay, VsyncCompositor};
+use ryujinx_horizon::services::amiibo::{AmiiboTag, SharedAmiiboBridge};
+use ryujinx_horizon::services::display::{CompositorControl, SharedDisplay, VsyncCompositor};
+use ryujinx_horizon::services::dmnt::{CheatEntry, CheatProcessMetadata};
 use ryujinx_horizon::services::fs_proxy::{DataStorage, SystemDataStorageLoader};
 use ryujinx_horizon::services::gpu_backend::GpuChannelBackend;
 use ryujinx_horizon::services::hid::service::HidState;
 use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 use ryujinx_libhac::keys::KeySet;
 
-use crate::config::EmulatorConfig;
+use crate::config::{EmulatorConfig, sanitize_res_scale};
+use crate::discord::DiscordRpcGuard;
 use crate::test_harness::{
     AudioMetrics, AudioMetricsSnapshot, HarnessOutcome, MetricsAudioDriver, TestHarnessConfig,
     TestRunReport, spawn_monitor, write_report_json,
@@ -132,6 +137,32 @@ fn collect_rom_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Explicit CLI overrides applied on top of both global `Config.json` and
+/// per-game `games/<tid>/Config.json` profiles.
+#[derive(Debug, Clone, Default)]
+pub struct CliOverrides {
+    /// Explicit `--backend` override.
+    pub backend: Option<String>,
+    /// Explicit `--audio-backend` override.
+    pub audio_backend: Option<String>,
+    /// Explicit `--docked` / `--handheld` override.
+    pub docked: Option<bool>,
+    /// Explicit `--vsync-mode` override.
+    pub vsync_mode: Option<ryujinx_common::configuration::VSyncMode>,
+    /// Explicit `--custom-refresh-rate` override.
+    pub custom_refresh_rate: Option<u32>,
+    /// Explicit `--resolution-scale` override (`0.5..=8.0`).
+    pub resolution_scale: Option<f32>,
+    /// Explicit `--show-hud` override.
+    pub show_hud: Option<bool>,
+    /// Explicit `--no-async-shaders` override (`Some(false)`).
+    pub async_shaders: Option<bool>,
+    /// Explicit `--amiibo` path override.
+    pub amiibo_path: Option<PathBuf>,
+    /// Explicit `--enable-cheats` flag enabling all discovered cheats for the title.
+    pub enable_all_cheats: bool,
+}
+
 /// Options controlling a single emulation launch.
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
@@ -141,12 +172,6 @@ pub struct LaunchOptions {
     pub update_path: Option<PathBuf>,
     /// Optional explicit DLC NSPs to mount in addition to configured per-title DLCs.
     pub dlc_paths: Vec<PathBuf>,
-    /// Graphics backend identifier (`"vulkan"`, `"opengl"`, `"null"`).
-    pub backend: String,
-    /// Audio backend identifier (`"cpal"`, `"dummy"`).
-    pub audio_backend: String,
-    /// Docked vs handheld console mode.
-    pub docked: bool,
     /// Start fullscreen (windowed mode only).
     pub fullscreen: bool,
     /// Optional execution time cap in milliseconds (headless runs).
@@ -157,6 +182,56 @@ pub struct LaunchOptions {
     pub keys_dir: Option<PathBuf>,
     /// Automated testing harness configuration (scripted inputs, multi-screenshots, reports).
     pub harness: TestHarnessConfig,
+    /// Explicit CLI overrides taking precedence over per-game config profiles.
+    pub cli_overrides: CliOverrides,
+}
+
+impl LaunchOptions {
+    /// Resolves the effective configuration, graphics backend, and audio backend
+    /// for `title_id` using strict precedence:
+    /// `Global Config.json` < `Per-Game games/<tid>/Config.json` < `Explicit CLI Flags`.
+    #[must_use]
+    pub fn resolve_effective_config(
+        &self,
+        global: &EmulatorConfig,
+        data_dir: &Path,
+        title_id: u64,
+    ) -> (EmulatorConfig, String, String) {
+        let mut effective = global.effective_for_title(data_dir, title_id);
+        if let Some(d) = self.cli_overrides.docked {
+            effective.docked_mode = d;
+        }
+        if let Some(v) = self.cli_overrides.vsync_mode {
+            effective.vsync_mode = v;
+        }
+        if let Some(hz) = self.cli_overrides.custom_refresh_rate {
+            effective.custom_vsync_interval = hz.clamp(1, 1000);
+        }
+        if let Some(scale) = self.cli_overrides.resolution_scale {
+            effective.res_scale = sanitize_res_scale(scale);
+        }
+        if let Some(hud) = self.cli_overrides.show_hud {
+            effective.show_hud = hud;
+        }
+        if let Some(async_sh) = self.cli_overrides.async_shaders {
+            effective.enable_async_shader_compile = async_sh;
+        }
+        if let Some(ref amiibo) = self.cli_overrides.amiibo_path {
+            effective.selected_amiibo = Some(amiibo.clone());
+        }
+        let backend = self.cli_overrides.backend.clone().unwrap_or_else(|| {
+            match effective.graphics_backend {
+                ryujinx_common::configuration::GraphicsBackend::Vulkan => "vulkan".to_owned(),
+                ryujinx_common::configuration::GraphicsBackend::OpenGl => "opengl".to_owned(),
+            }
+        });
+        let audio_backend = self
+            .cli_overrides
+            .audio_backend
+            .clone()
+            .unwrap_or_else(|| effective.audio_backend.clone());
+        (effective, backend, audio_backend)
+    }
 }
 
 /// Outcome of a finished emulation run.
@@ -189,12 +264,22 @@ pub struct PreparedSession {
     pub backend_name: String,
     /// Initial docked vs handheld console mode.
     pub docked: bool,
+    /// Active internal resolution scale multiplier (`0.5..=8.0`).
+    pub res_scale: f32,
     /// Initial master audio volume (`0.0..=1.0`).
     pub audio_volume: f32,
+    /// Shared live VSync / Turbo / Pause compositor control block.
+    pub compositor_control: Arc<CompositorControl>,
+    /// Shared cooperative pause flag (`F5`) bound to the CPU executor.
+    pub pause: Arc<std::sync::atomic::AtomicBool>,
     /// Shared HID state handle for live keyboard/mouse/touch input forwarding.
     pub hid_state: Arc<Mutex<HidState>>,
     /// Shared display manager for live docked/handheld mode toggling.
     pub displays: SharedDisplay,
+    /// Shared virtual Amiibo / NFC tag bridge (`F6` quick scan / remove).
+    pub amiibo: SharedAmiiboBridge,
+    /// Pre-selected Amiibo tag for quick `F6` toggling.
+    pub default_amiibo: AmiiboTag,
     /// Shared applet state machine for live `OperationModeChanged` notifications.
     pub applet: SharedApplet,
     /// Live host audio driver for runtime volume/mute control.
@@ -215,6 +300,8 @@ pub struct PreparedSession {
     exec: SysmoduleExecutor,
     host: ServiceHost,
     _vsync: VsyncCompositor,
+    _cheats: Option<CheatEngineHandle>,
+    _discord: DiscordRpcGuard,
     _rom_backing: Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>,
 }
 
@@ -273,23 +360,39 @@ impl PreparedSession {
         let title_id = app.title_id;
         let tid_hex = format!("{title_id:016x}");
         let base_tid_hex = format!("{:016x}", title_id & !0xF);
+        let (effective_cfg, effective_backend, effective_audio_backend) =
+            opts.resolve_effective_config(config, data_dir, title_id);
+        let config = &effective_cfg;
 
-        // Apply enabled Atmosphere/Ryujinx ExeFS IPS/IPS32 mod patches.
-        if let Some(mod_names) = config
+        // Apply enabled Atmosphere/Ryujinx ExeFS IPS/IPS32 and IPSwitch `.pchtxt` mod patches.
+        let mod_dirs: Vec<PathBuf> = config
             .enabled_mods
             .get(&tid_hex)
             .or_else(|| config.enabled_mods.get(&base_tid_hex))
-        {
-            let mods_root = EmulatorConfig::title_mods_dir(data_dir, title_id & !0xF);
-            let mod_dirs: Vec<PathBuf> = mod_names
-                .iter()
-                .map(|name| mods_root.join(name))
-                .filter(|p| p.is_dir())
-                .collect();
-            let patched = apply_ips_mod_patches(&mut app.program, &mod_dirs);
-            if patched > 0 {
-                tracing::info!(title_id = %tid_hex, records = patched, "applied ExeFS IPS mod patches");
+            .map_or_else(Vec::new, |mod_names| {
+                let mods_root = EmulatorConfig::title_mods_dir(data_dir, title_id & !0xF);
+                mod_names
+                    .iter()
+                    .map(|name| mods_root.join(name))
+                    .filter(|p| p.is_dir())
+                    .collect()
+            });
+        if !mod_dirs.is_empty() {
+            let patched_ips = apply_ips_mod_patches(&mut app.program, &mod_dirs);
+            if patched_ips > 0 {
+                tracing::info!(title_id = %tid_hex, records = patched_ips, "applied ExeFS IPS mod patches");
             }
+        }
+        let global_exefs_patches = data_dir.join("mods/exefs_patches");
+        let patched_pchtxt = apply_pchtxt_mod_patches(
+            &mut app.program,
+            &mod_dirs,
+            global_exefs_patches
+                .is_dir()
+                .then_some(global_exefs_patches.as_path()),
+        );
+        if patched_pchtxt > 0 {
+            tracing::info!(title_id = %tid_hex, records = patched_pchtxt, "applied ExeFS .pchtxt mod patches");
         }
 
         let title_name = app
@@ -311,13 +414,18 @@ impl PreparedSession {
             title_id = format_args!("{title_id:016x}"),
             program_index,
             title = %title_name,
-            docked = opts.docked,
+            docked = config.docked_mode,
+            res_scale = config.res_scale,
+            vsync = ?config.vsync_mode,
+            per_game_profile = EmulatorConfig::has_game_override(data_dir, title_id),
+            enable_all_cheats = opts.cli_overrides.enable_all_cheats,
             exec_cap_ms = ?opts.exec_cap_ms,
             "preparing emulation session"
         );
 
         let mut exec = SysmoduleExecutor::load(&app.program);
         let stop = exec.stop_handle();
+        let pause = exec.pause_handle();
         if let Ok(mut uc) = user_channel.lock() {
             uc.set_restart_trigger(Some(Arc::clone(&stop)));
         }
@@ -331,7 +439,7 @@ impl PreparedSession {
             exec.set_pptc_cache_path(Some(pptc_path));
         }
         let view = exec.space().memory_view();
-        let res_scale = f32::from(u16::try_from(config.res_scale.clamp(1, 4)).unwrap_or(1));
+        let res_scale = sanitize_res_scale(config.res_scale);
         let gfx_config = GraphicsConfig {
             res_scale,
             max_anisotropy: config.max_anisotropy,
@@ -339,18 +447,36 @@ impl PreparedSession {
             title_id: (title_id != 0).then(|| format!("{title_id:016x}")),
             cache_dir: Some(data_dir.to_path_buf()),
             enable_shader_cache: config.enable_shader_cache,
-            enable_spirv_compilation_on_vulkan: !opts.backend.eq_ignore_ascii_case("opengl"),
+            enable_async_shader_compile: config.enable_async_shader_compile,
+            enable_spirv_compilation_on_vulkan: !effective_backend.eq_ignore_ascii_case("opengl"),
             ..GraphicsConfig::default()
         };
         let (gpu, vulkan_window) =
-            start_with_backend_and_config(&opts.backend, view.clone(), gfx_config);
+            start_with_backend_and_config(&effective_backend, view.clone(), gfx_config);
 
         if let Some(ref vw) = vulkan_window {
             apply_vulkan_window_settings(vw, config);
+            vw.set_hud_enabled(config.show_hud);
+            let vsync_label = match config.vsync_mode {
+                ryujinx_common::configuration::VSyncMode::Switch => "Switch".to_owned(),
+                ryujinx_common::configuration::VSyncMode::Unbounded => "Unbound".to_owned(),
+                ryujinx_common::configuration::VSyncMode::Custom => {
+                    format!("{}Hz", config.custom_vsync_interval)
+                }
+            };
+            vw.update_hud_metadata(|m| {
+                m.res_scale = res_scale;
+                m.docked = config.docked_mode;
+                m.vsync_label = vsync_label;
+                m.turbo = false;
+                m.turbo_multiplier = config.turbo_speed_multiplier;
+                m.paused = false;
+                m.backend_label = "VULKAN".to_owned();
+            });
         }
 
         let raw_audio_driver: Arc<dyn HardwareDeviceDriver> =
-            if opts.audio_backend.eq_ignore_ascii_case("dummy") {
+            if effective_audio_backend.eq_ignore_ascii_case("dummy") {
                 Arc::new(ryujinx_audio::backends::DummyHardwareDeviceDriver::new_paced())
             } else {
                 default_audio_driver()
@@ -375,14 +501,42 @@ impl PreparedSession {
         boot_config.user_channel = Some(Arc::clone(&user_channel));
 
         let host = ServiceHost::boot(boot_config);
-        host.set_docked(opts.docked);
+        host.set_docked(config.docked_mode);
 
         let hid_state = host.hid_state();
         {
             let mut hid = hid_state.lock();
             hid.keyboard_as_player1 = config.keyboard_as_player1;
+            hid.stick_deadzone = config.stick_deadzone.clamp(0.0, 0.5);
+            hid.gyro_sensitivity = config.gyro_sensitivity.clamp(0.1, 4.0);
+            hid.dsu_slot = config.dsu_slot & 0x3;
             for (btn, key_name) in &config.keyboard_bindings {
                 let _ = hid.keymap.apply_binding(btn, key_name);
+            }
+            if config.dsu_enabled {
+                match ryujinx_input::DsuMotionClient::start(
+                    &config.dsu_host,
+                    config.dsu_port,
+                    config.dsu_slot,
+                ) {
+                    Ok(client) => {
+                        tracing::info!(
+                            host = %config.dsu_host,
+                            port = config.dsu_port,
+                            slot = config.dsu_slot,
+                            "connected Cemuhook/DSU motion client"
+                        );
+                        hid.dsu_client = Some(Arc::new(client));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            host = %config.dsu_host,
+                            port = config.dsu_port,
+                            error = %err,
+                            "failed to start Cemuhook/DSU motion client"
+                        );
+                    }
+                }
             }
         }
 
@@ -476,17 +630,110 @@ impl PreparedSession {
 
         let save_sizes = build_save_sizes(app.control.as_ref());
         let _ = host.bind_application(title_id, &save_sizes);
+
+        // Attach Atmosphère Cheat Engine (`dmnt:cht`) when cheat definitions exist.
+        let main_mod = app.program.main_module();
+        let main_build_id = main_mod.map_or([0u8; 32], |m| m.build_id);
+        let main_bid_hex = main_mod.map(ryujinx_hle::loader::LoadedModule::build_id_short_hex);
+        let layout = exec.layout();
+        let main_offset = main_mod.map_or(0u64, |m| m.offset as u64);
+        let main_size = main_mod.map_or_else(|| app.program.size(), |m| m.size as u64);
+        let main_base = layout.code_region_start.saturating_add(main_offset);
+        let discovered_cheats = discover_title_cheats(data_dir, title_id, main_bid_hex.as_deref());
+        let cheat_engine = if discovered_cheats.is_empty() {
+            None
+        } else {
+            let enabled_names = config
+                .enabled_cheats
+                .get(&tid_hex)
+                .or_else(|| config.enabled_cheats.get(&base_tid_hex));
+            let entries: Vec<CheatEntry> = discovered_cheats
+                .iter()
+                .filter(|c| !c.master)
+                .map(|c| {
+                    let enabled = opts.cli_overrides.enable_all_cheats
+                        || enabled_names.is_some_and(|list| list.iter().any(|n| n == &c.name));
+                    CheatEntry {
+                        name: c.name.clone(),
+                        enabled,
+                    }
+                })
+                .collect();
+            let active_count = entries.iter().filter(|e| e.enabled).count();
+            let master_count = discovered_cheats.iter().filter(|c| c.master).count();
+            tracing::info!(
+                title_id = %tid_hex,
+                build_id = main_bid_hex.as_deref().unwrap_or(""),
+                total_cheats = entries.len(),
+                enabled_cheats = active_count,
+                master_codes = master_count,
+                "attached Atmosphère cheat engine (dmnt:cht)"
+            );
+            let cheat_mgr = host.cheat_manager();
+            cheat_mgr.lock().attach(
+                CheatProcessMetadata {
+                    title_id,
+                    process_id: exec.pid(),
+                    build_id: main_build_id,
+                    main_module_address: main_base,
+                    main_module_size: main_size,
+                },
+                entries,
+            );
+            let regions = CheatMemoryRegions {
+                main_base,
+                heap_base: layout.heap_region_start,
+                alias_base: layout.alias_region_start,
+                aslr_base: layout.aslr_region_start,
+            };
+            Some(CheatEngineHandle::start(
+                discovered_cheats,
+                regions,
+                exec.space().memory_view(),
+                cheat_mgr,
+                Arc::clone(&hid_state),
+            ))
+        };
+
+        let amiibo = host.amiibo();
+        let default_amiibo = config
+            .selected_amiibo
+            .as_deref()
+            .and_then(|p| match AmiiboTag::load_from_file(p) {
+                Ok(tag) => {
+                    tracing::info!(
+                        path = %p.display(),
+                        name = %tag.nickname,
+                        amiibo_id = %tag.amiibo_id_hex(),
+                        "loaded selected Amiibo tag"
+                    );
+                    if opts.cli_overrides.amiibo_path.is_some() {
+                        amiibo.lock().scan_tag(tag.clone());
+                    }
+                    Some(tag)
+                }
+                Err(err) => {
+                    tracing::warn!(path = %p.display(), error = %err, "failed to load selected Amiibo");
+                    None
+                }
+            })
+            .unwrap_or_default();
+
         let displays = host.displays();
         let applet = host.applet();
-        let vsync = VsyncCompositor::start_for_displays_with_mode(
-            host.displays(),
+        let compositor_control = Arc::new(CompositorControl::new(
             config.vsync_mode,
             config.custom_vsync_interval,
+            config.turbo_speed_multiplier,
+        ));
+        let vsync = VsyncCompositor::start_for_displays_with_control(
+            host.displays(),
+            Arc::clone(&compositor_control),
         );
 
-        let backend_name = if opts.backend.eq_ignore_ascii_case("null") {
+        let backend_name = if effective_backend.eq_ignore_ascii_case("null") {
             "Null".to_owned()
-        } else if opts.backend.eq_ignore_ascii_case("opengl") && vulkan_window.is_none() {
+        } else if effective_backend.eq_ignore_ascii_case("opengl") && vulkan_window.is_none() {
             "OpenGL".to_owned()
         } else if vulkan_window.is_some() {
             "Vulkan".to_owned()
@@ -499,14 +746,27 @@ impl PreparedSession {
             harness.single_screenshot = parse_screenshot_env();
         }
 
+        let discord = DiscordRpcGuard::start(
+            config.enable_discord_rpc,
+            title_name.clone(),
+            backend_name.clone(),
+            res_scale,
+            config.docked_mode,
+        );
+
         Ok(Self {
             title_id,
             title_name,
             backend_name,
-            docked: opts.docked,
+            docked: config.docked_mode,
+            res_scale,
             audio_volume,
+            compositor_control,
+            pause,
             hid_state,
             displays,
+            amiibo,
+            default_amiibo,
             applet,
             audio_driver,
             audio_metrics,
@@ -519,6 +779,8 @@ impl PreparedSession {
             exec,
             host,
             _vsync: vsync,
+            _cheats: cheat_engine,
+            _discord: discord,
             _rom_backing: rom_backing,
         })
     }
@@ -960,4 +1222,57 @@ pub fn save_screenshot_png(
     img.save(path)
         .with_context(|| format!("write screenshot {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use ryujinx_common::configuration::{GraphicsBackend, VSyncMode};
+
+    use super::{CliOverrides, LaunchOptions};
+    use crate::config::{EmulatorConfig, GameConfigOverride};
+    use crate::test_harness::TestHarnessConfig;
+
+    #[test]
+    fn effective_config_precedence_global_per_game_cli() {
+        let dir = std::env::temp_dir().join(format!("ryujinx_prec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tid = 0x0100_1234_5678_0000_u64;
+        let global = EmulatorConfig::default(); // docked=true, res_scale=1.0, vsync=Switch
+        let ov = GameConfigOverride {
+            docked_mode: Some(false),
+            res_scale: Some(2.0),
+            vsync_mode: Some(VSyncMode::Unbounded),
+            graphics_backend: Some(GraphicsBackend::OpenGl),
+            ..GameConfigOverride::default()
+        };
+        ov.save(&dir, tid).unwrap();
+
+        let opts = LaunchOptions {
+            rom_path: PathBuf::from("game.nsp"),
+            update_path: None,
+            dlc_paths: Vec::new(),
+            fullscreen: false,
+            exec_cap_ms: None,
+            firmware_dir: None,
+            keys_dir: None,
+            harness: TestHarnessConfig::default(),
+            cli_overrides: CliOverrides {
+                resolution_scale: Some(1.5),        // CLI beats per-game 2.0
+                backend: Some("vulkan".to_owned()), // CLI beats per-game OpenGL
+                ..CliOverrides::default()
+            },
+        };
+        let (eff, backend, audio) = opts.resolve_effective_config(&global, &dir, tid);
+        assert!(!eff.docked_mode); // per-game beats global
+        assert_eq!(eff.vsync_mode, VSyncMode::Unbounded); // per-game beats global
+        assert!((eff.res_scale - 1.5).abs() < 1e-5); // CLI beats per-game
+        assert_eq!(backend, "vulkan"); // CLI beats per-game
+        assert_eq!(audio, "cpal"); // global inherited
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

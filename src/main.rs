@@ -14,9 +14,11 @@
 mod app;
 mod cli;
 mod config;
+mod discord;
 mod emulator;
 mod gui;
 mod locale;
+mod save_manager;
 mod test_harness;
 mod window;
 

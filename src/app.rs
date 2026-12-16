@@ -5,12 +5,11 @@
 
 use anyhow::Result;
 use clap::Parser;
-use ryujinx_common::configuration::GraphicsBackend;
 use tracing_subscriber::EnvFilter;
 
 use crate::cli::{CliArgs, CliAudioBackend};
 use crate::config::{EmulatorConfig, install_firmware, install_keys};
-use crate::emulator::{LaunchOptions, run_headless, scan_game_library};
+use crate::emulator::{CliOverrides, LaunchOptions, run_headless, scan_game_library};
 use crate::gui::run_gui;
 use crate::test_harness::{InputScript, TestHarnessConfig};
 use crate::window::run_windowed;
@@ -33,18 +32,11 @@ pub fn run() -> Result<()> {
     let (data_dir, mode) =
         EmulatorConfig::resolve_data_dir(args.root_data_dir.as_deref(), args.portable);
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
-    if let Some(vsync) = args.vsync_mode {
-        config.vsync_mode = match vsync {
-            crate::cli::CliVSyncMode::Switch => ryujinx_common::configuration::VSyncMode::Switch,
-            crate::cli::CliVSyncMode::Unbounded => {
-                ryujinx_common::configuration::VSyncMode::Unbounded
-            }
-            crate::cli::CliVSyncMode::Custom => ryujinx_common::configuration::VSyncMode::Custom,
-        };
-    }
-    if let Some(hz) = args.custom_refresh_rate {
-        config.custom_vsync_interval = hz.clamp(1, 1000);
-    }
+    let cli_vsync = args.vsync_mode.map(|vsync| match vsync {
+        crate::cli::CliVSyncMode::Switch => ryujinx_common::configuration::VSyncMode::Switch,
+        crate::cli::CliVSyncMode::Unbounded => ryujinx_common::configuration::VSyncMode::Unbounded,
+        crate::cli::CliVSyncMode::Custom => ryujinx_common::configuration::VSyncMode::Custom,
+    });
 
     if let Some(ref keys_src) = args.install_keys {
         let dest = install_keys(keys_src, &data_dir)?;
@@ -100,28 +92,6 @@ pub fn run() -> Result<()> {
     }
 
     if let Some(rom_path) = args.rom {
-        let backend = args.backend.map_or_else(
-            || match config.graphics_backend {
-                GraphicsBackend::Vulkan => "vulkan".to_owned(),
-                GraphicsBackend::OpenGl => "opengl".to_owned(),
-            },
-            |b| b.as_str().to_owned(),
-        );
-        let audio_backend = args.audio_backend.map_or_else(
-            || config.audio_backend.clone(),
-            |a| match a {
-                CliAudioBackend::Cpal => "cpal".to_owned(),
-                CliAudioBackend::Dummy => "dummy".to_owned(),
-            },
-        );
-        let docked = if args.docked {
-            true
-        } else if args.handheld {
-            false
-        } else {
-            config.docked_mode
-        };
-
         let input_script_spec = args
             .input_script
             .or_else(|| std::env::var("RYUJINX_INPUT_SCRIPT").ok());
@@ -140,18 +110,38 @@ pub fn run() -> Result<()> {
             shot_seq_start: 0,
         };
 
+        let cli_overrides = CliOverrides {
+            backend: args.backend.map(|b| b.as_str().to_owned()),
+            audio_backend: args.audio_backend.map(|a| match a {
+                CliAudioBackend::Cpal => "cpal".to_owned(),
+                CliAudioBackend::Dummy => "dummy".to_owned(),
+            }),
+            docked: if args.docked {
+                Some(true)
+            } else if args.handheld {
+                Some(false)
+            } else {
+                None
+            },
+            vsync_mode: cli_vsync,
+            custom_refresh_rate: args.custom_refresh_rate,
+            resolution_scale: args.resolution_scale,
+            show_hud: args.show_hud.then_some(true),
+            async_shaders: args.no_async_shaders.then_some(false),
+            amiibo_path: args.amiibo,
+            enable_all_cheats: args.enable_cheats,
+        };
+
         let opts = LaunchOptions {
             rom_path,
             update_path: args.update,
             dlc_paths: args.dlcs,
-            backend,
-            audio_backend,
-            docked,
             fullscreen: args.fullscreen,
             exec_cap_ms: args.exec_cap_ms,
             firmware_dir: args.firmware,
             keys_dir: args.keys,
             harness,
+            cli_overrides,
         };
 
         if args.headless {

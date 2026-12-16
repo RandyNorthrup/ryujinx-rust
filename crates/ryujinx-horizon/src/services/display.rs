@@ -9,11 +9,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use ryujinx_common::configuration::VSyncMode;
 
 use super::binder::HosBinderDriver;
 use super::buffer_queue::BufferQueue;
@@ -25,6 +26,135 @@ use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
 /// display layers (both composite onto the same display registry, as `vi` and
 /// `am` share one `SurfaceFlinger` on hardware).
 pub type SharedDisplay = Arc<Mutex<DisplayManager>>;
+
+/// Live atomic control block shared between the frontend hotkeys and the
+/// running [`VsyncCompositor`] thread for mid-game VSync switching (`F1`),
+/// Turbo Mode (`F4`), and Pause/Resume (`F5`).
+#[derive(Debug)]
+pub struct CompositorControl {
+    /// Encoded [`VSyncMode`]: `0 = Switch`, `1 = Unbounded`, `2 = Custom`.
+    vsync_mode: AtomicU8,
+    /// Custom target refresh rate in Hz (`1..=1000`).
+    custom_vsync_hz: AtomicU32,
+    /// Whether Turbo Mode is currently active (`F4`).
+    turbo_enabled: AtomicBool,
+    /// Turbo speed multiplier encoded as hundredths (`200` = `2.00x`).
+    turbo_multiplier_x100: AtomicU32,
+    /// Whether emulation presentation/VSync is currently paused (`F5`).
+    paused: AtomicBool,
+}
+
+impl CompositorControl {
+    const VSYNC_SWITCH: u8 = 0;
+    const VSYNC_UNBOUNDED: u8 = 1;
+    const VSYNC_CUSTOM: u8 = 2;
+
+    /// Creates a new control block initialized to `(vsync_mode, custom_vsync_hz, turbo_multiplier)`.
+    #[must_use]
+    pub fn new(vsync_mode: VSyncMode, custom_vsync_hz: u32, turbo_multiplier: f32) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mult_x100 = (turbo_multiplier.clamp(1.25, 4.0) * 100.0).round() as u32;
+        Self {
+            vsync_mode: AtomicU8::new(Self::encode_mode(vsync_mode)),
+            custom_vsync_hz: AtomicU32::new(custom_vsync_hz.clamp(1, 1000)),
+            turbo_enabled: AtomicBool::new(false),
+            turbo_multiplier_x100: AtomicU32::new(mult_x100.clamp(125, 400)),
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    const fn encode_mode(mode: VSyncMode) -> u8 {
+        match mode {
+            VSyncMode::Switch => Self::VSYNC_SWITCH,
+            VSyncMode::Unbounded => Self::VSYNC_UNBOUNDED,
+            VSyncMode::Custom => Self::VSYNC_CUSTOM,
+        }
+    }
+
+    /// Returns the active [`VSyncMode`].
+    #[must_use]
+    pub fn vsync_mode(&self) -> VSyncMode {
+        match self.vsync_mode.load(Ordering::Acquire) {
+            Self::VSYNC_UNBOUNDED => VSyncMode::Unbounded,
+            Self::VSYNC_CUSTOM => VSyncMode::Custom,
+            _ => VSyncMode::Switch,
+        }
+    }
+
+    /// Updates the active [`VSyncMode`] live.
+    pub fn set_vsync_mode(&self, mode: VSyncMode) {
+        self.vsync_mode
+            .store(Self::encode_mode(mode), Ordering::Release);
+    }
+
+    /// Cycles VSync mode `Switch -> Unbounded -> Custom -> Switch` and returns
+    /// the newly active mode.
+    pub fn cycle_vsync_mode(&self) -> VSyncMode {
+        let next = match self.vsync_mode() {
+            VSyncMode::Switch => VSyncMode::Unbounded,
+            VSyncMode::Unbounded => VSyncMode::Custom,
+            VSyncMode::Custom => VSyncMode::Switch,
+        };
+        self.set_vsync_mode(next);
+        next
+    }
+
+    /// Returns the configured custom refresh rate in Hz.
+    #[must_use]
+    pub fn custom_vsync_hz(&self) -> u32 {
+        self.custom_vsync_hz.load(Ordering::Acquire).clamp(1, 1000)
+    }
+
+    /// Returns whether Turbo Mode (`F4`) is active.
+    #[must_use]
+    pub fn turbo_enabled(&self) -> bool {
+        self.turbo_enabled.load(Ordering::Acquire)
+    }
+
+    /// Toggles Turbo Mode and returns the new active state.
+    pub fn toggle_turbo(&self) -> bool {
+        !self.turbo_enabled.fetch_xor(true, Ordering::AcqRel)
+    }
+
+    /// Returns the configured Turbo Mode speed multiplier (`1.25..=4.0`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn turbo_multiplier(&self) -> f32 {
+        self.turbo_multiplier_x100.load(Ordering::Acquire) as f32 / 100.0
+    }
+
+    /// Returns whether VSync/presentation is currently paused (`F5`).
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Sets the paused state live.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    /// Computes the effective `(force_unbounded, frame_interval_ns)` for the
+    /// compositor's next refresh tick, factoring in VSync mode and Turbo Mode.
+    #[must_use]
+    pub fn effective_pacing(&self) -> (bool, u64) {
+        let mode = self.vsync_mode();
+        let turbo = self.turbo_enabled();
+        let base_ns = match mode {
+            VSyncMode::Custom => 1_000_000_000 / u64::from(self.custom_vsync_hz()),
+            VSyncMode::Switch | VSyncMode::Unbounded => VsyncCompositor::FRAME_INTERVAL_NS,
+        };
+        if mode == VSyncMode::Unbounded {
+            return (true, base_ns);
+        }
+        if turbo {
+            let mult = u64::from(self.turbo_multiplier_x100.load(Ordering::Acquire).max(100));
+            let scaled = base_ns.saturating_mul(100) / mult;
+            return (false, scaled.max(1_000_000));
+        }
+        (false, base_ns)
+    }
+}
 
 /// Drives `SurfaceFlinger` display composition and vsync at 60 Hz on a
 /// dedicated thread.
@@ -38,6 +168,7 @@ pub type SharedDisplay = Arc<Mutex<DisplayManager>>;
 /// it lives exactly as long as the guest run it backs.
 pub struct VsyncCompositor {
     stop: Arc<AtomicBool>,
+    control: Arc<CompositorControl>,
     displays: Option<SharedDisplay>,
     handle: Option<JoinHandle<()>>,
 }
@@ -129,11 +260,20 @@ impl VsyncCompositor {
                 }
             })
             .expect("spawn vsync compositor thread");
+        let control = Arc::new(CompositorControl::new(VSyncMode::Switch, 60, 2.0));
         Self {
             stop,
+            control,
             displays: None,
             handle: Some(handle),
         }
+    }
+
+    /// Returns the shared live [`CompositorControl`] handle for mid-game VSync,
+    /// Turbo, and Pause toggling.
+    #[must_use]
+    pub fn control(&self) -> Arc<CompositorControl> {
+        Arc::clone(&self.control)
     }
 
     /// Start the `SurfaceFlinger` compositor thread bound to `displays`,
@@ -167,22 +307,33 @@ impl VsyncCompositor {
     #[must_use]
     pub fn start_for_displays_with_mode(
         displays: SharedDisplay,
-        vsync_mode: ryujinx_common::configuration::VSyncMode,
+        vsync_mode: VSyncMode,
         custom_vsync_hz: u32,
     ) -> Self {
-        use ryujinx_common::configuration::VSyncMode;
+        Self::start_for_displays_with_control(
+            displays,
+            Arc::new(CompositorControl::new(vsync_mode, custom_vsync_hz, 2.0)),
+        )
+    }
 
+    /// Start the `SurfaceFlinger` compositor thread driven by a live shared
+    /// [`CompositorControl`] block (supporting runtime VSync cycling, Turbo
+    /// Mode, and Pause/Resume).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host cannot spawn the compositor thread.
+    #[must_use]
+    pub fn start_for_displays_with_control(
+        displays: SharedDisplay,
+        control: Arc<CompositorControl>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let control_thread = Arc::clone(&control);
         let displays_thread = Arc::clone(&displays);
         let vsync = displays.lock().vsync_event();
         displays.lock().set_compositor_active(true);
-
-        let frame_interval_ns = match vsync_mode {
-            VSyncMode::Custom => 1_000_000_000 / u64::from(custom_vsync_hz.clamp(1, 1000)),
-            VSyncMode::Switch | VSyncMode::Unbounded => Self::FRAME_INTERVAL_NS,
-        };
-        let force_unbounded = vsync_mode == VSyncMode::Unbounded;
 
         let handle = thread::Builder::new()
             .name("vsync-compositor".to_owned())
@@ -193,12 +344,24 @@ impl VsyncCompositor {
                 displays_thread
                     .lock()
                     .set_compositor_thread(Some(thread::current()));
-                let mut swap_interval: i32 = if force_unbounded { 0 } else { 1 };
+                let (init_unbounded, init_interval_ns) = control_thread.effective_pacing();
+                let mut swap_interval: i32 = if init_unbounded { 0 } else { 1 };
                 let mut swap_interval_delay: i32 = 0;
                 let mut next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
-                    .saturating_add(frame_interval_ns);
+                    .saturating_add(init_interval_ns);
 
                 while !stop_thread.load(Ordering::Acquire) {
+                    if control_thread.paused() {
+                        thread::sleep(Duration::from_millis(10));
+                        let (_, interval_ns) = control_thread.effective_pacing();
+                        next_vsync_guest_ns = PerformanceCounter::guest_elapsed_nanoseconds()
+                            .saturating_add(interval_ns);
+                        continue;
+                    }
+
+                    let (force_unbounded, frame_interval_ns) = control_thread.effective_pacing();
+                    let turbo_active = control_thread.turbo_enabled();
+
                     if force_unbounded || swap_interval == 0 {
                         // Host VSync Unbounded or guest `swap_interval == 0`:
                         // compose immediately as buffers arrive, waking on
@@ -231,7 +394,11 @@ impl VsyncCompositor {
                     if swap_interval_delay <= 0 {
                         if let Some(next_si) = super::binder::compose_one_frame(&displays_thread) {
                             swap_interval = next_si.max(0);
-                            swap_interval_delay = (swap_interval - 1).max(0);
+                            swap_interval_delay = if turbo_active {
+                                0
+                            } else {
+                                (swap_interval - 1).max(0)
+                            };
                         }
                     } else {
                         swap_interval_delay -= 1;
@@ -251,6 +418,7 @@ impl VsyncCompositor {
             .expect("spawn vsync compositor thread");
         Self {
             stop,
+            control,
             displays: Some(displays),
             handle: Some(handle),
         }
@@ -1777,5 +1945,29 @@ mod tests {
                 "dropping compositor must deactivate cleanly"
             );
         }
+    }
+
+    #[test]
+    fn compositor_control_cycles_vsync_turbo_and_pause() {
+        use ryujinx_common::configuration::VSyncMode;
+
+        let ctrl = super::CompositorControl::new(VSyncMode::Switch, 120, 2.0);
+        assert_eq!(ctrl.vsync_mode(), VSyncMode::Switch);
+        assert_eq!(ctrl.effective_pacing(), (false, 16_666_667));
+
+        assert!(ctrl.toggle_turbo());
+        assert_eq!(ctrl.effective_pacing(), (false, 8_333_333));
+        assert!(!ctrl.toggle_turbo());
+
+        assert_eq!(ctrl.cycle_vsync_mode(), VSyncMode::Unbounded);
+        assert!(ctrl.effective_pacing().0);
+        assert_eq!(ctrl.cycle_vsync_mode(), VSyncMode::Custom);
+        assert_eq!(ctrl.effective_pacing(), (false, 1_000_000_000 / 120));
+        assert_eq!(ctrl.cycle_vsync_mode(), VSyncMode::Switch);
+
+        ctrl.set_paused(true);
+        assert!(ctrl.paused());
+        ctrl.set_paused(false);
+        assert!(!ctrl.paused());
     }
 }

@@ -1540,7 +1540,15 @@ pub fn apply_ips_mod_patches(program: &mut ProgramImage, mod_dirs: &[std::path::
             files.sort();
             for path in files {
                 if let Ok(patch_bytes) = std::fs::read(&path) {
-                    applied += apply_single_ips(&mut program.bytes, &patch_bytes);
+                    let target_offset = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|stem| program.find_module_by_build_id(stem))
+                        .or_else(|| program.main_module())
+                        .map_or(0, |m| m.offset);
+                    if let Some(mod_slice) = program.bytes.get_mut(target_offset..) {
+                        applied += apply_single_ips(mod_slice, &patch_bytes);
+                    }
                 }
             }
         }

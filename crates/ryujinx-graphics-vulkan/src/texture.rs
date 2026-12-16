@@ -1386,10 +1386,33 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         {
             return;
         }
+        // Verify Vulkan format properties support `vkCmdBlitImage` (e.g., depth/stencil
+        // or exotic formats may lack BLIT_SRC/BLIT_DST on some drivers).
+        // SAFETY: instance and physical device handles are live for `self.device`'s lifetime.
+        let (src_props, dst_props) = unsafe {
+            let inst = self.device.instance();
+            let pd = self.device.physical_device();
+            (
+                inst.get_physical_device_format_properties(pd, self.vk_format),
+                inst.get_physical_device_format_properties(pd, dest.vk_format),
+            )
+        };
+        if !src_props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::BLIT_SRC)
+            || !dst_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::BLIT_DST)
+        {
+            return;
+        }
         let allow_linear = linear_filter
             && self.aspect == vk::ImageAspectFlags::COLOR
             && !vk_format_is_integer(self.vk_format)
-            && !vk_format_is_integer(dest.vk_format);
+            && !vk_format_is_integer(dest.vk_format)
+            && src_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
         self.device
             .blit_image(
                 (

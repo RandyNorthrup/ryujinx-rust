@@ -316,6 +316,7 @@ impl<R: Renderer> InlineToMemoryClass<R> {
                                 false,
                             );
                         if host_compatible
+                            && (target.scale_factor() - 1.0).abs() <= f32::EPSILON
                             && self.dst_x % bpp == 0
                             && self.line_length_in % bpp == 0
                         {

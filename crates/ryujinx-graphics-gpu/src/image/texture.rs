@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
 use ryujinx_graphics_gal::Texture as _;
-use ryujinx_graphics_gal::{Capabilities, Format, Renderer, Target, TextureCreateInfo};
+use ryujinx_graphics_gal::{Capabilities, Extents2D, Format, Renderer, Target, TextureCreateInfo};
 use ryujinx_graphics_texture::decoders::{astc, bc6, bc7, bcn, etc2};
 use ryujinx_graphics_texture::layout_converter::{
     convert_block_linear_to_linear_multilevel, convert_linear_strided_to_linear,
@@ -424,6 +424,11 @@ impl<R: Renderer> Texture<R> {
         let depth = info.get_depth();
         let layers = info.get_layers();
         let can_force_aniso = can_texture_force_anisotropy(&info);
+        let scale_factor = if scale_mode == TextureScaleMode::Scaled {
+            context.config().res_scale
+        } else {
+            1.0
+        };
 
         let tex = Arc::new(Self {
             context,
@@ -441,7 +446,7 @@ impl<R: Renderer> Texture<R> {
                 depth,
                 layers,
                 can_force_anisotropy: can_force_aniso,
-                scale_factor: 1.0,
+                scale_factor,
                 scale_mode,
                 has_data: false,
                 dirty: true,
@@ -1032,6 +1037,43 @@ impl<R: Renderer> Texture<R> {
         if std::ptr::eq(self, dest) {
             return false;
         }
+        let src_scale = self.scale_factor();
+        let dst_scale = dest.scale_factor();
+        let src_info = self.info();
+        let dst_info = dest.info();
+        let needs_scale_blit = (src_scale - dst_scale).abs() > f32::EPSILON
+            && can_scale_blit_info(&src_info)
+            && can_scale_blit_info(&dst_info)
+            && src_info.format_info.format.is_depth_or_stencil()
+                == dst_info.format_info.format.is_depth_or_stencil();
+        if needs_scale_blit {
+            let caps = self.context.capabilities();
+            let src_ci = get_create_info(&src_info, &caps, src_scale);
+            let dst_ci = get_create_info(&dst_info, &caps, dst_scale);
+            let linear_filter = !src_info.format_info.format.is_depth_or_stencil();
+            return self.with_host_texture(|src_host| {
+                let Some(src_host) = src_host else {
+                    return false;
+                };
+                dest.with_host_texture(|dst_host| {
+                    let Some(dst_host) = dst_host else {
+                        return false;
+                    };
+                    blit_single_slice(
+                        src_host,
+                        &src_ci,
+                        src_layer,
+                        src_level,
+                        dst_host,
+                        &dst_ci,
+                        dst_layer,
+                        dst_level,
+                        linear_filter,
+                    );
+                    true
+                })
+            });
+        }
         self.with_host_texture(|src_host| {
             let Some(src_host) = src_host else {
                 return false;
@@ -1515,6 +1557,46 @@ impl<R: Renderer> Texture<R> {
         }
     }
 
+    /// Uploads 1x host-compatible texel bytes to the host texture, routing
+    /// through a 1x staging texture and GPU scale blit whenever this texture
+    /// is resolution-scaled (`scale_factor != 1.0`).
+    fn upload_1x_host_data(&self, host_data: Vec<u8>) -> bool {
+        let mut state = self.state.write();
+        if state.host_texture.is_none() {
+            return false;
+        }
+        let scale = state.scale_factor;
+        if (scale - 1.0).abs() <= f32::EPSILON {
+            if let Some(host_texture) = state.host_texture.as_ref() {
+                host_texture.set_data(host_data);
+                return true;
+            }
+            return false;
+        }
+        let info = state.info;
+        let caps = self.context.capabilities();
+        let src_ci = get_create_info(&info, &caps, 1.0);
+        let dst_ci = get_create_info(&info, &caps, scale);
+        if state.set_host_texture.is_none() {
+            state.set_host_texture = Some(self.context.renderer().create_texture(src_ci));
+        }
+        let TextureState {
+            host_texture,
+            set_host_texture,
+            ..
+        } = &*state;
+        if let (Some(host_tex), Some(staging)) = (host_texture.as_ref(), set_host_texture.as_ref())
+        {
+            staging.set_data(host_data);
+            if can_scale_blit_info(&info) {
+                blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Uploads already-deswizzled linear texel bytes for this texture,
     /// converting host-incompatible formats (e.g. R5G6B5/R4G4B4A4/BCn/ASTC)
     /// before handing the bytes to the host texture (mirrors C#
@@ -1537,14 +1619,7 @@ impl<R: Renderer> Texture<R> {
             },
             &self.context.capabilities(),
         );
-        let uploaded = self.with_host_texture(|host_texture| {
-            if let Some(host_texture) = host_texture {
-                host_texture.set_data(host_data);
-                true
-            } else {
-                false
-            }
-        });
+        let uploaded = self.upload_1x_host_data(host_data);
         if uploaded {
             self.state.write().has_data = true;
         }
@@ -1553,17 +1628,12 @@ impl<R: Renderer> Texture<R> {
 
     /// Fully synchronizes guest -> host memory: reads the texture's guest data,
     /// deswizzles it into the host layout, and uploads it to the host texture.
-    /// Mirrors C# `Texture.SynchronizeFull`; the ASTC byte-comparison upload skip
-    /// and the resolution-scaled upload path are C# optimizations not yet
-    /// implemented here (it always uploads the full converted data).
+    /// Mirrors C# `Texture.SynchronizeFull`, routing through a 1x staging
+    /// texture + GPU scale blit when `scale_factor != 1.0`.
     pub fn synchronize_full(&self) {
         let data = self.physical_memory.get_span_multi(&self.range(), false);
         let host_data = self.convert_to_host_compatible_format(&data, 0, false);
-        self.with_host_texture(|host_texture| {
-            if let Some(host_texture) = host_texture {
-                host_texture.set_data(host_data);
-            }
-        });
+        let _ = self.upload_1x_host_data(host_data);
         self.state.write().has_data = true;
     }
 
@@ -1727,19 +1797,47 @@ impl<R: Renderer> Texture<R> {
 
     /// Reads the host texture's pixels and re-swizzles them into the texture's
     /// guest memory layout, returning the guest-layout bytes. Mirrors C#
-    /// `Texture.GetTextureDataFromGpu` at 1x resolution.
-    ///
-    /// The resolution-scaled and blacklist (un-scale-for-readback) paths are
-    /// not yet implemented: they require the upscaling subsystem, which this
-    /// port has not built. Readback always runs at the texture's stored (1x)
-    /// host data. If no host texture is allocated, the zero-filled guest buffer
-    /// is returned unchanged.
+    /// `Texture.GetTextureDataFromGpu`, down/up-blitting through a cached 1x
+    /// flush texture whenever `scale_factor != 1.0`. If no host texture is
+    /// allocated, the zero-filled guest buffer is returned unchanged.
     #[must_use]
     pub fn get_texture_data_from_gpu(&self) -> Vec<u8> {
         let mut output = vec![0u8; self.range().total_size() as usize];
-        let data = self.with_host_texture(|host_texture| {
-            host_texture.map_or_else(Vec::new, ryujinx_graphics_gal::Texture::get_data)
-        });
+        let data = {
+            let mut state = self.state.write();
+            if state.host_texture.is_none() {
+                Vec::new()
+            } else if (state.scale_factor - 1.0).abs() <= f32::EPSILON {
+                state
+                    .host_texture
+                    .as_ref()
+                    .map_or_else(Vec::new, ryujinx_graphics_gal::Texture::get_data)
+            } else {
+                let info = state.info;
+                let scale = state.scale_factor;
+                let caps = self.context.capabilities();
+                let src_ci = get_create_info(&info, &caps, scale);
+                let dst_ci = get_create_info(&info, &caps, 1.0);
+                if state.flush_host_texture.is_none() {
+                    state.flush_host_texture = Some(self.context.renderer().create_texture(dst_ci));
+                }
+                let TextureState {
+                    host_texture,
+                    flush_host_texture,
+                    ..
+                } = &*state;
+                if let (Some(host_tex), Some(flush_tex)) =
+                    (host_texture.as_ref(), flush_host_texture.as_ref())
+                {
+                    if can_scale_blit_info(&info) {
+                        blit_host_texture_scaled(host_tex, &src_ci, flush_tex, &dst_ci, &info);
+                    }
+                    flush_tex.get_data()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
         if !data.is_empty() {
             self.convert_from_host_compatible_format(&mut output, &data, 0, false);
         }
@@ -2032,42 +2130,149 @@ impl<R: Renderer> Texture<R> {
     /// Blacklists this texture from scaling and resets scale to 1. Mirrors C#
     /// `Texture.BlacklistScale`.
     pub fn blacklist_scale(&self) {
+        if let Some(parent) = self.parent_storage.read().clone() {
+            parent.blacklist_scale();
+            return;
+        }
         self.state.write().scale_mode = TextureScaleMode::Blacklisted;
         self.set_scale(1.0);
     }
 
-    /// Sets the resolution scale of this texture and its views. Mirrors the
-    /// state half of C# `Texture.SetScale`: the scale-mode transition
-    /// (`Blacklisted`/`Undesired` stay unscaled, everything else becomes
-    /// `Scaled`) and the scale-factor update, propagated to the child views.
-    ///
-    /// The C# method additionally re-creates the host texture at the new scale
-    /// (`GetScaledHostTexture` + `ReplaceStorage`, copying the current
-    /// contents) and forwards view calls to the storage texture; both depend on
-    /// the resolution-upscaling subsystem, which this port has not built (see
-    /// [`get_texture_data_from_gpu`](Self::get_texture_data_from_gpu)). At the
-    /// default 1x resolution scale the host texture never changes size, so the
-    /// state transition here is the complete behavior.
+    /// Propagates resolution scaling state between two textures (e.g. MSAA
+    /// copies or DMA texture-to-texture copies). Mirrors C#
+    /// `Texture.PropagateScale`.
+    pub fn propagate_scale(&self, other: &Self) {
+        let self_mode = self.scale_mode();
+        let other_mode = other.scale_mode();
+        if self_mode == TextureScaleMode::Blacklisted {
+            other.blacklist_scale();
+        } else if other_mode == TextureScaleMode::Blacklisted {
+            self.blacklist_scale();
+        } else if self_mode == TextureScaleMode::Scaled {
+            other.set_scale(self.scale_factor());
+        } else if other_mode == TextureScaleMode::Scaled {
+            self.set_scale(other.scale_factor());
+        }
+    }
+
+    /// Sets the resolution scale of this texture and its views, reallocating
+    /// the backing host texture at the new scaled dimensions and copying any
+    /// existing pixel contents via GPU blit. Mirrors C# `Texture.SetScale`
+    /// (`GetScaledHostTexture` + `ReplaceStorage`).
     pub fn set_scale(&self, scale: f32) {
-        let new_scale_mode = {
+        if let Some(parent) = self.parent_storage.read().clone() {
+            parent.set_scale(scale);
+            return;
+        }
+
+        let gpu_modified = self.is_gpu_modified();
+        let mut old_textures: Vec<R::Texture> = Vec::new();
+        let (effective_scale, new_scale_mode, recreated_host) = {
             let mut state = self.state.write();
+            let effective_scale = if state.scale_mode == TextureScaleMode::Blacklisted {
+                1.0
+            } else {
+                scale
+            };
             let unscaled = state.scale_mode == TextureScaleMode::Blacklisted
-                || (state.scale_mode == TextureScaleMode::Undesired && scale == 1.0);
+                || (state.scale_mode == TextureScaleMode::Undesired
+                    && (effective_scale - 1.0).abs() <= f32::EPSILON);
             let new_scale_mode = if unscaled {
                 state.scale_mode
             } else {
                 TextureScaleMode::Scaled
             };
+            let old_scale = state.scale_factor;
+            let scale_changed = (old_scale - effective_scale).abs() > f32::EPSILON;
             state.scale_mode = new_scale_mode;
-            state.scale_factor = scale;
-            new_scale_mode
+            state.scale_factor = effective_scale;
+
+            let mut recreated = false;
+            if scale_changed && state.host_texture.is_some() {
+                let info = state.info;
+                let caps = self.context.capabilities();
+                let old_ci = get_create_info(&info, &caps, old_scale);
+                let new_ci = get_create_info(&info, &caps, effective_scale);
+                let new_host = self.context.renderer().create_texture(new_ci);
+                if (state.has_data || gpu_modified) && can_scale_blit_info(&info) {
+                    if let Some(old_host) = state.host_texture.as_ref() {
+                        blit_host_texture_scaled(old_host, &old_ci, &new_host, &new_ci, &info);
+                    }
+                }
+                if let Some(old) = state.host_texture.replace(new_host) {
+                    old_textures.push(old);
+                }
+                if let Some(old_av) = state.array_view_texture.take() {
+                    old_textures.push(old_av);
+                }
+                if (effective_scale - 1.0).abs() <= f32::EPSILON {
+                    if let Some(old_flush) = state.flush_host_texture.take() {
+                        old_textures.push(old_flush);
+                    }
+                    if let Some(old_set) = state.set_host_texture.take() {
+                        old_textures.push(old_set);
+                    }
+                }
+                state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
+                recreated = true;
+            }
+            (effective_scale, new_scale_mode, recreated)
         };
 
-        // C#: views follow the storage's new scale factor and scale mode.
-        for view in self.views.read().iter() {
-            let mut view_state = view.state.write();
-            view_state.scale_factor = scale;
-            view_state.scale_mode = new_scale_mode;
+        for old in old_textures {
+            ryujinx_graphics_gal::Texture::release(&old);
+        }
+
+        // C#: views follow the storage's new scale factor, scale mode, and host backing.
+        let views_snapshot: Vec<Arc<Self>> = self.views.read().clone();
+        if views_snapshot.is_empty() {
+            return;
+        }
+        let caps = recreated_host.then(|| self.context.capabilities());
+        for view in views_snapshot {
+            let view_info = view.info();
+            let new_view_host = if let Some(caps_ref) = caps.as_ref() {
+                let view_ci = get_create_info(&view_info, caps_ref, effective_scale);
+                self.with_host_texture(|host| {
+                    host.map(|h| {
+                        ryujinx_graphics_gal::Texture::create_view(
+                            h,
+                            view_ci,
+                            view.first_layer,
+                            view.first_level,
+                        )
+                    })
+                })
+            } else {
+                None
+            };
+            let mut old_view_textures: Vec<R::Texture> = Vec::new();
+            {
+                let mut view_state = view.state.write();
+                view_state.scale_factor = effective_scale;
+                view_state.scale_mode = new_scale_mode;
+                if let Some(new_vh) = new_view_host {
+                    if let Some(old_vh) = view_state.host_texture.replace(new_vh) {
+                        old_view_textures.push(old_vh);
+                    }
+                    if let Some(old_av) = view_state.array_view_texture.take() {
+                        old_view_textures.push(old_av);
+                    }
+                    if (effective_scale - 1.0).abs() <= f32::EPSILON {
+                        if let Some(old_flush) = view_state.flush_host_texture.take() {
+                            old_view_textures.push(old_flush);
+                        }
+                        if let Some(old_set) = view_state.set_host_texture.take() {
+                            old_view_textures.push(old_set);
+                        }
+                    }
+                    view_state.invalidated_sequence =
+                        view_state.invalidated_sequence.wrapping_add(1);
+                }
+            }
+            for old in old_view_textures {
+                ryujinx_graphics_gal::Texture::release(&old);
+            }
         }
     }
 
@@ -2125,6 +2330,89 @@ impl<R: Renderer> Texture<R> {
             has_mip_views,
         );
         self.set_group(Box::new(group));
+    }
+}
+
+/// Returns whether a texture's target/format/sample count supports GPU
+/// region-blitting when rescaling between 1x and scaled host storage.
+fn can_scale_blit_info(info: &TextureInfo) -> bool {
+    info.samples() == 1
+        && !info.format_info.is_compressed()
+        && matches!(
+            info.target,
+            Target::Texture2D | Target::Texture2DArray | Target::Cubemap | Target::CubemapArray
+        )
+}
+
+/// Blits a single `(layer, level)` slice from `src` to `dst`, using direct
+/// `copy_to_region` for `(0, 0)` and lightweight single-slice views otherwise.
+#[allow(clippy::too_many_arguments)]
+fn blit_single_slice<T: ryujinx_graphics_gal::Texture>(
+    src: &T,
+    src_ci: &TextureCreateInfo,
+    src_layer: i32,
+    src_level: i32,
+    dst: &T,
+    dst_ci: &TextureCreateInfo,
+    dst_layer: i32,
+    dst_level: i32,
+    linear_filter: bool,
+) {
+    let sw = (src_ci.width >> src_level.max(0)).max(1);
+    let sh = (src_ci.height >> src_level.max(0)).max(1);
+    let dw = (dst_ci.width >> dst_level.max(0)).max(1);
+    let dh = (dst_ci.height >> dst_level.max(0)).max(1);
+    let src_ext = Extents2D::new(0, 0, sw, sh);
+    let dst_ext = Extents2D::new(0, 0, dw, dh);
+    if src_layer == 0 && src_level == 0 && dst_layer == 0 && dst_level == 0 {
+        src.copy_to_region(dst, src_ext, dst_ext, linear_filter);
+        return;
+    }
+    let mut s_info = *src_ci;
+    s_info.target = Target::Texture2D;
+    s_info.width = sw;
+    s_info.height = sh;
+    s_info.depth = 1;
+    s_info.levels = 1;
+    let mut d_info = *dst_ci;
+    d_info.target = Target::Texture2D;
+    d_info.width = dw;
+    d_info.height = dh;
+    d_info.depth = 1;
+    d_info.levels = 1;
+    let s_view = src.create_view(s_info, src_layer, src_level);
+    let d_view = dst.create_view(d_info, dst_layer, dst_level);
+    s_view.copy_to_region(&d_view, src_ext, dst_ext, linear_filter);
+    s_view.release();
+    d_view.release();
+}
+
+/// Blits all common layers and mip levels from `src` to `dst` when rescaling a
+/// host texture (1x <-> scaled).
+fn blit_host_texture_scaled<T: ryujinx_graphics_gal::Texture>(
+    src: &T,
+    src_ci: &TextureCreateInfo,
+    dst: &T,
+    dst_ci: &TextureCreateInfo,
+    info: &TextureInfo,
+) {
+    let linear_filter = !info.format_info.format.is_depth_or_stencil();
+    let levels = src_ci.levels.min(dst_ci.levels).max(1);
+    let layers = info.get_layers().max(1);
+    for level in 0..levels {
+        for layer in 0..layers {
+            blit_single_slice(
+                src,
+                src_ci,
+                layer,
+                level,
+                dst,
+                dst_ci,
+                layer,
+                level,
+                linear_filter,
+            );
+        }
     }
 }
 
@@ -2554,5 +2842,127 @@ mod tests {
 
         tex.blacklist_scale();
         assert_eq!(tex.scale_mode(), TextureScaleMode::Blacklisted);
+    }
+
+    #[test]
+    fn set_scale_reallocates_host_texture_and_views_and_bumps_sequence() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x40000));
+        let info = make_info(160, 90, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(160 * 90 * 4);
+        let range = MultiRange::single(0x1000, 160 * 90 * 4);
+
+        let tex = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            info,
+            size_info.clone(),
+            range.clone(),
+            TextureScaleMode::Eligible,
+        );
+        tex.create_default_host_texture();
+        let view = tex
+            .create_view(info, size_info, range, 0, 0)
+            .expect("child view created");
+
+        assert_eq!(
+            tex.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((160, 90))
+        );
+        let seq0 = tex.invalidated_sequence();
+        let view_seq0 = view.invalidated_sequence();
+
+        // Upscaling via the child view delegates to storage and reallocates both at 2x.
+        view.set_scale(2.0);
+        assert_eq!(tex.scale_factor(), 2.0);
+        assert_eq!(view.scale_factor(), 2.0);
+        assert_eq!(
+            tex.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((320, 180))
+        );
+        assert_eq!(
+            view.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((320, 180))
+        );
+        assert_ne!(tex.invalidated_sequence(), seq0);
+        assert_ne!(view.invalidated_sequence(), view_seq0);
+
+        // Fractional downscale to 0.75x reallocates host texture to 120x68 (ceil).
+        tex.set_scale(0.75);
+        assert_eq!(
+            tex.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((120, 68))
+        );
+        assert_eq!(
+            view.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((120, 68))
+        );
+
+        // Blacklisting reverts storage + view back to 1.0x.
+        view.blacklist_scale();
+        assert_eq!(tex.scale_mode(), TextureScaleMode::Blacklisted);
+        assert_eq!(tex.scale_factor(), 1.0);
+        assert_eq!(
+            tex.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((160, 90))
+        );
+        assert_eq!(
+            view.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((160, 90))
+        );
+    }
+
+    #[test]
+    fn propagate_scale_and_scaled_upload_readback_paths() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x40000));
+        let info = make_info(32, 16, Target::Texture2D);
+        let size_info = SizeInfo::new_linear(32 * 16 * 4);
+        let range_a = MultiRange::single(0x1000, 32 * 16 * 4);
+        let range_b = MultiRange::single(0x8000, 32 * 16 * 4);
+
+        let a = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            info,
+            size_info.clone(),
+            range_a,
+            TextureScaleMode::Eligible,
+        );
+        let b = Texture::new(
+            Arc::clone(&ctx),
+            Arc::clone(&pm),
+            info,
+            size_info,
+            range_b,
+            TextureScaleMode::Eligible,
+        );
+        a.create_default_host_texture();
+        b.create_default_host_texture();
+
+        a.set_scale(2.0);
+        a.propagate_scale(&b);
+        assert_eq!(b.scale_factor(), 2.0);
+        assert_eq!(
+            b.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((64, 32))
+        );
+
+        // Scaled upload & readback allocate 1x staging/flush textures without panicking.
+        a.synchronize_full();
+        let readback = a.get_texture_data_from_gpu();
+        assert_eq!(readback.len(), 32 * 16 * 4);
+
+        // Blacklist propagation reverts peer back to 1.0x.
+        b.blacklist_scale();
+        a.propagate_scale(&b);
+        assert_eq!(a.scale_mode(), TextureScaleMode::Blacklisted);
+        assert_eq!(a.scale_factor(), 1.0);
+        assert_eq!(
+            a.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
+            Some((32, 16))
+        );
     }
 }

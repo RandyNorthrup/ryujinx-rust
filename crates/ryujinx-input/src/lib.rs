@@ -18,10 +18,12 @@
 pub mod backends;
 pub mod button;
 pub mod driver;
+pub mod dsu;
 pub mod key;
 pub mod snapshot;
 
 pub use button::{GamepadButtonInputId, MotionInputId, MouseButton, StickInputId};
 pub use driver::{Gamepad, GamepadDriver, GamepadFeaturesFlag, Keyboard, Mouse};
+pub use dsu::{DsuMotionClient, DsuMotionSample};
 pub use key::Key;
 pub use snapshot::{GamepadStateSnapshot, KeyboardStateSnapshot, MouseStateSnapshot};
