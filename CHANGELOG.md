@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.2] - 2026-12-16
+
+First official published binary release with Sigstore Build Provenance & SPDX 2.3 SBOM attestations, plus additional transitive crate security upgrades and Linux CI polish.
+
+### Security
+- **`event-listener` (`5.4.1` → `5.4.2`)**: Fixes `RUSTSEC-2026-0221` (`!Send` tag cross-thread soundness).
+- **`rustix` (`1.1.4` → `1.1.6`)**: Fixes `RUSTSEC-2026-0486` (`xattr` zero-length buffer initialization).
+- **`lru` (`0.16.3` → `0.16.4`)** & **`quick-xml` (`0.39.2` → `0.39.4`)**: Latest compatible maintenance releases.
+
+### Fixed
+- **Release Packaging (`.github/workflows/release.yml`)**: Build both `--bin ryujinx-rust` and `--bin ryujinx-shader-tools` explicitly so both binaries are included in `ryujinx-rust-linux-x86_64.tar.gz` alongside `ryujinx-rust.spdx.json`, `SHA256SUMS.txt`, and Sigstore attestations.
+- **Linux CI Clippy (`Cargo.toml`)**: Keep workspace crate `rust-version = "1.85"` so `cargo clippy --workspace --all-targets --locked` enforces consistent lint rules across Windows and Ubuntu runners.
+
+---
+
 ## [0.1.1] - 2026-12-16
 
 Security patch release remediating all 6 upstream transitive/direct Rust crate advisories surfaced by GitHub Dependabot (`0` open advisories remaining) and reducing the ZIP archive dependency attack surface.

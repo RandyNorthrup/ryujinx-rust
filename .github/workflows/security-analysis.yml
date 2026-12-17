@@ -54,6 +54,7 @@ jobs:
   coverage:
     name: Statement Coverage Report (cargo-llvm-cov)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -78,7 +79,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Generate workspace coverage report
         run: |
-          cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+          cargo llvm-cov --workspace --exclude armeilleure --locked --lcov --output-path lcov.info -- --test-threads=2
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

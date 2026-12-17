@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "armeilleure"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -392,7 +392,7 @@ dependencies = [
  "futures-lite",
  "parking",
  "polling",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "slab",
  "windows-sys 0.61.2",
 ]
@@ -434,7 +434,7 @@ dependencies = [
  "cfg-if",
  "event-listener",
  "futures-lite",
- "rustix 1.1.4",
+ "rustix 1.1.6",
 ]
 
 [[package]]
@@ -460,7 +460,7 @@ dependencies = [
  "cfg-if",
  "futures-core",
  "futures-io",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "signal-hook-registry",
  "slab",
  "windows-sys 0.61.2",
@@ -783,7 +783,7 @@ checksum = "4dbf9978365bac10f54d1d4b04f7ce4427e51f71d61f2fe15e3fed5166474df7"
 dependencies = [
  "bitflags 2.11.0",
  "polling",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "slab",
  "tracing",
 ]
@@ -807,7 +807,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "138efcf0940a02ebf0cc8d1eff41a1682a46b431630f4c52450d6265876021fa"
 dependencies = [
  "calloop 0.14.4",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "wayland-backend",
  "wayland-client",
 ]
@@ -1867,7 +1867,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1897,11 +1897,10 @@ dependencies = [
 
 [[package]]
 name = "event-listener"
-version = "5.4.1"
+version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13b66accf52311f30a0db42147dadea9850cb48cd070028831ae5f5d4b856ab"
+checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
- "concurrent-queue",
  "parking",
  "pin-project-lite",
 ]
@@ -2216,7 +2215,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "windows-link",
 ]
 
@@ -3004,7 +3003,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3326,9 +3325,9 @@ dependencies = [
 
 [[package]]
 name = "lru"
-version = "0.16.3"
+version = "0.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1dc47f592c06f33f8e3aea9591776ec7c9f9e4124778ff8a3c3b87159f7e593"
+checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
 
 [[package]]
 name = "lz4_flex"
@@ -3660,7 +3659,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4443,7 +4442,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 
@@ -4637,9 +4636,9 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-xml"
-version = "0.39.2"
+version = "0.39.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "958f21e8e7ceb5a1aa7fa87fab28e7c75976e0bfe7e23ff069e0a260f894067d"
+checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
 dependencies = [
  "memchr",
 ]
@@ -5020,15 +5019,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.11.0",
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5091,7 +5090,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "ryujinx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "armeilleure",
@@ -5132,7 +5131,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5151,7 +5150,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-common"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5182,7 +5181,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-cpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "armeilleure",
  "libc",
@@ -5199,7 +5198,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-device"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5212,7 +5211,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-gal"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5223,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-gpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "brotli",
@@ -5249,7 +5248,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-host1x"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mockall",
  "ryujinx-common",
@@ -5259,7 +5258,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-nvdec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "byteorder",
  "ffmpeg-next",
@@ -5274,7 +5273,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-opengl"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5295,7 +5294,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-renderdoc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "ryujinx-common",
@@ -5305,7 +5304,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-shader"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5320,7 +5319,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-texture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "byteorder",
  "num-traits",
@@ -5332,7 +5331,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-vic"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "byteorder",
  "mockall",
@@ -5347,7 +5346,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-video"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "ryujinx-common",
@@ -5356,7 +5355,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-vulkan"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "bitflags 2.11.0",
@@ -5376,7 +5375,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-hle"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "armeilleure",
  "bitflags 2.11.0",
@@ -5418,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-hle-macros"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5427,7 +5426,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5458,7 +5457,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon-common"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -5466,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon-kernel-macros"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5475,7 +5474,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon-macros"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5484,7 +5483,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-input"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "gilrs",
@@ -5500,7 +5499,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-kernel"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "proptest",
@@ -5512,7 +5511,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-libhac"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes",
  "byteorder",
@@ -5538,7 +5537,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-locale-macros"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5549,7 +5548,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-memory"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5568,7 +5567,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-sdl3-common"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ryujinx-common",
  "sdl3",
@@ -5578,7 +5577,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-shader-tools"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -5871,7 +5870,7 @@ dependencies = [
  "libc",
  "log",
  "memmap2 0.9.12",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "thiserror 2.0.18",
  "wayland-backend",
  "wayland-client",
@@ -5934,7 +5933,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
  "redox_syscall 0.5.18",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "tiny-xlib",
  "tracing",
  "wasm-bindgen",
@@ -5957,7 +5956,7 @@ dependencies = [
 
 [[package]]
 name = "spv-generator"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "rspirv",
@@ -6087,8 +6086,8 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.2",
  "once_cell",
- "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "rustix 1.1.6",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6784,7 +6783,7 @@ checksum = "2857dd20b54e916ec7253b3d6b4d5c4d7d4ca2c33c2e11c6c76a99bd8744755d"
 dependencies = [
  "cc",
  "downcast-rs",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "scoped-tls",
  "smallvec",
  "wayland-sys",
@@ -6797,7 +6796,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "645c7c96bb74690c3189b5c9cb4ca1627062bb23693a4fad9d8c3de958260144"
 dependencies = [
  "bitflags 2.11.0",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "wayland-backend",
  "wayland-scanner",
 ]
@@ -6819,7 +6818,7 @@ version = "0.31.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a52d18780be9b1314328a3de5f930b73d2200112e3849ca6cb11822793fb34d"
 dependencies = [
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "wayland-client",
  "xcursor",
 ]
@@ -7094,7 +7093,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7634,7 +7633,7 @@ dependencies = [
  "libc",
  "libloading",
  "once_cell",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "x11rb-protocol",
 ]
 
@@ -7759,7 +7758,7 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "serde",
  "serde_repr",
  "tracing",

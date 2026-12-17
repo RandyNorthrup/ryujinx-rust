@@ -36,7 +36,7 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "thin"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: |
-          cargo build --release --locked -p ryujinx --bin ryujinx-rust -p ryujinx-shader-tools
+          cargo build --release --locked --bin ryujinx-rust --bin ryujinx-shader-tools
       - name: Package release archive & SPDX 2.3 SBOM
         run: |
           mkdir -p dist
