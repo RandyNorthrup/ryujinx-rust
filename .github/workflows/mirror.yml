@@ -68,6 +68,181 @@ jobs:
             echo "GitHub Wiki not initialized yet; skipping."
           fi
 
+      - name: Mirror GitHub Releases and Assets to Forgejo
+        env:
+          FORGEJO_API_URL: ${{ secrets.FORGEJO_API_URL }}
+          FORGEJO_MIRROR_TOKEN: ${{ secrets.FORGEJO_MIRROR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -z "$FORGEJO_API_URL" ] || [ -z "$FORGEJO_MIRROR_TOKEN" ]; then
+            echo "Forgejo mirror secrets not configured; skipping release sync."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import tempfile
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          gh_repo = os.environ["GITHUB_REPOSITORY"]
+          gh_token = os.environ["GITHUB_TOKEN"]
+          fj_base = os.environ["FORGEJO_API_URL"].rstrip("/")
+          fj_token = os.environ["FORGEJO_MIRROR_TOKEN"]
+
+          parsed = urllib.parse.urlparse(fj_base)
+          if parsed.scheme != "https" or not parsed.netloc:
+              raise SystemExit("FORGEJO_API_URL must be an https:// URL")
+
+          def api_json(url, token, auth_prefix, method="GET", payload=None):
+              data = None
+              headers = {
+                  "Accept": "application/json",
+                  "Authorization": f"{auth_prefix} {token}",
+                  "User-Agent": "SwitchEmu-Release-Mirror/1.0",
+              }
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = resp.read()
+                  return json.loads(body.decode("utf-8")) if body else None
+
+          class StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      old_host = urllib.parse.urlparse(req.full_url).netloc
+                      new_host = urllib.parse.urlparse(newurl).netloc
+                      if old_host != new_host:
+                          new_req.remove_header("Authorization")
+                  return new_req
+
+          opener = urllib.request.build_opener(StripAuthRedirectHandler())
+
+          def upload_forgejo_asset(rel_id, asset_name, file_path):
+              boundary = f"----SwitchEmuMirror{uuid.uuid4().hex}"
+              safe_name = asset_name.replace('"', "").replace("\r", "").replace("\n", "")
+              qname = urllib.parse.quote(safe_name, safe="")
+              url = f"{fj_base}/api/v1/repos/{gh_repo}/releases/{rel_id}/assets?name={qname}"
+              with open(file_path, "rb") as fh:
+                  content = fh.read()
+              prefix = (
+                  f"--{boundary}\r\n"
+                  f'Content-Disposition: form-data; name="attachment"; filename="{safe_name}"\r\n'
+                  f"Content-Type: application/octet-stream\r\n\r\n"
+              ).encode("utf-8")
+              suffix = f"\r\n--{boundary}--\r\n".encode("utf-8")
+              body = prefix + content + suffix
+              req = urllib.request.Request(
+                  url,
+                  data=body,
+                  headers={
+                      "Authorization": f"token {fj_token}",
+                      "Content-Type": f"multipart/form-data; boundary={boundary}",
+                      "Content-Length": str(len(body)),
+                      "User-Agent": "SwitchEmu-Release-Mirror/1.0",
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=300) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          gh_releases = api_json(
+              f"https://api.github.com/repos/{gh_repo}/releases?per_page=30",
+              gh_token,
+              "Bearer",
+          ) or []
+          fj_releases = api_json(
+              f"{fj_base}/api/v1/repos/{gh_repo}/releases?limit=50",
+              fj_token,
+              "token",
+          ) or []
+          fj_by_tag = {r["tag_name"]: r for r in fj_releases if "tag_name" in r}
+
+          # Mirror oldest-to-newest so Forgejo orders the latest release at the top.
+          for rel in reversed(gh_releases):
+              if rel.get("draft"):
+                  continue
+              tag = rel["tag_name"]
+              name = rel.get("name") or tag
+              body = rel.get("body") or ""
+              prerelease = bool(rel.get("prerelease", False))
+              fj_rel = fj_by_tag.get(tag)
+              if fj_rel is None:
+                  fj_rel = api_json(
+                      f"{fj_base}/api/v1/repos/{gh_repo}/releases",
+                      fj_token,
+                      "token",
+                      method="POST",
+                      payload={
+                          "tag_name": tag,
+                          "name": name,
+                          "body": body,
+                          "draft": False,
+                          "prerelease": prerelease,
+                      },
+                  )
+                  print(f"Created Forgejo release {tag} (id={fj_rel['id']})")
+              elif fj_rel.get("name") != name or (fj_rel.get("body") or "") != body:
+                  fj_rel = api_json(
+                      f"{fj_base}/api/v1/repos/{gh_repo}/releases/{fj_rel['id']}",
+                      fj_token,
+                      "token",
+                      method="PATCH",
+                      payload={"name": name, "body": body, "prerelease": prerelease},
+                  )
+                  print(f"Updated Forgejo release metadata for {tag}")
+
+              existing_assets = {
+                  a["name"]: a for a in (fj_rel.get("assets") or []) if "name" in a
+              }
+              for asset in rel.get("assets") or []:
+                  aname = asset["name"]
+                  asize = int(asset.get("size", 0))
+                  cur = existing_assets.get(aname)
+                  if cur is not None and int(cur.get("size", -1)) == asize:
+                      continue
+                  if cur is not None:
+                      del_req = urllib.request.Request(
+                          f"{fj_base}/api/v1/repos/{gh_repo}/releases/{fj_rel['id']}/assets/{cur['id']}",
+                          headers={
+                              "Authorization": f"token {fj_token}",
+                              "User-Agent": "SwitchEmu-Release-Mirror/1.0",
+                          },
+                          method="DELETE",
+                      )
+                      with urllib.request.urlopen(del_req, timeout=60):
+                          pass
+                  dl_url = asset["url"]
+                  dl_req = urllib.request.Request(
+                      dl_url,
+                      headers={
+                          "Accept": "application/octet-stream",
+                          "Authorization": f"Bearer {gh_token}",
+                          "User-Agent": "SwitchEmu-Release-Mirror/1.0",
+                      },
+                  )
+                  with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                      tmp_path = tmp.name
+                      with opener.open(dl_req, timeout=300) as resp:
+                          while True:
+                              chunk = resp.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              tmp.write(chunk)
+                  try:
+                      upload_forgejo_asset(fj_rel["id"], aname, tmp_path)
+                      print(f"Uploaded asset {aname} ({asize} bytes) to Forgejo release {tag}")
+                  finally:
+                      if os.path.exists(tmp_path):
+                          os.unlink(tmp_path)
+          print("Forgejo release mirroring complete.")
+          PY
+
   mirror-cloudflare-artifacts:
     name: Push Mirror to Cloudflare Artifacts Backup
     runs-on: ubuntu-latest
