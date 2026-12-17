@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.1] - 2026-12-16
+
+Security patch release remediating all 6 upstream transitive/direct Rust crate advisories surfaced by GitHub Dependabot (`0` open advisories remaining) and reducing the ZIP archive dependency attack surface.
+
+### Security
+- **`zip` (`2.4.2` → `9.9.0`, `default-features = false, features = ["deflate"]`)**: Fixes Critical **CVE-2026-115905** (`GHSA-m665-v7pm-7grj` — zip cloaking / dual-header parser differential), High **CVE-2026-115909** (`GHSA-q7v9-x93c-xqv3` — unbounded symlink target handling), and Medium **CVE-2026-115906** (`GHSA-8hxf-qr8p-62x4` — AES entry HMAC authentication bypass; unused AES/bzip2/lzma/xz features also removed).
+- **`time` (`0.3.45` → removed)**: Eliminates Medium **CVE-2026-25727** (`GHSA-r6v5-fh4h-64xc` — stack exhaustion DoS) by dropping the unused `time` dependency transitively via `zip` default-feature minimization.
+- **`xxhash-rust` (`0.8.15` → `0.8.21`)**: Fixes Low `GHSA-6g2r-675j-hx59` (safe `xxh3` custom-secret length validation in release builds).
+- **`rand` (`0.9.2` → `0.9.5`)**: Fixes Low `GHSA-cq8v-f236-94qc` (unsound re-entrancy with custom loggers calling `rand::rng()`).
+
+### Changed
+- Bumped workspace MSRV in `Cargo.toml` to Rust `1.89` (required by `zip` 9.9.0).
+
+---
+
 ## [0.1.0] - 2026-12-16
 
 Initial public SemVer release of **SwitchEmu (`ryujinx-rust`)** — a full-stack Nintendo Switch emulator written in Rust (31 workspace crates + root binary).
