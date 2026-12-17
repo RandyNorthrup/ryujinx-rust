@@ -32,7 +32,7 @@ import statistics
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -199,7 +199,7 @@ def capture_window_png(hwnd: int, out_path: Path) -> bool:
         old = gdi32.SelectObject(hdc_mem, hbmp)
         ok = user32.PrintWindow(hwnd, hdc_mem, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
         if not ok:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_src, 0, 0, SRCCOPY)
+            gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_src, 0, 0, SRCCOPY)
 
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -358,6 +358,7 @@ def parse_present_csv(
             try:
                 freq = max(1, int(line.split("=", 1)[1].strip()))
             except ValueError:
+                # Ignore malformed header frequency lines and keep the default QPC frequency.
                 pass
             continue
         if not line or line.startswith("#") or line.startswith("frame,"):
@@ -369,7 +370,8 @@ def parse_present_csv(
                 if t_end_qpc is None or ts <= t_end_qpc:
                     presents.append(ts)
             except ValueError:
-                pass
+                # Skip incomplete or non-numeric CSV rows written during process shutdown.
+                continue
 
     n = len(presents)
     if n == 0:
@@ -582,7 +584,8 @@ def run_single(
             metrics.error = str(exc)
             try:
                 proc.kill()
-            except Exception:
+            except OSError:
+                # Process may already have exited prior to cleanup kill.
                 pass
 
     parsed = parse_present_csv(csv_path, t0_qpc, t_end_qpc)
@@ -622,8 +625,9 @@ def resolve_title_ids(roms_dir: Path) -> dict[str, str]:
                 tid = f"{int(m.group(1), 16) & ~0x1FFF:016x}"
                 name = m.group(2).strip().lower()
                 mapping[name] = tid
-    except Exception:
-        pass
+    except OSError:
+        # Optional title-ID mapping table may be absent; fall back to empty map.
+        return {}
     return mapping
 
 

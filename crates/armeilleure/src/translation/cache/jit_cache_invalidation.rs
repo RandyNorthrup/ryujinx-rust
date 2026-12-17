@@ -15,19 +15,24 @@
 /// # Safety
 ///
 /// `ptr` must point to a valid, mapped memory region of at least `size` bytes.
-#[allow(unused_variables)]
+#[cfg(target_arch = "aarch64")]
 pub const unsafe fn invalidate(ptr: *const u8, size: usize) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: Caller guarantees the pointer and size are valid.
-        // The inline assembly uses standard ARM cache maintenance instructions.
-        unsafe {
-            invalidate_aarch64(ptr, size);
-        }
+    // SAFETY: Caller guarantees the pointer and size are valid.
+    // The inline assembly uses standard ARM cache maintenance instructions.
+    unsafe {
+        invalidate_aarch64(ptr, size);
     }
-
-    // x86/x86_64: I-cache is coherent with D-cache. No invalidation needed.
 }
+
+/// Invalidate the instruction cache for a range of memory.
+///
+/// On `x86/x86_64`, the I-cache is coherent with the D-cache so this is a no-op.
+///
+/// # Safety
+///
+/// `_ptr` must point to a valid, mapped memory region of at least `_size` bytes.
+#[cfg(not(target_arch = "aarch64"))]
+pub const unsafe fn invalidate(_ptr: *const u8, _size: usize) {}
 
 /// AArch64 cache maintenance: clean data cache, invalidate instruction cache.
 ///

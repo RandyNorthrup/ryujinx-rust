@@ -22,7 +22,6 @@ derive_more = { workspace = true }
 static_assertions = { workspace = true }
 xxhash-rust = { workspace = true }
 regex = { workspace = true }
-humantime = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 config = { workspace = true }

@@ -401,7 +401,8 @@ def run_emulator(
             metrics.error = str(exc)
             try:
                 proc.kill()
-            except Exception:
+            except OSError:
+                # Process already terminated prior to cleanup kill.
                 pass
 
     parsed = parse_present_csv(csv_path, t0_qpc, t_end_qpc)

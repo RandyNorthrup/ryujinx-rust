@@ -167,10 +167,8 @@ pub struct Nca {
 }
 
 fn split_key32(key: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
-    let mut a = [0u8; 16];
-    let mut b = [0u8; 16];
-    a.copy_from_slice(&key[..16]);
-    b.copy_from_slice(&key[16..]);
+    let a: [u8; 16] = core::array::from_fn(|i| key[i]);
+    let b: [u8; 16] = core::array::from_fn(|i| key[i + 16]);
     (a, b)
 }
 
@@ -348,18 +346,14 @@ impl Nca {
         // Key area: 4 keys at 0x300..0x340.
         // Keys 0..2 (0x300..0x320) form the 32-byte AES-128-XTS section key;
         // Key 2 (0x320..0x330) is the 16-byte AES-128-CTR / BKTR body key.
-        let mut xts_lo = [0u8; 16];
-        let mut xts_hi = [0u8; 16];
-        xts_lo.copy_from_slice(&header[0x300..0x310]);
-        xts_hi.copy_from_slice(&header[0x310..0x320]);
+        let mut xts_lo: [u8; 16] = core::array::from_fn(|i| header[0x300 + i]);
+        let mut xts_hi: [u8; 16] = core::array::from_fn(|i| header[0x310 + i]);
         aes128_ecb_decrypt_block(kak, &mut xts_lo);
         aes128_ecb_decrypt_block(kak, &mut xts_hi);
-        let mut xts_key = [0u8; 32];
-        xts_key[..16].copy_from_slice(&xts_lo);
-        xts_key[16..].copy_from_slice(&xts_hi);
+        let xts_key: [u8; 32] =
+            core::array::from_fn(|i| if i < 16 { xts_lo[i] } else { xts_hi[i - 16] });
 
-        let mut body_key = [0u8; 16];
-        body_key.copy_from_slice(&header[0x320..0x330]);
+        let mut body_key: [u8; 16] = core::array::from_fn(|i| header[0x320 + i]);
         aes128_ecb_decrypt_block(kak, &mut body_key);
         Ok((body_key, xts_key))
     }
@@ -694,11 +688,8 @@ fn ctr_read_range(
 /// Builds the AES-CTR counter for a CTR section: the 8-byte section nonce
 /// (big-endian) in the high half, the block index (`byte_offset / 16`,
 /// big-endian) in the low half.
-fn build_ctr(section_ctr: u64, byte_offset: u64) -> [u8; 16] {
-    let mut ctr = [0u8; 16];
-    ctr[0..8].copy_from_slice(&section_ctr.to_be_bytes());
-    ctr[8..16].copy_from_slice(&(byte_offset >> 4).to_be_bytes());
-    ctr
+const fn build_ctr(section_ctr: u64, byte_offset: u64) -> [u8; 16] {
+    ((section_ctr as u128) << 64 | ((byte_offset >> 4) as u128)).to_be_bytes()
 }
 
 #[cfg(test)]
@@ -710,7 +701,7 @@ mod tests {
     /// whole stream, for unaligned starts and partial trailing blocks alike.
     #[test]
     fn ctr_range_read_matches_full_decrypt() {
-        let key = [0x11u8; 16];
+        let key: [u8; 16] = core::array::from_fn(|i| u8::try_from(0x11 + i).unwrap());
         let section_ctr = 0x0102_0304_0506_0708u64;
         // Plaintext lives at a non-zero, block-aligned file offset.
         let base = 0x200u64;

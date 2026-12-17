@@ -805,9 +805,7 @@ fn ctr_read_exact(
     let total = lead.checked_add(out.len()).ok_or(NcaError::Truncated)?;
     let stop = start.checked_add(total).ok_or(NcaError::Truncated)?;
     let mut tmp = data.get(start..stop).ok_or(NcaError::Truncated)?.to_vec();
-    let mut ctr = [0u8; 16];
-    ctr[0..8].copy_from_slice(&section_ctr.to_be_bytes());
-    ctr[8..16].copy_from_slice(&(aligned >> 4).to_be_bytes());
+    let ctr = ((u128::from(section_ctr) << 64) | u128::from(aligned >> 4)).to_be_bytes();
     aes128_ctr(key, &ctr, &mut tmp);
     out.copy_from_slice(&tmp[lead..lead + out.len()]);
     Ok(())

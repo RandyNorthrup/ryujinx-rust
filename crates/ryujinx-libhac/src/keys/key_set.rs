@@ -34,23 +34,18 @@ impl KeyAreaKind {
     }
 }
 
-const ZERO16: [u8; 16] = [0u8; 16];
-
 /// A loaded set of console/title keys plus the derived keys needed to decrypt
 /// NCA content.
 #[derive(Clone)]
 pub struct KeySet {
-    header_key: [u8; 32],
-    header_key_present: bool,
-    master_keys: [[u8; 16]; KEY_GENERATION_MAX],
-    key_area_keys: [[[u8; 16]; 3]; KEY_GENERATION_MAX],
-    key_area_key_present: [[bool; 3]; KEY_GENERATION_MAX],
-    title_keks: [[u8; 16]; KEY_GENERATION_MAX],
-    title_kek_present: [bool; KEY_GENERATION_MAX],
-    aes_kek_generation_source: [u8; 16],
-    aes_key_generation_source: [u8; 16],
-    key_area_key_sources: [[u8; 16]; 3],
-    titlekek_source: [u8; 16],
+    header_key: Option<[u8; 32]>,
+    master_keys: [Option<[u8; 16]>; KEY_GENERATION_MAX],
+    key_area_keys: [[Option<[u8; 16]>; 3]; KEY_GENERATION_MAX],
+    title_keks: [Option<[u8; 16]>; KEY_GENERATION_MAX],
+    aes_kek_generation_source: Option<[u8; 16]>,
+    aes_key_generation_source: Option<[u8; 16]>,
+    key_area_key_sources: [Option<[u8; 16]>; 3],
+    titlekek_source: Option<[u8; 16]>,
     title_keys: HashMap<[u8; 16], [u8; 16]>,
 }
 
@@ -69,16 +64,12 @@ fn parse_gen(name: &str, prefix: &str) -> Option<usize> {
     (generation < KEY_GENERATION_MAX).then_some(generation)
 }
 
-fn set_sized(dst: &mut [u8], name: &str, bytes: &[u8]) -> Result<(), KeyError> {
-    if bytes.len() != dst.len() {
-        return Err(KeyError::WrongLength {
-            name: name.to_string(),
-            expected: dst.len(),
-            got: bytes.len(),
-        });
-    }
-    dst.copy_from_slice(bytes);
-    Ok(())
+fn parse_array<const N: usize>(name: &str, bytes: &[u8]) -> Result<[u8; N], KeyError> {
+    bytes.try_into().map_err(|_| KeyError::WrongLength {
+        name: name.to_string(),
+        expected: N,
+        got: bytes.len(),
+    })
 }
 
 impl KeySet {
@@ -86,17 +77,14 @@ impl KeySet {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            header_key: [0u8; 32],
-            header_key_present: false,
-            master_keys: [ZERO16; KEY_GENERATION_MAX],
-            key_area_keys: [[ZERO16; 3]; KEY_GENERATION_MAX],
-            key_area_key_present: [[false; 3]; KEY_GENERATION_MAX],
-            title_keks: [ZERO16; KEY_GENERATION_MAX],
-            title_kek_present: [false; KEY_GENERATION_MAX],
-            aes_kek_generation_source: ZERO16,
-            aes_key_generation_source: ZERO16,
-            key_area_key_sources: [ZERO16; 3],
-            titlekek_source: ZERO16,
+            header_key: None,
+            master_keys: [None; KEY_GENERATION_MAX],
+            key_area_keys: [[None; 3]; KEY_GENERATION_MAX],
+            title_keks: [None; KEY_GENERATION_MAX],
+            aes_kek_generation_source: None,
+            aes_key_generation_source: None,
+            key_area_key_sources: [None; 3],
+            titlekek_source: None,
             title_keys: HashMap::new(),
         }
     }
@@ -128,11 +116,10 @@ impl KeySet {
             let Some(rights_id) = decode_hex(&name) else {
                 continue;
             };
-            if rights_id.len() == 16 && value.len() == 16 {
-                let mut id = ZERO16;
-                let mut key = ZERO16;
-                id.copy_from_slice(&rights_id);
-                key.copy_from_slice(&value);
+            if let (Ok(id), Ok(key)) = (
+                <[u8; 16]>::try_from(rights_id.as_slice()),
+                <[u8; 16]>::try_from(value.as_slice()),
+            ) {
                 self.title_keys.insert(id, key);
             }
         }
@@ -151,24 +138,25 @@ impl KeySet {
     fn set_key(&mut self, name: &str, bytes: &[u8]) -> Result<(), KeyError> {
         match name {
             "header_key" => {
-                set_sized(&mut self.header_key, name, bytes)?;
-                self.header_key_present = true;
+                self.header_key = Some(parse_array::<32>(name, bytes)?);
             }
             "aes_kek_generation_source" => {
-                set_sized(&mut self.aes_kek_generation_source, name, bytes)?;
+                self.aes_kek_generation_source = Some(parse_array::<16>(name, bytes)?);
             }
             "aes_key_generation_source" => {
-                set_sized(&mut self.aes_key_generation_source, name, bytes)?;
+                self.aes_key_generation_source = Some(parse_array::<16>(name, bytes)?);
             }
-            "titlekek_source" => set_sized(&mut self.titlekek_source, name, bytes)?,
+            "titlekek_source" => {
+                self.titlekek_source = Some(parse_array::<16>(name, bytes)?);
+            }
             "key_area_key_application_source" => {
-                set_sized(&mut self.key_area_key_sources[0], name, bytes)?;
+                self.key_area_key_sources[0] = Some(parse_array::<16>(name, bytes)?);
             }
             "key_area_key_ocean_source" => {
-                set_sized(&mut self.key_area_key_sources[1], name, bytes)?;
+                self.key_area_key_sources[1] = Some(parse_array::<16>(name, bytes)?);
             }
             "key_area_key_system_source" => {
-                set_sized(&mut self.key_area_key_sources[2], name, bytes)?;
+                self.key_area_key_sources[2] = Some(parse_array::<16>(name, bytes)?);
             }
             _ => self.set_indexed_key(name, bytes)?,
         }
@@ -177,19 +165,15 @@ impl KeySet {
 
     fn set_indexed_key(&mut self, name: &str, bytes: &[u8]) -> Result<(), KeyError> {
         if let Some(generation) = parse_gen(name, "master_key_") {
-            set_sized(&mut self.master_keys[generation], name, bytes)?;
+            self.master_keys[generation] = Some(parse_array::<16>(name, bytes)?);
         } else if let Some(generation) = parse_gen(name, "titlekek_") {
-            set_sized(&mut self.title_keks[generation], name, bytes)?;
-            self.title_kek_present[generation] = true;
+            self.title_keks[generation] = Some(parse_array::<16>(name, bytes)?);
         } else if let Some(generation) = parse_gen(name, "key_area_key_application_") {
-            set_sized(&mut self.key_area_keys[generation][0], name, bytes)?;
-            self.key_area_key_present[generation][0] = true;
+            self.key_area_keys[generation][0] = Some(parse_array::<16>(name, bytes)?);
         } else if let Some(generation) = parse_gen(name, "key_area_key_ocean_") {
-            set_sized(&mut self.key_area_keys[generation][1], name, bytes)?;
-            self.key_area_key_present[generation][1] = true;
+            self.key_area_keys[generation][1] = Some(parse_array::<16>(name, bytes)?);
         } else if let Some(generation) = parse_gen(name, "key_area_key_system_") {
-            set_sized(&mut self.key_area_keys[generation][2], name, bytes)?;
-            self.key_area_key_present[generation][2] = true;
+            self.key_area_keys[generation][2] = Some(parse_array::<16>(name, bytes)?);
         }
         // Unknown keys are ignored, matching LibHac's lenient reader.
         Ok(())
@@ -199,24 +183,26 @@ impl KeySet {
     /// and key sources. Directly-loaded keys are never overwritten.
     pub fn derive_keys(&mut self) {
         for generation in 0..KEY_GENERATION_MAX {
-            let master_key = self.master_keys[generation];
-            if master_key == ZERO16 {
+            let Some(master_key) = self.master_keys[generation] else {
                 continue;
-            }
+            };
 
-            if !self.title_kek_present[generation] && self.titlekek_source != ZERO16 {
-                let mut tk = self.titlekek_source;
-                aes128_ecb_decrypt_block(&master_key, &mut tk);
-                self.title_keks[generation] = tk;
-                self.title_kek_present[generation] = true;
+            if self.title_keks[generation].is_none() {
+                if let Some(mut tk) = self.titlekek_source {
+                    aes128_ecb_decrypt_block(&master_key, &mut tk);
+                    self.title_keks[generation] = Some(tk);
+                }
             }
 
             for kind in 0..3 {
-                if !self.key_area_key_present[generation][kind]
-                    && self.key_area_key_sources[kind] != ZERO16
-                {
-                    self.key_area_keys[generation][kind] = self.generate_kek(&master_key, kind);
-                    self.key_area_key_present[generation][kind] = true;
+                if self.key_area_keys[generation][kind].is_none() {
+                    if let (Some(kek_src), Some(src)) = (
+                        self.aes_kek_generation_source,
+                        self.key_area_key_sources[kind],
+                    ) {
+                        self.key_area_keys[generation][kind] =
+                            Some(self.generate_kek(&master_key, kek_src, src));
+                    }
                 }
             }
         }
@@ -224,38 +210,30 @@ impl KeySet {
 
     /// `LibHac` `GenerateKek`: `dec(dec(master_key, aes_kek_gen_src), src)` then,
     /// if present, `dec(.., aes_key_gen_src)`.
-    fn generate_kek(&self, master_key: &[u8; 16], kind: usize) -> [u8; 16] {
-        let mut kek = self.aes_kek_generation_source;
+    fn generate_kek(&self, master_key: &[u8; 16], kek_src: [u8; 16], src: [u8; 16]) -> [u8; 16] {
+        let mut kek = kek_src;
         aes128_ecb_decrypt_block(master_key, &mut kek);
 
-        let mut src_kek = self.key_area_key_sources[kind];
+        let mut src_kek = src;
         aes128_ecb_decrypt_block(&kek, &mut src_kek);
 
-        if self.aes_key_generation_source == ZERO16 {
-            src_kek
-        } else {
-            let mut out = self.aes_key_generation_source;
+        self.aes_key_generation_source.map_or(src_kek, |mut out| {
             aes128_ecb_decrypt_block(&src_kek, &mut out);
             out
-        }
+        })
     }
 
     /// The 32-byte NCA header key (two 16-byte XTS keys), if loaded.
     #[must_use]
     pub const fn header_key(&self) -> Option<&[u8; 32]> {
-        if self.header_key_present {
-            Some(&self.header_key)
-        } else {
-            None
-        }
+        self.header_key.as_ref()
     }
 
     /// The key-area key for `kind` at `generation`, if available.
     #[must_use]
     pub const fn key_area_key(&self, kind: KeyAreaKind, generation: usize) -> Option<&[u8; 16]> {
-        let g = generation;
-        if g < KEY_GENERATION_MAX && self.key_area_key_present[g][kind.index()] {
-            Some(&self.key_area_keys[g][kind.index()])
+        if generation < KEY_GENERATION_MAX {
+            self.key_area_keys[generation][kind.index()].as_ref()
         } else {
             None
         }
@@ -264,8 +242,8 @@ impl KeySet {
     /// The title KEK for `generation`, if available.
     #[must_use]
     pub const fn title_kek(&self, generation: usize) -> Option<&[u8; 16]> {
-        if generation < KEY_GENERATION_MAX && self.title_kek_present[generation] {
-            Some(&self.title_keks[generation])
+        if generation < KEY_GENERATION_MAX {
+            self.title_keks[generation].as_ref()
         } else {
             None
         }

@@ -388,16 +388,14 @@ impl FileSystemProxy {
         };
         let opened = self.save_data.open(space, &attribute);
         if *FS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_FS_TRACE").is_some()) {
-            // The save-data frontier needs the exact identity of each open: which
-            // attribute the game asked for and how the store answered, so a failing
-            // open (e.g. TargetNotFound on a save no one created) names the save.
+            // The save-data frontier needs the identity of each open (redacting raw
+            // user_id bytes to avoid logging user identifiers in cleartext).
+            let has_user = attribute.user_id.0 != 0 || attribute.user_id.1 != 0;
             eprintln!(
-                "[fs-save] open space={space:?} type={} program={:#x} uid={:016x}{:016x} \
+                "[fs-save] open space={space:?} type={} program={:#x} has_user={has_user} \
                  static_id={:#x} index={} -> {}",
                 attribute.ty,
                 attribute.program_id,
-                attribute.user_id.0,
-                attribute.user_id.1,
                 attribute.static_save_data_id,
                 attribute.index,
                 match &opened {

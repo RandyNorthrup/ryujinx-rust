@@ -375,9 +375,17 @@ impl Ncz {
             let len = usize::try_from(end - start).unwrap_or(0);
             let mut tmp = vec![0u8; lead + len];
             tmp[lead..].copy_from_slice(&buf[dst_start..dst_start + len]);
-            let mut ctr = [0u8; 16];
-            ctr[0..8].copy_from_slice(&sec.crypto_counter[0..8]);
-            ctr[8..16].copy_from_slice(&(aligned >> 4).to_be_bytes());
+            let ctr_hi = u64::from_be_bytes([
+                sec.crypto_counter[0],
+                sec.crypto_counter[1],
+                sec.crypto_counter[2],
+                sec.crypto_counter[3],
+                sec.crypto_counter[4],
+                sec.crypto_counter[5],
+                sec.crypto_counter[6],
+                sec.crypto_counter[7],
+            ]);
+            let ctr = ((u128::from(ctr_hi) << 64) | u128::from(aligned >> 4)).to_be_bytes();
             aes128_ctr(&sec.crypto_key, &ctr, &mut tmp);
             buf[dst_start..dst_start + len].copy_from_slice(&tmp[lead..]);
         }

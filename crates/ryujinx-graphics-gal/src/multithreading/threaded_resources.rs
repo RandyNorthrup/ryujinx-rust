@@ -822,8 +822,10 @@ mod tests {
         assert_eq!(entries.len(), 6);
         for &(kind, tid) in entries.iter() {
             assert_eq!(
-                tid, render_tid,
-                "Threaded proxy `{kind}` dropped inner resource on caller thread instead of render thread"
+                tid,
+                render_tid,
+                "Threaded proxy `{}` dropped inner resource on caller thread instead of render thread",
+                kind.trim()
             );
         }
     }

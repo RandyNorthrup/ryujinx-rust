@@ -110,9 +110,6 @@ lz4_flex = { version = "0.11", default-features = false, features = ["safe-decod
 # Zstd decompression for NSZ / NCZ compressed Switch packages.
 zstd = { version = "0.13", default-features = false, features = ["pkg-config"] }
 
-# Humanize
-humantime = "2"
-
 # UUID
 uuid = { version = "1", features = ["v4"] }
 
@@ -130,7 +127,7 @@ region = "3"
 csv = "1"
 
 # Image processing
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "bmp", "webp"] }
 resvg = "0.44"
 
 # Vulkan

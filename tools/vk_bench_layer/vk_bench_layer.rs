@@ -210,22 +210,22 @@ unsafe extern "system" fn hooked_vkCreateInstance(
     p_instance: *mut VkHandle,
 ) -> VkResult {
     let mut cur = p_create_info as *const VkBaseInStructure;
-    let mut layer_info: *mut VkLayerInstanceCreateInfo = std::ptr::null_mut();
+    let mut layer_info: Option<std::ptr::NonNull<VkLayerInstanceCreateInfo>> = None;
     while !cur.is_null() {
         let base = unsafe { &*cur };
         if base.s_type == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO {
             let info = cur as *mut VkLayerInstanceCreateInfo;
             if unsafe { (*info).function } == VK_LAYER_LINK_INFO {
-                layer_info = info;
+                layer_info = std::ptr::NonNull::new(info);
                 break;
             }
         }
         cur = base.p_next;
     }
-    if layer_info.is_null() {
+    let Some(mut layer_info) = layer_info else {
         return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    let link = unsafe { (*layer_info).p_layer_info };
+    };
+    let link = unsafe { layer_info.as_ref().p_layer_info };
     if link.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -233,7 +233,7 @@ unsafe extern "system" fn hooked_vkCreateInstance(
         return VK_ERROR_INITIALIZATION_FAILED;
     };
     unsafe {
-        (*layer_info).p_layer_info = (*link).p_next;
+        layer_info.as_mut().p_layer_info = (*link).p_next;
     }
 
     let fp = unsafe { next_gipa(std::ptr::null_mut(), c"vkCreateInstance".as_ptr()) };
@@ -284,22 +284,22 @@ unsafe extern "system" fn hooked_vkCreateDevice(
     p_device: *mut VkHandle,
 ) -> VkResult {
     let mut cur = p_create_info as *const VkBaseInStructure;
-    let mut layer_info: *mut VkLayerDeviceCreateInfo = std::ptr::null_mut();
+    let mut layer_info: Option<std::ptr::NonNull<VkLayerDeviceCreateInfo>> = None;
     while !cur.is_null() {
         let base = unsafe { &*cur };
         if base.s_type == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO {
             let info = cur as *mut VkLayerDeviceCreateInfo;
             if unsafe { (*info).function } == VK_LAYER_LINK_INFO {
-                layer_info = info;
+                layer_info = std::ptr::NonNull::new(info);
                 break;
             }
         }
         cur = base.p_next;
     }
-    if layer_info.is_null() {
+    let Some(mut layer_info) = layer_info else {
         return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    let link = unsafe { (*layer_info).p_layer_info };
+    };
+    let link = unsafe { layer_info.as_ref().p_layer_info };
     if link.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -310,7 +310,7 @@ unsafe extern "system" fn hooked_vkCreateDevice(
         return VK_ERROR_INITIALIZATION_FAILED;
     };
     unsafe {
-        (*layer_info).p_layer_info = (*link).p_next;
+        layer_info.as_mut().p_layer_info = (*link).p_next;
     }
 
     let fp = unsafe { next_gipa(std::ptr::null_mut(), c"vkCreateDevice".as_ptr()) };
