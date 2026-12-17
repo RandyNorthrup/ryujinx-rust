@@ -24,7 +24,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Trigger immediate Forgejo pull-mirror sync
+      - name: Full repository checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Push mirror all branches and tags to Forgejo
         env:
           FORGEJO_API_URL: ${{ secrets.FORGEJO_API_URL }}
           FORGEJO_MIRROR_TOKEN: ${{ secrets.FORGEJO_MIRROR_TOKEN }}
@@ -33,11 +39,13 @@ jobs:
             echo "Forgejo mirror secrets not configured; skipping."
             exit 0
           fi
-          curl --fail --silent --show-error --retry 3 --retry-delay 5 \
-            -X POST \
-            -H "Authorization: token ${FORGEJO_MIRROR_TOKEN}" \
-            "${FORGEJO_API_URL}/api/v1/repos/RandyNorthrup/ryujinx-rust/mirror-sync"
-          echo "Triggered Forgejo mirror sync cleanly."
+          git fetch --prune --tags origin
+          AUTH_B64=$(printf 'RandyNorthrup:%s' "$FORGEJO_MIRROR_TOKEN" | base64 -w0)
+          git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
+            push --prune --force "${FORGEJO_API_URL}/RandyNorthrup/ryujinx-rust.git" \
+            'refs/remotes/origin/*:refs/heads/*' \
+            'refs/tags/*:refs/tags/*'
+          echo "Mirrored all branches and tags to Forgejo cleanly."
 
       - name: Mirror GitHub Wiki to Forgejo Wiki
         env:
