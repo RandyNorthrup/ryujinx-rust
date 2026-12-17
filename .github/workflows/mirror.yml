@@ -39,7 +39,7 @@ jobs:
             echo "Forgejo mirror secrets not configured; skipping."
             exit 0
           fi
-          git fetch --prune --tags origin
+          git fetch --prune --tags --force origin
           AUTH_B64=$(printf 'RandyNorthrup:%s' "$FORGEJO_MIRROR_TOKEN" | base64 -w0)
           git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
             push --prune --force "${FORGEJO_API_URL}/RandyNorthrup/ryujinx-rust.git" \
@@ -89,7 +89,7 @@ jobs:
             echo "Cloudflare Artifacts backup secrets not configured; skipping."
             exit 0
           fi
-          git fetch --prune --tags origin
+          git fetch --prune --tags --force origin
           # Pass token via Authorization header (never embedded in git config or logs)
           AUTH_B64=$(printf 'x-access-token:%s' "$CF_ARTIFACTS_TOKEN" | base64 -w0)
           git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
@@ -141,7 +141,7 @@ jobs:
             echo "Optional secondary forge mirror not configured; skipping."
             exit 0
           fi
-          git fetch --prune --tags origin
+          git fetch --prune --tags --force origin
           USER_NAME="${EXTRA_MIRROR_USER:-git}"
           AUTH_B64=$(printf '%s:%s' "$USER_NAME" "$EXTRA_MIRROR_TOKEN" | base64 -w0)
           git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \

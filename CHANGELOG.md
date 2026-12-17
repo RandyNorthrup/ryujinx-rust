@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.3] - 2026-12-16
+
+First official published Linux x86_64 binary release with deterministic packaging, SPDX 2.3 SBOM, `SHA256SUMS.txt`, and Sigstore Build Provenance & SBOM Attestations.
+
+### Fixed
+- **Release Workflow (`.github/workflows/release.yml`)**: Invokes `cargo build --release --locked` separately for `-p ryujinx --bin ryujinx-rust` and `-p ryujinx-shader-tools --bin ryujinx-shader-tools` so both binaries package cleanly into `ryujinx-rust-linux-x86_64.tar.gz`.
+- **Tag-Push Mirroring (`.github/workflows/mirror.yml`)**: Added `--force` to `git fetch --prune --tags --force origin` so annotated tag pushes mirror cleanly to Forgejo (`git.switchemu.dev`) and Cloudflare Artifacts without local tag clobber rejections.
+
+---
+
 ## [0.1.2] - 2026-12-16
 
 First official published binary release with Sigstore Build Provenance & SPDX 2.3 SBOM attestations, plus additional transitive crate security upgrades and Linux CI polish.
