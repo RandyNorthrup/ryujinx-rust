@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A guest-fault signal handler that reports guest memory faults instead of
 //! crashing the host opaquely.
 //!

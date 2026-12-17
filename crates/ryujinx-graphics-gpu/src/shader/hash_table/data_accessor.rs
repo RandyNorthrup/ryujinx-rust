@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Data accessor trait for hash table lookups.
 
 use std::borrow::Cow;

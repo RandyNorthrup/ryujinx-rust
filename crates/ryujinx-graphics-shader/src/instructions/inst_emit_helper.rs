@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Common helpers for instruction emitters.
 //!
 //! Provides register accessors, source operand helpers, half-precision

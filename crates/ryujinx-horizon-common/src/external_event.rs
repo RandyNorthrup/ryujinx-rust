@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! External event trait.
 //!
 //! An external event is a simple signal/clear mechanism used for

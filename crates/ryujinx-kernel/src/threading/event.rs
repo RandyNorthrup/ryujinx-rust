@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Events and their waitable readable half. Mirrors C# `KEvent`/
 //! `KReadableEvent`/`KWritableEvent`.
 //!
@@ -7,13 +10,31 @@
 //! threads to wake so the caller (the kernel) can make them runnable -- in C#
 //! this goes through `KSynchronization.SignalObject`/the scheduler.
 
+use std::sync::Arc;
+
 use super::ThreadId;
 
+/// Host callback invoked whenever a [`KReadableEvent`] transitions from
+/// unsignalled to signalled so parked `svcWaitSynchronization` threads wake
+/// immediately instead of waiting for a periodic poll tick.
+pub type EventSignalHook = Arc<dyn Fn() + Send + Sync>;
+
 /// The readable (waitable) half of an event.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct KReadableEvent {
     signaled: bool,
     waiters: Vec<ThreadId>,
+    on_signal: Option<EventSignalHook>,
+}
+
+impl std::fmt::Debug for KReadableEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KReadableEvent")
+            .field("signaled", &self.signaled)
+            .field("waiters", &self.waiters)
+            .field("has_hook", &self.on_signal.is_some())
+            .finish()
+    }
 }
 
 impl KReadableEvent {
@@ -23,7 +44,14 @@ impl KReadableEvent {
         Self {
             signaled: false,
             waiters: Vec::new(),
+            on_signal: None,
         }
+    }
+
+    /// Attaches a host-side wake callback invoked when this event transitions
+    /// from unsignalled to signalled.
+    pub fn set_on_signal(&mut self, hook: EventSignalHook) {
+        self.on_signal = Some(hook);
     }
 
     /// `true` if the event is currently signalled.
@@ -33,13 +61,24 @@ impl KReadableEvent {
     }
 
     /// Signals the event, returning the threads to wake (empty if it was already
-    /// signalled).
-    pub fn signal(&mut self) -> Vec<ThreadId> {
+    /// signalled) together with any attached wake hook so the caller can invoke
+    /// the hook after dropping the event lock.
+    pub fn signal_with_hook(&mut self) -> (Vec<ThreadId>, Option<EventSignalHook>) {
         if self.signaled {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         self.signaled = true;
-        std::mem::take(&mut self.waiters)
+        (std::mem::take(&mut self.waiters), self.on_signal.clone())
+    }
+
+    /// Signals the event, returning the threads to wake (empty if it was already
+    /// signalled).
+    pub fn signal(&mut self) -> Vec<ThreadId> {
+        let (waiters, hook) = self.signal_with_hook();
+        if let Some(wake) = hook {
+            wake();
+        }
+        waiters
     }
 
     /// Clears (un-signals) the event.

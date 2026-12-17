@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A texture cache that automatically evicts textures that have not been used
 //! for some time. Backed by a rotated, fixed-capacity list: when new textures
 //! are added, the least-recently-used ones at the front are removed.

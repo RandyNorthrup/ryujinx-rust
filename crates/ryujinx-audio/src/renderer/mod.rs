@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio renderer (`audren`) -- the DSP graph that decodes voices, applies
 //! filters/effects, mixes, and writes to sinks. Port of C#
 //! `Ryujinx.Audio.Renderer`.

@@ -14,6 +14,7 @@ name = "ryujinx-libhac-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
+license = "MIT"
 
 [package.metadata]
 cargo-fuzz = true

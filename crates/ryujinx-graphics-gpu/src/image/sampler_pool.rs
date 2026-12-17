@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Sampler pool -- caches host samplers keyed by guest descriptor ID.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Image.SamplerPool`.

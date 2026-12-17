@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `audin` session manager: session-id allocation, registry, and the
 //! per-tick update fan-out. Mirrors C# `Ryujinx.Audio.Input.AudioInputManager`.
 

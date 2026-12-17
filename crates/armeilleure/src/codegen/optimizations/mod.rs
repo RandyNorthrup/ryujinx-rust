@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! IR-level optimization passes.
 //!
 //! These passes operate on the `ControlFlowGraph` and its arenas

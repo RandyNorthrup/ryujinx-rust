@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thumb-1 (T16) instruction opcode types.
 //!
 //! These types decode 16-bit Thumb mode instructions. Each struct corresponds

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU region handle -- tracking handle for a region of GPU VA,
 //! backed by one or more CPU VA region handles.
 //!

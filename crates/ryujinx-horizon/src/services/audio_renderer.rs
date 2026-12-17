@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `audren:u` audio-renderer service: `IAudioRendererManager` and its
 //! `IAudioRenderer`/`IAudioDevice` sub-objects.
 //!

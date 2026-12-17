@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SHA-1 and SHA-256 hash instruction emitters (A64).
 //!
 //! Ported from `InstEmitSimdHash.cs`.

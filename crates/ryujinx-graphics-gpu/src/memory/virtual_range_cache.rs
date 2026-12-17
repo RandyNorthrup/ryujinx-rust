@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Virtual range cache -- caches GPU VA -> physical address translations
 //! to avoid repeated page table walks.
 //!

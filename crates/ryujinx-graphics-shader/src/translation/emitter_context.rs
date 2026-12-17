@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! IR builder context for instruction emission.
 //!
 //! `EmitterContext` accumulates IR operations as decoded instructions are

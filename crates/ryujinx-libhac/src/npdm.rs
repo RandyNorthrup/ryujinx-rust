@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NPDM (`main.npdm`) parsing.
 //!
 //! The NPDM is a program's metadata: a `META` header plus two access-control

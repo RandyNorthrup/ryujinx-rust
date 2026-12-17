@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Atmosphère `dmnt:cht` cheat parser, complete bytecode VM, and 60 Hz runtime
 //! execution engine.
 //!

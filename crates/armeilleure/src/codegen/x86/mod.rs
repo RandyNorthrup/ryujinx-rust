@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `x86_64` code generation backend using Cranelift.
 //!
 //! This module lowers the `ARMeilleure` IR into Cranelift IR, which then

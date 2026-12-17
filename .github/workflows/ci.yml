@@ -13,6 +13,8 @@ on:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC -- catch stable-toolchain drift
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -21,11 +23,36 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  dco:
+    name: DCO Sign-off Check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Verify Signed-off-by trailers
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          missing=0
+          for sha in $(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}"); do
+            if ! git log -1 --format=%B "$sha" | grep -qE '^Signed-off-by: .+ <.+@.+>$'; then
+              echo "::error::Commit $sha is missing a DCO Signed-off-by trailer (use git commit -s)"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
   lint:
     name: Format & Clippy
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -37,17 +64,19 @@ jobs:
             libavfilter-dev libavdevice-dev libswresample-dev
       - name: Install toolchain (from rust-toolchain.toml)
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: rustfmt
         run: cargo fmt --all --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets --locked
 
   test:
     name: Build & Test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -59,19 +88,21 @@ jobs:
             libavfilter-dev libavdevice-dev libswresample-dev
       - name: Install toolchain (from rust-toolchain.toml)
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build (all targets)
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --all-targets --locked
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   docs:
     name: Doc build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       RUSTDOCFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -83,28 +114,32 @@ jobs:
             libavfilter-dev libavdevice-dev libswresample-dev
       - name: Install toolchain (from rust-toolchain.toml)
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo doc
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --no-deps --locked
 
   deny:
     name: cargo-deny (bans/licenses/sources)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Deterministic checks -- safe to block merges on.
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check bans licenses sources
 
   advisories:
     name: cargo-deny (advisories, informational)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     # Advisories change over time and should not retroactively block merges;
     # this job reports but does not gate.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories

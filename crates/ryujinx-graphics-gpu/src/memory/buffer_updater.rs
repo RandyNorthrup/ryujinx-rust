@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU buffer updater with dirty-region tracking.
 //!
 //! Tracks which byte ranges have been modified and batches uploads to the GPU

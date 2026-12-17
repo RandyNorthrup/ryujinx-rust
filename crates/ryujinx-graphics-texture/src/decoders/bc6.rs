@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Software decoder for the BC6H (BPTC float) block-compressed HDR format.
 //!
 //! Faithful port of C# `Ryujinx.Graphics.Texture.BC6Decoder` (+ the

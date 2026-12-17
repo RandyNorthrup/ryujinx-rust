@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `audout:u` -- the audio output service. Mirrors C#
 //! `Ryujinx.Horizon.Sdk.Audio.Detail` `AudioOutManager`/`AudioOut`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 bitflags::bitflags! {
     /// Modifier flags for creating host sync.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

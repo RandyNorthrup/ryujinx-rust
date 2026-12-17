@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CPU shadow: a per-dispatch-unit Unicorn differential that localises a JIT
 //! miscompile to a single guest block.
 //!

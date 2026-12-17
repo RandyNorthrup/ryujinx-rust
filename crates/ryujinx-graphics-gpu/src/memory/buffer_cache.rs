@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Buffer cache -- manages GPU buffer creation, merging, and lookup.
 //!
 //! Ensures non-overlapping physical buffers and handles overlap resolution

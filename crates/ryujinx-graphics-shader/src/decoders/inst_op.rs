@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Decoded GPU instruction operation.
 
 use super::inst_name::InstName;

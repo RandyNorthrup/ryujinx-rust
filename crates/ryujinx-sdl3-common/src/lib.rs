@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Crate stub for the Ryujinx emulator.
 //!
 //! This crate may contain unsafe code in specific modules where FFI

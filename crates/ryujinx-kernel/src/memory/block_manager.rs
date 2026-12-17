@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The per-process memory map: a sorted, gapless run of [`KMemoryBlock`]s
 //! covering the whole address space. Mirrors C# `KMemoryBlockManager`.
 //!

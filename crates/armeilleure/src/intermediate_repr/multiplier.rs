@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Address scale multiplier for x86 SIB addressing.
 
 /// Scale multiplier for memory operand index registers.

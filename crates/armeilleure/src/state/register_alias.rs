@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Register alias constants.
 //!
 //! Named aliases for physical register indices, including

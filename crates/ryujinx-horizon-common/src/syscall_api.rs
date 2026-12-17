@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Syscall API trait.
 //!
 //! Defines the interface for Horizon OS system calls. The emulated

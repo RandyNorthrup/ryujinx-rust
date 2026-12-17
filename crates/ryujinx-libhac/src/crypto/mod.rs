@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Cryptographic primitives for Nintendo Switch content.
 //!
 //! Thin, audited wrappers over the `RustCrypto` crates, exposing exactly the

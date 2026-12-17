@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NRO parsing.
 //!
 //! NRO is the relocatable homebrew executable format loaded by `ldr:ro`. Unlike

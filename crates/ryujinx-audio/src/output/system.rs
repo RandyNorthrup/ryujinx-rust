@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A single `audout` output system: configuration validation plus a locked
 //! [`AudioDeviceSession`]. Mirrors C# `Ryujinx.Audio.Output.AudioOutputSystem`.
 

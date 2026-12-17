@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! XCI (gamecard image): a gamecard header at `0x100` pointing to a root HFS0
 //! partition, whose `secure` sub-partition (another HFS0) holds the title's
 //! NCAs. Corresponds to C# `LibHac.Tools.Fs.Xci`.

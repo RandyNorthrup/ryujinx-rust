@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Result codes shared by the audio output and input systems. Mirrors the
 //! subset of C# `Ryujinx.Audio.ResultCode` the session paths use.
 

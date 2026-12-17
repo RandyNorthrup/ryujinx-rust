@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The HID (`hid`) service and the npad shared-memory state it exposes. Port of
 //! C# `Ryujinx.HLE.HOS.Services.Hid`.
 //!

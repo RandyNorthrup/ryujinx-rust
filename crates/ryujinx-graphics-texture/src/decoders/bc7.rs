@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Software decoder for the BC7 (BPTC unorm) block-compressed format.
 //!
 //! Faithful scalar port of C# `Ryujinx.Graphics.Texture.BC7Decoder` (plus the

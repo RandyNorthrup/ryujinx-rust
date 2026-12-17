@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Real-firmware loading: read installed system titles from a firmware
 //! directory of NCAs and recover the genuine [`SystemVersion`].
 //!
@@ -403,6 +406,410 @@ pub fn load_time_zone_database(
     }))
 }
 
+/// Pre-loaded firmware bundle produced by [`load_firmware_assets`] in a single
+/// pass (or restored in milliseconds from an on-disk boot cache).
+pub struct FirmwareBootBundle {
+    /// Decoded firmware version and system-program manifest.
+    pub firmware: Firmware,
+    /// Shared system fonts (`pl:u` / `pl:s`), if present in the firmware.
+    pub shared_font: Option<SharedFont>,
+    /// `TimeZoneBinary` zoneinfo database, if present in the firmware.
+    pub time_zone_db: Option<TimeZoneDatabase>,
+    /// On-demand system-data storage loader backed by the already-indexed
+    /// `title_id -> Data NCA` table (zero re-scanning of the firmware dir).
+    pub system_data_loader: SystemDataStorageLoader,
+}
+
+const FW_CACHE_MAGIC: &[u8; 8] = b"RYUFWC01";
+
+/// Fast deterministic fingerprint over the firmware directory's entry names and
+/// file sizes so the firmware boot cache automatically invalidates on any
+/// firmware upgrade or reinstall.
+fn compute_firmware_dir_fingerprint(firmware_dir: &Path) -> Result<u64, FirmwareError> {
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    for entry in fs::read_dir(firmware_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let len = if path.is_dir() {
+            fs::metadata(path.join("00")).map_or(0, |m| m.len())
+        } else {
+            entry.metadata().map_or(0, |m| m.len())
+        };
+        entries.push((name, len));
+    }
+    entries.sort_unstable();
+    let mut buf = Vec::with_capacity(entries.len() * 48);
+    for (name, len) in entries {
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&len.to_le_bytes());
+    }
+    Ok(xxhash_rust::xxh3::xxh3_64(&buf))
+}
+
+fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let end = pos.checked_add(8)?;
+    let arr: [u8; 8] = bytes.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn read_bytes_prefixed<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = read_u32_le(bytes, pos)? as usize;
+    let end = pos.checked_add(len)?;
+    let slice = bytes.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn write_bytes_prefixed(out: &mut Vec<u8>, data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&data[..len as usize]);
+}
+
+fn try_load_firmware_cache(
+    cache_path: &Path,
+    expected_fp: u64,
+    firmware_dir: &Path,
+    key_set: &KeySet,
+) -> Option<FirmwareBootBundle> {
+    let bytes = fs::read(cache_path).ok()?;
+    if bytes.len() < 24 || &bytes[0..8] != FW_CACHE_MAGIC {
+        return None;
+    }
+    let payload_end = bytes.len() - 8;
+    let stored_crc = u64::from_le_bytes(bytes[payload_end..].try_into().ok()?);
+    if xxhash_rust::xxh3::xxh3_64(&bytes[..payload_end]) != stored_crc {
+        return None;
+    }
+    let payload = &bytes[..payload_end];
+    let mut pos = 8usize;
+    let fp = read_u64_le(payload, &mut pos)?;
+    if fp != expected_fp {
+        return None;
+    }
+    let ver_bytes = read_bytes_prefixed(payload, &mut pos)?;
+    let version = SystemVersion::from_bytes(ver_bytes)?;
+    let title_count = read_u32_le(payload, &mut pos)? as usize;
+    let sp_count = read_u32_le(payload, &mut pos)? as usize;
+    let mut system_programs = Vec::with_capacity(sp_count.min(4096));
+    for _ in 0..sp_count {
+        system_programs.push(read_u64_le(payload, &mut pos)?);
+    }
+    let idx_count = read_u32_le(payload, &mut pos)? as usize;
+    let mut data_index = HashMap::with_capacity(idx_count.min(4096));
+    for _ in 0..idx_count {
+        let tid = read_u64_le(payload, &mut pos)?;
+        let name = std::str::from_utf8(read_bytes_prefixed(payload, &mut pos)?)
+            .ok()?
+            .to_owned();
+        data_index.insert(tid, firmware_dir.join(name));
+    }
+    let has_fonts = *payload.get(pos)?;
+    pos += 1;
+    let shared_font = if has_fonts != 0 {
+        let mut raws: Vec<&[u8]> = Vec::with_capacity(SHARED_FONT_COUNT);
+        for _ in 0..SHARED_FONT_COUNT {
+            raws.push(read_bytes_prefixed(payload, &mut pos)?);
+        }
+        let refs: [&[u8]; SHARED_FONT_COUNT] = std::array::from_fn(|i| raws[i]);
+        Some(SharedFont::from_bfttf(refs))
+    } else {
+        None
+    };
+    let has_tz = *payload.get(pos)?;
+    pos += 1;
+    let time_zone_db = if has_tz != 0 {
+        let name_count = read_u32_le(payload, &mut pos)? as usize;
+        let mut location_names = Vec::with_capacity(name_count.min(2048));
+        for _ in 0..name_count {
+            let s = std::str::from_utf8(read_bytes_prefixed(payload, &mut pos)?)
+                .ok()?
+                .to_owned();
+            location_names.push(s);
+        }
+        let blob_count = read_u32_le(payload, &mut pos)? as usize;
+        let mut blobs = Vec::with_capacity(blob_count.min(2048));
+        for _ in 0..blob_count {
+            let name = std::str::from_utf8(read_bytes_prefixed(payload, &mut pos)?)
+                .ok()?
+                .to_owned();
+            let blob = read_bytes_prefixed(payload, &mut pos)?.to_vec();
+            blobs.push((name, blob));
+        }
+        Some(TimeZoneDatabase {
+            location_names,
+            blobs,
+        })
+    } else {
+        None
+    };
+    if pos != payload.len() {
+        return None;
+    }
+    let system_data_loader = build_system_data_loader_from_index(data_index, key_set);
+    Some(FirmwareBootBundle {
+        firmware: Firmware {
+            version,
+            title_count,
+            system_programs,
+        },
+        shared_font,
+        time_zone_db,
+        system_data_loader,
+    })
+}
+
+fn save_firmware_cache(
+    cache_path: &Path,
+    dir_fp: u64,
+    firmware: &Firmware,
+    data_index_names: &[(u64, String)],
+    font_raws: Option<&[Vec<u8>]>,
+    time_zone_db: Option<&TimeZoneDatabase>,
+) {
+    if let Some(parent) = cache_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut out = Vec::with_capacity(4 * 1024 * 1024);
+    out.extend_from_slice(FW_CACHE_MAGIC);
+    out.extend_from_slice(&dir_fp.to_le_bytes());
+    write_bytes_prefixed(&mut out, &firmware.version.to_bytes());
+    out.extend_from_slice(
+        &u32::try_from(firmware.title_count)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(
+        &u32::try_from(firmware.system_programs.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for &tid in &firmware.system_programs {
+        out.extend_from_slice(&tid.to_le_bytes());
+    }
+    out.extend_from_slice(
+        &u32::try_from(data_index_names.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for (tid, name) in data_index_names {
+        out.extend_from_slice(&tid.to_le_bytes());
+        write_bytes_prefixed(&mut out, name.as_bytes());
+    }
+    if let Some(raws) = font_raws {
+        if raws.len() == SHARED_FONT_COUNT {
+            out.push(1);
+            for raw in raws {
+                write_bytes_prefixed(&mut out, raw);
+            }
+        } else {
+            out.push(0);
+        }
+    } else {
+        out.push(0);
+    }
+    if let Some(tz) = time_zone_db {
+        out.push(1);
+        out.extend_from_slice(
+            &u32::try_from(tz.location_names.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for name in &tz.location_names {
+            write_bytes_prefixed(&mut out, name.as_bytes());
+        }
+        out.extend_from_slice(
+            &u32::try_from(tz.blobs.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for (name, blob) in &tz.blobs {
+            write_bytes_prefixed(&mut out, name.as_bytes());
+            write_bytes_prefixed(&mut out, blob);
+        }
+    } else {
+        out.push(0);
+    }
+    let crc = xxhash_rust::xxh3::xxh3_64(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    let tmp = cache_path.with_extension("bin.tmp");
+    if fs::write(&tmp, &out).is_ok() {
+        let _ = fs::rename(&tmp, cache_path);
+    }
+}
+
+fn build_system_data_loader_from_index(
+    index: HashMap<u64, PathBuf>,
+    key_set: &KeySet,
+) -> SystemDataStorageLoader {
+    let keys = key_set.clone();
+    let index = Arc::new(index);
+    let cache: Arc<parking_lot::Mutex<HashMap<u64, Arc<dyn DataStorage>>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    Arc::new(move |_storage_id, data_id| {
+        if let Some(existing) = cache.lock().get(&data_id).cloned() {
+            return Some(existing);
+        }
+        let nca_path = index.get(&data_id)?;
+        let nca_data = read_nca_entry(nca_path).ok()?;
+        let nca = Nca::read(&nca_data, &keys).ok()?;
+        let section = nca.sections.iter().find(|s| s.fs_type == FsType::RomFs)?;
+        let romfs_bytes = nca.decrypt_section_fs(&nca_data, section.index).ok()?;
+        let storage: Arc<dyn DataStorage> = Arc::new(InMemoryStorage::new(romfs_bytes.into()));
+        cache.lock().insert(data_id, Arc::clone(&storage));
+        Some(storage)
+    })
+}
+
+/// Load [`Firmware`], shared fonts, `TimeZoneBinary`, and the system-data
+/// storage loader in a single pass over `firmware_dir`.
+///
+/// When `cache_path` is provided, a verified binary boot cache is consulted and
+/// updated so subsequent warm boots complete in milliseconds.
+///
+/// # Errors
+///
+/// Returns [`FirmwareError`] if `firmware_dir` cannot be read or `SystemVersion`
+/// is missing/unreadable.
+#[allow(clippy::too_many_lines)]
+pub fn load_firmware_assets(
+    firmware_dir: &Path,
+    key_set: &KeySet,
+    cache_path: Option<&Path>,
+) -> Result<FirmwareBootBundle, FirmwareError> {
+    let dir_fp = compute_firmware_dir_fingerprint(firmware_dir)?;
+    if let Some(path) = cache_path {
+        if let Some(cached) = try_load_firmware_cache(path, dir_fp, firmware_dir, key_set) {
+            return Ok(cached);
+        }
+    }
+
+    let titles = scan_titles(firmware_dir, key_set)?;
+    let title_count = titles.len();
+
+    let sysver = titles
+        .iter()
+        .find(|t| t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID)
+        .ok_or(FirmwareError::NoSystemVersion)?;
+    let entry = sysver
+        .cnmt
+        .content_of(ContentType::Data)
+        .ok_or_else(|| FirmwareError::BadVersion("no Data content in SystemVersion".into()))?;
+    let nca_path = firmware_dir.join(entry.nca_file_name());
+    let nca_data = read_nca_entry(&nca_path)?;
+    let nca = Nca::read(&nca_data, key_set)
+        .map_err(|e| FirmwareError::BadVersion(format!("version NCA: {e}")))?;
+    let version_bytes = read_version_file(&nca, &nca_data)?;
+    let version = SystemVersion::from_bytes(&version_bytes)
+        .ok_or_else(|| FirmwareError::BadVersion("version file too short".into()))?;
+
+    let mut system_programs: Vec<u64> = titles
+        .iter()
+        .filter(|t| {
+            t.cnmt.meta_type == ContentMetaType::SystemProgram
+                && t.cnmt.content_of(ContentType::Program).is_some()
+        })
+        .map(|t| t.cnmt.title_id)
+        .collect();
+    system_programs.sort_unstable();
+
+    let mut data_index_names: Vec<(u64, String)> = Vec::new();
+    let mut data_index: HashMap<u64, PathBuf> = HashMap::new();
+    for t in &titles {
+        if let Some(e) = t.cnmt.content_of(ContentType::Data) {
+            let fname = e.nca_file_name();
+            data_index.insert(t.cnmt.title_id, firmware_dir.join(&fname));
+            data_index_names.push((t.cnmt.title_id, fname));
+        }
+    }
+
+    // Decrypt the 6 shared fonts and TimeZoneBinary in parallel on cold boot.
+    let (font_raws, time_zone_db) = std::thread::scope(|s| {
+        let font_handles: Vec<_> = SHARED_FONTS
+            .iter()
+            .map(|&(tid, filename)| {
+                let titles_ref = &titles;
+                s.spawn(move || {
+                    load_system_data_file(firmware_dir, key_set, titles_ref, tid, filename)
+                })
+            })
+            .collect();
+        let tz_handle = s.spawn(|| {
+            let (romfs, romfs_bytes) =
+                open_system_data_romfs(firmware_dir, key_set, &titles, TIME_ZONE_BINARY_TITLE_ID)?;
+            let list = romfs.open(&romfs_bytes, "/binaryList.txt")?;
+            let location_names: Vec<String> = String::from_utf8_lossy(list)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let mut blobs = Vec::new();
+            for file in romfs.files() {
+                if let Some(name) = file.path.strip_prefix("/zoneinfo/") {
+                    if let Some(bytes) = romfs.open(&romfs_bytes, &file.path) {
+                        blobs.push((name.to_owned(), bytes.to_vec()));
+                    }
+                }
+            }
+            Some(TimeZoneDatabase {
+                location_names,
+                blobs,
+            })
+        });
+        let mut raws = Vec::with_capacity(SHARED_FONT_COUNT);
+        let mut all_fonts_ok = true;
+        for h in font_handles {
+            if let Ok(Some(bytes)) = h.join() {
+                raws.push(bytes);
+            } else {
+                all_fonts_ok = false;
+            }
+        }
+        let tz = tz_handle.join().ok().flatten();
+        (all_fonts_ok.then_some(raws), tz)
+    });
+
+    let firmware = Firmware {
+        version,
+        title_count,
+        system_programs,
+    };
+    if let Some(path) = cache_path {
+        save_firmware_cache(
+            path,
+            dir_fp,
+            &firmware,
+            &data_index_names,
+            font_raws.as_deref(),
+            time_zone_db.as_ref(),
+        );
+    }
+    let shared_font = font_raws.map(|raws| {
+        let refs: [&[u8]; SHARED_FONT_COUNT] = std::array::from_fn(|i| raws[i].as_slice());
+        SharedFont::from_bfttf(refs)
+    });
+    let system_data_loader = build_system_data_loader_from_index(data_index, key_set);
+    Ok(FirmwareBootBundle {
+        firmware,
+        shared_font,
+        time_zone_db,
+        system_data_loader,
+    })
+}
+
 /// Build an on-demand [`SystemDataStorageLoader`] for `fsp-srv` cmd 202.
 ///
 /// Resolves firmware `Data` / `PublicData` NCAs in `firmware_dir` for
@@ -553,7 +960,7 @@ fn scan_titles(firmware_dir: &Path, key_set: &KeySet) -> Result<Vec<TitleMeta>, 
             if nca.content_type != NcaContentType::Meta {
                 continue;
             }
-            if let Some(cnmt) = parse_meta_nca(&data, key_set) {
+            if let Some(cnmt) = parse_meta_nca_from_parsed(&nca, &data) {
                 titles.push(TitleMeta { cnmt });
             }
         }
@@ -562,12 +969,8 @@ fn scan_titles(firmware_dir: &Path, key_set: &KeySet) -> Result<Vec<TitleMeta>, 
     Ok(titles)
 }
 
-/// Decrypt a meta NCA's PFS0 and parse the `.cnmt` file it contains. Shared with
-/// the application loader ([`crate::application`]), which finds the same content
-/// metadata inside an NSP/XCI package.
-pub(crate) fn parse_meta_nca(data: &[u8], key_set: &KeySet) -> Option<Cnmt> {
-    let nca = Nca::read(data, key_set).ok()?;
-    // The meta NCA has a single PFS0 section (index 0) holding the CNMT.
+/// Decrypt an already-parsed meta NCA's PFS0 and parse its `.cnmt` file.
+fn parse_meta_nca_from_parsed(nca: &Nca, data: &[u8]) -> Option<Cnmt> {
     let section = nca
         .sections
         .iter()
@@ -586,6 +989,14 @@ pub(crate) fn parse_meta_nca(data: &[u8], key_set: &KeySet) -> Option<Cnmt> {
         .clone();
     let cnmt_bytes = pfs.open(&pfs_bytes, &cnmt_name)?;
     Cnmt::read(cnmt_bytes).ok()
+}
+
+/// Decrypt a meta NCA's PFS0 and parse the `.cnmt` file it contains. Shared with
+/// the application loader ([`crate::application`]), which finds the same content
+/// metadata inside an NSP/XCI package.
+pub(crate) fn parse_meta_nca(data: &[u8], key_set: &KeySet) -> Option<Cnmt> {
+    let nca = Nca::read(data, key_set).ok()?;
+    parse_meta_nca_from_parsed(&nca, data)
 }
 
 /// Decrypt the version NCA's `RomFS` and read its `/file` entry.

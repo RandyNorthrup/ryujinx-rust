@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Real Criterion benchmarks for `ryujinx-graphics-shader` Maxwell -> GLSL and
 //! Maxwell -> SPIR-V translation.
 //!

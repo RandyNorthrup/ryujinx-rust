@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Production desktop graphical user interface built with `iced` 0.14.
 //!
 //! Provides the full Ryujinx desktop shell:
@@ -47,6 +50,18 @@ use crate::save_manager::{
     detect_external_emulators, find_external_title_save, import_keys_and_firmware,
     import_title_save_from_external, restore_title_save_from_zip, save_backups_dir, save_dir_stats,
 };
+
+/// Embedded transparent `SwitchEmu` retro "SE" emblem PNG (256x256) used for
+/// the desktop window icon, navigation header, empty-library hero, fallback
+/// title icon, and About panel.
+const BRAND_LOGO_PNG: &[u8] = include_bytes!("../assets/branding/logo-icon.png");
+
+/// Decode the embedded `SwitchEmu` emblem into an `iced` OS window/taskbar icon.
+fn load_app_window_icon() -> Option<iced::window::Icon> {
+    let img = ::image::load_from_memory(BRAND_LOGO_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    iced::window::icon::from_rgba(img.into_raw(), w, h).ok()
+}
 
 /// Active top-level navigation page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,6 +642,7 @@ struct RyujinxGui {
     search: String,
     games: Vec<LibraryEntry>,
     icons: Vec<Option<image::Handle>>,
+    brand_logo: image::Handle,
     selected_game: Option<usize>,
     selected_game_override: GameConfigOverride,
     selected_player: usize,
@@ -670,6 +686,7 @@ impl RyujinxGui {
             search: String::new(),
             games: Vec::new(),
             icons: Vec::new(),
+            brand_logo: image::Handle::from_bytes(BRAND_LOGO_PNG),
             selected_game: None,
             selected_game_override: GameConfigOverride::default(),
             selected_player: 0,
@@ -1432,11 +1449,18 @@ impl RyujinxGui {
     #[allow(clippy::too_many_lines)]
     fn view(&self) -> Element<'_, Message> {
         let nav = row![
-            column![
-                text("RYUJINX").size(20),
-                text("Rust Edition").size(11).color(self.muted_text_color()),
+            row![
+                image(self.brand_logo.clone()).width(38).height(38),
+                column![
+                    text("SWITCHEMU").size(19),
+                    text("Rust Edition • switchemu.dev")
+                        .size(11)
+                        .color(self.muted_text_color()),
+                ]
+                .spacing(1),
             ]
-            .spacing(1),
+            .spacing(10)
+            .align_y(Alignment::Center),
             self.nav_button(format!("Library ({})", self.games.len()), Tab::Library),
             self.nav_button(
                 self.locale
@@ -1654,12 +1678,13 @@ impl RyujinxGui {
         let body: Element<'_, Message> = if indices.is_empty() {
             container(
                 column![
+                    image(self.brand_logo.clone()).width(96).height(96),
                     text("No Switch titles match the current filter.").size(17),
-                    text("Click 'Add Folder' to point Ryujinx at your ROM directory, or install prod.keys under Settings -> System.")
+                    text("Click 'Add Folder' to point SwitchEmu at your ROM directory, or install prod.keys under Settings -> System.")
                         .size(13)
                         .color(self.muted_text_color()),
                 ]
-                .spacing(6)
+                .spacing(10)
                 .align_x(Alignment::Center),
             )
             .padding(40)
@@ -1698,15 +1723,7 @@ impl RyujinxGui {
 
         let icon_widget: Element<'_, Message> =
             self.icons.get(idx).and_then(Option::as_ref).map_or_else(
-                || {
-                    container(text(entry.meta.format).size(13))
-                        .width(64)
-                        .height(64)
-                        .center_x(64)
-                        .center_y(64)
-                        .style(Self::badge_style)
-                        .into()
-                },
+                || image(self.brand_logo.clone()).width(64).height(64).into(),
                 |handle| image(handle.clone()).width(64).height(64).into(),
             );
 
@@ -1812,15 +1829,7 @@ impl RyujinxGui {
 
         let icon_widget: Element<'_, Message> =
             self.icons.get(idx).and_then(Option::as_ref).map_or_else(
-                || {
-                    container(text(entry.meta.format).size(18))
-                        .width(128)
-                        .height(128)
-                        .center_x(128)
-                        .center_y(128)
-                        .style(Self::badge_style)
-                        .into()
-                },
+                || image(self.brand_logo.clone()).width(128).height(128).into(),
                 |handle| image(handle.clone()).width(128).height(128).into(),
             );
 
@@ -2335,11 +2344,19 @@ impl RyujinxGui {
 
         column![
             sub_nav,
-            container(scrollable(panel).height(Length::Fill))
-                .padding(16)
+            container(
+                scrollable(
+                    container(panel)
+                        .width(Length::Fill)
+                        .padding(iced::Padding::new(0.0).right(14.0)),
+                )
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .style(Self::card_style),
+                .height(Length::Fill),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(Self::card_style),
             action_bar,
         ]
         .spacing(12)
@@ -2675,15 +2692,7 @@ impl RyujinxGui {
 
         let icon_widget: Element<'_, Message> =
             self.icons.get(idx).and_then(Option::as_ref).map_or_else(
-                || {
-                    container(text(entry.meta.format).size(16))
-                        .width(88)
-                        .height(88)
-                        .center_x(88)
-                        .center_y(88)
-                        .style(Self::badge_style)
-                        .into()
-                },
+                || image(self.brand_logo.clone()).width(88).height(88).into(),
                 |handle| image(handle.clone()).width(88).height(88).into(),
             );
 
@@ -3462,13 +3471,21 @@ impl RyujinxGui {
             .style(Self::card_style);
 
         let about_card = container(
-            column![
-                text("About Ryujinx (Rust Edition)").size(18),
-                text("Native Rust Nintendo Switch emulator -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell GPU + SPIR-V/GLSL shader translator, Vulkan (GPL fast-link + async LTO) & OpenGL GAL backends, Horizon HOS kernel/services, Atmosphère cheats/PCHTXT, Virtual Amiibo, DSU/SDL3 motion, audio renderer (REV1-15), and native NSP/XCI/NSZ/NRO/BKTR loader.")
-                    .size(13)
-                    .color(self.muted_text_color()),
+            row![
+                image(self.brand_logo.clone()).width(88).height(88),
+                column![
+                    text(format!("SwitchEmu (ryujinx-rust) v{}", env!("CARGO_PKG_VERSION"))).size(18),
+                    text("High-performance Nintendo Switch emulator written in Rust -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell GPU + SPIR-V/GLSL shader translator, Vulkan (GPL fast-link) & OpenGL GAL backends, Horizon HOS kernel/services, Atmosphère cheats/PCHTXT, Virtual Amiibo, DSU/SDL3 motion, audio renderer (REV1-15), and native NSP/XCI/NSZ/NRO/BKTR loader.")
+                        .size(13)
+                        .color(self.muted_text_color()),
+                    text("Website: https://switchemu.dev  |  Mirror: https://git.switchemu.dev/RandyNorthrup/ryujinx-rust  |  GitHub: https://github.com/RandyNorthrup/ryujinx-rust  |  License: MIT")
+                        .size(12)
+                        .color(self.muted_text_color()),
+                ]
+                .spacing(6),
             ]
-            .spacing(6),
+            .spacing(16)
+            .align_y(Alignment::Center),
         )
         .padding(16)
         .width(Length::Fill)
@@ -3476,14 +3493,16 @@ impl RyujinxGui {
 
         scrollable(
             column![
+                about_card,
                 profile_card,
                 amiibo_card,
                 sync_card,
-                system_card,
-                about_card
+                system_card
             ]
-            .spacing(12),
+            .spacing(12)
+            .padding(iced::Padding::new(0.0).right(14.0)),
         )
+        .width(Length::Fill)
         .height(Length::Fill)
         .into()
     }
@@ -3581,10 +3600,14 @@ pub fn run_gui(
         RyujinxGui::update,
         RyujinxGui::view,
     )
-    .title("Ryujinx (Rust)")
+    .title("SwitchEmu (ryujinx-rust)")
     .subscription(RyujinxGui::subscription)
     .theme(RyujinxGui::theme)
-    .window_size((1280.0, 820.0))
+    .window(iced::window::Settings {
+        size: iced::Size::new(1280.0, 820.0),
+        icon: load_app_window_icon(),
+        ..iced::window::Settings::default()
+    })
     .run()
     .map_err(|err| anyhow::anyhow!("iced GUI error: {err}"))
 }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! AES cryptography instruction emitters (A32).
 //!
 //! Ported from `InstEmitSimdCrypto32.cs`.

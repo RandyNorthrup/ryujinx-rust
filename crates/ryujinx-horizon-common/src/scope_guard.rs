@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! RAII scope guard.
 //!
 //! Runs a closure when the guard is dropped. This is the Rust equivalent

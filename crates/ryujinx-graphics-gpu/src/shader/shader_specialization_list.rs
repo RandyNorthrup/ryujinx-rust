@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! List of cached shader programs differing only by specialization state.
 
 use std::sync::Arc;

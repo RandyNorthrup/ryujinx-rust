@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// Width of a GOB (Graphics Operation Block) in bytes.
 pub const GOB_STRIDE: i32 = 64;
 

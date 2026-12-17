@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Kernel-capability (KAC) descriptor parsing. Mirrors C#
 //! `KProcessCapabilities`/`CapabilityType`.
 //!

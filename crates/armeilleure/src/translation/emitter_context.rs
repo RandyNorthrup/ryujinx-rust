@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Base IR builder context.
 //!
 //! `EmitterContext` holds the arena storage for operands, operations,

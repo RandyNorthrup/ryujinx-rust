@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU state and shader program output types.
 
 use crate::descriptors::{BufferDescriptor, TextureDescriptor};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM-specific emitter context.
 //!
 //! `ArmEmitterContext` wraps [`EmitterContext`] and adds ARM-specific

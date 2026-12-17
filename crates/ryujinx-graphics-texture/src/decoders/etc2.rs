@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Software decoder for the ETC2 / EAC block-compressed formats.
 //!
 //! Faithful port of C# `Ryujinx.Graphics.Texture.ETC2Decoder`. ETC2 packs each 4x4

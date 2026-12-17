@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Service framework (`sf`): the HIPC/CMIF marshalling and IPC dispatch layer.
 //!
 //! Mirrors the C# `Ryujinx.Horizon.Sf`/`Common` namespaces. [`hipc`] decodes

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Embedded SPIR-V for the M10.6 triangle test (fullscreen-triangle vertex
 //! shader + solid-green fragment shader). Generated from hand-written SPIR-V
 //! assembly via `spirv-as --target-env vulkan1.2`; see the M10.6 milestone.

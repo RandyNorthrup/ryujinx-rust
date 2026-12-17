@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 3D engine state data structs -- small types from `ThreedClassState`.
 
 use super::state_enums::{ShaderType, VertexAttribSize, VertexAttribType};

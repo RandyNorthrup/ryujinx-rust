@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `nsd` (Network Service Domain) service (`nsd:u`, `nsd:a`).
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Sockets.Nsd.IManager`. Supplies the

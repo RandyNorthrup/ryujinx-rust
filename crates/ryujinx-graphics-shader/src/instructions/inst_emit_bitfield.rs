@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bitfield instruction emitters (BFE, BFI, FLO, POPC and encoding variants).
 
 #![allow(

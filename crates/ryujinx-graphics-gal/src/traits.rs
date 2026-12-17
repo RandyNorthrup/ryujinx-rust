@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Core GPU abstraction traits.
 //!
 //! Corresponds to the C# interfaces `IRenderer`, `IPipeline`, `ITexture`,

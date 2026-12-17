@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A64 division instruction emitters (SDIV, UDIV).
 //!
 //! This mirrors the C# `ARMeilleure.Instructions.InstEmit` (Div portion).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Memory constants shared across the crate.
 //!
 //! Corresponds to C# `Ryujinx.Memory.MemoryConstants`.

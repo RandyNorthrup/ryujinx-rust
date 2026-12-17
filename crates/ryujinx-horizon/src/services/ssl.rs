@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `ssl` / `ssl:s` TLS service backed by real [`rustls`].
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Ssl.{ISslService,ISslContext,ISslConnection}`.

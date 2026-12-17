@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Integer comparison instruction emitters (ICMP, ISET, ISETP and encoding variants).
 
 #![allow(

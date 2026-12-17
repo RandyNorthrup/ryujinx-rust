@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GPU command channel -- the core of `/dev/nvhost-gpu`.
 //!
 //! The guest submits command-buffer entries (GPFIFO) on a channel; each submit

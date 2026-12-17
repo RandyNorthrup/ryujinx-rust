@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Sample-rate conversion for voice playback. Mirrors the low-quality path of
 //! C# `Renderer/Dsp/ResamplerHelper` (the windowed-sinc Default/High qualities
 //! are a follow-up).

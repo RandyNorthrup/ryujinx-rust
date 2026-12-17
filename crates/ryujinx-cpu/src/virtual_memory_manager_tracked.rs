@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Tracked virtual memory manager trait.
 //!
 //! Extends [`VirtualMemoryManager`](ryujinx_memory::VirtualMemoryManager) with

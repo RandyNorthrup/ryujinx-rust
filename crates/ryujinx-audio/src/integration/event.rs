@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A manual-reset event, the Rust analogue of C# `ManualResetEvent`.
 //!
 //! Used to wake the audio update/mixing loop when a buffer is consumed

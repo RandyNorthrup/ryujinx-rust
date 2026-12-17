@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GL GAL resource types beyond texture/buffer/program/sampler: the bindless
 //! arrays and the window. (The performance-counter event lives in
 //! [`crate::queries`], next to the query engine that drives it.)

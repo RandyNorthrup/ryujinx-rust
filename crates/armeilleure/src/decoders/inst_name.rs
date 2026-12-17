@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM instruction name enumeration.
 
 #![allow(non_camel_case_types, missing_docs)]

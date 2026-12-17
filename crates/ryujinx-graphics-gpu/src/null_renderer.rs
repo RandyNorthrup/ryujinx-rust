@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Record-not-render host backend (`NullRenderer`).
 //!
 //! This is **not** a C# construct: it is the bring-up backend for the GPU

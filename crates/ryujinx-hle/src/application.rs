@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Loading a game application from an NSP/XCI package -- the host side of C#
 //! `Ryujinx.HLE.Loaders.Processes.ProcessLoader` (`LoadNsp`/`LoadXci`).
 //!

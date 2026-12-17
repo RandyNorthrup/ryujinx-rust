@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Codec-independent video-decode types: the decoder/surface traits and the
 //! per-codec picture-info structs shared by NVDEC and the software codecs. Port
 //! of C# `Ryujinx.Graphics.Video`.

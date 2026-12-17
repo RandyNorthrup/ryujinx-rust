@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Hardware reset register defaults for Maxwell 3D and 2D GPU channels.
 //!
 //! Mirrors C# `Ryujinx.Horizon.Sdk.Nvdrv.Impl.NvHostChannel.ChannelInitialization`:

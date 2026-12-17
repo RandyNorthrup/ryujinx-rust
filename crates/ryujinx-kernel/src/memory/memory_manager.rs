@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Routes physical allocations and reference counting across the per-pool
 //! [`KMemoryRegionManager`]s. Mirrors C# `KMemoryManager`.
 

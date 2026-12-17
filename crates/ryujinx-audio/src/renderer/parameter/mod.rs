@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio-renderer wire parameters: the packed, little-endian structs the
 //! guest exchanges with the renderer. Port of C# `Renderer/Parameter`.
 //!

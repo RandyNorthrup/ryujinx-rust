@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Dominator tree computation using the Rice algorithm.
 //!
 //! Implements "A Simple, Fast Dominance Algorithm" by Cooper, Harvey, and

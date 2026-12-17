@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Enumerations for memory permissions, allocation flags, and mapping flags.
 //!
 //! Corresponds to C# `Ryujinx.Memory.MemoryPermission`,

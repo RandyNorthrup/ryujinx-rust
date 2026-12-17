@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Texture format conversion, block-linear layout swizzling, and size calculation
 //! for Nintendo Switch GPU textures.
 //!

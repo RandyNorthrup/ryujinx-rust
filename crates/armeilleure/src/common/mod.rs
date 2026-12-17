@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Common data structures shared across the `ARMeilleure` crate.
 //!
 //! - [`AddressTable`] -- multi-level radix tree for guest address lookup

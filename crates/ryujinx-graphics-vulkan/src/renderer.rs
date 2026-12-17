@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The Vulkan GAL `Renderer`: the backend entry point that creates resources
 //! (textures, samplers, programs) on the device and owns the command pipeline.
 //!
@@ -224,9 +227,7 @@ impl BackendRenderer for VulkanRenderer {
         self.device.recorder().create_sync(&self.device, id, strict);
     }
     fn update_counters(&self) {}
-    fn pre_frame(&self) {
-        let _ = self.device.flush();
-    }
+    fn pre_frame(&self) {}
     fn reset_counter(&self, counter_type: CounterType) {
         self.pipeline.reset_counter(counter_type);
     }

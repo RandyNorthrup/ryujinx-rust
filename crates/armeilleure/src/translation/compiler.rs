@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Compilation pass dispatcher.
 //!
 //! Orchestrates the optimization pipeline and dispatches to the appropriate

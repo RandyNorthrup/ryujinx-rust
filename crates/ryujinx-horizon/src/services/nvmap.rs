@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `nvmap` -- the NVIDIA memory-handle allocator (the core of `/dev/nvmap`).
 //!
 //! `nvmap` hands the guest opaque *handles* that name a chunk of GPU-accessible

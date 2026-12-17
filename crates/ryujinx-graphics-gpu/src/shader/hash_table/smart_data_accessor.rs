@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Smart data accessor with caching for hash table lookups.
 //!
 //! Wraps a [`DataAccessor`] and caches previously read data and hashes

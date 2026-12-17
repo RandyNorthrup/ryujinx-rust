@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GLSL declaration generation (version, extensions, uniforms, I/O).
 
 #![allow(

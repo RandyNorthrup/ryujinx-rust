@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Augmented interval tree for fast overlap queries.
 //!
 //! Corresponds to C# `Ryujinx.Common.Collections.IntervalTree`.

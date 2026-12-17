@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Kernel virtual-memory bookkeeping (M5.1).
 //!
 //! These types track, per process, the state/permission/attribute of every page

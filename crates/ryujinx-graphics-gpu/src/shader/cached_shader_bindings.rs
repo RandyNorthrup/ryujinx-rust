@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pre-built shader binding tables for texture and buffer managers.
 
 use ryujinx_graphics_gal::Target;

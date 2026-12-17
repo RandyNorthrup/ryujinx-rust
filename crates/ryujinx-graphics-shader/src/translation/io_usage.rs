@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! I/O variable usage tracking across shader stages.
 
 use super::feature_flags::FeatureFlags;

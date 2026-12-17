@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Disk cache load error type.
 
 use crate::shader::disk_cache::DiskCacheLoadResult;

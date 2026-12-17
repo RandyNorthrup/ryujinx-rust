@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Cached Vulkan `VkDescriptorSetLayout`, `VkPipelineLayout`, and graphics /
 //! compute `VkPipeline` objects.
 //!
@@ -1050,8 +1053,10 @@ impl PipelineCacheStore {
         let dev = device.device();
         let cache = device.pipeline_cache_handle();
         let lto_cache = device.lto_pipeline_cache_handle();
-        let lib_flags = vk::PipelineCreateFlags::LIBRARY_KHR
-            | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT;
+        // Pure GPL fast-link (`LIBRARY_KHR`) without `RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT`:
+        // avoids retaining driver-internal LLVM/IGC IR across every shader library
+        // and prevents multi-second background LTO CPU/lock stalls on scene transitions.
+        let lib_flags = vk::PipelineCreateFlags::LIBRARY_KHR;
 
         // 1. Vertex Input Interface library.
         let vi_key = GplVertexInputKey {
@@ -1376,52 +1381,6 @@ impl PipelineCacheStore {
             .map_err(|(_, e)| VulkanError::Vk(e))?[0];
         device.record_gpl_fast_link();
         device.record_pipeline_compiled();
-
-        // 6. Queue background `LINK_TIME_OPTIMIZATION` pipeline swap off the GPU thread.
-        if self.lto_submitted.insert(key.clone()) {
-            let bg_dev = dev.clone();
-            let bg_key = key.clone();
-            let bg_layout = key.pipeline_layout;
-            let bg_ready = Arc::clone(&self.ready_lto);
-            let bg_guard = Arc::clone(&self.lto_guard);
-            let bg_evicted = Arc::clone(&self.evicted_programs);
-            let bg_destroyed = Arc::clone(&self.destroyed);
-            let bg_prog_id = key.program_id;
-            device.inc_compiling_pipelines();
-            // Pointer-safe atomic decrement via raw flag reference? We pass a
-            // completion closure without holding `&VulkanDevice`; instead use a
-            // shared Arc or simply track compiling count on `device`? Let's pass
-            // nothing borrowing `device` — capture an Arc<AtomicU64> via helper!
-            let compiling_counter = device.compiling_counter_arc();
-            device.spawn_background(Box::new(move || {
-                struct DecGuard(Arc<std::sync::atomic::AtomicU64>);
-                impl Drop for DecGuard {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::Relaxed);
-                    }
-                }
-                let _dec = DecGuard(compiling_counter);
-                let _read = bg_guard.read();
-                if bg_destroyed.load(Ordering::Acquire) || bg_evicted.lock().contains(&bg_prog_id) {
-                    return;
-                }
-                let mut lto_link = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libs);
-                let lto_gp = vk::GraphicsPipelineCreateInfo::default()
-                    .flags(vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT)
-                    .layout(bg_layout)
-                    .push_next(&mut lto_link);
-                // SAFETY: `bg_guard.read()` keeps all 4 GPL libraries and layout live;
-                // `lto_cache` is private to background workers so foreground `GPU.MainThread`
-                // GPL fast-links never block on the driver's internal `VkPipelineCache` mutex.
-                if let Ok(pipes) =
-                    unsafe { bg_dev.create_graphics_pipelines(lto_cache, &[lto_gp], None) }
-                {
-                    if let Some(&lto_pipe) = pipes.first() {
-                        bg_ready.lock().push((bg_key, lto_pipe));
-                    }
-                }
-            }));
-        }
 
         Ok(Some(fast_pipe))
     }

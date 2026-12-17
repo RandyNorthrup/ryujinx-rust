@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Sequential reader over a byte slice.
 //!
 //! Corresponds to C# `Ryujinx.Common.Memory.SpanReader` (ref struct).

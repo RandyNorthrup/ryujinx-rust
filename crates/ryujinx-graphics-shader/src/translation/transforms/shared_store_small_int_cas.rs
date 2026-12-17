@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Replaces 8/16-bit shared memory stores with CAS-loop helper function calls.
 //!
 //! When the storage kind is `SharedMemory8` or `SharedMemory16`, the `Store`

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bounded-integer-sequence encoding for ASTC.
 //!
 //! Faithful port of `Ryujinx.Graphics.Texture.Astc.IntegerEncoded` and

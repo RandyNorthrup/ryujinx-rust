@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Non-blocking pure-Rust Discord Rich Presence IPC client (Discord IPC v1).
 //!
 //! Connects lazily on a background thread to the local Discord IPC endpoint

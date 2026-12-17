@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Validation harness: sweep a directory tree of Switch dumps (`.nsp`/`.xci`)
 //! through the real `ryujinx-libhac` parsers and report which titles' content
 //! headers decrypt and parse cleanly.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader translation pipeline.
 //!
 //! Translates decoded Maxwell/Turing instructions into an intermediate

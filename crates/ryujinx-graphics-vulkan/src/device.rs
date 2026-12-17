@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Vulkan instance + device bring-up: the foundation of the Vulkan GAL backend.
 //!
 //! [`VulkanDevice`] loads the Vulkan loader, creates an instance, selects a
@@ -481,9 +484,17 @@ pub struct VulkanDevice {
     /// Required subgroup size pinned on compute pipelines via `VK_EXT_subgroup_size_control`
     /// (`Some(32)` to match Maxwell's 32-lane warp on variable-width GPUs like Intel Gen12+).
     compute_required_subgroup_size: Option<u32>,
-    /// Cached GAL [`Format`] -> host-supported `VERTEX_BUFFER` `VkFormat` mapping.
-    vertex_format_cache:
-        parking_lot::Mutex<std::collections::HashMap<ryujinx_graphics_gal::Format, vk::Format>>,
+    /// Lock-free cached GAL [`Format`] -> host-supported `VERTEX_BUFFER` `VkFormat`
+    /// mapping (`i32::MIN` = uncached).
+    vertex_format_cache: Box<[std::sync::atomic::AtomicI32; 256]>,
+    /// Monotonic generation bumped whenever an attachment `VkImageView` is
+    /// unregistered or invalidated, allowing `VulkanPipeline` to skip per-draw
+    /// `live_handles` / `rp_cache` lock acquisitions when render targets are unchanged.
+    live_handles_gen: std::sync::atomic::AtomicU64,
+    /// Monotonic generation bumped whenever cached graphics pipelines are evicted
+    /// from `pso_cache`, allowing `VulkanPipeline` to reuse its last bound
+    /// `VkPipeline` without re-hashing or locking `pso_cache` on consecutive draws.
+    pso_evict_gen: std::sync::atomic::AtomicU64,
     /// Intersection of physical-device color, depth, and stencil sample counts.
     supported_sample_counts: vk::SampleCountFlags,
     /// Toggle for async/GPL fast-link pipeline compilation (configurable per game).
@@ -1116,7 +1127,11 @@ impl VulkanDevice {
             max_uab_descriptors_in_all_pools,
             subgroup_size,
             compute_required_subgroup_size,
-            vertex_format_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            vertex_format_cache: Box::new(std::array::from_fn(|_| {
+                std::sync::atomic::AtomicI32::new(i32::MIN)
+            })),
+            live_handles_gen: std::sync::atomic::AtomicU64::new(1),
+            pso_evict_gen: std::sync::atomic::AtomicU64::new(1),
             supported_sample_counts,
             async_pipeline_compile: std::sync::atomic::AtomicBool::new(true),
             skip_draw_while_compiling: std::sync::atomic::AtomicBool::new(false),
@@ -1911,14 +1926,40 @@ impl VulkanDevice {
     /// attribute [`Format`](ryujinx_graphics_gal::Format).
     #[must_use]
     pub(crate) fn vertex_vk_format(&self, format: ryujinx_graphics_gal::Format) -> vk::Format {
-        let mut cache = self.vertex_format_cache.lock();
-        *cache.entry(format).or_insert_with(|| {
-            crate::format_table::convert_to_vertex_vk_format(
+        let idx = format as usize;
+        if idx < self.vertex_format_cache.len() {
+            let cached = self.vertex_format_cache[idx].load(std::sync::atomic::Ordering::Relaxed);
+            if cached != i32::MIN {
+                return vk::Format::from_raw(cached);
+            }
+            let resolved = crate::format_table::convert_to_vertex_vk_format(
                 &self.instance,
                 self.physical_device,
                 format,
-            )
-        })
+            );
+            self.vertex_format_cache[idx]
+                .store(resolved.as_raw(), std::sync::atomic::Ordering::Relaxed);
+            return resolved;
+        }
+        crate::format_table::convert_to_vertex_vk_format(
+            &self.instance,
+            self.physical_device,
+            format,
+        )
+    }
+
+    /// Current generation of live attachment handles / cached framebuffers.
+    #[must_use]
+    pub(crate) fn live_handles_gen(&self) -> u64 {
+        self.live_handles_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Current generation of graphics PSO evictions.
+    #[must_use]
+    pub(crate) fn pso_evict_gen(&self) -> u64 {
+        self.pso_evict_gen
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Lock the batched command recorder.
@@ -2023,9 +2064,9 @@ impl VulkanDevice {
         F: FnOnce(&ash::Device, vk::CommandBuffer, vk::DescriptorSet, Option<vk::DescriptorSet>),
     {
         let mut rec = self.recorder.lock();
-        // Flush pending frame rendering first so all draw/compute work begins
-        // immediately on the GPU without waiting on `image_available`.
-        let _ = rec.flush(self)?;
+        // Keep any open frame draws and the present pass in a single command
+        // buffer submission (1 WDDM `vkQueueSubmit` per frame instead of 2).
+        rec.end_render_pass(self);
         let (_slot, cmd) = rec.ensure_recording(self)?;
         let ds = rec.allocate_descriptor_set(
             self,
@@ -2077,6 +2118,8 @@ impl VulkanDevice {
         match resource {
             DeferredResource::ImageView(v) => {
                 self.live_handles.lock().image_views.remove(&v.as_raw());
+                self.live_handles_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             DeferredResource::BufferView(v) => {
                 self.live_handles.lock().buffer_views.remove(&v.as_raw());
@@ -2096,6 +2139,8 @@ impl VulkanDevice {
 
     /// Invalidate cached framebuffers referencing `view` and defer their cleanup.
     pub(crate) fn invalidate_view_framebuffers(&self, view: vk::ImageView) {
+        self.live_handles_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let retired = self.rp_cache.lock().invalidate_view(view);
         if !retired.is_empty() {
             let mut rec = self.recorder.lock();
@@ -2107,6 +2152,8 @@ impl VulkanDevice {
 
     /// Evict cached pipelines referencing `program_id` and defer their cleanup.
     pub(crate) fn evict_program_pipelines(&self, program_id: u64) {
+        self.pso_evict_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let retired = self.pso_cache.lock().evict_program(program_id);
         if !retired.is_empty() {
             let mut rec = self.recorder.lock();

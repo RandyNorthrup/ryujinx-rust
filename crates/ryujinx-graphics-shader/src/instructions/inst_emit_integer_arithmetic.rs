@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Integer arithmetic instruction emitters (IADD, IADD3, IMAD, IMUL, ISCADD, LEA, XMAD
 //! and encoding variants).
 

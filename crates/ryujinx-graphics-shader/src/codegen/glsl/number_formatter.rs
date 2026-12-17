@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Numeric literal formatting for GLSL output.
 
 #![allow(dead_code, clippy::cast_sign_loss)]

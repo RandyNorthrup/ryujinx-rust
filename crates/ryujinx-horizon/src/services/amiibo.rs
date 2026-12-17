@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Virtual Amiibo & NFC (`nfp:user` / `nfp:sys` / `nfc:user`) tag model,
 //! `.bin` NTAG215 parser, built-in virtual Amiibo catalog, persistent app-area
 //! storage, and live scan/remove event bridge.

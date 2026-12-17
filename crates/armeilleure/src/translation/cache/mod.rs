@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! JIT code cache infrastructure.
 //!
 //! This module provides the executable memory management layer for

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU state and memory accessor for shader translation.
 //!
 //! Implements the shader crate's [`GpuAccessor`](ryujinx_graphics_shader::gpu_accessor::GpuAccessor)

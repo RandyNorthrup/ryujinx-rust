@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio buffer-lifecycle state machine. Buffers move server -> hardware ->
 //! released through a fixed circular slot array, mirroring C#
 //! `Ryujinx.Audio.Common.AudioDeviceSession`.

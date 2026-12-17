@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The BSD sockets service (`bsd:u`, `bsd:s`, `bsdcfg`).
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Sockets.Bsd.IClient`. Backed by real

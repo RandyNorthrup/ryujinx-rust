@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The applet proxy IPC: `appletOE` / `appletAE` and the proxy objects they vend.
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Am` `IApplicationProxyService`

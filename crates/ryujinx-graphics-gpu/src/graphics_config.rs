@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_common::configuration::AspectRatio;
 
 /// GPU texture-cache VRAM eviction strategy (mirrors Eden / Citron VRAM modes).

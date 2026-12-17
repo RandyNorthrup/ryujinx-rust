@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GLSL type reinterpret-cast helpers.
 
 use crate::structured_ir::ast_node::{AstArena, AstNodeData, NodeId, ir_consts};

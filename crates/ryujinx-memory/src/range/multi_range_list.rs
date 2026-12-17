@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Collection of items identified by multi-ranges.
 //!
 //! Corresponds to C# `Ryujinx.Memory.Range.MultiRangeList`.

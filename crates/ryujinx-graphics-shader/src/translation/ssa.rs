@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SSA (Static Single Assignment) construction.
 //!
 //! Two-pass algorithm:

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Graphics Abstraction Layer for the Ryujinx emulator.
 //!
 //! Defines the traits, enums, and value types that backends (Vulkan, OpenGL)

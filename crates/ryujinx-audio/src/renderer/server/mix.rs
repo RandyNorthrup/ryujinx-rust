@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Server-side mix state. Port of the relevant parts of C# `Server/Mix/MixState`
 //! + `MixContext`.
 //!

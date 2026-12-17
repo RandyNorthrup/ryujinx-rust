@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `IpcService` trait and the HIPC request -> command-dispatch -> reply glue.
 //!
 //! A host-side HLE service implements [`IpcService::dispatch`], keyed by CMIF

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Windows memory management via VirtualAlloc/VirtualProtect/VirtualFree.
 //!
 //! Corresponds to C# `Ryujinx.Memory.MemoryManagementWindows`.

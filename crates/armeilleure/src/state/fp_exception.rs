@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Floating-point exception types.
 
 /// Types of floating-point exceptions.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Attribute offset to `IoVariable` mapping.
 //!
 //! Maps Maxwell fixed-function attribute byte offsets to the corresponding

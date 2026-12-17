@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Voice update parameters. Port of C# `VoiceInParameter1`, its embedded
 //! `WaveBufferInternal`, `VoiceOutStatus`, and the voice enums.
 //!

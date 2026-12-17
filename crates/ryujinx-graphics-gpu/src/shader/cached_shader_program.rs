@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Cached shader program -- a compiled program with specialization state and bindings.
 
 use std::sync::Arc;

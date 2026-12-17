@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Flow-control emitter helper functions.
 //!
 //! Condition-code evaluation, conditional branching, calls, jumps, and

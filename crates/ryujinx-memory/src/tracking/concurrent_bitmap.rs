@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thread-safe bitmap using atomic operations.
 //!
 //! Corresponds to C# `Ryujinx.Memory.Tracking.ConcurrentBitmap`.

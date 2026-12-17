@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Maps IR I/O variables to GLSL built-in variable names.
 
 #![allow(dead_code, clippy::cast_sign_loss, clippy::too_many_lines)]

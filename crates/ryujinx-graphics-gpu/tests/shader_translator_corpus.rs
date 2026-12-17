@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! End-to-end validation of the Maxwell -> SPIR-V shader translator against a
 //! corpus of **real guest shader bytecode** dumped from actual games by the
 //! reference Ryujinx build (`--graphics-shaders-dump-path`).

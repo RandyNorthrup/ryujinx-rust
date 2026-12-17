@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Dirty hack definitions.
 //!
 //! Some games require behaviour workarounds that deviate from correct

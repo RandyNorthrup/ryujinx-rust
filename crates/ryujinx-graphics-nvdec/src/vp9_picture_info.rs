@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The NVDEC-layout VP9 picture-setup struct. Port of C#
 //! `Ryujinx.Graphics.Nvdec.Types.Vp9.PictureInfo`.
 //!

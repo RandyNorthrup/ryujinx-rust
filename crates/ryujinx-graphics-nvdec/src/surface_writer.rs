@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Writes a decoded YUV 4:2:0 surface back to guest memory in the GPU's
 //! block-linear (GOB-swizzled) layout. Port of C#
 //! `Ryujinx.Graphics.Nvdec.Image.SurfaceWriter` (+ `SurfaceCommon`).

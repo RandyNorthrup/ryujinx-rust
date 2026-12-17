@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Human-readable names for Horizon result codes.
 //!
 //! This is a static lookup table mapping raw error codes to descriptive

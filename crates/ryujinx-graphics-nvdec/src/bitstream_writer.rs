@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! An MSB-first H.264 RBSP bit writer with Exp-Golomb coding. Port of C#
 //! `Ryujinx.Graphics.Nvdec.FFmpeg.H264.H264BitStreamWriter`.
 //!

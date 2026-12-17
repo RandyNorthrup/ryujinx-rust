@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `fsp-srv` -- `IFileSystemProxy`, the file-system service the runtime's `fs`
 //! library talks to.
 //!

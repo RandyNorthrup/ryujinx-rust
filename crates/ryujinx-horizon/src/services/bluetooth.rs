@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bluetooth services: `bt`, `btdrv` and the `btm` manager family.
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Bluetooth` (`IBluetoothUser`,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! HIPC (Horizon IPC) packet marshalling.
 //!
 //! A HIPC packet is the on-wire form of an IPC message in the thread's IPC

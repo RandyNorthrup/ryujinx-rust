@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Replaces signed shared-memory atomics with CAS-loop helper function calls.
 //!
 //! On backends that lack native shared-memory `AtomicMaxS32`/`AtomicMinS32`,

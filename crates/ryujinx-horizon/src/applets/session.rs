@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The data pipe between a library applet and the system. Port of C#
 //! `Ryujinx.HLE.HOS.Services.Am.AppletAE.AppletSession`.
 //!

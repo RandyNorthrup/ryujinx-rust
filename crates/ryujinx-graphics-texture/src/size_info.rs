@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use crate::region::Region;
 
 /// Precomputed texture size information including per-mip offsets,

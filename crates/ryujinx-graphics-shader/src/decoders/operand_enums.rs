@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Operand-level enums extracted from instruction bit-fields.
 //!
 //! These enums encode the various modes, sizes, operations, and formats

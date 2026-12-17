@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU engine subsystem -- 3D, compute, 2D, DMA, FIFO, and macro engines.
 
 /// Production `ProcessorContext` owning the engine subchannel classes.

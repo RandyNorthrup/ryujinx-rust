@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Logging level and class definitions for the Ryujinx emulator.
 //!
 //! This module provides the [`LogLevel`] and [`LogClass`] enums that map to

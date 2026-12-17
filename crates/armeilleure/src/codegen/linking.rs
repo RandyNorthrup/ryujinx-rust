@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Relocation and symbol linking types for compiled functions.
 //!
 //! These types record the locations in emitted machine code that require

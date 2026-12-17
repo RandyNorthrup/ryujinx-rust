@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! On-disk shader cache storage for guest code.
 //!
 //! Manages a table-of-contents (TOC) file and a data file that store

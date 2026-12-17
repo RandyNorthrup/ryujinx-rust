@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio renderer's server-side state and orchestration. Port of C#
 //! `Renderer/Server`.
 //!

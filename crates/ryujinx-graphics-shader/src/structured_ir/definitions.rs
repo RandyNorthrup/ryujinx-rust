@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Data definitions used by the structured IR and code generation backends.
 
 #![allow(clippy::missing_const_for_fn)]

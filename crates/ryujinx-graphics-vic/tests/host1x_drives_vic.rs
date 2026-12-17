@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! End-to-end: the host1x command processor drives the VIC engine.
 //!
 //! A guest command stream selects the `Vic` class, programs VIC's registers

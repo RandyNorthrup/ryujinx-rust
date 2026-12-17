@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! DMA copy engine class.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.Dma.DmaClass`.

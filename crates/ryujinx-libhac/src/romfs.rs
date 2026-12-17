@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `RomFS` parsing.
 //!
 //! A `RomFS` is the read-only file system stored in the IVFC data level of an

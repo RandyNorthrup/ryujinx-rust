@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU memory management -- buffers, virtual memory, caching.
 
 /// GPU buffer -- core type for vertex/index/uniform/storage data.

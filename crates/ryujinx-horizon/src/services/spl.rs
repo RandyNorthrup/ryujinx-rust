@@ -1,13 +1,13 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `spl` -- the secure platform layer (config + random).
 //!
 //! Exposes hardware/config items and a random-byte generator. Deterministic
 //! constructors (`SecurePlatform::new(seed)`, `Csrng::with_seed(seed)`) support
-//! reproducible tests; default / production instances seed from OS entropy
-//! (`/dev/urandom`). Mirrors C# `Ryujinx.HLE.HOS.Services.Spl`.
-
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::io::Read as _;
+//! reproducible tests; default / production instances draw bytes directly from
+//! the host OS cryptographic PRNG via `rustls` (`ring` `SystemRandom`).
+//! Mirrors C# `Ryujinx.HLE.HOS.Services.Spl`.
 
 use crate::services::UNKNOWN_COMMAND;
 use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
@@ -71,24 +71,8 @@ mod rc {
 /// Maximum random bytes per `GenerateRandomBytes` call (the SPL limit).
 const MAX_RANDOM: usize = 0x4000;
 
-/// Draw 64 bits of host OS entropy (`/dev/urandom`, falling back to `RandomState`
-/// mixed with system time).
-fn os_entropy_u64() -> u64 {
-    let mut buf = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut buf).is_ok() {
-            return u64::from_le_bytes(buf);
-        }
-    }
-    let mut h = RandomState::new().build_hasher();
-    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        h.write_u128(d.as_nanos());
-    }
-    h.finish()
-}
-
-/// One `SplitMix64` step over `state`, returning the next output. Shared by the
-/// `spl:` `GenerateRandomBytes` and the `csrng` `GetRandomBytes` paths.
+/// One `SplitMix64` step over `state`, used only for explicitly-seeded
+/// deterministic test instances (`SecurePlatform::new` / `Csrng::with_seed`).
 const fn splitmix64_next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
@@ -97,13 +81,26 @@ const fn splitmix64_next(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Fill `len` bytes using `splitmix64_next`.
-fn fill_random(state: &mut u64, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        let bytes = splitmix64_next(state).to_le_bytes();
-        let take = (len - out.len()).min(8);
-        out.extend_from_slice(&bytes[..take]);
+/// Fill `len` bytes using the host OS CSPRNG when `deterministic_state` is
+/// `None`, or deterministic `SplitMix64` when explicitly seeded for unit tests.
+fn fill_random(deterministic_state: &mut Option<u64>, len: usize) -> Vec<u8> {
+    if let Some(state) = deterministic_state {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let bytes = splitmix64_next(state).to_le_bytes();
+            let take = (len - out.len()).min(8);
+            out.extend_from_slice(&bytes[..take]);
+        }
+        return out;
+    }
+    let mut out = vec![0u8; len];
+    if !out.is_empty() {
+        #[allow(deprecated)] // `ring` provider is the crate's selected CSPRNG backend
+        let provider = rustls::crypto::ring::default_provider();
+        provider
+            .secure_random
+            .fill(&mut out)
+            .expect("host OS CSPRNG failed to generate random bytes");
     }
     out
 }
@@ -111,7 +108,7 @@ fn fill_random(state: &mut u64, len: usize) -> Vec<u8> {
 /// The secure-platform service.
 #[derive(Debug, Clone)]
 pub struct SecurePlatform {
-    rng_state: u64,
+    rng_state: Option<u64>,
     is_development: bool,
 }
 
@@ -122,19 +119,22 @@ impl Default for SecurePlatform {
 }
 
 impl SecurePlatform {
-    /// Create with a fixed RNG `seed` (deterministic).
+    /// Create with a fixed RNG `seed` (deterministic, for unit tests).
     #[must_use]
     pub const fn new(seed: u64) -> Self {
         Self {
-            rng_state: seed,
+            rng_state: Some(seed),
             is_development: false,
         }
     }
 
-    /// Create seeded from host OS entropy (`/dev/urandom`).
+    /// Create backed directly by the host OS cryptographic RNG.
     #[must_use]
-    pub fn from_os_entropy() -> Self {
-        Self::new(os_entropy_u64())
+    pub const fn from_os_entropy() -> Self {
+        Self {
+            rng_state: None,
+            is_development: false,
+        }
     }
 
     /// Resolve a `ConfigItem` matching C# `IGeneralInterface.GetConfig` /
@@ -213,25 +213,19 @@ impl IpcService for SecurePlatform {
 
 /// `csrng` (`IRandomInterface`): the cryptographically-secure RNG service. C#
 /// registers it separately from `spl:`; its single `GetRandomBytes` fills the
-/// caller's receive buffer with random bytes.
-#[derive(Debug, Clone)]
+/// caller's receive buffer with OS-CSPRNG random bytes.
+#[derive(Debug, Clone, Default)]
 pub struct Csrng {
-    rng_state: u64,
-}
-
-impl Default for Csrng {
-    fn default() -> Self {
-        Self {
-            rng_state: os_entropy_u64(),
-        }
-    }
+    rng_state: Option<u64>,
 }
 
 impl Csrng {
     /// Create a deterministic `csrng` with an explicit seed (for tests).
     #[must_use]
     pub const fn with_seed(seed: u64) -> Self {
-        Self { rng_state: seed }
+        Self {
+            rng_state: Some(seed),
+        }
     }
 }
 

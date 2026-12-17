@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `ectx` -- the error-context writer (`ectx:aw`, firmware 11.0.0+).
 //!
 //! The runtime's diagnostics/abort path opens `ectx:aw` during init, creates an

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Global-to-storage pass.
 //!
 //! Rewrites global memory operations to use storage buffer accesses.

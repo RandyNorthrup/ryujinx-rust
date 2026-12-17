@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SIMD arithmetic instruction emitters (A64) -- floating-point operations.
 //!
 //! Mirrors the FP portions of the C# `InstEmitSimdArithmetic` class.

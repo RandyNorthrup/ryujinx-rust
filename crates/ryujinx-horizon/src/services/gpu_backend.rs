@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GPU channel/address-space backend seam between `nvdrv` and the host GPU
 //! executor.
 //!

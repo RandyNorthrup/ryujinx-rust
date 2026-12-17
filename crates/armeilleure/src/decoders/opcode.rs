@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM64 instruction opcode types.
 //!
 //! In the C# codebase, each opcode type is a separate class in an inheritance

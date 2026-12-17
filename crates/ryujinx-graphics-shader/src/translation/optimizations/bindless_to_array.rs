@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bindless-to-array pass.
 //!
 //! Rewrites bindless texture handles to indexed array accesses.

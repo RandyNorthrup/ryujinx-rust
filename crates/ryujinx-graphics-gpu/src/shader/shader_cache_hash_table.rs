@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Graphics shader cache hash table.
 //!
 //! Assigns a unique monotonic ID to each distinct guest shader stage code,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Minimal ELF64 parsing.
 //!
 //! Switch homebrew is built as little-endian `AArch64` ELF64 before conversion

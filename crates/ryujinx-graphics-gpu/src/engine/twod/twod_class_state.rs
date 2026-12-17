@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 2D class register state.
 //!
 //! Auto-generated from NVIDIA official Maxwell definitions.

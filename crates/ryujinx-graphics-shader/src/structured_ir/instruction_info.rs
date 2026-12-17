@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Instruction type information table.
 //!
 //! Maps each IR instruction to the types of its destination and source

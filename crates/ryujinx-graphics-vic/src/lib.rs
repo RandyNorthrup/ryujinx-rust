@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Video Image Compositor (VIC): post-processes decoded video frames -- pixel
 //! format conversion, YUV->RGB colour conversion, scaling, and blending -- and
 //! writes a displayable surface back to guest memory. Port of C#

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 #![allow(
     dead_code,
     clippy::cast_possible_truncation,

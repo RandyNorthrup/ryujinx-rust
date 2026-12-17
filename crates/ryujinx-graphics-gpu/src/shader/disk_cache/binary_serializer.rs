@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Binary serializer for structured disk cache I/O with optional compression.
 
 use std::io::{self, Read, Write};

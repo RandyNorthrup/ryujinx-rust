@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Tail merge optimization.
 //!
 //! Merges multiple `Return` blocks into a single cold return block, reducing

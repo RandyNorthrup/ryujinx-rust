@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a game compatibility bug, crash, regression, or performance issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For **security vulnerabilities**, please use
+        [Private Vulnerability Reporting](https://github.com/RandyNorthrup/ryujinx-rust/security/advisories/new) instead of a public issue.
+  - type: input
+    id: title_info
+    attributes:
+      label: Affected Game Title / Subsystem
+      placeholder: "e.g., Mario Kart 8 Deluxe (0100152000022000) or Vulkan backend"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, crash, graphical/audio glitch, or regression.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch ryujinx-rust with ...
+        2. Navigate to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, CPU, GPU + Vulkan/OpenGL driver version, ryujinx-rust commit/version, and graphics/VSync settings.
+      placeholder: |
+        - OS: Windows 11 / Ubuntu 24.04
+        - CPU:
+        - GPU & Driver:
+        - Version / Commit:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots
+      description: Attach relevant log snippets (never attach proprietary keys, firmware, or ROM files).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `x86_64` code generation backend using Cranelift.
 //!
 //! Thin wrapper around the shared Cranelift lowering that selects the
@@ -37,6 +40,13 @@ fn create_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
     #[cfg(not(debug_assertions))]
     flag_builder
         .set("enable_verifier", "false")
+        .map_err(|e| e.to_string())?;
+    // Guest memory accesses use direct host pointers rather than Wasm heaps/tables.
+    flag_builder
+        .set("enable_heap_access_spectre_mitigation", "false")
+        .map_err(|e| e.to_string())?;
+    flag_builder
+        .set("enable_table_access_spectre_mitigation", "false")
         .map_err(|e| e.to_string())?;
     if opt_level == "none" {
         flag_builder

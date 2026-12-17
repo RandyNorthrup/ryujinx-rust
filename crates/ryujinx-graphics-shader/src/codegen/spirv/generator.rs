@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SPIR-V generator driver.
 //!
 //! Orchestrates: capabilities -> declarations -> function generation ->

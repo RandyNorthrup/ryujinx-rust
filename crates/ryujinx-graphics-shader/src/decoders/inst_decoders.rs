@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Decoded instruction bit-field accessors.
 //!
 //! Each struct wraps a raw `u64` opcode word and provides typed accessor

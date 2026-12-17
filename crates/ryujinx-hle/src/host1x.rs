@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Host1x multimedia executor (`NVDEC` + `VIC`) wired to guest RAM and the
 //! shared GPU synchronization manager.
 //!

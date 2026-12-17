@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bit manipulation utilities.
 //!
 //! Alignment, rounding, reversal, and bitfield packing operations.

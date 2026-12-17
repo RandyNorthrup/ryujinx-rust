@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CRC32 / CRC32C software fallback.
 
 const CRC32_REV_POLY: u32 = 0xedb8_8320;

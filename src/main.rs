@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Ryujinx -- Nintendo Switch emulator written in Rust.
 //!
 //! This is the main entry point for the Ryujinx emulator application.

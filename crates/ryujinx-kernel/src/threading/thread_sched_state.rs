@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thread scheduling state. Mirrors C# `ThreadSchedState`.
 //!
 //! The low 4 bits hold the run state (none/paused/running/termination-pending);

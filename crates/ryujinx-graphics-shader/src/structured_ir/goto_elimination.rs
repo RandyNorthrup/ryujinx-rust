@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Goto elimination algorithm.
 //!
 //! Implements a modified version of the algorithm from the paper

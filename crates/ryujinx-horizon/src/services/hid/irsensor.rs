@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Joy-Con IR Motion Camera (`irs`, `irs:sys`), external HID bus (`hidbus`),
 //! and HID debug (`hid:dbg`) services.
 //!

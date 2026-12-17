@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Fixed-size inline buffer.
 //!
 //! Corresponds to C# `Ryujinx.Common.Utilities.Buffer16`.

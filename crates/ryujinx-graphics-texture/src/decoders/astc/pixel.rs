@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A single decoded ASTC endpoint/texel colour.
 //!
 //! Faithful port of `Ryujinx.Graphics.Texture.Astc.AstcPixel`. The C# struct

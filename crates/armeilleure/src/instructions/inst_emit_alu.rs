@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A64 ALU instruction emitters.
 //!
 //! Each public function implements a single A64 ALU instruction by

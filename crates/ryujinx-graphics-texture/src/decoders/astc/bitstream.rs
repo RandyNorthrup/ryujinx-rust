@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 128-bit little-endian bit stream used to read/write ASTC blocks.
 //!
 //! Faithful port of `Ryujinx.Graphics.Texture.Astc.BitStream128`. The C# struct

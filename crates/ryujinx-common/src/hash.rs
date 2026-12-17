@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 128-bit hash value and computation utilities.
 //!
 //! Wraps the xxHash3 128-bit algorithm from the `xxhash-rust` crate,

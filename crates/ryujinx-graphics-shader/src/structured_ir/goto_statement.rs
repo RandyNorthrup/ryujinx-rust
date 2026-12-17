@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Goto statement tracking for the goto elimination pass.
 
 #![allow(clippy::missing_const_for_fn)]

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Randy Northrup
 """Regenerate the inventory body of ACCOMMODATIONS.md from the current code.
 
 Walks `crates/**/*.rs`, `src/**/*.rs`, and `benches/**/*.rs`, skipping

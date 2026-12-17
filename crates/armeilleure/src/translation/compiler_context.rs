@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Compiler context and options for a single compilation pipeline.
 //!
 //! The [`CompilerContext`] bundles the [`ControlFlowGraph`], function

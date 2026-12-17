@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The cabinet (amiibo settings) applet. Port of C#
 //! `Ryujinx.HLE.HOS.Applets.Cabinet.CabinetApplet`.
 //!

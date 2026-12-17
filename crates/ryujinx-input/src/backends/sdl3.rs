@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The SDL3-backed gamepad driver. Port of the role of C# `Ryujinx.Input.SDL3`.
 //!
 //! Mirrors the [gilrs backend](super::gilrs): SDL's gamepad subsystem lives on a

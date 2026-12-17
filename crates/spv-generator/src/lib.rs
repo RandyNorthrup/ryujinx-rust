@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SPIR-V binary module builder.
 //!
 //! A thin wrapper around [`rspirv`] that provides an API matching the C#

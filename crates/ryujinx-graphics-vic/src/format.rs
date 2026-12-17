@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! VIC pixel formats. Port of the subset of C#
 //! `Ryujinx.Graphics.Vic.Types.PixelFormat` the reader/writer support.
 //!

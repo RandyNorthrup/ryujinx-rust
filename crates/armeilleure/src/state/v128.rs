@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 128-bit vector type used by the CPU state, `CryptoHelper`, `SoftFloat`, and
 //! `SoftFallback` at runtime.
 

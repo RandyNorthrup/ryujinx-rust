@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Encodes the VIC's internal RGBA16 [`Surface`] into a guest output format
 //! (linear, 256-byte pitch). Scalar port of C#
 //! `Ryujinx.Graphics.Vic.Image.SurfaceWriter` (the supported formats).

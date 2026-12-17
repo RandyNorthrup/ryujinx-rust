@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader specialization state for matching cached shaders against current GPU state.
 //!
 //! Tracks which GPU state fields a shader depends on, so cached shaders can

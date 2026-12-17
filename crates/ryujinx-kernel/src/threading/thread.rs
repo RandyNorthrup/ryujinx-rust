@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thread object (scheduling view). A slimmed port of C# `KThread` covering the
 //! fields the scheduler needs; the full guest register context is added with CPU
 //! integration in Phase 6.

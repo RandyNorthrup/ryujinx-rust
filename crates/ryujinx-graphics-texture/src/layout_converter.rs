@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use std::cmp;
 
 use ryujinx_common::utilities::bit_utils::{align_down_i32, align_up_i32, div_round_up_i32};

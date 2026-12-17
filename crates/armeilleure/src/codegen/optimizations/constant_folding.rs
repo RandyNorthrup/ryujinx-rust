@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Constant folding pass.
 //!
 //! Evaluates operations with all-constant sources at compile time,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Differential execution tests: our JIT vs the Unicorn reference CPU.
 //!
 //! The [`common::UnicornAArch64`] harness validates our *understanding* of

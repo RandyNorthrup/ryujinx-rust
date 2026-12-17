@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 32-bit software floating-point operations.
 //!
 //! Each public function mirrors the corresponding `[UnmanagedCallersOnly]`

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Extension trait for writing typed values to a `Write` sink.
 
 use std::io::{self, Write};

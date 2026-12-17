@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Runtime localization manager backed by compile-time validated keys from
 //! [`ryujinx_locale_macros::define_locales!`] and all 20 upstream Ryujinx
 //! translations in `assets/locales/`.

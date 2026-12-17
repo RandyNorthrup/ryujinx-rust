@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Multi-size partitioned hash table for shader code matching.
 //!
 //! Wraps multiple [`PartitionHashTable`]s, one per data size, enabling

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Emulation session lifecycle and game library scanning.
 //!
 //! Bridges the desktop/CLI frontend (`src/`) to `ryujinx-hle` (`Firmware`,
@@ -14,7 +17,7 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use ryujinx_audio::integration::HardwareDeviceDriver;
 use ryujinx_graphics_gal::Window as GalWindow;
-use ryujinx_graphics_vulkan::VulkanWindow;
+use ryujinx_graphics_vulkan::{VulkanRenderer, VulkanWindow};
 use ryujinx_hle::application::{
     ApplicationImage, BktrRomFsStorage, NcaRomFsStorage, NczRomFsStorage, SliceRomFsStorage,
     TitleMetadata, apply_ips_mod_patches, load_application_from_nro, load_application_from_nso,
@@ -28,10 +31,10 @@ use ryujinx_hle::cheats::{
 };
 use ryujinx_hle::debugger::{DebugTarget, GdbServer, LiveProcessDebugTarget};
 use ryujinx_hle::exec::{ExitReason, SysmoduleExecutor};
-use ryujinx_hle::firmware::{
-    Firmware, build_system_data_loader, load_key_set, load_shared_font, load_time_zone_database,
+use ryujinx_hle::firmware::{Firmware, FirmwareBootBundle, load_firmware_assets, load_key_set};
+use ryujinx_hle::gpu_executor::{
+    GpuExecutorHandle, GraphicsConfig, start_with_backend_and_config, start_with_prepared_vulkan,
 };
-use ryujinx_hle::gpu_executor::{GpuExecutorHandle, GraphicsConfig, start_with_backend_and_config};
 use ryujinx_hle::patches::apply_pchtxt_mod_patches;
 use ryujinx_horizon::boot::{ApplicationSaveSizes, BootConfig, ServiceHost};
 use ryujinx_horizon::services::am::{
@@ -400,6 +403,39 @@ impl PreparedSession {
         program_index: u8,
         user_channel: SharedUserChannelPersistence,
     ) -> Result<Self> {
+        // Overlap expensive Vulkan driver/device bring-up and gamepad enumeration
+        // with keys, firmware, ROM decryption, and guest memory/exec setup so
+        // cold & warm boot latency is bounded by `max(vk, rom+exec)` rather than
+        // their sequential sum.
+        let preinit_vulkan = match opts.cli_overrides.backend.as_deref() {
+            Some(b)
+                if b.eq_ignore_ascii_case("null")
+                    || b.eq_ignore_ascii_case("opengl")
+                    || b.eq_ignore_ascii_case("gl") =>
+            {
+                false
+            }
+            Some(_) => true,
+            None => matches!(
+                config.graphics_backend,
+                ryujinx_common::configuration::GraphicsBackend::Vulkan
+            ),
+        };
+        let vk_preinit = preinit_vulkan
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("vk-preinit".to_owned())
+                    .spawn(|| {
+                        VulkanRenderer::new_present_capable().or_else(|_| VulkanRenderer::new())
+                    })
+                    .ok()
+            })
+            .flatten();
+        let gilrs_preinit = std::thread::Builder::new()
+            .name("gilrs-preinit".to_owned())
+            .spawn(GilrsGamepadDriver::new)
+            .ok();
+
         let keys_dir = config.resolve_keys_dir(data_dir, opts.keys_dir.as_deref());
         let mut keys = match &keys_dir {
             Some(dir) => {
@@ -409,21 +445,35 @@ impl PreparedSession {
         };
 
         let fw_dir = config.resolve_firmware_dir(data_dir, opts.firmware_dir.as_deref());
-        let fw = match &fw_dir {
-            Some(dir) if keys_dir.is_some() => Some(
-                Firmware::load(dir, &keys)
-                    .with_context(|| format!("load firmware from {}", dir.display()))?,
-            ),
-            _ => None,
-        };
-
-        let (mut app, mut rom_backing, romfs_storage) = load_rom_and_storage(
-            &opts.rom_path,
-            opts.update_path.as_deref(),
-            config,
-            &mut keys,
-            program_index,
-        )?;
+        let fw_cache_path = data_dir.join("system").join("fw_boot_cache.bin");
+        let keys_for_fw = keys.clone();
+        // Overlap single-pass / cached firmware loading with ROM parsing & ExeFS
+        // decryption so boot latency is bounded by `max(fw, rom)` instead of their sum.
+        let (fw_res, rom_res) = std::thread::scope(|s| {
+            let fw_handle = s.spawn(|| -> Result<Option<FirmwareBootBundle>> {
+                match &fw_dir {
+                    Some(dir) if keys_dir.is_some() => Ok(Some(
+                        load_firmware_assets(dir, &keys_for_fw, Some(&fw_cache_path))
+                            .with_context(|| format!("load firmware from {}", dir.display()))?,
+                    )),
+                    _ => Ok(None),
+                }
+            });
+            let rom = load_rom_and_storage(
+                &opts.rom_path,
+                opts.update_path.as_deref(),
+                config,
+                &mut keys,
+                program_index,
+            );
+            let fw_joined = fw_handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("firmware loader thread panicked")));
+            (fw_joined, rom)
+        });
+        let mut fw_bundle = fw_res?;
+        let fw = fw_bundle.as_ref().map(|b| b.firmware.clone());
+        let (mut app, mut rom_backing, romfs_storage) = rom_res?;
 
         let title_id = app.title_id;
         let tid_hex = format!("{title_id:016x}");
@@ -533,8 +583,25 @@ impl PreparedSession {
             enable_spirv_compilation_on_vulkan: !effective_backend.eq_ignore_ascii_case("opengl"),
             ..GraphicsConfig::default()
         };
-        let (gpu, vulkan_window) =
-            start_with_backend_and_config(&effective_backend, view.clone(), gfx_config);
+        let use_prepared_vulkan = !effective_backend.eq_ignore_ascii_case("null")
+            && !effective_backend.eq_ignore_ascii_case("opengl")
+            && !effective_backend.eq_ignore_ascii_case("gl");
+        let (gpu, vulkan_window) = if use_prepared_vulkan {
+            if let Some(handle) = vk_preinit {
+                match handle.join() {
+                    Ok(vk_res) => start_with_prepared_vulkan(vk_res, view.clone(), gfx_config),
+                    Err(_) => {
+                        start_with_backend_and_config(&effective_backend, view.clone(), gfx_config)
+                    }
+                }
+            } else {
+                start_with_backend_and_config(&effective_backend, view.clone(), gfx_config)
+            }
+        } else {
+            // Per-game override switched away from Vulkan; discard speculative handle.
+            drop(vk_preinit);
+            start_with_backend_and_config(&effective_backend, view.clone(), gfx_config)
+        };
 
         if let Some(ref vw) = vulkan_window {
             apply_vulkan_window_settings(vw, config);
@@ -583,7 +650,10 @@ impl PreparedSession {
         if !config.active_profile.trim().is_empty() {
             boot_config.keyboard_default_text = Some(config.active_profile.trim().to_owned());
         }
-        if let Ok(driver) = GilrsGamepadDriver::new() {
+        let gamepad_res = gilrs_preinit.map_or_else(GilrsGamepadDriver::new, |h| {
+            h.join().unwrap_or_else(|_| GilrsGamepadDriver::new())
+        });
+        if let Ok(driver) = gamepad_res {
             boot_config.gamepad_driver = Some(Arc::new(driver));
         }
         boot_config.gpu_syncpoints = Some(gpu.syncpoints());
@@ -686,27 +756,21 @@ impl PreparedSession {
             host.set_add_on_contents(dlc_ids);
         }
 
-        let fw_loader: Option<SystemDataStorageLoader> = fw_dir.as_ref().map(|dir| {
-            match load_shared_font(dir, &keys) {
-                Ok(Some(font)) => {
-                    tracing::info!("loaded firmware shared fonts from {}", dir.display());
-                    host.set_shared_font(font);
-                }
-                Ok(None) => {
-                    tracing::warn!("firmware shared fonts not found in {}", dir.display());
-                }
-                Err(err) => {
-                    tracing::warn!("failed to load firmware shared fonts: {err}");
-                }
+        let fw_loader: Option<SystemDataStorageLoader> = fw_bundle.take().map(|bundle| {
+            if let Some(font) = bundle.shared_font {
+                tracing::info!("loaded firmware shared fonts");
+                host.set_shared_font(font);
+            } else {
+                tracing::warn!("firmware shared fonts not found");
             }
-            if let Ok(Some(db)) = load_time_zone_database(dir, &keys) {
+            if let Some(db) = bundle.time_zone_db {
                 let _ = host.set_time_zone_database(
                     db.location_names,
                     db.blobs,
                     &config.system_time_zone,
                 );
             }
-            build_system_data_loader(dir, &keys)
+            bundle.system_data_loader
         });
 
         if !dlc_storages.is_empty() || fw_loader.is_some() {

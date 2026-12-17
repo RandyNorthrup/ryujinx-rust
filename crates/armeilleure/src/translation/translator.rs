@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Function translator: the JIT orchestration that turns guest `AArch64` code
 //! into a callable host function.
 //!
@@ -84,13 +87,11 @@ pub(crate) fn emit_synchronization(ctx: &mut ArmEmitterContext) {
 }
 
 /// Upper bound on instructions decoded into one Tier-1 (`high_cq = true`) unit.
-/// Bounded to 1,024 instructions so mid-function `BL` return suffixes cannot
-/// balloon into multi-dozen-KiB duplicate machine code that thrashes L1i/L2
-/// caches and background Tier-1 compile time.
-const MAX_BLOCK_INSTRUCTIONS: usize = 1024;
-/// Upper bound on instructions decoded into one Tier-0 (`high_cq = false`) unit
-/// so cold boot functions compile in microseconds without regalloc blow-up.
-const MAX_TIER0_INSTRUCTIONS: usize = 96;
+const MAX_BLOCK_INSTRUCTIONS: usize = 256;
+/// Upper bound on instructions decoded into one Tier-0 (`high_cq = false`) unit.
+/// Kept compact so cold boot functions compile in microseconds with minimal
+/// PPTC footprint and full single-block register promotion.
+const MAX_TIER0_INSTRUCTIONS: usize = 64;
 
 /// Why translation failed.
 #[derive(Debug)]
@@ -234,18 +235,16 @@ impl Translator {
 
     /// Whether execution can continue past `block`'s last instruction into the
     /// instruction at its `end_address`: a conditional branch's not-taken path,
-    /// the resume after an `SVC`, or a mid-stream split (no terminator at all).
-    /// `B`/`RET`/`BR` always leave; `BL`/`BLR`/`BRK`/`UND` exit the unit to the
-    /// dispatcher (the call's return site re-enters by dispatch, not fall-through).
+    /// the resume after an `SVC`, or a mid-stream split.
     fn block_falls_through(block: &Block) -> bool {
         block.op_codes.last().is_some_and(|op| {
             !matches!(
                 op.inst_name(),
                 InstName::B
-                    | InstName::Ret
-                    | InstName::Br
                     | InstName::Bl
                     | InstName::Blr
+                    | InstName::Ret
+                    | InstName::Br
                     | InstName::Brk
                     | InstName::Und
             )
@@ -545,6 +544,34 @@ impl Translator {
         Ok(TranslatedFunction::with_code_size(
             func, code_ptr, code_size, guest_size, high_cq,
         ))
+    }
+
+    /// Load a batch of pre-compiled position-independent native machine code
+    /// functions (from on-disk PPTC) into [`JitCache`] under a single lock
+    /// acquisition for minimal warm-boot overhead.
+    ///
+    /// # Safety
+    ///
+    /// Every `code` slice must be valid machine code previously produced by the
+    /// exact same build of `armeilleure` for the host ISA and guest ABI.
+    #[must_use]
+    pub unsafe fn load_cached_functions_batch(
+        &self,
+        items: &[(&[u8], u64, bool)],
+    ) -> Vec<TranslatedFunction> {
+        let slices: Vec<&[u8]> = items.iter().map(|(code, _, _)| *code).collect();
+        let ptrs = self.jit_cache.map_bytes_batch(&slices);
+        ptrs.into_iter()
+            .zip(items.iter())
+            .map(|(code_ptr, &(code, guest_size, high_cq))| {
+                let code_size = u32::try_from(code.len()).unwrap_or(0);
+                // SAFETY: Caller upholds that `code` is valid host machine code for
+                // `GuestFunction`, and `self.jit_cache` keeps `code_ptr` executable.
+                let func: GuestFunction =
+                    unsafe { std::mem::transmute::<*const u8, GuestFunction>(code_ptr) };
+                TranslatedFunction::with_code_size(func, code_ptr, code_size, guest_size, high_cq)
+            })
+            .collect()
     }
 
     /// Load pre-compiled position-independent native machine code bytes (from

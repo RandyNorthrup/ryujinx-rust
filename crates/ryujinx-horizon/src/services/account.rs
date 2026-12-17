@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `acc` -- the user account service.
 //!
 //! Manages the console's user profiles (128-bit account UIDs) and which are

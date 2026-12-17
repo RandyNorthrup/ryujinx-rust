@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Guest CPU register context for a thread (`AArch64`). Mirrors the
 //! kernel-visible parts of C# `KThread`'s `IExecutionContext`/`ThreadContext`.
 //!

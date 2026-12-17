@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Automated headless testing harness: scripted HID input injection,
 //! multi-frame screenshot scheduling with image telemetry, audio activity
 //! metrics, and structured JSON test reports.

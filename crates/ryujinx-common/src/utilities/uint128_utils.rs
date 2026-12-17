@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 128-bit unsigned integer utilities.
 //!
 //! Corresponds to C# `Ryujinx.Common.Utilities.UInt128Utils`.

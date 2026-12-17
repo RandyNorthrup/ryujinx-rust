@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The library-applet framework: identifiers, the common argument header, the
 //! applet data pipe, and storage payloads. Port of C#
 //! `Ryujinx.HLE.HOS.Applets` (+ the `Am.AppletAE` applet plumbing).

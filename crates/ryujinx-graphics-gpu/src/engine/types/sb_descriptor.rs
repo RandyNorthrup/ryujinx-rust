@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Storage buffer descriptor layout.
 
 /// Storage buffer address and size information (GPU descriptor layout).

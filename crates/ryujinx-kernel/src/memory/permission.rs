@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Memory access permissions. Mirrors C# `KMemoryPermission`.
 
 use bitflags::bitflags;

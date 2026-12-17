@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A sorted entry in the JIT code cache.
 //!
 //! Each entry records the offset, size, and unwind info for one compiled

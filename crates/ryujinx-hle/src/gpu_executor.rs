@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The host GPU executor: the real graphics stack behind `nvdrv`'s
 //! [`GpuChannelBackend`] seam, driven by a dedicated GPU thread.
 //!
@@ -89,38 +92,18 @@ pub trait GpuExecutorHandle: GpuChannelBackend + Send + Sync + std::fmt::Debug {
     fn stop(&self);
 }
 
-/// Build the GPU stack over `view` and start `GPU.MainThread` with the given
-/// [`GraphicsConfig`].
+/// Configure a pre-created [`VulkanRenderer`] (or fall back to [`NullRenderer`]
+/// on error) and start `GPU.MainThread` with `config`.
 ///
-/// Selects `backend` (`"vulkan"`, `"opengl"`, `"null"`, or `""` for auto) and
-/// returns the executor handle plus the shared [`VulkanWindow`] handle when
-/// running on Vulkan so a windowing host can attach a native OS surface.
+/// Allows frontends to overlap expensive Vulkan loader / driver initialization
+/// with ROM and firmware loading, reducing cold and warm boot latency.
 #[must_use]
-pub fn start_with_backend_and_config(
-    backend: &str,
+pub fn start_with_prepared_vulkan(
+    renderer: Result<VulkanRenderer, ryujinx_graphics_vulkan::VulkanError>,
     view: GuestMemoryView,
-    mut config: GraphicsConfig,
+    config: GraphicsConfig,
 ) -> (Arc<dyn GpuExecutorHandle>, Option<Arc<VulkanWindow>>) {
-    if backend.eq_ignore_ascii_case("null") {
-        eprintln!("[gpu] backend: NullRenderer");
-        return (
-            GpuExecutor::start_with_config(NullRenderer, view, config),
-            None,
-        );
-    }
-    if backend.eq_ignore_ascii_case("opengl") || backend.eq_ignore_ascii_case("gl") {
-        config.enable_spirv_compilation_on_vulkan = false;
-        match ThreadedRenderer::try_new(GlRenderer::new) {
-            Ok(renderer) => {
-                eprintln!("[gpu] backend: OpenGL");
-                return (GpuExecutor::start_with_config(renderer, view, config), None);
-            }
-            Err(err) => {
-                eprintln!("[gpu] OpenGL unavailable ({err:?}); falling back to Vulkan");
-            }
-        }
-    }
-    match VulkanRenderer::new_present_capable().or_else(|_| VulkanRenderer::new()) {
+    match renderer {
         Ok(renderer) => {
             renderer.set_async_pipeline_compile(config.enable_async_shader_compile);
             renderer.set_skip_draw_while_compiling(config.skip_draw_while_compiling);
@@ -159,6 +142,41 @@ pub fn start_with_backend_and_config(
             )
         }
     }
+}
+
+/// Build the GPU stack over `view` and start `GPU.MainThread` with the given
+/// [`GraphicsConfig`].
+///
+/// Selects `backend` (`"vulkan"`, `"opengl"`, `"null"`, or `""` for auto) and
+/// returns the executor handle plus the shared [`VulkanWindow`] handle when
+/// running on Vulkan so a windowing host can attach a native OS surface.
+#[must_use]
+pub fn start_with_backend_and_config(
+    backend: &str,
+    view: GuestMemoryView,
+    mut config: GraphicsConfig,
+) -> (Arc<dyn GpuExecutorHandle>, Option<Arc<VulkanWindow>>) {
+    if backend.eq_ignore_ascii_case("null") {
+        eprintln!("[gpu] backend: NullRenderer");
+        return (
+            GpuExecutor::start_with_config(NullRenderer, view, config),
+            None,
+        );
+    }
+    if backend.eq_ignore_ascii_case("opengl") || backend.eq_ignore_ascii_case("gl") {
+        config.enable_spirv_compilation_on_vulkan = false;
+        match ThreadedRenderer::try_new(GlRenderer::new) {
+            Ok(renderer) => {
+                eprintln!("[gpu] backend: OpenGL");
+                return (GpuExecutor::start_with_config(renderer, view, config), None);
+            }
+            Err(err) => {
+                eprintln!("[gpu] OpenGL unavailable ({err:?}); falling back to Vulkan");
+            }
+        }
+    }
+    let prepared = VulkanRenderer::new_present_capable().or_else(|_| VulkanRenderer::new());
+    start_with_prepared_vulkan(prepared, view, config)
 }
 
 /// Build the GPU stack over `view` and start `GPU.MainThread`.

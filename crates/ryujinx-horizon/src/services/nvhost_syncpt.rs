@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The HLE syncpoint min/max mirror behind `/dev/nvhost-ctrl`.
 //!
 //! Port of C# `Ryujinx.HLE/HOS/Services/Nv/NvDrvServices/NvHostCtrl/Types/`

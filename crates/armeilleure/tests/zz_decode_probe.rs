@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Scratch: probe `decode_function` coverage on a dumped guest image.
 //!
 //! Reproduces the Z-A `bad_variant_access` JIT miscompile offline: the unit at

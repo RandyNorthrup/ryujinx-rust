@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Utility for creating host `TextureCreateInfo` from guest [`TextureInfo`].
 //!
 //! Extracted from C# `TextureCache.GetCreateInfo()`.

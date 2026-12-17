@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bindless elimination pass.
 //!
 //! Rewrites texture operations that reference bindless handles to use

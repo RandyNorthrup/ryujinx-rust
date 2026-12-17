@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Safe wrapper around a raw pointer and length.
 //!
 //! Corresponds to C# `Ryujinx.Memory.NativeMemoryManager<T>`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_memory::range::MultiRange;
 
 /// GPU vertex buffer information.

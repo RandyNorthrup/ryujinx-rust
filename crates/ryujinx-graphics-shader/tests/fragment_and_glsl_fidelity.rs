@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Integration tests proving Maxwell fragment shaders emit real color/depth/alpha-test
 //! outputs in both SPIR-V and GLSL, and that generated SPIR-V and GLSL pass external
 //! Khronos validators (`spirv-val`, `glslangValidator`) on synthetic and retail shaders.

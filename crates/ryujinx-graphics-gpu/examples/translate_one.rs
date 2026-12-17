@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Diagnostic: translate a single dumped guest Maxwell shader to SPIR-V,
 //! letting any translator panic print (with `RUST_BACKTRACE=1`) so corpus
 //! crashes can be root-caused.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Result of a single SPIR-V operation, pairing a type with a value ID.
 
 use crate::translation::aggregate_type::AggregateType;

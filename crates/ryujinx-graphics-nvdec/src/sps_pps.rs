@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Reconstructs H.264 SPS and PPS NAL units from an [`H264PictureInfo`]. Port of
 //! C# `Ryujinx.Graphics.Nvdec.FFmpeg.H264.SpsAndPpsReconstruction`.
 //!

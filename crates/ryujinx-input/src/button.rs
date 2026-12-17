@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Abstract input identifiers.
 //!
 //! The gamepad buttons, sticks, motion sources, and mouse buttons a backend

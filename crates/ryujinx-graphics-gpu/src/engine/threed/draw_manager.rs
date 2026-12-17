@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Draw manager -- the 3D engine's draw orchestration.
 //!
 //! Mirrors C# `Ryujinx.Graphics.Gpu.Engine.Threed.DrawManager` in full: the

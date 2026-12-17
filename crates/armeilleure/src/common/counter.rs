@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Instrumentation counter backed by an [`EntryTable`].
 //!
 //! Provides a simple reference-counted counter value that is automatically

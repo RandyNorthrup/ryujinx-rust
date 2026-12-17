@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Texture cache: the central registry that finds or creates textures for a
 //! given guest memory range and resolves overlaps/views between them.
 //!

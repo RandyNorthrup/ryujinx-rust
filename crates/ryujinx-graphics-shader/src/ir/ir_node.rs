@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Unified IR node type.
 //!
 //! Replaces the C# `INode` interface with an enum that dispatches to

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Instruction encoding table and fast-lookup decoder for `AArch64`.
 //!
 //! The table maps instruction encoding patterns (represented as bitstrings)

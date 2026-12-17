@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The sysmodule executor: map a [`ProgramImage`] into a guest address space and
 //! run its guest code on the JIT, servicing supervisor calls against the HLE
 //! [`ServerManager`].
@@ -29,7 +32,7 @@
 
 #![allow(unsafe_code)] // JIT execution + the synchronous supervisor-call handler.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle, Thread};
@@ -1018,9 +1021,9 @@ const L1_CACHE_MASK: usize = L1_CACHE_SLOTS - 1;
 const L1_EMPTY_KEY: u64 = u64::MAX;
 /// Number of executions of a Tier-0 function before requesting background Tier-1
 /// optimizing recompilation (`opt_level = "speed"` + full SSA register promotion).
-const TIER1_PROMOTE_HITS: u32 = 256;
+const TIER1_PROMOTE_HITS: u32 = 512;
 /// Exact-tag hit threshold for per-thread Tier-0 counters on the flat fast-table path.
-const TIER1_PROMOTE_HITS_U16: u16 = 256;
+const TIER1_PROMOTE_HITS_U16: u16 = 512;
 /// How often a Tier-0 L1 entry peeks L2 for a completed Tier-1 upgrade.
 const TIER1_REFRESH_MASK: u32 = 0xFF;
 
@@ -1741,20 +1744,23 @@ impl SysmoduleExecutor {
         };
         shared.spawned.lock().expect("spawned").insert(main.tid);
         // Perform initial core selection so the main thread is selected on its
-        // core before its host thread starts executing.
+        // core before its host thread starts executing, and install the
+        // zero-latency service-event wake hook before spawning guest threads.
+        let coord_wake = Arc::new(CoordinatorWake::new());
         {
+            let wake_hook = Arc::clone(&coord_wake);
             let mut kernel_guard = shared.kernel.lock();
+            kernel_guard.set_event_signal_hook(Arc::new(move || wake_hook.notify_event()));
             reconcile_schedule_locked(&mut kernel_guard, &shared.sched_notify);
+            drop(kernel_guard);
         }
 
-        let (spawn_tx, spawn_rx) = mpsc::channel::<ThreadId>();
         let mut handles: Vec<JoinHandle<()>> =
-            vec![spawn_host_thread(main_start, &shared, &read, &spawn_tx)];
+            vec![spawn_host_thread(main_start, &shared, &read, &coord_wake)];
 
         let capped = run_coordinator(
             &shared,
-            &spawn_rx,
-            &spawn_tx,
+            &coord_wake,
             &mut handles,
             &read,
             &mut next_tls,
@@ -1802,20 +1808,15 @@ impl SysmoduleExecutor {
     }
 }
 
-/// Magic header for on-disk native-code PPTC caches (version 4: stores
+/// Magic header for on-disk native-code PPTC caches (version 5: stores
 /// position-independent native machine code directly for zero-compile warm
-/// boots, guarded by a trailing 64-bit FNV-1a integrity checksum for automatic
-/// corruption quarantine and recovery).
-const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC4";
+/// boots, guarded by a trailing 64-bit `XXH3` integrity checksum for ~20 GB/s
+/// validation and automatic corruption quarantine/recovery).
+const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC5";
 
-/// 64-bit FNV-1a checksum over PPTC payload bytes for corruption detection.
+/// 64-bit `XXH3` checksum over PPTC payload bytes for fast corruption detection.
 fn pptc_checksum(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    xxhash_rust::xxh3::xxh3_64(data)
 }
 
 /// Quarantines a corrupted or truncated `pptc.bin` cache file (renaming to
@@ -1884,80 +1885,129 @@ fn load_pptc_native_cache(
     jit_l2: &JitL2Cache,
     fast_table: Option<&FastJitTable>,
 ) -> usize {
-    let Ok(bytes) = std::fs::read(path) else {
-        return 0;
-    };
-    if bytes.len() < 36 {
-        quarantine_corrupt_pptc(path, "file shorter than PPTC header + checksum");
-        return 0;
+    enum LoadOutcome {
+        Loaded(usize),
+        StaleSchema,
+        StaleFingerprint,
+        Corrupt(&'static str),
     }
-    if &bytes[0..8] != PPTC_MAGIC {
-        // Older PPTC schema versions (e.g. RYUPPTC3) simply invalidate cleanly.
-        if bytes[0..7].eq(b"RYUPPTC") {
-            let _ = std::fs::remove_file(path);
-        } else {
-            quarantine_corrupt_pptc(path, "unrecognized PPTC magic header");
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_pptc_bytes(
+        bytes: &[u8],
+        expected_image_fp: u64,
+        expected_build_fp: u64,
+        image_base: u64,
+        image_end: u64,
+        translator: &Translator,
+        jit_l2: &JitL2Cache,
+        fast_table: Option<&FastJitTable>,
+    ) -> LoadOutcome {
+        if &bytes[0..8] != PPTC_MAGIC {
+            return if bytes[0..7].eq(b"RYUPPTC") {
+                LoadOutcome::StaleSchema
+            } else {
+                LoadOutcome::Corrupt("unrecognized PPTC magic header")
+            };
         }
-        return 0;
-    }
-    let payload_end = bytes.len() - 8;
-    let stored_checksum = u64::from_le_bytes(bytes[payload_end..].try_into().unwrap());
-    let computed_checksum = pptc_checksum(&bytes[..payload_end]);
-    if stored_checksum != computed_checksum {
-        quarantine_corrupt_pptc(path, "FNV-1a integrity checksum mismatch");
-        return 0;
-    }
-    let image_fp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let build_fp = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-    if image_fp != expected_image_fp || build_fp != expected_build_fp {
-        return 0;
-    }
-    let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
-    let mut pos = 28usize;
-    let mut staged: Vec<(u64, u64, bool, bool, &[u8])> = Vec::with_capacity(count.min(65_536));
-    for _ in 0..count {
-        if pos + 21 > payload_end {
-            quarantine_corrupt_pptc(path, "truncated PPTC record header");
-            return 0;
+        let payload_end = bytes.len() - 8;
+        let stored_checksum = u64::from_le_bytes(bytes[payload_end..].try_into().unwrap());
+        let computed_checksum = pptc_checksum(&bytes[..payload_end]);
+        if stored_checksum != computed_checksum {
+            return LoadOutcome::Corrupt("XXH3 integrity checksum mismatch");
         }
-        let pc = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-        let guest_size = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
-        let flags = bytes[pos + 16];
-        let is_thumb = (flags & 1) != 0;
-        let high_cq = (flags & 2) != 0;
-        let code_len = u32::from_le_bytes(bytes[pos + 17..pos + 21].try_into().unwrap()) as usize;
-        pos += 21;
-        if code_len == 0 || pos + code_len > payload_end {
-            quarantine_corrupt_pptc(path, "truncated or empty PPTC code payload");
-            return 0;
+        let image_fp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let build_fp = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        if image_fp != expected_image_fp || build_fp != expected_build_fp {
+            return LoadOutcome::StaleFingerprint;
         }
-        let code = &bytes[pos..pos + code_len];
-        pos += code_len;
-        if pc >= image_base && pc < image_end {
-            staged.push((pc, guest_size, is_thumb, high_cq, code));
-        }
-    }
-    if pos != payload_end {
-        quarantine_corrupt_pptc(path, "unexpected trailing bytes in PPTC payload");
-        return 0;
-    }
-    let mut l2 = jit_l2.write().expect("jit_l2");
-    let mut loaded = 0usize;
-    for (pc, guest_size, is_thumb, high_cq, code) in staged {
-        // SAFETY: `build_fp` verified this file was produced by the exact
-        // same binary and ISA, `image_fp` verified the same guest image, and
-        // the trailing FNV-1a checksum verified bit-exact integrity.
-        let func = unsafe { translator.load_cached_function(code, guest_size, high_cq) };
-        if let Some(ft) = fast_table {
-            if !is_thumb {
-                ft.insert(pc, func.func(), high_cq);
+        let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+        let mut pos = 28usize;
+        let mut meta_items: Vec<(u64, bool)> = Vec::with_capacity(count.min(65_536));
+        let mut batch_items: Vec<(&[u8], u64, bool)> = Vec::with_capacity(count.min(65_536));
+        for _ in 0..count {
+            if pos + 21 > payload_end {
+                return LoadOutcome::Corrupt("truncated PPTC record header");
+            }
+            let pc = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+            let guest_size = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+            let flags = bytes[pos + 16];
+            let is_thumb = (flags & 1) != 0;
+            let high_cq = (flags & 2) != 0;
+            let code_len =
+                u32::from_le_bytes(bytes[pos + 17..pos + 21].try_into().unwrap()) as usize;
+            pos += 21;
+            if code_len == 0 || pos + code_len > payload_end {
+                return LoadOutcome::Corrupt("truncated or empty PPTC code payload");
+            }
+            let code = &bytes[pos..pos + code_len];
+            pos += code_len;
+            if pc >= image_base && pc < image_end {
+                meta_items.push((pc, is_thumb));
+                batch_items.push((code, guest_size, high_cq));
             }
         }
-        l2.insert((pc, is_thumb), Arc::new(func));
-        loaded += 1;
+        if pos != payload_end {
+            return LoadOutcome::Corrupt("unexpected trailing bytes in PPTC payload");
+        }
+        // SAFETY: `build_fp` verified this file was produced by the exact
+        // same binary and ISA, `image_fp` verified the same guest image,
+        // and the trailing XXH3 checksum verified bit-exact integrity.
+        let funcs = unsafe { translator.load_cached_functions_batch(&batch_items) };
+        let loaded = funcs.len();
+        let mut l2 = jit_l2.write().expect("jit_l2");
+        l2.reserve(loaded);
+        for ((pc, is_thumb), func) in meta_items.into_iter().zip(funcs) {
+            if let Some(ft) = fast_table {
+                if !is_thumb {
+                    ft.insert(pc, func.func(), func.high_cq());
+                }
+            }
+            l2.insert((pc, is_thumb), Arc::new(func));
+        }
+        drop(l2);
+        LoadOutcome::Loaded(loaded)
     }
-    drop(l2);
-    loaded
+
+    let outcome = {
+        let Ok(file) = std::fs::File::open(path) else {
+            return 0;
+        };
+        let Ok(meta) = file.metadata() else {
+            return 0;
+        };
+        if meta.len() < 36 {
+            LoadOutcome::Corrupt("file shorter than PPTC header + checksum")
+        } else {
+            // SAFETY: read-only mapping of our own atomic-rename PPTC cache file.
+            let Ok(mmap) = (unsafe { memmap2::Mmap::map(&file) }) else {
+                return 0;
+            };
+            parse_pptc_bytes(
+                &mmap,
+                expected_image_fp,
+                expected_build_fp,
+                image_base,
+                image_end,
+                translator,
+                jit_l2,
+                fast_table,
+            )
+        }
+    };
+
+    match outcome {
+        LoadOutcome::Loaded(n) => n,
+        LoadOutcome::StaleSchema => {
+            let _ = std::fs::remove_file(path);
+            0
+        }
+        LoadOutcome::StaleFingerprint => 0,
+        LoadOutcome::Corrupt(reason) => {
+            quarantine_corrupt_pptc(path, reason);
+            0
+        }
+    }
 }
 
 /// Atomically persist all compiled native functions in `jit_l2` within the
@@ -2022,6 +2072,25 @@ fn save_pptc_native_cache(
     }
 }
 
+/// Lowers the calling background Tier-1 JIT worker thread's OS scheduling
+/// priority so optimizing compiles never starve active guest cores or GPU work.
+#[cfg_attr(not(windows), allow(clippy::missing_const_for_fn))]
+fn lower_tier1_thread_priority() {
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        // SAFETY: `GetCurrentThread` returns a pseudo-handle for the calling thread.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
+
 /// Spawn background Tier-1 optimizing JIT compiler workers sharing `rx`.
 fn spawn_tier1_workers(
     shared: &ThreadedShared,
@@ -2030,7 +2099,7 @@ fn spawn_tier1_workers(
 ) -> Vec<JoinHandle<()>> {
     let rx = Arc::new(Mutex::new(rx));
     let worker_count =
-        std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 2));
+        std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 4));
     (0..worker_count)
         .filter_map(|idx| {
             let rx = Arc::clone(&rx);
@@ -2044,6 +2113,7 @@ fn spawn_tier1_workers(
             thread::Builder::new()
                 .name(format!("JIT.Tier1.{idx}"))
                 .spawn(move || {
+                    lower_tier1_thread_priority();
                     loop {
                         if stop.load(Ordering::Acquire) {
                             break;
@@ -2059,6 +2129,13 @@ fn spawn_tier1_workers(
                         };
                         if stop.load(Ordering::Acquire) {
                             break;
+                        }
+                        // Yield politely while foreground guest threads are actively
+                        // compiling cold Tier-0 boot code so cold TTFF gets full CPU priority.
+                        while ryujinx_common::performance_counter::PerformanceCounter::active_jit_compiles() > 0
+                            && !stop.load(Ordering::Acquire)
+                        {
+                            thread::sleep(Duration::from_millis(2));
                         }
                         let epoch_before = jit_epoch.load(Ordering::Acquire);
                         let translated =
@@ -2138,14 +2215,95 @@ fn make_image_instruction_reader(
     }
 }
 
+/// Zero-allocation coalesced wake queue feeding [`run_coordinator`].
+///
+/// Replaces the 1 ms `mpsc::Receiver::recv_timeout` poll loop so asynchronous
+/// host `ServiceEvent::signal()` calls (`vsync`, `nvdrv` syncpoints, `binder`
+/// buffer releases, `audren` buffers) wake parked `svcWaitSynchronization`
+/// threads in microseconds instead of sleeping 1--2 ms per frame.
+struct CoordinatorWake {
+    state: Mutex<CoordinatorQueue>,
+    cv: Condvar,
+    event_pending: AtomicBool,
+}
+
+#[derive(Default)]
+struct CoordinatorQueue {
+    spawns: VecDeque<ThreadId>,
+    event_signaled: bool,
+}
+
+enum CoordinatorWakeEvent {
+    Spawn(ThreadId),
+    EventSignaled,
+    Timeout,
+}
+
+impl CoordinatorWake {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CoordinatorQueue::default()),
+            cv: Condvar::new(),
+            event_pending: AtomicBool::new(false),
+        }
+    }
+
+    fn push_spawn(&self, tid: ThreadId) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawns
+            .push_back(tid);
+        self.cv.notify_one();
+    }
+
+    fn notify_event(&self) {
+        if !self.event_pending.swap(true, Ordering::AcqRel) {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .event_signaled = true;
+            self.cv.notify_one();
+        }
+    }
+
+    #[allow(clippy::significant_drop_tightening)]
+    fn wait_next(&self, timeout: Duration) -> CoordinatorWakeEvent {
+        let mut q = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tid) = q.spawns.pop_front() {
+            return CoordinatorWakeEvent::Spawn(tid);
+        }
+        if q.event_signaled {
+            q.event_signaled = false;
+            self.event_pending.store(false, Ordering::SeqCst);
+            return CoordinatorWakeEvent::EventSignaled;
+        }
+        let (mut q, _) = self
+            .cv
+            .wait_timeout(q, timeout)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tid) = q.spawns.pop_front() {
+            return CoordinatorWakeEvent::Spawn(tid);
+        }
+        if q.event_signaled {
+            q.event_signaled = false;
+            self.event_pending.store(false, Ordering::SeqCst);
+            return CoordinatorWakeEvent::EventSignaled;
+        }
+        CoordinatorWakeEvent::Timeout
+    }
+}
+
 /// The coordinator loop: spawn a host thread for each newly-started guest thread,
-/// returning once a terminal condition is recorded, every host thread has finished,
-/// or (bring-up only, via `RYUJINX_EXEC_CAP_MS`) the wall-clock cap elapses (then it
-/// dumps thread state). Returns whether the run was capped.
+/// reconcile asynchronous host `ServiceEvent` signals with microsecond latency,
+/// and drive periodic service ticks and 10 ms Horizon round-robin preemption.
+/// Returns whether the run was capped.
 fn run_coordinator(
     shared: &ThreadedShared,
-    spawn_rx: &mpsc::Receiver<ThreadId>,
-    spawn_tx: &mpsc::Sender<ThreadId>,
+    coord_wake: &Arc<CoordinatorWake>,
     handles: &mut Vec<JoinHandle<()>>,
     read: &(impl Fn(u64) -> Option<u32> + Clone + Send + 'static),
     next_tls: &mut u64,
@@ -2165,12 +2323,18 @@ fn run_coordinator(
     let mut next_service_tick_ns = guest_start_ns.saturating_add(service_period_ns);
     let mut next_preemption_ns = guest_start_ns.saturating_add(preemption_period_ns);
     loop {
-        match spawn_rx.recv_timeout(Duration::from_millis(1)) {
-            Ok(tid) => {
+        let guest_now_before =
+            ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
+        let next_deadline_ns = next_service_tick_ns.min(next_preemption_ns);
+        let wait_ns = next_deadline_ns
+            .saturating_sub(guest_now_before)
+            .clamp(200_000, 2_000_000);
+        match coord_wake.wait_next(Duration::from_nanos(wait_ns)) {
+            CoordinatorWakeEvent::Spawn(tid) => {
                 if let Some(start) =
                     build_worker_start(shared, shared.pid, tid, next_tls, tls_region_end)
                 {
-                    handles.push(spawn_host_thread(start, shared, read, spawn_tx));
+                    handles.push(spawn_host_thread(start, shared, read, coord_wake));
                 } else {
                     eprintln!(
                         "[run_threaded] WARNING: build_worker_start failed for tid={tid} (next_tls={:#x}, tls_end={tls_region_end:#x}); terminating thread",
@@ -2182,7 +2346,41 @@ fn run_coordinator(
                     drop(kernel);
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            CoordinatorWakeEvent::EventSignaled => {
+                let terminal = shared.exit.lock().expect("exit").is_terminal();
+                if shared.stop.load(Ordering::Acquire) || terminal {
+                    return false;
+                }
+                let guest_now_ns = ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
+                let run_service_hooks = guest_now_ns >= next_service_tick_ns;
+                if run_service_hooks {
+                    next_service_tick_ns = next_service_tick_ns.saturating_add(service_period_ns);
+                    if guest_now_ns.saturating_sub(next_service_tick_ns) > service_period_ns * 4 {
+                        next_service_tick_ns = guest_now_ns.saturating_add(service_period_ns);
+                    }
+                }
+                let rotate_preemption = guest_now_ns >= next_preemption_ns;
+                if rotate_preemption {
+                    next_preemption_ns = next_preemption_ns.saturating_add(preemption_period_ns);
+                    if guest_now_ns.saturating_sub(next_preemption_ns) > preemption_period_ns * 4 {
+                        next_preemption_ns = guest_now_ns.saturating_add(preemption_period_ns);
+                    }
+                }
+                if run_service_hooks || rotate_preemption {
+                    tick_services(shared, run_service_hooks, rotate_preemption);
+                } else {
+                    let mut kernel = shared.kernel.lock();
+                    if kernel.reconcile_sync_waits() {
+                        reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+                    }
+                    drop(kernel);
+                }
+                if cap.is_some_and(|c| started.elapsed() >= c) {
+                    dump_threaded_state(shared);
+                    return true;
+                }
+            }
+            CoordinatorWakeEvent::Timeout => {
                 let terminal = shared.exit.lock().expect("exit").is_terminal();
                 if shared.stop.load(Ordering::Acquire)
                     || terminal
@@ -2220,7 +2418,6 @@ fn run_coordinator(
                     return true;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
         }
     }
 }
@@ -2520,12 +2717,12 @@ fn spawn_host_thread(
     start: ThreadStart,
     shared: &ThreadedShared,
     read: &(impl Fn(u64) -> Option<u32> + Clone + Send + 'static),
-    spawn_tx: &mpsc::Sender<ThreadId>,
+    coord_wake: &Arc<CoordinatorWake>,
 ) -> JoinHandle<()> {
     let shared = shared.clone();
     let read = read.clone();
-    let spawn_tx = spawn_tx.clone();
-    thread::spawn(move || run_guest_host_thread(&start, &shared, &read, &spawn_tx))
+    let coord_wake = Arc::clone(coord_wake);
+    thread::spawn(move || run_guest_host_thread(&start, &shared, &read, &coord_wake))
 }
 
 /// Number of most-recent dispatch records the `RYUJINX_SPIN_TRACE` ring keeps.
@@ -2846,15 +3043,15 @@ fn install_supervisor_call_handler(
     ipc_buffer: u64,
     activity: &Arc<ThreadActivityState>,
     shared: &ThreadedShared,
-    spawn_tx: &mpsc::Sender<ThreadId>,
+    coord_wake: &Arc<CoordinatorWake>,
 ) {
     let handler_shared = shared.clone();
-    let handler_spawn = spawn_tx.clone();
+    let handler_wake = Arc::clone(coord_wake);
     set_supervisor_call_handler(Box::new(move |_addr, imm| {
         // SAFETY: `ctx` lives on the running thread for the whole `execute` call.
         let ctx = unsafe { &*ctx_ptr };
         let svc = u32::from_ne_bytes(imm.to_ne_bytes());
-        service_threaded_svc(svc, ctx, tid, ipc_buffer, &handler_shared, &handler_spawn);
+        service_threaded_svc(svc, ctx, tid, ipc_buffer, &handler_shared, &handler_wake);
     }));
     let sync_shared = shared.clone();
     let sync_activity = Arc::clone(activity);
@@ -3081,9 +3278,9 @@ fn run_guest_fast_loop(
     start: &ThreadStart,
     track_cap: bool,
     ctx: &NativeContext,
-    activity: &ThreadActivityState,
+    activity: &Arc<ThreadActivityState>,
     shared: &ThreadedShared,
-    read: &impl Fn(u64) -> Option<u32>,
+    read: &(impl Fn(u64) -> Option<u32> + Clone + 'static),
 ) {
     let ctx_base_mut = ctx.base_ptr();
     let ctx_base_u64 = ctx_base_mut as u64;
@@ -3178,6 +3375,7 @@ fn run_guest_fast_loop(
             break;
         }
     }
+    ctx.set_fast_table(0, 0, 0);
     shared
         .blocks
         .fetch_add(local_blocks & 0xFFF, Ordering::Relaxed);
@@ -3187,8 +3385,8 @@ fn run_guest_fast_loop(
 fn run_guest_host_thread(
     start: &ThreadStart,
     shared: &ThreadedShared,
-    read: &impl Fn(u64) -> Option<u32>,
-    spawn_tx: &mpsc::Sender<ThreadId>,
+    read: &(impl Fn(u64) -> Option<u32> + Clone + 'static),
+    coord_wake: &Arc<CoordinatorWake>,
 ) {
     let ctx = NativeContext::new();
     ctx.set_memory_base(shared.memory_base);
@@ -3224,7 +3422,7 @@ fn run_guest_host_thread(
         drop(kernel);
     }
     let ctx_ptr: *const NativeContext = &raw const ctx;
-    install_supervisor_call_handler(ctx_ptr, tid, ipc_buffer, &activity, shared, spawn_tx);
+    install_supervisor_call_handler(ctx_ptr, tid, ipc_buffer, &activity, shared, coord_wake);
 
     let mut l1: Box<[L1CacheEntry; L1_CACHE_SLOTS]> = vec![L1CacheEntry::EMPTY; L1_CACHE_SLOTS]
         .into_boxed_slice()
@@ -3672,7 +3870,7 @@ fn service_threaded_svc(
     tid: ThreadId,
     ipc_buffer: u64,
     shared: &ThreadedShared,
-    spawn_tx: &mpsc::Sender<ThreadId>,
+    coord_wake: &Arc<CoordinatorWake>,
 ) {
     ctx.clear_exclusive_address();
     svc_trace(svc, ctx, tid);
@@ -3873,7 +4071,7 @@ fn service_threaded_svc(
         shared.sched_notify.notify_all_core_slots();
     }
     for new_tid in new_threads {
-        let _ = spawn_tx.send(new_tid);
+        coord_wake.push_spawn(new_tid);
     }
 
     let did_block = !shared.stop.load(Ordering::Acquire) && blocked_after_svc;

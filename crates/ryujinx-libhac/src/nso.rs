@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NSO (Nintendo Shared Object) parsing.
 //!
 //! NSO is the main Switch executable format: the `main`, `rtld`, `sdk`, and

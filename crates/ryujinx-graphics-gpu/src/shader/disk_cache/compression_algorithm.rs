@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Compression algorithm for shader disk cache.
 
 /// Compression algorithm used for shader disk cache data.

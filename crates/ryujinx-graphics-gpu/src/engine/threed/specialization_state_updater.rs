@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Specialization state updater.
 //!
 //! Tracks the current shader specialization state and signals when it

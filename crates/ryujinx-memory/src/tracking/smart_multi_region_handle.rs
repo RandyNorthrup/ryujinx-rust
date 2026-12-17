@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Smart multi-region handle with on-demand handle creation.
 //!
 //! Mirrors C# `SmartMultiRegionHandle`.

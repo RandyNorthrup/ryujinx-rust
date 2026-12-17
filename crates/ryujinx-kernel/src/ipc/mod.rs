@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Kernel IPC objects (M5.6): ports and sessions and their channel state
 //! machine. Corresponds to C# `Ryujinx.HLE.HOS.Kernel.Ipc`.
 //!

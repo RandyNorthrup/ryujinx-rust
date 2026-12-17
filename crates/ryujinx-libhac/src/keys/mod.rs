@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Switch key set: parsing `prod.keys` / `title.keys` and deriving the keys
 //! needed to decrypt NCA content.
 //!

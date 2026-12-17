@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// Event arguments for a GPU memory unmap operation.
 pub struct UnmapEventArgs {
     /// Unmapped address.

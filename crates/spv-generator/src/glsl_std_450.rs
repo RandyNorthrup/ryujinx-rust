@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GLSL.std.450 extended instruction opcodes.
 //!
 //! These are the built-in math operations available via `OpExtInst`

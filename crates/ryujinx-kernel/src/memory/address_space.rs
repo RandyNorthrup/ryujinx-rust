@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Per-process virtual address-space region layout. Mirrors the region
 //! computation in C# `KPageTableBase.InitializeForProcess` /
 //! `CreateUserAddressSpace`.

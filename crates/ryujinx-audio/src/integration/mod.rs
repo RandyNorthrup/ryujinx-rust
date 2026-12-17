@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The hardware-device abstraction the audio managers and renderer drive.
 //! Mirrors C# `Ryujinx.Audio.Integration`.
 

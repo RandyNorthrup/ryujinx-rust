@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// GPU texture pool state used by the GPU accessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GpuChannelPoolState {

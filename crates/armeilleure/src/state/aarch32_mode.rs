@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `AArch32` processor modes.
 
 /// `AArch32` processor mode, encoded in CPSR bits `[4:0]`.

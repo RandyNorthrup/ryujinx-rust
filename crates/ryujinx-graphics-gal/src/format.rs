@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Texture and vertex buffer format definitions.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.GAL.Format` with 148 variants covering

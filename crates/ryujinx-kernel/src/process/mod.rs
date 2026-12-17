@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Process object model (M5.3): the handle table, process capabilities, and
 //! `KProcess` itself. Corresponds to C# `Ryujinx.HLE.HOS.Kernel.Process`.
 

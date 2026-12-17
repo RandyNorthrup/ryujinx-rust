@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Audio codecs backing the `hwopus` hardware-codec service.
 //!
 //! The Switch exposes a hardware Opus decoder; this module provides the decode

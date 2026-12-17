@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Game mods: IPS binary patching and a layered (overlay) filesystem.
 //!
 //! [`apply_ips`] applies an IPS patch to a byte buffer (the executable-patch

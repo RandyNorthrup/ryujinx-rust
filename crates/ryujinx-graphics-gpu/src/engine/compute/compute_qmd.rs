@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Compute Queue Meta Data (QMD) bitfield struct.
 
 use super::compute_qmd_enums::{

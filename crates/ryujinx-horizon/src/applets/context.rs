@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Host-provided context for creating applets. Port of the parts of the C#
 //! `Horizon system` that [`AppletManager`](super::manager::AppletManager) reads
 //! when constructing an applet.

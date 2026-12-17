@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Game/content packages: NSP (submission package), NSZ (Zstd-compressed NSP),
 //! and XCI (gamecard image).
 

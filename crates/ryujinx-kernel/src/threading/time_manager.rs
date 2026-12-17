@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Future-invocation timer. A focused port of C#
 //! `Ryujinx.HLE.HOS.Kernel.Common.KTimeManager`.
 //!

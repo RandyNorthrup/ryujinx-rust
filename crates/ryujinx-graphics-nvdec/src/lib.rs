@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NVDEC video decoding: the FFmpeg-backed codec decoders (H.264, ...) that
 //! turn NVDEC slice bitstreams into YUV surfaces. Port of C#
 //! `Ryujinx.Graphics.Nvdec` + `Ryujinx.Graphics.Nvdec.FFmpeg`.

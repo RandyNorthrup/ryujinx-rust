@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! IR function -- a named collection of basic blocks.
 
 use super::basic_block::BasicBlock;

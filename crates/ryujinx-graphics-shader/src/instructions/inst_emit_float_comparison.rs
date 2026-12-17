@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Floating-point comparison instruction emitters (FSET, FSETP, FCMP, DSET,
 //! DSETP, HSET2, HSETP2 and all encoding variants).
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! One level of a multi-level address table (radix tree).
 //!
 //! Each level describes a bit range within a guest address that is used

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared default object pools.
 //!
 //! Corresponds to C# `Ryujinx.Common.Pools.SharedPools`.

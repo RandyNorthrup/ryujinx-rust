@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Sampler and image declaration types for the SPIR-V backend.
 
 use spv_generator::Word;

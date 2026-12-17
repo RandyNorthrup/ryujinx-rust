@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! VIC deinterlacing filters. Port of C# `Ryujinx.Graphics.Vic.Scaler`.
 //!
 //! Operates on linear (256-byte-pitch) plane buffers laid out as interleaved

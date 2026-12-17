@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! High-Level Emulation: Switch OS services, applets, and the CPU<->service
 //! seam.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! BKTR (Bucket Tree) update/patch NCA storage: `BucketTree`, `AesCtrExStorage`,
 //! and `IndirectStorage` (`BktrStorage`).
 //!

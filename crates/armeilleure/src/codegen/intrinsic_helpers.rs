@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bit-exact `extern "C"` helper routines invoked by Cranelift intrinsic lowering.
 //!
 //! All 128-bit vector arguments and outputs are passed via raw byte pointers to

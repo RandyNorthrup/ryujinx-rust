@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `extern "C"` thunks that let JIT-compiled code call the `SoftFloat` routines.
 //!
 //! These are the call targets emitted by

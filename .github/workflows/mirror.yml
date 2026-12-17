@@ -1,0 +1,143 @@
+name: Redundant Repository Mirrors
+
+on:
+  push:
+    branches: ["*"]
+    tags: ["*"]
+  release:
+    types: [published, edited, deleted]
+  gollum:
+  schedule:
+    - cron: "0 */6 * * *" # Redundant scheduled sync every 6 hours
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  mirror-forgejo:
+    name: Sync Self-Hosted Forgejo (git.switchemu.dev)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Trigger immediate Forgejo pull-mirror sync
+        env:
+          FORGEJO_API_URL: ${{ secrets.FORGEJO_API_URL }}
+          FORGEJO_MIRROR_TOKEN: ${{ secrets.FORGEJO_MIRROR_TOKEN }}
+        run: |
+          if [ -z "$FORGEJO_API_URL" ] || [ -z "$FORGEJO_MIRROR_TOKEN" ]; then
+            echo "Forgejo mirror secrets not configured; skipping."
+            exit 0
+          fi
+          curl --fail --silent --show-error --retry 3 --retry-delay 5 \
+            -X POST \
+            -H "Authorization: token ${FORGEJO_MIRROR_TOKEN}" \
+            "${FORGEJO_API_URL}/api/v1/repos/RandyNorthrup/ryujinx-rust/mirror-sync"
+          echo "Triggered Forgejo mirror sync cleanly."
+
+      - name: Mirror GitHub Wiki to Forgejo Wiki
+        env:
+          FORGEJO_API_URL: ${{ secrets.FORGEJO_API_URL }}
+          FORGEJO_MIRROR_TOKEN: ${{ secrets.FORGEJO_MIRROR_TOKEN }}
+        run: |
+          if [ -z "$FORGEJO_API_URL" ] || [ -z "$FORGEJO_MIRROR_TOKEN" ]; then
+            echo "Forgejo mirror secrets not configured; skipping wiki sync."
+            exit 0
+          fi
+          rm -rf /tmp/wiki-mirror.git
+          if git clone --mirror "https://github.com/RandyNorthrup/ryujinx-rust.wiki.git" /tmp/wiki-mirror.git; then
+            AUTH_B64=$(printf 'RandyNorthrup:%s' "$FORGEJO_MIRROR_TOKEN" | base64 -w0)
+            git -C /tmp/wiki-mirror.git \
+              -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
+              push --force "${FORGEJO_API_URL}/RandyNorthrup/ryujinx-rust.wiki.git" \
+              HEAD:refs/heads/main
+            echo "Mirrored GitHub Wiki to Forgejo Wiki cleanly."
+          else
+            echo "GitHub Wiki not initialized yet; skipping."
+          fi
+
+  mirror-cloudflare-artifacts:
+    name: Push Mirror to Cloudflare Artifacts Backup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Full repository checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Mirror all branches and tags to Cloudflare Artifacts
+        env:
+          CF_ARTIFACTS_REMOTE: ${{ secrets.CF_ARTIFACTS_REMOTE }}
+          CF_ARTIFACTS_TOKEN: ${{ secrets.CF_ARTIFACTS_TOKEN }}
+        run: |
+          if [ -z "$CF_ARTIFACTS_REMOTE" ] || [ -z "$CF_ARTIFACTS_TOKEN" ]; then
+            echo "Cloudflare Artifacts backup secrets not configured; skipping."
+            exit 0
+          fi
+          git fetch --prune --tags origin
+          # Pass token via Authorization header (never embedded in git config or logs)
+          AUTH_B64=$(printf 'x-access-token:%s' "$CF_ARTIFACTS_TOKEN" | base64 -w0)
+          git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
+            push --prune --force "$CF_ARTIFACTS_REMOTE" \
+            'refs/remotes/origin/*:refs/heads/*' \
+            'refs/tags/*:refs/tags/*'
+          echo "Mirrored all branches and tags to Cloudflare Artifacts."
+
+      - name: Mirror GitHub Wiki to Cloudflare Artifacts Backup
+        env:
+          CF_ARTIFACTS_WIKI_REMOTE: ${{ secrets.CF_ARTIFACTS_WIKI_REMOTE }}
+          CF_ARTIFACTS_WIKI_TOKEN: ${{ secrets.CF_ARTIFACTS_WIKI_TOKEN }}
+        run: |
+          if [ -z "$CF_ARTIFACTS_WIKI_REMOTE" ] || [ -z "$CF_ARTIFACTS_WIKI_TOKEN" ]; then
+            echo "Cloudflare Artifacts wiki backup secrets not configured; skipping."
+            exit 0
+          fi
+          rm -rf /tmp/wiki-cf.git
+          if git clone --mirror "https://github.com/RandyNorthrup/ryujinx-rust.wiki.git" /tmp/wiki-cf.git; then
+            AUTH_B64=$(printf 'x-access-token:%s' "$CF_ARTIFACTS_WIKI_TOKEN" | base64 -w0)
+            git -C /tmp/wiki-cf.git \
+              -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
+              push --prune --force "$CF_ARTIFACTS_WIKI_REMOTE" \
+              HEAD:refs/heads/main
+            echo "Mirrored GitHub Wiki to Cloudflare Artifacts backup."
+          else
+            echo "GitHub Wiki not initialized yet; skipping."
+          fi
+
+  mirror-extra:
+    name: Push Mirror to Optional Secondary Forge (Codeberg / GitLab)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Full repository checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Mirror all branches and tags to secondary forge if configured
+        env:
+          EXTRA_MIRROR_URL: ${{ secrets.EXTRA_MIRROR_URL }}
+          EXTRA_MIRROR_USER: ${{ secrets.EXTRA_MIRROR_USER }}
+          EXTRA_MIRROR_TOKEN: ${{ secrets.EXTRA_MIRROR_TOKEN }}
+        run: |
+          if [ -z "$EXTRA_MIRROR_URL" ] || [ -z "$EXTRA_MIRROR_TOKEN" ]; then
+            echo "Optional secondary forge mirror not configured; skipping."
+            exit 0
+          fi
+          git fetch --prune --tags origin
+          USER_NAME="${EXTRA_MIRROR_USER:-git}"
+          AUTH_B64=$(printf '%s:%s' "$USER_NAME" "$EXTRA_MIRROR_TOKEN" | base64 -w0)
+          git -c "http.extraHeader=Authorization: Basic ${AUTH_B64}" \
+            push --prune --force "$EXTRA_MIRROR_URL" \
+            'refs/remotes/origin/*:refs/heads/*' \
+            'refs/tags/*:refs/tags/*'
+          echo "Mirrored all branches and tags to secondary forge."

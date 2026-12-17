@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SIMD shift instruction emitters (A64).
 //!
 //! Mirrors the C# `InstEmitSimdShift` class. Implements immediate and

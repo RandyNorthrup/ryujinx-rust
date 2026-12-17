@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A Vulkan sampler resource (the GAL `Sampler`).
 //!
 //! Maps a GAL [`SamplerCreateInfo`] to a `vk::Sampler`, mirroring the C#

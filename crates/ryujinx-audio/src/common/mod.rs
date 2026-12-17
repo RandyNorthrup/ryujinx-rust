@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Common audio types shared across the renderer, backends, and services.
 //! Mirrors C# `Ryujinx.Audio.Common`.
 

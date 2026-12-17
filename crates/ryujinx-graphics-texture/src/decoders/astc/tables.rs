@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 // Trit and quint block decoding tables, transcribed verbatim from
 // `Ryujinx.Graphics.Texture.Astc.IntegerEncoded` (`TritEncodings`/`QuintEncodings`).
 // Included into `integer_encoded.rs`; do not edit by hand.

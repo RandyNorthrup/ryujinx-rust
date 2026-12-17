@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Inline-to-memory engine enums, auto-generated from NVIDIA Maxwell definitions.
 
 pub mod inline_to_memory_class;

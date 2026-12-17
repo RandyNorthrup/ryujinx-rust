@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Offline Maxwell/Turing shader translation and inspection CLI.
 //!
 //! Port of C# `Ryujinx.ShaderTools`. Translates raw Maxwell GPU shader binaries

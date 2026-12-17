@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Runtime bridge between JIT-generated code and the managed runtime.
 //!
 //! Mirrors the C# `NativeInterface` static class. Uses thread-local storage
@@ -99,10 +102,19 @@ pub type SynchronizationHandler = Box<dyn FnMut()>;
 /// generated code (`CodeMemory`).
 pub type CacheInvalidationHandler = Box<dyn FnMut(u64, u64)>;
 
+/// Handler invoked when native `BL`/`BLR` call chaining encounters a target
+/// that is either not yet compiled or still at Tier-0 (needing hit-count
+/// tracking for background Tier-1 promotion).
+///
+/// Receives the guest target PC and returns the native [`crate::translation::GuestFunction`]
+/// address as `u64`, or `0` to yield back to the outer dispatcher.
+pub type JitResolveHandler = Box<dyn FnMut(u64) -> u64>;
+
 thread_local! {
     static SVC_HANDLER: RefCell<Option<SupervisorCallHandler>> = const { RefCell::new(None) };
     static SYNC_HANDLER: RefCell<Option<SynchronizationHandler>> = const { RefCell::new(None) };
     static ICACHE_HANDLER: RefCell<Option<CacheInvalidationHandler>> = const { RefCell::new(None) };
+    static JIT_RESOLVE_HANDLER: RefCell<Option<JitResolveHandler>> = const { RefCell::new(None) };
 }
 
 /// Register the current thread's supervisor-call handler.
@@ -150,6 +162,35 @@ pub fn set_cache_invalidation_handler(handler: CacheInvalidationHandler) {
 /// Remove the current thread's instruction-cache invalidation handler.
 pub fn clear_cache_invalidation_handler() {
     ICACHE_HANDLER.with(|cell| *cell.borrow_mut() = None);
+}
+
+/// Register the current thread's native call-chaining target resolver.
+pub fn set_jit_resolve_handler(handler: JitResolveHandler) {
+    JIT_RESOLVE_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+/// Remove the current thread's native call-chaining target resolver.
+pub fn clear_jit_resolve_handler() {
+    JIT_RESOLVE_HANDLER.with(|cell| *cell.borrow_mut() = None);
+}
+
+/// Swap the current thread's native call-chaining target resolver, returning
+/// the previous handler.
+#[must_use]
+pub fn swap_jit_resolve_handler(handler: Option<JitResolveHandler>) -> Option<JitResolveHandler> {
+    JIT_RESOLVE_HANDLER.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), handler))
+}
+
+/// Resolve (or Tier-0 compile) a guest target PC for native `BL`/`BLR` call
+/// chaining, returning its native entry pointer or `0` to fall back to the
+/// outer dispatcher.
+#[must_use]
+pub extern "C" fn resolve_jit_target(target: u64) -> u64 {
+    JIT_RESOLVE_HANDLER.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map_or(0, |handler| handler(target))
+    })
 }
 
 // =========================================================================

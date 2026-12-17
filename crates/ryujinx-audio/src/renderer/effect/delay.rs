@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The delay effect: a per-channel circular delay line with feedback.
 //!
 //! Each channel has a circular delay line with a low-pass filter in the feedback

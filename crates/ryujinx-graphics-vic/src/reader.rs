@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Decodes a guest NV12 surface into the VIC's internal RGBA16 [`Surface`].
 //! Scalar port of C# `Ryujinx.Graphics.Vic.Image.SurfaceReader.ReadNv12`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `hid` service: `IHidServer` and its `IAppletResource` sub-object. Port of
 //! C# `Ryujinx.HLE.HOS.Services.Hid.IHidServer`.
 //!

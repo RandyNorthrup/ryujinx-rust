@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Device state with shadow RAM for MME method replay.
 
 use ryujinx_graphics_device::{DeviceState, RegisterField};

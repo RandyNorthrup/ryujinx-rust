@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Safe byte reinterpretation helpers.
 //!
 //! These functions provide the Rust equivalent of C#'s `SpanHelpers`

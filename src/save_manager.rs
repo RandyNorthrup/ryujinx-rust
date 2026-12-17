@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Unified save-data backup/restore (`.zip`) and cross-emulator migration
 //! utilities (Ryubing/Ryujinx, Eden, Yuzu, Citron, Sudachi).
 

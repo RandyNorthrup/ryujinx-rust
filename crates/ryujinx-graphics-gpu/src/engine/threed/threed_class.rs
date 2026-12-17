@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The 3D engine class (`ThreeDClass`).
 //!
 //! Mirrors C# `Ryujinx.Graphics.Gpu.Engine.Threed.ThreedClass`: the engine

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A sorted dictionary backed by a red-black tree.
 //!
 //! Corresponds to C# `Ryujinx.Common.Collections.TreeDictionary`.

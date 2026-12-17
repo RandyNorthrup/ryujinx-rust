@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pattern matching for Fragment Shader Interlock (FSI) recognition.
 //!
 //! Scans decoded shader functions, builds use-def trees from instruction

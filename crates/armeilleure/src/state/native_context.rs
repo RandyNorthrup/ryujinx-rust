@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Native context: the raw CPU state block that JIT-compiled code reads and writes.
 //!
 //! This is a `#[repr(C)]` struct allocated on the heap, whose address is
@@ -44,6 +47,15 @@ struct NativeCtxStorage {
     /// to compute ASLR-independent host helper targets (`host_fn_base + delta`),
     /// making compiled machine code 100% position-independent for native PPTC.
     host_fn_base: u64,
+    /// Pointer to the lock-free flat `FastJitTable` (`*const AtomicU64`), or `0`
+    /// when native direct-call chaining is inactive (32-bit / diagnostic / tests).
+    fast_table_ptr: u64,
+    /// Guest virtual base address of `fast_table_ptr`.
+    fast_table_base: u64,
+    /// Number of 4-byte instruction slots in `fast_table_ptr`.
+    fast_table_len: u64,
+    /// Pointer to the owning guest thread's `sched_flags: AtomicU32`, or `0`.
+    sched_flags_ptr: u64,
 }
 
 /// Manages the native CPU context memory.
@@ -421,6 +433,46 @@ impl NativeContext {
     #[must_use]
     pub const fn host_fn_base_offset() -> usize {
         offset_of!(NativeCtxStorage, host_fn_base)
+    }
+
+    /// Byte offset of `fast_table_ptr` from context base.
+    #[must_use]
+    pub const fn fast_table_ptr_offset() -> usize {
+        offset_of!(NativeCtxStorage, fast_table_ptr)
+    }
+
+    /// Byte offset of `fast_table_base` from context base.
+    #[must_use]
+    pub const fn fast_table_base_offset() -> usize {
+        offset_of!(NativeCtxStorage, fast_table_base)
+    }
+
+    /// Byte offset of `fast_table_len` from context base.
+    #[must_use]
+    pub const fn fast_table_len_offset() -> usize {
+        offset_of!(NativeCtxStorage, fast_table_len)
+    }
+
+    /// Byte offset of `sched_flags_ptr` from context base.
+    #[must_use]
+    pub const fn sched_flags_ptr_offset() -> usize {
+        offset_of!(NativeCtxStorage, sched_flags_ptr)
+    }
+
+    /// Configure the lock-free flat JIT dispatch table for native `BL`/`BLR`
+    /// call chaining (`ptr == 0` disables chaining and falls back to the
+    /// dispatcher).
+    pub fn set_fast_table(&self, ptr: u64, base: u64, len: u64) {
+        let s = self.storage_mut();
+        s.fast_table_ptr = ptr;
+        s.fast_table_base = base;
+        s.fast_table_len = len;
+    }
+
+    /// Configure the per-thread scheduler preemption flags pointer (`*const AtomicU32`)
+    /// checked by native `BL`/`BLR` call chaining so preempted threads yield promptly.
+    pub fn set_sched_flags_ptr(&self, ptr: u64) {
+        self.storage_mut().sched_flags_ptr = ptr;
     }
 
     /// The host base of the guest address space.

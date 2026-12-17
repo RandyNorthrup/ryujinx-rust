@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A guest address space whose mapping is governed by a kernel [`KPageTable`].
 //!
 //! [`FlatAddressSpace`](crate::FlatAddressSpace) treats every address in its

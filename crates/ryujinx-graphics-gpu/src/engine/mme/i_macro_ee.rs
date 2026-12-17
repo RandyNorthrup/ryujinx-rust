@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Macro Execution Engine interface.
 
 use std::collections::VecDeque;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ALU-specific helpers for instruction emitters.
 //!
 //! Provides integer min/max ranges, predicate logic, vector-select extension,

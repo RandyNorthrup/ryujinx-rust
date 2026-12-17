@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Vertex-to-compute transform.
 //!
 //! Rewrites vertex-shader I/O operations so the shader can run as compute.

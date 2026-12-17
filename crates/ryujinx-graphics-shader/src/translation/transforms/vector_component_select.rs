@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Vector component select transform.
 //!
 //! On hosts with a vector-indexing bug, replaces a dynamic `Load(ConstantBuffer)`

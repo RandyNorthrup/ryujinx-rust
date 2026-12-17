@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Basic block and phi-operation types.
 //!
 //! A basic block is a straight-line sequence of operations with a single entry

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GL `Texture`: a persistent 2D or buffer texture with real `set_data`/
 //! `get_data`, implementing the GAL [`Texture`] trait.
 //!

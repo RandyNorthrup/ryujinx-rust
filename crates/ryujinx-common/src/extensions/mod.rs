@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Extension traits for binary I/O and streams.
 //!
 //! Corresponds to C# `Ryujinx.Common.Extensions`.

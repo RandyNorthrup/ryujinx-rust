@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU syncpoints -- the host fence counters behind `/dev/nvhost-ctrl`.
 //!
 //! A syncpoint is a monotonically-incrementing 32-bit counter the GPU bumps as

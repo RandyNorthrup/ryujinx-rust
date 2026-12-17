@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GL `Sampler`: a GL sampler object mapped from a GAL [`SamplerCreateInfo`],
 //! implementing the GAL [`Sampler`] marker trait.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM condition codes.
 //!
 //! These correspond to the 4-bit condition field used by `AArch32` instructions

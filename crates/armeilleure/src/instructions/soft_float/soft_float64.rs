@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 64-bit software floating-point operations.
 //!
 //! Mirrors `SoftFloat32` but for `f64`.  Each public function corresponds to

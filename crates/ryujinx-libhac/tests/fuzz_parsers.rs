@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Property-based fuzzing: every parser must return `Ok`/`Err` on arbitrary and
 //! semi-structured input -- never panic, never hang. `proptest` reports a panic
 //! (or an `unwrap`/slice-index/overflow) as a test failure, so these tests are

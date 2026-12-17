@@ -5515,6 +5515,7 @@ dependencies = [
  "tracing",
  "unicorn-engine",
  "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]

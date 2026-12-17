@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Maps host gamepad input to npad state. Port of the role of C#
 //! `HidDevices/Types/GamepadInput` + `NpadDevices.UpdateInput`.
 //!

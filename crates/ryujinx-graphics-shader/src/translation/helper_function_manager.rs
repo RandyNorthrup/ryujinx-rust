@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! On-demand generation of built-in helper IR functions.
 //!
 //! Manages lazy creation of helper functions such as double-to-float

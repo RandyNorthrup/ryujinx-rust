@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Constant buffer (UBO) updater -- batches inline uniform buffer writes.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.Threed.ConstantBufferUpdater`.

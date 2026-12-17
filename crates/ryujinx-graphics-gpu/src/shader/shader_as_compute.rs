@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader program compiled as a compute shader.
 
 use std::sync::Arc;

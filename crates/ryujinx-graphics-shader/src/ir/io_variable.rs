@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! I/O variable identifiers for shader inputs/outputs.
 
 /// Shader I/O variable.

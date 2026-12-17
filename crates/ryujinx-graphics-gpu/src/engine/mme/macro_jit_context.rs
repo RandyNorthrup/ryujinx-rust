@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! JIT macro execution context.
 //!
 //! Holds the argument FIFO and provides helper methods for JIT-compiled

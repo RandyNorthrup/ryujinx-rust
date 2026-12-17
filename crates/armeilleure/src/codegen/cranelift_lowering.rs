@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared Cranelift IR lowering for all architecture backends.
 //!
 //! This module contains the architecture-independent logic that translates
@@ -164,10 +167,10 @@ pub(crate) const fn comparison_from_i32(val: i32) -> Comparison {
 const TOTAL_GUEST_REG_SLOTS: usize = 128;
 
 /// Maximum CFG block count for promoting guest registers during Tier-0 (`opt_level = none`)
-/// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally. Skipping SSA register promotion
-/// on one-shot Tier-0 boot blocks keeps cold-boot compilation ultra-fast while hot blocks
-/// immediately upgrade to full SSA Tier-1.
-const TIER0_PROMOTE_MAX_BLOCKS: usize = 0;
+/// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally. Promoting single-block
+/// Tier-0 functions introduces zero SSA phi nodes while eliminating redundant context
+/// reloads; hot multi-block functions rapidly upgrade to full SSA Tier-1.
+const TIER0_PROMOTE_MAX_BLOCKS: usize = 1;
 
 /// A guest architectural register promoted to a Cranelift SSA `Variable`.
 #[derive(Clone, Copy)]
@@ -727,9 +730,12 @@ fn resolve_operand(
 
     match operand.kind {
         OperandKind::Constant => {
-            let val = materialize_constant(builder, operand.ty, operand.value);
-            state.set_cached_value(operand_id.index(), val);
-            val
+            // Do NOT cache constants in `state.value_cache`: a constant first
+            // used in a cold or non-dominating block would otherwise be reused
+            // in later blocks where it is not dominated, triggering Cranelift's
+            // `EntryLivein` register-allocator error. Cranelift's own GVN/egraph
+            // deduplicates `iconst` safely with full dominance tracking.
+            materialize_constant(builder, operand.ty, operand.value)
         }
         OperandKind::LocalVariable => {
             let var = state.get_or_create_var(operand_id, cl_ty, builder);
@@ -3006,8 +3012,21 @@ fn lower_call(
     op: &crate::intermediate_repr::OperationData,
     dest_id: OperandId,
 ) -> Result<(), CodeGenError> {
-    // Build the callee signature for the Rust `extern "C"` host helper.
-    let mut sig = cranelift_codegen::ir::Signature::new(state.host_call_conv);
+    // Build the callee signature. Constant targets are Rust `extern "C"` host
+    // helpers (`state.host_call_conv`, i.e. Win64 on Windows x64), whereas
+    // dynamic targets inside a `GUEST_ABI` function are direct guest-to-guest
+    // JIT calls (`SystemV` on x86_64 so `ctx_ptr` stays in `rdi`).
+    let addr_src = op.get_source(0);
+    let addr_op = cfg.operand(addr_src);
+    let call_conv = if addr_op.kind != OperandKind::Constant
+        && cctx.options.contains(CompilerOptions::GUEST_ABI)
+        && cfg!(target_arch = "x86_64")
+    {
+        cranelift_codegen::isa::CallConv::SystemV
+    } else {
+        state.host_call_conv
+    };
+    let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
 
     // Determine return type first (needed before arguments on Win64 where a
     // 16-byte `#[repr(C)]` `V128` return value injects a hidden `sret` pointer

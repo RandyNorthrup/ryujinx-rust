@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The gilrs-backed gamepad driver (the default cross-platform input backend).
 //!
 //! gilrs's context is polled on a dedicated owner thread: it pumps gilrs events,

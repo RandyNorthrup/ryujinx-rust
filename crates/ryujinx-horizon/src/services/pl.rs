@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `pl:u`/`pl:s` -- the shared-font service (`ISharedFontManager`).
 //!
 //! The Switch ships its UI fonts as encrypted BFTTF archives inside six system

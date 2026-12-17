@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The compressor effect: a channel-linked dynamics compressor with a soft knee
 //! and optional makeup gain. Mirrors C# `Renderer/Dsp/Command/CompressorCommand`
 //! + `State/CompressorState`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `am` -- the applet manager: applet lifecycle, focus/operation state, and
 //! application functions.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The renderer's fixed-ratio polyphase upsampler (port of C#
 //! `Renderer/Dsp/UpsamplerHelper`).
 //!

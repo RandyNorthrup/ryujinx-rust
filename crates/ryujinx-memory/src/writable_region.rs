@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! RAII region for tracked write-back operations.
 //!
 //! Corresponds to C# `Ryujinx.Memory.WritableRegion`.

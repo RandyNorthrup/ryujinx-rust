@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Control-flow graph basic block and related types.
 
 use std::collections::HashMap;

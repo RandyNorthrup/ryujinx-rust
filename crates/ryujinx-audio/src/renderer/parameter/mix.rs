@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Mix update parameters. Port of C# `MixParameter`.
 //!
 //! A mix sums its source buffers (each scaled by a per-source-per-destination

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Immutable input state snapshots a backend produces each poll and the HLE
 //! reads. Port of C# `GamepadStateSnapshot` / `KeyboardStateSnapshot` /
 //! `MouseStateSnapshot`.

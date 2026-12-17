@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CPU execution context trait.
 //!
 //! Mirrors the C# `IExecutionContext` interface. Provides access to CPU

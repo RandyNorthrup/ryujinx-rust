@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The host input-driver interface a backend implements.
 //!
 //! A [`GamepadDriver`] enumerates connected [`Gamepad`]s; the HLE `hid` service

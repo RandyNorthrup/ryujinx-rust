@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared audio session machinery used by both output (`audout`) and input
 //! (`audin`).
 //!

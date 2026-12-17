@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bridges the armeilleure CPU state to the kernel's [`GuestContext`].
 //!
 //! When JIT-compiled guest code executes an `SVC`, the supervisor-call handler

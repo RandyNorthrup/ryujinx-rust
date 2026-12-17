@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Float-to-integer saturation helpers.
 
 pub extern "C" fn sat_f32_to_s32(value: f32) -> i32 {

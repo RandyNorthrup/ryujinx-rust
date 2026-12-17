@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Dominator tree computation.
 //!
 //! Implements the Cooper-Harvey-Kennedy algorithm from

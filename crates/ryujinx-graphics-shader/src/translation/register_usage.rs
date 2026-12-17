@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Register liveness analysis.
 //!
 //! Computes which registers are live-in (need loading from context) and

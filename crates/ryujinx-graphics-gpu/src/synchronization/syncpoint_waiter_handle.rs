@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use std::sync::Arc;
 
 /// Handle for a waiter on a syncpoint.

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Randy Northrup
 """Automated Nintendo Switch full-library test & gameplay verification harness for ryujinx-rust.
 
 Discovers base ROMs, updates, and DLCs across the ROM library, runs ryujinx.exe
@@ -24,7 +26,11 @@ from typing import Any
 from PIL import Image, ImageChops, ImageStat
 
 DEFAULT_ROMS_DIR = Path(r"D:\Emulation\Handheld Emulation\Nintendo Switch Emulation\Roms")
-DEFAULT_EXE = Path("target/release/ryujinx.exe")
+DEFAULT_EXE = (
+    Path("target/release/ryujinx-rust.exe")
+    if Path("target/release/ryujinx-rust.exe").exists()
+    else Path("target/release/ryujinx.exe")
+)
 DEFAULT_OUT = Path("temp/test_suite")
 
 ROM_EXTS = {".xci", ".nsp", ".nsz"}

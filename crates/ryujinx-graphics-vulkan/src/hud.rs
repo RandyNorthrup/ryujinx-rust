@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pure-Rust in-window performance HUD overlay rasterizer (`F3` toggle).
 //!
 //! Renders a translucent telemetry card (`344 x 128` RGBA8) containing:

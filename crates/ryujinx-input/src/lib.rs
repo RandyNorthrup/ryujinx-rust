@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Input abstraction for the Ryujinx port: the host-independent input
 //! identifiers and state snapshots a backend produces and the HLE `hid` service
 //! maps onto npad state. Port of the core of C# `Ryujinx.Input`.

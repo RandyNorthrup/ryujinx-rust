@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Target API and language enums.
 
 // Re-export canonical definitions so existing `use crate::translation::target::*` still works.

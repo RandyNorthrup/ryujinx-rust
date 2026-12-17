@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader texture property conversion -- `SamplerType` to `Target`, `TextureFormat` to `FormatInfo`.
 
 use ryujinx_graphics_gal::{Format, Target};

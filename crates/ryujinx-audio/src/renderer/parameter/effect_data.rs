@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Parsers for the effect type-specific data carried in an effect parameter.
 //!
 //! Each effect type stores its own parameter struct in

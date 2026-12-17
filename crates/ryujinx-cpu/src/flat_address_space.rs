@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A flat, contiguous guest address space backed by a host allocation.
 //!
 //! This is the simplest concrete [`MemoryManager`]: the guest region

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `Send + Sync` pipeline proxy over the [`RenderThread`].
 //!
 //! Every GAL [`Pipeline`] call is shipped to the render thread and run against

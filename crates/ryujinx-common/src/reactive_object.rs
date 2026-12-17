@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Observable value that fires events on change.
 //!
 //! Corresponds to C# `Ryujinx.Common.ReactiveObject`.

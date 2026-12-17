@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Optimization passes for shader IR.
 //!
 //! These passes simplify and improve the IR before code generation.

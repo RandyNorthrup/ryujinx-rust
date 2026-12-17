@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The library-applet interface. Port of C# `Ryujinx.HLE.HOS.Applets.IApplet`.
 
 use super::session::AppletSession;

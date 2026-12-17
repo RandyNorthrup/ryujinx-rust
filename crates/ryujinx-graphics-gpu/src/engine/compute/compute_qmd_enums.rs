@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Compute Queue Meta Data (QMD) enums.
 
 /// Type of dependent Queue Meta Data.

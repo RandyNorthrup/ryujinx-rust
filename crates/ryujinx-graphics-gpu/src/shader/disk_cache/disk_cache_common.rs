@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Common disk cache utility functions.
 
 use std::fs::{File, OpenOptions};

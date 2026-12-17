@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Structured intermediate representation for shader code generation.
 //!
 //! Converts the low-level SSA IR into a high-level AST suitable for

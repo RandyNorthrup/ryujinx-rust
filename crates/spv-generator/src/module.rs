@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SPIR-V module builder wrapping [`rspirv::dr::Builder`].
 //!
 //! Provides a builder API that mirrors the C# `Spv.Generator.Module` class,

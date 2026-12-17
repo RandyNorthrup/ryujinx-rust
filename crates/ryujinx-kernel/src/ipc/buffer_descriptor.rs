@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! IPC buffer-descriptor table. Mirrors C# `KBufferDescriptorTable`.
 //!
 //! When a client makes an IPC request its send/receive/exchange buffers (the

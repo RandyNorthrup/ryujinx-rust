@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Video min/max instruction emitters (VMNMX, VSETP).
 
 #![allow(

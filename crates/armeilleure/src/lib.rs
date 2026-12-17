@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `ARMeilleure` -- ARM instruction decoding, IR translation, and JIT compilation.
 //!
 //! This crate implements:

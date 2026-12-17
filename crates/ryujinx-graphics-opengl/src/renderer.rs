@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The OpenGL GAL backend: `GlRenderer` implements [`BackendRenderer`].
 //!
 //! `GlRenderer` owns the (thread-affine, `!Send`) [`GlContext`], so it

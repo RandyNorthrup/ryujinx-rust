@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Math helper functions for JIT callbacks.
 //!
 //! These are `extern "C"` functions callable from JIT-compiled code.

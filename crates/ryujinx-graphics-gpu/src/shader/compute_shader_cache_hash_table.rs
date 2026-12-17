@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Compute shader cache hash table.
 //!
 //! Wraps a [`PartitionedHashTable`] keyed by compute shader guest code.

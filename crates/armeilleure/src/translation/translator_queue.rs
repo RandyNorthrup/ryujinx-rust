@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thread-safe re-jit request queue.
 //!
 //! Uses a stack (LIFO) internally -- the most recently enqueued request is

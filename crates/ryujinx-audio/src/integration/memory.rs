@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Guest-memory access for the audio backends. The Switch references its sample
 //! data by guest address; a backend copies samples in/out through this trait.
 //! Corresponds to the audio subsystem's use of C# `IVirtualMemoryManager`.

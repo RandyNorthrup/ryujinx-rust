@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `set` -- the user settings service (`ISettingsServer`): language codes + region.
 //!
 //! Distinct from `set:sys` (`ISystemSettingsServer`, which reports the firmware

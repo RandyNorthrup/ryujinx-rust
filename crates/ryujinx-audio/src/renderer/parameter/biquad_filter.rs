@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Biquad-filter update parameters. Port of C# `BiquadFilterParameter1`
 //! (fixed-point) and `BiquadFilterParameter2` (float).
 //!

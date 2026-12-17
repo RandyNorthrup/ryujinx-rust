@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Platform-specific system interop helpers.
 //!
 //! Corresponds to C# `Ryujinx.Common.SystemInterop`.
@@ -286,6 +289,26 @@ impl Drop for HighResSleepTimer {
             unsafe {
                 let _ = CloseHandle(handle);
             }
+        }
+    }
+}
+
+/// Raise the calling thread's scheduling priority slightly above normal.
+///
+/// Used by jitter-sensitive pacing threads such as the 60 Hz `SurfaceFlinger`
+/// `VSync` compositor; a no-op on platforms without an unprivileged boost.
+#[allow(clippy::missing_const_for_fn)]
+pub fn boost_current_thread_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: `GetCurrentThread()` returns the pseudo-handle for the calling
+        // thread, which is always valid for `SetThreadPriority`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
 }

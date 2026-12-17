@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Instruction encoding table and fast-lookup decoder for `AArch32` / Thumb.
 //!
 //! Mirrors the C# `OpCodeTable` for A32, T16, and T32 instruction sets.

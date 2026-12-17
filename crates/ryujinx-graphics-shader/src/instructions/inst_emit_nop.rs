@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NOP instruction emitter.
 
 #![allow(dead_code, unsafe_code, missing_docs)]

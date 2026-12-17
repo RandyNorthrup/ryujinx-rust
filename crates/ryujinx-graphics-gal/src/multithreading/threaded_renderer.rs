@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The top-level `Send + Sync` renderer proxy over the [`RenderThread`].
 //!
 //! [`ThreadedRenderer`] wraps a (possibly thread-affine) backend renderer `R`,

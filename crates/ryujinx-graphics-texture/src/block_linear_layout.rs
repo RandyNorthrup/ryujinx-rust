@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_common::utilities::bit_utils::div_round_up_i32;
 
 use crate::block_linear_constants::{GOB_HEIGHT, GOB_SIZE, GOB_STRIDE};

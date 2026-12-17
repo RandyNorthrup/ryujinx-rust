@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A buddy allocator over physical pages. Mirrors C# `KPageHeap`.
 //!
 //! Maintains one [`KPageBitmap`] per block-size order (4 KiB up to 1 GiB).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The fallback applet. Port of C# `Ryujinx.HLE.HOS.Applets.Dummy.DummyApplet`.
 
 use super::applet::{AppletStateChangedEvent, IApplet, RESULT_SUCCESS};

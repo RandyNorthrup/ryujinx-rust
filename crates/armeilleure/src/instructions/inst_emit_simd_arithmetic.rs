@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SIMD arithmetic instruction emitters (A64) -- integer operations only.
 //!
 //! Mirrors the integer portions of the C# `InstEmitSimdArithmetic` class.

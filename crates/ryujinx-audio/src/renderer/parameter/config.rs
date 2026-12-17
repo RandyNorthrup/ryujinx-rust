@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio-renderer user configuration. Port of C#
 //! `Renderer/Parameter/AudioRendererConfiguration` (and the
 //! `Server/Types` rendering-device/execution-mode enums).

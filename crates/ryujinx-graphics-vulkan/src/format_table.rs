@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GAL [`Format`] to Vulkan [`vk::Format`] conversion table and device format
 //! capability queries.
 //!

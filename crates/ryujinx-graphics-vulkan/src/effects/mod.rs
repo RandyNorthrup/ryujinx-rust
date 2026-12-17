@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Real Vulkan post-processing (FXAA, SMAA) and scaling filter (FSR 1.0 EASU+RCAS,
 //! Area) compute pipelines.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bit manipulation utilities for instruction decoding.
 
 /// Fill the lowest `bits` positions with ones, returning a 64-bit mask.

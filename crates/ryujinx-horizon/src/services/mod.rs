@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Horizon system services (HLE), built on the [`crate::sf`] IPC framework.
 //!
 //! Each service is an [`crate::sf::service::IpcService`] dispatching CMIF

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Compile-time locale key generation and JSON schema validation for Ryujinx.
 //!
 //! Port of C# `Ryujinx.UI.LocaleGenerator` + `LocalesValidationTask`.

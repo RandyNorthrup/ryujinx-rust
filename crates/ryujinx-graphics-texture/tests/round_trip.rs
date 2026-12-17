@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! M3.9 -- texture format round-trip validation.
 //!
 //! Verifies that the block-linear <-> linear swizzle and the pixel-format

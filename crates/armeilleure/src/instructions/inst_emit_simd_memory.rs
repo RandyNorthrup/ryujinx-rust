@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SIMD memory instruction emitters (A64).
 //!
 //! Mirrors the C# `InstEmitSimdMemory` class.

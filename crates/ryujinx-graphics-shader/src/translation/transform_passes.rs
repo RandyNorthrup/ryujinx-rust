@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Transform pass orchestrator.
 //!
 //! Runs all transform passes in the correct order over the shader IR.

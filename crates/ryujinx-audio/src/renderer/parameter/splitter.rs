@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Splitter update parameters. Port of C# `SplitterInParameterHeader` and
 //! `SplitterInParameter`.
 //!

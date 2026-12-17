@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Optimization utility functions.
 //!
 //! Helpers shared by multiple optimization passes. Mirrors C# `Utils.cs`

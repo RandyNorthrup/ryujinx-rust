@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Sorted list of non-overlapping ranges that automatically splits on collision.
 //!
 //! Corresponds to C# `Ryujinx.Memory.Range.NonOverlappingRangeList`.

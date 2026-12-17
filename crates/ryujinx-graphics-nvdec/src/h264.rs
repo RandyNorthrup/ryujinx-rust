@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The libavcodec-backed H.264 decoder. Port of C#
 //! `Ryujinx.Graphics.Nvdec.FFmpeg.H264.Decoder`.
 //!

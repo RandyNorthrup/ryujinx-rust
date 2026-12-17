@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Voice-channel-resource update parameters. Port of C#
 //! `VoiceChannelResourceInParameter`.
 //!

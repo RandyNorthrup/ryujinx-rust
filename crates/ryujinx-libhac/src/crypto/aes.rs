@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! AES block-cipher modes used by Switch content crypto.
 
 use aes::Aes128;

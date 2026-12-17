@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Generic GPU resource pool (samplers, textures).
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Image.Pool<T1, T2>`.

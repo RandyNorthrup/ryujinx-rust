@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Randy Northrup
 """Apples-to-apples head-to-head benchmark harness: ryujinx-rust vs Ryubing Canary 1.4.8.
 
 Both emulators run 100% unmodified in real windowed Vulkan mode through the exact same
@@ -40,7 +42,11 @@ from PIL import Image, ImageGrab
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from game_test_suite import DEFAULT_ROMS_DIR, GameBundle, discover_library, slugify  # noqa: E402
 
-RUST_EXE = Path("target/release/ryujinx.exe")
+RUST_EXE = (
+    Path("target/release/ryujinx-rust.exe")
+    if Path("target/release/ryujinx-rust.exe").exists()
+    else Path("target/release/ryujinx.exe")
+)
 RYUBING_EXE = Path("temp/ryubing_canary_1.4.8_win/Ryujinx.exe")
 LAYER_DIR = Path("tools/vk_bench_layer")
 APPDATA_RYUJINX = Path(os.environ.get("APPDATA", "")) / "Ryujinx"

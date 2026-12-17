@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_graphics_gal::{CompareOp, PrimitiveTopology};
 use ryujinx_graphics_shader::enums::{
     AlphaTestOp, AttributeType, InputTopology, TessPatchType, TessSpacing,

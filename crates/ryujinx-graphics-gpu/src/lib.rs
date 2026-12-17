@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU emulation core -- Maxwell engine, shader cache, texture management.
 //!
 //! This crate implements the NVIDIA Maxwell GPU emulation layer, including

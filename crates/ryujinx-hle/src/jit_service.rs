@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! HLE `jit:u` (`nn::jit` / `IJitEnvironment`) service.
 //!
 //! Titles that bundle a dynamic recompiler plugin NRO (such as *Super Mario 3D
@@ -17,7 +20,10 @@
 
 use std::collections::HashMap;
 
-use armeilleure::instructions::{SynchronizationHandler, swap_synchronization_handler};
+use armeilleure::instructions::{
+    JitResolveHandler, SynchronizationHandler, swap_jit_resolve_handler,
+    swap_synchronization_handler,
+};
 use armeilleure::state::NativeContext;
 use armeilleure::translation::{GuestFunction, TranslatedFunction, Translator};
 use ryujinx_horizon::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
@@ -363,20 +369,23 @@ unsafe fn apply_nro_relocations(
 /// RAII guard that suspends the calling guest thread's synchronization handler
 /// while synchronous `jit:u` plugin code executes on this host thread.
 struct SuspendSyncGuard {
-    prev: Option<SynchronizationHandler>,
+    prev_sync: Option<SynchronizationHandler>,
+    prev_resolve: Option<JitResolveHandler>,
 }
 
 impl SuspendSyncGuard {
     fn new() -> Self {
         Self {
-            prev: swap_synchronization_handler(None),
+            prev_sync: swap_synchronization_handler(None),
+            prev_resolve: swap_jit_resolve_handler(None),
         }
     }
 }
 
 impl Drop for SuspendSyncGuard {
     fn drop(&mut self) {
-        let _ = swap_synchronization_handler(self.prev.take());
+        let _ = swap_jit_resolve_handler(self.prev_resolve.take());
+        let _ = swap_synchronization_handler(self.prev_sync.take());
     }
 }
 

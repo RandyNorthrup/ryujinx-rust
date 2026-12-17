@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 bitflags::bitflags! {
     /// Texture search flags -- comparison rules for texture lookup.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

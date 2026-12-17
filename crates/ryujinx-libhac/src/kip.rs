@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! KIP (Kernel Initial Process) parsing.
 //!
 //! KIPs are the built-in sysmodules (FS, Loader, SM, …) shipped inside the

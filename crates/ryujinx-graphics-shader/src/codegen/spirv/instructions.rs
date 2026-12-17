@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SPIR-V instruction generation.
 //!
 //! Translates AST operations into SPIR-V instructions via the code gen context.

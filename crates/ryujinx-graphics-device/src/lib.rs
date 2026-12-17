@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU device register I/O abstraction layer.
 //!
 //! Provides the register read/write infrastructure used by all GPU engine

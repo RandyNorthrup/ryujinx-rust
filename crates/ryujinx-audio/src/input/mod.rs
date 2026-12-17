@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Audio input (`audin`) session management.
 //!
 //! The per-session input system and the session manager, built on the same

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GPU-backed [`GpuSyncpoints`] -- the host-side seam between `nvdrv` and the
 //! real `ryujinx-graphics-gpu` syncpoint subsystem.
 //!

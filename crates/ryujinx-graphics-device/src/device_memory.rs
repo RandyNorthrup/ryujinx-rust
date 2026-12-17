@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A minimal guest-memory accessor shared by the video engines (NVDEC, VIC).
 //!
 //! The video engines read picture-setup / config structs and source surfaces

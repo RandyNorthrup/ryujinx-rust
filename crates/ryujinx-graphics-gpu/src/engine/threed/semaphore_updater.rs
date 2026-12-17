@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Semaphore updater -- GPU semaphore/counter reporting to guest memory.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.Threed.SemaphoreUpdater`.

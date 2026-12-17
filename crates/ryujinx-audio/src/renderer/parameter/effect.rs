@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Effect update parameters. Port of C# `EffectInParameterVersion1`/`2`
 //! (identical wire layout), `EffectOutStatusVersion1`, and the `EffectType`/
 //! `EffectState` enums.

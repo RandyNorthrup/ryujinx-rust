@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Physical memory block with platform-specific backing.
 //!
 //! Corresponds to C# `Ryujinx.Memory.MemoryBlock`.

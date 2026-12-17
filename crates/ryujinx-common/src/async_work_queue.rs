@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Background work queue.
 //!
 //! Corresponds to C# `Ryujinx.Common.AsyncWorkQueue`.

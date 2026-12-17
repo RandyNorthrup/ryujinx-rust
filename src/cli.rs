@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Command-line argument parsing for Ryujinx (desktop GUI, windowed game
 //! launch, headless execution, and content management utilities).
 

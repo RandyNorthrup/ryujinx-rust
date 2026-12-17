@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Tests for translation module.
 
 use crate::intermediate_repr::{BasicBlockFrequency, Comparison, OperandType};

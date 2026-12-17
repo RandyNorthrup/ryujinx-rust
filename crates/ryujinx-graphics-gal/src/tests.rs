@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Unit tests for ryujinx-graphics-gal.
 
 use super::*;

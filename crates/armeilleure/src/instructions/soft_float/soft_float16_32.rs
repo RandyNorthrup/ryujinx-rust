@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Half-precision to single-precision conversion.
 
 use super::base::fp_process_exception;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The real host-output backend, built on [`cpal`]. Mirrors the role of the C#
 //! SDL2/OpenAL output backends.
 //!

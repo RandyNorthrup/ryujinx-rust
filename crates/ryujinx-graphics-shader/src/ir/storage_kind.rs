@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Storage kinds for shader I/O and memory operations.
 
 /// Kind of storage accessed by a load/store operation.

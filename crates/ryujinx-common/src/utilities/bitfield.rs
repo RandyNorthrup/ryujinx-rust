@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bitfield extraction and insertion helpers.
 //!
 //! Corresponds to C# `Ryujinx.Common.Utilities.BitfieldExtensions`.

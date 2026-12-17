@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Property-based fuzz tests for the AArch64 instruction decoder.
 //!
 //! These tests verify that the decoder never panics on arbitrary input,

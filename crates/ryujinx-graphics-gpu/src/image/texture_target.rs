@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_graphics_gal::Target;
 use ryujinx_graphics_shader::enums::SamplerType;
 

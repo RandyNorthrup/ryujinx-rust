@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A compiled (translated) guest function, ready for execution.
 //!
 //! Wraps the JIT-compiled function pointer together with metadata used

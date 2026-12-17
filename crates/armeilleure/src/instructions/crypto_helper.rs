@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! AES cryptographic helper functions for JIT runtime callbacks.
 //!
 //! Based on the Intel AES-NI white-paper lookup-table implementation.

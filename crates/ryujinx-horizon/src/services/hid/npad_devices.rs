@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Controller connection and per-tick input for the npad shared memory.
 //!
 //! Port of C# `HidDevices/NpadDevices` (`Configure` / `Remap` / `SetupNpad` /

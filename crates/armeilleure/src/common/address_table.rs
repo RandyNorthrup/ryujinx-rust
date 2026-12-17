@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Multi-level radix address table for guest -> host function lookup.
 //!
 //! Maps guest instruction addresses to host function pointers (or any

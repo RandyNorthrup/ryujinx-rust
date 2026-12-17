@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM instruction emitters.
 //!
 //! Each emitter takes an `&mut ArmEmitterContext` and appends IR operations
@@ -61,10 +64,11 @@ mod inst_emit_system32;
 pub(crate) mod math_helper;
 pub(crate) mod native_interface;
 pub use native_interface::{
-    CacheInvalidationHandler, SupervisorCallHandler, SynchronizationHandler, check_synchronization,
-    clear_cache_invalidation_handler, clear_supervisor_call_handler, clear_synchronization_handler,
-    set_cache_invalidation_handler, set_supervisor_call_handler, set_synchronization_handler,
-    swap_synchronization_handler,
+    CacheInvalidationHandler, JitResolveHandler, SupervisorCallHandler, SynchronizationHandler,
+    check_synchronization, clear_cache_invalidation_handler, clear_jit_resolve_handler,
+    clear_supervisor_call_handler, clear_synchronization_handler, resolve_jit_target,
+    set_cache_invalidation_handler, set_jit_resolve_handler, set_supervisor_call_handler,
+    set_synchronization_handler, swap_jit_resolve_handler, swap_synchronization_handler,
 };
 pub(crate) mod soft_fallback;
 #[allow(missing_docs)]

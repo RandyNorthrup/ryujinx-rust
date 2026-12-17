@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pure-Rust Cemuhook / DSU (`DualShock` UDP) v1001 motion sensor client.
 //!
 //! Connects over UDP to any standard Cemuhook DSU server (`DS4Windows`,

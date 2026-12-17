@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Macro code interpreter.
 //!
 //! Executes NVIDIA GPU macro programs instruction-by-instruction.

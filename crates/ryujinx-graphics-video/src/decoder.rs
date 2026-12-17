@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The codec-independent decoder interface. Port of C# `IDecoder`.
 //!
 //! A [`Decoder`] reports whether it is hardware-accelerated and allocates the

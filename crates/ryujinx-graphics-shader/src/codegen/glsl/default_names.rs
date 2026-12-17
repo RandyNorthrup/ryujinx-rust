@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Default variable name prefixes for GLSL output.
 
 /// Prefix for local temporary variables (e.g. `temp_0`).

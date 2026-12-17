@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Workgroup-uniformity analysis for structured shader ASTs.
 //!
 //! Used when the host GPU does not support barriers on divergent control-flow

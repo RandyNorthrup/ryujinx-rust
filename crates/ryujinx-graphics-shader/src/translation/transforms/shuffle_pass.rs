@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Replaces subgroup shuffle instructions with helper function calls.
 //!
 //! Each `Shuffle*` instruction is lowered to a `Call` to the corresponding

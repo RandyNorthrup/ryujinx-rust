@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `nifm` network interface manager (`nifm:u`, `nifm:a`, `nifm:s`).
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Nifm.{IStaticService,IGeneralService,IRequest}`.

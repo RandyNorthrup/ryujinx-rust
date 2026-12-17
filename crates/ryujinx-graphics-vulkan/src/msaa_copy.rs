@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! MSAA <-> Non-MSAA sample pack/unpack helper pipelines.
 //!
 //! Port of C# `Ryujinx.Graphics.Vulkan.HelperShader` (`CopyMSToNonMS` /

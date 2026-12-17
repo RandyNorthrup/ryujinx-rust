@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Cache of translated guest functions keyed by guest address.
 //!
 //! Wraps a [`BTreeMap`] with a [`RwLock`] for concurrent read-heavy access.

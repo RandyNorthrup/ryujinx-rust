@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A64 conditional select instruction emitters (CSEL, CSINC, CSINV, CSNEG).
 //!
 //! This mirrors the C# `ARMeilleure.Instructions.InstEmit` (Csel portion).

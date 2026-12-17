@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ALU emitter helper functions.
 //!
 //! Flag computation, bit manipulation, and ALU operand decoding helpers

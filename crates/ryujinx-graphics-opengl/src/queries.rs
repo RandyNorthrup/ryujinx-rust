@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GL hardware counter queries.
 //!
 //! Ports the result-reading core of C#

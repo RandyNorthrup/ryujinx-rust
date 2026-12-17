@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A32 multiply instruction emitters (MLA, MLS, SMMLA, SMMLS, SMMUL,
 //! SMLA__, SMLAL, SMLAL__, SMLAW_, SMUL__, SMULL, SMULW_,
 //! UMAAL, UMLAL, UMULL).

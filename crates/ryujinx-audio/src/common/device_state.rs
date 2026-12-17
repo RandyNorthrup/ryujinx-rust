@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Audio device state. Mirrors C# `Ryujinx.Audio.Common.AudioDeviceState`.
 
 /// Whether an audio device session is currently playing/capturing or halted.

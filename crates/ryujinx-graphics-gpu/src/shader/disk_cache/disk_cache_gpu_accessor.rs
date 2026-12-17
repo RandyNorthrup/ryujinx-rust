@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU state and memory accessor for cached shader recompilation.
 //!
 //! [`DiskCacheGpuAccessor`] implements the shader crate's

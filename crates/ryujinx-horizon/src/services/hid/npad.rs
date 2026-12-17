@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The npad input-state types the HID shared memory exposes.
 //!
 //! Port of C# `Hid/Types/SharedMemory/Npad` (`NpadCommonState`,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Tracks which input/output user attributes are actually read or written.
 
 #![allow(

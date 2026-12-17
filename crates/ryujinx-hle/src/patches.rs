@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `IPSwitch` / Atmosphère `.pchtxt` text-format `ExeFS` patch loader.
 //!
 //! Supports the complete `IPSwitch` `.pchtxt` syntax used by 60 FPS mods,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The common argument header every library applet receives. Port of C#
 //! `Ryujinx.HLE.HOS.Applets.CommonArguments` (`LayoutKind.Sequential, Pack = 8`).
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Native `winit` presentation window and live host input bridge.
 //!
 //! Attaches a live `VkSurfaceKHR` to [`VulkanWindow`] via `raw-window-handle`,
@@ -30,7 +33,18 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Icon, Window, WindowAttributes, WindowId};
+
+/// Embedded `SwitchEmu` retro "SE" emblem PNG (256x256) used as the live gameplay
+/// window and OS taskbar icon.
+const BRAND_LOGO_PNG: &[u8] = include_bytes!("../assets/branding/logo-icon.png");
+
+/// Decode the embedded `SwitchEmu` emblem into a `winit` OS window/taskbar icon.
+fn load_winit_window_icon() -> Option<Icon> {
+    let img = image::load_from_memory(BRAND_LOGO_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).ok()
+}
 
 use crate::config::EmulatorConfig;
 use crate::emulator::{LaunchOptions, PreparedSession, RunReport};
@@ -412,7 +426,7 @@ impl WindowRunner {
             };
             let pan_tag = if self.mouse_panning { " [PAN]" } else { "" };
             win.set_title(&format!(
-                "Ryujinx (Rust) - {}{state_tag}{pan_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full Ctrl+R:Reset]",
+                "SwitchEmu - {}{state_tag}{pan_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full Ctrl+R:Reset]",
                 self.title_name, self.last_fps, ms, self.backend_name, self.res_scale, mode
             ));
         }
@@ -491,8 +505,9 @@ impl ApplicationHandler for WindowRunner {
             return;
         }
         let mut attrs = WindowAttributes::default()
-            .with_title(format!("Ryujinx - {}", self.title_name))
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+            .with_title(format!("SwitchEmu - {}", self.title_name))
+            .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            .with_window_icon(load_winit_window_icon());
         if self.start_fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }

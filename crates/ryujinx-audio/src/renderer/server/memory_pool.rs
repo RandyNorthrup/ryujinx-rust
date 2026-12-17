@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Server-side memory-pool state. Port of C# `Server/MemoryPool/MemoryPoolInfo`
 //! + the attach/detach logic of `Server/MemoryPool/PoolMapper.Update`.
 //!

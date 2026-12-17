@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Arena-based AST nodes for the structured IR.
 //!
 //! The C# code uses `LinkedList<IAstNode>` with mutable parent pointers.

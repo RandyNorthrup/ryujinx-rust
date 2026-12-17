@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Memory-pool update parameters. Port of C# `MemoryPoolInParameter` /
 //! `MemoryPoolOutStatus` (and the `Common/MemoryPoolUserState` enum).
 //!

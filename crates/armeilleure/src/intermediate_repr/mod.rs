@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Intermediate Representation (IR) types for the `ARMeilleure` JIT compiler.
 //!
 //! This module contains the core IR data structures: instructions, intrinsics,

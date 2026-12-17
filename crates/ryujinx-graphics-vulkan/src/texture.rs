@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A persistent Vulkan texture resource (the basis of the GAL `Texture`).
 //!
 //! Port of C# `Ryujinx.Graphics.Vulkan.TextureStorage` + `TextureView`:

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The renderer's output sinks: the boundary where rendered mix buffers leave
 //! the DSP graph. Mirrors C# `Renderer/Dsp/Command/DeviceSinkCommand` and
 //! `CircularBufferSinkCommand`.

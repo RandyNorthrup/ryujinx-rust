@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A read/write [`IFileSystem`] backed by a host directory (SD card, save data).
 //!
 //! Uses positioned reads/writes (`FileExt::read_at`/`write_at`) so an open file

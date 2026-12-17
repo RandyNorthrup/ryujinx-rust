@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NVIDIA Tegra Host1x command processor.
 //!
 //! Implements the Host1x command stream decoder, syncpoint management,

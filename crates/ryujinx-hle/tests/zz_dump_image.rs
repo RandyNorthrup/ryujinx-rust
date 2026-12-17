@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Scratch: dump the laid-out ProgramImage bytes for offline analysis.
 use std::io::Write as _;
 

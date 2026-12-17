@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio-renderer command list and its mix-buffer commands. Mirrors the
 //! per-frame DSP graph of C# `Renderer/Dsp/Command`.
 //!

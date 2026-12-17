@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Single region tracking handle.
 //!
 //! Mirrors C# `RegionHandle` and `IRegionHandle`.

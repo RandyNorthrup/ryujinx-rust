@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Precise sleep functionality for timing-critical code.
 //!
 //! Corresponds to C# `Ryujinx.Common.PreciseSleep`.

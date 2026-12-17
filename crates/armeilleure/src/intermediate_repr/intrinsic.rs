@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Intrinsic (hardware-specific) operations for the IR.
 //
 //! This file is auto-generated from the C# `Intrinsic.cs` source.

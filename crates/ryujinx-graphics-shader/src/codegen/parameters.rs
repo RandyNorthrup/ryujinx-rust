@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Code generation parameters shared by all backends.
 
 use crate::translation::attribute_usage::AttributeUsage;

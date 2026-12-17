@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Blend microcode assembler and types.
 //!
 //! Types for GPU blend microcode: instruction set, operands, assembler.

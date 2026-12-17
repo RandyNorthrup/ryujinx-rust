@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU image management -- textures, samplers, pools, format mapping.
 
 pub mod auto_delete_cache;

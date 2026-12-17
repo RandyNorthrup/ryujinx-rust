@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! System instruction emitters (A64).
 //!
 //! Mirrors the C# `InstEmit` partial class for ISB, MRS, MSR, NOP, SYS.

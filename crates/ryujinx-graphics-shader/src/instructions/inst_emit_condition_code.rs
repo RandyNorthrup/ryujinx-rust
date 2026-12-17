@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Condition-code instruction emitters (CSET, CSETP).
 
 #![allow(dead_code, unsafe_code, missing_docs, clippy::cast_possible_wrap)]

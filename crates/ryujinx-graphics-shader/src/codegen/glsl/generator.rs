@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GLSL code generator -- entry point.
 //!
 //! Walks the structured AST and emits GLSL source text.

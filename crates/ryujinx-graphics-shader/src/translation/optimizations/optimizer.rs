@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Optimization pass orchestrator.
 //!
 //! Drives all optimization sub-passes in the C# `Optimizer.RunPass` order:

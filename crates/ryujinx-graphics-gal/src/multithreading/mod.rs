@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The multithreaded GAL command stream.
 //!
 //! Bridges a thread-affine (`!Send`) backend renderer to the `Send + Sync` GAL

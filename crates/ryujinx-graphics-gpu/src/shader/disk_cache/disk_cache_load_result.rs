@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader disk cache load result codes.
 
 /// Result of a shader cache load operation.

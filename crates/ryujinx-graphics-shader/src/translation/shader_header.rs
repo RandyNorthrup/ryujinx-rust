@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader program header parser.
 //!
 //! Decodes the 80-byte header that precedes every Maxwell/Turing shader

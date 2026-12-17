@@ -1,8 +1,34 @@
 # Changelog
 
-All notable progress in the Ryujinx Rust port will be documented in this file.
+All notable changes to **SwitchEmu (`ryujinx-rust`)** are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [0.1.0] - 2026-12-16
+
+Initial public SemVer release of **SwitchEmu (`ryujinx-rust`)** — a full-stack Nintendo Switch emulator written in Rust (31 workspace crates + root binary).
+
+### Added
+- **Brand Identity & In-App UI**: Custom retro **SE** split-console emblem (`assets/branding/`), widescreen hero banner, 1280×640 Open Graph social preview, OS taskbar/window icons for both the `iced` 0.14 desktop launcher and `winit` live gameplay window, in-app navigation header logo, empty-library hero, fallback title icons, and About card.
+- **Full-Stack Emulator Core**:
+  - `armeilleure` AArch64 + AArch32/Thumb JIT with Tier-0/Tier-1 Cranelift optimization, lock-free `FastJitTable`, zero-cost default FPCR sync, and persistent native PPTC disk cache (`pptc.bin`).
+  - Maxwell 3D/2D/Compute/DMA/I2M GPU engine + Maxwell-to-SPIR-V/GLSL shader translator (**20,732 / 20,732 retail shaders, 100.00% pass rate**).
+  - Real Vulkan (`ash`, `VK_EXT_graphics_pipeline_library`, `EDS1`/`EDS2`, `gpu-allocator`, persistent `vulkan_pso.bin`) and OpenGL 4.6 GAL backends, plus Host1x, NVDEC (FFmpeg H.264/VP8/VP9), VIC, and software ASTC/BCn texture decoders.
+  - Horizon OS kernel (`KPageTable`, preemptive 4-core scheduler, SVCs), 115 HOS services (up to Firmware 23.6.0 / Keys 23.5.0), 7 HLE library applets, native NSP/XCI/NSZ/NRO/BKTR/DLC/IPS/LayeredFS loader, Atmosphère cheats/PCHTXT (`F2` hot-reload), Virtual Amiibo, `cpal`/`libopus` audio, `gilrs` P1–P8 gamepads, `rustls` TLS, and LAN LDN.
+- **Documentation, Wiki & Governance**: Comprehensive `README.md`, `CONTRIBUTING.md` (DCO 1.1), `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/ASSURANCE_CASE.md`, GitHub issue/PR templates, and mirrored multi-page GitHub + Forgejo Wikis with live screenshots.
+- **3-Provider Redundant Git & Wiki Mirrors**: Automated mirroring across GitHub, self-hosted Forgejo on Railway (`https://git.switchemu.dev/RandyNorthrup/ryujinx-rust` / `https://switchemu.dev`), and Cloudflare Artifacts (`switchemu/ryujinx-rust` & `switchemu/ryujinx-rust-wiki`).
+
+### Performance
+- **Vulkan Draw & Present Pipeline**: Pre-acquire command buffer flush for offscreen 3D overlap, lock-free atomic `vertex_format_cache`, cached framebuffer & PSO fast paths, zero-alloc draw binding resolution, and pure GPL fast-link eliminating multi-second scene-transition stalls.
+- **CPU JIT & VSync Precision**: Zero-cost default IEEE-754 FPCR guard (`arm_fp_mode.rs`), compact Tier-0 codegen with Tier-0 cold-boot priority over background Tier-1 workers, and monotonic wall-clock `VsyncCompositor` pacing with 2.5 ms high-resolution spin margin for sub-0.1 ms 30/60 Hz Switch frame pacing.
+
+### Security
+- **OS CSPRNG**: Upgraded `spl:GenerateRandomBytes` and `csrng:GetRandomBytes` in production to draw unbiased cryptographic randomness directly from the host OS CSPRNG via `rustls`/`ring` `SystemRandom` (`BCryptGenRandom` / `getrandom(2)` / `getentropy(2)`).
+- **Supply Chain & CI Hardening**: SHA-pinned least-privilege GitHub Actions workflows for CI (`fmt`, `clippy`, `doc`, `test`, `cargo-audit`, `cargo-deny`, DCO check), CodeQL, OpenSSF Scorecard, nightly ASan + `proptest` fuzzing, `cargo-llvm-cov` coverage, and deterministic releases with SPDX 2.3 SBOMs, `SHA256SUMS.txt`, and Sigstore Build Provenance + SBOM Artifact Attestations.
+- **OpenSSF Best Practices**: Registered and verified at [bestpractices.dev/en/projects/18269](https://www.bestpractices.dev/en/projects/18269). No known CVEs or unpatched security vulnerabilities in this initial release.
 
 ---
 

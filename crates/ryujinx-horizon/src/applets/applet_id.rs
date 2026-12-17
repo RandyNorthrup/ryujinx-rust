@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Library-applet identifiers. Port of C#
 //! `Ryujinx.HLE.HOS.Services.Am.AppletAE.AppletId`.
 

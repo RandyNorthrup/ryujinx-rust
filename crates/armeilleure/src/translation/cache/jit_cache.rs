@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! JIT code cache: maps compiled functions into executable memory.
 //!
 //! Mirrors the C# `JitCache` class. Allocates large RWX regions and uses
@@ -93,6 +96,45 @@ impl JitCache {
     /// cache memory (used by on-disk PPTC load).
     pub fn map_bytes(&self, code: &[u8]) -> *const u8 {
         self.map_with_unwind(code, crate::codegen::unwinding::UnwindInfo::default())
+    }
+
+    /// Map a batch of raw position-independent machine code slices under a
+    /// single lock acquisition (used by warm-boot PPTC loading to avoid tens of
+    /// thousands of redundant mutex lock/unlock pairs).
+    #[must_use]
+    pub fn map_bytes_batch(&self, slices: &[&[u8]]) -> Vec<*const u8> {
+        let mut inner = self.inner.lock().expect("JitCache lock poisoned");
+        inner.entries.reserve(slices.len());
+        let mut ptrs = Vec::with_capacity(slices.len());
+        for &code in slices {
+            let code_size = Self::align_code_size(code.len());
+            let (region_index, offset) = Self::allocate_inner(&mut inner, code_size);
+            let dst = {
+                let region = &inner.regions[region_index];
+                // SAFETY: `offset` was returned by the allocator within `region`
+                // and `code_size >= code.len()`. We hold `inner` exclusively.
+                unsafe {
+                    let dst = region.ptr.add(offset as usize);
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+                    #[cfg(target_arch = "aarch64")]
+                    super::jit_cache_invalidation::invalidate(dst, code_size);
+                    dst.cast_const()
+                }
+            };
+            let entry = CacheEntry::new(
+                Self::global_offset(region_index, offset),
+                code_size as i32,
+                crate::codegen::unwinding::UnwindInfo::default(),
+            );
+            if inner.entries.last().is_none_or(|last| *last <= entry) {
+                inner.entries.push(entry);
+            } else {
+                let pos = inner.entries.binary_search(&entry).unwrap_or_else(|i| i);
+                inner.entries.insert(pos, entry);
+            }
+            ptrs.push(dst);
+        }
+        ptrs
     }
 
     fn map_with_unwind(

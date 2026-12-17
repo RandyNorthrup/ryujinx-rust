@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The always-available no-op audio backend.
 //!
 //! By default (`DummyHardwareDeviceDriver::new`), buffers are consumed

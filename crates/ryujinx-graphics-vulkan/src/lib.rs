@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The Vulkan backend for the GAL (graphics abstraction layer).
 //!
 //! Built on [`ash`] + [`gpu_allocator`]. [`VulkanDevice`] brings up the

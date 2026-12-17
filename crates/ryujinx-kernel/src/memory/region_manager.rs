@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Manages physical page allocation for one memory pool. Mirrors C#
 //! `KMemoryRegionManager`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Instruction cache invalidation for JIT code.
 //!
 //! On `x86/x86_64` this is a no-op (coherent I/D caches).

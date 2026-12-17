@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pure-Rust RSA-2048-PSS (SHA-256) verification for Nintendo Switch NCA
 //! headers and tickets.
 //!

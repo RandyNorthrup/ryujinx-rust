@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Instruction property flags describing operand layout.
 
 use bitflags::bitflags;

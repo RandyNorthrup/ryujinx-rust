@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Floating-point arithmetic instruction emitters (FADD, FMUL, FFMA, DADD,
 //! DMUL, DFMA, HADD2, HMUL2, HFMA2 and all encoding variants).
 

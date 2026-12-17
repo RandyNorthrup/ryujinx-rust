@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Runtime shader cache.
 //!
 //! Manages the compilation, caching and retrieval of GPU shader programs.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! General-purpose utility functions.
 //!
 //! Corresponds to the C# `Ryujinx.Common.Utilities` namespace.

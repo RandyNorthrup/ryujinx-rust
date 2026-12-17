@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A free-list allocator for fixed-size kernel objects backed by a physical
 //! memory range. Mirrors C# `KSlabHeap`.
 

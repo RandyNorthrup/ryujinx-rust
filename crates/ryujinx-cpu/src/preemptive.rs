@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Preemptive multi-host-thread guest execution (M6.4).
 //!
 //! Each guest thread runs on its own OS thread, executing JIT-compiled guest

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A hierarchical free-block bitmap. Mirrors C# `KPageBitmap`.
 //!
 //! The deepest level has one bit per block (set = free). Each shallower level

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Signal callback types for memory tracking.
 
 /// Callback invoked when a tracked region is accessed (read or write).

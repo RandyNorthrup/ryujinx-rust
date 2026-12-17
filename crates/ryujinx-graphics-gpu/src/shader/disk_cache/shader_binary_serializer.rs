@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Serialize and deserialize packed shader binary data.
 
 use ryujinx_graphics_gal::{ShaderSource, ShaderStage, TargetLanguage};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Unix memory management via mmap/mprotect/munmap.
 //!
 //! Corresponds to C# `Ryujinx.Memory.MemoryManagementUnix`.

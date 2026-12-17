@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Zero-overhead Vulkan explicit layer (`VK_LAYER_RYU_bench`) that records exact
 //! `QueryPerformanceCounter` timestamps on every `vkQueuePresentKHR` call for
 //! apples-to-apples benchmarking of unmodified Vulkan applications (e.g.

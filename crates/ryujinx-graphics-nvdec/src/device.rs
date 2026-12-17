@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The NVDEC host1x engine: its register file and the `Execute`-triggered codec
 //! dispatch and decode. Port of C# `Ryujinx.Graphics.Nvdec.NvdecDevice` +
 //! `NvdecRegisters` + `H264Decoder`.

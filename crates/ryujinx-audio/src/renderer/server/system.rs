@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio render system: the server-side orchestrator a guest drives through
 //! `audren:u`. Port of the core of C# `Server/AudioRenderSystem` +
 //! `Server/StateUpdater`.

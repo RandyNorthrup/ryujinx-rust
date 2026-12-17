@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Error types for memory operations.
 //!
 //! Corresponds to C# `InvalidMemoryRegionException`,

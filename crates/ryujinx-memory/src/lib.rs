@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Memory management, page tables, tracking, and platform-specific allocation.
 //!
 //! This crate corresponds to C# `Ryujinx.Memory`. It provides:

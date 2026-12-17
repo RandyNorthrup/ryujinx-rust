@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `ShaderStage` to SPIR-V `ExecutionModel` conversion.
 
 use spv_generator::spirv;

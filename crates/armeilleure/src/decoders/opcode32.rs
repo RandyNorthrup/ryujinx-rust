@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM32 (A32) instruction opcode types.
 //!
 //! These types decode 32-bit ARM mode instructions. Each struct corresponds

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Batched command buffer pool, active render-pass tracking, per-slot recycled
 //! descriptor pools, sync-point tracking, and fence-tracked deferred resource
 //! retirement.
@@ -134,6 +137,52 @@ pub struct ActiveRenderPass {
     pub extent: vk::Extent2D,
 }
 
+/// Bitwise-comparable snapshot of all Vulkan dynamic graphics state emitted per
+/// draw, used to elide redundant `vkCmdSet*` calls on consecutive draws in the
+/// same command buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct BoundDynamicGraphicsState {
+    /// Number of active viewports/scissors (`1..=16`).
+    pub vp_count: u8,
+    /// Raw viewport bits `[x, y, width, height, min_depth, max_depth]`.
+    pub viewports: [[u32; 6]; 16],
+    /// Raw scissor rects per slot.
+    pub scissors: [vk::Rect2D; 16],
+    /// Depth bias `[constant, clamp, slope]` bits.
+    pub depth_bias: [u32; 3],
+    /// Whether depth bias is enabled (EDS2).
+    pub depth_bias_enable: bool,
+    /// Whether rasterizer discard is enabled.
+    pub discard: bool,
+    /// Raw `VkCullModeFlags`.
+    pub cull_mode_raw: u32,
+    /// Raw `VkFrontFace`.
+    pub front_face_raw: i32,
+    /// Raw `VkPrimitiveTopology`.
+    pub topology_raw: i32,
+    /// Depth test enabled (masked by depth-stencil attachment presence).
+    pub depth_test: bool,
+    /// Depth write enabled (masked by depth-stencil attachment presence).
+    pub depth_write: bool,
+    /// Raw `VkCompareOp` for depth test.
+    pub depth_compare_raw: i32,
+    /// Stencil test enabled (masked by depth-stencil attachment presence).
+    pub stencil_test: bool,
+    /// Front stencil ops `[fail, pass, depth_fail, compare]` raw.
+    pub stencil_front_ops: [i32; 4],
+    /// Back stencil ops `[fail, pass, depth_fail, compare]` raw.
+    pub stencil_back_ops: [i32; 4],
+    /// Front stencil `[compare_mask, write_mask, reference]`.
+    pub stencil_front_vals: [u32; 3],
+    /// Back stencil `[compare_mask, write_mask, reference]`.
+    pub stencil_back_vals: [u32; 3],
+    /// Primitive restart enabled (gated by topology support).
+    pub primitive_restart: bool,
+    /// Blend constant bits.
+    pub blend_constant: [u32; 4],
+}
+
 /// One reusable slot in [`CommandRecorder`].
 struct ReservedSlot {
     cmd: vk::CommandBuffer,
@@ -150,6 +199,9 @@ struct ReservedSlot {
     /// Per-command-buffer cache of already-populated Set 4+ bindless array
     /// descriptor sets keyed by `(layout, array_id, array_version)`.
     cached_extra_sets: HashMap<(vk::DescriptorSetLayout, u64, u64), vk::DescriptorSet>,
+    /// Per-command-buffer cache of already-populated Set 0..3 descriptor sets
+    /// keyed by `(layout, content_hash_lo, content_hash_hi)`.
+    cached_inline_sets: HashMap<(vk::DescriptorSetLayout, u64, u64), vk::DescriptorSet>,
     deferred: Vec<DeferredResource>,
     deferred_byte_weight: u64,
 }
@@ -170,8 +222,18 @@ pub struct CommandRecorder {
     active_render_pass: Option<ActiveRenderPass>,
     /// Currently bound graphics/compute pipeline inside `active_slot` (reset on flush).
     bound_graphics_pipeline: Option<vk::Pipeline>,
+    /// Pipeline layout for currently tracked graphics descriptor sets.
+    bound_graphics_layout: vk::PipelineLayout,
+    /// Currently bound graphics descriptor sets (sets `0..8`) inside `active_slot`.
+    bound_graphics_sets: [vk::DescriptorSet; 8],
+    /// Currently active dynamic graphics state inside `active_slot`.
+    bound_graphics_dyn: Option<BoundDynamicGraphicsState>,
     /// Currently bound compute pipeline inside `active_slot` (reset on flush).
     bound_compute_pipeline: Option<vk::Pipeline>,
+    /// Pipeline layout for currently tracked compute descriptor sets.
+    bound_compute_layout: vk::PipelineLayout,
+    /// Currently bound compute descriptor sets (sets `0..8`) inside `active_slot`.
+    bound_compute_sets: [vk::DescriptorSet; 8],
     /// Monotonic counter assigned to each command buffer submission (starts at 1).
     current_submission_id: u64,
     /// Highest submission id whose fence has been confirmed signaled and retired.
@@ -249,6 +311,7 @@ impl CommandRecorder {
                 active_uab_pool: 0,
                 uab_reserved_descriptors: 0,
                 cached_extra_sets: HashMap::new(),
+                cached_inline_sets: HashMap::new(),
                 deferred: Vec::new(),
                 deferred_byte_weight: 0,
             });
@@ -261,7 +324,12 @@ impl CommandRecorder {
             active_slot: None,
             active_render_pass: None,
             bound_graphics_pipeline: None,
+            bound_graphics_layout: vk::PipelineLayout::null(),
+            bound_graphics_sets: [vk::DescriptorSet::null(); 8],
+            bound_graphics_dyn: None,
             bound_compute_pipeline: None,
+            bound_compute_layout: vk::PipelineLayout::null(),
+            bound_compute_sets: [vk::DescriptorSet::null(); 8],
             current_submission_id: 1,
             retired_submission_id: 0,
             cb_generation: 1,
@@ -313,10 +381,33 @@ impl CommandRecorder {
         self.bound_graphics_pipeline = Some(pipeline);
     }
 
-    /// Clear the tracked bound graphics pipeline handle (e.g. after a helper
-    /// shader binds an internal pipeline directly on the command buffer).
+    /// Clear the tracked bound graphics pipeline, descriptor sets, and dynamic
+    /// state (e.g. after a helper shader binds an internal pipeline directly on
+    /// the command buffer).
     pub const fn clear_bound_graphics_pipeline(&mut self) {
         self.bound_graphics_pipeline = None;
+        self.bound_graphics_layout = vk::PipelineLayout::null();
+        self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_graphics_dyn = None;
+    }
+
+    /// Clear tracked graphics descriptor sets and dynamic state while retaining
+    /// the currently bound pipeline handle (used after masked-clear helper draws).
+    pub const fn clear_bound_graphics_state(&mut self) {
+        self.bound_graphics_layout = vk::PipelineLayout::null();
+        self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_graphics_dyn = None;
+    }
+
+    /// Currently active dynamic graphics state snapshot in the active command buffer.
+    #[must_use]
+    pub const fn bound_graphics_dyn(&self) -> Option<&BoundDynamicGraphicsState> {
+        self.bound_graphics_dyn.as_ref()
+    }
+
+    /// Update the tracked dynamic graphics state snapshot.
+    pub const fn set_bound_graphics_dyn(&mut self, dyn_state: &BoundDynamicGraphicsState) {
+        self.bound_graphics_dyn = Some(*dyn_state);
     }
 
     /// Currently bound compute pipeline handle inside the active command buffer.
@@ -330,10 +421,49 @@ impl CommandRecorder {
         self.bound_compute_pipeline = Some(pipeline);
     }
 
-    /// Clear the tracked bound compute pipeline handle (e.g. after a helper
-    /// compute pass binds an internal pipeline directly on the command buffer).
+    /// Clear the tracked bound compute pipeline and descriptor sets (e.g. after
+    /// a helper compute pass binds an internal pipeline directly on the command buffer).
     pub const fn clear_bound_compute_pipeline(&mut self) {
         self.bound_compute_pipeline = None;
+        self.bound_compute_layout = vk::PipelineLayout::null();
+        self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
+    }
+
+    /// Returns `true` if `set` needs to be bound at `(bind_point, layout, set_idx)`,
+    /// updating the tracked state, or `false` if the exact set is already bound.
+    pub fn should_bind_descriptor_set(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        set_idx: usize,
+        set: vk::DescriptorSet,
+    ) -> bool {
+        let (bound_layout, bound_sets) = if bind_point == vk::PipelineBindPoint::COMPUTE {
+            (&mut self.bound_compute_layout, &mut self.bound_compute_sets)
+        } else {
+            (
+                &mut self.bound_graphics_layout,
+                &mut self.bound_graphics_sets,
+            )
+        };
+        if *bound_layout != layout {
+            *bound_layout = layout;
+            *bound_sets = [vk::DescriptorSet::null(); 8];
+        }
+        if set_idx < bound_sets.len() {
+            if bound_sets[set_idx] == set {
+                return false;
+            }
+            bound_sets[set_idx] = set;
+        }
+        true
+    }
+
+    /// Non-blockingly poll signaled in-flight fences and return the updated
+    /// [`Self::retired_submission_id`].
+    pub fn reclaim_nonblocking(&mut self, device: &VulkanDevice) -> u64 {
+        let _ = self.reclaim(device, false);
+        self.retired_submission_id
     }
 
     /// Reclaim any submitted command buffers whose fences have already signaled;
@@ -426,6 +556,7 @@ impl CommandRecorder {
         slot.active_uab_pool = 0;
         slot.uab_reserved_descriptors = 0;
         slot.cached_extra_sets.clear();
+        slot.cached_inline_sets.clear();
         slot.cmd_count = 0;
         slot.deferred_byte_weight = 0;
         let deferred = std::mem::take(&mut slot.deferred);
@@ -474,7 +605,12 @@ impl CommandRecorder {
         self.active_slot = Some(idx);
         self.active_render_pass = None;
         self.bound_graphics_pipeline = None;
+        self.bound_graphics_layout = vk::PipelineLayout::null();
+        self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_graphics_dyn = None;
         self.bound_compute_pipeline = None;
+        self.bound_compute_layout = vk::PipelineLayout::null();
+        self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
         Ok((idx, cmd))
     }
 
@@ -626,6 +762,28 @@ impl CommandRecorder {
     ) {
         if let Some(idx) = self.active_slot {
             self.slots[idx].cached_extra_sets.insert(key, set);
+        }
+    }
+
+    /// Look up a content-hashed Set 0..3 descriptor set cached in the currently
+    /// recording command buffer slot.
+    #[must_use]
+    pub fn get_cached_inline_set(
+        &self,
+        key: (vk::DescriptorSetLayout, u64, u64),
+    ) -> Option<vk::DescriptorSet> {
+        let idx = self.active_slot?;
+        self.slots[idx].cached_inline_sets.get(&key).copied()
+    }
+
+    /// Record a content-hashed Set 0..3 descriptor set in the active slot's cache.
+    pub fn insert_cached_inline_set(
+        &mut self,
+        key: (vk::DescriptorSetLayout, u64, u64),
+        set: vk::DescriptorSet,
+    ) {
+        if let Some(idx) = self.active_slot {
+            self.slots[idx].cached_inline_sets.insert(key, set);
         }
     }
 
@@ -921,7 +1079,12 @@ impl CommandRecorder {
         self.slots[idx].in_flight = true;
         self.active_slot = None;
         self.bound_graphics_pipeline = None;
+        self.bound_graphics_layout = vk::PipelineLayout::null();
+        self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_graphics_dyn = None;
         self.bound_compute_pipeline = None;
+        self.bound_compute_layout = vk::PipelineLayout::null();
+        self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
         self.queued.push_back(idx);
         self.current_submission_id += 1;
         self.cb_generation += 1;

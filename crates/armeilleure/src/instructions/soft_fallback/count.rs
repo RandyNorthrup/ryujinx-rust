@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Leading-sign and leading-zero counting.
 
 pub extern "C" fn count_leading_signs(value: u64, size: i32) -> u64 {

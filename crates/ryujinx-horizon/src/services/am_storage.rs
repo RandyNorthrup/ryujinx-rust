@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `IStorage` / `IStorageAccessor` -- the am storage objects applets and the
 //! system exchange. Port of C# `Ryujinx.HLE.HOS.Services.Am.AppletAE.IStorage`
 //! + `IStorageAccessor`.

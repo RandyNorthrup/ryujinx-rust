@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader dumper — writes binary shader code to disk for debugging.
 
 use std::fs;

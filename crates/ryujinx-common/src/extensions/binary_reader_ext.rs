@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Extension trait for reading typed values from a `Read` source.
 
 use std::io::{self, Read};

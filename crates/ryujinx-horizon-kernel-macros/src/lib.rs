@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Procedural macro crate for the Ryujinx emulator.
 
 #![deny(warnings)]

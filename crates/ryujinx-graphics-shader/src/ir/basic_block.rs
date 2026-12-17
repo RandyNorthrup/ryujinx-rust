@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! IR basic block.
 //!
 //! A basic block is a straight-line sequence of [`IrNode`]s with a single

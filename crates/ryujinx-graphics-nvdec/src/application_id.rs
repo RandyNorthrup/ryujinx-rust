@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The NVDEC codec selector. Port of C# `Ryujinx.Graphics.Nvdec.ApplicationId`.
 //!
 //! The guest writes one of these to the NVDEC `SetApplicationId` register; the

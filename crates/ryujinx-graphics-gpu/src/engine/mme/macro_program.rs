@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU macro program wrapper.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.MME.Macro`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Save-data storage: the host-backed store behind `fsp-srv`'s save commands.
 //!
 //! Port of the save-data half of C# `Ryujinx.HLE.HOS.Services.Fs.IFileSystemProxy`

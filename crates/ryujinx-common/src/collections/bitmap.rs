@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Fixed-capacity bitmap backed by an array of `i64`.
 //!
 //! Corresponds to C# `Ryujinx.Common.Collections.BitMap`.

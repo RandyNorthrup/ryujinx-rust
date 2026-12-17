@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The 2D-engine class (`TwodClass`).
 //!
 //! Performs texture-to-texture blits (with optional resizing/filtering),

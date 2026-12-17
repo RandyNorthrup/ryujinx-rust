@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GDB Remote Serial Protocol (RSP) debugger stub and software breakpoint
 //! manager.
 //!

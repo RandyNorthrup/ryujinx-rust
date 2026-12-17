@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The keyboard key identifier. Port of C# `Ryujinx.Input.Key`.
 
 /// A keyboard key. `Count` is a sentinel = the number of keys (the size of a

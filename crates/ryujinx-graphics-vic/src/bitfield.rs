@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bit-field extraction for the VIC config structs. Port of C#
 //! `Ryujinx.Common.Utilities.BitfieldExtensions` (`Extract` / `ExtractSx`) as
 //! used by the VIC `*Struct` types.

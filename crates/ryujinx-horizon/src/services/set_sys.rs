@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `set:sys` -- the system settings service (the boot-critical subset).
 //!
 //! Provides the firmware version (queried early in boot) and settings-item

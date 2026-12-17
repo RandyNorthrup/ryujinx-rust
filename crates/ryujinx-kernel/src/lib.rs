@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Horizon microkernel -- the `HOS/Kernel` port.
 //!
 //! Corresponds to C# `Ryujinx.HLE.HOS.Kernel`: the kernel object model

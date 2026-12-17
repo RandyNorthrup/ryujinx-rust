@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `RingLifo<T>` sample ring the HID shared memory uses for every input
 //! state (npad, touchscreen, mouse, keyboard, ...). Port of C#
 //! `Hid/Types/SharedMemory/Common/RingLifo<T>` + `AtomicStorage<T>`.

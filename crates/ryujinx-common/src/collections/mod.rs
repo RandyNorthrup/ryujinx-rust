@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Specialized collection types.
 //!
 //! Contains a bitmap, an interval tree, a red-black tree, and a tree

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The kernel's global critical section. Mirrors C# `KCriticalSection`.
 //!
 //! A recursive lock the kernel takes around scheduling and object-state changes.

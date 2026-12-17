@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader binary decoder.
 //!
 //! Decodes a Maxwell/Turing shader binary into a [`DecodedProgram`] of basic

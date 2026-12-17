@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU cached texture.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Image.Texture`.

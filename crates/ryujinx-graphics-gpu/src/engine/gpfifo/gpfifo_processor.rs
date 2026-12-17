@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU General Purpose FIFO command processor.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.GPFifo.GPFifoProcessor`.

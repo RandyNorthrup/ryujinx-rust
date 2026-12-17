@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Texture handle packing and unpacking utilities.
 
 use crate::enums::TextureHandleType;

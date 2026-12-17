@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Intermediate representation for the shader translator.
 //!
 //! Provides an SSA-style IR with operations, operands, basic blocks,

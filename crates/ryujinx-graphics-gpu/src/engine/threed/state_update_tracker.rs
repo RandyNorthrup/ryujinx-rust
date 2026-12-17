@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU state update tracker.
 //!
 //! Maps register byte offsets to callback groups and tracks which groups

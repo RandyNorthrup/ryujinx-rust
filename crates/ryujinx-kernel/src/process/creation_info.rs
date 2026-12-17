@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Process creation parameters. Mirrors C# `ProcessCreationInfo`.
 
 /// The information needed to create a process, derived from its NPDM/program.

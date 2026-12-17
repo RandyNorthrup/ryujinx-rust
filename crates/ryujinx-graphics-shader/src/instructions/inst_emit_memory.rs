@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Memory instruction emitters (ATOM, ATOMS, LDC, LDG, LDL, LDS, RED, STG, STL, STS).
 
 #![allow(

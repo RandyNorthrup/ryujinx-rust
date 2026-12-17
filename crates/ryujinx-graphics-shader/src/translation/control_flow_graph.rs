@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Control-flow graph construction and traversal.
 //!
 //! Builds a CFG from a flat list of IR operations by splitting at labels

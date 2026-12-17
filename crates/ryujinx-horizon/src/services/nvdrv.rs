@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `nvdrv` -- the NVIDIA driver multiplexer the guest talks to over IPC.
 //!
 //! The guest `Open`s a device node (`/dev/nvmap`, `/dev/nvhost-as-gpu`,

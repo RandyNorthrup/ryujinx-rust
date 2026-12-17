@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Table mapping macro code hashes to high-level implementations.
 //!
 //! Macro code uploaded by the game can be matched against known hash values

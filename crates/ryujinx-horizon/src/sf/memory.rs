@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Service-owned memory regions handed to guests as real handles.
 //!
 //! A service that exposes a memory block -- the `hid` npad/input shared memory,

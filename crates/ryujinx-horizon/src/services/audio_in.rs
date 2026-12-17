@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `audin:u` -- the audio input (microphone capture) service. Mirrors C#
 //! `Ryujinx.Horizon.Sdk.Audio.Detail` `AudioInManager`/`AudioIn`.
 //!

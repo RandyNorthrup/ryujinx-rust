@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Address arbiter and condition variables (M5.5). Mirrors the waiter-registry
 //! core of C# `KAddressArbiter`/`KConditionVariable`.
 //!

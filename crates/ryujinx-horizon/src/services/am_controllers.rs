@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The applet controller sub-interfaces vended by the applet proxies:
 //! `ISelfController`, `IAudioController`, `IWindowController`,
 //! `IDisplayController` and `IDebugFunctions`.

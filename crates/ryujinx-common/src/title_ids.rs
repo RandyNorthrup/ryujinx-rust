@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Nintendo Switch title ID to Discord Rich Presence asset mapping.
 //!
 //! Corresponds to C# `Ryujinx.Common.TitleIDs`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Decodes a real H.264 Annex-B keyframe (a 64x64 red frame, generated with
 //! libx264) through the FFmpeg decoder and checks the output surface.
 

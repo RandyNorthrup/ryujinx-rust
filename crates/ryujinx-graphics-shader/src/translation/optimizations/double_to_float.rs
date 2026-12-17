@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Replaces FP64 pack/unpack operations with soft-float helper function calls.
 //!
 //! When the host does not support shader float64, `PackDouble2x32` becomes a

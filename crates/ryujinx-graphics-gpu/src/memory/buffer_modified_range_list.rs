@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU-modified buffer range tracking.
 //!
 //! Tracks which byte ranges within a buffer have been modified by the GPU.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Manages shader resource bindings (constant buffers, storage buffers,
 //! textures, images) and tracks their usage during translation.
 

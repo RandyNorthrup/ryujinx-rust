@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Intrusive red-black tree implementation.
 //!
 //! Corresponds to C# `Ryujinx.Common.Collections.IntrusiveRedBlackTreeImpl`

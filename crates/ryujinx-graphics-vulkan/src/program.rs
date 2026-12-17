@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A Vulkan shader program (`vk::ShaderModule`s compiled from SPIR-V).
 //!
 //! Each program carries a monotonic id and optional cached multi-set

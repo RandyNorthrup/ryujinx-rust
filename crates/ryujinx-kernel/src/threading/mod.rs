@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Threads and scheduling (M5.4). Corresponds to C#
 //! `Ryujinx.HLE.HOS.Kernel.Threading`.
 

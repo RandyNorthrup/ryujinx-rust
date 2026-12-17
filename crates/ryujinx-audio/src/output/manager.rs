@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `audout` session manager: session-id allocation, registry, and the
 //! per-tick update fan-out. Mirrors C# `Ryujinx.Audio.Output.AudioOutputManager`.
 

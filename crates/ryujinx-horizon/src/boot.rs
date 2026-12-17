@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Horizon service host and boot sequence (M9.4).
 //!
 //! [`ServiceHost::boot`] runs the system-service boot sequence: it stands up the

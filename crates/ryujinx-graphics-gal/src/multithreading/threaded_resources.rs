@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `Send + Sync` resource proxies over the [`RenderThread`].
 //!
 //! Each wrapper holds the backend resource (`R::Texture`, `R::Program`, ... --

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Buffer migration tracking.
 //!
 //! When buffers are merged, data from old buffers must remain available for

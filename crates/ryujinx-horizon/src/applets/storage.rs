@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Applet storage payloads. Port of the C# `IStorage` data and
 //! `Ryujinx.HLE.HOS.Services.Am.AppletAE.Storage.StorageHelper`.
 //!

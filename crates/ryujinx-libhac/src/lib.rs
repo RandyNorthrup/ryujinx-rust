@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Ryujinx `LibHac` port -- Nintendo Switch content handling.
 //!
 //! Corresponds to the C# `LibHac` library used by Ryujinx: cryptography, key

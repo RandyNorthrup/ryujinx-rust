@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The scheduler's priority queue. Mirrors C# `KPriorityQueue`.
 //!
 //! For each CPU core it keeps a "scheduled" queue (threads that may run on that

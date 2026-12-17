@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! IR operation (instruction node) and its factory functions.
 //!
 //! In the C# source, `Operation` is a pointer-sized struct wrapping `Data*`

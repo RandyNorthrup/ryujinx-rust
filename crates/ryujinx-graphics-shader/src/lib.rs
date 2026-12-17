@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Maxwell GPU shader decompiler and translator (GLSL / SPIR-V output).
 
 #![deny(warnings)]

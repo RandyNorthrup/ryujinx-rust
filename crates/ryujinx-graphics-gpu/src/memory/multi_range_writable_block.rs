@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Multi-range writable block -- adapter that writes to a `MultiRange`
 //! within a `PhysicalMemory` instance.
 //!

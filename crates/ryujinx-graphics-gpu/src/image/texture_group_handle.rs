@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 #![allow(dead_code)]
 //! A tracking handle for a texture group, representing a range of views in a
 //! storage texture.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Virtual region for the non-overlapping range list.
 //!
 //! Mirrors C# `VirtualRegion` and `AbstractRegion`.

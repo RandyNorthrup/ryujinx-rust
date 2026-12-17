@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Support buffer data updater.
 //!
 //! Wraps a [`BufferUpdater`] and a [`SupportBuffer`] to provide dirty-tracked

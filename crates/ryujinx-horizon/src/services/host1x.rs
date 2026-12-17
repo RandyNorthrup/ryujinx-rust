@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Host1x GPFIFO command execution -- the GPU->CPU synchronization subset.
 //!
 //! When a guest submits a GPFIFO (`nvhost-gpu` `SubmitGpfifo`/`SubmitGpfifoEx`),

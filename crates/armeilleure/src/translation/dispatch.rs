@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `InstName` -> instruction-emitter dispatch.
 //!
 //! The C# `OpCodeTable` carried an emitter delegate alongside each decoded

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A Vulkan GPU buffer + the renderer-side registry mapping opaque
 //! [`BufferHandle`]s to live buffers.
 //!
@@ -11,8 +14,7 @@
 //! before reading back, and `delete` defers destruction until fence retirement.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -23,13 +25,45 @@ use crate::VulkanError;
 use crate::cb_pool::DeferredResource;
 use crate::device::VulkanDevice;
 
-/// A host-visible, persistently-mapped Vulkan buffer with submission tracking.
+/// Maximum per-buffer tracked `(sub_id, start, end)` ranges before collapsing
+/// to whole-buffer hazard tracking for that submission.
+const MAX_TRACKED_RANGES: usize = 1024;
+/// Range count threshold at which retired submissions (`sub_id <= retired`) are
+/// eagerly pruned inside `mark_range_used` so long-lived vertex/uniform buffers
+/// never spuriously overflow into whole-buffer hazard tracking.
+const PRUNE_RANGES_THRESHOLD: usize = 128;
+
+/// Pipeline stages that read or write GPU buffers (narrower than `ALL_COMMANDS`
+/// so buffer hazards do not stall color/depth attachment output).
+fn buffer_pipeline_stages(device: &VulkanDevice) -> vk::PipelineStageFlags {
+    let mut stages = vk::PipelineStageFlags::DRAW_INDIRECT
+        | vk::PipelineStageFlags::VERTEX_INPUT
+        | vk::PipelineStageFlags::VERTEX_SHADER
+        | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
+        | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
+        | vk::PipelineStageFlags::GEOMETRY_SHADER
+        | vk::PipelineStageFlags::FRAGMENT_SHADER
+        | vk::PipelineStageFlags::COMPUTE_SHADER
+        | vk::PipelineStageFlags::TRANSFER;
+    if device.transform_feedback_supported() {
+        stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+    }
+    stages
+}
+
+/// A host-visible, persistently-mapped Vulkan buffer with per-range submission
+/// tracking.
 pub struct VulkanBuffer {
     buffer: vk::Buffer,
     allocation: Option<Allocation>,
     size: usize,
-    /// Highest command-buffer submission id that referenced this buffer.
-    last_used_submission: AtomicU64,
+    /// Highest command-buffer submission id that referenced the entire buffer.
+    whole_used_submission: u64,
+    /// Coalesced `(sub_id, start, end)` byte intervals referenced by unretired
+    /// GPU submissions. Adjacent writes in a streaming ring buffer coalesce into
+    /// a single entry per submission, keeping non-overlapping `set_data` calls on
+    /// the zero-stall direct `memcpy` path without breaking open render passes.
+    used_ranges: Vec<(u64, usize, usize)>,
 }
 
 impl VulkanBuffer {
@@ -55,7 +89,8 @@ impl VulkanBuffer {
             buffer,
             allocation: Some(allocation),
             size,
-            last_used_submission: AtomicU64::new(0),
+            whole_used_submission: 0,
+            used_ranges: Vec::new(),
         })
     }
 
@@ -71,15 +106,102 @@ impl VulkanBuffer {
         self.size
     }
 
-    /// Record that submission `sub_id` referenced this buffer on the GPU.
-    fn mark_used(&self, sub_id: u64) {
-        self.last_used_submission
-            .fetch_max(sub_id, Ordering::AcqRel);
+    /// Record that submission `sub_id` referenced the entire buffer on the GPU.
+    fn mark_used_whole(&mut self, sub_id: u64) {
+        if sub_id > self.whole_used_submission {
+            self.whole_used_submission = sub_id;
+        }
+        self.used_ranges
+            .retain(|&(s, _, _)| s > self.whole_used_submission);
     }
 
-    /// Highest submission id that referenced this buffer.
-    fn last_used(&self) -> u64 {
-        self.last_used_submission.load(Ordering::Acquire)
+    /// Record that submission `sub_id` referenced `[offset, offset + len)`,
+    /// pruning retired entries (`s <= retired`) when the list grows.
+    fn mark_range_used(&mut self, sub_id: u64, retired: u64, offset: usize, len: usize) {
+        if len == 0 || sub_id <= self.whole_used_submission {
+            return;
+        }
+        let start = offset.min(self.size);
+        let end = offset.saturating_add(len).min(self.size);
+        if start >= end {
+            return;
+        }
+        if start == 0 && end >= self.size {
+            self.mark_used_whole(sub_id);
+            return;
+        }
+        if self.used_ranges.len() >= PRUNE_RANGES_THRESHOLD {
+            self.used_ranges.retain(|&(s, _, _)| s > retired);
+        }
+        // Fast path: check recent entries for full containment or adjacent/overlapping merge.
+        for &(s, rs, re) in self.used_ranges.iter().rev().take(8) {
+            if s == sub_id && start >= rs && end <= re {
+                return;
+            }
+        }
+        if let Some(last) = self.used_ranges.last_mut() {
+            if last.0 == sub_id && start <= last.2 && end >= last.1 {
+                last.1 = last.1.min(start);
+                last.2 = last.2.max(end);
+                return;
+            }
+        }
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut merged_idx: Option<usize> = None;
+        let mut i = 0;
+        while i < self.used_ranges.len() {
+            let (s, rs, re) = self.used_ranges[i];
+            if s == sub_id && merged_start <= re && merged_end >= rs {
+                merged_start = merged_start.min(rs);
+                merged_end = merged_end.max(re);
+                if let Some(mi) = merged_idx {
+                    self.used_ranges[mi].1 = merged_start;
+                    self.used_ranges[mi].2 = merged_end;
+                    self.used_ranges.swap_remove(i);
+                    continue;
+                }
+                self.used_ranges[i] = (sub_id, merged_start, merged_end);
+                merged_idx = Some(i);
+            }
+            i += 1;
+        }
+        if merged_idx.is_some() {
+            return;
+        }
+        if self.used_ranges.len() >= MAX_TRACKED_RANGES {
+            let max_s = self
+                .used_ranges
+                .iter()
+                .map(|&(s, _, _)| s)
+                .fold(sub_id, u64::max);
+            self.mark_used_whole(max_s);
+            return;
+        }
+        self.used_ranges.push((sub_id, start, end));
+    }
+
+    /// Returns `true` if `[offset, offset + len)` overlaps any unretired GPU
+    /// reference (`sub_id > retired`), lazily pruning retired entries.
+    fn is_range_in_use(&mut self, retired: u64, offset: usize, len: usize) -> bool {
+        if self.whole_used_submission > retired {
+            return true;
+        }
+        let end = offset.saturating_add(len).min(self.size);
+        if offset >= end {
+            return false;
+        }
+        let mut in_use = false;
+        self.used_ranges.retain(|&(s, rs, re)| {
+            if s <= retired {
+                return false;
+            }
+            if offset < re && end > rs {
+                in_use = true;
+            }
+            true
+        });
+        in_use
     }
 
     /// Write `data` at `offset` (clamped to the buffer's bounds).
@@ -184,9 +306,11 @@ impl BufferRegistry {
 
     /// Write `data` at `offset` into the buffer `handle` refers to.
     ///
-    /// If the buffer is currently referenced by an unretired GPU submission,
-    /// records an ordered GPU update onto the active command buffer (no stall)
-    /// so earlier commands in the batch still see the old contents.
+    /// If the target byte range `[offset, offset + data.len())` does not overlap
+    /// any unretired GPU submission reference, writes directly to mapped memory
+    /// without breaking an open render pass. Only when a genuine byte-range
+    /// hazard exists does this record an ordered GPU-side update onto the active
+    /// command buffer.
     pub fn set_data(&self, handle: BufferHandle, offset: usize, data: &[u8]) {
         if data.is_empty() {
             return;
@@ -196,8 +320,8 @@ impl BufferRegistry {
             .as_ref()
             .map_or(u64::MAX, |d| d.recorder().retired_submission_id());
         let in_use_info = {
-            let buffers = self.buffers.lock().expect("buffers");
-            let Some(buffer) = buffers.get(&handle.as_raw()) else {
+            let mut buffers = self.buffers.lock().expect("buffers");
+            let Some(buffer) = buffers.get_mut(&handle.as_raw()) else {
                 return;
             };
             let end = offset.saturating_add(data.len()).min(buffer.size);
@@ -205,8 +329,7 @@ impl BufferRegistry {
                 return;
             }
             let len = end - offset;
-            let last_used = buffer.last_used();
-            let res = if last_used > retired {
+            let res = if buffer.is_range_in_use(retired, offset, len) {
                 Some((buffer.handle(), len))
             } else {
                 buffer.write(offset, &data[..len]);
@@ -217,12 +340,25 @@ impl BufferRegistry {
         };
 
         if let (Some((vk_buf, len)), Some(device)) = (in_use_info, dev) {
+            // Reclaim any already-signaled fences non-blockingly: a ring-buffer
+            // slot from a finished frame may already be safe for direct memcpy.
+            let new_retired = device.recorder().reclaim_nonblocking(&device);
+            if new_retired > retired {
+                let mut buffers = self.buffers.lock().expect("buffers");
+                if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
+                    if !buffer.is_range_in_use(new_retired, offset, len) {
+                        buffer.write(offset, &data[..len]);
+                        return;
+                    }
+                }
+            }
+
             let slice = &data[..len];
             let sub_id = Self::record_gpu_buffer_update(&device, vk_buf, offset as u64, slice);
             if let Some(sub_id) = sub_id {
-                let buffers = self.buffers.lock().expect("buffers");
-                if let Some(buffer) = buffers.get(&handle.as_raw()) {
-                    buffer.mark_used(sub_id);
+                let mut buffers = self.buffers.lock().expect("buffers");
+                if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
+                    buffer.mark_range_used(sub_id, new_retired, offset, len);
                 }
             }
         }
@@ -238,6 +374,7 @@ impl BufferRegistry {
         data: &[u8],
     ) -> Option<u64> {
         let dev = device.device();
+        let stages = buffer_pipeline_stages(device);
         let len = data.len();
         let pre_barrier = vk::BufferMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
@@ -266,7 +403,7 @@ impl BufferRegistry {
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    stages,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
@@ -277,7 +414,7 @@ impl BufferRegistry {
                 dev.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    stages,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[post_barrier],
@@ -313,7 +450,7 @@ impl BufferRegistry {
         unsafe {
             dev.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                stages,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -324,7 +461,7 @@ impl BufferRegistry {
             dev.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                stages,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[post_barrier],
@@ -401,6 +538,7 @@ impl BufferRegistry {
                     rec.end_render_pass(&device);
                     if let Ok((_, cmd)) = rec.ensure_recording(&device) {
                         let sub_id = rec.current_submission_id();
+                        let retired = rec.retired_submission_id();
                         // SAFETY: `cmd` is recording outside a render pass; offset & size are 4-aligned.
                         unsafe {
                             dev.cmd_pipeline_barrier(
@@ -431,9 +569,13 @@ impl BufferRegistry {
                         }
                         let _ = rec.note_command(&device);
                         drop(rec);
-                        if let Some(b) = self.buffers.lock().expect("buffers").get(&handle.as_raw())
+                        if let Some(b) = self
+                            .buffers
+                            .lock()
+                            .expect("buffers")
+                            .get_mut(&handle.as_raw())
                         {
-                            b.mark_used(sub_id);
+                            b.mark_range_used(sub_id, retired, offset, fill_size);
                         }
                         return;
                     }
@@ -532,6 +674,7 @@ impl BufferRegistry {
                     rec.end_render_pass(&device);
                     if let Ok((_, cmd)) = rec.ensure_recording(&device) {
                         let sub_id = rec.current_submission_id();
+                        let retired = rec.retired_submission_id();
                         // SAFETY: `cmd` is recording outside a render pass.
                         unsafe {
                             dev.cmd_pipeline_barrier(
@@ -594,12 +737,12 @@ impl BufferRegistry {
                         let _ = rec.note_command(&device);
                         drop(rec);
                         {
-                            let buffers = self.buffers.lock().expect("buffers");
-                            if let Some(s) = buffers.get(&src.as_raw()) {
-                                s.mark_used(sub_id);
+                            let mut buffers = self.buffers.lock().expect("buffers");
+                            if let Some(s) = buffers.get_mut(&src.as_raw()) {
+                                s.mark_range_used(sub_id, retired, src_offset, copy_size);
                             }
-                            if let Some(d) = buffers.get(&dst.as_raw()) {
-                                d.mark_used(sub_id);
+                            if let Some(d) = buffers.get_mut(&dst.as_raw()) {
+                                d.mark_range_used(sub_id, retired, dst_offset, copy_size);
                             }
                         }
                         return;
@@ -626,34 +769,54 @@ impl BufferRegistry {
             .map(VulkanBuffer::handle)
     }
 
-    /// Look up `(vk::Buffer, size_bytes)` for `handle` and mark it as used by
-    /// submission `sub_id` so subsequent `set_data` calls preserve GPU ordering.
+    /// Acquire a single mutable lock over all registered buffers so draw setup
+    /// can resolve and range-mark every bound buffer without repeated locking.
+    #[must_use]
+    pub(crate) fn lock_guard(&self, retired: u64) -> BufferRegistryGuard<'_> {
+        BufferRegistryGuard {
+            guard: self.buffers.lock().expect("buffers"),
+            retired,
+        }
+    }
+
+    /// Look up `(vk::Buffer, size_bytes)` for `handle` and mark the whole buffer
+    /// as used by submission `sub_id`.
     #[must_use]
     pub(crate) fn vk_buffer_marked(
         &self,
         handle: BufferHandle,
         sub_id: u64,
     ) -> Option<(vk::Buffer, usize)> {
-        let buffers = self.buffers.lock().expect("buffers");
-        let res = buffers.get(&handle.as_raw()).map(|buf| {
-            buf.mark_used(sub_id);
+        let mut buffers = self.buffers.lock().expect("buffers");
+        let res = buffers.get_mut(&handle.as_raw()).map(|buf| {
+            buf.mark_used_whole(sub_id);
             (buf.handle(), buf.size())
         });
         drop(buffers);
         res
     }
 
-    /// Mark a batch of buffer handles as referenced by `sub_id` (e.g. texel
-    /// buffer backing stores or draws that flushed onto a new submission id).
-    pub(crate) fn mark_handles_used(&self, handles: &[BufferHandle], sub_id: u64) {
-        if handles.is_empty() {
+    /// Mark a batch of `(handle, offset, len)` buffer ranges as referenced by
+    /// `sub_id` (`len == usize::MAX` marks the whole buffer).
+    pub(crate) fn mark_ranges_used(
+        &self,
+        ranges: &[(BufferHandle, usize, usize)],
+        sub_id: u64,
+        retired: u64,
+    ) {
+        if ranges.is_empty() {
             return;
         }
-        let buffers = self.buffers.lock().expect("buffers");
-        for handle in handles {
-            if *handle != BufferHandle::NULL {
-                if let Some(buf) = buffers.get(&handle.as_raw()) {
-                    buf.mark_used(sub_id);
+        let mut buffers = self.buffers.lock().expect("buffers");
+        for &(handle, offset, len) in ranges {
+            if handle == BufferHandle::NULL {
+                continue;
+            }
+            if let Some(buf) = buffers.get_mut(&handle.as_raw()) {
+                if len == usize::MAX {
+                    buf.mark_used_whole(sub_id);
+                } else {
+                    buf.mark_range_used(sub_id, retired, offset, len);
                 }
             }
         }
@@ -683,6 +846,44 @@ impl BufferRegistry {
         for (_, mut buffer) in buffers.drain() {
             if let Some(allocation) = buffer.allocation.take() {
                 device.destroy_buffer_alloc(buffer.buffer, allocation);
+            }
+        }
+    }
+}
+
+/// Locked handle onto [`BufferRegistry`] allowing single-lock resolution and
+/// range-marking of every buffer bound by a draw or compute dispatch.
+pub(crate) struct BufferRegistryGuard<'a> {
+    guard: MutexGuard<'a, HashMap<u64, VulkanBuffer>>,
+    retired: u64,
+}
+
+impl BufferRegistryGuard<'_> {
+    /// Look up `(vk::Buffer, size_bytes)` for `handle` and mark `[offset, offset + len)`
+    /// (or `[offset, size_bytes)` when `len == 0`) as used by `sub_id`.
+    #[must_use]
+    pub(crate) fn vk_buffer_marked_range(
+        &mut self,
+        handle: BufferHandle,
+        sub_id: u64,
+        offset: usize,
+        len: usize,
+    ) -> Option<(vk::Buffer, usize)> {
+        let buf = self.guard.get_mut(&handle.as_raw())?;
+        let mark_len = if len == 0 {
+            buf.size.saturating_sub(offset)
+        } else {
+            len
+        };
+        buf.mark_range_used(sub_id, self.retired, offset, mark_len);
+        Some((buf.handle(), buf.size()))
+    }
+
+    /// Mark the entire buffer referenced by `handle` as used by `sub_id`.
+    pub(crate) fn mark_whole_used(&mut self, handle: BufferHandle, sub_id: u64) {
+        if handle != BufferHandle::NULL {
+            if let Some(buf) = self.guard.get_mut(&handle.as_raw()) {
+                buf.mark_used_whole(sub_id);
             }
         }
     }
@@ -748,6 +949,56 @@ mod tests {
             vec![0u8; 16],
             "untouched region stays zero"
         );
+
+        registry.clear(&device);
+    }
+
+    #[test]
+    fn range_tracking_allows_disjoint_writes_and_flags_overlap() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let registry = BufferRegistry::default();
+        let handle = registry.create(&device, 4096).expect("create ring buffer");
+
+        {
+            let mut guard = registry.lock_guard(0);
+            let first = guard.vk_buffer_marked_range(handle, 5, 0, 256).is_some();
+            let second = guard.vk_buffer_marked_range(handle, 5, 256, 256).is_some();
+            drop(guard);
+            assert!(first);
+            assert!(second);
+        }
+
+        {
+            let (len_after_merge, overlap_in_use, disjoint_in_use, retired_in_use, final_ranges) = {
+                let mut buffers = registry.buffers.lock().expect("buffers");
+                let buf = buffers.get_mut(&handle.as_raw()).expect("buffer");
+                // Adjacent [0,256) and [256,512) in sub 5 coalesce into one [0,512) range.
+                let len_after_merge = buf.used_ranges.len();
+                let overlap_in_use = buf.is_range_in_use(4, 128, 64);
+                let disjoint_in_use = buf.is_range_in_use(4, 512, 256);
+                let retired_in_use = buf.is_range_in_use(5, 0, 256);
+                let final_ranges = buf.used_ranges.clone();
+                drop(buffers);
+                (
+                    len_after_merge,
+                    overlap_in_use,
+                    disjoint_in_use,
+                    retired_in_use,
+                    final_ranges,
+                )
+            };
+            assert_eq!(len_after_merge, 1);
+            assert!(overlap_in_use, "overlapping range in use");
+            assert!(
+                !disjoint_in_use,
+                "disjoint ring range must stay direct-writeable"
+            );
+            assert!(!retired_in_use, "retired submission prunes range");
+            assert_eq!(final_ranges, Vec::<(u64, usize, usize)>::new());
+        }
 
         registry.clear(&device);
     }

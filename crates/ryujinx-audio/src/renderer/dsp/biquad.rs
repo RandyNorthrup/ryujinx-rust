@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The biquad filter used by voices and the biquad effect. Mirrors C#
 //! `Renderer/Dsp/BiquadFilterHelper.ProcessBiquadFilter` (transposed direct
 //! form II, the canonical float path).

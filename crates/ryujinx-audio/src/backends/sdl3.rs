@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The SDL3 host-output backend. Mirrors the C# SDL2 output backend (and the
 //! role of [`super::cpal`]).
 //!

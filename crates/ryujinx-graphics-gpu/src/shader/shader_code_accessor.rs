@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader code accessor for reading shader bytes from GPU memory.
 
 use std::borrow::Cow;

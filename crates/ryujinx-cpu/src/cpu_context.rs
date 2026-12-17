@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CPU engine and context traits.
 //!
 //! Mirrors the C# `ICpuEngine` and `ICpuContext` interfaces.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shader constants and support buffer layout.
 
 use crate::structured_ir::definitions::{StructureField, StructureType};

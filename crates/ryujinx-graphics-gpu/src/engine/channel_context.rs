@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Production `ProcessorContext`: the engine-ownership half of the GPFIFO
 //! processor.
 //!

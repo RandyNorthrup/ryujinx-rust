@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pool cache -- keeps multiple resource pools, returns the current one by address.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Image.PoolCache<T>`.

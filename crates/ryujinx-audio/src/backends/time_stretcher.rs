@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pure-Rust adaptive WSOLA (Waveform Similarity Overlap-Add) audio
 //! time-stretcher and rate converter.
 //!

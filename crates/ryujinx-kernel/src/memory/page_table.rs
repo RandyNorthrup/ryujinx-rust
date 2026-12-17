@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The per-process page table: virtual address-space operations over the memory
 //! block map and a physical-mapping backend. Mirrors the core of C#
 //! `KPageTableBase`/`KPageTable`.

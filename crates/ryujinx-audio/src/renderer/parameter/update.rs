@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `RequestUpdate` data header. Port of C# `Common/UpdateDataHeader`.
 //!
 //! Both the input and output blobs of the renderer's per-frame update begin with

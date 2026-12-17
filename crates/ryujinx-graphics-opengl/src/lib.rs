@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The OpenGL backend for the GAL (graphics abstraction layer).
 //!
 //! Built on `gl` + `glutin` (a headless surfaceless EGL context, so it runs

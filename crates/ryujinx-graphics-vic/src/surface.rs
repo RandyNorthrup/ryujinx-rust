@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The VIC's internal pixel and surface types. Port of C#
 //! `Ryujinx.Graphics.Vic.Image.Pixel` / `Surface` and `Ryujinx.Graphics.Vic.Rectangle`.
 //!

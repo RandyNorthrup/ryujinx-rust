@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The on-screen present path: a real `VK_KHR_swapchain` over either a native
 //! window surface (`winit` / `raw-window-handle`) or a `VK_EXT_headless_surface`.
 //!
@@ -1092,6 +1095,12 @@ impl VulkanSwapchain {
         } else {
             None
         };
+        // Flush pending frame rendering BEFORE acquiring the next swapchain
+        // image so all offscreen 3D render passes begin executing immediately
+        // on the GPU without waiting on `acquire_sem`, while the subsequent
+        // `submit_present_pass` submits only the lightweight present pass.
+        let _ = self.device.flush();
+
         let sem_slot = self.present_res.acquire_idx;
         let (acquire_sem, last_sub_id) = self.present_res.acquire_sems[sem_slot];
         // Wait only if the submission from `ACQUIRE_SEM_COUNT` frames ago has
@@ -1280,15 +1289,7 @@ impl VulkanSwapchain {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent,
                 };
-                let pc_bytes: [u8; 16] = [
-                    uv_rect[0].to_ne_bytes(),
-                    uv_rect[1].to_ne_bytes(),
-                    uv_rect[2].to_ne_bytes(),
-                    uv_rect[3].to_ne_bytes(),
-                ]
-                .concat()
-                .try_into()
-                .expect("4 f32s = 16 bytes");
+                let pc_bytes = f32x4_ne_bytes(uv_rect);
 
                 // SAFETY: valid render pass, framebuffer, pipeline, descriptor set, and push constants.
                 unsafe {
@@ -1329,15 +1330,7 @@ impl VulkanSwapchain {
                             min_depth: 0.0,
                             max_depth: 1.0,
                         };
-                        let hud_uv: [u8; 16] = [
-                            0.0_f32.to_ne_bytes(),
-                            0.0_f32.to_ne_bytes(),
-                            1.0_f32.to_ne_bytes(),
-                            1.0_f32.to_ne_bytes(),
-                        ]
-                        .concat()
-                        .try_into()
-                        .expect("4 f32s = 16 bytes");
+                        let hud_uv = f32x4_ne_bytes([0.0, 0.0, 1.0, 1.0]);
                         dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, hud_pipeline);
                         dev.cmd_bind_descriptor_sets(
                             cmd,
@@ -1747,6 +1740,18 @@ enum TransferMode {
     },
 }
 
+/// Pack 4 `f32` push-constant lanes into a stack `[u8; 16]` without heap allocation.
+const fn f32x4_ne_bytes(vals: [f32; 4]) -> [u8; 16] {
+    let a = vals[0].to_ne_bytes();
+    let b = vals[1].to_ne_bytes();
+    let c = vals[2].to_ne_bytes();
+    let d = vals[3].to_ne_bytes();
+    [
+        a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2],
+        d[3],
+    ]
+}
+
 /// Pick a usable surface format, mirroring C# `ChooseSwapSurfaceFormat`.
 fn choose_format(
     formats: &[vk::SurfaceFormatKHR],
@@ -1804,15 +1809,29 @@ const fn choose_composite_alpha(
     }
 }
 
-/// Pick a present mode matching C# `ChooseSwapPresentMode`.
+/// Pick a swapchain present mode.
+///
+/// `VsyncCompositor` already enforces exact Switch 60/30 Hz (or custom Hz)
+/// cadence in software, so preferring `MAILBOX -> IMMEDIATE -> FIFO` in paced
+/// modes prevents host DWM / panel-self-refresh `FIFO` throttling (e.g. 32 Hz
+/// idle laptop panels) and double-VSync phase beats from cutting 60 FPS titles
+/// down to 30--40 FPS while windowed desktop compositors still present tear-free.
 fn choose_present_mode(
     available: &[vk::PresentModeKHR],
     vsync_mode: VSyncMode,
 ) -> vk::PresentModeKHR {
-    if vsync_mode == VSyncMode::Unbounded && available.contains(&vk::PresentModeKHR::IMMEDIATE) {
-        vk::PresentModeKHR::IMMEDIATE
+    if vsync_mode == VSyncMode::Unbounded {
+        if available.contains(&vk::PresentModeKHR::IMMEDIATE) {
+            vk::PresentModeKHR::IMMEDIATE
+        } else if available.contains(&vk::PresentModeKHR::MAILBOX) {
+            vk::PresentModeKHR::MAILBOX
+        } else {
+            vk::PresentModeKHR::FIFO
+        }
     } else if available.contains(&vk::PresentModeKHR::MAILBOX) {
         vk::PresentModeKHR::MAILBOX
+    } else if available.contains(&vk::PresentModeKHR::IMMEDIATE) {
+        vk::PresentModeKHR::IMMEDIATE
     } else {
         vk::PresentModeKHR::FIFO
     }

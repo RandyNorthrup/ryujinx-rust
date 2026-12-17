@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Decoded shader program and function representations.
 
 use std::collections::{HashMap, HashSet};

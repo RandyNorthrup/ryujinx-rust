@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The software-keyboard applet. Port of C#
 //! `Ryujinx.HLE.HOS.Applets.SoftwareKeyboard.SoftwareKeyboardApplet`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Vertex, tessellation and geometry as compute shader draw support.
 
 mod vertex_info_buffer_updater;

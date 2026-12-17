@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Multi-object wait. Mirrors the core of C# `KSynchronization.WaitFor`.
 //!
 //! `svcWaitSynchronization` blocks a thread until one of several waitable

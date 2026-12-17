@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CPU cycle counter trait.
 //!
 //! Mirrors the C# `ICounter` interface. Implementations supply a

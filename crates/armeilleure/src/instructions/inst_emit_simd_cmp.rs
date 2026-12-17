@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SIMD integer comparison instruction emitters (A64).
 //!
 //! Mirrors the integer comparison parts of C# `InstEmitSimdCmp`, plus the

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! End-to-end tests against real Switch content, exercising the full chain:
 //! NSP -> tickets -> NCAs -> (Meta NCA -> PFS0 -> CNMT) and
 //! (Control NCA -> RomFS file listing).

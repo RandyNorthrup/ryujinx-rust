@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Translation context: orchestrates the full shader translation pipeline.
 //!
 //! Owns a decoded program and drives CFG construction, SSA conversion,

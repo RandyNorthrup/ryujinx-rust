@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! THI (Tegra Host Interface) device wrapper.
 //!
 //! Wraps any `IDeviceState` device and adds syncpoint increment handling.

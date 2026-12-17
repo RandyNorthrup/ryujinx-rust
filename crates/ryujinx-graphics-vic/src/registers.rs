@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The VIC register file. Port of C# `Ryujinx.Graphics.Vic.VicRegisters`.
 //!
 //! The guest programs VIC by writing the guest addresses of the config struct,

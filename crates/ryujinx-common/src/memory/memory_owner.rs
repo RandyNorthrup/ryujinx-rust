@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pooled memory ownership for temporary byte buffers.
 //!
 //! Corresponds to C# `Ryujinx.Common.Memory.MemoryOwner`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Block placement optimization.
 //!
 //! Moves cold blocks to the end of the block list and inverts branch

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Maps shader I/O variables to SPIR-V built-in decorations and types.
 
 use spv_generator::spirv;

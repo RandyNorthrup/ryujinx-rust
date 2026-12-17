@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Conditional rendering enable state.
 
 /// Conditional rendering enable.

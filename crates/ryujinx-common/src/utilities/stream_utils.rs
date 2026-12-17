@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Stream-to-bytes conversion utilities.
 //!
 //! Corresponds to C# `Ryujinx.Common.Utilities.StreamUtils`.

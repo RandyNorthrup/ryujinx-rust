@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 2D engine class state enums, auto-generated from NVIDIA Maxwell definitions.
 
 /// Notify type.

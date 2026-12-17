@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Signal handling for JIT memory management.
 //!
 //! In the C# implementation, signal handlers are JIT-compiled via the IR

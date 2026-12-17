@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio-renderer revision and feature-gating system. Port of C#
 //! `Renderer/Server/BehaviourInfo`.
 //!

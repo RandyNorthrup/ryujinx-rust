@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Sequential writer over a mutable byte slice.
 //!
 //! Corresponds to C# `Ryujinx.Common.Memory.SpanWriter` (ref struct).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared helpers for the VIC surface reader/writer. Port of C#
 //! `Ryujinx.Graphics.Vic.Image.SurfaceCommon`.
 //!

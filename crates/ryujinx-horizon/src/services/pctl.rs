@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `pctl` -- parental controls.
 //!
 //! The registered port (`pctl`/`pctl:a`/`pctl:r`/`pctl:s`) is the

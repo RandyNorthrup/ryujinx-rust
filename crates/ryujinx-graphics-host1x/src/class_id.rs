@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Hardware class IDs for the Tegra Host1x subsystem.
 
 /// Tegra Host1x device class identifiers.

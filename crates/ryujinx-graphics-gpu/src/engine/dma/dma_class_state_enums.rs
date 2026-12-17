@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! DMA engine class state enums, auto-generated from NVIDIA Maxwell definitions.
 
 /// Physical memory target.

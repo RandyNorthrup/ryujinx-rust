@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 64-bit shift-right-immediate with optional rounding.
 
 pub const extern "C" fn signed_shr_imm64(value: i64, round_const: i64, shift: i32) -> i64 {

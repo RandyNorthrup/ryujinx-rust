@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Minimal execution context providing FPCR/FPSR access for soft-float.
 //!
 //! The full `ExecutionContext` (with `NativeContext`, counters, memory, etc.)

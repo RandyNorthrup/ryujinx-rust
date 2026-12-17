@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The HID shared-memory block the guest reads controller input from. Port of
 //! C# `Hid/Types/SharedMemory/SharedMemory` + `Npad/NpadState` /
 //! `NpadInternalState`, byte-exact per the C# explicit layout:

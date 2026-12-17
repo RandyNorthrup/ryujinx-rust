@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_graphics_gal::{DepthStencilMode, SwizzleComponent, Target};
 use ryujinx_graphics_texture::{size_calculator, size_info::SizeInfo};
 

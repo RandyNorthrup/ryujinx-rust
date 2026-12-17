@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Attribute instruction emitters (AL2P, ALD, AST, IPA, ISBERD, OutR/I/C).
 
 #![allow(

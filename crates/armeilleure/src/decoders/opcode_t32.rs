@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thumb-2 (T32) instruction opcode types.
 //!
 //! These types decode 32-bit Thumb mode instructions. Each struct corresponds

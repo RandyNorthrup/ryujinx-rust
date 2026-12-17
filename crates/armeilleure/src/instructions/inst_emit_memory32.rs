@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Memory instruction emitters (A32).
 //!
 //! Mirrors the C# `InstEmit32` partial class for LDM, LDR, LDRB, LDRD,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Texture pool: decodes guest texture descriptors into [`TextureInfo`] and
 //! (once wired to the texture cache) maps descriptor IDs to host textures.
 //!

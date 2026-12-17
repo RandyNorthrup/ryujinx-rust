@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Multi-level page table for virtual-to-physical address translation.
 //!
 //! Corresponds to C# `Ryujinx.Memory.PageTable`.

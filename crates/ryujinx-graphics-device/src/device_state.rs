@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Generic register file backed by a zero-initialized raw byte store.
 //!
 //! Mirrors C# `DeviceState<TState>` -- the guest-visible register file is a

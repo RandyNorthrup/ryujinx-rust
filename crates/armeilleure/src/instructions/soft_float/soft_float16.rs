@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Half-precision (f16) software float helpers.
 
 use super::base::{fp_process_exception, fpcr_rounding_mode};

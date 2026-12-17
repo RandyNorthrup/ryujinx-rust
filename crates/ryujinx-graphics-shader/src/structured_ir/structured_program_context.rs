@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Context for building the structured IR from the SSA IR.
 //!
 //! Wraps all mutable state required while converting a sequence of

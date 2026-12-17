@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Game modification metadata.
 
 use serde::{Deserialize, Serialize};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The draw-time texture/sampler binding layer.
 //!
 //! `TextureBindingsManager` holds the texture bindings a shader declares (per

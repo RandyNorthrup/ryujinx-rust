@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The VIC config struct the guest points VIC at via `SetConfigStructOffset`.
 //!
 //! Port of C# `Ryujinx.Graphics.Vic.Types.ConfigStruct` and the nested config

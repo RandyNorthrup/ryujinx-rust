@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Two-level page table translating GPU virtual addresses to CPU physical
 //! addresses, with scatter-gather read/write through an underlying
 //! `VirtualMemoryManager`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The wider system-service catalog (M9.3).
 //!
 //! Stateful services modelled with their real behaviour -- [`Lbl`] (backlight

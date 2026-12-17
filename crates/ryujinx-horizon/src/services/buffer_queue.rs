@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `SurfaceFlinger` buffer queue -- the producer/consumer ring the guest's
 //! compositor uses to hand rendered frames to the display.
 //!

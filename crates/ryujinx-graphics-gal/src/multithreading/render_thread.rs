@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The render-thread command-stream engine.
 //!
 //! A backend renderer (e.g. an OpenGL context) is often **thread-affine** -- its

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The Opus decode primitive and hwopus stream framing. Port of the decode path
 //! of C# `HardwareOpusDecoder` (which uses Concentus); here libopus backs it.
 

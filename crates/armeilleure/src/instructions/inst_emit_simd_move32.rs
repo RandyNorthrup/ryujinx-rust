@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A32 SIMD move/shuffle operations.
 //!
 //! Ported from `InstEmitSimdMove32.cs`.

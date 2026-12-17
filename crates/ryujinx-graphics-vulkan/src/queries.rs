@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Vulkan hardware counter query pools with batched multi-slot recording.
 //!
 //! Each supported `CounterType` owns a multi-slot `VkQueryPool` (64 slots).

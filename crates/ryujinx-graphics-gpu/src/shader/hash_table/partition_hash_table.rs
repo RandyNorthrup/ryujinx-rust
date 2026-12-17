@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Partitioned hash table for shader code matching.
 //!
 //! A hash table that stores entries keyed by data + hash, with support

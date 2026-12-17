@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The cooperative core of the kernel scheduler.
 //!
 //! A focused port of C# `KScheduler`: it tracks the running thread per core and

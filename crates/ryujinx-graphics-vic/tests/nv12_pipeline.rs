@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The VIC pixel pipeline end to end: an NV12 surface is read into RGBA16, run
 //! through the colour-conversion matrix by the blender, and encoded to an output
 //! format -- the exact path the engine drives, minus the guest-memory plumbing.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! AST block visitor -- depth-first traversal of the structured AST.
 //!
 //! Walks the AST tree, descending into child blocks and ascending when

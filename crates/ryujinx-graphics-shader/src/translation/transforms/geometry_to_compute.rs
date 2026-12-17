@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Geometry-to-compute transform.
 //!
 //! Rewrites geometry-shader I/O operations (emit vertex, end primitive,

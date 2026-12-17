@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GAL resource types needed to satisfy the `Renderer` associated types beyond
 //! `Texture`/`Sampler`.
 //!

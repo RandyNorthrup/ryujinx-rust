@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The per-process handle table. Mirrors C# `KHandleTable`/`KHandleEntry`.
 //!
 //! A handle is a 32-bit value encoding `(handle_id << 15) | slot_index`. Slots

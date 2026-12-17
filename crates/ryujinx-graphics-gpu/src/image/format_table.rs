@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Static lookup tables mapping GPU texture and vertex attribute format codes
 //! to [`FormatInfo`] / [`Format`] values.
 

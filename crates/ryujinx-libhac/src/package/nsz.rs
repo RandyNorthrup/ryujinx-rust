@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NSZ / NCZ compressed Switch package support.
 //!
 //! An `.nsz` package is a standard `PFS0` container (identical to `.nsp`) in

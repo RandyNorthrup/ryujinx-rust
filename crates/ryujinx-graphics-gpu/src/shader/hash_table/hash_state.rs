@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! FastHash64-based incremental hash state for shader code matching.
 
 /// Incremental hash state using a modified `FastHash64` algorithm.

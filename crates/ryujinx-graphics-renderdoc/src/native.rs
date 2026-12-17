@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Native FFI bindings to the `RenderDoc` In-Application API (`renderdoc_app.h`).
 //!
 //! Corresponds to C# `Ryujinx.Graphics.RenderDocApi.RenderDoc` / `RenderDocApi`.

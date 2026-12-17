@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Common types for the Horizon OS emulation layer.
 //!
 //! This crate provides the fundamental types shared across the Horizon

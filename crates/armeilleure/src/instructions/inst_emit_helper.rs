@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Instruction emitter helper functions.
 //!
 //! These free functions provide building-block operations used by all

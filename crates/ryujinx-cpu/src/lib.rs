@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CPU execution context, address spaces, and signal handling.
 //!
 //! This crate corresponds to C# `Ryujinx.Cpu`. It provides:

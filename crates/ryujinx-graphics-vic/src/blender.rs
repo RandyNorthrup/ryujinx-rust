@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Blends one source surface into the output surface.
 //!
 //! Applies the slot's colour-conversion matrix and soft clamp. Scalar port of C#

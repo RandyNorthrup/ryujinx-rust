@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Server-side voice state. Port of the relevant parts of C#
 //! `Server/Voice/VoiceState` + `VoiceContext`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `sfdnsres` DNS resolution service.
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres.IResolver`. Performs

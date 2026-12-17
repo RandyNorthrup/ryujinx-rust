@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Operand type (data width) for the IR.
 
 use super::register_type::RegisterType;

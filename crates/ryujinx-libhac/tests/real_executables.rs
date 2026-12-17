@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! End-to-end tests for the standalone executable formats (NRO/KIP/ELF) against
 //! real files. Each is skipped unless its env var points at a sample:
 //!

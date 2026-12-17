@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! High-level emulation (HLE) of well-known NVN MME macros.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.MME.MacroHLE`.

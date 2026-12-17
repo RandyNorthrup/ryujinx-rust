@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Parallel shader cache loader.
 //!
 //! Loads and recompiles shaders from the disk cache using multiple threads.

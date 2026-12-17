@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The keyboard and mouse state the HID shared memory exposes. Port of C#
 //! `Hid/Types/SharedMemory/Keyboard/KeyboardState` + `Mouse/MouseState`.
 //!

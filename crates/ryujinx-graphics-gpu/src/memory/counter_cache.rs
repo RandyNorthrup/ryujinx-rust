@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU counter cache -- sorted storage of counter events keyed by GPU virtual address.
 
 use std::sync::Arc;

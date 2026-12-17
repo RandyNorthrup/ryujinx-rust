@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Software fallback routines for ARM SIMD/crypto instructions.
 //!
 //! These functions are called from JIT code (via `extern "C"`) when a

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Bit-replication helpers used by the ASTC decoder.
 //!
 //! Faithful port of `Ryujinx.Graphics.Texture.Astc.Bits`. The C# implementation

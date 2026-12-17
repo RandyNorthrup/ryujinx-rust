@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Process object. A focused port of C# `KProcess` binding together the page
 //! table, handle table, capabilities, thread list, and lifecycle state.
 

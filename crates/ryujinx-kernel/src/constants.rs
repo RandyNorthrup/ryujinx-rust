@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Kernel-wide constants. Mirrors C# `KernelConstants` and related values.
 
 /// Number of supervisor calls (SVCs).

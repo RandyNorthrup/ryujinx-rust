@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM64-specific A32 SIMD helper emitters (ported from `InstEmitSimdHelper32Arm64.cs`).
 //!
 //! These helpers use ARM64-native AdvSIMD intrinsics to emulate A32 SIMD

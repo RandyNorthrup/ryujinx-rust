@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Ticket (`.tik`) parsing.
 //!
 //! A ticket authorises a title and, for "common" tickets, carries that title's

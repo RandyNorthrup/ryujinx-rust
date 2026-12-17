@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU state access trait for the shader translator.
 //!
 //! Provides host capability queries and resource binding allocation used by

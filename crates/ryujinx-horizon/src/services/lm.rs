@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `lm` -- the log manager (`ILogService` + `ILogger`).
 //!
 //! The guest opens `lm`, calls `OpenLogger` to get an `ILogger` sub-object, then

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Vertex info buffer data updater.
 //!
 //! Wraps a [`BufferUpdater`] and a [`VertexInfoBuffer`] to provide

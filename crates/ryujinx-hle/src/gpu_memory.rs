@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GPU's view of guest CPU memory -- a [`CpuMemoryBackend`] over the
 //! executor's [`GuestMemoryView`].
 //!

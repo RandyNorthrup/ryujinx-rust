@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! System instruction emitters (A32).
 //!
 //! Mirrors the C# `InstEmit32` partial class for MCR, MRC, MRRC, MRS, MSR,
@@ -390,7 +393,9 @@ fn emit_set_fpscr(ctx: &mut ArmEmitterContext, rt: u32) {
         }
     }
 
-    // NOTE: FP mode synchronization with host backend is deferred.
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_update_arm_fp_mode(ctx);
+    }
 }
 
 fn emit_get_tpidr_el0(ctx: &mut ArmEmitterContext) -> crate::intermediate_repr::OperandId {

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_graphics_shader::enums::BufferUsageFlags;
 use ryujinx_memory::range::MultiRange;
 

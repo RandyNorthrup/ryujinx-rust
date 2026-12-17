@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The audio render pipeline: mixes a set of [`Voice`]s into mix buffers.
 //!
 //! Composes the [`voice`](super::voice) data source, the

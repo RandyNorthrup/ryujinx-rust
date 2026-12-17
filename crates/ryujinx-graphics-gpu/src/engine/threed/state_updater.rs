@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU state updater -- the register-to-host-pipeline translation layer.
 //!
 //! Tracks 28 dirty groups of `ThreedClassState` registers and, per draw,

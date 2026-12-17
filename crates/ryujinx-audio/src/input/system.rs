@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A single `audin` input system: configuration validation plus a locked shared
 //! [`AudioDeviceSession`]. Mirrors C# `Ryujinx.Audio.Input.AudioInputSystem`.
 

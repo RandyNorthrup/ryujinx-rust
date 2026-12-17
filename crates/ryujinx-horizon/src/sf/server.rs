@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Server manager + the service manager (`sm`) protocol.
 //!
 //! The [`ServerManager`] owns the host-side HLE services (registered by name)

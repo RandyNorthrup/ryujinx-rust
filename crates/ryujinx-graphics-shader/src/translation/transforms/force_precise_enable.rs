@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Force-precise enable transform.
 //!
 //! Marks certain divisions as requiring full-precision arithmetic when the

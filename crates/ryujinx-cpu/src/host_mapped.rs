@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Host-mapped guest address space with a shared backing store (M6.3 + M6.5).
 //!
 //! This is the real `MemoryManagerHostMapped`-style backend: guest physical

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Host audio integration: guest-memory adapter and default backend selection.
 //!
 //! Bridges `ryujinx-cpu`'s [`GuestMemoryView`] to `ryujinx-audio`'s

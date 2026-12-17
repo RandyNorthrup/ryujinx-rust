@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM64 AdvSIMD intrinsic helper emitters (ported from `InstEmitSimdHelperArm64.cs`).
 //!
 //! These helpers emit ARM64-native SIMD intrinsics and are used when the

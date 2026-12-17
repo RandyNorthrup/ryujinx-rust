@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A read-only [`IFileSystem`] backed by a `RomFS` image (via libhac).
 
 use std::collections::BTreeMap;

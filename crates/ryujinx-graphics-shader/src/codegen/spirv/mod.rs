@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SPIR-V code generation backend.
 //!
 //! Translates a structured shader program (AST) into a SPIR-V binary module.

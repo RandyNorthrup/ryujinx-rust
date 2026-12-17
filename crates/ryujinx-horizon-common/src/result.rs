@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Horizon OS result code.
 //!
 //! A result code encodes a module ID (9 bits) and a description (13 bits)

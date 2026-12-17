@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Vertex, tessellation and geometry as compute shader context.
 //!
 //! Mirrors C# `Ryujinx.Graphics.Gpu.Engine.Threed.ComputeDraw.VtgAsComputeContext`.

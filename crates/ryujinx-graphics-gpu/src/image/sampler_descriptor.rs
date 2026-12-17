@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Maxwell sampler descriptor -- 4 x u32 words + 4 border color floats with bitfield accessors.
 
 use ryujinx_graphics_gal::enums::{AddressMode, CompareMode, CompareOp, MagFilter, MinFilter};

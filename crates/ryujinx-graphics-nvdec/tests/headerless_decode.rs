@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Decodes a *header-less* H.264 slice -- the real NVDEC scenario, where the
 //! SPS/PPS are not in the bitstream and must be reconstructed from the picture
 //! info. Strips the SPS/PPS/SEI from the red 64x64 fixture, keeps only the IDR

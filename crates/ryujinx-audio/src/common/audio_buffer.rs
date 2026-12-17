@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! An audio buffer queued by a game on a device session. Mirrors C#
 //! `Ryujinx.Audio.Common.AudioBuffer`.
 

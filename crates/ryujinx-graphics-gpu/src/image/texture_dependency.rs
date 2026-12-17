@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 #![allow(dead_code)]
 //! One side of a two-way dependency between texture group handles.
 //!

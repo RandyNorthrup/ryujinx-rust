@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GPU virtual address space manager -- the core of `/dev/nvhost-as-gpu`.
 //!
 //! The guest reserves GPU virtual-address regions (`AllocSpace`) and maps the

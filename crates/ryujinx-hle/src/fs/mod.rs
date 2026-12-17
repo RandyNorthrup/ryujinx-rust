@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The file-system service layer (`fs`).
 //!
 //! Provides the `IFileSystem`/`IFile` abstractions, a `RomFS`-backed read-only

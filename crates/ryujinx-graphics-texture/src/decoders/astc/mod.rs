@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ASTC (Adaptive Scalable Texture Compression) LDR software decoder.
 //!
 //! Faithful port of `Ryujinx.Graphics.Texture.Astc.AstcDecoder` and its support

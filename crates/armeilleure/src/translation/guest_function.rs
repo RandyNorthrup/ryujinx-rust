@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Guest function pointer types and re-jit request types.
 //!
 //! These are the basic building blocks used by the translator cache and

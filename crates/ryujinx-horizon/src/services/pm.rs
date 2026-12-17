@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `pm` -- the process manager (info + lookup).
 //!
 //! Tracks the running processes (process id <-> title id) and answers the

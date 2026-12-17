@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Page-based entry table with stable addresses and index-based access.
 //!
 //! Provides a pool of `TEntry` values that can be allocated and freed.

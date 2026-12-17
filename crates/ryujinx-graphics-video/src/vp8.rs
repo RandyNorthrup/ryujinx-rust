@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! VP8 codec types. Port of C# `Ryujinx.Graphics.Video` `Vp8PictureInfo`.
 //!
 //! NVDEC delivers VP8 frames without their uncompressed frame header; the

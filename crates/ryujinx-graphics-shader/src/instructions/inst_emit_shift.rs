@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shift instruction emitters (SHF, SHL, SHR and encoding variants).
 
 #![allow(

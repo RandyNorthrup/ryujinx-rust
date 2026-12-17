@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Multi-range buffer -- virtual buffer backed by multiple physical buffers.
 //!
 //! Used for sparse buffer mappings where a single GPU VA range maps to

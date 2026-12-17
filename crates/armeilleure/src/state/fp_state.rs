@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Floating-point state flags (FPSR/FPCR bit positions).
 
 /// Floating-point state flag bit positions.

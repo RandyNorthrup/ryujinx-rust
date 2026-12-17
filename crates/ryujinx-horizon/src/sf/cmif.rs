@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CMIF (Command Message Interface Format) request/response headers.
 //!
 //! CMIF is the payload carried in the *raw data* of a HIPC `Request` packet

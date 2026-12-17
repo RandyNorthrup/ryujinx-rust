@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The NVDEC-layout H.264 picture-setup struct. Port of C#
 //! `Ryujinx.Graphics.Nvdec.Types.H264.PictureInfo`.
 //!

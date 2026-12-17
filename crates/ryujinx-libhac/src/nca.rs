@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NCA (Nintendo Content Archive) parsing and section decryption.
 //!
 //! The 0xC00-byte header is AES-128-XTS encrypted (Nintendo tweak) with the

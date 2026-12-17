@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Headless OpenGL context bring-up: the foundation of the OpenGL GAL backend.
 //!
 //! [`GlContext`] creates a surfaceless EGL display + OpenGL context via `glutin`

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 #![allow(dead_code)]
 //! Unicorn Engine test harness for validating ARM instruction semantics.
 //!

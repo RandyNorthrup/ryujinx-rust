@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The buffer-release event a session signals when buffers complete. The game
 //! waits on this (a kernel event in the service layer); the audio core only
 //! needs to signal/clear it. Corresponds to C# `IWritableEvent`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Audio output (`audout`) session management.
 //!
 //! The per-session output system and the session manager, built on the shared

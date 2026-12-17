@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// Reduction filter for texture minification linear filtering.
 ///
 /// This feature is only supported on NVIDIA GPUs.

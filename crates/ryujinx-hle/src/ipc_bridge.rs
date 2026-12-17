@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The CPU <-> service-host seam: routes a guest `svcSendSyncRequest` into the
 //! HLE [`ServerManager`].
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! XMAD optimizer.
 //!
 //! Recognises the XMAD multiply-add pattern emitted by the Maxwell shader

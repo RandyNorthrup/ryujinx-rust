@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Address range types for memory management.
 //!
 //! Corresponds to C# `Ryujinx.Memory.Range` namespace.

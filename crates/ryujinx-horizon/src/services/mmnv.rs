@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `mm:u` multimedia clock/bandwidth request service (`nn::mmnv::IRequest`).
 //!
 //! 1:1 port of C# `Ryujinx.Horizon.Services.Display.Mmnv.Ipc.Request` and

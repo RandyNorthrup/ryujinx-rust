@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A64 bitfield manipulation instruction emitters (BFM, SBFM, UBFM).
 //!
 //! This mirrors the C# `ARMeilleure.Instructions.InstEmit` (Bfm portion).

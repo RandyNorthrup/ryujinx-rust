@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The libavcodec-backed VP8 decoder. Port of C#
 //! `Ryujinx.Graphics.Nvdec.FFmpeg.Vp8.Decoder`.
 //!

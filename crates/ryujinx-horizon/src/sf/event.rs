@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Real waitable events that services hand to guests.
 //!
 //! A service exposing an event (audio buffer-release, applet state-changed, ...)
@@ -30,7 +33,14 @@ impl ServiceEvent {
 
     /// Signals the event (latches it; observers see it as ready).
     pub fn signal(&self) {
-        let _ = self.locked().signal();
+        let hook = {
+            let mut guard = self.locked();
+            let (_, hook) = guard.signal_with_hook();
+            hook
+        };
+        if let Some(wake) = hook {
+            wake();
+        }
     }
 
     /// Clears (un-signals) the event.
@@ -71,7 +81,7 @@ impl std::fmt::Debug for ServiceEvent {
 /// lets the same event be handed to the guest as a real handle.
 impl ryujinx_audio::session::ReleaseEvent for ServiceEvent {
     fn signal(&self) {
-        let _ = self.locked().signal();
+        Self::signal(self);
     }
     fn clear(&self) {
         self.locked().clear();

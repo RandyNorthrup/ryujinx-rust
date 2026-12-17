@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The kernel context: processes, threads, events, the scheduler, the address
 //! arbiter, and SVC dispatch. A focused port of C# `KernelContext` +
 //! `Syscall`/`SyscallHandler`.
@@ -291,6 +294,16 @@ fn result_code_x0(result: ryujinx_horizon_common::Result) -> u64 {
     u64::from(u32::from_ne_bytes(result.error_code().to_ne_bytes()))
 }
 
+/// Debug-printable wrapper around an [`EventSignalHook`](crate::threading::event::EventSignalHook).
+#[derive(Clone)]
+struct SignalHook(crate::threading::event::EventSignalHook);
+
+impl std::fmt::Debug for SignalHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignalHook(..)")
+    }
+}
+
 /// Owns all kernel objects and dispatches SVCs.
 #[derive(Debug)]
 pub struct KernelContext {
@@ -309,6 +322,10 @@ pub struct KernelContext {
     ///
     /// [`register_service_event`]: Self::register_service_event
     service_events: HashMap<u64, Arc<Mutex<crate::threading::event::KReadableEvent>>>,
+    /// Optional host-side callback attached to every registered service event so
+    /// asynchronous signals (`vsync`, `nvdrv` syncpoints, `binder`, `audren`)
+    /// wake the coordinator immediately instead of waiting for a poll tick.
+    event_signal_hook: Option<SignalHook>,
     sessions: HashMap<u64, crate::ipc::KSession>,
     /// Transfer-memory objects (a process donates a range of its own memory),
     /// keyed by kernel object id and referenced by a process handle.
@@ -521,6 +538,7 @@ impl KernelContext {
             threads: HashMap::new(),
             events: HashMap::new(),
             service_events: HashMap::new(),
+            event_signal_hook: None,
             sessions: HashMap::new(),
             transfer_memories: HashMap::new(),
             code_memories: HashMap::new(),
@@ -3222,6 +3240,19 @@ impl KernelContext {
 
     /// Register an HLE service event (its shared readable half) under a fresh
     /// process handle, returning that handle. The handle is a genuine kernel event
+    /// Installs a host-side wake callback on all current and future HLE service
+    /// events so `ServiceEvent::signal` wakes parked `svcWaitSynchronization`
+    /// threads immediately without waiting for a periodic coordinator poll.
+    pub fn set_event_signal_hook(&mut self, hook: crate::threading::event::EventSignalHook) {
+        for ev in self.service_events.values() {
+            ev.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_on_signal(Arc::clone(&hook));
+        }
+        self.event_signal_hook = Some(SignalHook(hook));
+    }
+
+    /// Registers an HLE service event in `pid`'s handle table and returns its
     /// handle: the guest waits on it through `svcWaitSynchronization` exactly like
     /// a kernel-created event, and a host-side signal on the shared event is
     /// observed here. The CPU<->service bridge calls this for each event an IPC
@@ -3236,6 +3267,12 @@ impl KernelContext {
         pid: u64,
         readable: Arc<Mutex<crate::threading::event::KReadableEvent>>,
     ) -> Result<i32, SvcError> {
+        if let Some(ref hook) = self.event_signal_hook {
+            readable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_on_signal(Arc::clone(&hook.0));
+        }
         let id = self.next_object_id;
         self.next_object_id += 1;
         self.service_events.insert(id, readable);

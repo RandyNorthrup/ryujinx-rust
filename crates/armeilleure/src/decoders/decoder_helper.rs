@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Helper functions for decoding ARM instruction immediates and bit masks.
 
 use super::bit_utils;

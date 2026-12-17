@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `dmnt` -- the debug monitor, here the cheat-process manager (`dmnt:cht`).
 //!
 //! `dmnt:cht` lets a frontend inspect and toggle Atmosphère-style cheats for the

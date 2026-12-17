@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thread context trait.
 //!
 //! Defines the interface for accessing thread execution state.

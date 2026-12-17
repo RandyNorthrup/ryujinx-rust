@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Unicorn-validated instruction tests for AArch64.
 //!
 //! These tests execute real ARM64 instructions on the Unicorn CPU emulator

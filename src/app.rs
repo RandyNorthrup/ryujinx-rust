@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Application bootstrap and mode dispatch (CLI utilities, headless runner,
 //! native `winit` game window, and `iced` desktop GUI).
 

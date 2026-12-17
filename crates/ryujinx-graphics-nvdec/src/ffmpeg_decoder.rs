@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A shared libavcodec video-decode wrapper used by the per-codec NVDEC
 //! decoders (H.264, VP8, VP9). Port of the codec-agnostic part of C#
 //! `Ryujinx.Graphics.Nvdec.FFmpeg.FFmpegContext`.

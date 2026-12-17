@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A64 multiply instruction emitters (MADD, MSUB, SMADDL, SMSUBL, UMADDL,
 //! UMSUBL, SMULH, UMULH).
 //!

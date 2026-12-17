@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! PFS0 and HFS0 partition file systems.
 //!
 //! Both are flat archives: a header, a fixed-size entry table, a string table

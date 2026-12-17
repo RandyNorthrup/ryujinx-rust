@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Host1x engine class -- handles syncpoint waits.
 
 use std::sync::Arc;

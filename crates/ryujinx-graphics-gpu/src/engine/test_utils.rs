@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared test utilities for GPU engine tests.
 //!
 //! The engine tests need a `Renderer` that satisfies the trait and discards

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Advanced blend manager.
 //!
 //! Manages blend microcode upload and identifies the advanced blend operation

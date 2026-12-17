@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Horizon OS high-level-emulation services and the IPC service framework.
 //!
 //! This crate hosts the HLE side of Horizon: the [`sf`] service framework

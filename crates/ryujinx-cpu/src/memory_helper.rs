@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Utility functions for reading and writing guest memory.
 //!
 //! Mirrors the C# `MemoryHelper` static class.

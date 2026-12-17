@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Audio-renderer effects: stateful DSP processors applied to mix buffers.
 //! Mirrors the effect commands of C# `Renderer/Dsp/Command` plus their
 //! `Renderer/Dsp/Effect` primitives.

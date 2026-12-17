@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Cached Vulkan `VkRenderPass` and `VkFramebuffer` management.
 //!
 //! Port of C# `Ryujinx.Graphics.Vulkan.RenderPassHolder` + `FramebufferParams`:

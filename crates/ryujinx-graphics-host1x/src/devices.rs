@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Device registry mapping class IDs to device state instances.
 
 use std::collections::HashMap;

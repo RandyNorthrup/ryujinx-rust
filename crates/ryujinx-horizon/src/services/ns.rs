@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! `ns` -- the application management service.
 //!
 //! `ns:am2` is C# `IServiceGetterInterface` ([`ServiceGetterInterface`]): it vends

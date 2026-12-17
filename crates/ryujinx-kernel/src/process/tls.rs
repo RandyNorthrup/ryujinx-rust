@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Thread-local-storage slot allocation. Mirrors C# `KTlsPageManager`.
 //!
 //! Each thread gets a 0x200-byte TLS slot. Slots are packed into 0x1000-byte TLS

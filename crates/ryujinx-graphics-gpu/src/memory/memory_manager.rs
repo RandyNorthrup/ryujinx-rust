@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU virtual memory manager -- 2-level page table for GPU VA -> CPU PA.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.MemoryManager`.

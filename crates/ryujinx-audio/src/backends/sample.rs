@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Sample reading and format conversion shared by the backends.
 //!
 //! Combines C# `BackendHelper`,

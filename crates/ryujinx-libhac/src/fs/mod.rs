@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Switch container file systems: PFS0/HFS0 partitions and `RomFS`.
 
 mod partition;

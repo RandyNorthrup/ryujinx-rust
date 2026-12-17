@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared constants for the Ryujinx emulator.
 //!
 //! Contains well-known URLs, ports, and other application-wide constants

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// Transform feedback descriptor.
 #[derive(Debug, Clone, Copy)]
 pub struct TransformFeedbackDescriptor {

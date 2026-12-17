@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Guest shader code and constant buffer data.
 
 /// Guest shader code paired with constant buffer 1 data.

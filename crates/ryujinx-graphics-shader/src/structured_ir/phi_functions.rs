@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Phi function removal pass.
 //!
 //! Replaces SSA phi nodes with explicit copy operations before

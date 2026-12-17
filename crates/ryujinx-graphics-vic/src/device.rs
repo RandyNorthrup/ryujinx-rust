@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The VIC engine: reads the config struct on `Execute` and composites each
 //! enabled slot's source surface into the output surface. Port of C#
 //! `Ryujinx.Graphics.Vic.VicDevice`.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Integer min/max instruction emitters (IMNMX and encoding variants).
 
 #![allow(

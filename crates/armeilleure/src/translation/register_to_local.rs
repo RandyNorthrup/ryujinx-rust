@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Register-to-local renaming pass.
 //!
 //! Converts register operands to local variable operands so that the

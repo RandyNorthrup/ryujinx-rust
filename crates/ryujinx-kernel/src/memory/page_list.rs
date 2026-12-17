@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A list of physical page ranges. Mirrors C# `KPageList`/`KPageNode`.
 //!
 //! Allocations from a [`super::region_manager::KMemoryRegionManager`] return a

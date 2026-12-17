@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Pure DSP primitives used by the audio renderer.
 //!
 //! Sample-format conversion (`sample`), GC-ADPCM decoding (`adpcm`), the

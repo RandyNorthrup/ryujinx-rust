@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU synchronization -- syncpoints and waiter management.
 
 mod host_sync_flags;

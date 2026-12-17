@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Audio backends and the machinery they share. Mirrors C#
 //! `Ryujinx.Audio.Backends`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM processor state types.
 //!
 //! This module provides enums and constants that describe the ARM

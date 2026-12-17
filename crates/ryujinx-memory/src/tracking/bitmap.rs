@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Non-concurrent bitmap (single-threaded usage).
 //!
 //! Corresponds to C# `Ryujinx.Memory.Tracking.BitMap`.

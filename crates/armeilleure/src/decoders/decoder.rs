@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Basic-block decoder.
 //!
 //! Decodes a contiguous run of `AArch64` instructions from a start address up to
@@ -124,11 +127,9 @@ pub const fn direct_branch_target(op: &OpCode) -> Option<u64> {
 /// - `B` (unconditional): the branch target.
 /// - `B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`: the branch target *and* the
 ///   fall-through (the conditional skips or takes the branch).
-/// - `BL` (call) / `SVC`: the fall-through; the call target is a separate
-///   function and `SVC` resumes after the instruction.
-/// - `RET`/`BR`/`BLR`/`BRK`/`UND`: none -- these return to the dispatcher or
-///   branch to a register-held address not known statically.
-/// - Anything else (a run to the instruction cap): the fall-through.
+/// - `BL`/`BLR`/`RET`/`BR`/`BRK`/`UND`: none -- these leave the current
+///   translated unit via the dispatcher.
+/// - `SVC` and any non-terminator that hit the cap: the fall-through.
 fn block_successors(block: &Block) -> Vec<u64> {
     let Some(last) = block.op_codes.last() else {
         return Vec::new();
@@ -142,24 +143,19 @@ fn block_successors(block: &Block) -> Vec<u64> {
                 .chain([end])
                 .collect()
         }
-        // `BL` / `BLR` / `BR` / `RET` / `BRK` / `UND` all exit the translated
-        // unit to the dispatcher (`emit_table_branch` returns the target PC,
-        // and the callee's `RET` re-enters the dispatcher at `end`); following
-        // `end` past `BL` would decode unreachable dead code `O(K^2)` times
-        // across functions with `K` calls.
-        InstName::Ret
-        | InstName::Br
-        | InstName::Bl
+        InstName::Bl
         | InstName::Blr
+        | InstName::Ret
+        | InstName::Br
         | InstName::Brk
         | InstName::Und => Vec::new(),
-        // `SVC` and any non-terminator that hit the cap fall through.
         _ => vec![end],
     }
 }
 
 /// Decodes a whole function in a single pass: every basic block reachable from
-/// `entry` by following direct branches and fall-through edges.
+/// `entry` by following direct branches and fall-through edges (stopping at
+/// `BL`/`BLR` calls).
 ///
 /// Mirrors C# `Decoder.Decode`: discovers block leaders with a worklist, caps
 /// each decode at the next known leader, splits an already-decoded block in
@@ -209,25 +205,11 @@ pub fn decode_function(
         false
     };
 
+    let single_block_cap = max_instructions.clamp(64, BLOCK_INSTRUCTION_CAP);
+
     while let Some(addr) = worklist.pop() {
         if decoded >= max_instructions {
-            // Preserve Phase-2 parity: finish decoding this already-queued
-            // leader (capped at the next leader) without queuing new ones.
-            if !blocks.contains_key(&addr) && !split_if_interior(&mut blocks, addr) {
-                let cap = leaders
-                    .range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded))
-                    .next()
-                    .map_or(BLOCK_INSTRUCTION_CAP, |&next| {
-                        usize::try_from((next - addr) / INSTRUCTION_SIZE)
-                            .unwrap_or(BLOCK_INSTRUCTION_CAP)
-                            .min(BLOCK_INSTRUCTION_CAP)
-                    });
-                let block = decode_single_block(table, addr, cap, &read);
-                if !block.is_empty() {
-                    blocks.insert(addr, block);
-                }
-            }
-            continue;
+            break;
         }
         if blocks.contains_key(&addr) || split_if_interior(&mut blocks, addr) {
             continue;
@@ -235,10 +217,10 @@ pub fn decode_function(
         let cap = leaders
             .range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded))
             .next()
-            .map_or(BLOCK_INSTRUCTION_CAP, |&next| {
+            .map_or(single_block_cap, |&next| {
                 usize::try_from((next - addr) / INSTRUCTION_SIZE)
-                    .unwrap_or(BLOCK_INSTRUCTION_CAP)
-                    .min(BLOCK_INSTRUCTION_CAP)
+                    .unwrap_or(single_block_cap)
+                    .min(single_block_cap)
             });
         let block = decode_single_block(table, addr, cap, &read);
         if block.is_empty() {
@@ -419,9 +401,11 @@ pub fn decode_a32_function(
     read: impl Fn(u64) -> Option<u32>,
 ) -> Vec<Arm32Block> {
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
     leaders.insert(entry);
     let mut worklist = vec![entry];
     let mut decoded = 0usize;
+    let single_block_cap = max_instructions.clamp(64, BLOCK_INSTRUCTION_CAP);
 
     while let Some(addr) = worklist.pop() {
         if decoded >= max_instructions {
@@ -432,11 +416,11 @@ pub fn decode_a32_function(
             .next()
             .copied()
             .unwrap_or(u64::MAX);
-        let block =
-            decode_a32_single_block(table, addr, is_thumb, limit, BLOCK_INSTRUCTION_CAP, &read);
+        let block = decode_a32_single_block(table, addr, is_thumb, limit, single_block_cap, &read);
         if block.is_empty() {
             continue;
         }
+        visited.insert(addr);
         decoded += block.len();
         if decoded >= max_instructions {
             break;
@@ -448,12 +432,11 @@ pub fn decode_a32_function(
         }
     }
 
-    let sorted: Vec<u64> = leaders.into_iter().collect();
+    let sorted: Vec<u64> = visited.into_iter().collect();
     let mut blocks = Vec::with_capacity(sorted.len());
     for (i, &start) in sorted.iter().enumerate() {
         let limit = sorted.get(i + 1).copied().unwrap_or(u64::MAX);
-        let block =
-            decode_a32_single_block(table, start, is_thumb, limit, BLOCK_INSTRUCTION_CAP, &read);
+        let block = decode_a32_single_block(table, start, is_thumb, limit, single_block_cap, &read);
         if !block.is_empty() {
             blocks.push(block);
         }

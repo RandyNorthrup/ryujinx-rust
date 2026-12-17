@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! SPIR-V code generation context.
 //!
 //! Owns the [`spv_generator::Module`] and holds all declaration dictionaries,

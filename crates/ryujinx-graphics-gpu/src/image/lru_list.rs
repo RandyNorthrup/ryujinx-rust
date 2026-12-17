@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Arena-backed doubly-linked LRU list.
 //!
 //! Provides O(1) push-to-back, unlink-by-handle, and move-to-back. The texture

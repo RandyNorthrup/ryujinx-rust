@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Common utilities, data structures, and abstractions for the Ryujinx emulator.
 //!
 //! This crate provides the foundational building blocks shared across all other

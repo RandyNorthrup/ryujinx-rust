@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A byte ring buffer that grows when written data does not fit. Mirrors C#
 //! `Ryujinx.Audio.Backends.Common.DynamicRingBuffer`.
 //!

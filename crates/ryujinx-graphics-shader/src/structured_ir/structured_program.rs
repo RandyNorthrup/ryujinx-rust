@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Converts the SSA IR into a structured AST.
 //!
 //! Entry point is [`make_structured_program`], which mirrors the C#

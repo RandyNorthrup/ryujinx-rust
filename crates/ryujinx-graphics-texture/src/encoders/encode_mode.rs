@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// BC7 encoder mode selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]

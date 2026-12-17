@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Differential execution tests for `AArch32` (ARM32) and Thumb (T16/T32):
 //! our JIT vs Unicorn ARM32 reference CPU.
 //!

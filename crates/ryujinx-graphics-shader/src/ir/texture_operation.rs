@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Texture operation -- an [`Operation`] extended with texture binding metadata.
 
 use super::instruction::Instruction;

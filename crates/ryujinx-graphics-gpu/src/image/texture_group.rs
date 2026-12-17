@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 #![allow(dead_code)]
 //! A texture group represents a group of textures that belong to the same
 //! storage. When views are created, this class tracks memory accesses for

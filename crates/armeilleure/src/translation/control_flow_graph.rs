@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Control flow graph and related analysis utilities.
 //!
 //! The [`ControlFlowGraph`] owns the arena-based block list extracted from

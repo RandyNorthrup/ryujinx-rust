@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! MME shadow RAM control mode.
 
 /// MME shadow RAM control mode.

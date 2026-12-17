@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! 64-bit address range for guest physical memory.
 //!
 //! Corresponds to C# `Ryujinx.Memory.Range.MemoryRange`.

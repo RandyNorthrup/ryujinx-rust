@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared, transfer, and code memory objects (M5.2). Mirrors C#
 //! `KSharedMemory`/`KTransferMemory`/`KCodeMemory`.
 //!

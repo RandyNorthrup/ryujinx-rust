@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Buffer pre-flush -- copies frequently flushed ranges in advance
 //! from device-local to host-mapped memory for fast cached access.
 //!

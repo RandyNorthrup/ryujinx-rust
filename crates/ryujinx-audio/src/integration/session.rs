@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The per-session interface a game uses to play (or capture) audio through a
 //! hardware device. Mirrors C# `IHardwareDeviceSession`.
 

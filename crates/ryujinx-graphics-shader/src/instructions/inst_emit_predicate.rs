@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Predicate instruction emitters (PSET, PSETP, P2R and encoding variants).
 
 #![allow(

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Network helper utilities.
 //!
 //! Corresponds to C# `Ryujinx.Common.Utilities.NetworkHelpers`.

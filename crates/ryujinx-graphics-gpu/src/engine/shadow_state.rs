@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shadow state interface for MME shadow RAM control.
 
 use crate::engine::SetMmeShadowRamControlMode;

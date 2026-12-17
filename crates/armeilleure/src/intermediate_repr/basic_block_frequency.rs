@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Basic block execution frequency hints.
 
 /// Hint indicating how frequently a basic block is expected to execute.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Inline-to-Memory engine class.
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.InlineToMemory.InlineToMemoryClass`.

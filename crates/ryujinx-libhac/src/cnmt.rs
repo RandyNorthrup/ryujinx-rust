@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! CNMT (content meta) parsing.
 //!
 //! A `.cnmt` file lives inside a Meta NCA's PFS0 and describes a title: its

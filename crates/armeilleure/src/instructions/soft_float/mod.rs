@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Software floating-point implementation.
 //!
 //! Mirrors the C# `SoftFloat*` classes -- provides software float

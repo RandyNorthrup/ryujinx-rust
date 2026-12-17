@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Comparison operators for conditional branches and selects.
 
 /// Comparison condition for branch-if and conditional-select operations.

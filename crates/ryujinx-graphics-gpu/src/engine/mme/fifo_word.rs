@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! FIFO word -- GPU virtual address + value pair for macro argument queues.
 
 /// A word read from the GPU FIFO, paired with its GPU virtual address.

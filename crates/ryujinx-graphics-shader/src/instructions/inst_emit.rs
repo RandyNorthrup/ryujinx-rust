@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Central instruction dispatch table.
 //!
 //! Maps each decoded [`InstOp`] to its emitter function based on [`InstName`]

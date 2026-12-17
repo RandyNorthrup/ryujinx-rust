@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The `ldn` Local Wireless / LAN multiplayer service (`ldn:u`, `ldn:s`, `ldn:m`).
 //!
 //! Port of C# `Ryujinx.HLE.HOS.Services.Ldn` (`IUserServiceCreator` and

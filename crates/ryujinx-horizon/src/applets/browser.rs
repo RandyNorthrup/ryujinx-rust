@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The web-browser applet. Port of C#
 //! `Ryujinx.HLE.HOS.Applets.Browser.BrowserApplet`.
 //!

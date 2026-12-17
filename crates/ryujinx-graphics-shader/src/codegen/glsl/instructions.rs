@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GLSL instruction generation.
 //!
 //! Table-driven dispatch matching the C# `InstGen` / `InstGenHelper` architecture.

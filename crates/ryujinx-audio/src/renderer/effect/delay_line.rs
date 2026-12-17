@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Shared circular delay-line primitives for the renderer effects.
 //!
 //! [`DelayLine`] is the basic circular delay buffer used by both the delay and

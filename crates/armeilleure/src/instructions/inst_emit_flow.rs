@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! A64 branch instruction emitters.
 //!
 //! Each public function implements a single A64 branch instruction by
@@ -63,8 +66,8 @@ pub fn emit_bl(ctx: &mut ArmEmitterContext) {
         _ => panic!("expected BImmAl opcode"),
     };
 
-    #[allow(clippy::cast_possible_wrap)]
-    let ret_addr = ctx.ctx.const_i64((address + 4) as i64);
+    let ret_pc = address + 4;
+    let ret_addr = ctx.ctx.const_i64(i64::from_ne_bytes(ret_pc.to_ne_bytes()));
     set_int_or_zr(ctx, RegisterAlias::LR, ret_addr);
 
     #[allow(clippy::cast_sign_loss)]
@@ -94,8 +97,8 @@ pub fn emit_blr(ctx: &mut ArmEmitterContext) {
     let n = get_int_or_zr(ctx, rn as i32);
     let n = ctx.ctx.copy(n);
 
-    #[allow(clippy::cast_possible_wrap)]
-    let ret_addr = ctx.ctx.const_i64((address + 4) as i64);
+    let ret_pc = address + 4;
+    let ret_addr = ctx.ctx.const_i64(i64::from_ne_bytes(ret_pc.to_ne_bytes()));
     set_int_or_zr(ctx, RegisterAlias::LR, ret_addr);
 
     emit_virtual_call(ctx, n);

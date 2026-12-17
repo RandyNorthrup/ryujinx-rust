@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// Compute shader channel state used by the GPU accessor.
 #[derive(Debug, Clone, Copy)]
 pub struct GpuChannelComputeState {

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Procedural macros for the Horizon IPC service framework.
 //!
 //! [`macro@commands`] turns an `impl` block whose methods are tagged

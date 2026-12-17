@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! IR operand types: `OperandId`, `OperandData`, `MemoryOperand`, and factory functions.
 //!
 //! In the original C# implementation, `Operand` is a pointer-sized struct wrapping

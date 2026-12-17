@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The limiter effect: a look-ahead peak limiter that attenuates a channel when
 //! its smoothed level exceeds a threshold. Mirrors C#
 //! `Renderer/Dsp/Command/LimiterCommandVersion1` + `State/LimiterState`.

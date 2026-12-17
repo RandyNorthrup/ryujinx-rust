@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! The GL GAL `Pipeline`: accumulates render state and executes draws, clears,
 //! blits, transform feedback, and compute dispatches against bound GL targets.
 //!

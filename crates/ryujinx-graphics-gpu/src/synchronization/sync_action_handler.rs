@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 /// Interface for objects that can be registered for a sync action.
 pub trait SyncActionHandler {
     /// Action performed when a synchronizing action is reached after modification.

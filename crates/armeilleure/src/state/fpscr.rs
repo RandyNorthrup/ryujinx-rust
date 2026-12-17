@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Combined floating-point status/control register (FPSCR) for `AArch32`.
 
 use super::{Fpcr, Fpsr};

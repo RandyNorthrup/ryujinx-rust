@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! ARM64/ARM32 instruction decoders.
 //!
 //! This module provides instruction decoding for `AArch64`, `AArch32` (ARM),

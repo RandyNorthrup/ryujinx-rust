@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU accessor base -- shared binding allocation and host query logic.
 //!
 //! Provides binding allocation for constant/storage buffers, textures, and

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Flags indicating which helper functions are needed by generated code.
 
 use bitflags::bitflags;

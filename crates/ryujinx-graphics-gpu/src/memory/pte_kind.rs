@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Page table entry kind for GPU memory mappings.
 
 /// Kind of the resource at a given GPU memory mapping.

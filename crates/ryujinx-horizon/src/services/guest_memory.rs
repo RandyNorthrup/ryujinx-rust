@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Guest-memory access for the IPC services.
 //!
 //! A real IPC request passes large buffers by *reference*: the HIPC packet

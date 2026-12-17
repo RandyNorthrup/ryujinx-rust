@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! NSP (Nintendo Submission Package): a PFS0 partition containing the title's
 //! NCAs, its ticket(s), and content metadata. Corresponds to C#
 //! `LibHac.Tools.Fs.Nsp` (a thin partition wrapper).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 use ryujinx_common::utilities::bit_utils::{align_up_i32, div_round_up_i32};
 use ryujinx_graphics_gal::{Capabilities, Format, Target};
 use ryujinx_graphics_texture::Size;

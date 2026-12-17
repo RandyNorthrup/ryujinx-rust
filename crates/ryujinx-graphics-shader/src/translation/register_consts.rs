@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GPU register file constants.
 
 /// Number of general-purpose registers (R0..R254).

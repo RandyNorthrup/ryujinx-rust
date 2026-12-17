@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! GC-ADPCM decoding. Mirrors C# `Renderer/Dsp/AdpcmHelper`.
 //!
 //! GC-ADPCM packs audio in 8-byte frames: a 1-byte header (low nibble = scale

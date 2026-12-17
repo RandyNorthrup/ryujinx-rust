@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Replaces constant-buffer draw parameter references with input variable loads.
 //!
 //! When the GPU accessor reports that draw parameters (base vertex, base

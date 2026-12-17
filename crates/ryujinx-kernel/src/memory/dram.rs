@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Physical DRAM layout constants and memory-pool enums. Mirrors C#
 //! `DramMemoryMap`, `MemoryRegion`, and `MemoryFillValue`.
 

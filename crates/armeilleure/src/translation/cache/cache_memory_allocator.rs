@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! First-fit free-list allocator for JIT cache regions.
 //!
 //! Maintains a sorted list of free memory blocks. Allocations use first-fit;

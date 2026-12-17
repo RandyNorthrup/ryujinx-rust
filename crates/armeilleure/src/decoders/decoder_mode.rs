@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Decoder operating modes.
 
 /// Controls how far the decoder decodes from a given entry point.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! End-to-end audio output test (M11.4): a generated tone is played through the
 //! full `audout` stack (manager -> output system -> device session -> cpal) on
 //! real hardware.

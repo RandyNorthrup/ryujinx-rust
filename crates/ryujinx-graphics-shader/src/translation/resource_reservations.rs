@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Resource binding reservations for vertex-as-compute and transform feedback.
 //!
 //! Tracks reserved constant/storage buffer, texture, and image bindings

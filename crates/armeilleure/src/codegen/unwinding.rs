@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+
 //! Stack unwinding metadata for compiled functions.
 //!
 //! These types describe the prolog of a compiled function so that the
