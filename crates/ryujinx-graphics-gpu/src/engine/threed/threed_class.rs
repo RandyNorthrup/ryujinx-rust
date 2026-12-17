@@ -211,6 +211,85 @@ where
         }
     }
 
+    /// Returns `true` when writing `offset` (byte offset into `ThreedClassState`)
+    /// requires locking [`StateUpdaterDeps`] (draws, clears, UBO updates/binds,
+    /// semaphores, syncpoints, inline data).
+    #[inline]
+    #[must_use]
+    pub const fn offset_needs_deps(offset: usize) -> bool {
+        matches!(
+            offset,
+            LOAD_INLINE_DATA
+                | SYNCPOINT_ACTION
+                | DRAW_TEXTURE_SRC_Y
+                | DRAW_VERTEX_ARRAY_FIRST
+                | DRAW_VERTEX_ARRAY_SUBSEQUENT
+                | VB_ELEMENT_U8
+                | VB_ELEMENT_U16
+                | VB_ELEMENT_U32
+                | DRAW_END
+                | DRAW_BEGIN
+                | DRAW_INDEX_BUFFER_32_FIRST
+                | DRAW_INDEX_BUFFER_16_FIRST
+                | DRAW_INDEX_BUFFER_8_FIRST
+                | DRAW_INDEX_BUFFER_32_SUBSEQUENT
+                | DRAW_INDEX_BUFFER_16_SUBSEQUENT
+                | DRAW_INDEX_BUFFER_8_SUBSEQUENT
+                | INDEX_BUFFER_COUNT
+                | CLEAR
+                | SEMAPHORE_CONTROL
+                | UNIFORM_BUFFER_UPDATE_DATA
+                ..UNIFORM_BUFFER_UPDATE_DATA_END
+                    | UNIFORM_BUFFER_BIND_VERTEX
+                    | UNIFORM_BUFFER_BIND_TESS_CONTROL
+                    | UNIFORM_BUFFER_BIND_TESS_EVALUATION
+                    | UNIFORM_BUFFER_BIND_GEOMETRY
+                    | UNIFORM_BUFFER_BIND_FRAGMENT
+        )
+    }
+
+    /// Fast path for register writes that do not touch [`StateUpdaterDeps`] or
+    /// [`GPFifoClass`] (~95% of Maxwell 3D register writes). Returns `true` if
+    /// fully handled, or `false` (leaving the register untouched) when the
+    /// caller must lock `StateUpdaterDeps` and invoke [`Self::write`].
+    #[inline]
+    pub fn try_write_fast(&mut self, offset: i32, data: i32) -> bool {
+        let Ok(off) = usize::try_from(offset) else {
+            return true;
+        };
+        if Self::offset_needs_deps(off) {
+            return false;
+        }
+        if self.state.write_with_redundancy_check(offset, data) {
+            self.state_updater.set_dirty(offset);
+        }
+        match off {
+            LAUNCH_DMA => {
+                let argument = self.state.read(offset);
+                self.launch_dma(argument);
+            }
+            INVALIDATE_SAMPLER_CACHE => self.invalidate_sampler_cache_no_wfi(),
+            INVALIDATE_TEXTURE_HEADER_CACHE => self.invalidate_texture_header_cache_no_wfi(),
+            TEXTURE_BARRIER => self.texture_barrier(),
+            LOAD_BLEND_UCODE_START => {
+                let argument = self.state.read(offset);
+                self.blend_manager.load_blend_ucode_start(argument);
+            }
+            LOAD_BLEND_UCODE_INSTRUCTION => {
+                let argument = self.state.read(offset);
+                self.blend_manager.load_blend_ucode_instruction(argument);
+            }
+            TEXTURE_BARRIER_TILED => self.texture_barrier_tiled(),
+            RESET_COUNTER => {
+                let argument = self.state.read(offset);
+                semaphore_updater::reset_counter(&self.context, argument);
+            }
+            SET_FALCON_04 => self.set_falcon04(),
+            _ => {}
+        }
+        true
+    }
+
     /// Writes data to the class registers and runs the register's side
     /// effect. Mirrors C# `ThreedClass.Write`: the value is stored through
     /// the shadow-RAM-aware redundancy check (writes below offset `0x200`

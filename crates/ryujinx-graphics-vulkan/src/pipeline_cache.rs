@@ -77,8 +77,36 @@ pub struct PipelineLayoutKey {
 impl PipelineLayoutKey {
     /// Build a canonical layout key from a GAL [`ResourceLayout`] emitted by
     /// `ShaderInfoBuilder` (4+ sets: Uniform=0, Storage=1, Texture=2, Image=3).
+    ///
+    /// Prefers `layout.set_usages` (the exact bindings statically referenced by
+    /// the SPIR-V stages) over the full universal `layout.sets` superset so
+    /// Set 0 stays within `maxPushDescriptors` (`VK_KHR_push_descriptor`) and
+    /// unused descriptor slots/sets are never hashed, allocated, or written.
     #[must_use]
     pub fn from_resource_layout(layout: &ResourceLayout) -> Self {
+        if !layout.set_usages.is_empty() {
+            let mut sets = Vec::with_capacity(layout.set_usages.len());
+            for set in &layout.set_usages {
+                let mut bindings: Vec<BindingSpec> = Vec::new();
+                for usage in &set.usages {
+                    let Ok(binding) = u32::try_from(usage.binding) else {
+                        continue;
+                    };
+                    let count = u32::try_from(usage.array_length).unwrap_or(1).max(1);
+                    let ty = resource_type_to_vk(usage.resource_type);
+                    let stages = resource_stages_to_vk(usage.stages);
+                    if let Some(existing) = bindings.iter_mut().find(|b| b.binding == binding) {
+                        existing.stage_flags_raw |= stages.as_raw();
+                        existing.count = existing.count.max(count);
+                    } else {
+                        bindings.push(BindingSpec::new(binding, ty, count, stages));
+                    }
+                }
+                bindings.sort_unstable();
+                sets.push(bindings);
+            }
+            return Self { sets };
+        }
         let mut sets = Vec::with_capacity(layout.sets.len());
         for set in &layout.sets {
             let mut bindings: Vec<BindingSpec> = Vec::new();
@@ -113,6 +141,9 @@ pub struct PipelineLayoutEntry {
     /// Whether each set layout was created with `UPDATE_AFTER_BIND_POOL` (so
     /// descriptor sets for that set must come from an `UPDATE_AFTER_BIND` pool).
     pub set_update_after_bind: Vec<bool>,
+    /// Whether set 0 was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`
+    /// so `vkCmdPushDescriptorSetKHR` replaces per-draw pool allocations.
+    pub set0_is_push_descriptor: bool,
     /// The combined Vulkan pipeline layout.
     pub pipeline_layout: vk::PipelineLayout,
 }
@@ -120,7 +151,7 @@ pub struct PipelineLayoutEntry {
 /// Cache of `VkDescriptorSetLayout` and `VkPipelineLayout` objects.
 #[derive(Default)]
 pub struct PipelineLayoutCache {
-    set_layouts: HashMap<Vec<BindingSpec>, vk::DescriptorSetLayout>,
+    set_layouts: HashMap<(bool, Vec<BindingSpec>), vk::DescriptorSetLayout>,
     pipeline_layouts: HashMap<PipelineLayoutKey, Arc<PipelineLayoutEntry>>,
 }
 
@@ -174,6 +205,7 @@ impl PipelineLayoutCache {
         key: PipelineLayoutKey,
         update_after_bind_supported: bool,
         partially_bound_supported: bool,
+        max_push_descriptors: u32,
     ) -> Result<Arc<PipelineLayoutEntry>, VulkanError> {
         if let Some(entry) = self.pipeline_layouts.get(&key) {
             return Ok(Arc::clone(entry));
@@ -181,13 +213,28 @@ impl PipelineLayoutCache {
 
         let mut set_layouts = Vec::with_capacity(key.sets.len());
         let mut set_update_after_bind = Vec::with_capacity(key.sets.len());
-        for bindings in &key.sets {
+        let mut set0_is_push_descriptor = false;
+        for (set_idx, bindings) in key.sets.iter().enumerate() {
             let has_array = bindings.iter().any(|b| b.count > 1);
             let use_uab = update_after_bind_supported
                 && has_array
                 && bindings_exceed_non_uab_limits(bindings);
+            let total_descs: u32 = bindings
+                .iter()
+                .map(|b| b.count.max(1))
+                .fold(0u32, u32::saturating_add);
+            let use_push = set_idx == 0
+                && max_push_descriptors > 0
+                && !bindings.is_empty()
+                && !has_array
+                && !use_uab
+                && total_descs <= max_push_descriptors;
+            if use_push {
+                set0_is_push_descriptor = true;
+            }
             set_update_after_bind.push(use_uab);
-            let dsl = if let Some(&existing) = self.set_layouts.get(bindings) {
+            let cache_key = (use_push, bindings.clone());
+            let dsl = if let Some(&existing) = self.set_layouts.get(&cache_key) {
                 existing
             } else {
                 let vk_bindings: Vec<vk::DescriptorSetLayoutBinding> = bindings
@@ -200,7 +247,8 @@ impl PipelineLayoutCache {
                             .stage_flags(b.stage_flags())
                     })
                     .collect();
-                let need_binding_flags = use_uab || (has_array && partially_bound_supported);
+                let need_binding_flags =
+                    !use_push && (use_uab || (has_array && partially_bound_supported));
                 let binding_flags: Vec<vk::DescriptorBindingFlags> = if need_binding_flags {
                     bindings
                         .iter()
@@ -237,7 +285,10 @@ impl PipelineLayoutCache {
                     .binding_flags(&binding_flags);
                 let mut dsl_info =
                     vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
-                if use_uab {
+                if use_push {
+                    dsl_info =
+                        dsl_info.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR);
+                } else if use_uab {
                     dsl_info =
                         dsl_info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
                 }
@@ -246,7 +297,7 @@ impl PipelineLayoutCache {
                 }
                 // SAFETY: valid create info; destroyed in `PipelineLayoutCache::destroy`.
                 let created = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }?;
-                self.set_layouts.insert(bindings.clone(), created);
+                self.set_layouts.insert(cache_key, created);
                 created
             };
             set_layouts.push(dsl);
@@ -260,6 +311,7 @@ impl PipelineLayoutCache {
             key: key.clone(),
             set_layouts,
             set_update_after_bind,
+            set0_is_push_descriptor,
             pipeline_layout,
         });
         self.pipeline_layouts.insert(key, Arc::clone(&entry));
@@ -721,6 +773,8 @@ impl PipelineCacheStore {
             return Ok(Some(pipe));
         }
 
+        let prof_t0 =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         let has_vertex = inputs.stages.iter().any(|&(s, _)| s == ShaderStage::Vertex);
         let has_fragment = inputs
             .stages
@@ -734,6 +788,11 @@ impl PipelineCacheStore {
         {
             match self.try_create_graphics_gpl(device, &key, inputs, eds1, eds2) {
                 Ok(Some(pipe)) => {
+                    if let Some(t0) = prof_t0 {
+                        ryujinx_common::performance_counter::perf_prof::record_vk_pso_compile(
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                    }
                     self.graphics.insert(key, pipe);
                     return Ok(Some(pipe));
                 }
@@ -742,8 +801,15 @@ impl PipelineCacheStore {
             }
         }
 
-        self.create_graphics_monolithic(device, key, inputs, eds1, eds2)
-            .map(Some)
+        let res = self
+            .create_graphics_monolithic(device, key, inputs, eds1, eds2)
+            .map(Some);
+        if let Some(t0) = prof_t0 {
+            ryujinx_common::performance_counter::perf_prof::record_vk_pso_compile(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+        res
     }
 
     /// Get or compile a graphics `VkPipeline` matching `key` synchronously
@@ -1135,7 +1201,7 @@ impl PipelineCacheStore {
             lib
         };
 
-        // 2. Pre-Rasterization Shaders library.
+        // 2 & 3. Pre-Rasterization Shaders and Fragment Shader libraries.
         let topology = vk::PrimitiveTopology::from_raw(key.topology_raw);
         let is_patch_list = topology == vk::PrimitiveTopology::PATCH_LIST;
         let pre_key = GplPreRastKey {
@@ -1153,90 +1219,6 @@ impl PipelineCacheStore {
             depth_bias_enable: key.depth_bias_enable,
             line_width_bits: key.line_width_bits,
         };
-        let mut pre_lib_opt = self.gpl_pre_rast.get(&pre_key).copied();
-        if pre_lib_opt.is_none() {
-            let pre_stages_owned: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = inputs
-                .stages
-                .iter()
-                .filter_map(|&(stage, module)| {
-                    let flag = shader_stage_to_vk(stage);
-                    if flag == vk::ShaderStageFlags::COMPUTE
-                        || flag == vk::ShaderStageFlags::FRAGMENT
-                    {
-                        return None;
-                    }
-                    Some((flag, module))
-                })
-                .collect();
-            let depth_clip_ctrl = device.depth_clip_control_supported();
-            let fill_non_solid = device.fill_mode_non_solid_supported();
-            let depth_clamp_sup = device.depth_clamp_supported();
-            let wide_lines_sup = device.wide_lines_supported();
-            let render_pass = inputs.render_pass;
-            if allow_skip_draw {
-                if self.pre_rast_submitted.insert(pre_key.clone()) {
-                    let bg_dev = dev.clone();
-                    let bg_key = pre_key.clone();
-                    let bg_ready = Arc::clone(&self.ready_pre_rast);
-                    let bg_guard = Arc::clone(&self.lto_guard);
-                    let bg_evicted = Arc::clone(&self.evicted_programs);
-                    let bg_destroyed = Arc::clone(&self.destroyed);
-                    let bg_prog_id = pre_key.program_id;
-                    device.inc_compiling_pipelines();
-                    let compiling_counter = device.compiling_counter_arc();
-                    device.spawn_background(Box::new(move || {
-                        struct DecGuard(Arc<std::sync::atomic::AtomicU64>);
-                        impl Drop for DecGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
-                        let _dec = DecGuard(compiling_counter);
-                        let _read = bg_guard.read();
-                        if bg_destroyed.load(Ordering::Acquire)
-                            || bg_evicted.lock().contains(&bg_prog_id)
-                        {
-                            return;
-                        }
-                        if let Ok(lib) = build_gpl_pre_rast_library(
-                            &bg_dev,
-                            lto_cache,
-                            lib_flags,
-                            &bg_key,
-                            &pre_stages_owned,
-                            render_pass,
-                            depth_clip_ctrl,
-                            fill_non_solid,
-                            depth_clamp_sup,
-                            wide_lines_sup,
-                            eds1,
-                            eds2,
-                        ) {
-                            bg_ready.lock().push((bg_key, lib));
-                        }
-                    }));
-                }
-            } else {
-                let lib = build_gpl_pre_rast_library(
-                    dev,
-                    cache,
-                    lib_flags,
-                    &pre_key,
-                    &pre_stages_owned,
-                    render_pass,
-                    depth_clip_ctrl,
-                    fill_non_solid,
-                    depth_clamp_sup,
-                    wide_lines_sup,
-                    eds1,
-                    eds2,
-                )?;
-                self.gpl_pre_rast.insert(pre_key, lib);
-                pre_lib_opt = Some(lib);
-            }
-        }
-
-        // 3. Fragment Shader library.
         let fs_key = GplFragShaderKey {
             program_id: key.program_id,
             pipeline_layout: key.pipeline_layout,
@@ -1250,67 +1232,234 @@ impl PipelineCacheStore {
             alpha_to_coverage_enable: key.alpha_to_coverage_enable,
             alpha_to_one_enable: key.alpha_to_one_enable,
         };
+        let mut pre_lib_opt = self.gpl_pre_rast.get(&pre_key).copied();
         let mut fs_lib_opt = self.gpl_frag_shader.get(&fs_key).copied();
-        if fs_lib_opt.is_none() {
+
+        // Fast dual-stage parallel compile: when BOTH shader libraries miss in
+        // synchronous mode, compile pre-rasterization on the dedicated normal-priority
+        // sync worker (private `lto_cache`) while compiling fragment simultaneously
+        // on `GPU.MainThread` (`cache`). Cuts cold/scene-transition PSO spikes ~2x.
+        if !allow_skip_draw && pre_lib_opt.is_none() && fs_lib_opt.is_none() {
+            let pre_stages_owned: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = inputs
+                .stages
+                .iter()
+                .filter_map(|&(stage, module)| {
+                    let flag = shader_stage_to_vk(stage);
+                    if flag == vk::ShaderStageFlags::COMPUTE
+                        || flag == vk::ShaderStageFlags::FRAGMENT
+                    {
+                        return None;
+                    }
+                    Some((flag, module))
+                })
+                .collect();
             let fs_stages_owned: Vec<vk::ShaderModule> = inputs
                 .stages
                 .iter()
                 .filter_map(|&(stage, module)| (stage == ShaderStage::Fragment).then_some(module))
                 .collect();
+            let depth_clip_ctrl = device.depth_clip_control_supported();
+            let fill_non_solid = device.fill_mode_non_solid_supported();
+            let depth_clamp_sup = device.depth_clamp_supported();
+            let wide_lines_sup = device.wide_lines_supported();
             let alpha_to_one_sup = device.alpha_to_one_supported();
             let render_pass = inputs.render_pass;
-            if allow_skip_draw {
-                if self.frag_shader_submitted.insert(fs_key.clone()) {
-                    let bg_dev = dev.clone();
-                    let bg_key = fs_key.clone();
-                    let bg_ready = Arc::clone(&self.ready_frag_shader);
-                    let bg_guard = Arc::clone(&self.lto_guard);
-                    let bg_evicted = Arc::clone(&self.evicted_programs);
-                    let bg_destroyed = Arc::clone(&self.destroyed);
-                    let bg_prog_id = fs_key.program_id;
-                    device.inc_compiling_pipelines();
-                    let compiling_counter = device.compiling_counter_arc();
-                    device.spawn_background(Box::new(move || {
-                        struct DecGuard(Arc<std::sync::atomic::AtomicU64>);
-                        impl Drop for DecGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
-                        let _dec = DecGuard(compiling_counter);
-                        let _read = bg_guard.read();
-                        if bg_destroyed.load(Ordering::Acquire)
-                            || bg_evicted.lock().contains(&bg_prog_id)
-                        {
-                            return;
-                        }
-                        if let Ok(lib) = build_gpl_frag_shader_library(
-                            &bg_dev,
-                            lto_cache,
-                            lib_flags,
-                            &bg_key,
-                            &fs_stages_owned,
-                            render_pass,
-                            alpha_to_one_sup,
-                            eds1,
-                        ) {
-                            bg_ready.lock().push((bg_key, lib));
-                        }
-                    }));
-                }
-            } else {
-                let lib = build_gpl_frag_shader_library(
-                    dev,
-                    cache,
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<vk::Pipeline, VulkanError>>(1);
+            let bg_dev = dev.clone();
+            let bg_pre_key = pre_key.clone();
+            device.spawn_sync_gpl(Box::new(move || {
+                let res = build_gpl_pre_rast_library(
+                    &bg_dev,
+                    lto_cache,
                     lib_flags,
-                    &fs_key,
-                    &fs_stages_owned,
+                    &bg_pre_key,
+                    &pre_stages_owned,
                     render_pass,
-                    alpha_to_one_sup,
+                    depth_clip_ctrl,
+                    fill_non_solid,
+                    depth_clamp_sup,
+                    wide_lines_sup,
                     eds1,
-                )?;
-                self.gpl_frag_shader.insert(fs_key, lib);
-                fs_lib_opt = Some(lib);
+                    eds2,
+                );
+                let _ = tx.send(res);
+            }));
+            let fs_res = build_gpl_frag_shader_library(
+                dev,
+                cache,
+                lib_flags,
+                &fs_key,
+                &fs_stages_owned,
+                render_pass,
+                alpha_to_one_sup,
+                eds1,
+            );
+            let pre_res = rx
+                .recv()
+                .unwrap_or(Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN)));
+            match (pre_res, fs_res) {
+                (Ok(pre_lib), Ok(fs_lib)) => {
+                    self.gpl_pre_rast.insert(pre_key, pre_lib);
+                    self.gpl_frag_shader.insert(fs_key, fs_lib);
+                    pre_lib_opt = Some(pre_lib);
+                    fs_lib_opt = Some(fs_lib);
+                }
+                (Ok(pre_lib), Err(e)) => {
+                    self.gpl_pre_rast.insert(pre_key, pre_lib);
+                    return Err(e);
+                }
+                (Err(e), Ok(fs_lib)) => {
+                    self.gpl_frag_shader.insert(fs_key, fs_lib);
+                    return Err(e);
+                }
+                (Err(e), Err(_)) => return Err(e),
+            }
+        } else {
+            if pre_lib_opt.is_none() {
+                let pre_stages_owned: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = inputs
+                    .stages
+                    .iter()
+                    .filter_map(|&(stage, module)| {
+                        let flag = shader_stage_to_vk(stage);
+                        if flag == vk::ShaderStageFlags::COMPUTE
+                            || flag == vk::ShaderStageFlags::FRAGMENT
+                        {
+                            return None;
+                        }
+                        Some((flag, module))
+                    })
+                    .collect();
+                let depth_clip_ctrl = device.depth_clip_control_supported();
+                let fill_non_solid = device.fill_mode_non_solid_supported();
+                let depth_clamp_sup = device.depth_clamp_supported();
+                let wide_lines_sup = device.wide_lines_supported();
+                let render_pass = inputs.render_pass;
+                if allow_skip_draw {
+                    if self.pre_rast_submitted.insert(pre_key.clone()) {
+                        let bg_dev = dev.clone();
+                        let bg_key = pre_key.clone();
+                        let bg_ready = Arc::clone(&self.ready_pre_rast);
+                        let bg_guard = Arc::clone(&self.lto_guard);
+                        let bg_evicted = Arc::clone(&self.evicted_programs);
+                        let bg_destroyed = Arc::clone(&self.destroyed);
+                        let bg_prog_id = pre_key.program_id;
+                        device.inc_compiling_pipelines();
+                        let compiling_counter = device.compiling_counter_arc();
+                        device.spawn_background(Box::new(move || {
+                            struct DecGuard(Arc<std::sync::atomic::AtomicU64>);
+                            impl Drop for DecGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::Relaxed);
+                                }
+                            }
+                            let _dec = DecGuard(compiling_counter);
+                            let _read = bg_guard.read();
+                            if bg_destroyed.load(Ordering::Acquire)
+                                || bg_evicted.lock().contains(&bg_prog_id)
+                            {
+                                return;
+                            }
+                            if let Ok(lib) = build_gpl_pre_rast_library(
+                                &bg_dev,
+                                lto_cache,
+                                lib_flags,
+                                &bg_key,
+                                &pre_stages_owned,
+                                render_pass,
+                                depth_clip_ctrl,
+                                fill_non_solid,
+                                depth_clamp_sup,
+                                wide_lines_sup,
+                                eds1,
+                                eds2,
+                            ) {
+                                bg_ready.lock().push((bg_key, lib));
+                            }
+                        }));
+                    }
+                } else {
+                    let lib = build_gpl_pre_rast_library(
+                        dev,
+                        cache,
+                        lib_flags,
+                        &pre_key,
+                        &pre_stages_owned,
+                        render_pass,
+                        depth_clip_ctrl,
+                        fill_non_solid,
+                        depth_clamp_sup,
+                        wide_lines_sup,
+                        eds1,
+                        eds2,
+                    )?;
+                    self.gpl_pre_rast.insert(pre_key, lib);
+                    pre_lib_opt = Some(lib);
+                }
+            }
+
+            if fs_lib_opt.is_none() {
+                let fs_stages_owned: Vec<vk::ShaderModule> = inputs
+                    .stages
+                    .iter()
+                    .filter_map(|&(stage, module)| {
+                        (stage == ShaderStage::Fragment).then_some(module)
+                    })
+                    .collect();
+                let alpha_to_one_sup = device.alpha_to_one_supported();
+                let render_pass = inputs.render_pass;
+                if allow_skip_draw {
+                    if self.frag_shader_submitted.insert(fs_key.clone()) {
+                        let bg_dev = dev.clone();
+                        let bg_key = fs_key.clone();
+                        let bg_ready = Arc::clone(&self.ready_frag_shader);
+                        let bg_guard = Arc::clone(&self.lto_guard);
+                        let bg_evicted = Arc::clone(&self.evicted_programs);
+                        let bg_destroyed = Arc::clone(&self.destroyed);
+                        let bg_prog_id = fs_key.program_id;
+                        device.inc_compiling_pipelines();
+                        let compiling_counter = device.compiling_counter_arc();
+                        device.spawn_background(Box::new(move || {
+                            struct DecGuard(Arc<std::sync::atomic::AtomicU64>);
+                            impl Drop for DecGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::Relaxed);
+                                }
+                            }
+                            let _dec = DecGuard(compiling_counter);
+                            let _read = bg_guard.read();
+                            if bg_destroyed.load(Ordering::Acquire)
+                                || bg_evicted.lock().contains(&bg_prog_id)
+                            {
+                                return;
+                            }
+                            if let Ok(lib) = build_gpl_frag_shader_library(
+                                &bg_dev,
+                                lto_cache,
+                                lib_flags,
+                                &bg_key,
+                                &fs_stages_owned,
+                                render_pass,
+                                alpha_to_one_sup,
+                                eds1,
+                            ) {
+                                bg_ready.lock().push((bg_key, lib));
+                            }
+                        }));
+                    }
+                } else {
+                    let lib = build_gpl_frag_shader_library(
+                        dev,
+                        cache,
+                        lib_flags,
+                        &fs_key,
+                        &fs_stages_owned,
+                        render_pass,
+                        alpha_to_one_sup,
+                        eds1,
+                    )?;
+                    self.gpl_frag_shader.insert(fs_key, lib);
+                    fs_lib_opt = Some(lib);
+                }
             }
         }
 
@@ -1869,6 +2018,7 @@ mod tests {
                 PipelineLayoutKey { sets: vec![vec![]] },
                 false,
                 false,
+                0,
             )
             .unwrap();
         let mut color_formats = [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS];
@@ -2001,6 +2151,7 @@ mod tests {
                 PipelineLayoutKey { sets: vec![vec![]] },
                 false,
                 false,
+                0,
             )
             .expect("empty layout");
         let mut color_formats = [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS];

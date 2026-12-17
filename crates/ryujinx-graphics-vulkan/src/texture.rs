@@ -987,6 +987,10 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         self.upload(&data).expect("texture upload");
     }
 
+    fn set_data_slice(&self, data: &[u8]) {
+        self.upload(data).expect("texture upload");
+    }
+
     fn set_data_layer_level(&self, data: Vec<u8>, layer: i32, level: i32) {
         if self.image == vk::Image::null() {
             return;

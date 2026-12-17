@@ -127,7 +127,29 @@ struct CachedArrayEntry<R: Renderer + 'static, A> {
     /// and refresh `Target::TextureBuffer` backing storage without rescanning
     /// the entire bindless pool.
     textures: Vec<(i32, Arc<Texture<R>>, i32)>,
+    /// Whether any slot in `textures` is a `Target::TextureBuffer`.
+    has_texture_buffers: bool,
+    /// Snapshot of `global_texture_invalidate_gen()` when `textures` was last validated.
+    last_inv_gen: u64,
+    /// Snapshot of `global_texture_dirty_gen()` when `textures` was last synced.
+    last_dirty_gen: u64,
     array: A,
+}
+
+/// Per-slot cached resolution for a non-array texture binding (`array_length == 1`).
+struct CachedSingleTexture<R: Renderer + 'static> {
+    packed: i32,
+    texture: Arc<Texture<R>>,
+    inv_seq: i32,
+    inv_gen: u64,
+    tex_pool_addr: Option<u64>,
+    tex_pool_seq: i32,
+    samp_pool_addr: Option<u64>,
+    samp_pool_seq: i32,
+    spec_ptr: usize,
+    spec_matches: bool,
+    scale_factor: f32,
+    bound: bool,
 }
 
 /// Manages texture/sampler bindings for one binding context (compute or
@@ -182,6 +204,8 @@ pub struct TextureBindingsManager<R: Renderer + 'static> {
     cached_texture_arrays: HashMap<ArrayCacheKey, CachedArrayEntry<R, R::TextureArray>>,
     /// Cached populated `ImageArray`s for `array_length > 1` bindless arrays.
     cached_image_arrays: HashMap<ArrayCacheKey, CachedArrayEntry<R, R::ImageArray>>,
+    /// Per-stage cached resolution for single-texture bindings (`array_length == 1`).
+    cached_single_textures: Vec<Vec<Option<CachedSingleTexture<R>>>>,
     _marker: PhantomData<R>,
 }
 
@@ -213,6 +237,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
             extra_set_caps: None,
             cached_texture_arrays: HashMap::new(),
             cached_image_arrays: HashMap::new(),
+            cached_single_textures: (0..STAGE_COUNT).map(|_| Vec::new()).collect(),
             _marker: PhantomData,
         }
     }
@@ -220,7 +245,16 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
     /// Set the texture bindings declared by `stage`'s shader.
     pub fn set_texture_bindings(&mut self, stage: usize, bindings: Vec<TextureBindingInfo>) {
         if stage < STAGE_COUNT {
+            self.cached_single_textures[stage].clear();
             self.texture_bindings[stage] = bindings;
+        }
+    }
+
+    /// Invalidate cached single-texture host bindings (e.g. when switching
+    /// between graphics and compute pipelines that share host binding slots).
+    pub fn invalidate_binding_cache(&mut self) {
+        for stage_cache in &mut self.cached_single_textures {
+            stage_cache.clear();
         }
     }
 
@@ -251,6 +285,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         for bindings in &mut self.image_bindings {
             bindings.clear();
         }
+        self.invalidate_binding_cache();
     }
 
     /// Sets the constant buffer slot that holds the texture handles. Mirrors
@@ -543,6 +578,10 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         let mut extra_set_caps = self.extra_set_caps;
         let mut cached_tex_arrays = std::mem::take(&mut self.cached_texture_arrays);
         let mut cached_img_arrays = std::mem::take(&mut self.cached_image_arrays);
+        let mut cached_singles = std::mem::take(&mut self.cached_single_textures);
+        let cur_inv_gen = super::texture::global_texture_invalidate_gen();
+        let cur_dirty_gen = super::texture::global_texture_dirty_gen();
+        let spec_ptr = std::ptr::from_ref(spec_state) as usize;
         if cached_tex_arrays.len() > 512 {
             cached_tex_arrays.clear();
         }
@@ -651,6 +690,9 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 elem_count: -1,
                                 handles: Vec::new(),
                                 textures: Vec::new(),
+                                has_texture_buffers: false,
+                                last_inv_gen: 0,
+                                last_dirty_gen: 0,
                                 array: renderer.create_texture_array(info.array_length, is_buffer),
                             }
                         });
@@ -671,12 +713,21 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 || entry.elem_count != elem_count
                         };
                         let handles_changed = !is_direct && entry.handles != new_handles;
-                        let textures_valid = entry.textures.iter().all(|(_, tex, seq)| {
-                            !tex.is_disposed() && tex.invalidated_sequence() == *seq
-                        });
+                        let textures_valid = if entry.last_inv_gen == cur_inv_gen {
+                            true
+                        } else {
+                            let ok = entry.textures.iter().all(|(_, tex, seq)| {
+                                !tex.is_disposed() && tex.invalidated_sequence() == *seq
+                            });
+                            if ok {
+                                entry.last_inv_gen = cur_inv_gen;
+                            }
+                            ok
+                        };
 
                         if pools_changed || handles_changed || !textures_valid {
                             entry.textures.clear();
+                            entry.has_texture_buffers = false;
                             let mut synced_textures: HashSet<i32> = HashSet::new();
                             if is_direct && info.is_sampler_only {
                                 if let Some(sp) = sampler_pool.as_deref_mut() {
@@ -702,6 +753,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             texture.invalidated_sequence(),
                                         ));
                                         if texture.info().target == Target::TextureBuffer {
+                                            entry.has_texture_buffers = true;
                                             let range = texture.range();
                                             if let Some(bc) = buffer_cache.as_deref_mut() {
                                                 let buf_stage = BufferStage::from_u8(stage as u8);
@@ -751,6 +803,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             texture.invalidated_sequence(),
                                         ));
                                         if texture.info().target == Target::TextureBuffer {
+                                            entry.has_texture_buffers = true;
                                             let range = texture.range();
                                             if let Some(bc) = buffer_cache.as_deref_mut() {
                                                 let buf_stage = BufferStage::from_u8(stage as u8);
@@ -791,7 +844,10 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             entry.sampler_pool_seq = self.sampler_pool_sequence;
                             entry.elem_count = elem_count;
                             entry.handles = new_handles;
-                        } else {
+                            entry.last_inv_gen = cur_inv_gen;
+                            entry.last_dirty_gen = cur_dirty_gen;
+                        } else if entry.has_texture_buffers || entry.last_dirty_gen != cur_dirty_gen
+                        {
                             for (slot_idx, tex, _) in &entry.textures {
                                 tex.synchronize_memory();
                                 if tex.info().target == Target::TextureBuffer {
@@ -810,6 +866,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     ));
                                 }
                             }
+                            entry.last_dirty_gen = cur_dirty_gen;
                         }
 
                         pending_tex_array_commits.push((cache_key, stage, info.set, info.binding));
@@ -824,6 +881,52 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         continue;
                     };
                     let packed = self.resolve_packed_id(stage_index, info, &read_cbuf_word);
+
+                    // Fast path: reuse resolved non-buffer texture/sampler binding when
+                    // the packed handle, pools, specialization state, and texture stay valid.
+                    let stage_singles = &mut cached_singles[stage_index];
+                    if stage_singles.len() <= index {
+                        stage_singles.resize_with(index + 1, || None);
+                    }
+                    if let Some(cached) = &mut stage_singles[index] {
+                        if cached.packed == packed
+                            && cached.tex_pool_addr == texture_pool_address
+                            && cached.tex_pool_seq == self.texture_pool_sequence
+                            && cached.samp_pool_addr == sampler_pool_address
+                            && cached.samp_pool_seq == self.sampler_pool_sequence
+                            && cached.spec_ptr == spec_ptr
+                        {
+                            let still_valid = if cached.inv_gen == cur_inv_gen {
+                                true
+                            } else if !cached.texture.is_disposed()
+                                && cached.texture.invalidated_sequence() == cached.inv_seq
+                            {
+                                cached.inv_gen = cur_inv_gen;
+                                true
+                            } else {
+                                false
+                            };
+                            if still_valid {
+                                cached.texture.synchronize_memory();
+                                spec_state_matches &= cached.spec_matches;
+                                if let Some(updater) = support_buffer_updater.as_deref_mut() {
+                                    if scale_slot + 1 < RENDER_SCALE_MAX_COUNT {
+                                        updater
+                                            .update_render_scale(scale_slot, cached.scale_factor);
+                                        scale_slot += 1;
+                                        if stage == ShaderStage::Fragment {
+                                            fragment_scale_count += 1;
+                                        }
+                                    }
+                                }
+                                if cached.bound {
+                                    bound += 1;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
                     let texture_id = unpack_texture_id(packed);
                     let sampler_id = if self.sampler_index == SamplerIndex::ViaHeaderIndex {
                         texture_id
@@ -832,18 +935,21 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                     };
 
                     let Some(texture) = pool.get(texture_id, memory_manager, texture_cache) else {
+                        stage_singles[index] = None;
                         pipeline.unbind_texture(stage, info.binding);
                         continue;
                     };
                     texture.synchronize_memory();
 
                     let descriptor = pool.get_descriptor(texture_id);
-                    spec_state_matches &=
+                    let this_spec_matches =
                         spec_state.matches_texture(stage_index, index, &descriptor);
+                    spec_state_matches &= this_spec_matches;
 
+                    let scale_factor = texture.scale_factor();
                     if let Some(updater) = support_buffer_updater.as_deref_mut() {
                         if scale_slot + 1 < RENDER_SCALE_MAX_COUNT {
-                            updater.update_render_scale(scale_slot, texture.scale_factor());
+                            updater.update_render_scale(scale_slot, scale_factor);
                             scale_slot += 1;
                             if stage == ShaderStage::Fragment {
                                 fragment_scale_count += 1;
@@ -852,6 +958,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                     }
 
                     if texture.info().target == Target::TextureBuffer {
+                        stage_singles[index] = None;
                         let range = texture.range();
                         if let Some(bc) = buffer_cache.as_deref_mut() {
                             let buf_stage = BufferStage::from_u8(stage as u8);
@@ -890,6 +997,20 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             pipeline.unbind_texture(stage, info.binding);
                             false
                         }
+                    });
+                    stage_singles[index] = Some(CachedSingleTexture {
+                        packed,
+                        inv_seq: texture.invalidated_sequence(),
+                        inv_gen: cur_inv_gen,
+                        texture: Arc::clone(&texture),
+                        tex_pool_addr: texture_pool_address,
+                        tex_pool_seq: self.texture_pool_sequence,
+                        samp_pool_addr: sampler_pool_address,
+                        samp_pool_seq: self.sampler_pool_sequence,
+                        spec_ptr,
+                        spec_matches: this_spec_matches,
+                        scale_factor,
+                        bound: did_bind,
                     });
                     if did_bind {
                         bound += 1;
@@ -952,6 +1073,9 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 elem_count: -1,
                                 handles: Vec::new(),
                                 textures: Vec::new(),
+                                has_texture_buffers: false,
+                                last_inv_gen: 0,
+                                last_dirty_gen: 0,
                                 array: renderer.create_image_array(info.array_length, is_buffer),
                             }
                         });
@@ -959,13 +1083,22 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             || entry.texture_pool_seq != self.texture_pool_sequence
                             || entry.elem_count != elem_count;
                         let handles_changed = !is_direct && entry.handles != new_handles;
-                        let textures_valid = entry.textures.iter().all(|(_, tex, seq)| {
-                            !tex.is_disposed() && tex.invalidated_sequence() == *seq
-                        });
+                        let textures_valid = if entry.last_inv_gen == cur_inv_gen {
+                            true
+                        } else {
+                            let ok = entry.textures.iter().all(|(_, tex, seq)| {
+                                !tex.is_disposed() && tex.invalidated_sequence() == *seq
+                            });
+                            if ok {
+                                entry.last_inv_gen = cur_inv_gen;
+                            }
+                            ok
+                        };
                         let is_store = info.flags.contains(TextureUsageFlags::IMAGE_STORE);
 
                         if pools_changed || handles_changed || !textures_valid {
                             entry.textures.clear();
+                            entry.has_texture_buffers = false;
                             let mut synced_textures: HashSet<i32> = HashSet::new();
                             if is_direct {
                                 let populated = pool.scan_populated_direct(
@@ -984,6 +1117,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                         texture.invalidated_sequence(),
                                     ));
                                     if texture.info().target == Target::TextureBuffer {
+                                        entry.has_texture_buffers = true;
                                         let range = texture.range();
                                         if let Some(bc) = buffer_cache.as_deref_mut() {
                                             let buf_stage = BufferStage::from_u8(stage as u8);
@@ -1029,6 +1163,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             texture.invalidated_sequence(),
                                         ));
                                         if texture.info().target == Target::TextureBuffer {
+                                            entry.has_texture_buffers = true;
                                             let range = texture.range();
                                             if let Some(bc) = buffer_cache.as_deref_mut() {
                                                 let buf_stage = BufferStage::from_u8(stage as u8);
@@ -1057,7 +1192,12 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             entry.texture_pool_seq = self.texture_pool_sequence;
                             entry.elem_count = elem_count;
                             entry.handles = new_handles;
-                        } else {
+                            entry.last_inv_gen = cur_inv_gen;
+                            entry.last_dirty_gen = cur_dirty_gen;
+                        } else if is_store
+                            || entry.has_texture_buffers
+                            || entry.last_dirty_gen != cur_dirty_gen
+                        {
                             for (slot_idx, tex, _) in &entry.textures {
                                 tex.synchronize_memory();
                                 if is_store {
@@ -1080,6 +1220,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                     ));
                                 }
                             }
+                            entry.last_dirty_gen = cur_dirty_gen;
                         }
                         pending_img_array_commits.push((cache_key, stage, info.set, info.binding));
                         bound += 1;
@@ -1239,6 +1380,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         self.extra_set_caps = extra_set_caps;
         self.cached_texture_arrays = cached_tex_arrays;
         self.cached_image_arrays = cached_img_arrays;
+        self.cached_single_textures = cached_singles;
 
         if let Some(updater) = support_buffer_updater {
             updater.update_render_scale_fragment_count(scale_slot as i32, fragment_scale_count);

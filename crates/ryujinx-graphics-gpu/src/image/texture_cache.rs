@@ -629,10 +629,12 @@ impl<R: Renderer> TextureCache<R> {
         if size == 0 {
             return;
         }
-        let range = MultiRange::single(address, size);
-        for tex in self.find_overlaps(&range) {
-            tex.flush_if_modified();
-        }
+        self.textures
+            .for_each_overlap_range(address, size, |cached| {
+                if !cached.texture.is_disposed() {
+                    cached.texture.flush_if_modified();
+                }
+            });
     }
 
     /// Mark cached textures overlapping `[address, address + size)` dirty so
@@ -642,17 +644,20 @@ impl<R: Renderer> TextureCache<R> {
         if size == 0 {
             return;
         }
-        let range = MultiRange::single(address, size);
-        for tex in self.find_overlaps(&range) {
-            tex.with_group(|g| {
-                // Clear GPU-modified flags so `TextureGroup::synchronize_memory_range`
-                // does not discard the fresh guest-memory writes (e.g. a partial DMA/I2M
-                // sub-rect update following an earlier full DMA upload that marked the
-                // texture GPU-modified).
-                g.clear_modified_all();
-                g.signal_all_dirty();
+        self.textures
+            .for_each_overlap_range(address, size, |cached| {
+                if cached.texture.is_disposed() {
+                    return;
+                }
+                cached.texture.with_group(|g| {
+                    // Clear GPU-modified flags so `TextureGroup::synchronize_memory_range`
+                    // does not discard the fresh guest-memory writes (e.g. a partial DMA/I2M
+                    // sub-rect update following an earlier full DMA upload that marked the
+                    // texture GPU-modified).
+                    g.clear_modified_all();
+                    g.signal_all_dirty();
+                });
             });
-        }
     }
 
     /// Find an existing uncompressed 2D cached texture at `gpu_va` matching

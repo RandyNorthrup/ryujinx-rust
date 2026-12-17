@@ -271,7 +271,6 @@ impl<R: Renderer> ComputeClass<R> {
         }
         let code_accessor = ShaderCodeAccessor::new_lazy(deps.memory_manager, shader_gpu_va);
 
-        let buffer_manager_snapshot = Arc::new(deps.buffer_manager.clone_uniform_binding_state());
         let mut cs = {
             let bm: &crate::memory::BufferManager = deps.buffer_manager;
             let cb_use_mask =
@@ -283,7 +282,7 @@ impl<R: Renderer> ComputeClass<R> {
                 shader_gpu_va,
                 sampler_pool_maximum_id,
                 &capabilities,
-                &buffer_manager_snapshot,
+                bm,
                 deps.memory_manager,
                 &cb_use_mask,
             )
@@ -356,7 +355,7 @@ impl<R: Renderer> ComputeClass<R> {
                 shader_gpu_va,
                 sampler_pool_maximum_id,
                 &capabilities,
-                &buffer_manager_snapshot,
+                bm,
                 deps.memory_manager,
                 &cb_use_mask,
             );
@@ -381,12 +380,9 @@ impl<R: Renderer> ComputeClass<R> {
                     return 0;
                 }
                 let addr = base.wrapping_add(u64::from(word_offset as u32) * 4);
-                let bytes = mm.physical().get_span(addr, 4, false);
-                if bytes.len() >= 4 {
-                    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                } else {
-                    0
-                }
+                let mut bytes = [0u8; 4];
+                mm.physical().read(addr, &mut bytes);
+                i32::from_le_bytes(bytes)
             };
             let _ = deps.texture_manager.commit_compute_bindings(
                 deps.context.renderer(),
@@ -421,22 +417,16 @@ fn read_compute_sb_descriptor(
     memory_manager: &crate::memory::MemoryManager,
     address: u64,
 ) -> SbDescriptor {
-    let bytes =
-        memory_manager
-            .physical()
-            .get_span(address, core::mem::size_of::<SbDescriptor>(), false);
+    let mut bytes = [0u8; core::mem::size_of::<SbDescriptor>()];
+    memory_manager.physical().read(address, &mut bytes);
     let word = |idx: usize| -> u32 {
         let start = idx * 4;
-        if bytes.len() >= start + 4 {
-            u32::from_le_bytes([
-                bytes[start],
-                bytes[start + 1],
-                bytes[start + 2],
-                bytes[start + 3],
-            ])
-        } else {
-            0
-        }
+        u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ])
     };
     SbDescriptor {
         address_low: word(0),

@@ -167,10 +167,17 @@ pub(crate) const fn comparison_from_i32(val: i32) -> Comparison {
 const TOTAL_GUEST_REG_SLOTS: usize = 128;
 
 /// Maximum CFG block count for promoting guest registers during Tier-0 (`opt_level = none`)
-/// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally. Promoting single-block
-/// Tier-0 functions introduces zero SSA phi nodes while eliminating redundant context
-/// reloads; hot multi-block functions rapidly upgrade to full SSA Tier-1.
-const TIER0_PROMOTE_MAX_BLOCKS: usize = 1;
+/// compilation; Tier-1 (`OPTIMIZE`) promotes unconditionally. With single-block
+/// `LocalVariable`s bypassed directly as SSA values, promoting up to 4 blocks
+/// keeps Tier-0 compile fast while cutting cold/warm memory traffic drastically.
+const TIER0_PROMOTE_MAX_BLOCKS: usize = 4;
+
+/// Sentinel block index in `CodeGenState::local_def_block` meaning "undefined".
+const DEF_BLOCK_NONE: u32 = u32::MAX;
+/// Sentinel block index meaning "defined in `param_block` (dominates all blocks)".
+const DEF_BLOCK_PARAM: u32 = u32::MAX - 1;
+/// Sentinel block index meaning "must use a Cranelift SSA `Variable`".
+const DEF_BLOCK_NEEDS_VAR: u32 = u32::MAX - 2;
 
 /// A guest architectural register promoted to a Cranelift SSA `Variable`.
 #[derive(Clone, Copy)]
@@ -210,6 +217,9 @@ struct CodeGenState {
     var_map: Vec<Option<Variable>>,
     /// Dense map from `OperandId::index()` to cached Cranelift `Value`.
     value_cache: Vec<Option<Value>>,
+    /// Per-`OperandId` single-def/same-block tracker (`DEF_BLOCK_NONE`,
+    /// `DEF_BLOCK_PARAM`, `DEF_BLOCK_NEEDS_VAR`, or the single defining `BasicBlockId`).
+    local_def_block: Vec<u32>,
     /// Promoted guest architectural registers indexed by [`guest_reg_slot`].
     promoted_regs: [Option<PromotedReg>; TOTAL_GUEST_REG_SLOTS],
     /// Compact list of all promoted register slot indices (for reload after `Call`).
@@ -218,6 +228,10 @@ struct CodeGenState {
     written_promoted_indices: Vec<u8>,
     /// Guest CPU-context pointer (the function's first argument), if any.
     ctx_ptr: Option<Value>,
+    /// Hoisted immutable `NativeContext.memory_base` SSA value loaded once in `param_block`.
+    memory_base: Option<Value>,
+    /// Cached imported `CallConv::Tail` signature for direct JIT-to-JIT chaining.
+    tail_sig: Option<cranelift_codegen::ir::SigRef>,
     /// Dedicated Cranelift entry block holding the function parameters.
     param_block: Option<cranelift_codegen::ir::Block>,
     /// Reusable 16-byte stack slots for sequential `V128` helper/soft-fallback
@@ -237,10 +251,13 @@ impl CodeGenState {
             block_map: Vec::new(),
             var_map: Vec::new(),
             value_cache: Vec::new(),
+            local_def_block: Vec::new(),
             promoted_regs: [None; TOTAL_GUEST_REG_SLOTS],
             promoted_indices: Vec::with_capacity(32),
             written_promoted_indices: Vec::with_capacity(32),
             ctx_ptr: None,
+            memory_base: None,
+            tail_sig: None,
             param_block: None,
             v128_call_slots: Vec::with_capacity(4),
             host_call_conv: cranelift_codegen::isa::CallConv::SystemV,
@@ -252,14 +269,47 @@ impl CodeGenState {
         self.block_map.clear();
         self.var_map.clear();
         self.value_cache.clear();
+        self.local_def_block.clear();
         for &slot in &self.promoted_indices {
             self.promoted_regs[usize::from(slot)] = None;
         }
         self.promoted_indices.clear();
         self.written_promoted_indices.clear();
         self.ctx_ptr = None;
+        self.memory_base = None;
+        self.tail_sig = None;
         self.param_block = None;
         self.v128_call_slots.clear();
+    }
+
+    /// Returns whether `LocalVariable` `operand_id` is single-def and strictly
+    /// block-local (or defined in `param_block`) so it can bypass Cranelift SSA
+    /// `Variable` allocation via `value_cache`.
+    #[inline]
+    fn is_direct_local(&self, idx: u32) -> bool {
+        let tag = self
+            .local_def_block
+            .get(idx as usize)
+            .copied()
+            .unwrap_or(DEF_BLOCK_NEEDS_VAR);
+        tag != DEF_BLOCK_NONE && tag != DEF_BLOCK_NEEDS_VAR
+    }
+
+    /// Import (once per function) the `CallConv::Tail` guest signature
+    /// `fn(*mut u8) -> u64` for zero-stack-growth direct JIT chaining.
+    fn get_or_import_tail_sig(
+        &mut self,
+        builder: &mut FunctionBuilder,
+    ) -> cranelift_codegen::ir::SigRef {
+        if let Some(sig_ref) = self.tail_sig {
+            return sig_ref;
+        }
+        let mut sig = cranelift_codegen::ir::Signature::new(cranelift_codegen::isa::CallConv::Tail);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let sig_ref = builder.import_signature(sig);
+        self.tail_sig = Some(sig_ref);
+        sig_ref
     }
 
     /// Returns a reusable 16-byte aligned stack slot at `index` for the
@@ -358,9 +408,13 @@ pub fn compile_with_isa(
     isa: Arc<dyn TargetIsa>,
 ) -> Result<CompiledFunction, CodeGenError> {
     // -- 1. Build function signature -----------------------------------------
+    // On x86_64, Cranelift's `CallConv::Tail` matches `extern "sysv64"` for
+    // `fn(*mut u8) -> u64` (arg0 in `rdi`, retval in `rax`, identical SystemV
+    // callee-saved regs, 0 stack args) while enabling true zero-stack-growth
+    // `return_call_indirect` (`jmp rax`) JIT-to-JIT tail-call chaining.
     let call_conv =
         if cctx.options.contains(CompilerOptions::GUEST_ABI) && cfg!(target_arch = "x86_64") {
-            cranelift_codegen::isa::CallConv::SystemV
+            cranelift_codegen::isa::CallConv::Tail
         } else {
             isa.default_call_conv()
         };
@@ -459,77 +513,103 @@ impl RegScan {
     }
 }
 
-/// Promote all single-type guest registers touched in `cctx` to Cranelift SSA
-/// `Variable`s loaded once in `param_block`.
-fn promote_guest_registers(
-    cctx: &CompilerContext,
+/// Emit an inline `FastJitTable` lookup + zero-stack-growth `return_call_indirect`
+/// (`jmp rax`) for Tier-1 (`OPTIMIZE | GUEST_ABI`) exits on `x86_64`.
+///
+/// Decrements `NativeContext.counter` by 4 (returning to the Rust dispatcher
+/// every ~1,000 chained calls so preemption, stop flags, and block accounting
+/// stay responsive in microseconds) and chains only to already-promoted Tier-1
+/// targets (`(entry & 1) != 0`), so Tier-0/uncompiled/sentinel/out-of-range
+/// targets seamlessly return `target_pc` to the dispatcher.
+fn emit_fast_table_tail_chain(
     builder: &mut FunctionBuilder,
     state: &mut CodeGenState,
+    ctx_ptr: Value,
+    target_pc: Value,
 ) {
-    let Some(base) = state.ctx_ptr else {
-        return;
-    };
-    let cfg = &cctx.cfg;
-    if !cctx.options.contains(CompilerOptions::OPTIMIZE)
-        && cfg.blocks_count() > TIER0_PROMOTE_MAX_BLOCKS
-    {
-        return;
-    }
+    let blk_check_table = builder.create_block();
+    let blk_load_entry = builder.create_block();
+    let blk_do_chain = builder.create_block();
+    let blk_ret = builder.create_block();
 
-    let mut scan = [RegScan::Unused; TOTAL_GUEST_REG_SLOTS];
-    let mut written = [false; TOTAL_GUEST_REG_SLOTS];
+    // 1. Decrement budget counter; return to Rust dispatcher once exhausted.
+    let counter_off =
+        i32::try_from(NativeContext::counter_offset()).expect("counter offset fits in i32");
+    let cnt = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ctx_ptr, counter_off);
+    let new_cnt = builder.ins().iadd_imm(cnt, -4);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), new_cnt, ctx_ptr, counter_off);
+    let ok_cnt = builder.ins().icmp_imm(IntCC::SignedGreaterThan, new_cnt, 0);
+    builder
+        .ins()
+        .brif(ok_cnt, blk_check_table, &[], blk_ret, &[]);
 
-    let mut block_id = cfg.blocks_first();
-    while !block_id.is_none() {
-        let mut op_id = cfg.block(block_id).operations_first;
-        while !op_id.is_none() {
-            let op = cfg.operation(op_id);
-            for &src_id in &op.sources {
-                if !src_id.is_none() {
-                    let operand = cfg.operand(src_id);
-                    if operand.kind == OperandKind::Register {
-                        let reg = Register::unpack(operand.value);
-                        if let Some(slot) = guest_reg_slot(reg) {
-                            scan[slot].observe(operand.ty);
-                        }
-                    }
-                }
-            }
-            for &dest_id in &op.destinations {
-                if !dest_id.is_none() {
-                    let operand = cfg.operand(dest_id);
-                    if operand.kind == OperandKind::Register {
-                        let reg = Register::unpack(operand.value);
-                        if let Some(slot) = guest_reg_slot(reg) {
-                            scan[slot].observe(operand.ty);
-                            written[slot] = true;
-                        }
-                    }
-                }
-            }
-            op_id = op.list_next;
-        }
-        block_id = cfg.block(block_id).list_next;
-    }
+    // 2. Check target_pc alignment, non-Thumb mode (`TFlag == 0`), and bounds
+    //    against `FastJitTable` (`ft_len == 0` disables). Checking `TFlag`
+    //    allows 32-bit ARM (A32) code to safely use direct tail-call chaining
+    //    while falling back cleanly to Rust on any `BX`/`BLX` into Thumb mode.
+    builder.switch_to_block(blk_check_table);
+    let base_off = i32::try_from(NativeContext::fast_table_base_offset())
+        .expect("fast_table_base offset fits in i32");
+    let len_off = i32::try_from(NativeContext::fast_table_len_offset())
+        .expect("fast_table_len offset fits in i32");
+    let tflag_off = i32::try_from(NativeContext::get_register_offset(
+        crate::intermediate_repr::Register::new(
+            crate::state::PState::TFlag as i32,
+            crate::intermediate_repr::RegisterType::Flag,
+        ),
+    ))
+    .expect("TFlag offset fits in i32");
+    let ft_base = builder
+        .ins()
+        .load(types::I64, MemFlags::trusted(), ctx_ptr, base_off);
+    let ft_len = builder
+        .ins()
+        .load(types::I64, MemFlags::trusted(), ctx_ptr, len_off);
+    let tflag = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ctx_ptr, tflag_off);
+    let rel = builder.ins().isub(target_pc, ft_base);
+    let low_bits = builder.ins().band_imm(rel, 3);
+    let tflag64 = builder.ins().uextend(types::I64, tflag);
+    let mode_and_align = builder.ins().bor(low_bits, tflag64);
+    let idx = builder.ins().ushr_imm(rel, 2);
+    let in_range = builder.ins().icmp(IntCC::UnsignedLessThan, idx, ft_len);
+    let aligned = builder.ins().icmp_imm(IntCC::Equal, mode_and_align, 0);
+    let valid = builder.ins().band(in_range, aligned);
+    builder.ins().brif(valid, blk_load_entry, &[], blk_ret, &[]);
 
-    for slot in 0..TOTAL_GUEST_REG_SLOTS {
-        if let RegScan::Single(ir_ty) = scan[slot] {
-            let reg = register_from_slot(slot);
-            let offset = i32::try_from(NativeContext::get_register_offset(reg))
-                .expect("register offset fits in i32");
-            let cl_ty = to_cl_type(ir_ty);
-            let var = builder.declare_var(cl_ty);
-            let initial = builder.ins().load(cl_ty, MemFlags::trusted(), base, offset);
-            builder.def_var(var, initial);
-            state.promoted_regs[slot] = Some(PromotedReg { var, cl_ty, offset });
-            #[allow(clippy::cast_possible_truncation)]
-            let slot_u8 = slot as u8;
-            state.promoted_indices.push(slot_u8);
-            if written[slot] {
-                state.written_promoted_indices.push(slot_u8);
-            }
-        }
-    }
+    // 3. Load flat table slot and verify Tier-1 bit (`raw & 1 != 0`).
+    builder.switch_to_block(blk_load_entry);
+    let ptr_off = i32::try_from(NativeContext::fast_table_ptr_offset())
+        .expect("fast_table_ptr offset fits in i32");
+    let ft_ptr = builder
+        .ins()
+        .load(types::I64, MemFlags::trusted(), ctx_ptr, ptr_off);
+    let byte_off = builder.ins().ishl_imm(idx, 3);
+    let slot_addr = builder.ins().iadd(ft_ptr, byte_off);
+    let raw = builder
+        .ins()
+        .load(types::I64, MemFlags::trusted(), slot_addr, 0);
+    let is_tier1 = builder.ins().band_imm(raw, 1);
+    builder
+        .ins()
+        .brif(is_tier1, blk_do_chain, &[], blk_ret, &[]);
+
+    // 4. Tail-jump directly into the Tier-1 callee (`jmp rax`, zero stack growth).
+    builder.switch_to_block(blk_do_chain);
+    let fn_ptr = builder.ins().band_imm(raw, -2i64);
+    let sig_ref = state.get_or_import_tail_sig(builder);
+    builder
+        .ins()
+        .return_call_indirect(sig_ref, fn_ptr, &[ctx_ptr]);
+
+    // 5. Fallback: return target_pc to the Rust dispatcher.
+    builder.switch_to_block(blk_ret);
+    builder.ins().return_(&[target_pc]);
 }
 
 /// Store every written promoted guest register back to `NativeContext` (before
@@ -576,14 +656,13 @@ fn lower_cfg(
 ) -> Result<(), CodeGenError> {
     let cfg = &cctx.cfg;
 
-    // Emit the dedicated entry/param block: bind arguments (capturing the guest
-    // context pointer), promote guest registers into SSA variables, then jump
-    // to the CFG entry block.
+    // Emit the dedicated entry/param block: single-pass CFG analysis (arguments,
+    // hoisted `memory_base`, single-block `LocalVariable` classification, and
+    // guest register promotion), then jump to the CFG entry block.
     let param_block = state.param_block.expect("param block created");
     builder.switch_to_block(param_block);
     state.ctx_ptr = builder.block_params(param_block).first().copied();
-    bind_function_args(cctx, builder, state, param_block);
-    promote_guest_registers(cctx, builder, state);
+    analyze_and_setup_entry(cctx, builder, state, param_block);
     let cfg_entry = state
         .get_block(cfg.entry().index())
         .expect("cfg entry block");
@@ -618,15 +697,12 @@ fn lower_cfg(
     Ok(())
 }
 
-/// Bind function argument values (from block params) to our IR variables.
-///
-/// Defines a variable for every `LoadArgument` op *anywhere* in the function,
-/// not just in the entry block: a guest `RET` in a later block loads the context
-/// pointer (argument 0) via `LoadArgument`, and that must resolve to the real
-/// parameter rather than an undefined value. The definitions are emitted while
-/// switched to the entry block, whose parameters dominate all blocks, so uses in
-/// any block are valid.
-fn bind_function_args(
+/// Single-pass entry setup: classifies `LocalVariable`s for direct SSA value
+/// bypass, binds `LoadArgument` operands, hoists `NativeContext.memory_base`
+/// once as an immutable readonly load, and promotes guest registers into SSA
+/// `Variable`s.
+#[allow(clippy::too_many_lines)]
+fn analyze_and_setup_entry(
     cctx: &CompilerContext,
     builder: &mut FunctionBuilder,
     state: &mut CodeGenState,
@@ -634,32 +710,150 @@ fn bind_function_args(
 ) {
     let cfg = &cctx.cfg;
     let params = builder.block_params(entry_block).to_vec();
+    let do_promote = state.ctx_ptr.is_some()
+        && (cctx.options.contains(CompilerOptions::OPTIMIZE)
+            || cfg.blocks_count() <= TIER0_PROMOTE_MAX_BLOCKS);
 
-    // Walk every block looking for LoadArgument instructions.
+    let mut scan = [RegScan::Unused; TOTAL_GUEST_REG_SLOTS];
+    let mut written = [false; TOTAL_GUEST_REG_SLOTS];
+    let mut uses_memory_base = false;
+    let mut load_args: Vec<(OperandId, usize)> = Vec::new();
+
+    let ensure_local_slot = |defs: &mut Vec<u32>, idx: usize| {
+        if idx >= defs.len() {
+            defs.resize(idx + 1, DEF_BLOCK_NONE);
+        }
+    };
+
+    // Single linear pass over all CFG operations.
     let mut block_id = cfg.blocks_first();
     while !block_id.is_none() {
+        let bidx = block_id.index();
         let mut op_id = cfg.block(block_id).operations_first;
         while !op_id.is_none() {
             let op = cfg.operation(op_id);
-            if op.instruction == Instruction::LoadArgument {
-                let dest_id = op.destination();
-                let arg_idx_id = op.get_source(0);
-                let arg_idx_operand = cfg.operand(arg_idx_id);
+            let inst = op.instruction;
+            if inst == Instruction::LoadMemoryBase {
+                uses_memory_base = true;
+            }
+            for &src_id in &op.sources {
+                if src_id.is_none() {
+                    continue;
+                }
+                let operand = cfg.operand(src_id);
+                match operand.kind {
+                    OperandKind::Register if do_promote => {
+                        let reg = Register::unpack(operand.value);
+                        if let Some(slot) = guest_reg_slot(reg) {
+                            scan[slot].observe(operand.ty);
+                        }
+                    }
+                    OperandKind::LocalVariable => {
+                        let idx = src_id.index() as usize;
+                        ensure_local_slot(&mut state.local_def_block, idx);
+                        let cur = state.local_def_block[idx];
+                        if cur != bidx && cur != DEF_BLOCK_PARAM {
+                            state.local_def_block[idx] = DEF_BLOCK_NEEDS_VAR;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for &dest_id in &op.destinations {
+                if dest_id.is_none() {
+                    continue;
+                }
+                let operand = cfg.operand(dest_id);
+                match operand.kind {
+                    OperandKind::Register if do_promote => {
+                        let reg = Register::unpack(operand.value);
+                        if let Some(slot) = guest_reg_slot(reg) {
+                            scan[slot].observe(operand.ty);
+                            written[slot] = true;
+                        }
+                    }
+                    OperandKind::LocalVariable => {
+                        let idx = dest_id.index() as usize;
+                        ensure_local_slot(&mut state.local_def_block, idx);
+                        if inst == Instruction::LoadArgument {
+                            let arg_idx_operand = cfg.operand(op.get_source(0));
+                            if arg_idx_operand.kind == OperandKind::Constant {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let arg_i = arg_idx_operand.value as usize;
+                                if arg_i < params.len() {
+                                    load_args.push((dest_id, arg_i));
+                                    if state.local_def_block[idx] == DEF_BLOCK_NONE {
+                                        state.local_def_block[idx] = DEF_BLOCK_PARAM;
+                                    } else {
+                                        state.local_def_block[idx] = DEF_BLOCK_NEEDS_VAR;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if state.local_def_block[idx] == DEF_BLOCK_NONE {
+                            state.local_def_block[idx] = bidx;
+                        } else {
+                            state.local_def_block[idx] = DEF_BLOCK_NEEDS_VAR;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            op_id = op.list_next;
+        }
+        block_id = cfg.block(block_id).list_next;
+    }
 
-                if arg_idx_operand.kind == OperandKind::Constant {
+    // Bind `LoadArgument` operands directly in `param_block` (dominates all blocks).
+    for (dest_id, arg_i) in load_args {
+        let val = params[arg_i];
+        if state.is_direct_local(dest_id.index()) {
+            state.set_cached_value(dest_id.index(), val);
+        } else {
+            let cl_ty = to_cl_type(cfg.operand(dest_id).ty);
+            let var = state.get_or_create_var(dest_id, cl_ty, builder);
+            builder.def_var(var, val);
+        }
+    }
+
+    // Hoist immutable `NativeContext.memory_base` once in `param_block`.
+    if uses_memory_base {
+        if let Some(base) = state.ctx_ptr {
+            let offset = i32::try_from(NativeContext::memory_base_offset())
+                .expect("memory_base offset fits in i32");
+            let mem_base = builder.ins().load(
+                types::I64,
+                MemFlags::trusted().with_readonly(),
+                base,
+                offset,
+            );
+            state.memory_base = Some(mem_base);
+        }
+    }
+
+    // Promote single-type guest architectural registers into SSA `Variable`s.
+    if do_promote {
+        if let Some(base) = state.ctx_ptr {
+            for slot in 0..TOTAL_GUEST_REG_SLOTS {
+                if let RegScan::Single(ir_ty) = scan[slot] {
+                    let reg = register_from_slot(slot);
+                    let offset = i32::try_from(NativeContext::get_register_offset(reg))
+                        .expect("register offset fits in i32");
+                    let cl_ty = to_cl_type(ir_ty);
+                    let var = builder.declare_var(cl_ty);
+                    let initial = builder.ins().load(cl_ty, MemFlags::trusted(), base, offset);
+                    builder.def_var(var, initial);
+                    state.promoted_regs[slot] = Some(PromotedReg { var, cl_ty, offset });
                     #[allow(clippy::cast_possible_truncation)]
-                    let idx = arg_idx_operand.value as usize;
-                    if idx < params.len() {
-                        let dest_operand = cfg.operand(dest_id);
-                        let cl_ty = to_cl_type(dest_operand.ty);
-                        let var = state.get_or_create_var(dest_id, cl_ty, builder);
-                        builder.def_var(var, params[idx]);
+                    let slot_u8 = slot as u8;
+                    state.promoted_indices.push(slot_u8);
+                    if written[slot] {
+                        state.written_promoted_indices.push(slot_u8);
                     }
                 }
             }
-            op_id = cfg.operation(op_id).list_next;
         }
-        block_id = cfg.block(block_id).list_next;
     }
 }
 
@@ -847,6 +1041,10 @@ fn define_dest(
                 operand.ty
             );
         }
+    }
+    if operand.kind == OperandKind::LocalVariable && state.is_direct_local(dest_id.index()) {
+        state.set_cached_value(dest_id.index(), val);
+        return;
     }
     let var = state.get_or_create_var(dest_id, cl_ty, builder);
     builder.def_var(var, val);
@@ -1218,6 +1416,20 @@ fn lower_operation(
                 let s0 = op.get_source(0);
                 let val = resolve_operand(cfg, builder, state, s0);
                 flush_guest_registers(builder, state);
+                let is_const_zero = {
+                    let opnd = cfg.operand(s0);
+                    opnd.kind == OperandKind::Constant && opnd.value == 0
+                };
+                if !is_const_zero
+                    && cfg!(target_arch = "x86_64")
+                    && cctx.options.contains(CompilerOptions::GUEST_ABI)
+                    && cctx.options.contains(CompilerOptions::OPTIMIZE)
+                {
+                    if let Some(ctx_ptr) = state.ctx_ptr {
+                        emit_fast_table_tail_chain(builder, state, ctx_ptr, val);
+                        return Ok(());
+                    }
+                }
                 builder.ins().return_(&[val]);
             }
         }
@@ -1236,17 +1448,22 @@ fn lower_operation(
             }
         }
 
-        // -- Argument loading -----------------------------------------------
+        // -- Argument / memory-base loading ---------------------------------
         Instruction::LoadArgument => {
-            // Already handled in bind_function_args; but if we encounter it
-            // during normal lowering, just produce the variable read.
-            if !dest_id.is_none() {
+            // Already bound in `analyze_and_setup_entry`.
+            if !dest_id.is_none() && !state.is_direct_local(dest_id.index()) {
                 let dest_operand = cfg.operand(dest_id);
                 let cl_ty = to_cl_type(dest_operand.ty);
                 let var = state.get_or_create_var(dest_id, cl_ty, builder);
                 let val = builder.use_var(var);
                 state.set_cached_value(dest_id.index(), val);
             }
+        }
+        Instruction::LoadMemoryBase => {
+            let val = state
+                .memory_base
+                .unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
+            define_dest(cfg, builder, state, dest_id, val);
         }
 
         // -- Compare-and-swap (atomics) ------------------------------------

@@ -244,6 +244,34 @@ pub struct Buffer {
 // Dirty sentinel: u64::MAX means "no dirty region".
 const NO_DIRTY: u64 = u64::MAX;
 
+thread_local! {
+    /// Reusable per-thread scratch buffer for guest->host buffer uploads
+    /// (eliminates both per-sync heap allocations and repeated stack zeroing).
+    static BUFFER_SYNC_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Read `len` bytes from `phys` at `addr` into a reusable thread-local scratch
+/// buffer and pass the slice to `upload` (falling back to a direct `get_span`
+/// only for huge `> 256 KiB` uploads so thread-local memory stays bounded).
+#[inline]
+fn with_sync_bytes(phys: &PhysicalMemory, addr: u64, len: usize, upload: impl FnOnce(&[u8])) {
+    if len <= 256 * 1024 {
+        BUFFER_SYNC_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            let slice = &mut buf[..len];
+            phys.read_bytes(addr, slice);
+            upload(slice);
+        });
+    } else {
+        let data = phys.get_span(addr, len, false);
+        upload(&data);
+    }
+}
+
 impl Buffer {
     /// Creates a new GPU buffer.
     #[allow(clippy::too_many_arguments)]
@@ -451,12 +479,11 @@ impl Buffer {
                             ranges.exclude_modified_regions(self.address, buf_size, &load_fn);
                         } else {
                             self.backing_state.write().record_set();
-                            let data = self.physical_memory.get_span(
-                                self.address,
-                                buf_size as usize,
-                                false,
-                            );
-                            self.renderer.set_buffer_data(self.handle(), 0, &data);
+                            let len = buf_size as usize;
+                            let handle = self.handle();
+                            with_sync_bytes(&self.physical_memory, self.address, len, |bytes| {
+                                self.renderer.set_buffer_data(handle, 0, bytes);
+                            });
                             if !self.context.supports_sparse_buffer() {
                                 self.copy_to_dependant_virtual_buffers(self.address, buf_size);
                             }
@@ -494,10 +521,11 @@ impl Buffer {
     fn load_region(&self, m_address: u64, m_size: u64) {
         self.backing_state.write().record_set();
         let offset = (m_address - self.address) as i32;
-        let data = self
-            .physical_memory
-            .get_span(m_address, m_size as usize, false);
-        self.renderer.set_buffer_data(self.handle(), offset, &data);
+        let len = m_size as usize;
+        let handle = self.handle();
+        with_sync_bytes(&self.physical_memory, m_address, len, |bytes| {
+            self.renderer.set_buffer_data(handle, offset, bytes);
+        });
         if !self.context.supports_sparse_buffer() {
             self.copy_to_dependant_virtual_buffers(m_address, m_size);
         }

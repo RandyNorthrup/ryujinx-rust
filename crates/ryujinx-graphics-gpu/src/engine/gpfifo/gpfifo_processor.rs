@@ -75,6 +75,29 @@ pub trait ProcessorContext {
         argument: i32,
         fifo_class: &mut GPFifoClass,
     );
+    /// Batched register write for contiguous engine method bursts on subchannel 0
+    /// (`offset` in `0x60..0xe00`). Default implementation falls back to per-word
+    /// [`Self::write_subchannel`] calls.
+    fn write_subchannel0_batch(
+        &self,
+        start_method: i32,
+        non_incrementing: bool,
+        increment_once: bool,
+        data: &[i32],
+        fifo_class: &mut GPFifoClass,
+    ) {
+        let mut method = start_method;
+        let mut non_inc = non_incrementing;
+        for &arg in data {
+            self.write_subchannel(0, method * 4, arg, fifo_class);
+            if !non_inc {
+                method += 1;
+            }
+            if increment_once {
+                non_inc = true;
+            }
+        }
+    }
     /// Bulk load inline data to a subchannel engine.
     fn load_inline_data(&self, subchannel: i32, data: &[i32]);
     /// Fast constant buffer update on subchannel 0 (3D class).
@@ -169,6 +192,43 @@ impl GPFifoProcessor {
                 if self.try_fast_i2m_buffer_update(command_buffer, &mut index, ctx) {
                     index += 1;
                     continue;
+                }
+
+                // Batch contiguous subchannel-0 (3D) method bursts that stay
+                // entirely within the engine register range (`0x60..0xe00`) so
+                // the channel context locks `ThreeDClass` once per burst
+                // instead of per 32-bit register word.
+                if self.dma_state.sub_channel == 0
+                    && self.dma_state.method_count > 1
+                    && self.dma_state.method >= 0x60
+                    && self.dma_state.method < 0xe00
+                {
+                    let available = (command_buffer.len() - index) as i32;
+                    let mut count = self.dma_state.method_count.min(available);
+                    if !self.dma_state.non_incrementing && !self.dma_state.increment_once {
+                        count = count.min(0xe00 - self.dma_state.method);
+                    }
+                    if count > 1 {
+                        let slice = &command_buffer[index..index + count as usize];
+                        ctx.write_subchannel0_batch(
+                            self.dma_state.method,
+                            self.dma_state.non_incrementing,
+                            self.dma_state.increment_once,
+                            slice,
+                            &mut self.fifo_class,
+                        );
+                        if !self.dma_state.non_incrementing {
+                            if self.dma_state.increment_once {
+                                self.dma_state.method += 1;
+                                self.dma_state.non_incrementing = true;
+                            } else {
+                                self.dma_state.method += count;
+                            }
+                        }
+                        self.dma_state.method_count -= count;
+                        index += count as usize;
+                        continue;
+                    }
                 }
 
                 let is_last = self.dma_state.method_count <= 1;

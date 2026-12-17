@@ -23,6 +23,16 @@ pub const INSTRUCTION_SIZE: u64 = 4;
 /// discovery (a runaway block should not decode forever).
 const BLOCK_INSTRUCTION_CAP: usize = 4096;
 
+/// Maximum byte displacement from the function entry / branch site for an
+/// unconditional `B` to be treated as an intra-function jump rather than a
+/// tail call into another function. Bounding this prevents duplicating shared
+/// callees (`memcpy`, C++ thunks, shared epilogues) into hundreds of callers.
+const MAX_UNCOND_BRANCH_DIST: u64 = 0x1000;
+
+/// Maximum byte displacement from the function entry for a conditional branch
+/// to be followed intra-function (prevents huge cold-tail outlining explosions).
+const MAX_COND_BRANCH_DIST: u64 = 0x4000;
+
 /// A decoded basic block: a run of instructions ending in a branch/exception.
 #[derive(Debug, Clone)]
 pub struct Block {
@@ -121,24 +131,33 @@ pub const fn direct_branch_target(op: &OpCode) -> Option<u64> {
     }
 }
 
-/// Static successor addresses of a decoded block: the next block-start
-/// addresses reachable from its terminator.
+/// Static intra-function successor addresses of a decoded block: the next
+/// block-start addresses reachable from its terminator.
 ///
-/// - `B` (unconditional): the branch target.
-/// - `B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`: the branch target *and* the
-///   fall-through (the conditional skips or takes the branch).
+/// - `B` (unconditional): the branch target when within [`MAX_UNCOND_BRANCH_DIST`]
+///   of both `entry` and the branch block (distant jumps are tail calls that
+///   exit cleanly via the fast-table tail-call chain).
+/// - `B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`: the branch target (within
+///   [`MAX_COND_BRANCH_DIST`] of `entry`) *and* the fall-through.
 /// - `BL`/`BLR`/`RET`/`BR`/`BRK`/`UND`: none -- these leave the current
-///   translated unit via the dispatcher.
+///   translated unit via the dispatcher/fast-table.
 /// - `SVC` and any non-terminator that hit the cap: the fall-through.
-fn block_successors(block: &Block) -> Vec<u64> {
+fn block_successors(block: &Block, entry: u64) -> Vec<u64> {
     let Some(last) = block.op_codes.last() else {
         return Vec::new();
     };
     let end = block.end_address();
     match last.inst_name() {
-        InstName::B => direct_branch_target(last).into_iter().collect(),
+        InstName::B => direct_branch_target(last)
+            .filter(|&t| {
+                t.abs_diff(block.address) <= MAX_UNCOND_BRANCH_DIST
+                    && t.abs_diff(entry) <= MAX_COND_BRANCH_DIST
+            })
+            .into_iter()
+            .collect(),
         InstName::B_Cond | InstName::Cbz | InstName::Cbnz | InstName::Tbz | InstName::Tbnz => {
             direct_branch_target(last)
+                .filter(|&t| t.abs_diff(entry) <= MAX_COND_BRANCH_DIST)
                 .into_iter()
                 .chain([end])
                 .collect()
@@ -228,7 +247,7 @@ pub fn decode_function(
         }
         decoded += block.len();
         let succs = if decoded < max_instructions {
-            block_successors(&block)
+            block_successors(&block, entry)
         } else {
             Vec::new()
         };
@@ -371,14 +390,23 @@ pub fn decode_a32_single_block(
 }
 
 /// Static successor addresses of a decoded `AArch32`/Thumb block.
-fn a32_block_successors(block: &Arm32Block) -> Vec<u64> {
+fn a32_block_successors(block: &Arm32Block, entry: u64) -> Vec<u64> {
     let Some(&(last, _)) = block.op_codes.last() else {
         return Vec::new();
     };
     let mut succs = Vec::with_capacity(2);
     if !last.is_call() {
         if let Some(target) = last.direct_branch_target() {
-            succs.push(target);
+            let max_dist = if last.is_unconditional_branch() {
+                MAX_UNCOND_BRANCH_DIST
+            } else {
+                MAX_COND_BRANCH_DIST
+            };
+            if target.abs_diff(block.address) <= max_dist
+                && target.abs_diff(entry) <= MAX_COND_BRANCH_DIST
+            {
+                succs.push(target);
+            }
         }
     }
     if block.falls_through() {
@@ -390,8 +418,8 @@ fn a32_block_successors(block: &Arm32Block) -> Vec<u64> {
 /// Decode a whole `AArch32` (ARM or Thumb) function reachable from `entry` by
 /// following intra-function direct branches and fall-through edges.
 ///
-/// Mirrors C# `Decoder.Decode` with split-aware leader discovery and proper
-/// variable-length Thumb (2/4 byte) + `IT`-block boundary handling.
+/// Mirrors C# `Decoder.Decode` with single-pass split-aware leader discovery
+/// and proper variable-length Thumb (2/4 byte) + `IT`-block boundary handling.
 #[must_use]
 pub fn decode_a32_function(
     table: &OpCodeTableArm32,
@@ -401,15 +429,56 @@ pub fn decode_a32_function(
     read: impl Fn(u64) -> Option<u32>,
 ) -> Vec<Arm32Block> {
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
-    let mut visited: BTreeSet<u64> = BTreeSet::new();
+    let mut blocks: BTreeMap<u64, Arm32Block> = BTreeMap::new();
     leaders.insert(entry);
     let mut worklist = vec![entry];
     let mut decoded = 0usize;
     let single_block_cap = max_instructions.clamp(64, BLOCK_INSTRUCTION_CAP);
 
+    // Split an already-decoded A32/Thumb block at an instruction boundary
+    // without re-decoding its tail (respecting variable-length 2/4 byte Thumb).
+    let split_if_interior = |blocks: &mut BTreeMap<u64, Arm32Block>, target: u64| -> bool {
+        let Some((&_prev_addr, prev_block)) = blocks.range_mut(..target).next_back() else {
+            return false;
+        };
+        if target >= prev_block.end_address {
+            return false;
+        }
+        // Only split cleanly when `target` lands on an exact decoded instruction
+        // start outside an active IT-block interior.
+        let Some(split_idx) = prev_block
+            .op_codes
+            .iter()
+            .position(|(inst, _)| inst.address() == target)
+        else {
+            return false;
+        };
+        if split_idx == 0 {
+            return false;
+        }
+        let orig_end = prev_block.end_address;
+        let orig_last_it = prev_block.last_in_it_block;
+        let tail = prev_block.op_codes.split_off(split_idx);
+        prev_block.end_address = target;
+        prev_block.last_in_it_block = false;
+        blocks.insert(
+            target,
+            Arm32Block {
+                address: target,
+                end_address: orig_end,
+                op_codes: tail,
+                last_in_it_block: orig_last_it,
+            },
+        );
+        true
+    };
+
     while let Some(addr) = worklist.pop() {
         if decoded >= max_instructions {
             break;
+        }
+        if blocks.contains_key(&addr) || split_if_interior(&mut blocks, addr) {
+            continue;
         }
         let limit = leaders
             .range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded))
@@ -420,28 +489,22 @@ pub fn decode_a32_function(
         if block.is_empty() {
             continue;
         }
-        visited.insert(addr);
         decoded += block.len();
-        if decoded >= max_instructions {
-            break;
-        }
-        for succ in a32_block_successors(&block) {
-            if read(succ).is_some() && leaders.insert(succ) {
+        let succs = if decoded < max_instructions {
+            a32_block_successors(&block, entry)
+        } else {
+            Vec::new()
+        };
+        blocks.insert(addr, block);
+        for succ in succs {
+            if read(succ).is_some() && leaders.insert(succ) && !split_if_interior(&mut blocks, succ)
+            {
                 worklist.push(succ);
             }
         }
     }
 
-    let sorted: Vec<u64> = visited.into_iter().collect();
-    let mut blocks = Vec::with_capacity(sorted.len());
-    for (i, &start) in sorted.iter().enumerate() {
-        let limit = sorted.get(i + 1).copied().unwrap_or(u64::MAX);
-        let block = decode_a32_single_block(table, start, is_thumb, limit, single_block_cap, &read);
-        if !block.is_empty() {
-            blocks.push(block);
-        }
-    }
-    blocks
+    blocks.into_values().collect()
 }
 
 #[cfg(test)]

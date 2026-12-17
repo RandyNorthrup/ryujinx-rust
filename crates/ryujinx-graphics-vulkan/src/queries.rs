@@ -9,6 +9,7 @@
 //! `report()` (or pool wraparound) flushes the GPU once and folds all recorded
 //! slots via `vkGetQueryPoolResults`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -19,7 +20,7 @@ use crate::device::VulkanDevice;
 
 /// Number of query slots allocated per counter type so draws can batch without
 /// stalling on every draw.
-const QUERY_POOL_SLOTS: u32 = 1024;
+const QUERY_POOL_SLOTS: u32 = 4096;
 
 /// The Vulkan query type and pipeline-statistic flags that record `counter_type`.
 #[must_use]
@@ -231,8 +232,14 @@ fn accumulate(accumulated: u64, count: u64, divisor: f64) -> u64 {
 
 /// Per-[`CounterType`] hardware-counter manager supporting batched draws across
 /// multi-slot query pools.
+///
+/// Counters start lazily disabled (matching C# `Counters.cs`): zero hardware
+/// query commands or GPU drain stalls are issued until a title actually calls
+/// `reset_counter` / `report_counter` (or records an active transform-feedback draw).
 pub struct VulkanCounters {
     device: Arc<VulkanDevice>,
+    /// Lock-free fast-path flag: `false` until at least one counter is active.
+    any_active: AtomicBool,
     inner: Mutex<CountersInner>,
 }
 
@@ -245,6 +252,7 @@ struct CountersInner {
 #[allow(clippy::struct_excessive_bools)]
 struct RegularCounter {
     pool: Option<VulkanQueryPool>,
+    active: bool,
     precise: bool,
     indexed: bool,
     /// Number of slots recorded since the last drain/reset (`0..=QUERY_POOL_SLOTS`).
@@ -259,11 +267,11 @@ struct RegularCounter {
 
 impl RegularCounter {
     const fn is_full(&self) -> bool {
-        self.pool.is_some() && self.used_slots >= QUERY_POOL_SLOTS
+        self.active && self.pool.is_some() && self.used_slots >= QUERY_POOL_SLOTS
     }
 
     fn pending_reset(&self) -> Option<(vk::QueryPool, u32)> {
-        if self.needs_reset {
+        if self.active && self.needs_reset {
             self.pool.as_ref().map(|p| (p.handle(), p.count()))
         } else {
             None
@@ -271,6 +279,9 @@ impl RegularCounter {
     }
 
     fn take_slot(&mut self) -> Option<DrawQuery> {
+        if !self.active {
+            return None;
+        }
         let pool = self.pool.as_ref()?;
         let slot = self.used_slots;
         self.used_slots += 1;
@@ -340,6 +351,7 @@ impl VulkanCounters {
             let has_pool = pool.is_some();
             RegularCounter {
                 pool,
+                active: false,
                 precise,
                 indexed,
                 used_slots: 0,
@@ -351,6 +363,7 @@ impl VulkanCounters {
         };
         Ok(Self {
             device: Arc::clone(device),
+            any_active: AtomicBool::new(false),
             inner: Mutex::new(CountersInner {
                 occlusion: new_counter(
                     make_pool(CounterType::SamplesPassed)?,
@@ -369,20 +382,32 @@ impl VulkanCounters {
 
     /// Reserve slots for one draw on the active batched command buffer.
     ///
-    /// Returns `(pools_to_reset_outside_rp, queries_for_draw)`. If any pool has
-    /// filled all 64 slots, flushes the GPU once and folds the completed batch
-    /// before handing out slot 0 again.
+    /// Lock-free zero-allocation fast path when no hardware counters have been
+    /// activated and transform feedback is inactive.
     ///
     /// # Panics
     ///
     /// Panics if the counter lock is poisoned.
     #[must_use]
-    pub fn begin_batched_draw(&self) -> (Vec<(vk::QueryPool, u32)>, Vec<DrawQuery>) {
+    pub fn begin_batched_draw(
+        &self,
+        tf_active: bool,
+    ) -> (Vec<(vk::QueryPool, u32)>, Vec<DrawQuery>) {
+        if !tf_active && !self.any_active.load(Ordering::Acquire) {
+            return (Vec::new(), Vec::new());
+        }
         let needs_drain = {
-            let inner = self.inner.lock().expect("counter lock");
+            let mut inner = self.inner.lock().expect("counter lock");
+            if tf_active
+                && !inner.transform_feedback.active
+                && inner.transform_feedback.pool.is_some()
+            {
+                inner.transform_feedback.active = true;
+                self.any_active.store(true, Ordering::Release);
+            }
             inner.occlusion.is_full()
                 || inner.primitives.is_full()
-                || inner.transform_feedback.is_full()
+                || (tf_active && inner.transform_feedback.is_full())
         };
         if needs_drain {
             let _ = self.device.flush_and_wait();
@@ -395,7 +420,11 @@ impl VulkanCounters {
         let resets: Vec<(vk::QueryPool, u32)> = [
             inner.occlusion.pending_reset(),
             inner.primitives.pending_reset(),
-            inner.transform_feedback.pending_reset(),
+            if tf_active {
+                inner.transform_feedback.pending_reset()
+            } else {
+                None
+            },
         ]
         .into_iter()
         .flatten()
@@ -403,7 +432,11 @@ impl VulkanCounters {
         let queries: Vec<DrawQuery> = [
             inner.occlusion.take_slot(),
             inner.primitives.take_slot(),
-            inner.transform_feedback.take_slot(),
+            if tf_active {
+                inner.transform_feedback.take_slot()
+            } else {
+                None
+            },
         ]
         .into_iter()
         .flatten()
@@ -446,7 +479,16 @@ impl VulkanCounters {
     #[must_use]
     pub fn report(&self, counter_type: CounterType, divisor: f64) -> u64 {
         let has_used = {
-            let inner = self.inner.lock().expect("counter lock");
+            let mut inner = self.inner.lock().expect("counter lock");
+            let target = match counter_type {
+                CounterType::SamplesPassed => &mut inner.occlusion,
+                CounterType::PrimitivesGenerated => &mut inner.primitives,
+                CounterType::TransformFeedbackPrimitivesWritten => &mut inner.transform_feedback,
+            };
+            if !target.active && target.pool.is_some() {
+                target.active = true;
+                self.any_active.store(true, Ordering::Release);
+            }
             inner.occlusion.used_slots > 0
                 || inner.primitives.used_slots > 0
                 || inner.transform_feedback.used_slots > 0
@@ -479,10 +521,19 @@ impl VulkanCounters {
         // resetting `used_slots = 0` and setting `needs_reset = true` schedules
         // an asynchronous `vkCmdResetQueryPool` outside the next render pass.
         let mut inner = self.inner.lock().expect("counter lock");
-        match counter_type {
-            CounterType::SamplesPassed => inner.occlusion.reset(),
-            CounterType::PrimitivesGenerated => inner.primitives.reset(),
-            CounterType::TransformFeedbackPrimitivesWritten => inner.transform_feedback.reset(),
+        let target = match counter_type {
+            CounterType::SamplesPassed => &mut inner.occlusion,
+            CounterType::PrimitivesGenerated => &mut inner.primitives,
+            CounterType::TransformFeedbackPrimitivesWritten => &mut inner.transform_feedback,
+        };
+        target.reset();
+        let has_pool = target.pool.is_some();
+        if has_pool {
+            target.active = true;
+        }
+        drop(inner);
+        if has_pool {
+            self.any_active.store(true, Ordering::Release);
         }
     }
 }

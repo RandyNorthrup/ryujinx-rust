@@ -30,6 +30,11 @@ fn create_isa(opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
         .set("opt_level", opt_level)
         .map_err(|e| e.to_string())?;
     flag_builder.enable("is_pic").map_err(|e| e.to_string())?;
+    // Cranelift's x64 `CallConv::Tail` + `return_call_indirect` requires
+    // frame pointers to be preserved on tail-calling functions.
+    flag_builder
+        .set("preserve_frame_pointers", "true")
+        .map_err(|e| e.to_string())?;
     // JIT frames do not register Windows/ELF unwind tables (`UnwindInfo::default()`),
     // so skip generating per-function unwind records.
     flag_builder

@@ -1021,9 +1021,9 @@ const L1_CACHE_MASK: usize = L1_CACHE_SLOTS - 1;
 const L1_EMPTY_KEY: u64 = u64::MAX;
 /// Number of executions of a Tier-0 function before requesting background Tier-1
 /// optimizing recompilation (`opt_level = "speed"` + full SSA register promotion).
-const TIER1_PROMOTE_HITS: u32 = 512;
+const TIER1_PROMOTE_HITS: u32 = 384;
 /// Exact-tag hit threshold for per-thread Tier-0 counters on the flat fast-table path.
-const TIER1_PROMOTE_HITS_U16: u16 = 512;
+const TIER1_PROMOTE_HITS_U16: u16 = 384;
 /// How often a Tier-0 L1 entry peeks L2 for a completed Tier-1 upgrade.
 const TIER1_REFRESH_MASK: u32 = 0xFF;
 
@@ -1651,11 +1651,7 @@ impl SysmoduleExecutor {
         let time_manager = build_time_manager(&kernel, &space, &sched_notify);
         let translator = Arc::new(Translator::new());
         let jit_l2: JitL2Cache = Arc::new(RwLock::new(HashMap::with_capacity(8192)));
-        let fast_table = if is_64bit {
-            FastJitTable::new(image_base, image_end).map(Arc::new)
-        } else {
-            None
-        };
+        let fast_table = FastJitTable::new(image_base, image_end).map(Arc::new);
         let build_fp = current_binary_fingerprint();
         if let Some(ref pptc_path) = pptc_cache_path {
             let loaded = load_pptc_native_cache(
@@ -1789,6 +1785,23 @@ impl SysmoduleExecutor {
             }
         };
         let final_space = Arc::clone(&shared.space);
+        #[allow(clippy::cast_precision_loss)]
+        if ryujinx_common::performance_counter::perf_prof::enabled() {
+            let s = ryujinx_common::performance_counter::perf_prof::snapshot();
+            let blocks = shared.blocks.load(Ordering::Relaxed);
+            let l2_cnt = shared.jit_l2.read().map_or(0, |g| g.len());
+            let jit_cnt =
+                ryujinx_common::performance_counter::PerformanceCounter::jit_compile_count() / 2;
+            let jit_ms =
+                ryujinx_common::performance_counter::PerformanceCounter::jit_compile_total_ns()
+                    as f64
+                    / 1e6;
+            eprintln!(
+                "[prof-cpu-sum] blocks={blocks} l2_funcs={l2_cnt} jit_t0={jit_cnt}({jit_ms:.1}ms) jit_t1={}({:.1}ms)",
+                s.tier1_cnt,
+                s.tier1_ns as f64 / 1e6,
+            );
+        }
         if let Some(ref pptc_path) = pptc_cache_path {
             save_pptc_native_cache(
                 pptc_path,
@@ -1808,11 +1821,10 @@ impl SysmoduleExecutor {
     }
 }
 
-/// Magic header for on-disk native-code PPTC caches (version 5: stores
-/// position-independent native machine code directly for zero-compile warm
-/// boots, guarded by a trailing 64-bit `XXH3` integrity checksum for ~20 GB/s
-/// validation and automatic corruption quarantine/recovery).
-const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC5";
+/// Magic header for on-disk native-code PPTC caches (version 6: `CallConv::Tail`
+/// direct JIT-to-JIT tail-call chaining + hoisted `memory_base` + bounded decoder,
+/// guarded by a trailing 64-bit `XXH3` integrity checksum).
+const PPTC_MAGIC: &[u8; 8] = b"RYUPPTC6";
 
 /// 64-bit `XXH3` checksum over PPTC payload bytes for fast corruption detection.
 fn pptc_checksum(data: &[u8]) -> u64 {
@@ -2138,6 +2150,8 @@ fn spawn_tier1_workers(
                             thread::sleep(Duration::from_millis(2));
                         }
                         let epoch_before = jit_epoch.load(Ordering::Acquire);
+                        let t1_start = ryujinx_common::performance_counter::perf_prof::enabled()
+                            .then(std::time::Instant::now);
                         let translated =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 if is_64bit {
@@ -2146,6 +2160,11 @@ fn spawn_tier1_workers(
                                     translator.translate_a32_function(pc, is_thumb, true, &read)
                                 }
                             }));
+                        if let Some(t0) = t1_start {
+                            ryujinx_common::performance_counter::perf_prof::record_tier1(
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
                         if let Ok(Ok(func)) = translated {
                             let fn_ptr = func.func();
                             let mut l2 = jit_l2.write().expect("jit_l2");
@@ -3297,6 +3316,12 @@ fn run_guest_fast_loop(
     // falsely promote cold functions to background Tier-1 compilation.
     let mut tier0_hits = vec![(0u32, 0u16); 4096].into_boxed_slice();
     let mut l1_epoch = shared.jit_epoch.load(Ordering::Acquire);
+    // Arm direct Tier-1 JIT-to-JIT tail-call chaining for both 64-bit and 32-bit
+    // ARM guest code (`emit_fast_table_tail_chain` checks `TFlag == 0` so A32->Thumb
+    // transitions seamlessly return to the Rust dispatcher).
+    if let Some(ft) = fast_table {
+        ctx.set_fast_table(ft.ptr as u64, ft.image_base, ft.len as u64);
+    }
 
     while !shared.stop.load(Ordering::Relaxed) {
         if (activity.sched_flags.load(Ordering::Relaxed) != 0
@@ -3305,7 +3330,22 @@ fn run_guest_fast_loop(
         {
             break;
         }
-        let func = if let Some(ft) = fast_table {
+        let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
+        let func = if is_thumb {
+            let Some((f, _)) =
+                lookup_or_translate(l1, &mut l1_epoch, pc, true, tid, activity, shared, read)
+            else {
+                break;
+            };
+            if (activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE
+                || activity.sched_flags.load(Ordering::Relaxed) != 0)
+                && (!wait_until_selected_or_stop(activity, tid, pc, ctx, shared)
+                    || !ctx.get_running())
+            {
+                break;
+            }
+            f
+        } else if let Some(ft) = fast_table {
             if let Some((f, high_cq)) = ft.get(pc) {
                 if !high_cq {
                     #[allow(clippy::cast_possible_truncation)]
@@ -3340,9 +3380,8 @@ fn run_guest_fast_loop(
                 f
             }
         } else {
-            let is_thumb = !is_64bit && ctx.get_pstate_flag(PState::TFlag);
             let Some((f, _)) =
-                lookup_or_translate(l1, &mut l1_epoch, pc, is_thumb, tid, activity, shared, read)
+                lookup_or_translate(l1, &mut l1_epoch, pc, false, tid, activity, shared, read)
             else {
                 break;
             };
@@ -3358,6 +3397,9 @@ fn run_guest_fast_loop(
         ryujinx_cpu::guest_fault::set_current_guest_pc(pc);
         // SAFETY: guest ABI matches; the handler's pointers stay live.
         let next = unsafe { func(ctx_base_mut) };
+        if ctx.get_counter() <= 0 && ctx.get_running() {
+            ctx.set_counter(NativeContext::MIN_COUNT_FOR_CHECK);
+        }
         pc = next;
         local_blocks = local_blocks.wrapping_add(1);
         if local_blocks.trailing_zeros() >= 12 {

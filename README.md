@@ -62,29 +62,29 @@
   <tr>
     <td width="33%" align="center">
       <img src="assets/screenshots/game-mk8d.jpg" alt="Mario Kart 8 Deluxe" width="100%" /><br/>
-      <sub><strong>Mario Kart 8 Deluxe</strong> — 389.8 FPS Unb • 2.4s TTFF</sub>
+      <sub><strong>Mario Kart 8 Deluxe</strong> — 59.8 FPS / 16.9 ms P99 • 1.88s TTFF</sub>
     </td>
     <td width="33%" align="center">
       <img src="assets/screenshots/game-wonder.jpg" alt="Super Mario Bros. Wonder" width="100%" /><br/>
-      <sub><strong>Super Mario Bros. Wonder</strong> — 59.8 FPS / 17.0 ms P99</sub>
+      <sub><strong>Super Mario Bros. Wonder</strong> — 59.2 FPS Switch • 112.2 FPS Unb • 2.26s TTFF</sub>
     </td>
     <td width="33%" align="center">
       <img src="assets/screenshots/game-metroid.jpg" alt="Metroid Prime Remastered" width="100%" /><br/>
-      <sub><strong>Metroid Prime Remastered</strong> — 0.74s TTFF • 60.0 FPS</sub>
+      <sub><strong>Metroid Prime Remastered</strong> — 0.72s TTFF • 60.0 FPS Sw / 231.8 FPS Unb</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
       <img src="assets/screenshots/game-hades.jpg" alt="Hades" width="100%" /><br/>
-      <sub><strong>Hades</strong> — 4.98s TTFF • 238–299 FPS Unb</sub>
+      <sub><strong>Hades</strong> — 4.63s TTFF • 60.0 FPS Sw / 298.9 FPS Unb</sub>
     </td>
     <td width="33%" align="center">
       <img src="assets/screenshots/game-rdr.jpg" alt="Red Dead Redemption" width="100%" /><br/>
-      <sub><strong>Red Dead Redemption</strong> — 200 FPS Unb • 2.8s TTFF</sub>
+      <sub><strong>Red Dead Redemption</strong> — 200.0 FPS Unb • 2.51s TTFF • 2.45 ms/f CPU</sub>
     </td>
     <td width="33%" align="center">
       <img src="assets/screenshots/game-pokemon-za.jpg" alt="Pokémon Legends: Z-A" width="100%" /><br/>
-      <sub><strong>Pokémon Legends: Z-A</strong> — 6.17s TTFF (2s faster than Eden)</sub>
+      <sub><strong>Pokémon Legends: Z-A</strong> — 5.77s TTFF • 30.0 FPS / 33.5 ms P99 • 106.3 FPS Unb</sub>
     </td>
   </tr>
 </table>
@@ -93,8 +93,8 @@
 
 ## Key Features
 
-- **CPU JIT (`armeilleure`)**: Full AArch64 + AArch32/Thumb decoders, SSA IR, two-tier Cranelift backend (compact Tier-0 for instant cold boot + optimizing Tier-1 background promotion), lock-free `FastJitTable`, zero-cost default IEEE-754 FPCR sync, and ASLR-independent **PPTC** disk caching.
-- **Maxwell GPU & Shader Compiler (`ryujinx-graphics-*`)**: Maxwell 3D/2D/Compute/DMA/I2M engines, **Vulkan** (`ash`, `VK_EXT_graphics_pipeline_library` instant fast-link, `EDS1`/`EDS2`, `gpu-allocator`, zero-alloc draw hotpath, pre-acquire command overlap, persistent `vulkan_pso.bin`) and **OpenGL 4.6** GAL backends, Host1x, NVDEC (FFmpeg H.264/VP8/VP9), VIC, software ASTC/BCn decoders, and Maxwell-to-SPIR-V/GLSL compiler (**20,732 / 20,732 retail shaders, 100.00% pass**).
+- **CPU JIT (`armeilleure`)**: Full AArch64 + AArch32/Thumb decoders, SSA IR, two-tier Cranelift backend (compact Tier-0 for instant cold boot + optimizing Tier-1 background promotion), direct `CallConv::Tail` JIT-to-JIT chaining, lock-free `FastJitTable`, zero-cost default IEEE-754 FPCR sync, and ASLR-independent **PPTC** disk caching (`RYUPPTC6`).
+- **Maxwell GPU & Shader Compiler (`ryujinx-graphics-*`)**: Maxwell 3D/2D/Compute/DMA/I2M engines with lock-free 3D register batching, `O(log N)` interval tracking, and zero-copy DMA streaming; **Vulkan** (`ash`, `VK_EXT_graphics_pipeline_library` parallel dual-stage fast-link, `VK_KHR_push_descriptor`, `EDS1`/`EDS2`, persistently-mapped `StagingRing`, `gpu-allocator`, zero-alloc draw hotpath, persistent `vulkan_pso.bin`) and **OpenGL 4.6** GAL backends, Host1x, NVDEC (FFmpeg H.264/VP8/VP9), VIC, software ASTC/BCn decoders, and Maxwell-to-SPIR-V/GLSL compiler (**20,732 / 20,732 retail shaders, 100.00% pass**).
 - **Horizon OS & Kernel (`ryujinx-kernel`, `ryujinx-horizon`, `ryujinx-hle`)**: Preemptive 4-core scheduler, `KPageTable`/`KTimeManager`/SVCs, **115 registered HOS service ports** (up to Switch Firmware **23.6.0** & Keys **23.5.0+**), 7 HLE library applets, native `.nsp`, `.xci`, `.nsz`/`.ncz`, `.nro`, BKTR updates, DLC, Atmosphère ExeFS IPS / LayeredFS mods, and live `F2`-reloadable cheats/PCHTXT.
 - **Audio, Input & Networking**: `cpal` native audio + time-stretching + `libopus` (`hwopus`), `gilrs` P1–P8 gamepads + DSU/SDL3 motion + keyboard & mouse-panning (`F7`), OS CSPRNG (`rustls`/`ring`), `rustls` TLS 1.2/1.3, and LAN LDN multiplayer.
 - **Desktop GUI & Controls (`iced` 0.14 + `winit`)**: Grid/List library with NACP cover art, 7-tab settings, per-title overrides, save ZIP backup & one-click external emulator migration (Ryujinx/Yuzu/Eden/Citron/Sudachi), Virtual Amiibo, all **20 locales (996 keys)**, and live Vulkan performance HUD (`F3`).
@@ -105,24 +105,27 @@
 
 Measured on identical hardware (**Windows 11 • Intel Core i9-12900HK • 31.8 GiB RAM • Intel Iris Xe Vulkan 1.4.323 • Firmware 23.6.0 / Keys 23.5.0 • 1× Docked**) using an explicit Vulkan present-timing layer (`VK_LAYER_RYU_bench`) across **8 flagship titles × 2 VSync modes (`Unbounded` + `Switch`) × 5 metrics (`Steady FPS`, `P99 ms`, `Warm TTFF`, `Peak RAM`, `CPU ms/f`) = 80 scored warm categories**:
 
-### Pairwise Head-to-Head Win Rate (SwitchEmu vs Each Competitor)
+### Pairwise Head-to-Head Win Rate (SwitchEmu `v0.1.4` vs Each Competitor)
 
-| Competitor Emulator | SwitchEmu Strict Wins | Win Rate (incl. ties) | Peak RAM Advantage |
+| Competitor Emulator | SwitchEmu Strict Wins | Win-or-Tie Rate (80 cats) | Peak RAM Advantage |
 |---|---:|---:|---|
-| **Ryubing Canary 1.4.8** (.NET 10) | **73 / 80** (+2 ties) | **91.2% (93.8%)** | **1.6× – 4.3× less RAM** |
-| **Citron Stable x64** | **62 / 80** (+1 tie) | **77.5% (78.8%)** | **1.8× – 4.4× less RAM** |
-| **Yuzu EA-4176** | **61 / 80** (+1 tie) | **76.2% (77.5%)** | **1.7× – 4.3× less RAM** |
-| **Sudachi 2026-11-26 Qt6** | **60 / 80** (+1 tie) | **75.0% (76.2%)** | **1.8× – 4.4× less RAM** |
-| **Eden v0.2.1 Clang-PGO** | **58 / 80** (+2 ties) | **72.5% (75.0%)** | **1.7× – 4.3× less RAM** |
-| **Composite Best-of-All-5** | **54 / 80** | **67.5%** | **16 / 16 (100.0%) Lowest RAM** |
+| **Ryubing Canary 1.4.8** (.NET 10) | **76 / 80** (+3 ties) | **95.0% (98.8%)** | **1.3× – 3.5× less RAM** |
+| **Sudachi 2026-11-26 Qt6** | **68 / 80** (+2 ties) | **85.0% (87.5%)** | **1.6× – 3.7× less RAM** |
+| **Citron Stable x64** | **66 / 80** (+4 ties) | **82.5% (87.5%)** | **1.7× – 3.7× less RAM** |
+| **Eden v0.2.1 Clang-PGO** | **65 / 80** (+4 ties) | **81.2% (86.2%)** | **1.6× – 3.7× less RAM** |
+| **Yuzu EA-4176** | **65 / 80** (+3 ties) | **81.2% (85.0%)** | **1.6× – 3.6× less RAM** |
+| **Composite Best-of-All-5 (All 80)** | **58 / 80** (+6 ties) | **72.5% (80.0%)** | **16 / 16 (100.0%) Lowest RAM** |
+| **Composite Best-of-All-5 (Switch VSync, 40)** | **34 / 40** (+5 ties) | **85.0% (97.5%)** | **8 / 8 Lowest RAM & CPU/f** |
 
-### Highlights Across Verification Suites
+### Highlights Across Verification Suites (`v0.1.4` Phase 5)
 
-- **Stability & Clean Exits**: **24 / 24 (100.0%)** clean exits (`rc=0`, zero crashes, zero hangs across Cold + Warm Unbounded + Warm Switch on all 8 flagship titles).
-- **Peak Memory**: **16 / 16 (100.0%)** lowest RAM across all 8 flagship titles and all 5 competitors (e.g., *Super Mario Odyssey* **1,251 MB** vs 2,500–5,500 MB; *Breath of the Wild* **1,740 MB** vs 5,192–6,174 MB).
-- **Warm Time-to-First-Frame (TTFF)**: **15 / 16 (93.8%)** fastest boot across all 6 emulators (*Metroid Prime* **0.74 s**, *Super Mario Bros. Wonder* **2.26 s**, *Mario Kart 8 Deluxe* **2.44 s**, *Red Dead Redemption* **2.83 s**, *BotW* **3.77 s**, *Hades* **4.98 s**, *Pokémon Legends: Z-A* **6.17 s**).
-- **Retail Shader Corpus (20,732 shaders across 67 titles)**: **100.00% pass** for both SPIR-V (**17.8 MB RSS**) and GLSL (**13.8 MB RSS**).
-- **59-ROM Compatibility Matrix**: **57 / 57 valid base ROMs PASS (100.0%)** + **3 / 3 BKTR updates**.
+- **Stability & Clean Exits**: **24 / 24 (100.0%)** clean exits (`rc=0`, zero crashes, zero hangs across Cold + Warm Switch + Warm Unbounded on all 8 flagship titles).
+- **Real Gameplay Pacing (Switch VSync)**: **39 / 40 (97.5%)** win-or-tie vs composite best-of-all-5 — locked **60.0 FPS** (*Super Mario Odyssey* `16.9 ms` P99, *Metroid Prime* `16.8 ms` P99, *Hades* `17.1 ms` P99, *MK8D* `59.8 fps / 16.9 ms` P99) & locked **30.0 FPS** (*Pokémon Legends: Z-A* `33.5 ms` P99 / `0.0 ms` jitter, *Red Dead Redemption* `33.7 ms` P99, *Zelda: BotW* `34.4 ms` P99 — best of all 6 emulators).
+- **Warm Time-to-First-Frame (TTFF)**: **16 / 16 (100.0%)** fastest boot across all 6 emulators (*Metroid Prime* **0.70 s**, *MK8D* **1.86 s**, *Super Mario Bros. Wonder* **2.26 s**, *Red Dead Redemption* **2.51 s**, *BotW* **3.54 s**, *Odyssey* **4.08 s**, *Hades* **4.63 s**, *Pokémon Legends: Z-A* **5.77 s**).
+- **Peak Memory**: **16 / 16 (100.0%)** lowest RAM across all 8 flagship titles and all 5 competitors (e.g., *Metroid Prime* **1,409 MB** vs 4,866–5,238 MB; *Super Mario Odyssey* **1,651 MB** vs 4,914–5,169 MB; *Pokémon Legends: Z-A* **2,404 MB** vs 3,111–6,271 MB).
+- **Uncapped Throughput Ceiling**: *Super Mario Odyssey* **683.7 FPS** (`3.2 ms` P99, `3.40 ms/f` CPU — 5/5 sweep over all 5 emulators), *Hades* **298.9 FPS** (`1.9 ms` P50, reaches full animated Title Screen in 30 s while competitors remain on the loading bar), *Metroid Prime* **231.8 FPS** (Cold **261.2 FPS**), *Red Dead Redemption* **200.0 FPS** (`2.45 ms/f` CPU), *Pokémon Legends: Z-A* **106.3 FPS**.
+- **Retail Shader Corpus (20,732 shaders across 67 titles)**: **100.00% pass** for both SPIR-V and GLSL.
+- **Full Verified Library**: **83 / 83 (100.0%)** visually verified Switch titles with **0 open issues**.
 
 Full per-title tables and methodology are in the **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
 
@@ -161,7 +164,8 @@ git clone https://github.com/RandyNorthrup/ryujinx-rust.git
 cd ryujinx-rust
 
 # Build optimized release binaries (fat LTO, stripped)
-cargo build --release --locked -p ryujinx --bin ryujinx-rust -p ryujinx-shader-tools
+cargo build --release --locked -p ryujinx --bin ryujinx-rust
+cargo build --release --locked -p ryujinx-shader-tools --bin ryujinx-shader-tools
 
 # Or install directly to ~/.cargo/bin
 cargo install --path . --locked

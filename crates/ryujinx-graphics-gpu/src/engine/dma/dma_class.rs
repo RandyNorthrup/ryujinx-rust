@@ -34,6 +34,14 @@ use crate::memory::{BufferCache, PTE_UNMAPPED};
 /// Register byte offset of `launch_dma` in `DmaClassState`.
 pub const LAUNCH_DMA_OFFSET: i32 = 0x300;
 
+thread_local! {
+    /// Reusable per-thread scratch buffer for 2D DMA source reads up to 16 MiB
+    /// (avoids per-frame `VirtualAlloc` + page faults + `VirtualFree` TLB
+    /// shootdowns on large streaming video/UI textures like 1600x900 NV12).
+    static DMA_SRC_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 bitflags::bitflags! {
     /// Copy flags passed on DMA launch.
     #[derive(Debug, Clone, Copy)]
@@ -210,10 +218,17 @@ impl<R: Renderer> DmaClass<R> {
         let y_count = self.state.state().line_count as i32;
 
         if copy_2d {
+            let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
+                .then(std::time::Instant::now);
             self.dma_copy_2d(
                 &mm, src_gpu_va, dst_gpu_va, x_count, y_count, src_linear, dst_linear, remap,
                 caches,
             );
+            if let Some(t) = t0 {
+                ryujinx_common::performance_counter::perf_prof::record_dma_2d(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         } else {
             self.dma_copy_1d(&mm, src_gpu_va, dst_gpu_va, u64::from(size), remap, caches);
         }
@@ -372,6 +387,51 @@ impl<R: Renderer> DmaClass<R> {
             );
         }
 
+        // Fast zero-alloc streaming upload path for complete linear-to-texture
+        // DMA copies (e.g. NV12/RGBA video & dynamic UI textures): read guest
+        // memory straight into the pre-faulted thread-local scratch buffer and
+        // upload directly into the Vulkan staging ring without allocating/freeing
+        // multi-megabyte `Vec<u8>`s every frame.
+        if complete_source
+            && complete_dest
+            && src_linear
+            && is_identity_remap
+            && src_size > 0
+            && (src_size as usize) <= 16 * 1024 * 1024
+        {
+            if let Some((_, ref texture_cache)) = caches {
+                if let Some(target) = texture_cache.find_texture_for_dma(
+                    mm, dst_gpu_va, dst_bpp, dst_stride, dst.height, x_count, y_count, dst_linear,
+                    dst_gob_y, dst_gob_z,
+                ) {
+                    let t_info = target.info();
+                    let target_row_bytes =
+                        t_info.width * i32::from(t_info.format_info.bytes_per_pixel);
+                    let tightly_packed_linear = src_stride == target_row_bytes
+                        && x_count * src_bpp == target_row_bytes
+                        && y_count == t_info.height
+                        && (src_size as usize) == (target_row_bytes * t_info.height) as usize;
+                    if tightly_packed_linear {
+                        let uploaded = DMA_SRC_SCRATCH.with(|cell| {
+                            let mut buf = cell.borrow_mut();
+                            let need = src_size as usize;
+                            if buf.len() < need {
+                                buf.resize(need, 0);
+                            }
+                            let slice = &mut buf[..need];
+                            mm.read_bytes_into(src_start_va, slice, true);
+                            target.synchronize_memory();
+                            target.set_data_linear_slice(slice)
+                        });
+                        if uploaded {
+                            target.signal_modified();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         let src_span = mm.get_span(src_start_va, src_size as usize, true);
 
         // Direct texture SetData fast path (C# DmaClass.cs:340-399).
@@ -382,7 +442,16 @@ impl<R: Renderer> DmaClass<R> {
                     dst_gob_y, dst_gob_z,
                 ) {
                     let t_info = target.info();
-                    let data = if src_linear {
+                    let target_row_bytes =
+                        t_info.width * i32::from(t_info.format_info.bytes_per_pixel);
+                    let tightly_packed_linear = src_linear
+                        && src_stride == target_row_bytes
+                        && x_count * src_bpp == target_row_bytes
+                        && y_count == t_info.height
+                        && src_span.len() == (target_row_bytes * t_info.height) as usize;
+                    let data = if tightly_packed_linear {
+                        src_span
+                    } else if src_linear {
                         layout_converter::convert_linear_strided_to_linear(
                             t_info.width,
                             t_info.height,
@@ -417,6 +486,9 @@ impl<R: Renderer> DmaClass<R> {
                         target.signal_modified();
                         return;
                     }
+                    // `set_data_linear` failed after consuming `src_span`; bail
+                    // safely (only happens for disposed/null host textures).
+                    return;
                 }
             }
 
@@ -596,6 +668,8 @@ impl<R: Renderer> DmaClass<R> {
             && state.set_remap_components_component_size() == SetRemapComponentsComponentSize::Four
         {
             // Fast path for clears: fill destination with constant A.
+            let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
+                .then(std::time::Instant::now);
             let fill_value = state.set_remap_const_a;
             let clear_bytes = size * 4;
             if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
@@ -609,12 +683,19 @@ impl<R: Renderer> DmaClass<R> {
                 }
                 mm.write(dst_gpu_va, &buf);
             }
+            if let Some(t) = t0 {
+                ryujinx_common::performance_counter::perf_prof::record_dma_1d_clear(
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
         } else {
             // Buffer-to-buffer copy.
             let src_is_pitch = mm.get_kind(src_gpu_va).is_pitch();
             let dst_is_pitch = mm.get_kind(dst_gpu_va).is_pitch();
 
             if !src_is_pitch && dst_is_pitch {
+                let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
+                    .then(std::time::Instant::now);
                 if let Some((ref buffer_cache, ref texture_cache)) = caches {
                     flush_gpu_va_caches(mm, src_gpu_va, size, buffer_cache, texture_cache);
                 }
@@ -622,7 +703,14 @@ impl<R: Renderer> DmaClass<R> {
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                     invalidate_gpu_va_caches(mm, dst_gpu_va, size, buffer_cache, texture_cache);
                 }
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_dma_1d_gob(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
             } else if src_is_pitch && !dst_is_pitch {
+                let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
+                    .then(std::time::Instant::now);
                 if let Some((ref buffer_cache, ref texture_cache)) = caches {
                     flush_gpu_va_caches(mm, src_gpu_va, size, buffer_cache, texture_cache);
                 }
@@ -630,10 +718,22 @@ impl<R: Renderer> DmaClass<R> {
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                     invalidate_gpu_va_caches(mm, dst_gpu_va, size, buffer_cache, texture_cache);
                 }
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_dma_1d_gob(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
             } else if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
+                let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
+                    .then(std::time::Instant::now);
                 flush_texture_range_gpu_va(mm, src_gpu_va, size, texture_cache);
                 buffer_cache.copy_buffer_gpu_va(mm, src_gpu_va, dst_gpu_va, size);
                 invalidate_texture_range_gpu_va(mm, dst_gpu_va, size, texture_cache);
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_dma_1d_copy(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
             } else {
                 let data = mm.get_span(src_gpu_va, size as usize, true);
                 mm.write(dst_gpu_va, &data);
@@ -822,6 +922,45 @@ fn copy_typed<T: Copy>(
                     .copy_from_slice(&src_span[src_offset..src_offset + len]);
             }
         }
+    } else if src.bpp == dst.bpp && matches!(t_size, 1 | 2 | 4 | 8 | 16) && src.linear != dst.linear
+    {
+        // Fast 16-byte GOB-aligned copy: within any 16-byte GOB span (`(x*bpp) & 0xf == 0`),
+        // block-linear and linear layouts are both contiguous, cutting `get_offset` calls
+        // by 4x-16x compared to per-pixel copying.
+        let mut src_calc = src.calculator.clone();
+        let mut dst_calc = dst.calculator.clone();
+        let elems_per_chunk = (16 / t_size) as i32;
+        let src_len = src_span.len();
+        let dst_len = dst_span.len();
+
+        for y in 0..y_count {
+            src_calc.set_y(src.region_y + y);
+            dst_calc.set_y(dst.region_y + y);
+
+            let mut x = 0i32;
+            while x < x_count {
+                let src_px = src.region_x + x;
+                let dst_px = dst.region_x + x;
+                let aligned_16 = ((src_px * src.bpp) & 0xf) == 0 && ((dst_px * dst.bpp) & 0xf) == 0;
+                if aligned_16 && x + elems_per_chunk <= x_count {
+                    let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
+                    let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
+                    if src_offset + 16 <= src_len && dst_offset + 16 <= dst_len {
+                        dst_span[dst_offset..dst_offset + 16]
+                            .copy_from_slice(&src_span[src_offset..src_offset + 16]);
+                    }
+                    x += elems_per_chunk;
+                } else {
+                    let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
+                    let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
+                    if src_offset + t_size <= src_len && dst_offset + t_size <= dst_len {
+                        dst_span[dst_offset..dst_offset + t_size]
+                            .copy_from_slice(&src_span[src_offset..src_offset + t_size]);
+                    }
+                    x += 1;
+                }
+            }
+        }
     } else {
         // Per-pixel copy with layout conversion.
         let mut src_calc = src.calculator.clone();
@@ -988,59 +1127,98 @@ fn fill_typed<T: Copy>(
 }
 
 /// Copies block-linear GOB data to linear destination.
+///
+/// `convert_gob_linear_to_block_linear_address` only permutes bits `4..=8`
+/// (within each 512-byte GOB), so we bulk-read the aligned source GOB range
+/// once, permute 16-byte chunks in memory, and perform a single `mm.write`.
 fn copy_gob_block_linear_to_linear(
     mm: &crate::memory::MemoryManager,
     src_gpu_va: u64,
     dst_gpu_va: u64,
     size: u64,
 ) {
+    if size == 0 {
+        return;
+    }
+    let src_gob_start = src_gpu_va & !0x1ff;
+    let src_gob_end = (src_gpu_va.saturating_add(size).saturating_add(0x1ff)) & !0x1ff;
+    let src_span = mm.get_span(src_gob_start, (src_gob_end - src_gob_start) as usize, true);
+    let mut dst_buf = vec![0u8; size as usize];
+
     if (src_gpu_va | dst_gpu_va | size) & 0xf == 0 {
-        // 16-byte aligned path.
         let mut offset = 0u64;
         while offset < size {
             let src_addr = convert_gob_linear_to_block_linear_address(src_gpu_va + offset);
-            let data = mm.get_span(src_addr, 16, true);
-            mm.write(dst_gpu_va + offset, &data);
+            let s = (src_addr - src_gob_start) as usize;
+            let d = offset as usize;
+            if s + 16 <= src_span.len() && d + 16 <= dst_buf.len() {
+                dst_buf[d..d + 16].copy_from_slice(&src_span[s..s + 16]);
+            }
             offset += 16;
         }
     } else {
-        // Byte-by-byte path.
         let mut offset = 0u64;
         while offset < size {
             let src_addr = convert_gob_linear_to_block_linear_address(src_gpu_va + offset);
-            let data = mm.get_span(src_addr, 1, true);
-            mm.write(dst_gpu_va + offset, &data);
+            let s = (src_addr - src_gob_start) as usize;
+            let d = offset as usize;
+            if s < src_span.len() && d < dst_buf.len() {
+                dst_buf[d] = src_span[s];
+            }
             offset += 1;
         }
     }
+    mm.write(dst_gpu_va, &dst_buf);
 }
 
 /// Copies linear GOB data to block-linear destination.
+///
+/// Bulk-reads the linear source once, permutes within 512-byte GOBs in memory,
+/// and performs a single `mm.write` to the aligned destination GOB range.
 fn copy_gob_linear_to_block_linear(
     mm: &crate::memory::MemoryManager,
     src_gpu_va: u64,
     dst_gpu_va: u64,
     size: u64,
 ) {
+    if size == 0 {
+        return;
+    }
+    let dst_gob_start = dst_gpu_va & !0x1ff;
+    let dst_gob_end = (dst_gpu_va.saturating_add(size).saturating_add(0x1ff)) & !0x1ff;
+    let dst_gob_len = (dst_gob_end - dst_gob_start) as usize;
+    let src_span = mm.get_span(src_gpu_va, size as usize, true);
+    // Only pre-read destination when the copy does not cover whole 512B GOBs.
+    let mut dst_buf = if dst_gob_start == dst_gpu_va && dst_gob_len == size as usize {
+        vec![0u8; dst_gob_len]
+    } else {
+        mm.get_span(dst_gob_start, dst_gob_len, false)
+    };
+
     if (src_gpu_va | dst_gpu_va | size) & 0xf == 0 {
-        // 16-byte aligned path.
         let mut offset = 0u64;
         while offset < size {
-            let data = mm.get_span(src_gpu_va + offset, 16, true);
             let dst_addr = convert_gob_linear_to_block_linear_address(dst_gpu_va + offset);
-            mm.write(dst_addr, &data);
+            let s = offset as usize;
+            let d = (dst_addr - dst_gob_start) as usize;
+            if s + 16 <= src_span.len() && d + 16 <= dst_buf.len() {
+                dst_buf[d..d + 16].copy_from_slice(&src_span[s..s + 16]);
+            }
             offset += 16;
         }
     } else {
-        // Byte-by-byte path.
         let mut offset = 0u64;
         while offset < size {
-            let data = mm.get_span(src_gpu_va + offset, 1, true);
             let dst_addr = convert_gob_linear_to_block_linear_address(dst_gpu_va + offset);
-            mm.write(dst_addr, &data);
+            let s = offset as usize;
+            let d = (dst_addr - dst_gob_start) as usize;
+            if s < src_span.len() && d < dst_buf.len() {
+                dst_buf[d] = src_span[s];
+            }
             offset += 1;
         }
     }
+    mm.write(dst_gob_start, &dst_buf);
 }
 
 /// Calculates the GOB block-linear address from a linear address.

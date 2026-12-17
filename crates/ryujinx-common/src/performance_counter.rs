@@ -338,6 +338,383 @@ impl PerformanceCounter {
     }
 }
 
+/// Optional zero-overhead runtime performance profiler (`RYUJINX_PERF_PROFILE=1`).
+///
+/// All call sites short-circuit on a cached `OnceLock<bool>` when unset.
+pub mod perf_prof {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+
+    /// Snapshot of cumulative nanosecond & count profiler counters.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct PerfSnapshot {
+        /// Maxwell -> SPIR-V shader translation time (ns).
+        pub shader_translate_ns: u64,
+        /// Number of shaders translated on cache miss.
+        pub shader_translate_cnt: u64,
+        /// Host `create_program` (`vkCreateShaderModule`) time (ns).
+        pub shader_create_prog_ns: u64,
+        /// Vulkan graphics pipeline / GPL library compilation time (ns).
+        pub vk_pso_compile_ns: u64,
+        /// Number of Vulkan graphics pipelines / GPL libraries compiled.
+        pub vk_pso_compile_cnt: u64,
+        /// Total Vulkan graphics draws recorded.
+        pub vk_draw_calls: u64,
+        /// Total time spent inside `execute_draw` (ns).
+        pub vk_draw_ns: u64,
+        /// Time spent inside `resolve_buffers_for_draw` (ns).
+        pub vk_resolve_buf_ns: u64,
+        /// Time spent inside `bind_descriptor_sets` (ns).
+        pub vk_bind_desc_ns: u64,
+        /// Number of fresh Vulkan descriptor sets allocated (cache misses).
+        pub vk_desc_allocs: u64,
+        /// Time spent in `vkQueueSubmit` (ns).
+        pub vk_submit_ns: u64,
+        /// Number of `vkQueueSubmit` calls.
+        pub vk_submit_cnt: u64,
+        /// Time spent blocking in `vkWaitForFences` (ns).
+        pub vk_wait_fence_ns: u64,
+        /// Number of blocking `vkWaitForFences` calls.
+        pub vk_wait_fence_cnt: u64,
+        /// Time spent in `GPU.MainThread` `dispatch_calls` (ns).
+        pub gpu_dispatch_ns: u64,
+        /// Time spent in `GPU.MainThread` `wait_for_commands` (ns).
+        pub gpu_wait_fifo_ns: u64,
+        /// Time spent in `GPU.MainThread` `present` (ns).
+        pub gpu_present_ns: u64,
+        /// Background Tier-1 JIT compiles completed.
+        pub tier1_cnt: u64,
+        /// Cumulative Tier-1 JIT compile time across workers (ns).
+        pub tier1_ns: u64,
+        /// Time spent in `StateUpdater::run_dirty_groups` (ns).
+        pub gpu_state_groups_ns: u64,
+        /// Time spent in `StateUpdater::commit_texture_bindings` (ns).
+        pub gpu_commit_tex_ns: u64,
+        /// Time spent in `BufferManager::commit_graphics_bindings` (ns).
+        pub gpu_commit_buf_ns: u64,
+        /// Time spent in `constant_buffer_update` + `flush_ubo_dirty` (ns).
+        pub gpu_ubo_ns: u64,
+        /// Time spent in `execute_macro` (ns).
+        pub gpu_macro_ns: u64,
+        /// Time spent in subchannel 1 (Compute) (ns).
+        pub gpu_sub1_ns: u64,
+        /// Time spent in subchannel 2 (I2M) (ns).
+        pub gpu_sub2_ns: u64,
+        /// Time spent in subchannel 3 (2D) (ns).
+        pub gpu_sub3_ns: u64,
+        /// Time spent in subchannel 4 (DMA) (ns).
+        pub gpu_sub4_ns: u64,
+        /// DMA 2D copy count & time (ns).
+        pub dma_2d_cnt: u64,
+        /// DMA 2D copy time (ns).
+        pub dma_2d_ns: u64,
+        /// DMA 1D buffer copy count.
+        pub dma_1d_copy_cnt: u64,
+        /// DMA 1D buffer copy time (ns).
+        pub dma_1d_copy_ns: u64,
+        /// DMA 1D clear count.
+        pub dma_1d_clear_cnt: u64,
+        /// DMA 1D clear time (ns).
+        pub dma_1d_clear_ns: u64,
+        /// DMA 1D GOB swizzle copy count.
+        pub dma_1d_gob_cnt: u64,
+        /// DMA 1D GOB swizzle copy time (ns).
+        pub dma_1d_gob_ns: u64,
+        /// Time spent in `Vulkan` `BufferRegistry::set_data` (ns).
+        pub vk_buf_set_ns: u64,
+        /// Total `BufferRegistry::set_data` calls.
+        pub vk_buf_set_cnt: u64,
+        /// `BufferRegistry::set_data` calls that took the GPU-ordered update path.
+        pub vk_buf_set_gpu_cnt: u64,
+        /// Total subchannel-0 (`3D`) register writes.
+        pub gpu_sub0_cnt: u64,
+        /// Total time spent in `ChannelProcessorContext::write_subchannel(0, ...)` (ns).
+        pub gpu_sub0_ns: u64,
+    }
+
+    static SHADER_TRANSLATE_NS: AtomicU64 = AtomicU64::new(0);
+    static SHADER_TRANSLATE_CNT: AtomicU64 = AtomicU64::new(0);
+    static SHADER_CREATE_PROG_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_PSO_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_PSO_COMPILE_CNT: AtomicU64 = AtomicU64::new(0);
+    static VK_DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
+    static VK_DRAW_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_RESOLVE_BUF_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_BIND_DESC_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_DESC_ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static VK_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_SUBMIT_CNT: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_FENCE_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_FENCE_CNT: AtomicU64 = AtomicU64::new(0);
+    static GPU_DISPATCH_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_WAIT_FIFO_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
+    static TIER1_CNT: AtomicU64 = AtomicU64::new(0);
+    static TIER1_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_STATE_GROUPS_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_COMMIT_TEX_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_COMMIT_BUF_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_UBO_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_MACRO_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_SUB1_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_SUB2_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_SUB3_NS: AtomicU64 = AtomicU64::new(0);
+    static GPU_SUB4_NS: AtomicU64 = AtomicU64::new(0);
+    static DMA_2D_CNT: AtomicU64 = AtomicU64::new(0);
+    static DMA_2D_NS: AtomicU64 = AtomicU64::new(0);
+    static DMA_1D_COPY_CNT: AtomicU64 = AtomicU64::new(0);
+    static DMA_1D_COPY_NS: AtomicU64 = AtomicU64::new(0);
+    static DMA_1D_CLEAR_CNT: AtomicU64 = AtomicU64::new(0);
+    static DMA_1D_CLEAR_NS: AtomicU64 = AtomicU64::new(0);
+    static DMA_1D_GOB_CNT: AtomicU64 = AtomicU64::new(0);
+    static DMA_1D_GOB_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_BUF_SET_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_BUF_SET_CNT: AtomicU64 = AtomicU64::new(0);
+    static VK_BUF_SET_GPU_CNT: AtomicU64 = AtomicU64::new(0);
+    static GPU_SUB0_CNT: AtomicU64 = AtomicU64::new(0);
+    static GPU_SUB0_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// Returns `true` when `RYUJINX_PERF_PROFILE` is set in the environment.
+    #[inline]
+    #[must_use]
+    pub fn enabled() -> bool {
+        *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_PERF_PROFILE").is_some())
+    }
+
+    /// Record a shader translation miss duration (`ns`).
+    #[inline]
+    pub fn record_shader_translate(ns: u64) {
+        SHADER_TRANSLATE_NS.fetch_add(ns, Ordering::Relaxed);
+        SHADER_TRANSLATE_CNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a host `create_program` duration (`ns`).
+    #[inline]
+    pub fn record_shader_create_prog(ns: u64) {
+        SHADER_CREATE_PROG_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record a Vulkan pipeline / GPL library compilation duration (`ns`).
+    #[inline]
+    pub fn record_vk_pso_compile(ns: u64) {
+        VK_PSO_COMPILE_NS.fetch_add(ns, Ordering::Relaxed);
+        VK_PSO_COMPILE_CNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a Vulkan graphics draw duration (`ns`).
+    #[inline]
+    pub fn record_vk_draw(ns: u64) {
+        VK_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+        VK_DRAW_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record buffer resolution duration (`ns`).
+    #[inline]
+    pub fn record_vk_resolve_buf(ns: u64) {
+        VK_RESOLVE_BUF_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record descriptor bind duration (`ns`).
+    #[inline]
+    pub fn record_vk_bind_desc(ns: u64) {
+        VK_BIND_DESC_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record a descriptor set pool allocation.
+    #[inline]
+    pub fn record_vk_desc_alloc() {
+        VK_DESC_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a `vkQueueSubmit` call duration (`ns`).
+    #[inline]
+    pub fn record_vk_submit(ns: u64) {
+        VK_SUBMIT_NS.fetch_add(ns, Ordering::Relaxed);
+        VK_SUBMIT_CNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a blocking `vkWaitForFences` call duration (`ns`).
+    #[inline]
+    pub fn record_vk_wait_fence(ns: u64) {
+        VK_WAIT_FENCE_NS.fetch_add(ns, Ordering::Relaxed);
+        VK_WAIT_FENCE_CNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record `GPU.MainThread` `dispatch_calls` time (`ns`).
+    #[inline]
+    pub fn record_gpu_dispatch(ns: u64) {
+        GPU_DISPATCH_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `GPU.MainThread` `wait_for_commands` time (`ns`).
+    #[inline]
+    pub fn record_gpu_wait_fifo(ns: u64) {
+        GPU_WAIT_FIFO_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `GPU.MainThread` `present` time (`ns`).
+    #[inline]
+    pub fn record_gpu_present(ns: u64) {
+        GPU_PRESENT_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record a completed Tier-1 JIT compile duration (`ns`).
+    #[inline]
+    pub fn record_tier1(ns: u64) {
+        TIER1_CNT.fetch_add(1, Ordering::Relaxed);
+        TIER1_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `StateUpdater::run_dirty_groups` duration (`ns`).
+    #[inline]
+    pub fn record_gpu_state_groups(ns: u64) {
+        GPU_STATE_GROUPS_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `StateUpdater::commit_texture_bindings` duration (`ns`).
+    #[inline]
+    pub fn record_gpu_commit_tex(ns: u64) {
+        GPU_COMMIT_TEX_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `BufferManager::commit_graphics_bindings` duration (`ns`).
+    #[inline]
+    pub fn record_gpu_commit_buf(ns: u64) {
+        GPU_COMMIT_BUF_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record UBO bulk update / flush duration (`ns`).
+    #[inline]
+    pub fn record_gpu_ubo(ns: u64) {
+        GPU_UBO_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `execute_macro` duration (`ns`).
+    #[inline]
+    pub fn record_gpu_macro(ns: u64) {
+        GPU_MACRO_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record subchannel 1 (Compute) duration (`ns`).
+    #[inline]
+    pub fn record_gpu_sub1(ns: u64) {
+        GPU_SUB1_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record subchannel 2 (I2M) duration (`ns`).
+    #[inline]
+    pub fn record_gpu_sub2(ns: u64) {
+        GPU_SUB2_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record subchannel 3 (2D) duration (`ns`).
+    #[inline]
+    pub fn record_gpu_sub3(ns: u64) {
+        GPU_SUB3_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record subchannel 4 (DMA) duration (`ns`).
+    #[inline]
+    pub fn record_gpu_sub4(ns: u64) {
+        GPU_SUB4_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record DMA 2D copy duration (`ns`).
+    #[inline]
+    pub fn record_dma_2d(ns: u64) {
+        DMA_2D_CNT.fetch_add(1, Ordering::Relaxed);
+        DMA_2D_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record DMA 1D buffer copy duration (`ns`).
+    #[inline]
+    pub fn record_dma_1d_copy(ns: u64) {
+        DMA_1D_COPY_CNT.fetch_add(1, Ordering::Relaxed);
+        DMA_1D_COPY_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record DMA 1D buffer clear duration (`ns`).
+    #[inline]
+    pub fn record_dma_1d_clear(ns: u64) {
+        DMA_1D_CLEAR_CNT.fetch_add(1, Ordering::Relaxed);
+        DMA_1D_CLEAR_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record DMA 1D GOB swizzle copy duration (`ns`).
+    #[inline]
+    pub fn record_dma_1d_gob(ns: u64) {
+        DMA_1D_GOB_CNT.fetch_add(1, Ordering::Relaxed);
+        DMA_1D_GOB_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record `Vulkan` `BufferRegistry::set_data` duration (`ns`).
+    #[inline]
+    pub fn record_vk_buf_set(ns: u64, gpu_path: bool) {
+        VK_BUF_SET_NS.fetch_add(ns, Ordering::Relaxed);
+        VK_BUF_SET_CNT.fetch_add(1, Ordering::Relaxed);
+        if gpu_path {
+            VK_BUF_SET_GPU_CNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record `ChannelProcessorContext::write_subchannel(0, ...)` duration (`ns`).
+    #[inline]
+    pub fn record_gpu_sub0(ns: u64) {
+        GPU_SUB0_CNT.fetch_add(1, Ordering::Relaxed);
+        GPU_SUB0_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Capture a point-in-time snapshot of all profiler counters.
+    #[must_use]
+    pub fn snapshot() -> PerfSnapshot {
+        PerfSnapshot {
+            shader_translate_ns: SHADER_TRANSLATE_NS.load(Ordering::Relaxed),
+            shader_translate_cnt: SHADER_TRANSLATE_CNT.load(Ordering::Relaxed),
+            shader_create_prog_ns: SHADER_CREATE_PROG_NS.load(Ordering::Relaxed),
+            vk_pso_compile_ns: VK_PSO_COMPILE_NS.load(Ordering::Relaxed),
+            vk_pso_compile_cnt: VK_PSO_COMPILE_CNT.load(Ordering::Relaxed),
+            vk_draw_calls: VK_DRAW_CALLS.load(Ordering::Relaxed),
+            vk_draw_ns: VK_DRAW_NS.load(Ordering::Relaxed),
+            vk_resolve_buf_ns: VK_RESOLVE_BUF_NS.load(Ordering::Relaxed),
+            vk_bind_desc_ns: VK_BIND_DESC_NS.load(Ordering::Relaxed),
+            vk_desc_allocs: VK_DESC_ALLOCS.load(Ordering::Relaxed),
+            vk_submit_ns: VK_SUBMIT_NS.load(Ordering::Relaxed),
+            vk_submit_cnt: VK_SUBMIT_CNT.load(Ordering::Relaxed),
+            vk_wait_fence_ns: VK_WAIT_FENCE_NS.load(Ordering::Relaxed),
+            vk_wait_fence_cnt: VK_WAIT_FENCE_CNT.load(Ordering::Relaxed),
+            gpu_dispatch_ns: GPU_DISPATCH_NS.load(Ordering::Relaxed),
+            gpu_wait_fifo_ns: GPU_WAIT_FIFO_NS.load(Ordering::Relaxed),
+            gpu_present_ns: GPU_PRESENT_NS.load(Ordering::Relaxed),
+            tier1_cnt: TIER1_CNT.load(Ordering::Relaxed),
+            tier1_ns: TIER1_NS.load(Ordering::Relaxed),
+            gpu_state_groups_ns: GPU_STATE_GROUPS_NS.load(Ordering::Relaxed),
+            gpu_commit_tex_ns: GPU_COMMIT_TEX_NS.load(Ordering::Relaxed),
+            gpu_commit_buf_ns: GPU_COMMIT_BUF_NS.load(Ordering::Relaxed),
+            gpu_ubo_ns: GPU_UBO_NS.load(Ordering::Relaxed),
+            gpu_macro_ns: GPU_MACRO_NS.load(Ordering::Relaxed),
+            gpu_sub1_ns: GPU_SUB1_NS.load(Ordering::Relaxed),
+            gpu_sub2_ns: GPU_SUB2_NS.load(Ordering::Relaxed),
+            gpu_sub3_ns: GPU_SUB3_NS.load(Ordering::Relaxed),
+            gpu_sub4_ns: GPU_SUB4_NS.load(Ordering::Relaxed),
+            dma_2d_cnt: DMA_2D_CNT.load(Ordering::Relaxed),
+            dma_2d_ns: DMA_2D_NS.load(Ordering::Relaxed),
+            dma_1d_copy_cnt: DMA_1D_COPY_CNT.load(Ordering::Relaxed),
+            dma_1d_copy_ns: DMA_1D_COPY_NS.load(Ordering::Relaxed),
+            dma_1d_clear_cnt: DMA_1D_CLEAR_CNT.load(Ordering::Relaxed),
+            dma_1d_clear_ns: DMA_1D_CLEAR_NS.load(Ordering::Relaxed),
+            dma_1d_gob_cnt: DMA_1D_GOB_CNT.load(Ordering::Relaxed),
+            dma_1d_gob_ns: DMA_1D_GOB_NS.load(Ordering::Relaxed),
+            vk_buf_set_ns: VK_BUF_SET_NS.load(Ordering::Relaxed),
+            vk_buf_set_cnt: VK_BUF_SET_CNT.load(Ordering::Relaxed),
+            vk_buf_set_gpu_cnt: VK_BUF_SET_GPU_CNT.load(Ordering::Relaxed),
+            gpu_sub0_cnt: GPU_SUB0_CNT.load(Ordering::Relaxed),
+            gpu_sub0_ns: GPU_SUB0_NS.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

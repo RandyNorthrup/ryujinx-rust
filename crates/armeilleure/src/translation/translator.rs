@@ -89,9 +89,10 @@ pub(crate) fn emit_synchronization(ctx: &mut ArmEmitterContext) {
 /// Upper bound on instructions decoded into one Tier-1 (`high_cq = true`) unit.
 const MAX_BLOCK_INSTRUCTIONS: usize = 256;
 /// Upper bound on instructions decoded into one Tier-0 (`high_cq = false`) unit.
-/// Kept compact so cold boot functions compile in microseconds with minimal
-/// PPTC footprint and full single-block register promotion.
-const MAX_TIER0_INSTRUCTIONS: usize = 64;
+/// Now that distant tail-call `B` branches are bounded in the decoder, 128
+/// instructions covers most complete functions in a single Tier-0 unit without
+/// fragmenting mid-sized functions across multiple cold compiles.
+const MAX_TIER0_INSTRUCTIONS: usize = 128;
 
 /// Why translation failed.
 #[derive(Debug)]

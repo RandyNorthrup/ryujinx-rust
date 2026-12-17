@@ -496,10 +496,12 @@ def main() -> int:
 
     updates_registered_dir = args.data_root / "yuzu_updates_registered"
     extra_title_keys: dict[str, str] = {}
-    for b in selected:
-        if b.update is not None:
-            print(f"Staging update NSP for Yuzu-family NAND: {b.update.name}", flush=True)
-            extract_nsp_update_to_registered(b.update, updates_registered_dir, extra_title_keys)
+    need_yuzu_updates = any(e in YUZU_FAMILY for e in args.emulators)
+    if need_yuzu_updates:
+        for b in selected:
+            if b.update is not None:
+                print(f"Staging update NSP for Yuzu-family NAND: {b.update.name}", flush=True)
+                extract_nsp_update_to_registered(b.update, updates_registered_dir, extra_title_keys)
 
     tid_map = resolve_title_ids(args.roms_dir)
     all_results: list[dict[str, Any]] = []

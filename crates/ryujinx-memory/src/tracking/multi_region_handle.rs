@@ -270,33 +270,47 @@ impl MultiRegionHandle {
         // next dirty handle restarts it at its real address.
         let mut next_expected = start;
 
-        for i in start..=last {
-            // Mirrors C# `ParseDirtyBits` visiting only set bits of the
-            // shared dirty bitmap.
-            if !self.dirty_bitmap.is_set(i) {
-                continue;
-            }
+        let start_word = start >> 6;
+        let end_word = last >> 6;
+        for w in start_word..=end_word {
+            let low_mask = if w == start_word {
+                u64::MAX << (start & 63)
+            } else {
+                u64::MAX
+            };
+            let high_mask = if w == end_word {
+                u64::MAX >> (63 - (last & 63))
+            } else {
+                u64::MAX
+            };
+            let range_mask = low_mask & high_mask;
+            #[allow(clippy::cast_sign_loss)]
+            let mut dirty = (self.dirty_bitmap.read_word(w) as u64) & range_mask;
+            while dirty != 0 {
+                let bit = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                let i = (w << 6) | bit;
+                let handle = &self.handles[i];
 
-            let handle = &self.handles[i];
+                if i != next_expected {
+                    // Submit handles scanned until the gap as dirty.
+                    if rg_size != 0 {
+                        action(rg_start, rg_size);
+                        rg_size = 0;
+                    }
 
-            if i != next_expected {
-                // Submit handles scanned until the gap as dirty.
-                if rg_size != 0 {
-                    action(rg_start, rg_size);
-                    rg_size = 0;
+                    rg_start = handle.real_address();
                 }
 
-                rg_start = handle.real_address();
-            }
+                // Mirrors the C# re-check of `handle.Dirty` after reading the
+                // bitmap word.
+                if handle.dirty() {
+                    rg_size += handle.real_size();
+                    handle.reprotect(false);
+                }
 
-            // Mirrors the C# re-check of `handle.Dirty` after reading the
-            // bitmap word.
-            if handle.dirty() {
-                rg_size += handle.real_size();
-                handle.reprotect(false);
+                next_expected = i + 1;
             }
-
-            next_expected = i + 1;
         }
 
         if rg_size != 0 {
@@ -354,18 +368,51 @@ impl MultiRegionHandle {
         let mut rg_size = 0_u64;
         let mut next_expected = start;
 
-        for i in start..=last {
-            // Skip handles already checked during this sequence number
-            // (mirrors masking with `~seqMasks` in C# `ParseDirtyBits`).
-            if !seq.sequence_bitmap.set(i) {
+        let start_word = start >> 6;
+        let end_word = last >> 6;
+        for w in start_word..=end_word {
+            let low_mask = if w == start_word {
+                u64::MAX << (start & 63)
+            } else {
+                u64::MAX
+            };
+            let high_mask = if w == end_word {
+                u64::MAX >> (63 - (last & 63))
+            } else {
+                u64::MAX
+            };
+            let range_mask = low_mask & high_mask;
+
+            #[allow(clippy::cast_sign_loss)]
+            let seq_word = seq.sequence_bitmap.masks()[w] as u64;
+            let unchecked = range_mask & !seq_word;
+            if unchecked == 0 {
                 continue;
             }
 
-            seq.unchecked_handles -= 1;
+            #[allow(clippy::cast_possible_wrap)]
+            {
+                seq.sequence_bitmap.masks_mut()[w] = (seq_word | unchecked) as i64;
+            }
+            seq.unchecked_handles -= unchecked.count_ones() as usize;
 
-            let handle = &self.handles[i];
+            #[allow(clippy::cast_sign_loss)]
+            let dirty_word = self.dirty_bitmap.read_word(w) as u64;
+            let clean = unchecked & !dirty_word;
+            if clean != 0 {
+                #[allow(clippy::cast_possible_wrap)]
+                {
+                    seq.dirty_checked_bitmap.masks_mut()[w] |= clean as i64;
+                }
+            }
 
-            if self.dirty_bitmap.is_set(i) {
+            let mut dirty = unchecked & dirty_word;
+            while dirty != 0 {
+                let bit = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                let i = (w << 6) | bit;
+                let handle = &self.handles[i];
+
                 if i != next_expected {
                     // Submit handles scanned until the gap as dirty.
                     if rg_size != 0 {
@@ -381,15 +428,13 @@ impl MultiRegionHandle {
                 // Mirrors C# `handle.Reprotect(false, (checkMasks[index] &
                 // bitValue) == 0)`: the check is "consecutive" when the last
                 // sequenced check did not find the handle clean.
-                let consecutive_check = !seq.dirty_checked_bitmap.is_set(i);
+                let bit_mask = 1_i64 << bit;
+                let checked_word = &mut seq.dirty_checked_bitmap.masks_mut()[w];
+                let consecutive_check = (*checked_word & bit_mask) == 0;
                 handle.reprotect_with_check(false, consecutive_check);
-                seq.dirty_checked_bitmap.clear_bit(i);
+                *checked_word &= !bit_mask;
 
                 next_expected = i + 1;
-            } else {
-                // Mirrors C# `checkMasks[index] |= checkMask` (clean,
-                // newly-checked handles are marked checked-clean).
-                seq.dirty_checked_bitmap.set(i);
             }
         }
 

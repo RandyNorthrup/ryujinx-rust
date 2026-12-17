@@ -27,7 +27,6 @@ use ryujinx_graphics_gal::types::{
     ProgramPipelineState, Rectangle, StencilTestDescriptor, VertexAttribDescriptor, Viewport,
 };
 use ryujinx_graphics_gal::{ColorF, Format, Pipeline, Renderer};
-use ryujinx_graphics_shader::program::ShaderProgramInfo;
 
 use crate::constants::{
     DRIVER_RESERVED_UNIFORM_BUFFER, MAX_UNKNOWN_STORAGE_SIZE, SHADER_STAGES, TOTAL_CLIP_DISTANCES,
@@ -152,9 +151,6 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// The pipeline-state mirror handed to shader compilation
     /// (C# `_pipeline`).
     pipeline: ProgramPipelineState,
-    /// Per-stage program info of the currently bound shader
-    /// (C# `_currentProgramInfo`).
-    current_program_info: [Option<ShaderProgramInfo>; SHADER_STAGES],
     /// The currently bound cached shader program. Its specialization state is
     /// the C# `_shaderSpecState`.
     current_shader: Option<Arc<CachedShaderProgram>>,
@@ -386,7 +382,6 @@ where
         Self {
             update_tracker,
             pipeline: default_pipeline_state(),
-            current_program_info: std::array::from_fn(|_| None),
             current_shader: None,
             fs_reads_frag_coord: false,
             vs_uses_draw_parameters: false,
@@ -545,7 +540,14 @@ where
             self.update_render_target_specialization(state, spec);
         }
 
+        let t_groups =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         self.run_dirty_groups(u64::MAX, state, draw_state, spec, blend_manager, deps);
+        if let Some(t0) = t_groups {
+            ryujinx_common::performance_counter::perf_prof::record_gpu_state_groups(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
 
         // If any state that the shader depends on changed, then we may need to
         // compile/bind a different version of the shader for the new state.
@@ -697,8 +699,15 @@ where
         let unaligned_changed = spec
             .set_has_unaligned_storage_buffer(deps.buffer_manager.has_unaligned_storage_buffers());
 
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
         loop {
+            let t_tex = prof.then(std::time::Instant::now);
             let commit = self.commit_texture_bindings(deps);
+            if let Some(t0) = t_tex {
+                ryujinx_common::performance_counter::perf_prof::record_gpu_commit_tex(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
 
             if !commit.spec_state_matches || unaligned_changed {
                 // Shader must be reloaded. vtg_writes_rt_layer should not change.
@@ -722,6 +731,7 @@ where
         }
 
         let capabilities = deps.context.capabilities();
+        let t_buf = prof.then(std::time::Instant::now);
         deps.buffer_manager.commit_graphics_bindings(
             deps.context.renderer(),
             deps.buffer_cache,
@@ -729,6 +739,11 @@ where
             draw_state.draw_indexed,
             deps.support_buffer_updater,
         );
+        if let Some(t0) = t_buf {
+            ryujinx_common::performance_counter::perf_prof::record_gpu_commit_buf(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
     }
 
     /// Commits the texture manager's graphics bindings, resolving packed
@@ -779,12 +794,23 @@ where
     /// Updates storage buffer bindings. Mirrors C#
     /// `StateUpdater.UpdateStorageBuffers`.
     fn update_storage_buffers(&self, deps: &mut StateUpdaterDeps<'_, R>) {
+        let Some(shader) = &self.current_shader else {
+            return;
+        };
         let capabilities = deps.context.capabilities();
 
         for stage in 0..SHADER_STAGES {
-            let Some(info) = &self.current_program_info[stage] else {
+            let Some(info) = shader
+                .shaders
+                .get(stage + 1)
+                .and_then(Option::as_ref)
+                .and_then(|s| s.info.as_ref())
+            else {
                 continue;
             };
+            if info.s_buffers.is_empty() {
+                continue;
+            }
 
             for sb in &info.s_buffers {
                 let mut sb_desc_address = deps
@@ -2184,11 +2210,6 @@ where
         let transform_feedback_descriptors = get_transform_feedback_descriptors(state);
         self.update_pipeline_info(state, spec, deps);
 
-        // Shader translation holds an `Arc<BufferManager>`; snapshot the live
-        // uniform-buffer binding state for it (see
-        // `BufferManager::clone_uniform_binding_state`).
-        let buffer_manager_snapshot = Arc::new(deps.buffer_manager.clone_uniform_binding_state());
-
         let gs = {
             let buffer_manager: &BufferManager = deps.buffer_manager;
             let cb_use_mask = |is_compute: bool, stage: usize| {
@@ -2203,7 +2224,7 @@ where
                 sampler_pool_maximum_id,
                 Some(self.pipeline),
                 transform_feedback_descriptors,
-                &buffer_manager_snapshot,
+                buffer_manager,
                 deps.memory_manager,
                 &cb_use_mask,
             )
@@ -2211,6 +2232,19 @@ where
 
         // Consume the modified flag for spec state so that it isn't checked again.
         spec.set_shader(&gs);
+
+        let same_shader = self
+            .current_shader
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &gs));
+        if same_shader {
+            // Shader identity is unchanged; only re-bind the host program in case
+            // a compute dispatch invalidated graphics program state.
+            if let Some(program) = gs.host_program.as_any().downcast_ref::<R::Program>() {
+                deps.context.renderer().pipeline().set_program(program);
+            }
+            return;
+        }
 
         self.current_shader = Some(Arc::clone(&gs));
 
@@ -2261,8 +2295,6 @@ where
             if info.is_some_and(|info| info.uses_rt_layer) {
                 self.vtg_writes_rt_layer = true;
             }
-
-            self.current_program_info[stage_index] = info.cloned();
         }
 
         let fs_uses_frag_coord = gs
@@ -2780,33 +2812,25 @@ fn read_packed_texture_id(
     if phys_addr == crate::memory::memory_manager::PTE_UNMAPPED {
         return 0;
     }
-    let bytes = memory_manager.physical().get_span(phys_addr, 4, false);
-    if bytes.len() >= 4 {
-        i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    } else {
-        0
-    }
+    let mut bytes = [0u8; 4];
+    memory_manager.physical().read(phys_addr, &mut bytes);
+    i32::from_le_bytes(bytes)
 }
 
 /// Reads a storage buffer descriptor from physical memory
 /// (C# `_channel.MemoryManager.Physical.Read<SbDescriptor>`).
 fn read_sb_descriptor(memory_manager: &MemoryManager, address: u64) -> SbDescriptor {
-    let bytes = memory_manager
-        .physical()
-        .get_span(address, size_of::<SbDescriptor>(), false);
+    let mut bytes = [0u8; size_of::<SbDescriptor>()];
+    memory_manager.physical().read(address, &mut bytes);
 
     let word = |index: usize| -> u32 {
         let start = index * 4;
-        if bytes.len() >= start + 4 {
-            u32::from_le_bytes([
-                bytes[start],
-                bytes[start + 1],
-                bytes[start + 2],
-                bytes[start + 3],
-            ])
-        } else {
-            0
-        }
+        u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ])
     };
 
     SbDescriptor {

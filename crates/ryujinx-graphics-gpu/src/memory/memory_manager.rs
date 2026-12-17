@@ -268,21 +268,34 @@ impl MemoryManager {
     /// The caller must ensure that the memory contains a valid `T`.
     #[must_use]
     pub unsafe fn read_val<T: Copy>(&self, va: u64, tracked: bool) -> T {
-        let size = size_of::<T>();
-        let mut buf = vec![0u8; size];
+        let mut uninit = std::mem::MaybeUninit::<T>::zeroed();
+        // SAFETY: `uninit` is zero-initialized and covers `size_of::<T>()` bytes.
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), size_of::<T>())
+        };
+        self.read_bytes_into(va, buf, tracked);
+        // SAFETY: caller guarantees `va` holds a valid `T` bit pattern.
+        unsafe { uninit.assume_init() }
+    }
 
-        if self.is_contiguous(va, size) {
+    /// Reads `data.len()` bytes from GPU mapped memory directly into `data`,
+    /// coalescing contiguous physical runs without intermediate `Vec` allocations.
+    pub fn read_bytes_into(&self, va: u64, data: &mut [u8], tracked: bool) {
+        if data.is_empty() {
+            return;
+        }
+        if self.is_contiguous(va, data.len()) {
             let pa = self.translate(va);
-            if tracked {
-                self.physical.read_tracked(pa, &mut buf);
+            if pa == PTE_UNMAPPED {
+                data.fill(0);
+            } else if tracked {
+                self.physical.read_tracked(pa, data);
             } else {
-                self.physical.read(pa, &mut buf);
+                self.physical.read(pa, data);
             }
         } else {
-            self.read_impl(va, &mut buf, tracked);
+            self.read_impl(va, data, tracked);
         }
-
-        unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<T>()) }
     }
 
     /// Gets a span of data from GPU mapped memory.
@@ -353,30 +366,44 @@ impl MemoryManager {
         }
     }
 
-    /// Reads from possibly non-contiguous GPU memory.
+    /// Reads from possibly non-contiguous GPU memory, coalescing contiguous
+    /// physical page runs directly into `data` without per-page allocations.
     fn read_impl(&self, va: u64, data: &mut [u8], tracked: bool) {
         if data.is_empty() {
             return;
         }
 
         let mut offset = 0usize;
-
-        // Handle first partial page.
-        if (va & PAGE_MASK) != 0 {
-            let pa = self.translate(va);
-            let size = data.len().min((PAGE_SIZE - (va & PAGE_MASK)) as usize);
-            let span = self.physical.get_span(pa, size, tracked);
-            data[..size].copy_from_slice(&span);
-            offset += size;
-        }
-
-        // Handle remaining full/partial pages.
         while offset < data.len() {
-            let pa = self.translate(va + offset as u64);
-            let size = (data.len() - offset).min(PAGE_SIZE as usize);
-            let span = self.physical.get_span(pa, size, tracked);
-            data[offset..offset + size].copy_from_slice(&span);
-            offset += size;
+            let cur_va = va + offset as u64;
+            let page_off = cur_va & PAGE_MASK;
+            let first_chunk = (data.len() - offset).min((PAGE_SIZE - page_off) as usize);
+            let run_pa = self.translate(cur_va);
+            if run_pa == PTE_UNMAPPED {
+                data[offset..offset + first_chunk].fill(0);
+                offset += first_chunk;
+                continue;
+            }
+            let mut run_len = first_chunk;
+            let mut expected_pa = run_pa + first_chunk as u64;
+            while offset + run_len < data.len() {
+                let next_va = va + (offset + run_len) as u64;
+                let next_pa = self.translate(next_va);
+                if next_pa != expected_pa {
+                    break;
+                }
+                let step = (data.len() - (offset + run_len)).min(PAGE_SIZE as usize);
+                run_len += step;
+                expected_pa += step as u64;
+            }
+            if tracked {
+                self.physical
+                    .read_tracked(run_pa, &mut data[offset..offset + run_len]);
+            } else {
+                self.physical
+                    .read(run_pa, &mut data[offset..offset + run_len]);
+            }
+            offset += run_len;
         }
     }
 

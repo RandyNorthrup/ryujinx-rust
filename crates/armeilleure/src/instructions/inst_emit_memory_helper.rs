@@ -22,7 +22,6 @@
 
 use crate::decoders::{OpCode, OpCode32, OpCode32Simd, ShiftType};
 use crate::intermediate_repr::{OperandId, OperandType};
-use crate::state::NativeContext;
 use crate::translation::{ArmEmitterContext, CurrOp};
 
 use super::inst_emit_alu_helper::{get_asr_c, get_lsl_c, get_lsr_c, get_ror_c, get_rrx_c};
@@ -192,25 +191,16 @@ pub fn emit_pt_pointer_load(
 
 /// Get a host-mapped pointer for the given address.
 ///
-/// Simplified: returns `base + address` where base is loaded from arg0.
-/// NOTE: Address masking for `AddressSpaceBits`, PTC symbol support to be ported.
+/// Emits `memory_base + guest_va`, where `memory_base` is hoisted once in the
+/// function prologue as an immutable readonly SSA value (zero per-access
+/// reloads across guest stores).
 pub fn emit_host_mapped_pointer(ctx: &mut ArmEmitterContext, address: OperandId) -> OperandId {
-    // Host-mapped translation: host_ptr = memory_base + guest_va, where
-    // `memory_base` lives in the NativeContext (function argument 0). A
-    // `memory_base` of 0 is an identity mapping (guest_va == host_va), which is
-    // the previous behaviour. AArch32 addresses are I32 and must be zero-extended
-    // to I64 before adding to the 64-bit host memory base.
     let addr64 = if ctx.ctx.operand(address).ty == OperandType::I32 {
         ctx.ctx.zero_extend32(OperandType::I64, address)
     } else {
         address
     };
-    let native_ctx = ctx.ctx.load_argument(OperandType::I64, 0);
-    let base_offset = ctx
-        .ctx
-        .const_i64(NativeContext::memory_base_offset() as i64);
-    let base_ptr = ctx.ctx.add(native_ctx, base_offset);
-    let base = ctx.ctx.load(OperandType::I64, base_ptr);
+    let base = ctx.ctx.load_memory_base();
     ctx.ctx.add(base, addr64)
 }
 

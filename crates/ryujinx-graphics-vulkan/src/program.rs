@@ -173,6 +173,7 @@ impl VulkanProgram {
                     key,
                     device.descriptor_update_after_bind_supported(),
                     device.descriptor_partially_bound_supported(),
+                    device.max_push_descriptors(),
                 )?)
             }
         } else {

@@ -250,6 +250,7 @@ struct OptionalDeviceExtensions {
     extended_dynamic_state: bool,
     extended_dynamic_state2: bool,
     memory_budget: bool,
+    push_descriptor: bool,
 }
 
 /// Lowers the current worker thread's OS scheduling priority so background LTO
@@ -280,7 +281,7 @@ pub(crate) struct BackgroundWorkerPool {
 }
 
 impl BackgroundWorkerPool {
-    fn new(num_threads: usize) -> Self {
+    fn new(num_threads: usize, lower_priority: bool, name_prefix: &str) -> Self {
         let count = num_threads.clamp(1, 2);
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let shared_rx = Arc::new(Mutex::new(rx));
@@ -288,9 +289,11 @@ impl BackgroundWorkerPool {
         for idx in 0..count {
             let rx_clone = Arc::clone(&shared_rx);
             if let Ok(handle) = std::thread::Builder::new()
-                .name(format!("Ryujinx.VkWorker{idx}"))
+                .name(format!("{name_prefix}{idx}"))
                 .spawn(move || {
-                    lower_current_thread_priority();
+                    if lower_priority {
+                        lower_current_thread_priority();
+                    }
                     loop {
                         let job = {
                             let Ok(guard) = rx_clone.lock() else {
@@ -413,6 +416,9 @@ pub(crate) struct SamplerCacheKey {
 pub struct VulkanDevice {
     /// Batched command buffer pool, active render pass tracker, and sync manager.
     recorder: parking_lot::Mutex<crate::cb_pool::CommandRecorder>,
+    /// Lock-free mirror of `CommandRecorder::retired_submission_id` for zero-lock
+    /// buffer hazard fast-path checks in `BufferRegistry::set_data`.
+    retired_submission_atomic: std::sync::atomic::AtomicU64,
     /// Live `VkImageView`/`VkBufferView`/`VkSampler` registry (leaf lock).
     live_handles: parking_lot::Mutex<LiveDescriptorHandles>,
     /// Refcounted deduplication cache for `vk::Sampler` objects.
@@ -465,6 +471,11 @@ pub struct VulkanDevice {
     /// The `VK_EXT_extended_dynamic_state2` command loader (dynamic depth-bias
     /// enable and primitive-restart enable).
     extended_dynamic_state2: Option<ash::ext::extended_dynamic_state2::Device>,
+    /// The `VK_KHR_push_descriptor` command loader (eliminates per-draw Set 0
+    /// `vkAllocateDescriptorSets` + `vkUpdateDescriptorSets` churn).
+    push_descriptor: Option<ash::khr::push_descriptor::Device>,
+    /// Physical device `maxPushDescriptors` limit (`0` when unsupported).
+    max_push_descriptors: u32,
     /// Cached `(last_sample_instant, used_mib, budget_mib)` for `VK_EXT_memory_budget`
     /// so HUD and VRAM eviction checks stay zero-overhead per frame.
     vram_budget_cache: parking_lot::Mutex<(std::time::Instant, u64, u64)>,
@@ -510,6 +521,9 @@ pub struct VulkanDevice {
     gpl_fast_links: std::sync::atomic::AtomicU64,
     /// Bounded worker pool for async shader & GPL LTO tasks (joined first in `Drop`).
     worker_pool: Option<BackgroundWorkerPool>,
+    /// Dedicated normal-priority single-thread worker for parallel synchronous
+    /// GPL pre-rasterization + fragment shader compilation (zero LTO backlog).
+    sync_gpl_worker: Option<BackgroundWorkerPool>,
     /// Vulkan instance.
     instance: Instance,
     /// The Vulkan loader entry (kept alive for the instance's lifetime).
@@ -798,6 +812,7 @@ impl VulkanDevice {
         let eds1_ext = exts.extended_dynamic_state;
         let eds2_ext = exts.extended_dynamic_state2;
         let memory_budget_ext = exts.memory_budget;
+        let push_descriptor_ext = exts.push_descriptor;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -858,6 +873,7 @@ impl VulkanDevice {
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT::default();
         let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+        let mut push_desc_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
         let mut vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
         let mut props2_pre = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut vk12_props)
@@ -868,8 +884,16 @@ impl VulkanDevice {
         if gpl_ext {
             props2_pre = props2_pre.push_next(&mut gpl_props);
         }
+        if push_descriptor_ext {
+            props2_pre = props2_pre.push_next(&mut push_desc_props);
+        }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2_pre) };
+        let max_push_descriptors = if push_descriptor_ext {
+            push_desc_props.max_push_descriptors
+        } else {
+            0
+        };
         let gpl_supported = gpl_ext && gpl_features_query.graphics_pipeline_library != 0;
         let gpl_fast_linking =
             gpl_supported && gpl_props.graphics_pipeline_library_fast_linking != 0;
@@ -1029,6 +1053,8 @@ impl VulkanDevice {
             .then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
         let extended_dynamic_state2 = eds2_supported
             .then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
+        let push_descriptor = (push_descriptor_ext && max_push_descriptors > 0)
+            .then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
 
         // SAFETY: `queue_family_index` was validated by `select_device` and
         // requested above; index 0 always exists for a created queue.
@@ -1070,6 +1096,7 @@ impl VulkanDevice {
 
         let result = Self {
             recorder: parking_lot::Mutex::new(recorder),
+            retired_submission_atomic: std::sync::atomic::AtomicU64::new(0),
             live_handles: parking_lot::Mutex::new(initial_live),
             sampler_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
             rp_cache: parking_lot::Mutex::new(crate::render_pass::RenderPassCache::default()),
@@ -1093,6 +1120,8 @@ impl VulkanDevice {
             transform_feedback,
             extended_dynamic_state,
             extended_dynamic_state2,
+            push_descriptor,
+            max_push_descriptors,
             vram_budget_cache: parking_lot::Mutex::new((
                 std::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(1))
@@ -1140,7 +1169,10 @@ impl VulkanDevice {
             gpl_fast_links: std::sync::atomic::AtomicU64::new(0),
             worker_pool: Some(BackgroundWorkerPool::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 8).clamp(1, 2)),
+                true,
+                "Ryujinx.VkWorker",
             )),
+            sync_gpl_worker: Some(BackgroundWorkerPool::new(1, false, "Ryujinx.VkGplSync")),
             instance,
             entry,
         };
@@ -1210,6 +1242,7 @@ impl VulkanDevice {
         let extended_dynamic_state2 =
             has_extension(&device_exts, ash::ext::extended_dynamic_state2::NAME);
         let memory_budget = has_extension(&device_exts, ash::ext::memory_budget::NAME);
+        let push_descriptor = has_extension(&device_exts, ash::khr::push_descriptor::NAME);
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -1251,6 +1284,9 @@ impl VulkanDevice {
         if memory_budget {
             ptrs.push(ash::ext::memory_budget::NAME.as_ptr());
         }
+        if push_descriptor {
+            ptrs.push(ash::khr::push_descriptor::NAME.as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -1266,6 +1302,7 @@ impl VulkanDevice {
             extended_dynamic_state,
             extended_dynamic_state2,
             memory_budget,
+            push_descriptor,
         }
     }
 
@@ -1683,6 +1720,20 @@ impl VulkanDevice {
         self.extended_dynamic_state2.as_ref()
     }
 
+    /// The `VK_KHR_push_descriptor` loader, if enabled.
+    #[must_use]
+    pub(crate) const fn push_descriptor_loader(
+        &self,
+    ) -> Option<&ash::khr::push_descriptor::Device> {
+        self.push_descriptor.as_ref()
+    }
+
+    /// Physical device `maxPushDescriptors` limit (`0` when unsupported).
+    #[must_use]
+    pub(crate) const fn max_push_descriptors(&self) -> u32 {
+        self.max_push_descriptors
+    }
+
     /// Enables or disables async/GPL fast-link pipeline compilation.
     pub fn set_async_pipeline_compile(&self, enabled: bool) {
         self.async_pipeline_compile
@@ -1770,6 +1821,16 @@ impl VulkanDevice {
     /// Submits a background task to this device's bounded worker pool.
     pub(crate) fn spawn_background(&self, job: Box<dyn FnOnce() + Send>) {
         if let Some(ref pool) = self.worker_pool {
+            pool.spawn(job);
+        } else {
+            job();
+        }
+    }
+
+    /// Submits a normal-priority synchronous GPL compile helper task with zero
+    /// background-LTO queue backlog.
+    pub(crate) fn spawn_sync_gpl(&self, job: Box<dyn FnOnce() + Send>) {
+        if let Some(ref pool) = self.sync_gpl_worker {
             pool.spawn(job);
         } else {
             job();
@@ -1876,6 +1937,14 @@ impl VulkanDevice {
                         self.device
                             .merge_pipeline_caches(self.pipeline_cache, &srcs)
                     };
+                    if self.lto_pipeline_cache != vk::PipelineCache::null() {
+                        // SAFETY: `self.lto_pipeline_cache` and `loaded` belong to `self.device`;
+                        // seeding it lets parallel GPL pre-rast builds hit warm disk PSOs too.
+                        let _ = unsafe {
+                            self.device
+                                .merge_pipeline_caches(self.lto_pipeline_cache, &srcs)
+                        };
+                    }
                     // SAFETY: `loaded` is no longer referenced after `merge_pipeline_caches`.
                     unsafe { self.device.destroy_pipeline_cache(loaded, None) };
                 }
@@ -1893,6 +1962,16 @@ impl VulkanDevice {
         let Some(path) = self.pipeline_cache_path.lock().clone() else {
             return;
         };
+        if self.lto_pipeline_cache != vk::PipelineCache::null() && !self.skip_draw_while_compiling()
+        {
+            let srcs = [self.lto_pipeline_cache];
+            // SAFETY: both caches belong to `self.device`; when `skip_draw_while_compiling`
+            // is off, `lto_pipeline_cache` is only written synchronously during draws (idle now).
+            let _ = unsafe {
+                self.device
+                    .merge_pipeline_caches(self.pipeline_cache, &srcs)
+            };
+        }
         // SAFETY: `self.pipeline_cache` is live on `self.device`.
         let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }) else {
             return;
@@ -1965,6 +2044,20 @@ impl VulkanDevice {
     /// Lock the batched command recorder.
     pub(crate) fn recorder(&self) -> parking_lot::MutexGuard<'_, crate::cb_pool::CommandRecorder> {
         self.recorder.lock()
+    }
+
+    /// Lock-free snapshot of the highest retired GPU submission id.
+    #[inline]
+    pub(crate) fn retired_submission_id_fast(&self) -> u64 {
+        self.retired_submission_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Update the lock-free retired submission id mirror (called by `CommandRecorder`).
+    #[inline]
+    pub(crate) fn set_retired_submission_id_fast(&self, id: u64) {
+        self.retired_submission_atomic
+            .store(id, std::sync::atomic::Ordering::Release);
     }
 
     /// Lock the cached render-pass and framebuffer store.
@@ -5690,59 +5783,11 @@ impl VulkanDevice {
             (0, data.len().max(tight_bytes), false)
         };
 
-        let (staging, staging_alloc) = self.create_host_buffer(
-            byte_len,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            gpu_allocator::MemoryLocation::CpuToGpu,
-        )?;
-        let ptr = staging_alloc.mapped_ptr().expect("CpuToGpu mapped");
-        // SAFETY: mapped region covers `byte_len`; not aliased.
-        unsafe {
-            let dst = ptr.as_ptr().cast::<u8>();
-            if repack_rows {
-                let total_rows = blocks_y * (depth as usize);
-                for r in 0..total_rows {
-                    let src_off = r * aligned_row;
-                    let dst_off = r * tight_row;
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(src_off),
-                        dst.add(dst_off),
-                        tight_row,
-                    );
-                }
-            } else {
-                let copy_len = data.len().min(byte_len);
-                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, copy_len);
-                if byte_len > copy_len {
-                    std::ptr::write_bytes(dst.add(copy_len), 0, byte_len - copy_len);
-                }
-            }
-        }
-
         let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageAspectFlags::DEPTH
         } else {
             aspect
         };
-        let region = [vk::BufferImageCopy::default()
-            .buffer_row_length(buffer_row_length)
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(copy_aspect)
-                    .mip_level(level)
-                    .base_array_layer(layer)
-                    .layer_count(1),
-            )
-            .image_offset(vk::Offset3D {
-                x: 0,
-                y: 0,
-                z: z_offset,
-            })
-            .image_extent(vk::Extent3D {
-                width,
-                height,
-                depth,
-            })];
         let device = &self.device;
         let to_dst = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -5776,11 +5821,76 @@ impl VulkanDevice {
                     .base_array_layer(layer)
                     .layer_count(1),
             );
+
         let mut rec = self.recorder.lock();
         rec.end_render_pass(self);
         let (_, cmd) = rec.ensure_recording(self)?;
-        // SAFETY: `cmd` is recording outside a render pass; `staging` is deferred
-        // onto the same command buffer slot below.
+
+        // Fast path: sub-allocate from the persistently-mapped staging ring
+        // (zero `vkCreateBuffer` / `gpu_allocator` / `vkDestroyBuffer` churn).
+        let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> = None;
+        let (staging, staging_offset, dst_ptr) =
+            if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
+                (buf, off, ptr)
+            } else {
+                let (buf, alloc) = self.create_host_buffer(
+                    byte_len,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    gpu_allocator::MemoryLocation::CpuToGpu,
+                )?;
+                let ptr = alloc
+                    .mapped_ptr()
+                    .expect("CpuToGpu mapped")
+                    .as_ptr()
+                    .cast::<u8>();
+                dedicated_staging = Some((buf, alloc));
+                (buf, 0u64, ptr)
+            };
+
+        // SAFETY: mapped region covers `byte_len`; not aliased.
+        unsafe {
+            if repack_rows {
+                let total_rows = blocks_y * (depth as usize);
+                for r in 0..total_rows {
+                    let src_off = r * aligned_row;
+                    let dst_off = r * tight_row;
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(src_off),
+                        dst_ptr.add(dst_off),
+                        tight_row,
+                    );
+                }
+            } else {
+                let copy_len = data.len().min(byte_len);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, copy_len);
+                if byte_len > copy_len {
+                    std::ptr::write_bytes(dst_ptr.add(copy_len), 0, byte_len - copy_len);
+                }
+            }
+        }
+
+        let region = [vk::BufferImageCopy::default()
+            .buffer_offset(staging_offset)
+            .buffer_row_length(buffer_row_length)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(copy_aspect)
+                    .mip_level(level)
+                    .base_array_layer(layer)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D {
+                x: 0,
+                y: 0,
+                z: z_offset,
+            })
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth,
+            })];
+        // SAFETY: `cmd` is recording outside a render pass; `staging` stays
+        // alive until this submission retires (either ring-managed or deferred).
         unsafe {
             cmd_barrier(device, cmd, &to_dst);
             device.cmd_copy_buffer_to_image(
@@ -5792,11 +5902,13 @@ impl VulkanDevice {
             );
             cmd_barrier(device, cmd, &to_general);
         }
-        rec.defer_drop(
-            self,
-            crate::cb_pool::DeferredResource::Buffer(staging, Some(staging_alloc)),
-            byte_len as u64,
-        );
+        if let Some((buf, alloc)) = dedicated_staging {
+            rec.defer_drop(
+                self,
+                crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                byte_len as u64,
+            );
+        }
         rec.note_command(self)?;
         drop(rec);
         Ok(vk::ImageLayout::GENERAL)
@@ -5828,44 +5940,11 @@ impl VulkanDevice {
             return Ok(old_layout);
         }
         let byte_len = pixels.len().max(min_bytes);
-        let (staging, staging_alloc) = self.create_host_buffer(
-            byte_len,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            gpu_allocator::MemoryLocation::CpuToGpu,
-        )?;
-        let ptr = staging_alloc.mapped_ptr().expect("CpuToGpu mapped");
-        // SAFETY: mapped region covers `byte_len` >= `pixels.len()`; not aliased.
-        unsafe {
-            let dst = ptr.as_ptr().cast::<u8>();
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len());
-            if byte_len > pixels.len() {
-                std::ptr::write_bytes(dst.add(pixels.len()), 0, byte_len - pixels.len());
-            }
-        }
-
         let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageAspectFlags::DEPTH
         } else {
             aspect
         };
-        let region = [vk::BufferImageCopy::default()
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(copy_aspect)
-                    .mip_level(level)
-                    .base_array_layer(layer)
-                    .layer_count(1),
-            )
-            .image_offset(vk::Offset3D {
-                x: offset.0,
-                y: offset.1,
-                z: offset.2,
-            })
-            .image_extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            })];
         let device = &self.device;
         let to_dst = Self::subresource_barrier(
             image,
@@ -5886,7 +5965,55 @@ impl VulkanDevice {
         let mut rec = self.recorder.lock();
         rec.end_render_pass(self);
         let (_, cmd) = rec.ensure_recording(self)?;
-        // SAFETY: `cmd` is recording outside a render pass; `staging` is deferred below.
+
+        let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> = None;
+        let (staging, staging_offset, dst_ptr) =
+            if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
+                (buf, off, ptr)
+            } else {
+                let (buf, alloc) = self.create_host_buffer(
+                    byte_len,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    gpu_allocator::MemoryLocation::CpuToGpu,
+                )?;
+                let ptr = alloc
+                    .mapped_ptr()
+                    .expect("CpuToGpu mapped")
+                    .as_ptr()
+                    .cast::<u8>();
+                dedicated_staging = Some((buf, alloc));
+                (buf, 0u64, ptr)
+            };
+
+        // SAFETY: mapped region covers `byte_len` >= `pixels.len()`; not aliased.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst_ptr, pixels.len());
+            if byte_len > pixels.len() {
+                std::ptr::write_bytes(dst_ptr.add(pixels.len()), 0, byte_len - pixels.len());
+            }
+        }
+
+        let region = [vk::BufferImageCopy::default()
+            .buffer_offset(staging_offset)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(copy_aspect)
+                    .mip_level(level)
+                    .base_array_layer(layer)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D {
+                x: offset.0,
+                y: offset.1,
+                z: offset.2,
+            })
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })];
+        // SAFETY: `cmd` is recording outside a render pass; `staging` stays
+        // alive until this submission retires.
         unsafe {
             cmd_barrier(device, cmd, &to_dst);
             device.cmd_copy_buffer_to_image(
@@ -5898,11 +6025,13 @@ impl VulkanDevice {
             );
             cmd_barrier(device, cmd, &to_general);
         }
-        rec.defer_drop(
-            self,
-            crate::cb_pool::DeferredResource::Buffer(staging, Some(staging_alloc)),
-            byte_len as u64,
-        );
+        if let Some((buf, alloc)) = dedicated_staging {
+            rec.defer_drop(
+                self,
+                crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                byte_len as u64,
+            );
+        }
         rec.note_command(self)?;
         drop(rec);
         Ok(vk::ImageLayout::GENERAL)
@@ -6696,6 +6825,9 @@ impl VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         // 0. Join background worker threads before destroying any Vulkan handles.
+        if let Some(mut pool) = self.sync_gpl_worker.take() {
+            pool.shutdown();
+        }
         if let Some(mut pool) = self.worker_pool.take() {
             pool.shutdown();
         }

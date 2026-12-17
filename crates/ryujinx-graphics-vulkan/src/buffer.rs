@@ -14,7 +14,7 @@
 //! before reading back, and `delete` defers destruction until fence retirement.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -255,8 +255,8 @@ pub struct BufferRegistry {
     next_id: Mutex<u64>,
     /// Weak reference to the owning device so `get_data` / `set_data` / `fill` /
     /// `copy` coordinate with batched command-buffer execution without forming
-    /// an `Arc` cycle.
-    device: Mutex<Option<Weak<VulkanDevice>>>,
+    /// an `Arc` cycle or taking a lock on every buffer write.
+    device: OnceLock<Weak<VulkanDevice>>,
 }
 
 impl Default for BufferRegistry {
@@ -264,7 +264,7 @@ impl Default for BufferRegistry {
         Self {
             buffers: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
-            device: Mutex::new(None),
+            device: OnceLock::new(),
         }
     }
 }
@@ -276,15 +276,11 @@ impl BufferRegistry {
     /// Attach `device` so buffer reads/writes coordinate with its batched
     /// [`CommandRecorder`](crate::cb_pool::CommandRecorder).
     pub(crate) fn attach_device(&self, device: &Arc<VulkanDevice>) {
-        *self.device.lock().expect("buffer device lock") = Some(Arc::downgrade(device));
+        let _ = self.device.set(Arc::downgrade(device));
     }
 
     fn attached_device(&self) -> Option<Arc<VulkanDevice>> {
-        self.device
-            .lock()
-            .expect("buffer device lock")
-            .as_ref()
-            .and_then(Weak::upgrade)
+        self.device.get().and_then(Weak::upgrade)
     }
 
     /// Create a buffer of `size` bytes and return its handle.
@@ -315,10 +311,12 @@ impl BufferRegistry {
         if data.is_empty() {
             return;
         }
+        let t_prof =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         let dev = self.attached_device();
         let retired = dev
             .as_ref()
-            .map_or(u64::MAX, |d| d.recorder().retired_submission_id());
+            .map_or(u64::MAX, |d| d.retired_submission_id_fast());
         let in_use_info = {
             let mut buffers = self.buffers.lock().expect("buffers");
             let Some(buffer) = buffers.get_mut(&handle.as_raw()) else {
@@ -348,6 +346,12 @@ impl BufferRegistry {
                 if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
                     if !buffer.is_range_in_use(new_retired, offset, len) {
                         buffer.write(offset, &data[..len]);
+                        if let Some(t0) = t_prof {
+                            ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
+                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                false,
+                            );
+                        }
                         return;
                     }
                 }
@@ -361,6 +365,17 @@ impl BufferRegistry {
                     buffer.mark_range_used(sub_id, new_retired, offset, len);
                 }
             }
+            if let Some(t0) = t_prof {
+                ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    true,
+                );
+            }
+        } else if let Some(t0) = t_prof {
+            ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                false,
+            );
         }
     }
 
@@ -426,27 +441,38 @@ impl BufferRegistry {
             return Some(sub_id);
         }
 
-        let (staging, staging_alloc) = device
-            .create_host_buffer(
-                len,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                MemoryLocation::CpuToGpu,
-            )
-            .ok()?;
-        let ptr = staging_alloc.mapped_ptr()?;
-        // SAFETY: staging allocation covers `len` bytes; not aliased.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr().cast::<u8>(), len);
-        }
-        let region = vk::BufferCopy::default()
-            .src_offset(0)
-            .dst_offset(offset)
-            .size(len as u64);
         let mut rec = device.recorder();
         rec.end_render_pass(device);
         let (_, cmd) = rec.ensure_recording(device).ok()?;
         let sub_id = rec.current_submission_id();
-        // SAFETY: `cmd` is recording outside a render pass; `staging` is deferred below.
+
+        let mut dedicated: Option<(vk::Buffer, Allocation)> = None;
+        let (staging, staging_offset, dst_ptr) =
+            if let Some((buf, off, ptr)) = rec.alloc_staging(device, len, 16).ok()? {
+                (buf, off, ptr)
+            } else {
+                let (buf, alloc) = device
+                    .create_host_buffer(
+                        len,
+                        vk::BufferUsageFlags::TRANSFER_SRC,
+                        MemoryLocation::CpuToGpu,
+                    )
+                    .ok()?;
+                let ptr = alloc.mapped_ptr()?.as_ptr().cast::<u8>();
+                dedicated = Some((buf, alloc));
+                (buf, 0u64, ptr)
+            };
+
+        // SAFETY: staging allocation covers `len` bytes; not aliased.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, len);
+        }
+        let region = vk::BufferCopy::default()
+            .src_offset(staging_offset)
+            .dst_offset(offset)
+            .size(len as u64);
+        // SAFETY: `cmd` is recording outside a render pass; `staging` stays alive
+        // until this submission retires.
         unsafe {
             dev.cmd_pipeline_barrier(
                 cmd,
@@ -468,11 +494,13 @@ impl BufferRegistry {
                 &[],
             );
         }
-        rec.defer_drop(
-            device,
-            DeferredResource::Buffer(staging, Some(staging_alloc)),
-            len as u64,
-        );
+        if let Some((buf, alloc)) = dedicated {
+            rec.defer_drop(
+                device,
+                DeferredResource::Buffer(buf, Some(alloc)),
+                len as u64,
+            );
+        }
         let _ = rec.note_command(device);
         drop(rec);
         Some(sub_id)

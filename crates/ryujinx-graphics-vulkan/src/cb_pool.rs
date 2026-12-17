@@ -183,6 +183,60 @@ pub struct BoundDynamicGraphicsState {
     pub blend_constant: [u32; 4],
 }
 
+/// Size of each persistently-mapped staging chunk (16 MiB).
+const STAGING_CHUNK_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum single upload sub-allocated from the staging ring (8 MiB).
+const STAGING_MAX_SUBALLOC: usize = STAGING_CHUNK_SIZE / 2;
+/// Maximum number of idle staging chunks retained in the free pool (64 MiB cap).
+const STAGING_MAX_RETAINED_CHUNKS: usize = 4;
+
+/// A persistently-mapped `TRANSFER_SRC` staging buffer chunk recycled once its
+/// highest referencing submission retires on the GPU.
+struct StagingChunk {
+    buffer: vk::Buffer,
+    allocation: Option<gpu_allocator::vulkan::Allocation>,
+    mapped_ptr: *mut u8,
+    capacity: usize,
+    offset: usize,
+    last_used_sub_id: u64,
+}
+
+// SAFETY: `mapped_ptr` points into the persistently-mapped Vulkan allocation
+// owned by `allocation`, accessed exclusively while holding `CommandRecorder`.
+unsafe impl Send for StagingChunk {}
+
+impl StagingChunk {
+    fn new(device: &VulkanDevice, capacity: usize) -> Result<Self, VulkanError> {
+        let (buffer, allocation) = device.create_host_buffer(
+            capacity,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            gpu_allocator::MemoryLocation::CpuToGpu,
+        )?;
+        let mapped_ptr = allocation
+            .mapped_ptr()
+            .expect("CpuToGpu staging chunk mapped")
+            .as_ptr()
+            .cast::<u8>();
+        Ok(Self {
+            buffer,
+            allocation: Some(allocation),
+            mapped_ptr,
+            capacity,
+            offset: 0,
+            last_used_sub_id: 0,
+        })
+    }
+
+    fn destroy(mut self, device: &VulkanDevice) {
+        if let Some(alloc) = self.allocation.take() {
+            device.destroy_buffer_alloc(self.buffer, alloc);
+        } else {
+            // SAFETY: caller ensures GPU work referencing this chunk has retired.
+            unsafe { device.device().destroy_buffer(self.buffer, None) };
+        }
+    }
+}
+
 /// One reusable slot in [`CommandRecorder`].
 struct ReservedSlot {
     cmd: vk::CommandBuffer,
@@ -226,6 +280,8 @@ pub struct CommandRecorder {
     bound_graphics_layout: vk::PipelineLayout,
     /// Currently bound graphics descriptor sets (sets `0..8`) inside `active_slot`.
     bound_graphics_sets: [vk::DescriptorSet; 8],
+    /// Last pushed Set 0 `(layout, hash_lo, hash_hi)` for graphics push descriptors.
+    bound_graphics_push0: (vk::PipelineLayout, u64, u64),
     /// Currently active dynamic graphics state inside `active_slot`.
     bound_graphics_dyn: Option<BoundDynamicGraphicsState>,
     /// Currently bound compute pipeline inside `active_slot` (reset on flush).
@@ -234,6 +290,8 @@ pub struct CommandRecorder {
     bound_compute_layout: vk::PipelineLayout,
     /// Currently bound compute descriptor sets (sets `0..8`) inside `active_slot`.
     bound_compute_sets: [vk::DescriptorSet; 8],
+    /// Last pushed Set 0 `(layout, hash_lo, hash_hi)` for compute push descriptors.
+    bound_compute_push0: (vk::PipelineLayout, u64, u64),
     /// Monotonic counter assigned to each command buffer submission (starts at 1).
     current_submission_id: u64,
     /// Highest submission id whose fence has been confirmed signaled and retired.
@@ -249,6 +307,12 @@ pub struct CommandRecorder {
     highest_retired_sync: u64,
     /// Whether `destroy` has already run.
     destroyed: bool,
+    /// Currently active bump-allocated staging chunk for texture/buffer uploads.
+    active_staging: Option<StagingChunk>,
+    /// Full staging chunks waiting for their referencing submission to retire.
+    in_flight_staging: VecDeque<StagingChunk>,
+    /// Retired staging chunks ready for immediate zero-cost reuse.
+    free_staging: Vec<StagingChunk>,
 }
 
 impl CommandRecorder {
@@ -326,16 +390,21 @@ impl CommandRecorder {
             bound_graphics_pipeline: None,
             bound_graphics_layout: vk::PipelineLayout::null(),
             bound_graphics_sets: [vk::DescriptorSet::null(); 8],
+            bound_graphics_push0: (vk::PipelineLayout::null(), 0, 0),
             bound_graphics_dyn: None,
             bound_compute_pipeline: None,
             bound_compute_layout: vk::PipelineLayout::null(),
             bound_compute_sets: [vk::DescriptorSet::null(); 8],
+            bound_compute_push0: (vk::PipelineLayout::null(), 0, 0),
             current_submission_id: 1,
             retired_submission_id: 0,
             cb_generation: 1,
             syncs: HashMap::new(),
             highest_retired_sync: 0,
             destroyed: false,
+            active_staging: None,
+            in_flight_staging: VecDeque::new(),
+            free_staging: Vec::new(),
         })
     }
 
@@ -427,6 +496,7 @@ impl CommandRecorder {
         self.bound_compute_pipeline = None;
         self.bound_compute_layout = vk::PipelineLayout::null();
         self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_compute_push0 = (vk::PipelineLayout::null(), 0, 0);
     }
 
     /// Returns `true` if `set` needs to be bound at `(bind_point, layout, set_idx)`,
@@ -438,24 +508,70 @@ impl CommandRecorder {
         set_idx: usize,
         set: vk::DescriptorSet,
     ) -> bool {
-        let (bound_layout, bound_sets) = if bind_point == vk::PipelineBindPoint::COMPUTE {
-            (&mut self.bound_compute_layout, &mut self.bound_compute_sets)
-        } else {
-            (
-                &mut self.bound_graphics_layout,
-                &mut self.bound_graphics_sets,
-            )
-        };
+        let (bound_layout, bound_sets, bound_push0) =
+            if bind_point == vk::PipelineBindPoint::COMPUTE {
+                (
+                    &mut self.bound_compute_layout,
+                    &mut self.bound_compute_sets,
+                    &mut self.bound_compute_push0,
+                )
+            } else {
+                (
+                    &mut self.bound_graphics_layout,
+                    &mut self.bound_graphics_sets,
+                    &mut self.bound_graphics_push0,
+                )
+            };
         if *bound_layout != layout {
             *bound_layout = layout;
             *bound_sets = [vk::DescriptorSet::null(); 8];
+            *bound_push0 = (vk::PipelineLayout::null(), 0, 0);
         }
         if set_idx < bound_sets.len() {
             if bound_sets[set_idx] == set {
                 return false;
             }
             bound_sets[set_idx] = set;
+            if set_idx == 0 {
+                *bound_push0 = (vk::PipelineLayout::null(), 0, 0);
+            }
         }
+        true
+    }
+
+    /// Returns `true` if Set 0 push descriptors need to be pushed for
+    /// `(bind_point, layout, h1, h2)`, updating layout disturbance and hash state.
+    pub fn should_push_descriptor_set0(
+        &mut self,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        h1: u64,
+        h2: u64,
+    ) -> bool {
+        let (bound_layout, bound_sets, bound_push0) =
+            if bind_point == vk::PipelineBindPoint::COMPUTE {
+                (
+                    &mut self.bound_compute_layout,
+                    &mut self.bound_compute_sets,
+                    &mut self.bound_compute_push0,
+                )
+            } else {
+                (
+                    &mut self.bound_graphics_layout,
+                    &mut self.bound_graphics_sets,
+                    &mut self.bound_graphics_push0,
+                )
+            };
+        if *bound_layout == layout && *bound_push0 == (layout, h1, h2) {
+            return false;
+        }
+        if *bound_layout == layout {
+            bound_sets[0] = vk::DescriptorSet::null();
+        } else {
+            *bound_layout = layout;
+            *bound_sets = [vk::DescriptorSet::null(); 8];
+        }
+        *bound_push0 = (layout, h1, h2);
         true
     }
 
@@ -477,6 +593,8 @@ impl CommandRecorder {
                 continue;
             }
             let signaled = if wait_one {
+                let wait_t0 = ryujinx_common::performance_counter::perf_prof::enabled()
+                    .then(std::time::Instant::now);
                 // SAFETY: fence belongs to this device and was submitted.
                 if let Err(err) = unsafe { dev.wait_for_fences(&[slot.fence], true, u64::MAX) } {
                     static WAIT_LOG_COUNT: std::sync::atomic::AtomicU32 =
@@ -489,6 +607,11 @@ impl CommandRecorder {
                         );
                     }
                     return Err(err.into());
+                }
+                if let Some(t0) = wait_t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_vk_wait_fence(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
                 }
                 wait_one = false;
                 true
@@ -527,6 +650,7 @@ impl CommandRecorder {
         let finished_sub = slot.submission_id;
         if finished_sub > self.retired_submission_id {
             self.retired_submission_id = finished_sub;
+            device.set_retired_submission_id_fast(finished_sub);
         }
         // SAFETY: fence is signaled and not referenced by any submit.
         unsafe { dev.reset_fences(&[slot.fence]) }?;
@@ -607,10 +731,12 @@ impl CommandRecorder {
         self.bound_graphics_pipeline = None;
         self.bound_graphics_layout = vk::PipelineLayout::null();
         self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_graphics_push0 = (vk::PipelineLayout::null(), 0, 0);
         self.bound_graphics_dyn = None;
         self.bound_compute_pipeline = None;
         self.bound_compute_layout = vk::PipelineLayout::null();
         self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_compute_push0 = (vk::PipelineLayout::null(), 0, 0);
         Ok((idx, cmd))
     }
 
@@ -618,6 +744,7 @@ impl CommandRecorder {
     /// buffer.
     pub fn end_render_pass(&mut self, device: &VulkanDevice) {
         if self.active_render_pass.take().is_some() {
+            self.bound_graphics_push0 = (vk::PipelineLayout::null(), 0, 0);
             if let Some(idx) = self.active_slot {
                 let cmd = self.slots[idx].cmd;
                 // SAFETY: `cmd` has an active render pass started by `begin_render_pass`.
@@ -1066,6 +1193,8 @@ impl CommandRecorder {
         if !signal_sems.is_empty() {
             submit_info = submit_info.signal_semaphores(signal_sems);
         }
+        let submit_t0 =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         // SAFETY: `cmd` is executable and `fence` is unsignaled.
         if let Err(err) = unsafe { dev.queue_submit(device.queue(), &[submit_info], fence) } {
             static LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1074,6 +1203,11 @@ impl CommandRecorder {
             }
             return Err(err.into());
         }
+        if let Some(t0) = submit_t0 {
+            ryujinx_common::performance_counter::perf_prof::record_vk_submit(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
 
         self.slots[idx].in_use = false;
         self.slots[idx].in_flight = true;
@@ -1081,10 +1215,12 @@ impl CommandRecorder {
         self.bound_graphics_pipeline = None;
         self.bound_graphics_layout = vk::PipelineLayout::null();
         self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_graphics_push0 = (vk::PipelineLayout::null(), 0, 0);
         self.bound_graphics_dyn = None;
         self.bound_compute_pipeline = None;
         self.bound_compute_layout = vk::PipelineLayout::null();
         self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
+        self.bound_compute_push0 = (vk::PipelineLayout::null(), 0, 0);
         self.queued.push_back(idx);
         self.current_submission_id += 1;
         self.cb_generation += 1;
@@ -1184,6 +1320,82 @@ impl CommandRecorder {
         self.highest_retired_sync
     }
 
+    /// Sub-allocate `byte_len` bytes (aligned to `align.max(256)`) from the
+    /// persistently-mapped staging ring for the active recording submission.
+    ///
+    /// Caller MUST have already called [`Self::ensure_recording`] so
+    /// `self.current_submission_id` matches the active command buffer.
+    /// Returns `Ok(None)` when `byte_len` exceeds `STAGING_MAX_SUBALLOC`,
+    /// letting the caller fall back to a dedicated one-shot staging buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if allocating a fresh staging chunk fails.
+    pub fn alloc_staging(
+        &mut self,
+        device: &VulkanDevice,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<Option<(vk::Buffer, u64, *mut u8)>, VulkanError> {
+        if byte_len == 0 || byte_len > STAGING_MAX_SUBALLOC {
+            return Ok(None);
+        }
+        let align = align.max(256).next_power_of_two();
+        let align_mask = align - 1;
+        let sub_id = self.current_submission_id;
+
+        if let Some(chunk) = self.active_staging.as_mut() {
+            let aligned_off = (chunk.offset + align_mask) & !align_mask;
+            if aligned_off.saturating_add(byte_len) <= chunk.capacity {
+                chunk.offset = aligned_off + byte_len;
+                chunk.last_used_sub_id = sub_id;
+                // SAFETY: `aligned_off + byte_len <= chunk.capacity`.
+                let ptr = unsafe { chunk.mapped_ptr.add(aligned_off) };
+                return Ok(Some((chunk.buffer, aligned_off as u64, ptr)));
+            }
+        }
+
+        // Current chunk is full: move it to in-flight and reclaim retired chunks.
+        if let Some(old) = self.active_staging.take() {
+            self.in_flight_staging.push_back(old);
+        }
+        self.reclaim_staging_chunks(device);
+        if self.free_staging.is_empty() && !self.in_flight_staging.is_empty() {
+            let _ = self.reclaim_nonblocking(device);
+            self.reclaim_staging_chunks(device);
+        }
+
+        let mut chunk = if let Some(mut recycled) = self.free_staging.pop() {
+            recycled.offset = 0;
+            recycled
+        } else {
+            StagingChunk::new(device, STAGING_CHUNK_SIZE)?
+        };
+        chunk.offset = byte_len;
+        chunk.last_used_sub_id = sub_id;
+        let res = (chunk.buffer, 0u64, chunk.mapped_ptr);
+        self.active_staging = Some(chunk);
+        Ok(Some(res))
+    }
+
+    /// Move any in-flight staging chunks whose referencing submission has
+    /// retired into `free_staging`, destroying excess chunks beyond the cap.
+    fn reclaim_staging_chunks(&mut self, device: &VulkanDevice) {
+        let retired = self.retired_submission_id;
+        while let Some(front) = self.in_flight_staging.front() {
+            if front.last_used_sub_id <= retired {
+                let chunk = self.in_flight_staging.pop_front().expect("checked");
+                if self.free_staging.len() < STAGING_MAX_RETAINED_CHUNKS {
+                    self.free_staging.push(chunk);
+                } else {
+                    chunk.destroy(device);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Drain all GPU work and destroy all command pool, fence, descriptor pool,
     /// and deferred resources. Must run before `vkDestroyDevice`.
     pub fn destroy(&mut self, device: &VulkanDevice) {
@@ -1192,6 +1404,15 @@ impl CommandRecorder {
         }
         let _ = self.flush_and_wait(device);
         self.destroyed = true;
+        if let Some(chunk) = self.active_staging.take() {
+            chunk.destroy(device);
+        }
+        while let Some(chunk) = self.in_flight_staging.pop_front() {
+            chunk.destroy(device);
+        }
+        for chunk in self.free_staging.drain(..) {
+            chunk.destroy(device);
+        }
         let dev = device.device();
         for slot in &mut self.slots {
             let deferred = std::mem::take(&mut slot.deferred);

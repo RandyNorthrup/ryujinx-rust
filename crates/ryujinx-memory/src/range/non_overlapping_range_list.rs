@@ -124,30 +124,56 @@ impl<T: NonOverlappingRange> NonOverlappingRangeList<T> {
         *items = new_items;
     }
 
-    /// Find all items overlapping `[address, address + size)`.
+    /// Find all items overlapping `[address, address + size)` in O(log n + k).
     #[must_use]
     pub fn find_overlaps(&self, address: u64, size: u64) -> Vec<T> {
-        let end = address + size;
+        let end = address.saturating_add(size);
         let items = self.items.read();
-        items
+        let start_idx = items.partition_point(|i| i.end_address() <= address);
+        items[start_idx..]
             .iter()
-            .filter(|i| i.overlaps_with(address, end))
+            .take_while(|i| i.address() < end)
             .cloned()
             .collect()
     }
 
-    /// Find a single item overlapping `[address, address + size)`.
+    /// Find a single item overlapping `[address, address + size)` in O(log n).
     ///
     /// Returns the first match if multiple overlaps exist.
     /// Returns `None` if no overlap found.
     #[must_use]
     pub fn find_overlap(&self, address: u64, size: u64) -> Option<T> {
-        let end = address + size;
+        let end = address.saturating_add(size);
         let items = self.items.read();
+        let start_idx = items.partition_point(|i| i.end_address() <= address);
         items
-            .iter()
-            .find(|i| i.overlaps_with(address, end))
+            .get(start_idx)
+            .filter(|i| i.address() < end && i.overlaps_with(address, end))
             .cloned()
+    }
+
+    /// Returns `true` if a single existing item fully contains `[address, address + size)`,
+    /// in O(log n) with zero heap allocations or clones.
+    #[must_use]
+    pub fn contains_range(&self, address: u64, size: u64) -> bool {
+        let end = address.saturating_add(size);
+        let items = self.items.read();
+        let start_idx = items.partition_point(|i| i.end_address() <= address);
+        items
+            .get(start_idx)
+            .is_some_and(|i| i.address() <= address && i.end_address() >= end)
+    }
+
+    /// Invoke `f` on a shared reference to the first item overlapping
+    /// `[address, address + size)` in O(log n) without cloning `T`.
+    pub fn with_overlap<R>(&self, address: u64, size: u64, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let end = address.saturating_add(size);
+        let items = self.items.read();
+        let start_idx = items.partition_point(|i| i.end_address() <= address);
+        items
+            .get(start_idx)
+            .filter(|i| i.address() < end && i.overlaps_with(address, end))
+            .map(f)
     }
 
     /// Get a snapshot of all items.

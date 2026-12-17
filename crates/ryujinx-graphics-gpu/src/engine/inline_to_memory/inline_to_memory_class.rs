@@ -24,7 +24,7 @@ use crate::image::texture_cache::TextureCache;
 use crate::memory::{BufferCache, PTE_UNMAPPED};
 
 /// Register byte offsets for fields that trigger handler callbacks.
-mod offsets {
+pub(crate) mod offsets {
     /// Launch DMA register.
     pub const LAUNCH_DMA: i32 = 0x1B0;
     /// Load inline data register.

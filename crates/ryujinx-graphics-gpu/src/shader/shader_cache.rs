@@ -46,7 +46,8 @@ use crate::shader::{
     ShaderDumper, ShaderInfoBuilder, ShaderSpecializationState, TransformFeedbackDescriptor,
 };
 
-/// Default translation flags (debug mode when enabled).
+/// Default translation flags (skip AST expression propagation; SPIR-V backend
+/// drivers optimize SSA natively and dead opcode `format!` was removed).
 const DEFAULT_FLAGS: TranslationFlags = TranslationFlags::DEBUG_MODE;
 
 /// Number of shader stages (Vertex, `TessControl`, `TessEval`, Geometry, Fragment).
@@ -262,7 +263,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         gpu_va: u64,
         sampler_pool_maximum_id: i32,
         capabilities: &Capabilities,
-        buffer_manager: &Arc<BufferManager>,
+        buffer_manager: &BufferManager,
         memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
     ) -> Arc<CachedShaderProgram> {
@@ -294,6 +295,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         }
 
         // Not cached -- translate and compile.
+        let buffer_manager = Arc::new(buffer_manager.clone_uniform_binding_state());
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+        let t_trans = prof.then(std::time::Instant::now);
         let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_compute(
             compute_state,
         )));
@@ -311,7 +315,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
         let gpu_accessor = GpuAccessor::new_compute(
             capabilities.clone(),
-            Arc::clone(buffer_manager),
+            Arc::clone(&buffer_manager),
             Arc::clone(memory_manager),
             gpu_accessor_state,
         );
@@ -329,12 +333,23 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
         let shader_sources = vec![Self::create_shader_source(&program)];
         let info = ShaderInfoBuilder::build_for_compute(capabilities.clone(), &program.info, false);
+        if let Some(t0) = t_trans {
+            ryujinx_common::performance_counter::perf_prof::record_shader_translate(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
 
+        let t_prog = prof.then(std::time::Instant::now);
         let host_program = Arc::new(
             self.context
                 .renderer()
                 .create_program(&shader_sources, info),
         ) as Arc<dyn Program>;
+        if let Some(t0) = t_prog {
+            ryujinx_common::performance_counter::perf_prof::record_shader_create_prog(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
 
         let shader_stage = CachedShaderStage::new(Some(program.info), code, Some(cb1_data));
 
@@ -373,7 +388,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         sampler_pool_maximum_id: i32,
         pipeline: Option<ProgramPipelineState>,
         transform_feedback_descriptors: Option<Vec<TransformFeedbackDescriptor>>,
-        buffer_manager: &Arc<BufferManager>,
+        buffer_manager: &BufferManager,
         memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
     ) -> Arc<CachedShaderProgram> {
@@ -425,6 +440,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         }
 
         // Not cached -- translate and compile all stages.
+        let buffer_manager = Arc::new(buffer_manager.clone_uniform_binding_state());
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+        let t_trans = prof.then(std::time::Instant::now);
         let tf_enabled = transform_feedback_descriptors.is_some();
         let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_graphics(
             graphics_state,
@@ -459,7 +477,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
                 let gpu_accessor = GpuAccessor::new_graphics(
                     capabilities.clone(),
-                    Arc::clone(buffer_manager),
+                    Arc::clone(&buffer_manager),
                     Arc::clone(memory_manager),
                     shared_accessor_state.clone(),
                     stage_index as i32,
@@ -482,7 +500,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 if stage_index == 0 && addresses.vertex_a != 0 {
                     let va_gpu_accessor = GpuAccessor::new_graphics(
                         capabilities.clone(),
-                        Arc::clone(buffer_manager),
+                        Arc::clone(&buffer_manager),
                         Arc::clone(memory_manager),
                         shared_accessor_state.clone(),
                         0,
@@ -681,12 +699,23 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             .into_inner();
 
         let info = info_builder.build(pipeline, false);
+        if let Some(t0) = t_trans {
+            ryujinx_common::performance_counter::perf_prof::record_shader_translate(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
 
+        let t_prog = prof.then(std::time::Instant::now);
         let host_program = Arc::new(
             self.context
                 .renderer()
                 .create_program(&shader_sources, info),
         ) as Arc<dyn Program>;
+        if let Some(t0) = t_prog {
+            ryujinx_common::performance_counter::perf_prof::record_shader_create_prog(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
 
         let gp_shader = Arc::new(CachedShaderProgram::with_compute_variants(
             Arc::clone(&host_program),

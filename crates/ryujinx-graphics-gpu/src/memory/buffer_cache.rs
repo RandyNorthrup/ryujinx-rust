@@ -646,6 +646,10 @@ impl BufferCache {
 
     /// Create aligned buffer, merging with overlaps.
     fn create_buffer_aligned(&mut self, address: u64, size: u64, stage: BufferStage) {
+        // Fast path (99.9%+ of draws): existing buffer already covers [address, address + size).
+        if self.buffers.contains_range(address, size) {
+            return;
+        }
         let overlaps = self.buffers.find_overlaps(address, size);
 
         if overlaps.is_empty() {
@@ -863,8 +867,22 @@ impl BufferCache {
         stage: BufferStage,
         write: bool,
     ) -> BufferRange {
-        let buffer = self.get_buffer(address, size, stage, write);
-        buffer.get_range_aligned(address, size, write)
+        if size != 0 {
+            self.buffers
+                .with_overlap(address, size, |br| {
+                    br.copy_from_dependant_virtual_buffers();
+                    br.synchronize_memory(address, size);
+                    if write {
+                        br.signal_modified(address, size, stage);
+                    }
+                    br.get_range_aligned(address, size, write)
+                })
+                .expect("Buffer not found for address range")
+        } else {
+            self.buffers
+                .with_overlap(address, 1, |br| br.get_range_aligned(address, size, write))
+                .expect("Buffer not found for address")
+        }
     }
 
     /// Get a buffer sub-range for a given physical range.
@@ -875,8 +893,22 @@ impl BufferCache {
         stage: BufferStage,
         write: bool,
     ) -> BufferRange {
-        let buffer = self.get_buffer(address, size, stage, write);
-        buffer.get_range(address, size, write)
+        if size != 0 {
+            self.buffers
+                .with_overlap(address, size, |br| {
+                    br.copy_from_dependant_virtual_buffers();
+                    br.synchronize_memory(address, size);
+                    if write {
+                        br.signal_modified(address, size, stage);
+                    }
+                    br.get_range(address, size, write)
+                })
+                .expect("Buffer not found for address range")
+        } else {
+            self.buffers
+                .with_overlap(address, 1, |br| br.get_range(address, size, write))
+                .expect("Buffer not found for address")
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -890,12 +922,12 @@ impl BufferCache {
 
     fn synchronize_buffer_range_inner(&self, address: u64, size: u64, copy_back_virtual: bool) {
         if size != 0 {
-            if let Some(buf_ref) = self.buffers.find_overlap(address, size) {
+            let _ = self.buffers.with_overlap(address, size, |buf_ref| {
                 if copy_back_virtual {
                     buf_ref.copy_from_dependant_virtual_buffers();
                 }
                 buf_ref.synchronize_memory(address, size);
-            }
+            });
         }
     }
 
@@ -1197,10 +1229,17 @@ impl BufferCache {
         } else {
             dst_buffer.clear_modified(dst_address, size);
             // Write source data directly to guest memory for the destination.
-            let src_data = self
-                .physical_memory
-                .get_span(src_address, size as usize, false);
-            self.physical_memory.write_untracked(dst_address, &src_data);
+            let len = size as usize;
+            if len <= 16_384 {
+                let mut stack_buf = [0u8; 16_384];
+                self.physical_memory
+                    .read_bytes(src_address, &mut stack_buf[..len]);
+                self.physical_memory
+                    .write_untracked(dst_address, &stack_buf[..len]);
+            } else {
+                let src_data = self.physical_memory.get_span(src_address, len, false);
+                self.physical_memory.write_untracked(dst_address, &src_data);
+            }
         }
 
         dst_buffer.copy_to_dependant_virtual_buffers(dst_address, size);
@@ -1239,11 +1278,21 @@ impl BufferCache {
             buf.clear_modified(sub.address(), sub.size());
 
             // Mirror C# `FillTrackedResource(..., ResourceKind.Buffer)` by filling guest RAM.
-            let mut filled = vec![0u8; sub.size() as usize];
-            for chunk in filled.chunks_exact_mut(4) {
-                chunk.copy_from_slice(&fill_bytes);
+            let len = sub.size() as usize;
+            if len <= 16_384 {
+                let mut stack_buf = [0u8; 16_384];
+                for chunk in stack_buf[..len].chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&fill_bytes);
+                }
+                self.physical_memory
+                    .write_untracked(sub.address(), &stack_buf[..len]);
+            } else {
+                let mut filled = vec![0u8; len];
+                for chunk in filled.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&fill_bytes);
+                }
+                self.physical_memory.write_untracked(sub.address(), &filled);
             }
-            self.physical_memory.write_untracked(sub.address(), &filled);
             buf.copy_to_dependant_virtual_buffers(sub.address(), sub.size());
         }
     }

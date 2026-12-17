@@ -88,13 +88,14 @@ fn visit_blocks_for_propagation(
 
             if def_count == 1 && is_worth {
                 propagate_expression(arena, destination, source);
-            }
-
-            // Re-check after propagation.
-            let op_data = arena.operand(destination);
-            if prop_type == OperandType::LocalVariable && op_data.uses.is_empty() {
-                to_remove.push((block, *child));
-                locals_to_remove.push(destination);
+                // Re-check after propagation: only remove a single-def local once
+                // every recorded use was actually substituted so out-dest operands
+                // and multi-def locals are never stripped from `function.locals`.
+                let op_data = arena.operand(destination);
+                if prop_type == OperandType::LocalVariable && op_data.uses.is_empty() {
+                    to_remove.push((block, *child));
+                    locals_to_remove.push(destination);
+                }
             }
         }
     }
@@ -116,10 +117,12 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
     let uses: Vec<NodeId> = arena.operand(prop_var).uses.iter().copied().collect();
 
     for use_node in uses {
+        let mut replaced = false;
         match arena.get(use_node).clone() {
             AstNodeData::Block { condition, .. } => {
                 if condition == Some(prop_var) {
                     arena.set_block_condition(use_node, Some(source));
+                    replaced = true;
                 }
             }
             AstNodeData::Operation {
@@ -137,27 +140,33 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
                 for s in &mut new_sources[..limit] {
                     if *s == prop_var {
                         *s = source;
+                        replaced = true;
                     }
                 }
-                match arena.get_mut(use_node) {
-                    AstNodeData::Operation { sources: srcs, .. }
-                    | AstNodeData::TextureOperation { sources: srcs, .. } => {
-                        *srcs = new_sources;
+                if replaced {
+                    match arena.get_mut(use_node) {
+                        AstNodeData::Operation { sources: srcs, .. }
+                        | AstNodeData::TextureOperation { sources: srcs, .. } => {
+                            *srcs = new_sources;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             AstNodeData::Assignment {
                 source: asg_src, ..
             } if asg_src == prop_var => {
                 arena.set_assignment_source(use_node, source);
+                replaced = true;
             }
             _ => {}
         }
 
-        // Update use tracking.
-        arena.remove_use(prop_var, use_node);
-        arena.add_use(source, use_node);
+        // Update use tracking only when `prop_var` was actually substituted.
+        if replaced {
+            arena.remove_use(prop_var, use_node);
+            arena.add_use(source, use_node);
+        }
     }
 }
 

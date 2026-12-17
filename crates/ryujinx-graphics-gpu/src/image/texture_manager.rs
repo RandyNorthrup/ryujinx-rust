@@ -560,8 +560,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
         self.check_reload_pools();
         texture_pool_cache.tick();
         sampler_pool_cache.tick();
+        self.compute.invalidate_binding_cache();
 
-        self.compute.commit_bindings(
+        let commit = self.compute.commit_bindings(
             renderer,
             read_cbuf_word,
             memory_manager,
@@ -572,7 +573,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
             buffer_cache,
             spec_state,
             support_buffer_updater,
-        )
+        );
+        self.graphics.invalidate_binding_cache();
+        commit
     }
 
     /// Commits bindings on the graphics pipeline. Mirrors C#

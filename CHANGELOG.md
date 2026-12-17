@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.4] - 2026-12-17
+
+Phase 5 engine-wide performance & reliability release — overhauling the ARMeilleure JIT (`CallConv::Tail` direct chaining, bounded decoding, single-def SSA bypass), Vulkan backend (`VK_KHR_push_descriptor`, parallel dual-stage GPL compilation, persistently-mapped `StagingRing`, lazy counter pools), Maxwell shader translator, and GPU frontend (zero-lock 3D register bursts, `O(log N)` `MultiRangeList`/`NonOverlappingRangeList`, zero-alloc DMA 2D streaming), plus native `swap_interval` early-boot pacing for 30 Hz titles.
+
+### Performance
+- **ARMeilleure JIT (Pillar 1, `PPTC_MAGIC = RYUPPTC6`)**:
+  - Added `Instruction::LoadMemoryBase` and direct `CallConv::Tail` JIT-to-JIT chaining (`emit_fast_table_tail_chain` with `TFlag == 0` guard for both AArch64 and AArch32).
+  - Bounded Tier-0/Tier-1 A64/A32 branch-target decoding (`MAX_UNCOND_BRANCH_DIST = 0x1000`, `MAX_COND_BRANCH_DIST = 0x4000`, `MAX_TIER0_INSTRUCTIONS = 128`, `TIER0_PROMOTE_MAX_BLOCKS = 4`, `TIER1_PROMOTE_HITS = 384`) and bypassed Cranelift `Variable` creation for single-def/same-block IR locals.
+- **Vulkan Backend (Pillar 2 & 5)**:
+  - Enabled `VK_KHR_push_descriptor` (set 0 zero-allocation inline descriptor pushes, `maxPushDescriptors = 32`) with tight per-pipeline `set_usages` layouts.
+  - Added parallel dual-stage GPL shader-library compilation (`sync_gpl_worker`) + isolated LTO pipeline cache, lazy `VulkanCounters` allocation (`0.0 ms` idle fence overhead), lock-free `retired_submission_atomic`, and a persistently-mapped 16 MiB chunked `StagingRing` (`CommandRecorder::alloc_staging`) eliminating per-upload Vulkan buffer/memory allocations.
+- **Maxwell Shader Compiler (Pillar 3)**:
+  - Removed hot-path debug `format!()` allocations in `translator.rs` and corrected default `ast_optimizer.rs` translation flags (`20,732 / 20,732` retail shaders passing 100.00%).
+- **GPU Frontend & Memory Tracking (Pillar 4 & 5)**:
+  - Added lock-free 3D register fast path (`ThreeDClass::try_write_fast`) and contiguous subchannel-0 burst batching (`write_subchannel0_batch`), hoisted `ThreeDClass` locks across MME macro execution, and deferred cache locks strictly to DMA/I2M trigger registers.
+  - Eliminated per-shader-cache-hit `UniformBindingState` heap clones (`~120` allocs/hit -> `0` on hit) and per-draw heap reads (`state_updater.rs`, `compute_class.rs`).
+  - Upgraded `NonOverlappingRangeList` and `MultiRangeList` to `O(log N + K)` augmented sorted interval arrays with zero-allocation overlap visitors, and accelerated `MultiRegionHandle` page-tracking bitmap queries to 64-bit word ops (`trailing_zeros()`).
+  - Coalesced contiguous physical page runs in `MemoryManager::read_bytes_into` (eliminating per-4 KiB `Vec<u8>` allocations), added zero-copy `Texture::set_data_slice` + thread-local `DMA_SRC_SCRATCH`, and vectorized 16-byte GOB swizzle copies in `DmaClass` (lifting *Metroid Prime Remastered* from `136.7` -> **`231.8 fps`**, Cold **`261.2 fps`**).
+- **Phase 5 Certified 6-Emulator H2H Gains**:
+  - **Reliability**: **24 / 24 (100.0%)** clean exits (`rc = 0`, zero crashes) across Cold + Warm Switch + Warm Unbounded on all 8 flagship titles.
+  - **Switch VSync (Real Gameplay)**: **34W / 5T / 1L (`39 / 40 = 97.5%` win-or-tie)** vs composite best-of-all-5 — cutting *Zelda: BotW* Switch P99 from `1,267 ms` -> **`34.4 ms`** (`36.8×`), *Pokémon Legends: Z-A* Switch P99 from `504 ms` -> **`33.5 ms`** (`15.0×`), *Mario Kart 8 Deluxe* Switch P99 from `85.1 ms` -> **`16.9 ms`** (`5.0×`), and *Hades* Switch P99 from `57.8 ms` -> **`17.1 ms`** (`3.4×`).
+  - **Overall 80-Category Composite Best-of-All-5**: **58W / 6T / 16L (`64 / 80 = 80.0%` win-or-tie)** — **16 / 16 (100%)** fastest Warm TTFF, **16 / 16 (100%)** lowest Peak RAM, **79 / 80 (98.8%)** vs Ryubing Canary 1.4.8, **70 / 80** vs Citron & Sudachi, **69 / 80** vs Eden, **68 / 80** vs Yuzu.
+
+### Fixed
+- **30 Hz Early-Boot Unbounded Race (`crates/ryujinx-horizon/src/services/display.rs`)**: Routed frames `1..19` under `VSyncMode::Unbounded` through native `swap_interval` pacing (keeping frame `0` on the zero-latency wakeup path for instant TTFF and unlocking full Unbounded speed at frame `20`), fixing an intermittent cold-boot singleton initialization race (`0xac25b24`) on *Pokémon Legends: Z-A*.
+
+### Added
+- **Zero-Overhead Opt-In Profiler (`RYUJINX_PERF_PROFILE=1`)**: Env-gated CPU/JIT/GPU/Vulkan/DMA latency and count diagnostics in `ryujinx-common::performance_counter::perf_prof` with zero overhead when unset.
+
+---
+
 ## [0.1.3] - 2026-12-16
 
 First official published Linux x86_64 binary release with deterministic packaging, SPDX 2.3 SBOM, `SHA256SUMS.txt`, and Sigstore Build Provenance & SBOM Attestations.

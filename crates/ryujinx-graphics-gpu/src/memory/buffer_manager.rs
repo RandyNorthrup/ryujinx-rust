@@ -592,8 +592,20 @@ impl BufferManager {
     ) {
         self.last_cache_generation = buffer_cache.generation();
         let pipeline = renderer.pipeline();
-        self.bind_buffers_single(pipeline, buffer_cache, &self.cp_storage_buffers, true);
-        self.bind_buffers_single(pipeline, buffer_cache, &self.cp_uniform_buffers, false);
+        Self::bind_buffers_single(
+            &mut self.ranges,
+            pipeline,
+            buffer_cache,
+            &self.cp_storage_buffers,
+            true,
+        );
+        Self::bind_buffers_single(
+            &mut self.ranges,
+            pipeline,
+            buffer_cache,
+            &self.cp_uniform_buffers,
+            false,
+        );
 
         self.commit_buffer_texture_bindings(buffer_cache);
         support_buffer_updater.commit(renderer);
@@ -647,13 +659,11 @@ impl BufferManager {
         if self.vertex_buffers_dirty || self.rebind {
             self.vertex_buffers_dirty = false;
 
-            let mut vb_descs: Vec<VertexBufferDescriptor> = (0..constants::TOTAL_VERTEX_BUFFERS)
-                .map(|_| VertexBufferDescriptor {
-                    buffer: BufferRange::EMPTY,
-                    stride: 0,
-                    divisor: 0,
-                })
-                .collect();
+            let mut vb_descs = [VertexBufferDescriptor {
+                buffer: BufferRange::EMPTY,
+                stride: 0,
+                divisor: 0,
+            }; constants::TOTAL_VERTEX_BUFFERS];
 
             for index in 0..constants::TOTAL_VERTEX_BUFFERS {
                 if (vb_mask >> index) == 0 {
@@ -777,7 +787,13 @@ impl BufferManager {
         // -- Storage buffers --
         if self.gp_storage_buffers_dirty || self.rebind {
             self.gp_storage_buffers_dirty = false;
-            self.bind_buffers_multi(pipeline, buffer_cache, &self.gp_storage_buffers, true);
+            Self::bind_buffers_multi(
+                &mut self.ranges,
+                pipeline,
+                buffer_cache,
+                &self.gp_storage_buffers,
+                true,
+            );
         } else {
             self.update_buffers(buffer_cache, &self.gp_storage_buffers);
         }
@@ -785,7 +801,13 @@ impl BufferManager {
         // -- Uniform buffers --
         if self.gp_uniform_buffers_dirty || self.rebind {
             self.gp_uniform_buffers_dirty = false;
-            self.bind_buffers_multi(pipeline, buffer_cache, &self.gp_uniform_buffers, false);
+            Self::bind_buffers_multi(
+                &mut self.ranges,
+                pipeline,
+                buffer_cache,
+                &self.gp_uniform_buffers,
+                false,
+            );
         } else {
             self.update_buffers(buffer_cache, &self.gp_uniform_buffers);
         }
@@ -801,14 +823,13 @@ impl BufferManager {
     // -----------------------------------------------------------------------
 
     fn bind_buffers_multi<P: Pipeline>(
-        &self,
+        ranges_buf: &mut [BufferAssignment],
         pipeline: &P,
         buffer_cache: &BufferCache,
         bindings: &[BuffersPerStage],
         is_storage: bool,
     ) {
         let mut ranges_count = 0usize;
-        let mut ranges_buf = vec![BufferAssignment::new(0, BufferRange::EMPTY); self.ranges.len()];
 
         for (stage_idx, buffers) in bindings.iter().enumerate() {
             let stage = BufferStage::from_graphics_stage_index(stage_idx);
@@ -849,14 +870,13 @@ impl BufferManager {
     // -----------------------------------------------------------------------
 
     fn bind_buffers_single<P: Pipeline>(
-        &self,
+        ranges_buf: &mut [BufferAssignment],
         pipeline: &P,
         buffer_cache: &BufferCache,
         buffers: &BuffersPerStage,
         is_storage: bool,
     ) {
         let mut ranges_count = 0usize;
-        let mut ranges_buf = vec![BufferAssignment::new(0, BufferRange::EMPTY); self.ranges.len()];
 
         for i in 0..buffers.count {
             let binding_info = &buffers.bindings[i];

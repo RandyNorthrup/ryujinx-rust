@@ -37,7 +37,8 @@ use super::{pack_shader_binaries, unpack_shader_binaries};
 /// Number of worker threads for async guest shader translation.
 const THREAD_COUNT: usize = 8;
 
-/// Default translation flags used for all shader compilations.
+/// Default translation flags used for all shader compilations (must match
+/// `shader_cache::DEFAULT_FLAGS`).
 const DEFAULT_FLAGS: TranslationFlags = TranslationFlags::DEBUG_MODE;
 
 /// Constants for shader stages.

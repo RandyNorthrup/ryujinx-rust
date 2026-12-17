@@ -76,11 +76,11 @@ impl CommandBuffer {
         ));
     }
 
-    /// Returns the command words, either from the pre-fetch cache or by
-    /// reading from GPU memory.
-    fn fetch(&self, mm: &MemoryManager, flush: bool) -> Vec<i32> {
-        if let Some(ref words) = self.words {
-            words.clone()
+    /// Returns the command words, moving pre-fetched words without cloning or
+    /// reading lazily from GPU memory.
+    fn into_words(self, mm: &MemoryManager, flush: bool) -> Vec<i32> {
+        if let Some(words) = self.words {
+            words
         } else {
             Self::get_words(mm, self.entry_address, self.entry_count, flush)
         }
@@ -274,20 +274,22 @@ impl GPFifoDevice {
                 flush_command_buffer = true;
             }
 
-            let words = entry.fetch(entry.processor.memory_manager(), flush_command_buffer);
+            let processor = Arc::clone(&entry.processor);
+            let entry_address = entry.entry_address;
+            let words = entry.into_words(processor.memory_manager(), flush_command_buffer);
 
             // Detect channel switch and force all state dirty.
             {
-                let entry_ptr: *const dyn FifoProcessor = &*entry.processor;
+                let entry_ptr: *const dyn FifoProcessor = &*processor;
                 let mut prev = self.prev_channel_processor.lock();
                 let switched = prev.is_none_or(|p| !std::ptr::eq(p, entry_ptr));
                 if switched {
                     *prev = Some(entry_ptr);
-                    entry.processor.force_all_dirty();
+                    processor.force_all_dirty();
                 }
             }
 
-            entry.processor.process(entry.entry_address, &words);
+            processor.process(entry_address, &words);
         }
 
         self.interrupt.store(false, Ordering::Release);

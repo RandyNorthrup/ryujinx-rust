@@ -948,6 +948,7 @@ impl VulkanPipeline {
             key,
             self.device.descriptor_update_after_bind_supported(),
             self.device.descriptor_partially_bound_supported(),
+            self.device.max_push_descriptors(),
         )
     }
 
@@ -1372,13 +1373,14 @@ impl VulkanPipeline {
     /// Compute a 128-bit content-hash cache key for an inline descriptor set
     /// (`set_idx < 4`) from the exact live Vulkan handles written into `specs`.
     #[allow(clippy::too_many_arguments)]
-    fn inline_descriptor_set_key(
+    fn inline_descriptor_set_key<'a>(
         layout_entry: &PipelineLayoutEntry,
         specs: &[BindingSpec],
         state: &PipelineState,
         resolved: &ResolvedBindings,
         set_idx: usize,
-        live: &crate::device::LiveHandlesGuard<'_>,
+        device: &'a VulkanDevice,
+        live: &mut Option<crate::device::LiveHandlesGuard<'a>>,
         dummy_buf: vk::Buffer,
         dummy_view: vk::ImageView,
         dummy_sampler: vk::Sampler,
@@ -1416,6 +1418,7 @@ impl VulkanPipeline {
                     }
                 }
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
+                    let live = live.get_or_insert_with(|| device.lock_live_handles());
                     for i in 0..count {
                         let (rv, rs) = state
                             .textures
@@ -1437,6 +1440,7 @@ impl VulkanPipeline {
                     }
                 }
                 vk::DescriptorType::SAMPLED_IMAGE => {
+                    let live = live.get_or_insert_with(|| device.lock_live_handles());
                     for i in 0..count {
                         let rv = state
                             .textures
@@ -1451,6 +1455,7 @@ impl VulkanPipeline {
                     }
                 }
                 vk::DescriptorType::SAMPLER => {
+                    let live = live.get_or_insert_with(|| device.lock_live_handles());
                     for i in 0..count {
                         let rs = state
                             .textures
@@ -1465,6 +1470,7 @@ impl VulkanPipeline {
                     }
                 }
                 vk::DescriptorType::STORAGE_IMAGE => {
+                    let live = live.get_or_insert_with(|| device.lock_live_handles());
                     for i in 0..count {
                         let rv = state
                             .images
@@ -1480,6 +1486,7 @@ impl VulkanPipeline {
                     }
                 }
                 vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
+                    let live = live.get_or_insert_with(|| device.lock_live_handles());
                     for i in 0..count {
                         let rbv = state
                             .texel_buffers
@@ -1494,6 +1501,7 @@ impl VulkanPipeline {
                     }
                 }
                 vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                    let live = live.get_or_insert_with(|| device.lock_live_handles());
                     for i in 0..count {
                         let b = spec.binding + i;
                         let rbv = state
@@ -1566,14 +1574,17 @@ impl VulkanPipeline {
         let dummy_sampler = self.device.dummy_sampler();
         let dummy_bv = self.device.dummy_buffer_view();
         let partially_bound = self.device.descriptor_partially_bound_supported();
-        let live = self.device.lock_live_handles();
+        let push_desc_loader = self.device.push_descriptor_loader();
 
         for (set_idx, specs) in layout_entry.key.sets.iter().enumerate() {
             if specs.is_empty() {
                 continue;
             }
+            let mut live: Option<crate::device::LiveHandlesGuard<'_>> = None;
             let set_u32 = u32::try_from(set_idx).unwrap_or(0);
             let is_extra_set = set_idx >= 4;
+            let use_push =
+                set_idx == 0 && layout_entry.set0_is_push_descriptor && push_desc_loader.is_some();
             let sep_tex = if is_extra_set {
                 state
                     .separate_texture_arrays
@@ -1605,7 +1616,8 @@ impl VulkanPipeline {
                         state,
                         resolved,
                         set_idx,
-                        &live,
+                        &self.device,
+                        &mut live,
                         dummy_buf,
                         dummy_view,
                         dummy_sampler,
@@ -1614,59 +1626,78 @@ impl VulkanPipeline {
                 )
             };
 
-            let cached_hit = extra_cache_key.map_or_else(
-                || inline_cache_key.and_then(|key| rec.get_cached_inline_set(key)),
-                |key| rec.get_cached_extra_set(key),
-            );
-
-            if let Some(cached_set) = cached_hit {
-                if rec.should_bind_descriptor_set(
+            let set = if use_push {
+                let (_, h1, h2) =
+                    inline_cache_key.unwrap_or((vk::DescriptorSetLayout::null(), 0, 0));
+                if !rec.should_push_descriptor_set0(
                     bind_point,
                     layout_entry.pipeline_layout,
-                    set_idx,
-                    cached_set,
+                    h1,
+                    h2,
                 ) {
-                    let sets = [cached_set];
-                    // SAFETY: `cmd` is recording; `cached_set` was allocated and
-                    // populated in this command buffer slot for this exact layout.
-                    unsafe {
-                        dev.cmd_bind_descriptor_sets(
-                            cmd,
-                            bind_point,
-                            layout_entry.pipeline_layout,
-                            set_u32,
-                            &sets,
-                            &[],
-                        );
+                    continue;
+                }
+                vk::DescriptorSet::null()
+            } else {
+                let cached_hit = extra_cache_key.map_or_else(
+                    || inline_cache_key.and_then(|key| rec.get_cached_inline_set(key)),
+                    |key| rec.get_cached_extra_set(key),
+                );
+
+                if let Some(cached_set) = cached_hit {
+                    if rec.should_bind_descriptor_set(
+                        bind_point,
+                        layout_entry.pipeline_layout,
+                        set_idx,
+                        cached_set,
+                    ) {
+                        let sets = [cached_set];
+                        // SAFETY: `cmd` is recording; `cached_set` was allocated and
+                        // populated in this command buffer slot for this exact layout.
+                        unsafe {
+                            dev.cmd_bind_descriptor_sets(
+                                cmd,
+                                bind_point,
+                                layout_entry.pipeline_layout,
+                                set_u32,
+                                &sets,
+                                &[],
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                let min_desc = specs.iter().map(|s| s.count.max(1)).max().unwrap_or(1);
+                let update_after_bind = layout_entry
+                    .set_update_after_bind
+                    .get(set_idx)
+                    .copied()
+                    .unwrap_or(false);
+                let required_counts = &mut desc.required_counts;
+                required_counts.clear();
+                for spec in specs {
+                    let ty = spec.descriptor_type();
+                    let cnt = spec.count.max(1);
+                    if let Some((_, existing)) = required_counts.iter_mut().find(|(t, _)| *t == ty)
+                    {
+                        *existing = existing.saturating_add(cnt);
+                    } else {
+                        required_counts.push((ty, cnt));
                     }
                 }
-                continue;
-            }
-
-            let min_desc = specs.iter().map(|s| s.count.max(1)).max().unwrap_or(1);
-            let update_after_bind = layout_entry
-                .set_update_after_bind
-                .get(set_idx)
-                .copied()
-                .unwrap_or(false);
-            let required_counts = &mut desc.required_counts;
-            required_counts.clear();
-            for spec in specs {
-                let ty = spec.descriptor_type();
-                let cnt = spec.count.max(1);
-                if let Some((_, existing)) = required_counts.iter_mut().find(|(t, _)| *t == ty) {
-                    *existing = existing.saturating_add(cnt);
-                } else {
-                    required_counts.push((ty, cnt));
+                let allocated = rec.allocate_descriptor_set(
+                    &self.device,
+                    layout_entry.set_layouts[set_idx],
+                    min_desc,
+                    update_after_bind,
+                    required_counts,
+                )?;
+                if ryujinx_common::performance_counter::perf_prof::enabled() {
+                    ryujinx_common::performance_counter::perf_prof::record_vk_desc_alloc();
                 }
-            }
-            let set = rec.allocate_descriptor_set(
-                &self.device,
-                layout_entry.set_layouts[set_idx],
-                min_desc,
-                update_after_bind,
-                required_counts,
-            )?;
+                allocated
+            };
 
             // Flat backing arrays and coalesced contiguous `VkWriteDescriptorSet` runs.
             let sparse_extra = is_extra_set && partially_bound;
@@ -1804,6 +1835,7 @@ impl VulkanPipeline {
                         );
                     }
                     vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
+                        let live = live.get_or_insert_with(|| self.device.lock_live_handles());
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
@@ -1920,6 +1952,7 @@ impl VulkanPipeline {
                         }
                     }
                     vk::DescriptorType::SAMPLED_IMAGE => {
+                        let live = live.get_or_insert_with(|| self.device.lock_live_handles());
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
@@ -2014,6 +2047,7 @@ impl VulkanPipeline {
                         }
                     }
                     vk::DescriptorType::SAMPLER => {
+                        let live = live.get_or_insert_with(|| self.device.lock_live_handles());
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
@@ -2099,6 +2133,7 @@ impl VulkanPipeline {
                         }
                     }
                     vk::DescriptorType::STORAGE_IMAGE => {
+                        let live = live.get_or_insert_with(|| self.device.lock_live_handles());
                         if img_infos.capacity() == 0 {
                             img_infos.reserve(total_descs);
                         }
@@ -2193,6 +2228,7 @@ impl VulkanPipeline {
                         }
                     }
                     vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
+                        let live = live.get_or_insert_with(|| self.device.lock_live_handles());
                         if texel_views.capacity() == 0 {
                             texel_views.reserve(total_descs);
                         }
@@ -2273,6 +2309,7 @@ impl VulkanPipeline {
                         }
                     }
                     vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                        let live = live.get_or_insert_with(|| self.device.lock_live_handles());
                         if texel_views.capacity() == 0 {
                             texel_views.reserve(total_descs);
                         }
@@ -2359,6 +2396,8 @@ impl VulkanPipeline {
                     _ => {}
                 }
             }
+            // Release any acquired live-handle lock before Vulkan descriptor calls.
+            drop(live);
 
             let writes: Vec<vk::WriteDescriptorSet> = write_runs
                 .iter()
@@ -2376,33 +2415,50 @@ impl VulkanPipeline {
                 })
                 .collect();
 
-            if !writes.is_empty() {
-                // SAFETY: `set` was allocated from the active slot's pool and
-                // all backing arrays outlive `update_descriptor_sets`.
-                unsafe { dev.update_descriptor_sets(&writes, &[]) };
-            }
-            if let Some(key) = extra_cache_key {
-                rec.insert_cached_extra_set(key, set);
-            } else if let Some(key) = inline_cache_key {
-                rec.insert_cached_inline_set(key, set);
-            }
-            if rec.should_bind_descriptor_set(
-                bind_point,
-                layout_entry.pipeline_layout,
-                set_idx,
-                set,
-            ) {
-                let sets = [set];
-                // SAFETY: `cmd` is recording; `set` matches `layout_entry.set_layouts[set_idx]`.
-                unsafe {
-                    dev.cmd_bind_descriptor_sets(
-                        cmd,
-                        bind_point,
-                        layout_entry.pipeline_layout,
-                        u32::try_from(set_idx).unwrap_or(0),
-                        &sets,
-                        &[],
-                    );
+            if use_push {
+                if let (Some(push_desc), false) = (push_desc_loader, writes.is_empty()) {
+                    // SAFETY: `cmd` is recording; set 0 of `layout_entry.pipeline_layout`
+                    // was created with `PUSH_DESCRIPTOR_KHR` and all backing arrays outlive
+                    // `cmd_push_descriptor_set`.
+                    unsafe {
+                        push_desc.cmd_push_descriptor_set(
+                            cmd,
+                            bind_point,
+                            layout_entry.pipeline_layout,
+                            0,
+                            &writes,
+                        );
+                    }
+                }
+            } else {
+                if !writes.is_empty() {
+                    // SAFETY: `set` was allocated from the active slot's pool and
+                    // all backing arrays outlive `update_descriptor_sets`.
+                    unsafe { dev.update_descriptor_sets(&writes, &[]) };
+                }
+                if let Some(key) = extra_cache_key {
+                    rec.insert_cached_extra_set(key, set);
+                } else if let Some(key) = inline_cache_key {
+                    rec.insert_cached_inline_set(key, set);
+                }
+                if rec.should_bind_descriptor_set(
+                    bind_point,
+                    layout_entry.pipeline_layout,
+                    set_idx,
+                    set,
+                ) {
+                    let sets = [set];
+                    // SAFETY: `cmd` is recording; `set` matches `layout_entry.set_layouts[set_idx]`.
+                    unsafe {
+                        dev.cmd_bind_descriptor_sets(
+                            cmd,
+                            bind_point,
+                            layout_entry.pipeline_layout,
+                            u32::try_from(set_idx).unwrap_or(0),
+                            &sets,
+                            &[],
+                        );
+                    }
                 }
             }
         }
@@ -2413,6 +2469,8 @@ impl VulkanPipeline {
     /// indirect-count draws.
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     fn execute_draw(&self, kind: &DrawKind) {
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+        let draw_t0 = prof.then(std::time::Instant::now);
         // 1. Borrow pipeline state directly without cloning its HashMaps/Vecs.
         let mut state = self.state.lock().expect("pipeline state");
 
@@ -2478,8 +2536,8 @@ impl VulkanPipeline {
             .expect("cached graphics pipeline layout");
 
         // 3. Reserve counter query slots BEFORE locking the command recorder
-        //    (draining a full 64-slot pool calls `flush_and_wait`).
-        let (resets, queries) = self.counters.begin_batched_draw();
+        //    (fast-paths empty with zero mutex/alloc/queries when no counter is active).
+        let (resets, queries) = self.counters.begin_batched_draw(state.tf_active);
 
         // 4. Fetch current & retired submission ids and resolve all buffer
         //    handles outside the recorder lock so `buffers` and `recorder` never nest.
@@ -2513,6 +2571,7 @@ impl VulkanPipeline {
         );
 
         let mut scratch = self.scratch.lock().expect("draw scratch");
+        let rbuf_t0 = prof.then(std::time::Instant::now);
         self.resolve_buffers_for_draw(
             &state,
             kind,
@@ -2521,6 +2580,11 @@ impl VulkanPipeline {
             !pso_cache_hit,
             &mut scratch.resolved,
         );
+        if let Some(t0) = rbuf_t0 {
+            ryujinx_common::performance_counter::perf_prof::record_vk_resolve_buf(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
 
         // Bail cleanly if an indexed/indirect draw lacks its required buffer,
         // rolling back the reserved query slots so no unwritten slot is waited on.
@@ -2937,6 +3001,7 @@ impl VulkanPipeline {
         }
 
         // Bind descriptor sets from per-slot recycled descriptor pools.
+        let desc_t0 = prof.then(std::time::Instant::now);
         self.bind_descriptor_sets(
             &mut rec,
             cmd,
@@ -2946,6 +3011,11 @@ impl VulkanPipeline {
             &mut scratch,
         )
         .expect("bind graphics descriptor sets");
+        if let Some(t0) = desc_t0 {
+            ryujinx_common::performance_counter::perf_prof::record_vk_bind_desc(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
         let resolved = &scratch.resolved;
 
         // Bind vertex buffers.
@@ -3203,6 +3273,12 @@ impl VulkanPipeline {
         }
         if let Some(ds) = &state.depth_stencil_target {
             *ds.layout.lock().expect("ds layout") = vk::ImageLayout::GENERAL;
+        }
+        drop(state);
+        if let Some(t0) = draw_t0 {
+            ryujinx_common::performance_counter::perf_prof::record_vk_draw(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
         }
     }
 

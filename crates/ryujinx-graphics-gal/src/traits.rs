@@ -522,6 +522,11 @@ pub trait Texture: Send + Sync {
     fn get_data_layer_level(&self, layer: i32, level: i32) -> Vec<u8>;
     /// Set texture data (taking ownership).
     fn set_data(&self, data: Vec<u8>);
+    /// Set texture data from a borrowed slice (backends with a staging ring
+    /// override this to upload directly without allocating a temporary `Vec`).
+    fn set_data_slice(&self, data: &[u8]) {
+        self.set_data(data.to_vec());
+    }
     /// Set texture data for a specific layer/level.
     fn set_data_layer_level(&self, data: Vec<u8>, layer: i32, level: i32);
     /// Set texture data for a subregion.

@@ -734,6 +734,12 @@ impl EmitterContext {
         self.emit1(Instruction::LoadArgument, dest, idx)
     }
 
+    /// Load the immutable guest-address-space host base (`NativeContext.memory_base`).
+    pub fn load_memory_base(&mut self) -> OperandId {
+        let dest = self.local(OperandType::I64);
+        self.emit0(Instruction::LoadMemoryBase, dest)
+    }
+
     /// Reload register state from the native context.
     pub fn load_from_context(&mut self) {
         self.needs_new_block = true;

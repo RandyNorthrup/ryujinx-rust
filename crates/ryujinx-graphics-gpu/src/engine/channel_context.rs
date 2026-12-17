@@ -199,20 +199,24 @@ impl<R: Renderer + 'static> BufferContextOps for ContextBufferOps<R> {
 /// (C# creates it inside the macro's draw; the sync itself is never lost).
 struct ThreedMacroTarget<'a, R: Renderer + 'static> {
     ctx: &'a ChannelProcessorContext<R>,
+    threed: &'a mut ThreeDClass<R>,
 }
 
 impl<R: Renderer + 'static> IDeviceState for ThreedMacroTarget<'_, R>
 where
     R::Program: 'static,
 {
+    #[inline]
     fn read(&self, offset: i32) -> i32 {
-        self.ctx.threed.lock().read(offset)
+        self.threed.read(offset)
     }
+    #[inline]
     fn write(&mut self, offset: i32, data: i32) {
-        let mut threed = self.ctx.threed.lock();
-        let mut guards = self.ctx.lock_deps();
-        let mut deps = guards.deps();
-        threed.write(offset, data, None, &mut deps);
+        if !self.threed.try_write_fast(offset, data) {
+            let mut guards = self.ctx.lock_deps();
+            let mut deps = guards.deps();
+            self.threed.write(offset, data, None, &mut deps);
+        }
     }
 }
 
@@ -525,6 +529,46 @@ where
         self.channel.device().set_flush_skips(count);
     }
 
+    fn write_subchannel0_batch(
+        &self,
+        start_method: i32,
+        non_incrementing: bool,
+        increment_once: bool,
+        data: &[i32],
+        fifo_class: &mut GPFifoClass,
+    ) {
+        static METHOD_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace =
+            *METHOD_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some());
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+        let t0 = prof.then(std::time::Instant::now);
+        let mut threed = self.threed.lock();
+        let mut method = start_method;
+        let mut non_inc = non_incrementing;
+        for &argument in data {
+            let byte_offset = method * 4;
+            if trace {
+                eprintln!("[gpu-method] sub=0 offset={byte_offset:#x} arg={argument:#x}");
+            }
+            if !threed.try_write_fast(byte_offset, argument) {
+                let mut guards = self.lock_deps();
+                let mut deps = guards.deps();
+                threed.write(byte_offset, argument, Some(fifo_class), &mut deps);
+            }
+            if !non_inc {
+                method += 1;
+            }
+            if increment_once {
+                non_inc = true;
+            }
+        }
+        if let Some(t) = t0 {
+            ryujinx_common::performance_counter::perf_prof::record_gpu_sub0(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+    }
+
     fn write_subchannel(
         &self,
         subchannel: i32,
@@ -541,20 +585,34 @@ where
         // `SetObject` bind-channel writes are stored-and-ignored, and
         // subchannels 5-7 are dropped exactly like the C# switch without a
         // default arm).
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
         match subchannel {
             0 => {
-                // Lock order: threed first, then the deps mutexes.
+                let t0 = prof.then(std::time::Instant::now);
+                // Lock order: threed first, then the deps mutexes only when needed.
                 let mut threed = self.threed.lock();
-                let mut guards = self.lock_deps();
-                let mut deps = guards.deps();
-                threed.write(byte_offset, argument, Some(fifo_class), &mut deps);
+                if !threed.try_write_fast(byte_offset, argument) {
+                    let mut guards = self.lock_deps();
+                    let mut deps = guards.deps();
+                    threed.write(byte_offset, argument, Some(fifo_class), &mut deps);
+                }
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_gpu_sub0(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
             }
             1 => {
+                let t0 = prof.then(std::time::Instant::now);
                 let action = {
                     let mut compute = self.compute.lock();
-                    let mut bc = self.buffer_cache.lock();
-                    let mut tc = self.texture_cache.lock();
-                    compute.write_with_caches(byte_offset, argument, &mut bc, &mut tc)
+                    if byte_offset == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA {
+                        let mut bc = self.buffer_cache.lock();
+                        let mut tc = self.texture_cache.lock();
+                        compute.write_with_caches(byte_offset, argument, &mut bc, &mut tc)
+                    } else {
+                        compute.write(byte_offset, argument)
+                    }
                 };
                 if action == ComputeClassAction::SendSignalingPcasB {
                     // C# `ComputeClass.SendSignalingPcasB`: flush pending 3D
@@ -570,31 +628,62 @@ where
                     }
                     self.threed.lock().force_shader_update();
                 }
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_gpu_sub1(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
             }
             2 => {
+                let t0 = prof.then(std::time::Instant::now);
                 let mut i2m = self.i2m.lock();
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
-                i2m.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
+                if byte_offset == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA {
+                    let mut bc = self.buffer_cache.lock();
+                    let mut tc = self.texture_cache.lock();
+                    i2m.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
+                } else {
+                    i2m.write(byte_offset, argument);
+                }
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_gpu_sub2(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
             }
-            3 => self.twod.lock().write(
-                byte_offset,
-                argument,
-                &self.memory_manager,
-                &mut self.texture_cache.lock(),
-            ),
+            3 => {
+                let t0 = prof.then(std::time::Instant::now);
+                self.twod.lock().write(
+                    byte_offset,
+                    argument,
+                    &self.memory_manager,
+                    &mut self.texture_cache.lock(),
+                );
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_gpu_sub3(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+            }
             4 => {
+                let t0 = prof.then(std::time::Instant::now);
                 if byte_offset == crate::engine::dma::dma_class::LAUNCH_DMA_OFFSET {
                     // C# `DmaClass.DmaCopy`: refresh modified textures and flush
                     // dirty UBOs/pending draws before performing DMA transfers.
                     self.perform_deferred_draws();
                     self.refresh_modified_textures();
                     self.flush_ubo_dirty();
+                    let mut dma = self.dma.lock();
+                    let mut bc = self.buffer_cache.lock();
+                    let mut tc = self.texture_cache.lock();
+                    dma.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
+                } else {
+                    self.dma.lock().write(byte_offset, argument);
                 }
-                let mut dma = self.dma.lock();
-                let mut bc = self.buffer_cache.lock();
-                let mut tc = self.texture_cache.lock();
-                dma.write_with_caches(byte_offset, argument, &mut bc, &mut tc);
+                if let Some(t) = t0 {
+                    ryujinx_common::performance_counter::perf_prof::record_gpu_sub4(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
             }
             _ => {}
         }
@@ -626,19 +715,33 @@ where
     }
 
     fn constant_buffer_update(&self, data: &[i32]) {
+        let t0 =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         // C# `ThreedClass.ConstantBufferUpdate(ReadOnlySpan<int>)`.
         self.threed.lock().constant_buffer_update_bulk(
             data,
             &self.memory_manager,
             &mut self.buffer_cache.lock(),
         );
+        if let Some(t) = t0 {
+            ryujinx_common::performance_counter::perf_prof::record_gpu_ubo(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
     }
 
     fn flush_ubo_dirty(&self) {
+        let t0 =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         // C# `ThreedClass.FlushUboDirty()`.
         self.threed
             .lock()
             .flush_ubo_dirty(&self.memory_manager, &mut self.buffer_cache.lock());
+        if let Some(t) = t0 {
+            ryujinx_common::performance_counter::perf_prof::record_gpu_ubo(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
     }
 
     fn perform_deferred_draws(&self) {
@@ -674,6 +777,8 @@ where
         // C# `GPFifoProcessor.Send` macro path: only subchannel 0 (3D) and
         // subchannel 3 (2D) are valid macro targets; anything else is
         // ignored.
+        let t0 =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         match subchannel {
             0 => {
                 if let Some((hle_fn, arg0, fifo)) = fifo_class.take_pending_hle(macro_index) {
@@ -688,7 +793,11 @@ where
                         &mut deps,
                     );
                 } else {
-                    let mut target = ThreedMacroTarget { ctx: self };
+                    let mut threed = self.threed.lock();
+                    let mut target = ThreedMacroTarget {
+                        ctx: self,
+                        threed: &mut threed,
+                    };
                     fifo_class.call_mme(macro_index, &mut target);
                 }
             }
@@ -701,6 +810,11 @@ where
                 fifo_class.call_mme(macro_index, &mut target);
             }
             _ => {}
+        }
+        if let Some(t) = t0 {
+            ryujinx_common::performance_counter::perf_prof::record_gpu_macro(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
         }
     }
 }

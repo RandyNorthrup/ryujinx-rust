@@ -20,8 +20,45 @@
 //! are documented but not yet implemented. Those types have a circular
 //! dependency with `Texture` that must be resolved together.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+
+/// Monotonic generation bumped whenever any texture's guest memory is written
+/// or a deferred GPU-to-GPU alias copy is queued. Lets `TextureBindingsManager`
+/// skip scanning hundreds of clean bindless textures on every draw in O(1).
+static GLOBAL_TEXTURE_DIRTY_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic generation bumped whenever any texture is disposed, unmapped,
+/// removed from pools, or swaps its host storage handle.
+static GLOBAL_TEXTURE_INVALIDATE_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Read the current global texture dirty generation.
+#[inline]
+#[must_use]
+pub(crate) fn global_texture_dirty_gen() -> u64 {
+    GLOBAL_TEXTURE_DIRTY_GEN.load(Ordering::Acquire)
+}
+
+/// Bump the global texture dirty generation (called on CPU page writes or
+/// deferred slice copies).
+#[inline]
+pub(crate) fn bump_global_texture_dirty_gen() {
+    GLOBAL_TEXTURE_DIRTY_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Read the current global texture invalidation generation.
+#[inline]
+#[must_use]
+pub(crate) fn global_texture_invalidate_gen() -> u64 {
+    GLOBAL_TEXTURE_INVALIDATE_GEN.load(Ordering::Acquire)
+}
+
+/// Bump the global texture invalidation generation (called on disposal,
+/// pool removal, or host texture replacement).
+#[inline]
+pub(crate) fn bump_global_texture_invalidate_gen() {
+    GLOBAL_TEXTURE_INVALIDATE_GEN.fetch_add(1, Ordering::Release);
+}
 
 use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
 use ryujinx_graphics_gal::Texture as _;
@@ -95,6 +132,34 @@ struct HostFormatConversion {
 /// and the narrow packed formats (R4G4, R5G6B5, …) are expanded via the pixel
 /// converters. Branch order and conditions mirror the C# `else if` chain (the
 /// format sets are disjoint, so each branch's early return is equivalent).
+/// Returns `true` if `convert_host_incompatible_format` must transform `format`
+/// on the CPU before handing bytes to the host backend.
+#[inline]
+fn needs_host_format_conversion(format: Format, target: Target, caps: &Capabilities) -> bool {
+    if !caps.supports_astc_compression && format.is_astc() {
+        return true;
+    }
+    if !caps.supports_etc2_compression && format.is_etc2() {
+        return true;
+    }
+    if !texture_compatibility::host_supports_bc_format(format, target, caps) {
+        return true;
+    }
+    if !caps.supports_r4g4_format && format == Format::R4G4Unorm {
+        return true;
+    }
+    if format == Format::R4G4B4A4Unorm && !caps.supports_r4g4b4a4_format {
+        return true;
+    }
+    if format != Format::R4G4B4A4Unorm
+        && !caps.supports_5bit_component_format
+        && format.is_16_bit_packed()
+    {
+        return true;
+    }
+    false
+}
+
 fn convert_host_incompatible_format(
     linear: Vec<u8>,
     params: &HostFormatConversion,
@@ -320,6 +385,8 @@ pub struct Texture<R: Renderer> {
     first_layer: i32,
     /// First mip level (for views).
     first_level: i32,
+    /// Immutable flag distinguishing a view texture from a root storage texture.
+    is_view_texture: bool,
 
     // -- Mutable state --
     state: RwLock<TextureState<R>>,
@@ -329,6 +396,11 @@ pub struct Texture<R: Renderer> {
     /// Set once `decrement_reference_count` reaches zero and releases host
     /// resources so stale cache/pool lookups never hand back a dead texture.
     disposed: AtomicBool,
+    /// Lock-free dirty flag shared with this texture's [`TextureGroup`]; `false`
+    /// means all CPU tracking handles are clean so `synchronize_memory` exits in ~1 ns.
+    group_dirty: Arc<AtomicBool>,
+    /// Lock-free mirror of `!copy_deps.deferred.is_empty()`.
+    has_deferred_copies: AtomicBool,
 
     // -- View hierarchy --
     /// Self weak reference (set on construction so `&self` methods can hand out
@@ -440,6 +512,7 @@ impl<R: Renderer> Texture<R> {
             range: RwLock::new(range),
             first_layer: 0,
             first_level: 0,
+            is_view_texture: false,
             state: RwLock::new(TextureState {
                 info,
                 host_texture: None,
@@ -467,6 +540,8 @@ impl<R: Renderer> Texture<R> {
             }),
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
+            group_dirty: Arc::new(AtomicBool::new(true)),
+            has_deferred_copies: AtomicBool::new(false),
             self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
             parent_storage: RwLock::new(None),
@@ -510,6 +585,7 @@ impl<R: Renderer> Texture<R> {
             range: RwLock::new(range),
             first_layer,
             first_level,
+            is_view_texture: true,
             state: RwLock::new(TextureState {
                 info,
                 host_texture: None,
@@ -537,6 +613,8 @@ impl<R: Renderer> Texture<R> {
             }),
             reference_count: AtomicI32::new(0),
             disposed: AtomicBool::new(false),
+            group_dirty: Arc::new(AtomicBool::new(true)),
+            has_deferred_copies: AtomicBool::new(false),
             self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
             parent_storage: RwLock::new(None),
@@ -799,6 +877,7 @@ impl<R: Renderer> Texture<R> {
         }
         let mut state = self.state.write();
         state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
+        bump_global_texture_invalidate_gen();
     }
 
     /// Called from non-GPU threads when any physical pages backing this texture
@@ -809,6 +888,7 @@ impl<R: Renderer> Texture<R> {
             state.changed_mapping = true;
             state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
         }
+        bump_global_texture_invalidate_gen();
         if !self.is_view() {
             let _ = self.with_group(|g| {
                 g.unmapped();
@@ -848,6 +928,7 @@ impl<R: Renderer> Texture<R> {
         let (host, array_view, flush_tex, set_tex) = {
             let mut state = self.state.write();
             state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
+            bump_global_texture_invalidate_gen();
             (
                 state.host_texture.take(),
                 state.array_view_texture.take(),
@@ -881,6 +962,7 @@ impl<R: Renderer> Texture<R> {
                 self.synchronize_dependents();
             }
             self.disposed.store(true, Ordering::Release);
+            bump_global_texture_invalidate_gen();
             self.release_host_textures();
             *self.group.write() = None;
             {
@@ -1119,6 +1201,8 @@ impl<R: Renderer> Texture<R> {
                 src_layer,
                 src_level,
             });
+            self.has_deferred_copies.store(true, Ordering::Release);
+            bump_global_texture_dirty_gen();
         }
         self.signal_group_dirty();
     }
@@ -1471,80 +1555,97 @@ impl<R: Renderer> Texture<R> {
     /// pending deferred GPU-to-GPU slice copies from overlapping alias textures.
     /// Mirrors C# `Texture.SynchronizeMemory`. No-op if no group is attached.
     pub fn synchronize_memory(&self) {
-        if let Some(storage) = self.parent_storage.read().clone() {
-            storage.synchronize_memory();
+        // Lock-free ~1 ns fast path for clean root storage textures (99.9%+ of
+        // per-draw texture binds and bindless array entries).
+        if !self.is_view_texture
+            && !self.group_dirty.load(Ordering::Acquire)
+            && !self.has_deferred_copies.load(Ordering::Acquire)
+        {
             return;
+        }
+        if self.is_view_texture {
+            if let Some(storage) = self.parent_storage.read().clone() {
+                storage.synchronize_memory();
+                return;
+            }
         }
         let info = self.info();
         let slices = info.get_slices();
         let levels = info.levels;
 
-        // Check if a CPU write occurred since our last sync/defer.
-        let cpu_dirty = self
-            .with_group(|g| {
-                !g.any_modified()
-                    && g.check_dirty_range(
-                        self.first_layer,
-                        self.first_level,
-                        slices,
-                        levels,
-                        false,
-                    )
-            })
-            .unwrap_or(false);
+        // Only inspect deferred copy queue when a copy is actually pending.
+        if self.has_deferred_copies.load(Ordering::Acquire) {
+            let cpu_dirty = self
+                .with_group(|g| {
+                    !g.any_modified()
+                        && g.check_dirty_range(
+                            self.first_layer,
+                            self.first_level,
+                            slices,
+                            levels,
+                            false,
+                        )
+                })
+                .unwrap_or(false);
 
-        if cpu_dirty {
-            // A fresh CPU write supersedes any earlier deferred GPU copy.
-            self.copy_deps.lock().deferred.clear();
-        } else {
-            let pending: Vec<(i32, i32, Arc<Self>, i32, i32)> = {
-                let mut deps = self.copy_deps.lock();
-                if deps.deferred.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut to_run = Vec::with_capacity(deps.deferred.len());
-                    let mut keep = Vec::new();
-                    for item in deps.deferred.drain(..) {
-                        if let Some(src) = item.src.upgrade() {
-                            if src.is_actively_bound() {
-                                keep.push(DeferredSliceCopy {
-                                    dst_layer: item.dst_layer,
-                                    dst_level: item.dst_level,
-                                    src: Arc::downgrade(&src),
-                                    src_layer: item.src_layer,
-                                    src_level: item.src_level,
+            if cpu_dirty {
+                // A fresh CPU write supersedes any earlier deferred GPU copy.
+                self.copy_deps.lock().deferred.clear();
+                self.has_deferred_copies.store(false, Ordering::Release);
+            } else {
+                let pending: Vec<(i32, i32, Arc<Self>, i32, i32)> = {
+                    let mut deps = self.copy_deps.lock();
+                    if deps.deferred.is_empty() {
+                        self.has_deferred_copies.store(false, Ordering::Release);
+                        Vec::new()
+                    } else {
+                        let mut to_run = Vec::with_capacity(deps.deferred.len());
+                        let mut keep = Vec::new();
+                        for item in deps.deferred.drain(..) {
+                            if let Some(src) = item.src.upgrade() {
+                                if src.is_actively_bound() {
+                                    keep.push(DeferredSliceCopy {
+                                        dst_layer: item.dst_layer,
+                                        dst_level: item.dst_level,
+                                        src: Arc::downgrade(&src),
+                                        src_layer: item.src_layer,
+                                        src_level: item.src_level,
+                                    });
+                                }
+                                to_run.push((
+                                    item.dst_layer,
+                                    item.dst_level,
+                                    src,
+                                    item.src_layer,
+                                    item.src_level,
+                                ));
+                            }
+                        }
+                        let still_pending = !keep.is_empty();
+                        deps.deferred = keep;
+                        self.has_deferred_copies
+                            .store(still_pending, Ordering::Release);
+                        to_run
+                    }
+                };
+
+                if !pending.is_empty() {
+                    let mut any_copied = false;
+                    for (dst_layer, dst_level, src, src_layer, src_level) in pending {
+                        if src.copy_slice_to(self, src_layer, dst_layer, src_level, dst_level) {
+                            any_copied = true;
+                            if src.is_gpu_modified() {
+                                self.with_group(|g| {
+                                    g.signal_modified_range(dst_layer, dst_level, 1, 1);
                                 });
                             }
-                            to_run.push((
-                                item.dst_layer,
-                                item.dst_level,
-                                src,
-                                item.src_layer,
-                                item.src_level,
-                            ));
                         }
                     }
-                    deps.deferred = keep;
-                    to_run
-                }
-            };
-
-            if !pending.is_empty() {
-                let mut any_copied = false;
-                for (dst_layer, dst_level, src, src_layer, src_level) in pending {
-                    if src.copy_slice_to(self, src_layer, dst_layer, src_level, dst_level) {
-                        any_copied = true;
-                        if src.is_gpu_modified() {
-                            self.with_group(|g| {
-                                g.signal_modified_range(dst_layer, dst_level, 1, 1);
-                            });
-                        }
+                    if any_copied {
+                        self.state.write().has_data = true;
+                        self.with_group(TextureGroup::reprotect_all);
+                        return;
                     }
-                }
-                if any_copied {
-                    self.state.write().has_data = true;
-                    self.with_group(TextureGroup::reprotect_all);
-                    return;
                 }
             }
         }
@@ -1591,6 +1692,60 @@ impl<R: Renderer> Texture<R> {
         if let (Some(host_tex), Some(staging)) = (host_texture.as_ref(), set_host_texture.as_ref())
         {
             staging.set_data(host_data);
+            if can_scale_blit_info(&info) {
+                blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Uploads already-deswizzled linear texel bytes from a borrowed slice,
+    /// avoiding temporary `Vec<u8>` allocations when the format is natively
+    /// host-compatible (e.g. NV12 `R8Unorm`/`R8G8Unorm` video streams).
+    pub fn set_data_linear_slice(&self, linear_data: &[u8]) -> bool {
+        let info = self.info();
+        let caps = self.context.capabilities();
+        if needs_host_format_conversion(info.format_info.format, info.target, &caps) {
+            return self.set_data_linear(linear_data.to_vec());
+        }
+        let uploaded = self.upload_1x_host_data_slice(linear_data);
+        if uploaded {
+            self.state.write().has_data = true;
+        }
+        uploaded
+    }
+
+    /// Borrowed-slice counterpart of [`Self::upload_1x_host_data`].
+    fn upload_1x_host_data_slice(&self, host_data: &[u8]) -> bool {
+        let mut state = self.state.write();
+        if state.host_texture.is_none() {
+            return false;
+        }
+        let scale = state.scale_factor;
+        if (scale - 1.0).abs() <= f32::EPSILON {
+            if let Some(host_texture) = state.host_texture.as_ref() {
+                host_texture.set_data_slice(host_data);
+                return true;
+            }
+            return false;
+        }
+        let info = state.info;
+        let caps = self.context.capabilities();
+        let src_ci = get_create_info(&info, &caps, 1.0);
+        let dst_ci = get_create_info(&info, &caps, scale);
+        if state.set_host_texture.is_none() {
+            state.set_host_texture = Some(self.context.renderer().create_texture(src_ci));
+        }
+        let TextureState {
+            host_texture,
+            set_host_texture,
+            ..
+        } = &*state;
+        if let (Some(host_tex), Some(staging)) = (host_texture.as_ref(), set_host_texture.as_ref())
+        {
+            staging.set_data_slice(host_data);
             if can_scale_blit_info(&info) {
                 blit_host_texture_scaled(staging, &src_ci, host_tex, &dst_ci, &info);
             }
@@ -2221,6 +2376,7 @@ impl<R: Renderer> Texture<R> {
                     }
                 }
                 state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
+                bump_global_texture_invalidate_gen();
                 recreated = true;
             }
             (effective_scale, new_scale_mode, recreated)
@@ -2275,6 +2431,7 @@ impl<R: Renderer> Texture<R> {
                     }
                     view_state.invalidated_sequence =
                         view_state.invalidated_sequence.wrapping_add(1);
+                    bump_global_texture_invalidate_gen();
                 }
             }
             for old in old_view_textures {
@@ -2320,7 +2477,7 @@ impl<R: Renderer> Texture<R> {
     ///
     /// Panics if GPU capabilities are unavailable (see [`Self::make_create_info`]).
     pub fn initialize_group(&self, has_layer_views: bool, has_mip_views: bool) {
-        let mut group = TextureGroup::new(
+        let mut group = TextureGroup::new_with_dirty_flag(
             Arc::clone(&self.context),
             Arc::clone(&self.physical_memory),
             self.info(),
@@ -2329,6 +2486,7 @@ impl<R: Renderer> Texture<R> {
             self.size(),
             &self.context.capabilities(),
             Vec::new(),
+            Arc::clone(&self.group_dirty),
         );
         group.initialize(
             self.size_info.all_offsets.clone(),

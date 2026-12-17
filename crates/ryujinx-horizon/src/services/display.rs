@@ -381,12 +381,22 @@ impl VsyncCompositor {
                     let (force_unbounded, wall_interval_ns) = control_thread.effective_pacing();
                     let turbo_active = control_thread.turbo_enabled();
 
-                    if force_unbounded || swap_interval == 0 {
-                        // Host VSync Unbounded or guest `swap_interval == 0`:
-                        // keep `unpark_on_queue` armed for the whole unbounded
-                        // phase so a `QueueBuffer` arriving between
-                        // `compose_one_frame` and `park_timeout` never loses a
-                        // wakeup token.
+                    // During initial boot (frames 1..20), even in Unbounded mode,
+                    // pace via the native `swap_interval` Switch loop so 30 Hz
+                    // (`swap_interval = 2`) frame-counted boot loaders (e.g.
+                    // Pokémon Legends: Z-A) finish async RomFS/JIT initialization
+                    // before advancing past early title screens. Frame 0 stays on
+                    // the immediate-wakeup path so TTFF has zero added latency,
+                    // and frames `>= 20` run at full Unbounded speed.
+                    let in_boot_pacing = force_unbounded && boot_frames > 0 && boot_frames < 20;
+                    if (force_unbounded && !in_boot_pacing)
+                        || (!force_unbounded && swap_interval == 0)
+                    {
+                        // Host VSync Unbounded (frame 0 or steady state >= 20) or
+                        // guest `swap_interval == 0`: keep `unpark_on_queue` armed
+                        // for the whole unbounded phase so a `QueueBuffer` arriving
+                        // between `compose_one_frame` and `park_timeout` never loses
+                        // a wakeup token.
                         displays_thread.lock().set_unpark_on_queue(true);
                         let composed = super::binder::compose_one_frame(&displays_thread);
                         if let Some(next_si) = composed {
@@ -394,20 +404,11 @@ impl VsyncCompositor {
                             if !force_unbounded {
                                 swap_interval = next_si.max(0);
                                 swap_interval_delay = (swap_interval - 1).max(0);
+                            } else if boot_frames < 20 {
+                                swap_interval = next_si.max(1);
+                                swap_interval_delay = (swap_interval - 1).max(0);
                             }
-                            // During initial boot (<20 frames), pace Unbounded at native
-                            // 60 Hz so frame-counted boot loaders (e.g. Pokémon Legends: Z-A)
-                            // complete async RomFS/JIT initialization before advancing past
-                            // early title screens; zero cost in steady state (`>= 20` frames).
-                            if force_unbounded && boot_frames < 20 {
-                                Self::wait_next_vsync(
-                                    &stop_thread,
-                                    &mut next_vsync_wall,
-                                    wall_interval_ns,
-                                    &sleep_timer,
-                                );
-                            }
-                            if boot_frames < 40 {
+                            if boot_frames < 40 && PerformanceCounter::active_jit_compiles() > 0 {
                                 let defer_deadline =
                                     std::time::Instant::now() + Duration::from_millis(40);
                                 while PerformanceCounter::active_jit_compiles() > 0
@@ -418,12 +419,20 @@ impl VsyncCompositor {
                                 }
                             }
                             vsync.signal();
-                            if !force_unbounded && swap_interval > 0 {
+                            if (!force_unbounded && swap_interval > 0)
+                                || (force_unbounded && boot_frames < 20)
+                            {
                                 displays_thread.lock().set_unpark_on_queue(false);
                             }
-                            if boot_frames >= 20 || !force_unbounded {
-                                next_vsync_wall = std::time::Instant::now()
-                                    + Duration::from_nanos(wall_interval_ns);
+                            next_vsync_wall =
+                                std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
+                            if force_unbounded && boot_frames < 20 {
+                                Self::wait_next_vsync(
+                                    &stop_thread,
+                                    &mut next_vsync_wall,
+                                    wall_interval_ns,
+                                    &sleep_timer,
+                                );
                             }
                             continue;
                         }

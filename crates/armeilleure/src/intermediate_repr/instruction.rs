@@ -71,6 +71,8 @@ pub enum Instruction {
     Load8,
     /// Load a function argument from the calling convention slot.
     LoadArgument,
+    /// Load the immutable guest-address-space host base pointer (`memory_base`).
+    LoadMemoryBase,
     /// Full memory barrier / fence.
     MemoryBarrier,
     /// Integer multiplication.
@@ -163,16 +165,15 @@ mod tests {
 
     #[test]
     fn variant_count() {
-        // The C# enum has 65 variants; this Cranelift backend adds 3 native
-        // FP-to-int / FP-round ops (`ConvertToSIntSat`, `ConvertToUIntSat`,
-        // `FpRound`) that C# expresses through x86 intrinsics instead -> 68.
-        assert_eq!(Instruction::StoreToContext as u16 + 1, 68);
+        // The C# enum has 65 variants; this Cranelift backend adds 4 native ops
+        // (`ConvertToSIntSat`, `ConvertToUIntSat`, `FpRound`, `LoadMemoryBase`) -> 69.
+        assert_eq!(Instruction::StoreToContext as u16 + 1, 69);
     }
 
     #[test]
     fn first_and_last() {
         assert_eq!(Instruction::Add as u16, 0);
-        assert_eq!(Instruction::StoreToContext as u16, 67);
+        assert_eq!(Instruction::StoreToContext as u16, 68);
     }
 
     #[test]

@@ -500,19 +500,11 @@ fn initialize_output_component(
 // Instruction emission
 // ---------------------------------------------------------------------------
 
-fn emit_ops(context: &mut EmitterContext, block: &Block, options: TranslationOptions) {
+fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOptions) {
     let op_count = block.op_codes.len();
 
     for op_index in 0..op_count {
         let op = &block.op_codes[op_index];
-
-        if options.flags.contains(TranslationFlags::DEBUG_MODE) {
-            let _dbg = format!(
-                "0x{:06X}: 0x{:016X} {:?}",
-                op.address, op.raw_op_code, op.name
-            );
-            // NOTE: CommentNode emission is not yet implemented.
-        }
 
         let op_cond = InstConditional::new(op.raw_op_code);
         let no_pred = op.props.contains(InstProps::NO_PRED);

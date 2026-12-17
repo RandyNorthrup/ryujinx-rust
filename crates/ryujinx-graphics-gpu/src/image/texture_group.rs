@@ -17,6 +17,7 @@
 //! RecalculateHandleRegions, view management -- are implemented.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use ryujinx_graphics_gal::{BufferHandle, Capabilities, Renderer, Target};
@@ -100,6 +101,10 @@ pub struct TextureGroup<R: Renderer> {
 
     // -- Sequence --
     modified_sequence: Mutex<i64>,
+    /// Lock-free summary flag set whenever any `RegionHandle` in this group is
+    /// dirtied by a CPU write or forced dirty, shared with the owning `Texture`
+    /// so `Texture::synchronize_memory` fast-paths clean textures in ~1 ns.
+    any_dirty: Arc<AtomicBool>,
 }
 
 impl<R: Renderer> TextureGroup<R> {
@@ -113,7 +118,33 @@ impl<R: Renderer> TextureGroup<R> {
         storage_range: MultiRange,
         storage_size: u64,
         capabilities: &Capabilities,
+        incompatible_overlaps: Vec<TextureIncompatibleOverlap<R>>,
+    ) -> Self {
+        Self::new_with_dirty_flag(
+            context,
+            physical_memory,
+            storage_info,
+            storage_target,
+            storage_range,
+            storage_size,
+            capabilities,
+            incompatible_overlaps,
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    /// Create a new texture group sharing `any_dirty` with its owning [`Texture`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_dirty_flag(
+        context: Arc<GpuContext<R>>,
+        physical_memory: Arc<PhysicalMemory>,
+        storage_info: TextureInfo,
+        storage_target: Target,
+        storage_range: MultiRange,
+        storage_size: u64,
+        capabilities: &Capabilities,
         _incompatible_overlaps: Vec<TextureIncompatibleOverlap<R>>,
+        any_dirty: Arc<AtomicBool>,
     ) -> Self {
         let is_3d = storage_target == Target::Texture3D;
         let is_buffer = storage_target == Target::TextureBuffer;
@@ -147,6 +178,7 @@ impl<R: Renderer> TextureGroup<R> {
             flush_buffer_imported: false,
             flush_buffer_invalid: Mutex::new(false),
             modified_sequence: Mutex::new(0),
+            any_dirty,
         }
     }
 
@@ -437,6 +469,8 @@ impl<R: Renderer> TextureGroup<R> {
     /// Force every tracking handle in the group dirty (the storage must be
     /// fully re-read from guest memory). Mirrors C# `SignalAllDirty`.
     pub(crate) fn signal_all_dirty(&self) {
+        self.any_dirty.store(true, Ordering::Release);
+        super::texture::bump_global_texture_dirty_gen();
         for group in self.handles.lock().iter() {
             for handle in group.handles() {
                 handle.force_dirty();
@@ -471,6 +505,8 @@ impl<R: Renderer> TextureGroup<R> {
                 }
             }
             if overlaps {
+                self.any_dirty.store(true, Ordering::Release);
+                super::texture::bump_global_texture_dirty_gen();
                 group.set_modified(false);
                 for handle in group.handles() {
                     handle.force_dirty();
@@ -489,6 +525,7 @@ impl<R: Renderer> TextureGroup<R> {
 
     /// Reprotect all dirty CPU tracking handles in the group without uploading.
     pub(crate) fn reprotect_all(&self) {
+        self.any_dirty.store(false, Ordering::Release);
         for group in self.handles.lock().iter() {
             for handle in group.handles() {
                 if handle.dirty() {
@@ -661,6 +698,15 @@ impl<R: Renderer> TextureGroup<R> {
         slices: i32,
         levels: i32,
     ) -> bool {
+        let is_full =
+            first_layer == 0 && first_level == 0 && slices == self.layers && levels == self.levels;
+        if is_full {
+            if !self.any_dirty.swap(false, Ordering::AcqRel) {
+                return false;
+            }
+        } else if !self.any_dirty.load(Ordering::Acquire) {
+            return false;
+        }
         let any_load = std::cell::Cell::new(false);
         self.evaluate_relevant_handles(
             first_layer,
@@ -782,6 +828,8 @@ impl<R: Renderer> TextureGroup<R> {
         // For now, just replace directly.
         *self.handles.lock() = new_handles;
         *self.load_needed.lock() = load_needed;
+        self.any_dirty.store(true, Ordering::Release);
+        super::texture::bump_global_texture_dirty_gen();
     }
 
     /// Generate a `TextureGroupHandle` covering a specified range of views.
@@ -824,8 +872,18 @@ impl<R: Renderer> TextureGroup<R> {
     /// Begin tracking a single CPU VA range as a texture resource, yielding the
     /// `RegionHandle` used to detect guest writes. Mirrors C# `GenerateHandle`.
     fn generate_region_handle(&self, address: u64, size: u64) -> RegionHandle {
-        self.physical_memory
-            .begin_tracking(address, size, ResourceKind::Texture, RegionFlags::NONE)
+        let handle = self.physical_memory.begin_tracking(
+            address,
+            size,
+            ResourceKind::Texture,
+            RegionFlags::NONE,
+        );
+        let flag = Arc::clone(&self.any_dirty);
+        handle.register_dirty_event(Box::new(move || {
+            flag.store(true, Ordering::Release);
+            super::texture::bump_global_texture_dirty_gen();
+        }));
+        handle
     }
 
     /// Build the tracking handles spanning the byte range `[offset, end_offset)`
