@@ -821,11 +821,10 @@ mod tests {
         let entries = log.lock().expect("drop log");
         assert_eq!(entries.len(), 6);
         for &(kind, tid) in entries.iter() {
+            assert_ne!(kind, "");
             assert_eq!(
-                tid,
-                render_tid,
-                "Threaded proxy `{}` dropped inner resource on caller thread instead of render thread",
-                kind.trim()
+                tid, render_tid,
+                "Threaded proxy `{kind}` dropped inner resource on caller thread instead of render thread"
             );
         }
     }
