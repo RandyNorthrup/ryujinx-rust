@@ -25,10 +25,14 @@ const OFF_STARTUP_USER_ACCOUNT: usize = 0x3025;
 const OFF_USER_ACCOUNT_SWITCH_LOCK: usize = 0x3026;
 /// Offset of `SupportedLanguageFlag` (u32 bitmask indexed by `TitleLanguage`).
 const OFF_SUPPORTED_LANGUAGE_FLAG: usize = 0x302C;
+/// Offset of `PresenceGroupId` (u64).
+const OFF_PRESENCE_GROUP_ID: usize = 0x3038;
 /// Offset of the `DisplayVersion` string.
 const OFF_DISPLAY_VERSION: usize = 0x3060;
 /// Size of the `DisplayVersion` string field.
 const DISPLAY_VERSION_SIZE: usize = 0x10;
+/// Offset of `AddOnContentBaseId` (u64).
+const OFF_ADD_ON_CONTENT_BASE_ID: usize = 0x3070;
 /// Offset of `SaveDataOwnerId` (u64).
 const OFF_SAVE_DATA_OWNER_ID: usize = 0x3078;
 /// Offset of `UserAccountSaveDataSize` (s64, account-save data area).
@@ -41,6 +45,22 @@ const OFF_DEVICE_SAVE_DATA_SIZE: usize = 0x3090;
 const OFF_DEVICE_SAVE_DATA_JOURNAL_SIZE: usize = 0x3098;
 /// Offset of `BcatDeliveryCacheStorageSize` (s64).
 const OFF_BCAT_DELIVERY_CACHE_STORAGE_SIZE: usize = 0x30A0;
+/// Offset of `SeedForPseudoDeviceId` (u64).
+const OFF_SEED_FOR_PSEUDO_DEVICE_ID: usize = 0x30F0;
+/// Offset of `BcatPassphrase` (65-byte null-terminated string).
+const OFF_BCAT_PASSPHRASE: usize = 0x3100;
+/// Size of `BcatPassphrase`.
+const BCAT_PASSPHRASE_SIZE: usize = 0x41;
+/// Offset of `StartupUserAccountOption` (u8).
+const OFF_STARTUP_USER_ACCOUNT_OPTION: usize = 0x3141;
+/// Offset of `UserAccountSaveDataSizeMax` (s64).
+const OFF_USER_ACCOUNT_SAVE_DATA_SIZE_MAX: usize = 0x3148;
+/// Offset of `UserAccountSaveDataJournalSizeMax` (s64).
+const OFF_USER_ACCOUNT_SAVE_DATA_JOURNAL_SIZE_MAX: usize = 0x3150;
+/// Offset of `DeviceSaveDataSizeMax` (s64).
+const OFF_DEVICE_SAVE_DATA_SIZE_MAX: usize = 0x3158;
+/// Offset of `DeviceSaveDataJournalSizeMax` (s64).
+const OFF_DEVICE_SAVE_DATA_JOURNAL_SIZE_MAX: usize = 0x3160;
 /// Offset of `TemporaryStorageSize` (s64, follows `DeviceSaveDataMaxJournalSize` at 0x3160).
 const OFF_TEMPORARY_STORAGE_SIZE: usize = 0x3168;
 /// Offset of `CacheStorageSize` (s64, cache-storage data area).
@@ -122,6 +142,24 @@ pub struct Nacp {
     cache_storage_data_and_journal_size_max: u64,
     /// `CacheStorageIndexMax`.
     cache_storage_index_max: u16,
+    /// `AddOnContentBaseId` (0 = fallback to `title_id + 0x1000`).
+    add_on_content_base_id: u64,
+    /// `PresenceGroupId`.
+    presence_group_id: u64,
+    /// `SeedForPseudoDeviceId`.
+    seed_for_pseudo_device_id: u64,
+    /// `BcatPassphrase`.
+    bcat_passphrase: String,
+    /// `StartupUserAccountOption`.
+    startup_user_account_option: u8,
+    /// `UserAccountSaveDataSizeMax`.
+    user_account_save_data_size_max: u64,
+    /// `UserAccountSaveDataJournalSizeMax`.
+    user_account_save_data_journal_size_max: u64,
+    /// `DeviceSaveDataSizeMax`.
+    device_save_data_size_max: u64,
+    /// `DeviceSaveDataJournalSizeMax`.
+    device_save_data_journal_size_max: u64,
 }
 
 /// Read a null-terminated UTF-8 string from a fixed-size field.
@@ -179,7 +217,78 @@ impl Nacp {
                     .and_then(|b| b.try_into().ok())
                     .unwrap_or([0; 2]),
             ),
+            add_on_content_base_id: read_u64(data, OFF_ADD_ON_CONTENT_BASE_ID),
+            presence_group_id: read_u64(data, OFF_PRESENCE_GROUP_ID),
+            seed_for_pseudo_device_id: read_u64(data, OFF_SEED_FOR_PSEUDO_DEVICE_ID),
+            bcat_passphrase: read_string(
+                &data[OFF_BCAT_PASSPHRASE..OFF_BCAT_PASSPHRASE + BCAT_PASSPHRASE_SIZE],
+            ),
+            startup_user_account_option: data[OFF_STARTUP_USER_ACCOUNT_OPTION],
+            user_account_save_data_size_max: read_u64(data, OFF_USER_ACCOUNT_SAVE_DATA_SIZE_MAX),
+            user_account_save_data_journal_size_max: read_u64(
+                data,
+                OFF_USER_ACCOUNT_SAVE_DATA_JOURNAL_SIZE_MAX,
+            ),
+            device_save_data_size_max: read_u64(data, OFF_DEVICE_SAVE_DATA_SIZE_MAX),
+            device_save_data_journal_size_max: read_u64(
+                data,
+                OFF_DEVICE_SAVE_DATA_JOURNAL_SIZE_MAX,
+            ),
         })
+    }
+
+    /// `AddOnContentBaseId` (`0x3070`); `0` falls back to `title_id + 0x1000`.
+    #[must_use]
+    pub const fn add_on_content_base_id(&self) -> u64 {
+        self.add_on_content_base_id
+    }
+
+    /// `PresenceGroupId` (`0x3038`).
+    #[must_use]
+    pub const fn presence_group_id(&self) -> u64 {
+        self.presence_group_id
+    }
+
+    /// `SeedForPseudoDeviceId` (`0x30F0`).
+    #[must_use]
+    pub const fn seed_for_pseudo_device_id(&self) -> u64 {
+        self.seed_for_pseudo_device_id
+    }
+
+    /// `BcatPassphrase` (`0x3100`).
+    #[must_use]
+    pub fn bcat_passphrase(&self) -> &str {
+        &self.bcat_passphrase
+    }
+
+    /// `StartupUserAccountOption` (`0x3141`).
+    #[must_use]
+    pub const fn startup_user_account_option(&self) -> u8 {
+        self.startup_user_account_option
+    }
+
+    /// `UserAccountSaveDataSizeMax` (`0x3148`).
+    #[must_use]
+    pub const fn user_account_save_data_size_max(&self) -> u64 {
+        self.user_account_save_data_size_max
+    }
+
+    /// `UserAccountSaveDataJournalSizeMax` (`0x3150`).
+    #[must_use]
+    pub const fn user_account_save_data_journal_size_max(&self) -> u64 {
+        self.user_account_save_data_journal_size_max
+    }
+
+    /// `DeviceSaveDataSizeMax` (`0x3158`).
+    #[must_use]
+    pub const fn device_save_data_size_max(&self) -> u64 {
+        self.device_save_data_size_max
+    }
+
+    /// `DeviceSaveDataJournalSizeMax` (`0x3160`).
+    #[must_use]
+    pub const fn device_save_data_journal_size_max(&self) -> u64 {
+        self.device_save_data_journal_size_max
     }
 
     /// `SaveDataOwnerId` (0 = the application's own program id).

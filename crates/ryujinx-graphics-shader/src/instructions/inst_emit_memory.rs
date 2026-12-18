@@ -16,7 +16,8 @@
 )]
 
 use crate::decoders::inst_decoders::{
-    InstAtom, InstAtoms, InstLdc, InstLdg, InstLdl, InstLds, InstRed, InstStg, InstStl, InstSts,
+    InstAtom, InstAtomCas, InstAtoms, InstAtomsCas, InstLdc, InstLdg, InstLdl, InstLds, InstRed,
+    InstStg, InstStl, InstSts,
 };
 use crate::decoders::operand_enums::{
     AddressMode, AtomOp, AtomSize, AtomsSize, LsSize, LsSize2, RedOp,
@@ -54,6 +55,44 @@ pub fn atom(context: &mut EmitterContext) {
         value,
     );
 
+    context.copy_to(get_dest(op.dest() as i32), res);
+}
+
+// =======================================================================
+// ATOM.CAS (global atomic compare-and-swap)
+// =======================================================================
+
+pub fn atom_cas(context: &mut EmitterContext) {
+    let op = unsafe { context.get_op::<InstAtomCas>() };
+
+    let s_offset = ((op.imm20() as i32) << 12) >> 12;
+    let (addr_low, addr_high) = get_40_bits_address(
+        context,
+        Register::new(op.src_a() as i32, RegisterType::Gpr),
+        op.e(),
+        s_offset,
+    );
+
+    let bc_rz = op.bc_rz();
+    let src_b = op.src_b() as i32;
+    let compare = if (bc_rz & 1) != 0 || src_b == register_consts::REGISTER_ZERO_INDEX {
+        emitter_context::const_val(0)
+    } else {
+        get_src_reg(context, src_b, false)
+    };
+    let swap = if (bc_rz & 2) != 0 || src_b >= register_consts::REGISTER_ZERO_INDEX - 1 {
+        emitter_context::const_val(0)
+    } else {
+        get_src_reg(context, src_b + 1, false)
+    };
+
+    let res = context.atomic_compare_and_swap(
+        StorageKind::GlobalMemory,
+        addr_low,
+        addr_high,
+        compare,
+        swap,
+    );
     context.copy_to(get_dest(op.dest() as i32), res);
 }
 
@@ -99,6 +138,45 @@ pub fn atoms(context: &mut EmitterContext) {
         value,
     );
 
+    context.copy_to(get_dest(op.dest() as i32), res);
+}
+
+// =======================================================================
+// ATOMS.CAS (shared atomic compare-and-swap)
+// =======================================================================
+
+pub fn atoms_cas(context: &mut EmitterContext) {
+    if context.definitions.stage != ShaderStage::Compute {
+        context.log(&format!(
+            "AtomsCas instruction is not valid on \"{:?}\" stage.",
+            context.definitions.stage
+        ));
+        return;
+    }
+
+    let op = unsafe { context.get_op::<InstAtomsCas>() };
+
+    let src_a = get_src_reg(context, op.src_a() as i32, false);
+    let offset = context.shift_right_u32(src_a, emitter_context::const_val(2));
+    let s_offset = ((op.imm22() as i32) << 10) >> 10;
+    let offset = context.i_add(offset, emitter_context::const_val(s_offset));
+
+    let bc_rz = op.atoms_bc_rz();
+    let src_b = op.src_b() as i32;
+    let compare = if (bc_rz & 1) != 0 || src_b == register_consts::REGISTER_ZERO_INDEX {
+        emitter_context::const_val(0)
+    } else {
+        get_src_reg(context, src_b, false)
+    };
+    let swap = if (bc_rz & 2) != 0 || src_b >= register_consts::REGISTER_ZERO_INDEX - 1 {
+        emitter_context::const_val(0)
+    } else {
+        get_src_reg(context, src_b + 1, false)
+    };
+
+    let shared_id = context.resource_manager().shared_memory_id;
+    let id = emitter_context::const_val(shared_id);
+    let res = context.atomic_compare_and_swap(StorageKind::SharedMemory, id, offset, compare, swap);
     context.copy_to(get_dest(op.dest() as i32), res);
 }
 
@@ -225,11 +303,12 @@ pub fn lds(context: &mut EmitterContext) {
 pub fn red(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstRed>() };
 
+    let s_offset = ((op.imm20() as i32) << 12) >> 12;
     let (addr_low, addr_high) = get_40_bits_address(
         context,
         Register::new(op.src_a() as i32, RegisterType::Gpr),
         op.e(),
-        op.imm20() as i32,
+        s_offset,
     );
 
     let red_atom_op = match op.red_op() {

@@ -60,6 +60,8 @@ pub mod errno {
     pub const ETIMEDOUT: i32 = 110;
     /// Connection refused (`ECONNREFUSED`).
     pub const ECONNREFUSED: i32 = 111;
+    /// Operation now in progress (`EINPROGRESS`).
+    pub const EINPROGRESS: i32 = 115;
 }
 
 /// Convert a host [`io::Error`] into a Switch/Linux BSD errno.
@@ -631,7 +633,12 @@ impl BsdClient {
             return Self::bsd_reply(-1, errno::EBADF);
         };
         if is_tcp {
-            match TcpStream::connect_timeout(&SocketAddr::V4(target), Duration::from_secs(5)) {
+            let timeout = if nonblocking {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(5)
+            };
+            match TcpStream::connect_timeout(&SocketAddr::V4(target), timeout) {
                 Ok(stream) => {
                     let _ = stream.set_nonblocking(nonblocking);
                     self.table.lock().entries.insert(
@@ -642,6 +649,9 @@ impl BsdClient {
                         },
                     );
                     Self::bsd_reply(0, errno::SUCCESS)
+                }
+                Err(e) if nonblocking && e.kind() == io::ErrorKind::TimedOut => {
+                    Self::bsd_reply(-1, errno::EINPROGRESS)
                 }
                 Err(e) => Self::bsd_reply(-1, io_error_to_errno(&e)),
             }
@@ -714,9 +724,14 @@ impl BsdClient {
     }
 
     fn handle_recv(&self, ctx: &ServiceContext, with_addr: bool) -> ServiceReply {
+        const MSG_PEEK: i32 = 0x2;
+        const MSG_DONTWAIT: i32 = 0x80;
         let Some(fd) = Self::read_i32(ctx.input, 0) else {
             return Self::bsd_reply(-1, errno::EINVAL);
         };
+        let flags = Self::read_i32(ctx.input, 4).unwrap_or(0);
+        let is_peek = (flags & MSG_PEEK) != 0;
+        let is_dontwait = (flags & MSG_DONTWAIT) != 0;
         let cap = Self::recv_buf_cap(ctx, 0);
         let mut buf = vec![0u8; cap];
         let mut table = self.table.lock();
@@ -728,9 +743,11 @@ impl BsdClient {
                 stream,
                 nonblocking,
             } => {
-                // Bound blocking reads so a silent peer cannot deadlock global
-                // IPC/kernel locks across guest threads and the coordinator.
-                let prev_timeout = if *nonblocking {
+                let effective_nb = *nonblocking || is_dontwait;
+                if is_dontwait && !*nonblocking {
+                    let _ = stream.set_nonblocking(true);
+                }
+                let prev_timeout = if effective_nb {
                     None
                 } else {
                     let prev = stream.read_timeout().ok().flatten();
@@ -738,30 +755,49 @@ impl BsdClient {
                     Some(prev)
                 };
                 let peer = stream.peer_addr().ok().map(BsdSockAddr::from_socket_addr);
-                let out = (stream.read(&mut buf), peer);
+                let io_res = if is_peek {
+                    stream.peek(&mut buf)
+                } else {
+                    stream.read(&mut buf)
+                };
                 if let Some(prev) = prev_timeout {
                     let _ = stream.set_read_timeout(prev);
                 }
-                out
+                if is_dontwait && !*nonblocking {
+                    let _ = stream.set_nonblocking(false);
+                }
+                (io_res, peer)
             }
             BsdEntry::Udp {
                 socket,
                 nonblocking,
                 ..
             } => {
-                let prev_timeout = if *nonblocking {
+                let effective_nb = *nonblocking || is_dontwait;
+                if is_dontwait && !*nonblocking {
+                    let _ = socket.set_nonblocking(true);
+                }
+                let prev_timeout = if effective_nb {
                     None
                 } else {
                     let prev = socket.read_timeout().ok().flatten();
                     let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
                     Some(prev)
                 };
-                let out = match socket.recv_from(&mut buf) {
+                let io_res = if is_peek {
+                    socket.peek_from(&mut buf)
+                } else {
+                    socket.recv_from(&mut buf)
+                };
+                let out = match io_res {
                     Ok((n, addr)) => (Ok(n), Some(BsdSockAddr::from_socket_addr(addr))),
                     Err(e) => (Err(e), None),
                 };
                 if let Some(prev) = prev_timeout {
                     let _ = socket.set_read_timeout(prev);
+                }
+                if is_dontwait && !*nonblocking {
+                    let _ = socket.set_nonblocking(false);
                 }
                 out
             }
@@ -995,6 +1031,304 @@ impl BsdClient {
         reply
     }
 
+    fn handle_select(
+        &self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        let nfds =
+            usize::try_from(Self::read_i32(ctx.input, 0).unwrap_or(0).clamp(0, 1024)).unwrap_or(0);
+        let mut readfds = Self::read_send_buf(ctx, memory, 0);
+        let mut writefds = Self::read_send_buf(ctx, memory, 1);
+        let mut exceptfds = Self::read_send_buf(ctx, memory, 2);
+        let mut ready = 0i32;
+
+        let test_bit = |set: &[u8], fd: usize| -> bool {
+            set.get(fd / 8)
+                .is_some_and(|&b| (b & (1u8 << (fd & 7))) != 0)
+        };
+        let clear_bit = |set: &mut [u8], fd: usize| {
+            if let Some(b) = set.get_mut(fd / 8) {
+                *b &= !(1u8 << (fd & 7));
+            }
+        };
+
+        let table = self.table.lock();
+        for fd_u in 0..nfds {
+            let want_r = test_bit(&readfds, fd_u);
+            let want_w = test_bit(&writefds, fd_u);
+            let want_e = test_bit(&exceptfds, fd_u);
+            if !want_r && !want_w && !want_e {
+                continue;
+            }
+            let fd = i32::try_from(fd_u).unwrap_or(-1);
+            let (is_r, is_w) = match table.get(fd) {
+                None => (false, false),
+                Some(BsdEntry::EventFd { counter, .. }) => (*counter > 0, true),
+                Some(BsdEntry::TcpStream {
+                    stream,
+                    nonblocking,
+                }) => {
+                    let r = if want_r {
+                        let _ = stream.set_nonblocking(true);
+                        let mut p = [0u8; 1];
+                        let ok = stream.peek(&mut p).is_ok();
+                        let _ = stream.set_nonblocking(*nonblocking);
+                        ok
+                    } else {
+                        false
+                    };
+                    (r, true)
+                }
+                Some(BsdEntry::Udp {
+                    socket,
+                    nonblocking,
+                    ..
+                }) => {
+                    let r = if want_r {
+                        let _ = socket.set_nonblocking(true);
+                        let mut p = [0u8; 1];
+                        let ok = socket.peek(&mut p).is_ok();
+                        let _ = socket.set_nonblocking(*nonblocking);
+                        ok
+                    } else {
+                        false
+                    };
+                    (r, true)
+                }
+                Some(_) => (want_r, want_w),
+            };
+            if want_r {
+                if is_r {
+                    ready += 1;
+                } else {
+                    clear_bit(&mut readfds, fd_u);
+                }
+            }
+            if want_w {
+                if is_w {
+                    ready += 1;
+                } else {
+                    clear_bit(&mut writefds, fd_u);
+                }
+            }
+            if want_e {
+                clear_bit(&mut exceptfds, fd_u);
+            }
+        }
+        drop(table);
+        let mut reply = Self::bsd_reply(ready, errno::SUCCESS);
+        reply.recv_data = readfds;
+        if ready == 0 {
+            reply.defer_sleep_ns = 10_000_000;
+        }
+        reply
+    }
+
+    fn handle_set_sock_opt(
+        &self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const IPPROTO_TCP: i32 = 6;
+        const SO_BROADCAST: i32 = 0x20;
+        const SO_SNDTIMEO: i32 = 0x1005;
+        const SO_RCVTIMEO: i32 = 0x1006;
+        const TCP_NODELAY: i32 = 1;
+
+        let Some(fd) = Self::read_i32(ctx.input, 0) else {
+            return Self::bsd_reply(-1, errno::EINVAL);
+        };
+        let level = Self::read_i32(ctx.input, 4).unwrap_or(0);
+        let opt = Self::read_i32(ctx.input, 8).unwrap_or(0);
+        let val = Self::read_send_buf(ctx, memory, 0);
+        let val_i32 = val
+            .get(0..4)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, i32::from_le_bytes);
+
+        let parse_timeval = |b: &[u8]| -> Option<Duration> {
+            if b.len() < 16 {
+                return None;
+            }
+            let sec = u64::from_le_bytes(b[0..8].try_into().ok()?);
+            let usec = u64::from_le_bytes(b[8..16].try_into().ok()?);
+            let d = Duration::new(sec, u32::try_from(usec.saturating_mul(1000)).unwrap_or(0));
+            (!d.is_zero()).then_some(d)
+        };
+
+        let table = self.table.lock();
+        let Some(entry) = table.get(fd) else {
+            return Self::bsd_reply(-1, errno::EBADF);
+        };
+        let res = match (level, opt, entry) {
+            (SOL_SOCKET, SO_BROADCAST, BsdEntry::Udp { socket, .. }) => {
+                socket.set_broadcast(val_i32 != 0)
+            }
+            (IPPROTO_TCP, TCP_NODELAY, BsdEntry::TcpStream { stream, .. }) => {
+                stream.set_nodelay(val_i32 != 0)
+            }
+            (SOL_SOCKET, SO_RCVTIMEO, BsdEntry::TcpStream { stream, .. }) => {
+                stream.set_read_timeout(parse_timeval(&val))
+            }
+            (SOL_SOCKET, SO_SNDTIMEO, BsdEntry::TcpStream { stream, .. }) => {
+                stream.set_write_timeout(parse_timeval(&val))
+            }
+            (SOL_SOCKET, SO_RCVTIMEO, BsdEntry::Udp { socket, .. }) => {
+                socket.set_read_timeout(parse_timeval(&val))
+            }
+            (SOL_SOCKET, SO_SNDTIMEO, BsdEntry::Udp { socket, .. }) => {
+                socket.set_write_timeout(parse_timeval(&val))
+            }
+            _ => Ok(()),
+        };
+        drop(table);
+        match res {
+            Ok(()) => Self::bsd_reply(0, errno::SUCCESS),
+            Err(e) => Self::bsd_reply(-1, io_error_to_errno(&e)),
+        }
+    }
+
+    fn handle_get_sock_opt(&self, ctx: &ServiceContext) -> ServiceReply {
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const IPPROTO_TCP: i32 = 6;
+        const SO_BROADCAST: i32 = 0x20;
+        const SO_ERROR: i32 = 0x1007;
+        const SO_TYPE: i32 = 0x1008;
+        const TCP_NODELAY: i32 = 1;
+
+        let Some(fd) = Self::read_i32(ctx.input, 0) else {
+            return Self::bsd_reply(-1, errno::EINVAL);
+        };
+        let level = Self::read_i32(ctx.input, 4).unwrap_or(0);
+        let opt = Self::read_i32(ctx.input, 8).unwrap_or(0);
+        let table = self.table.lock();
+        let Some(entry) = table.get(fd) else {
+            return Self::bsd_reply(-1, errno::EBADF);
+        };
+        let value: i32 = match (level, opt, entry) {
+            (SOL_SOCKET, SO_ERROR, BsdEntry::TcpStream { stream, .. }) => stream
+                .take_error()
+                .ok()
+                .flatten()
+                .map_or(0, |e| io_error_to_errno(&e)),
+            (SOL_SOCKET, SO_ERROR, BsdEntry::Udp { socket, .. }) => socket
+                .take_error()
+                .ok()
+                .flatten()
+                .map_or(0, |e| io_error_to_errno(&e)),
+            (SOL_SOCKET, SO_TYPE, BsdEntry::Udp { .. }) => SOCK_DGRAM,
+            (SOL_SOCKET, SO_TYPE, _) => SOCK_STREAM,
+            (SOL_SOCKET, SO_BROADCAST, BsdEntry::Udp { socket, .. }) => {
+                i32::from(socket.broadcast().unwrap_or(false))
+            }
+            (IPPROTO_TCP, TCP_NODELAY, BsdEntry::TcpStream { stream, .. }) => {
+                i32::from(stream.nodelay().unwrap_or(false))
+            }
+            _ => 0,
+        };
+        drop(table);
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&errno::SUCCESS.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        let mut r = ServiceReply::ok(out);
+        r.recv_data = value.to_le_bytes().to_vec();
+        r
+    }
+
+    fn handle_ioctl(
+        &self,
+        ctx: &ServiceContext,
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        const FIONREAD: u32 = 0x4004_667F;
+        const FIONBIO: u32 = 0x8004_667E;
+
+        let Some(fd) = Self::read_i32(ctx.input, 0) else {
+            return Self::bsd_reply(-1, errno::EINVAL);
+        };
+        let req = u32::from_ne_bytes(Self::read_i32(ctx.input, 4).unwrap_or(0).to_ne_bytes());
+        let mut table = self.table.lock();
+        let Some(entry) = table.get_mut(fd) else {
+            return Self::bsd_reply(-1, errno::EBADF);
+        };
+        match req {
+            FIONBIO => {
+                let arg_buf = Self::read_send_buf(ctx, memory, 0);
+                let nb = arg_buf
+                    .get(0..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(0, i32::from_le_bytes)
+                    != 0;
+                match entry {
+                    BsdEntry::TcpUnbound { nonblocking, .. }
+                    | BsdEntry::EventFd { nonblocking, .. } => *nonblocking = nb,
+                    BsdEntry::TcpListener {
+                        listener,
+                        nonblocking,
+                    } => {
+                        *nonblocking = nb;
+                        let _ = listener.set_nonblocking(nb);
+                    }
+                    BsdEntry::TcpStream {
+                        stream,
+                        nonblocking,
+                    } => {
+                        *nonblocking = nb;
+                        let _ = stream.set_nonblocking(nb);
+                    }
+                    BsdEntry::Udp {
+                        socket,
+                        nonblocking,
+                        ..
+                    } => {
+                        *nonblocking = nb;
+                        let _ = socket.set_nonblocking(nb);
+                    }
+                }
+                drop(table);
+                Self::bsd_reply(0, errno::SUCCESS)
+            }
+            FIONREAD => {
+                let avail: i32 = match entry {
+                    BsdEntry::TcpStream {
+                        stream,
+                        nonblocking,
+                    } => {
+                        let _ = stream.set_nonblocking(true);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.peek(&mut buf).unwrap_or(0);
+                        let _ = stream.set_nonblocking(*nonblocking);
+                        i32::try_from(n).unwrap_or(i32::MAX)
+                    }
+                    BsdEntry::Udp {
+                        socket,
+                        nonblocking,
+                        ..
+                    } => {
+                        let _ = socket.set_nonblocking(true);
+                        let mut buf = [0u8; 4096];
+                        let n = socket.peek(&mut buf).unwrap_or(0);
+                        let _ = socket.set_nonblocking(*nonblocking);
+                        i32::try_from(n).unwrap_or(i32::MAX)
+                    }
+                    BsdEntry::EventFd { counter, .. } if *counter > 0 => 8,
+                    _ => 0,
+                };
+                drop(table);
+                let mut reply = Self::bsd_reply(0, errno::SUCCESS);
+                reply.recv_data = avail.to_le_bytes().to_vec();
+                reply
+            }
+            _ => {
+                drop(table);
+                Self::bsd_reply(0, errno::SUCCESS)
+            }
+        }
+    }
+
     fn handle_shutdown(&self, ctx: &ServiceContext) -> ServiceReply {
         let Some(fd) = Self::read_i32(ctx.input, 0) else {
             return Self::bsd_reply(-1, errno::EINVAL);
@@ -1031,9 +1365,9 @@ impl IpcService for BsdClient {
             command::REGISTER_CLIENT => ServiceReply::ok(errno::SUCCESS.to_le_bytes().to_vec()),
             command::START_MONITORING => ServiceReply::ok(vec![]),
             command::SOCKET | command::SOCKET_EXEMPT => self.handle_socket(ctx),
-            command::SELECT | command::IOCTL | command::SET_SOCK_OPT => {
-                Self::bsd_reply(0, errno::SUCCESS)
-            }
+            command::SELECT => self.handle_select(ctx, memory),
+            command::IOCTL => self.handle_ioctl(ctx, memory),
+            command::SET_SOCK_OPT => self.handle_set_sock_opt(ctx, memory),
             command::POLL => self.handle_poll(ctx, memory),
             command::RECV | command::READ => self.handle_recv(ctx, false),
             command::RECV_FROM => self.handle_recv(ctx, true),
@@ -1044,15 +1378,7 @@ impl IpcService for BsdClient {
             command::CONNECT => self.handle_connect(ctx, memory),
             command::GET_PEER_NAME => self.handle_sock_or_peer_name(ctx, true),
             command::GET_SOCK_NAME => self.handle_sock_or_peer_name(ctx, false),
-            command::GET_SOCK_OPT => {
-                let mut out = Vec::with_capacity(12);
-                out.extend_from_slice(&0i32.to_le_bytes());
-                out.extend_from_slice(&errno::SUCCESS.to_le_bytes());
-                out.extend_from_slice(&4u32.to_le_bytes());
-                let mut r = ServiceReply::ok(out);
-                r.recv_data = 0i32.to_le_bytes().to_vec();
-                r
-            }
+            command::GET_SOCK_OPT => self.handle_get_sock_opt(ctx),
             command::LISTEN => self.handle_listen(ctx),
             command::FCNTL => self.handle_fcntl(ctx),
             command::SHUTDOWN => self.handle_shutdown(ctx),

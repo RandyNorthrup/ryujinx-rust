@@ -101,15 +101,28 @@ impl SfdnsresResolver {
     /// binary stream terminated by a `0u32` sentinel.
     #[must_use]
     pub fn serialize_addrinfos(host: &str, addrs: &[Ipv4Addr], port: u16) -> Vec<u8> {
+        Self::serialize_addrinfos_with_hints(host, addrs, port, 0, 0)
+    }
+
+    /// Pack resolved IPv4 addresses into Switch's big-endian `AddrInfoSerialized`
+    /// format propagating `socktype` and `protocol` from the caller's hints.
+    #[must_use]
+    pub fn serialize_addrinfos_with_hints(
+        host: &str,
+        addrs: &[Ipv4Addr],
+        port: u16,
+        socktype: i32,
+        protocol: i32,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         for &ip in addrs {
             // AddrInfoSerializedHeader (6 * u32, big-endian network order):
-            // magic, flags, family (AF_INET=2), socktype (0), protocol (0), addrlen (16)
+            // magic, flags, family (AF_INET=2), socktype, protocol, addrlen (16)
             out.extend_from_slice(&ADDRINFO_MAGIC.to_be_bytes());
             out.extend_from_slice(&0i32.to_be_bytes());
             out.extend_from_slice(&2i32.to_be_bytes());
-            out.extend_from_slice(&0i32.to_be_bytes());
-            out.extend_from_slice(&0i32.to_be_bytes());
+            out.extend_from_slice(&socktype.to_be_bytes());
+            out.extend_from_slice(&protocol.to_be_bytes());
             out.extend_from_slice(&16u32.to_be_bytes());
 
             // AddrInfo4 (16 bytes): len(4), family(2), port(u16 BE), reversed-endian IPv4, pad(8)
@@ -171,6 +184,26 @@ impl SfdnsresResolver {
         out
     }
 
+    /// Parse a numeric or well-known IANA service name (e.g. `"https"`, `"http"`).
+    fn parse_service_port(service: &str) -> Option<u16> {
+        if service.is_empty() {
+            return Some(0);
+        }
+        if let Ok(p) = service.parse::<u16>() {
+            return Some(p);
+        }
+        match service.to_ascii_lowercase().as_str() {
+            "http" | "www" | "ws" => Some(80),
+            "https" | "wss" => Some(443),
+            "ftp" => Some(21),
+            "ssh" => Some(22),
+            "domain" | "dns" => Some(53),
+            "ntp" => Some(123),
+            "irc" => Some(6667),
+            _ => None,
+        }
+    }
+
     fn handle_get_addr_info(
         ctx: &ServiceContext,
         memory: Option<&dyn RequestMemory>,
@@ -178,13 +211,31 @@ impl SfdnsresResolver {
     ) -> ServiceReply {
         let host = Self::read_cstr(ctx, memory, 0);
         let service = Self::read_cstr(ctx, memory, 1);
-        let port: u16 = if service.is_empty() {
-            0
-        } else if let Ok(p) = service.parse::<u16>() {
-            p
-        } else {
+        let Some(port) = Self::parse_service_port(&service) else {
             // GaiError::Service = 9
             return ServiceReply::ok(Self::write_response(with_options, 0, 9, 4));
+        };
+
+        // Optional serialized hints in send buffer 2 (big-endian AddrInfoSerializedHeader).
+        let hints_raw = ctx.request.send_data.get(2).cloned().unwrap_or_else(|| {
+            memory.map_or_else(Vec::new, |mem| {
+                ctx.request
+                    .send_buffers
+                    .get(2)
+                    .map_or_else(Vec::new, |desc| {
+                        mem.read(desc.address, usize::try_from(desc.size).unwrap_or(0))
+                    })
+            })
+        });
+        let (hint_socktype, hint_proto) = if hints_raw.len() >= 20
+            && u32::from_be_bytes(hints_raw[0..4].try_into().unwrap_or([0; 4])) == ADDRINFO_MAGIC
+        {
+            (
+                i32::from_be_bytes(hints_raw[12..16].try_into().unwrap_or([0; 4])),
+                i32::from_be_bytes(hints_raw[16..20].try_into().unwrap_or([0; 4])),
+            )
+        } else {
+            (0, 0)
         };
 
         let addrs = Self::resolve_ipv4(&host, port);
@@ -192,7 +243,8 @@ impl SfdnsresResolver {
             // GaiError::NoName = 8, NetDbError::HostNotFound = 1
             return ServiceReply::ok(Self::write_response(with_options, 0, 8, 1));
         }
-        let packed = Self::serialize_addrinfos(&host, &addrs, port);
+        let packed =
+            Self::serialize_addrinfos_with_hints(&host, &addrs, port, hint_socktype, hint_proto);
         let mut reply = ServiceReply::ok(Self::write_response(with_options, packed.len(), 0, 0));
         reply.recv_data = packed;
         reply

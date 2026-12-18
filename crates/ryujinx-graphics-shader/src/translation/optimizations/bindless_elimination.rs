@@ -220,8 +220,33 @@ fn find_def_op<'a>(
     blocks[blk_idx].operations[op_idx].as_operation()
 }
 
-/// See-through a phi node (recursively) where all leaves are semantically the
-/// same `BitwiseOr` of two constant-buffer operands.
+/// Returns `true` when `operand` cannot possibly be a Maxwell integer bindless
+/// texture/sampler handle (undefined value, uninitialized local, texture sample
+/// output, or a floating-point computation left in a reused register on a
+/// non-executing branch).
+fn is_dead_non_handle_leaf(
+    operand: Operand,
+    blocks: &[BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
+) -> bool {
+    if operand.op_type == OperandType::Undefined {
+        return true;
+    }
+    if operand.op_type != OperandType::LocalVariable {
+        return false;
+    }
+    let Some(&(blk_idx, op_idx)) = def_map.get(&operand.value) else {
+        return true;
+    };
+    match &blocks[blk_idx].operations[op_idx] {
+        IrNode::TextureOp(_) => true,
+        IrNode::Op(op) => op.inst.intersects(Instruction::FP32 | Instruction::FP64),
+        IrNode::Phi(_) | IrNode::Comment(_) => false,
+    }
+}
+
+/// See-through a phi node (recursively) where all viable (non-dead) leaves are
+/// semantically the same `BitwiseOr` of two constant-buffer operands.
 fn try_get_operation<'a>(
     operand: Operand,
     blocks: &'a [BasicBlock],
@@ -234,6 +259,7 @@ fn try_get_operation<'a>(
         let mut leaves = Vec::new();
         let mut visited = Vec::new();
         collect_phi_leaves(operand, phi_nodes, &mut visited, &mut leaves);
+        leaves.retain(|&leaf| !is_dead_non_handle_leaf(leaf, blocks, def_map));
         let &first = leaves.first()?;
         for &leaf in &leaves[1..] {
             if !is_same_operand_deep(first, leaf, blocks, def_map) {
@@ -443,6 +469,26 @@ fn try_convert_bindless_sample(
         phi_nodes,
         true,
     );
+
+    // If `bindless_handle` is still a phi whose only viable (non-dead/non-FP)
+    // leaves are the same ConstantBuffer operand, see through it directly.
+    if bindless_handle.op_type == OperandType::LocalVariable
+        && find_phi_for_operand(bindless_handle, phi_nodes).is_some()
+    {
+        let mut leaves = Vec::new();
+        let mut visited = Vec::new();
+        collect_phi_leaves(bindless_handle, phi_nodes, &mut visited, &mut leaves);
+        leaves.retain(|&leaf| !is_dead_non_handle_leaf(leaf, blocks, def_map));
+        if let Some(&first) = leaves.first() {
+            if first.op_type == OperandType::ConstantBuffer
+                && leaves
+                    .iter()
+                    .all(|&l| are_both_equal_constant_buffers(first, l))
+            {
+                bindless_handle = first;
+            }
+        }
+    }
 
     let tex_op = blocks[block_index].operations[op_index]
         .as_texture_op()
@@ -877,14 +923,18 @@ fn is_bindless_handle_expr_allowed(
     }
     visited.push(operand.value);
 
-    if let Some(phi) = find_phi_for_operand(operand, phi_nodes) {
-        if phi.sources_count() == 0 {
+    if find_phi_for_operand(operand, phi_nodes).is_some() {
+        let mut leaves = Vec::new();
+        let mut phi_visited = Vec::new();
+        collect_phi_leaves(operand, phi_nodes, &mut phi_visited, &mut leaves);
+        if leaves.is_empty() {
             return false;
         }
         let mut any_non_const = false;
-        for i in 0..phi.sources_count() {
-            let src = *phi.source(i);
-            if matches!(src.op_type, OperandType::Undefined | OperandType::Constant) {
+        for src in leaves {
+            if matches!(src.op_type, OperandType::Undefined | OperandType::Constant)
+                || is_dead_non_handle_leaf(src, blocks, def_map)
+            {
                 continue;
             }
             any_non_const = true;
@@ -1309,6 +1359,73 @@ mod tests {
                 .iter()
                 .any(|n| n.as_texture_op().is_some()),
             "phi with constant fallback arm inside BitwiseOr should lower to pool array, not zero"
+        );
+    }
+
+    #[test]
+    fn nested_dead_phi_inside_bitwise_or_lowers_to_pool_array() {
+        // Reproduces Witcher 3's bindless pattern where a texture handle phi arm
+        // comes from a nested dead phi whose leaves are FP32 / unmapped register
+        // values on non-executing branches, combined with a valid CB handle via
+        // `BITWISE_OR`. Flattening nested phis must prune the dead leaves cleanly.
+        let v_fp = emitter_context::local();
+        let v_unmapped = emitter_context::local();
+        let v_dead_phi = emitter_context::local();
+        let v_tex_phi = emitter_context::local();
+        let v_comb = emitter_context::local();
+        let dest_var = emitter_context::local();
+
+        let mut b0 = BasicBlock::new();
+        b0.index = 0;
+        b0.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::ADD | Instruction::FP32,
+            Some(v_fp),
+            vec![Operand::constant(0), Operand::constant(0)],
+        )));
+
+        let mut b1 = BasicBlock::new();
+        b1.index = 1;
+        let mut dead_phi = PhiNode::new(v_dead_phi);
+        dead_phi.add_source(0, v_fp);
+        dead_phi.add_source(2, v_unmapped);
+        b1.operations.push(IrNode::Phi(dead_phi));
+
+        let mut b2 = BasicBlock::new();
+        b2.index = 2;
+        let mut tex_phi = PhiNode::new(v_tex_phi);
+        tex_phi.add_source(1, v_dead_phi);
+        tex_phi.add_source(0, Operand::from_cbuf(2, 16));
+        b2.operations.push(IrNode::Phi(tex_phi));
+        b2.operations.push(IrNode::Op(Operation::with_dest(
+            Instruction::BITWISE_OR,
+            Some(v_comb),
+            vec![v_tex_phi, Operand::constant(0x0010_0000)],
+        )));
+        b2.operations
+            .push(IrNode::TextureOp(Box::new(TextureOperation::new(
+                Instruction::TEXTURE_SAMPLE,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::Unknown,
+                TextureFlags::BINDLESS,
+                0,
+                0,
+                0,
+                vec![dest_var],
+                vec![v_comb, Operand::constant(0), Operand::constant(0)],
+            ))));
+
+        let mut blocks = vec![b0, b1, b2];
+        let mut rm = make_resource_manager();
+        let gpu = NullGpuAccessor;
+
+        run_pass(&mut blocks, 2, &mut rm, &gpu);
+
+        assert!(
+            blocks[2]
+                .operations
+                .iter()
+                .any(|n| n.as_texture_op().is_some()),
+            "nested dead phi (FP32 + unmapped local) inside BitwiseOr must lower cleanly"
         );
     }
 }

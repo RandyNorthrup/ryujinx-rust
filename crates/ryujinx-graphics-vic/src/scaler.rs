@@ -21,6 +21,12 @@ pub fn deinterlace_weave(
     if field_size == 0 || width == 0 {
         return;
     }
+    if prev_data.is_empty() {
+        // Fall back to bob when no previous reference field is supplied so
+        // complementary scanlines are never left black.
+        deinterlace_bob(data, width, field_size, is_top_field);
+        return;
+    }
     let step = field_size * 2;
     let mut offset = 0;
     while offset + step <= data.len() {
@@ -76,7 +82,12 @@ pub fn deinterlace_motion_adaptive(
     field_size: usize,
     is_top_field: bool,
 ) {
+    const MOTION_THRESHOLD: u8 = 4;
     if field_size == 0 || width == 0 {
+        return;
+    }
+    if prev_data.is_empty() || next_data.is_empty() {
+        deinterlace_bob(data, width, field_size, is_top_field);
         return;
     }
     let step = field_size * 2;
@@ -98,7 +109,7 @@ pub fn deinterlace_motion_adaptive(
         for x in 0..width {
             let prev = prev_data[ref_offset + x];
             let next = next_data[ref_offset + x];
-            data[offset + x] = if next == prev {
+            data[offset + x] = if prev.abs_diff(next) <= MOTION_THRESHOLD {
                 prev
             } else {
                 data[other_offset + x]

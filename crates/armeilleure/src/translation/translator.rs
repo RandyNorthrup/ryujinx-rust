@@ -231,7 +231,7 @@ impl Translator {
             ctx.emit_function_return(next);
         }
 
-        self.finish(ctx, guest_size, high_cq)
+        self.finish(ctx, entry_address, guest_size, high_cq)
     }
 
     /// Whether execution can continue past `block`'s last instruction into the
@@ -279,10 +279,11 @@ impl Translator {
             MAX_TIER0_INSTRUCTIONS
         };
         let blocks = decode_function(&self.table, entry_address, max_insns, &read);
-        let Some(last) = blocks.last() else {
+        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
             return Err(TranslateError::EmptyBlock);
         };
-        let guest_size = last.end_address().saturating_sub(entry_address);
+        let guest_start = first.address.min(entry_address);
+        let guest_size = last.end_address().saturating_sub(guest_start);
 
         let mut ctx =
             ArmEmitterContext::new(entry_address, high_cq, false, Aarch32Mode::User, false);
@@ -387,7 +388,7 @@ impl Translator {
         let entry_label = ctx.get_label(entry_address);
         ctx.ctx.set_entry_block_for_label(entry_label);
 
-        self.finish(ctx, guest_size, high_cq)
+        self.finish(ctx, guest_start, guest_size, high_cq)
     }
 
     /// Translate an `AArch32` (ARM or Thumb) function starting at `entry_address`
@@ -423,7 +424,8 @@ impl Translator {
         let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
             return Err(TranslateError::EmptyBlock);
         };
-        let guest_size = last.end_address().saturating_sub(first.address);
+        let guest_start = first.address.min(entry_address);
+        let guest_size = last.end_address().saturating_sub(guest_start);
 
         let mut ctx =
             ArmEmitterContext::new(entry_address, high_cq, false, Aarch32Mode::User, false);
@@ -509,7 +511,7 @@ impl Translator {
         let entry_label = ctx.get_label(entry_address);
         ctx.ctx.set_entry_block_for_label(entry_label);
 
-        self.finish(ctx, guest_size, high_cq)
+        self.finish(ctx, guest_start, guest_size, high_cq)
     }
 
     /// Finalize an emitter context: build the CFG, compile for the host, map the
@@ -520,6 +522,7 @@ impl Translator {
     fn finish(
         &self,
         ctx: ArmEmitterContext,
+        guest_start: u64,
         guest_size: u64,
         high_cq: bool,
     ) -> Result<TranslatedFunction, TranslateError> {
@@ -542,8 +545,13 @@ impl Translator {
         // outlives every `TranslatedFunction` it hands out.
         let func: GuestFunction =
             unsafe { std::mem::transmute::<*const u8, GuestFunction>(code_ptr) };
-        Ok(TranslatedFunction::with_code_size(
-            func, code_ptr, code_size, guest_size, high_cq,
+        Ok(TranslatedFunction::with_code_span(
+            func,
+            code_ptr,
+            code_size,
+            guest_start,
+            guest_size,
+            high_cq,
         ))
     }
 

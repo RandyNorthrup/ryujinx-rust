@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::memory::{
-    KCodeMemory, KMemoryManager, KMemoryPermission, KMemoryRegionManager, KPageList,
+    KCodeMemory, KMemoryManager, KMemoryPermission, KMemoryRegionManager, KPageList, KSharedMemory,
     KTransferMemory, MemoryAttribute, MemoryState, PAGE_SIZE, PageTableBackend,
 };
 use crate::process::{
@@ -110,6 +110,8 @@ pub mod svc {
     pub const SIGNAL_PROCESS_WIDE_KEY: u32 = 0x1D;
     /// `svcGetSystemTick`.
     pub const GET_SYSTEM_TICK: u32 = 0x1E;
+    /// `svcSendSyncRequestWithUserBuffer`.
+    pub const SEND_SYNC_REQUEST_WITH_USER_BUFFER: u32 = 0x22;
     /// `svcGetProcessId`.
     pub const GET_PROCESS_ID: u32 = 0x24;
     /// `svcGetThreadId`.
@@ -120,6 +122,16 @@ pub mod svc {
     pub const OUTPUT_DEBUG_STRING: u32 = 0x27;
     /// `svcGetInfo`.
     pub const GET_INFO: u32 = 0x29;
+    /// `svcMapPhysicalMemoryUnsafe`.
+    pub const MAP_PHYSICAL_MEMORY_UNSAFE: u32 = 0x2A;
+    /// `svcUnmapPhysicalMemoryUnsafe`.
+    pub const UNMAP_PHYSICAL_MEMORY_UNSAFE: u32 = 0x2B;
+    /// `svcSetUnsafeLimit`.
+    pub const SET_UNSAFE_LIMIT: u32 = 0x2E;
+    /// `svcGetResourceLimitLimitValue`.
+    pub const GET_RESOURCE_LIMIT_LIMIT_VALUE: u32 = 0x30;
+    /// `svcGetResourceLimitCurrentValue`.
+    pub const GET_RESOURCE_LIMIT_CURRENT_VALUE: u32 = 0x31;
     /// `svcSetThreadActivity(handle, paused)` (pause/resume another thread; used by Unity GC).
     pub const SET_THREAD_ACTIVITY: u32 = 0x32;
     /// `svcGetThreadContext3(out_ctx, handle)` (snapshot a paused thread's registers).
@@ -130,8 +142,16 @@ pub mod svc {
     pub const SIGNAL_TO_ADDRESS: u32 = 0x35;
     /// `svcSynchronizePreemptionState` (unpin a preemption-pinned thread).
     pub const SYNCHRONIZE_PREEMPTION_STATE: u32 = 0x36;
+    /// `svcGetResourceLimitPeakValue`.
+    pub const GET_RESOURCE_LIMIT_PEAK_VALUE: u32 = 0x37;
     /// `svcCreateEvent`.
     pub const CREATE_EVENT: u32 = 0x45;
+    /// `svcCreateSharedMemory`.
+    pub const CREATE_SHARED_MEMORY: u32 = 0x50;
+    /// `svcMapTransferMemory`.
+    pub const MAP_TRANSFER_MEMORY: u32 = 0x51;
+    /// `svcUnmapTransferMemory`.
+    pub const UNMAP_TRANSFER_MEMORY: u32 = 0x52;
     /// `svcMapPhysicalMemory`.
     pub const MAP_PHYSICAL_MEMORY: u32 = 0x2C;
     /// `svcUnmapPhysicalMemory`.
@@ -142,6 +162,16 @@ pub mod svc {
     pub const FLUSH_DATA_CACHE: u32 = 0x5B;
     /// `svcFlushProcessDataCache` (used by 32-bit `ARMv7` guests for GPU buffer sync).
     pub const FLUSH_PROCESS_DATA_CACHE: u32 = 0x5F;
+    /// `svcSetProcessMemoryPermission`.
+    pub const SET_PROCESS_MEMORY_PERMISSION: u32 = 0x73;
+    /// `svcMapProcessCodeMemory`.
+    pub const MAP_PROCESS_CODE_MEMORY: u32 = 0x77;
+    /// `svcUnmapProcessCodeMemory`.
+    pub const UNMAP_PROCESS_CODE_MEMORY: u32 = 0x78;
+    /// `svcMapInsecureMemory`.
+    pub const MAP_INSECURE_MEMORY: u32 = 0x90;
+    /// `svcUnmapInsecureMemory`.
+    pub const UNMAP_INSECURE_MEMORY: u32 = 0x91;
 }
 
 /// `svcGetInfo` info ids (port of C# `InfoType`).
@@ -205,6 +235,8 @@ pub mod info {
     /// `1` if the queried SVC id (`subId`) is permitted by the process's
     /// capabilities. C# gates `subId` to `SynchronizePreemptionState` (`0x36`).
     pub const IS_SVC_PERMITTED: u64 = 26;
+    /// Firmware 15+ I/O region hint (`InfoType::IoRegionHint`).
+    pub const IO_REGION_HINT: u64 = 27;
     /// Extra alias-region size.
     pub const ALIAS_REGION_EXTRA_SIZE: u64 = 28;
 }
@@ -327,12 +359,16 @@ pub struct KernelContext {
     /// wake the coordinator immediately instead of waiting for a poll tick.
     event_signal_hook: Option<SignalHook>,
     sessions: HashMap<u64, crate::ipc::KSession>,
+    /// Shared-memory objects created via `svcCreateSharedMemory`.
+    shared_memories: HashMap<u64, KSharedMemory>,
     /// Transfer-memory objects (a process donates a range of its own memory),
     /// keyed by kernel object id and referenced by a process handle.
     transfer_memories: HashMap<u64, KTransferMemory>,
     /// Code-memory objects (`svcCreateCodeMemory` / `svcControlCodeMemory`) used
     /// by dynamic JITs (e.g. *Super Mario 3D All-Stars* N64/GC/Wii emulators).
     code_memories: HashMap<u64, KCodeMemory>,
+    /// Configured unsafe physical memory limit (`svcSetUnsafeLimit`).
+    unsafe_memory_limit: u64,
     arbiter: KAddressArbiter,
     /// Address-keyed mutexes for `svcArbitrateLock`/`svcArbitrateUnlock`.
     mutex_locks: HashMap<u64, MutexLock>,
@@ -540,8 +576,10 @@ impl KernelContext {
             service_events: HashMap::new(),
             event_signal_hook: None,
             sessions: HashMap::new(),
+            shared_memories: HashMap::new(),
             transfer_memories: HashMap::new(),
             code_memories: HashMap::new(),
+            unsafe_memory_limit: application_pool_size,
             arbiter: KAddressArbiter::new(),
             mutex_locks: HashMap::new(),
             user_mutex_tags: HashMap::new(),
@@ -670,7 +708,17 @@ impl KernelContext {
                     KObjectId::Event(id) => {
                         self.service_events.remove(&id);
                     }
-                    KObjectId::Thread(_) | KObjectId::Process(_) | KObjectId::SharedMemory(_) => {}
+                    KObjectId::SharedMemory(id) => {
+                        if let Some(shmem) = self.shared_memories.remove(&id) {
+                            for node in shmem.page_list().nodes() {
+                                self.memory_manager.decrement_pages_reference_count(
+                                    node.address,
+                                    node.pages_count,
+                                );
+                            }
+                        }
+                    }
+                    KObjectId::Thread(_) | KObjectId::Process(_) => {}
                 }
             }
         }
@@ -990,6 +1038,69 @@ impl KernelContext {
         let mut list = KPageList::new();
         list.add_range(va, pages);
         process.page_table.map_pages(va, &list, state, permission)
+    }
+
+    /// Unmaps a previously-mapped region (such as a retiring worker thread's
+    /// `THREAD_LOCAL` page) from `pid`'s page table so the virtual address can
+    /// be reused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown or
+    /// the range does not match `state`.
+    pub fn unmap_process_region(
+        &mut self,
+        pid: u64,
+        va: u64,
+        pages: u64,
+        state: MemoryState,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        let process = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+        process.page_table.unmap_pages(va, pages, state).map(|_| ())
+    }
+
+    /// Maps a kernel-created `KSharedMemory` handle (from `svcCreateSharedMemory`)
+    /// into `pid`'s page table. Returns `None` if `handle` does not refer to a
+    /// kernel-owned `KSharedMemory` (allowing callers to check HLE service
+    /// shared memories separately).
+    pub fn map_kernel_shared_memory(
+        &mut self,
+        pid: u64,
+        handle: i32,
+        va: u64,
+        size: u64,
+        permission: KMemoryPermission,
+    ) -> Option<Result<(), ryujinx_horizon_common::Result>> {
+        let KObjectId::SharedMemory(id) =
+            self.processes.get(&pid)?.handle_table.get_object(handle)?
+        else {
+            return None;
+        };
+        let shmem = self.shared_memories.get(&id)?.clone();
+        let process = self.processes.get_mut(&pid)?;
+        Some(shmem.map_into_process(&mut process.page_table, va, size, pid, permission))
+    }
+
+    /// Unmaps a kernel-created `KSharedMemory` handle from `pid`'s page table.
+    /// Returns `None` if `handle` does not refer to a kernel-owned `KSharedMemory`.
+    pub fn unmap_kernel_shared_memory(
+        &mut self,
+        pid: u64,
+        handle: i32,
+        va: u64,
+        size: u64,
+    ) -> Option<Result<(), ryujinx_horizon_common::Result>> {
+        let KObjectId::SharedMemory(id) =
+            self.processes.get(&pid)?.handle_table.get_object(handle)?
+        else {
+            return None;
+        };
+        let shmem = self.shared_memories.get(&id)?.clone();
+        let process = self.processes.get_mut(&pid)?;
+        Some(shmem.unmap_from_process(&mut process.page_table, va, size))
     }
 
     /// Finds an unmapped TLS page range of `pages` pages inside `pid`'s
@@ -1447,7 +1558,7 @@ impl KernelContext {
             thread.pinned_saved_affinity_mask = thread.affinity_mask;
             thread.active_core = core;
             thread.active_core_valid = true;
-            thread.preferred_core = core;
+            thread.preferred_core = i32::try_from(core).unwrap_or(0);
             thread.affinity_mask = 1u64 << core;
             thread.base_priority = thread.base_priority.min(boost_prio);
             if thread.base_priority < thread.priority {
@@ -1517,8 +1628,8 @@ impl KernelContext {
             if saved_affinity != 0
                 && (!thread.active_core_valid || ((saved_affinity >> thread.active_core) & 1) == 0)
             {
-                if ((saved_affinity >> saved_pref_core) & 1) != 0 {
-                    thread.active_core = saved_pref_core;
+                if saved_pref_core >= 0 && ((saved_affinity >> (saved_pref_core as u32)) & 1) != 0 {
+                    thread.active_core = saved_pref_core as usize;
                 } else {
                     thread.active_core = 63 - saved_affinity.leading_zeros() as usize;
                 }
@@ -1869,13 +1980,13 @@ impl KernelContext {
                 let size = guest.read_register(1);
                 let permission =
                     KMemoryPermission::from_bits_truncate(guest.read_register(2) as u32);
-                self.processes
+                let res = self
+                    .processes
                     .get_mut(&pid)
                     .ok_or(SvcError::NoContext)?
                     .page_table
-                    .set_memory_permission(address, size, permission)
-                    .map_err(|_| SvcError::InvalidArgument)?;
-                guest.write_register(0, 0);
+                    .set_memory_permission(address, size, permission);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
                 Ok(())
             }
             svc::SET_MEMORY_ATTRIBUTE => {
@@ -1883,39 +1994,39 @@ impl KernelContext {
                 let size = guest.read_register(1);
                 let mask = MemoryAttribute::from_bits_truncate(guest.read_register(2) as u8);
                 let value = MemoryAttribute::from_bits_truncate(guest.read_register(3) as u8);
-                self.processes
+                let res = self
+                    .processes
                     .get_mut(&pid)
                     .ok_or(SvcError::NoContext)?
                     .page_table
-                    .set_memory_attribute(address, size, mask, value)
-                    .map_err(|_| SvcError::InvalidArgument)?;
-                guest.write_register(0, 0);
+                    .set_memory_attribute(address, size, mask, value);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
                 Ok(())
             }
             svc::MAP_MEMORY => {
                 let dst = guest.read_register(0);
                 let src = guest.read_register(1);
                 let size = guest.read_register(2);
-                self.processes
+                let res = self
+                    .processes
                     .get_mut(&pid)
                     .ok_or(SvcError::NoContext)?
                     .page_table
-                    .map_memory(dst, src, size)
-                    .map_err(|_| SvcError::InvalidArgument)?;
-                guest.write_register(0, 0);
+                    .map_memory(dst, src, size);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
                 Ok(())
             }
             svc::UNMAP_MEMORY => {
                 let dst = guest.read_register(0);
                 let src = guest.read_register(1);
                 let size = guest.read_register(2);
-                self.processes
+                let res = self
+                    .processes
                     .get_mut(&pid)
                     .ok_or(SvcError::NoContext)?
                     .page_table
-                    .unmap_memory(dst, src, size)
-                    .map_err(|_| SvcError::InvalidArgument)?;
-                guest.write_register(0, 0);
+                    .unmap_memory(dst, src, size);
+                guest.write_register(0, res.err().map_or(0, result_code_x0));
                 Ok(())
             }
             svc::QUERY_MEMORY => self.svc_query_memory(guest, pid),
@@ -1934,9 +2045,10 @@ impl KernelContext {
             svc::CREATE_THREAD => self.svc_create_thread(guest, pid),
             svc::START_THREAD => {
                 let handle = guest.read_register(0) as i32;
-                let target = self
-                    .resolve_thread(pid, handle)
-                    .ok_or(SvcError::InvalidArgument)?;
+                let Some(target) = self.resolve_thread(pid, handle) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    return Ok(());
+                };
                 self.start_thread(target);
                 guest.write_register(0, 0);
                 Ok(())
@@ -1957,9 +2069,11 @@ impl KernelContext {
             }
             svc::GET_THREAD_PRIORITY => {
                 let handle = guest.read_register(1) as i32;
-                let target = self
-                    .resolve_thread_or_self(pid, current_tid, handle)
-                    .ok_or(SvcError::InvalidArgument)?;
+                let Some(target) = self.resolve_thread_or_self(pid, current_tid, handle) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    guest.write_register(1, 0);
+                    return Ok(());
+                };
                 let prio = self.threads.get(&target).map_or(0, |t| t.priority);
                 guest.write_register(0, 0);
                 guest.write_register(1, prio as u64);
@@ -1968,10 +2082,17 @@ impl KernelContext {
             svc::SET_THREAD_PRIORITY => {
                 let handle = guest.read_register(0) as i32;
                 let prio = guest.read_register(1) as usize;
-                let target = self
-                    .resolve_thread_or_self(pid, current_tid, handle)
-                    .ok_or(SvcError::InvalidArgument)?;
-                if prio >= PRIORITIES_COUNT {
+                let Some(target) = self.resolve_thread_or_self(pid, current_tid, handle) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    return Ok(());
+                };
+                let allowed_prios = self
+                    .processes
+                    .get(&pid)
+                    .map_or(0, |p| p.capabilities.allowed_thread_prios_mask);
+                if prio >= PRIORITIES_COUNT
+                    || (allowed_prios != 0 && ((allowed_prios >> prio) & 1) == 0)
+                {
                     guest.write_register(
                         0,
                         result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_PRIORITY),
@@ -1999,10 +2120,18 @@ impl KernelContext {
             }
             svc::GET_THREAD_CORE_MASK => {
                 let handle = guest.read_register(2) as i32;
-                let target = self
-                    .resolve_thread_or_self(pid, current_tid, handle)
-                    .ok_or(SvcError::InvalidArgument)?;
-                let thread = self.threads.get(&target).ok_or(SvcError::InvalidArgument)?;
+                let Some(target) = self.resolve_thread_or_self(pid, current_tid, handle) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    guest.write_register(1, 0);
+                    guest.write_register(2, 0);
+                    return Ok(());
+                };
+                let Some(thread) = self.threads.get(&target) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    guest.write_register(1, 0);
+                    guest.write_register(2, 0);
+                    return Ok(());
+                };
                 let (pref_core, mask) = if thread.is_pinned {
                     (
                         thread.pinned_saved_preferred_core,
@@ -2012,31 +2141,49 @@ impl KernelContext {
                     (thread.preferred_core, thread.affinity_mask)
                 };
                 guest.write_register(0, 0);
-                guest.write_register(1, pref_core as u64);
+                guest.write_register(1, u64::from(pref_core as u32));
                 guest.write_register(2, mask);
                 Ok(())
             }
             svc::SET_THREAD_CORE_MASK => {
+                use ryujinx_horizon_common::kernel_result;
                 let handle = guest.read_register(0) as i32;
-                // The cpuid is a signed `i32`: `-3` (`IdealCoreDontUpdate`) keeps
-                // the preferred core, `-2` (`IdealCoreUseProcessValue`) selects the
-                // process default; a concrete id must be a valid core. Mirrors C#
-                // `KThread.SetCoreAndAffinityMask`.
                 let raw_core = guest.read_register(1) as u32 as i32;
                 let mut mask = guest.read_register(2);
-                let target = self
-                    .resolve_thread_or_self(pid, current_tid, handle)
-                    .ok_or(SvcError::InvalidArgument)?;
-                let default_core = self.processes.get(&pid).map_or(0, |p| p.default_cpu_core);
-                // The preferred-core argument is signed (C# `SetThreadCoreMask`):
-                // `-2` selects the process default (and forces affinity to that core),
-                // `-3` keeps the current preferred core, `-1` means "no preference"
-                // (the assigned core is derived from the affinity mask), and a
-                // concrete id pins to that core. `Some(core)` updates the preferred
-                // core; `None` (the `-1` case) leaves it unset.
-                if raw_core == IDEAL_CORE_USE_PROCESS_VALUE {
+                let (default_core, allowed_cores) = self.processes.get(&pid).map_or((0, 0), |p| {
+                    (p.default_cpu_core, p.capabilities.allowed_cpu_cores_mask)
+                });
+                let effective_core = if raw_core == IDEAL_CORE_USE_PROCESS_VALUE {
                     mask = 1u64 << default_core;
-                }
+                    i32::try_from(default_core).unwrap_or(0)
+                } else {
+                    if allowed_cores != 0 && (mask & !allowed_cores) != 0 {
+                        guest.write_register(0, result_code_x0(kernel_result::INVALID_CPU_CORE));
+                        return Ok(());
+                    }
+                    if mask == 0 {
+                        guest.write_register(0, result_code_x0(kernel_result::INVALID_COMBINATION));
+                        return Ok(());
+                    }
+                    if raw_core >= 0 && (raw_core as usize) < self.scheduler.cores() {
+                        if ((mask >> (raw_core as u32)) & 1) == 0 {
+                            guest.write_register(
+                                0,
+                                result_code_x0(kernel_result::INVALID_COMBINATION),
+                            );
+                            return Ok(());
+                        }
+                    } else if raw_core != IDEAL_CORE_DONT_UPDATE && raw_core != IDEAL_CORE_DONT_CARE
+                    {
+                        guest.write_register(0, result_code_x0(kernel_result::INVALID_CPU_CORE));
+                        return Ok(());
+                    }
+                    raw_core
+                };
+                let Some(target) = self.resolve_thread_or_self(pid, current_tid, handle) else {
+                    guest.write_register(0, u64::from(invalid_handle_code()));
+                    return Ok(());
+                };
                 let old_sched = self.threads.get(&target).map(|t| {
                     (
                         t.is_runnable(),
@@ -2053,36 +2200,36 @@ impl KernelContext {
                     } else {
                         thread.preferred_core
                     };
-                    let new_core = match raw_core {
-                        IDEAL_CORE_USE_PROCESS_VALUE => Some(default_core),
-                        IDEAL_CORE_DONT_UPDATE => Some(current_pref),
-                        IDEAL_CORE_DONT_CARE => None,
-                        c if c >= 0 => Some(c as usize),
-                        _ => return Err(SvcError::InvalidArgument),
+                    let final_pref = if effective_core == IDEAL_CORE_DONT_UPDATE {
+                        if current_pref >= 0 && ((mask >> (current_pref as u32)) & 1) == 0 {
+                            guest.write_register(
+                                0,
+                                result_code_x0(kernel_result::INVALID_COMBINATION),
+                            );
+                            return Ok(());
+                        }
+                        current_pref
+                    } else {
+                        effective_core
                     };
                     if thread.is_pinned {
-                        if let Some(core) = new_core {
-                            thread.pinned_saved_preferred_core = core;
-                        }
+                        thread.pinned_saved_preferred_core = final_pref;
                         thread.pinned_saved_affinity_mask = mask;
                     } else {
                         let old_affinity = thread.affinity_mask;
                         let old_core = thread.active_core;
                         let old_valid = thread.active_core_valid;
-                        if let Some(core) = new_core {
-                            thread.preferred_core = core;
-                        }
+                        thread.preferred_core = final_pref;
                         thread.affinity_mask = mask;
-                        // C# `KThread.SetCoreAndAffinityMask`: when the affinity changes
-                        // and the core the thread is currently assigned to is no longer
-                        // permitted, migrate it to the preferred core (or, with no
-                        // preference, the highest permitted core).
                         if old_affinity != mask
                             && mask != 0
                             && (!thread.active_core_valid || (mask >> thread.active_core) & 1 == 0)
                         {
-                            thread.active_core =
-                                new_core.unwrap_or_else(|| 63 - mask.leading_zeros() as usize);
+                            thread.active_core = if final_pref >= 0 {
+                                final_pref as usize
+                            } else {
+                                63 - mask.leading_zeros() as usize
+                            };
                             thread.active_core_valid = true;
                         }
                         sched_changed = old_affinity != thread.affinity_mask
@@ -2102,18 +2249,28 @@ impl KernelContext {
                 Ok(())
             }
             svc::CREATE_SESSION => {
+                use ryujinx_horizon_common::kernel_result;
                 let id = self.next_object_id;
                 self.next_object_id += 1;
                 self.sessions.insert(id, crate::ipc::KSession::new());
                 let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
-                let server = process
-                    .handle_table
-                    .generate_handle(KObjectId::Session(id))
-                    .map_err(|_| SvcError::InvalidArgument)?;
-                let client = process
-                    .handle_table
-                    .generate_handle(KObjectId::Session(id))
-                    .map_err(|_| SvcError::InvalidArgument)?;
+                let Ok(server) = process.handle_table.generate_handle(KObjectId::Session(id))
+                else {
+                    self.sessions.remove(&id);
+                    guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+                    guest.write_register(1, 0);
+                    guest.write_register(2, 0);
+                    return Ok(());
+                };
+                let Ok(client) = process.handle_table.generate_handle(KObjectId::Session(id))
+                else {
+                    process.handle_table.close_handle(server);
+                    self.sessions.remove(&id);
+                    guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+                    guest.write_register(1, 0);
+                    guest.write_register(2, 0);
+                    return Ok(());
+                };
                 guest.write_register(0, 0);
                 guest.write_register(1, server as u64);
                 guest.write_register(2, client as u64);
@@ -2122,8 +2279,11 @@ impl KernelContext {
             svc::CREATE_EVENT => self.svc_create_event(guest, pid),
             svc::SIGNAL_EVENT => {
                 let handle = guest.read_register(0) as i32;
-                self.svc_signal_event(pid, handle)?;
-                guest.write_register(0, 0);
+                let code = match self.svc_signal_event(pid, handle) {
+                    Ok(()) => 0,
+                    Err(_) => u64::from(invalid_handle_code()),
+                };
+                guest.write_register(0, code);
                 Ok(())
             }
             svc::CLEAR_EVENT => {
@@ -2175,7 +2335,10 @@ impl KernelContext {
                 }
                 Ok(())
             }
-            svc::WAIT_SYNCHRONIZATION => self.svc_wait_synchronization(guest, pid, current_tid),
+            svc::WAIT_SYNCHRONIZATION => {
+                self.svc_wait_synchronization(guest, pid, current_tid);
+                Ok(())
+            }
             svc::CANCEL_SYNCHRONIZATION => {
                 // C# `Syscall.CancelSynchronization` (Syscall.cs:2921): resolve
                 // the thread handle, then cancel its in-flight (or arm its next)
@@ -2230,16 +2393,30 @@ impl KernelContext {
             }
             svc::WAIT_PROCESS_WIDE_KEY_ATOMIC => {
                 // Condition-variable wait (Horizon `WaitProcessWideKeyAtomic`):
-                // atomically release the held mutex, publish that the condition
-                // variable now has a waiter, then block on the key.
+                // enforce 4-byte alignment, atomically release the held mutex,
+                // publish `*cond_var = 1` ONLY when blocking (`timeout != 0`),
+                // and return `TimedOut` immediately when `timeout == 0`.
                 let mutex = guest.read_register(0);
                 let cond_var = guest.read_register(1);
                 let tag = guest.read_register(2) as u32;
                 let timeout = guest.read_register(3) as i64;
+                if (mutex & 3) != 0 || (cond_var & 3) != 0 {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_ADDRESS),
+                    );
+                    return Ok(());
+                }
                 let mutex_value = self.condvar_wait(mutex, cond_var, tag, current_tid, timeout);
-                guest.atomic_store_u32(cond_var, 1);
+                if timeout != 0 {
+                    guest.atomic_store_u32(cond_var, 1);
+                }
                 guest.atomic_store_u32(mutex, mutex_value);
-                guest.write_register(0, 0);
+                if timeout == 0 {
+                    guest.write_register(0, u64::from(timed_out_code()));
+                } else {
+                    guest.write_register(0, 0);
+                }
                 Ok(())
             }
             svc::SIGNAL_PROCESS_WIDE_KEY => {
@@ -2377,7 +2554,7 @@ impl KernelContext {
             svc::MAP_PHYSICAL_MEMORY => {
                 let address = guest.read_register(0);
                 let size = guest.read_register(1);
-                let code = match self.map_physical_memory(pid, address, size) {
+                let code = match self.map_physical_memory_inner(pid, address, size, true) {
                     Ok(()) => 0,
                     Err(rc) => u64::from(rc.error_code() as u32),
                 };
@@ -2387,11 +2564,72 @@ impl KernelContext {
             svc::UNMAP_PHYSICAL_MEMORY => {
                 let address = guest.read_register(0);
                 let size = guest.read_register(1);
-                let code = match self.unmap_physical_memory(pid, address, size) {
+                let code = match self.unmap_physical_memory_inner(pid, address, size, true) {
                     Ok(()) => 0,
                     Err(rc) => u64::from(rc.error_code() as u32),
                 };
                 guest.write_register(0, code);
+                Ok(())
+            }
+            svc::MAP_PHYSICAL_MEMORY_UNSAFE | svc::MAP_INSECURE_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.map_physical_memory_inner(pid, address, size, false) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                Ok(())
+            }
+            svc::UNMAP_PHYSICAL_MEMORY_UNSAFE | svc::UNMAP_INSECURE_MEMORY => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                let code = match self.unmap_physical_memory_inner(pid, address, size, false) {
+                    Ok(()) => 0,
+                    Err(rc) => u64::from(rc.error_code() as u32),
+                };
+                guest.write_register(0, code);
+                Ok(())
+            }
+            svc::SET_UNSAFE_LIMIT => {
+                use ryujinx_horizon_common::kernel_result;
+                let size = guest.read_register(0);
+                let code = if size % PAGE_SIZE != 0 {
+                    result_code_x0(kernel_result::INVALID_SIZE)
+                } else if size > self.application_pool_size {
+                    result_code_x0(kernel_result::RES_LIMIT_EXCEEDED)
+                } else {
+                    self.unsafe_memory_limit = size;
+                    0
+                };
+                guest.write_register(0, code);
+                Ok(())
+            }
+            svc::GET_RESOURCE_LIMIT_LIMIT_VALUE
+            | svc::GET_RESOURCE_LIMIT_CURRENT_VALUE
+            | svc::GET_RESOURCE_LIMIT_PEAK_VALUE => {
+                self.svc_get_resource_limit_value(number, guest, pid);
+                Ok(())
+            }
+            svc::CREATE_SHARED_MEMORY => self.svc_create_shared_memory(guest, pid),
+            svc::MAP_TRANSFER_MEMORY => {
+                self.svc_map_transfer_memory(guest, pid);
+                Ok(())
+            }
+            svc::UNMAP_TRANSFER_MEMORY => {
+                self.svc_unmap_transfer_memory(guest, pid);
+                Ok(())
+            }
+            svc::SET_PROCESS_MEMORY_PERMISSION => {
+                self.svc_set_process_memory_permission(guest, pid);
+                Ok(())
+            }
+            svc::MAP_PROCESS_CODE_MEMORY => {
+                self.svc_map_process_code_memory(guest, pid);
+                Ok(())
+            }
+            svc::UNMAP_PROCESS_CODE_MEMORY => {
+                self.svc_unmap_process_code_memory(guest, pid);
                 Ok(())
             }
             svc::FLUSH_ENTIRE_DATA_CACHE
@@ -2403,17 +2641,9 @@ impl KernelContext {
                 Ok(())
             }
             svc::BREAK => Ok(()),
-            // The process-local memory-aliasing SVCs (`MapMemory`/`UnmapMemory`)
-            // are serviced above against the page table's real host backend,
-            // `CreateTransferMemory` (0x15) and the physical-memory SVCs
-            // (`Map`/`UnmapPhysicalMemory`, 0x2C/0x2D) just above. The
-            // shared-memory object SVCs (`Map`/`UnmapSharedMemory`, 0x13/0x14)
-            // act on HLE service-host handles and are serviced by the executor
-            // before reaching here; the inter-process / debug / device SVCs
-            // (0x1F, 0x41..) belong to later subsystems. The request/reply IPC
-            // SVCs (0x21 etc.) are serviced by the HLE `ipc_bridge` (Phase 7)
-            // before reaching here.
-            0x13..=0x14 | 0x1F | 0x21 | 0x41..=0x4A | 0x4D..=0x78 => {
+            // Shared-memory map/unmap (`0x13/0x14`) and IPC (`0x21/0x22`) are
+            // serviced by the HLE executor before reaching here.
+            0x13..=0x14 | 0x1F | 0x21..=0x22 | 0x41..=0x4A | 0x4D..=0x78 => {
                 Err(SvcError::NotImplemented(number))
             }
             other => Err(SvcError::Unknown(other)),
@@ -2580,14 +2810,15 @@ impl KernelContext {
     /// `Syscall.MapPhysicalMemory`: returns exact HOS kernel `Result` codes
     /// (such as `OutOfMemory` when a game probes available physical memory in
     /// a loop) in `x0` rather than aborting the process.
-    fn map_physical_memory(
+    fn map_physical_memory_inner(
         &mut self,
         pid: u64,
         address: u64,
         size: u64,
+        require_system_resource: bool,
     ) -> Result<(), ryujinx_horizon_common::Result> {
         use ryujinx_horizon_common::kernel_result;
-        self.validate_physical_memory_args(pid, address, size)?;
+        self.validate_physical_memory_args(pid, address, size, require_system_resource)?;
 
         let unmapped_pages = self
             .processes
@@ -2629,14 +2860,15 @@ impl KernelContext {
     /// placed in the alias region by [`map_physical_memory`](Self::map_physical_memory),
     /// returning their physical pages to the pool. Mirrors C#
     /// `Syscall.UnmapPhysicalMemory`.
-    fn unmap_physical_memory(
+    fn unmap_physical_memory_inner(
         &mut self,
         pid: u64,
         address: u64,
         size: u64,
+        require_system_resource: bool,
     ) -> Result<(), ryujinx_horizon_common::Result> {
         use ryujinx_horizon_common::kernel_result;
-        self.validate_physical_memory_args(pid, address, size)?;
+        self.validate_physical_memory_args(pid, address, size, require_system_resource)?;
 
         let freed = self
             .processes
@@ -2660,6 +2892,7 @@ impl KernelContext {
         pid: u64,
         address: u64,
         size: u64,
+        require_system_resource: bool,
     ) -> Result<(), ryujinx_horizon_common::Result> {
         use ryujinx_horizon_common::kernel_result;
         if address % PAGE_SIZE != 0 {
@@ -2677,8 +2910,10 @@ impl KernelContext {
             .processes
             .get(&pid)
             .ok_or(kernel_result::INVALID_STATE)?;
-        // A process with no personal mm heap declared cannot map physical memory.
-        if process.system_resource_size == 0 {
+        // `svcMapPhysicalMemory` / `svcUnmapPhysicalMemory` (0x2C/0x2D) require
+        // a non-zero personal mm heap; the unsafe/insecure variants (0x2A/0x2B,
+        // 0x90/0x91) do not.
+        if require_system_resource && process.system_resource_size == 0 {
             return Err(kernel_result::INVALID_STATE);
         }
 
@@ -2748,31 +2983,48 @@ impl KernelContext {
         guest: &mut impl GuestContext,
         pid: u64,
     ) -> Result<(), SvcError> {
+        use ryujinx_horizon_common::kernel_result;
         let entry = guest.read_register(1);
         let arg = guest.read_register(2);
         let stack = guest.read_register(3);
         let priority = guest.read_register(4) as usize;
         // The cpuid is a signed `i32`: `-2` (`IdealCoreUseProcessValue`) means the
         // process's default core; a concrete id must be a valid core. Mirrors C#
-        // `Syscall.CreateThread`. (Read as the low 32 bits so the sign is kept.)
+        // `Syscall.CreateThread`.
         let raw_core = guest.read_register(5) as u32 as i32;
         let process = self.processes.get(&pid).ok_or(SvcError::NoContext)?;
+        let allowed_cores = process.capabilities.allowed_cpu_cores_mask;
+        let allowed_prios = process.capabilities.allowed_thread_prios_mask;
         let core = if raw_core == IDEAL_CORE_USE_PROCESS_VALUE {
             process.default_cpu_core
         } else if raw_core >= 0 {
             raw_core as usize
         } else {
-            return Err(SvcError::InvalidArgument);
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_CPU_CORE));
+            guest.write_register(1, 0);
+            return Ok(());
         };
-        if core >= self.scheduler.cores() || priority >= PRIORITIES_COUNT {
-            return Err(SvcError::InvalidArgument);
+        if core >= self.scheduler.cores()
+            || (allowed_cores != 0 && ((allowed_cores >> core) & 1) == 0)
+        {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_CPU_CORE));
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+        if priority >= PRIORITIES_COUNT
+            || (allowed_prios != 0 && ((allowed_prios >> priority) & 1) == 0)
+        {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_PRIORITY));
+            guest.write_register(1, 0);
+            return Ok(());
         }
         let tid = self.create_thread(pid, "thread", entry, arg, stack, priority, core);
         let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
-        let handle = process
-            .handle_table
-            .generate_handle(KObjectId::Thread(tid))
-            .map_err(|_| SvcError::InvalidArgument)?;
+        let Ok(handle) = process.handle_table.generate_handle(KObjectId::Thread(tid)) else {
+            guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+            guest.write_register(1, 0);
+            return Ok(());
+        };
         guest.write_register(0, 0);
         guest.write_register(1, handle as u64);
         Ok(())
@@ -2913,24 +3165,22 @@ impl KernelContext {
             return Ok(());
         }
 
-        // Fill the newly borrowed code memory with 0xFF (mirrors C#
-        // `KCodeMemory.Initialize`: `Owner.CpuMemory.Fill(address, size, 0xff)`)
-        // while the range is still writable, before `borrow_code_memory` sets
-        // the source mapping permission to `None`.
+        // Validate the ENTIRE `[address, address + size)` range before filling
+        // with `0xFF`, so a partially unmapped/RO range is rejected without
+        // mutating or faulting guest memory.
         let page_list = {
             let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
-            let info = process.page_table.query_memory(address);
-            let is_valid_rw = info.state.contains(MemoryState::CODE_MEMORY_ALLOWED)
-                && info.permission == KMemoryPermission::READ_AND_WRITE
-                && info.attribute == MemoryAttribute::NONE;
-            if is_valid_rw {
-                let fill_chunk = [0xFFu8; 0x4000];
-                let mut offset = 0u64;
-                while offset < size {
-                    let chunk_len = ((size - offset) as usize).min(fill_chunk.len());
-                    guest.write_memory(address + offset, &fill_chunk[..chunk_len]);
-                    offset += chunk_len as u64;
-                }
+            if !process.page_table.can_borrow_code_memory(address, size) {
+                guest.write_register(0, result_code_x0(kernel_result::INVALID_MEM_STATE));
+                guest.write_register(1, 0);
+                return Ok(());
+            }
+            let fill_chunk = [0xFFu8; 0x4000];
+            let mut offset = 0u64;
+            while offset < size {
+                let chunk_len = ((size - offset) as usize).min(fill_chunk.len());
+                guest.write_memory(address + offset, &fill_chunk[..chunk_len]);
+                offset += chunk_len as u64;
             }
             match process.page_table.borrow_code_memory(address, size) {
                 Ok(pages) => pages,
@@ -3289,22 +3539,315 @@ impl KernelContext {
         guest: &mut impl GuestContext,
         pid: u64,
     ) -> Result<(), SvcError> {
+        use ryujinx_horizon_common::kernel_result;
         let id = self.next_object_id;
         self.next_object_id += 1;
         self.events.insert(id, KEvent::new());
         let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
-        let write_handle = process
-            .handle_table
-            .generate_handle(KObjectId::Event(id))
-            .map_err(|_| SvcError::InvalidArgument)?;
-        let read_handle = process
-            .handle_table
-            .generate_handle(KObjectId::Event(id))
-            .map_err(|_| SvcError::InvalidArgument)?;
+        let Ok(write_handle) = process.handle_table.generate_handle(KObjectId::Event(id)) else {
+            self.events.remove(&id);
+            guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+            guest.write_register(1, 0);
+            guest.write_register(2, 0);
+            return Ok(());
+        };
+        let Ok(read_handle) = process.handle_table.generate_handle(KObjectId::Event(id)) else {
+            process.handle_table.close_handle(write_handle);
+            self.events.remove(&id);
+            guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+            guest.write_register(1, 0);
+            guest.write_register(2, 0);
+            return Ok(());
+        };
         guest.write_register(0, 0);
         guest.write_register(1, write_handle as u64);
         guest.write_register(2, read_handle as u64);
         Ok(())
+    }
+
+    /// `svcCreateSharedMemory(out handle, size, owner_perm, user_perm)` (`0x50`).
+    fn svc_create_shared_memory(
+        &mut self,
+        guest: &mut impl GuestContext,
+        pid: u64,
+    ) -> Result<(), SvcError> {
+        use ryujinx_horizon_common::kernel_result;
+        let size = guest.read_register(1);
+        let owner_raw = guest.read_register(2) as u32;
+        let user_raw = guest.read_register(3) as u32;
+        let owner_perm = KMemoryPermission::from_bits_truncate(owner_raw);
+        let user_perm = KMemoryPermission::from_bits_truncate(user_raw);
+
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_SIZE));
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+        let valid_owner = owner_raw == KMemoryPermission::READ.bits()
+            || owner_raw == KMemoryPermission::READ_AND_WRITE.bits();
+        let valid_user = user_raw == KMemoryPermission::NONE.bits()
+            || user_raw == KMemoryPermission::READ.bits()
+            || user_raw == KMemoryPermission::READ_AND_WRITE.bits()
+            || user_raw == KMemoryPermission::DONT_CARE.bits();
+        if !valid_owner || !valid_user {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_PERMISSION));
+            guest.write_register(1, 0);
+            return Ok(());
+        }
+
+        let pages = size / PAGE_SIZE;
+        let Ok(page_list) = self
+            .memory_manager
+            .region_mut(0)
+            .ok_or(kernel_result::OUT_OF_MEMORY)
+            .and_then(|r| r.allocate_pages(pages))
+        else {
+            guest.write_register(0, result_code_x0(kernel_result::OUT_OF_MEMORY));
+            guest.write_register(1, 0);
+            return Ok(());
+        };
+
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        let Ok(handle) = self
+            .processes
+            .get_mut(&pid)
+            .ok_or(SvcError::NoContext)?
+            .handle_table
+            .generate_handle(KObjectId::SharedMemory(id))
+        else {
+            for node in page_list.nodes() {
+                self.memory_manager
+                    .decrement_pages_reference_count(node.address, node.pages_count);
+            }
+            guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
+            guest.write_register(1, 0);
+            return Ok(());
+        };
+        self.shared_memories.insert(
+            id,
+            KSharedMemory::new(page_list, pid, owner_perm, user_perm),
+        );
+        guest.write_register(0, 0);
+        guest.write_register(1, handle as u64);
+        Ok(())
+    }
+
+    /// `svcMapTransferMemory(handle, address, size, permission)` (`0x51`).
+    fn svc_map_transfer_memory(&mut self, guest: &mut impl GuestContext, pid: u64) {
+        use ryujinx_horizon_common::kernel_result;
+        let handle = guest.read_register(0) as i32;
+        let address = guest.read_register(1);
+        let size = guest.read_register(2);
+        let raw_perm = guest.read_register(3) as u32;
+        let perm = KMemoryPermission::from_bits_truncate(raw_perm);
+
+        if address % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_SIZE));
+            return;
+        }
+        let Some(KObjectId::TransferMemory(id)) = self
+            .processes
+            .get(&pid)
+            .and_then(|p| p.handle_table.get_object(handle))
+        else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return;
+        };
+        let Some(mut tmem) = self.transfer_memories.remove(&id) else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return;
+        };
+        let res = if perm != tmem.permission() {
+            Err(kernel_result::INVALID_PERMISSION)
+        } else if let Some(process) = self.processes.get_mut(&pid) {
+            tmem.map_into_process(&mut process.page_table, address, size)
+        } else {
+            Err(kernel_result::INVALID_HANDLE)
+        };
+        self.transfer_memories.insert(id, tmem);
+        guest.write_register(0, res.err().map_or(0, result_code_x0));
+    }
+
+    /// `svcUnmapTransferMemory(handle, address, size)` (`0x52`).
+    fn svc_unmap_transfer_memory(&mut self, guest: &mut impl GuestContext, pid: u64) {
+        use ryujinx_horizon_common::kernel_result;
+        let handle = guest.read_register(0) as i32;
+        let address = guest.read_register(1);
+        let size = guest.read_register(2);
+        if address % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_SIZE));
+            return;
+        }
+        let Some(KObjectId::TransferMemory(id)) = self
+            .processes
+            .get(&pid)
+            .and_then(|p| p.handle_table.get_object(handle))
+        else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return;
+        };
+        let Some(mut tmem) = self.transfer_memories.remove(&id) else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return;
+        };
+        let res = if let Some(process) = self.processes.get_mut(&pid) {
+            tmem.unmap_from_process(&mut process.page_table, address, size)
+        } else {
+            Err(kernel_result::INVALID_HANDLE)
+        };
+        self.transfer_memories.insert(id, tmem);
+        guest.write_register(0, res.err().map_or(0, result_code_x0));
+    }
+
+    /// Resolve a process handle (`SELF_PROCESS_HANDLE` or process table entry).
+    fn resolve_process(&self, pid: u64, handle: i32) -> Option<u64> {
+        if handle == SELF_PROCESS_HANDLE {
+            Some(pid)
+        } else {
+            match self.processes.get(&pid)?.handle_table.get_object(handle)? {
+                KObjectId::Process(target_pid) => Some(target_pid),
+                _ => None,
+            }
+        }
+    }
+
+    /// `svcSetProcessMemoryPermission(process_handle, address, size, perm)` (`0x73`).
+    fn svc_set_process_memory_permission(&mut self, guest: &mut impl GuestContext, pid: u64) {
+        use ryujinx_horizon_common::kernel_result;
+        let handle = guest.read_register(0) as i32;
+        let address = guest.read_register(1);
+        let size = guest.read_register(2);
+        let perm = KMemoryPermission::from_bits_truncate(guest.read_register(3) as u32);
+        if address % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_SIZE));
+            return;
+        }
+        let Some(target_pid) = self.resolve_process(pid, handle) else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return;
+        };
+        let res = self
+            .processes
+            .get_mut(&target_pid)
+            .ok_or(kernel_result::INVALID_HANDLE)
+            .and_then(|p| {
+                p.page_table
+                    .set_process_memory_permission(address, size, perm)
+            });
+        guest.write_register(0, res.err().map_or(0, result_code_x0));
+    }
+
+    /// `svcMapProcessCodeMemory(process_handle, dst, src, size)` (`0x77`).
+    fn svc_map_process_code_memory(&mut self, guest: &mut impl GuestContext, pid: u64) {
+        use ryujinx_horizon_common::kernel_result;
+        let handle = guest.read_register(0) as i32;
+        let dst = guest.read_register(1);
+        let src = guest.read_register(2);
+        let size = guest.read_register(3);
+        if dst % PAGE_SIZE != 0 || src % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_SIZE));
+            return;
+        }
+        let Some(target_pid) = self.resolve_process(pid, handle) else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return;
+        };
+        let res = self
+            .processes
+            .get_mut(&target_pid)
+            .ok_or(kernel_result::INVALID_HANDLE)
+            .and_then(|p| p.page_table.map_process_code_memory(dst, src, size));
+        guest.write_register(0, res.err().map_or(0, result_code_x0));
+    }
+
+    /// `svcUnmapProcessCodeMemory(process_handle, dst, src, size)` (`0x78`).
+    fn svc_unmap_process_code_memory(&mut self, guest: &mut impl GuestContext, pid: u64) {
+        use ryujinx_horizon_common::kernel_result;
+        let handle = guest.read_register(0) as i32;
+        let dst = guest.read_register(1);
+        let src = guest.read_register(2);
+        let size = guest.read_register(3);
+        if dst % PAGE_SIZE != 0 || src % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+            return;
+        }
+        if size == 0 || size % PAGE_SIZE != 0 {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_SIZE));
+            return;
+        }
+        let Some(target_pid) = self.resolve_process(pid, handle) else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            return;
+        };
+        let res = self
+            .processes
+            .get_mut(&target_pid)
+            .ok_or(kernel_result::INVALID_HANDLE)
+            .and_then(|p| p.page_table.unmap_process_code_memory(dst, src, size));
+        guest.write_register(0, res.err().map_or(0, result_code_x0));
+    }
+
+    /// `svcGetResourceLimit{Limit,Current,Peak}Value` (`0x30`, `0x31`, `0x37`).
+    fn svc_get_resource_limit_value(&self, number: u32, guest: &mut impl GuestContext, pid: u64) {
+        use ryujinx_horizon_common::kernel_result;
+        let resource = guest.read_register(2) as u32;
+        let Some(process) = self.processes.get(&pid) else {
+            guest.write_register(0, result_code_x0(kernel_result::INVALID_HANDLE));
+            guest.write_register(1, 0);
+            return;
+        };
+        // Switch default application resource limits (LimitableResource enum):
+        // 0=PhysicalMemory, 1=Threads, 2=Events, 3=TransferMemory, 4=Sessions.
+        let value = match (number, resource) {
+            (svc::GET_RESOURCE_LIMIT_LIMIT_VALUE, 0) => Ok(self.application_pool_size),
+            (svc::GET_RESOURCE_LIMIT_LIMIT_VALUE, 1) => Ok(608),
+            (svc::GET_RESOURCE_LIMIT_LIMIT_VALUE, 2) => Ok(700),
+            (svc::GET_RESOURCE_LIMIT_LIMIT_VALUE, 3) => Ok(128),
+            (svc::GET_RESOURCE_LIMIT_LIMIT_VALUE, 4) => Ok(894),
+            (svc::GET_RESOURCE_LIMIT_CURRENT_VALUE | svc::GET_RESOURCE_LIMIT_PEAK_VALUE, 0) => {
+                Ok(process.image_and_stack_size + process.heap_size)
+            }
+            (svc::GET_RESOURCE_LIMIT_CURRENT_VALUE | svc::GET_RESOURCE_LIMIT_PEAK_VALUE, 1) => {
+                Ok(process.thread_ids.len() as u64)
+            }
+            (svc::GET_RESOURCE_LIMIT_CURRENT_VALUE | svc::GET_RESOURCE_LIMIT_PEAK_VALUE, 2) => {
+                Ok((self.events.len() + self.service_events.len()) as u64)
+            }
+            (svc::GET_RESOURCE_LIMIT_CURRENT_VALUE | svc::GET_RESOURCE_LIMIT_PEAK_VALUE, 3) => {
+                Ok(self.transfer_memories.len() as u64)
+            }
+            (svc::GET_RESOURCE_LIMIT_CURRENT_VALUE | svc::GET_RESOURCE_LIMIT_PEAK_VALUE, 4) => {
+                Ok(self.sessions.len() as u64)
+            }
+            _ => Err(kernel_result::INVALID_ENUM_VALUE),
+        };
+        match value {
+            Ok(v) => {
+                guest.write_register(0, 0);
+                guest.write_register(1, v);
+            }
+            Err(err) => {
+                guest.write_register(0, result_code_x0(err));
+                guest.write_register(1, 0);
+            }
+        }
     }
 
     fn svc_signal_event(&mut self, pid: u64, handle: i32) -> Result<(), SvcError> {
@@ -3330,7 +3873,7 @@ impl KernelContext {
         guest: &mut impl GuestContext,
         pid: u64,
         current_tid: ThreadId,
-    ) -> Result<(), SvcError> {
+    ) {
         static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let handles_ptr = guest.read_register(1);
         let count = guest.read_register(2) as usize;
@@ -3340,23 +3883,19 @@ impl KernelContext {
         if count > 64 {
             let code = ryujinx_horizon_common::kernel_result::MAXIMUM_EXCEEDED.error_code();
             guest.write_register(0, u64::from(u32::from_ne_bytes(code.to_ne_bytes())));
-            return Ok(());
+            return;
         }
         let bytes = guest.read_memory(handles_ptr, count * 4);
 
         // Resolve each handle to a waitable: an event, or a thread (signalled by
-        // its exit -- the `svcWaitSynchronization` form of a thread join). Any
-        // other kind is a divergence from C# (where the game only waits on
-        // `KSynchronizationObject`s it was really vended), so stop with a report
-        // naming the handle and what the table holds for it.
+        // its exit -- the `svcWaitSynchronization` form of a thread join).
         let mut targets = Vec::with_capacity(count);
         for chunk in bytes.chunks_exact(4) {
             let handle = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let Some(target) = self.resolve_waitable(pid, handle) else {
-                return Err(SvcError::UnwaitableHandle(format!(
-                    "{handle:#x} -> {}",
-                    self.describe_handle(pid, handle)
-                )));
+                guest.write_register(0, u64::from(invalid_handle_code()));
+                guest.write_register(1, 0);
+                return;
             };
             targets.push(target);
         }
@@ -3380,7 +3919,7 @@ impl KernelContext {
         if let Some(index) = targets.iter().position(|t| self.target_is_signaled(*t)) {
             guest.write_register(0, 0);
             guest.write_register(1, index as u64);
-            return Ok(());
+            return;
         }
 
         // A zero timeout polls: nothing is signalled, so report `TimedOut`
@@ -3388,7 +3927,7 @@ impl KernelContext {
         let timeout = i64::from_ne_bytes(guest.read_register(3).to_ne_bytes());
         if timeout == 0 {
             guest.write_register(0, u64::from(timed_out_code()));
-            return Ok(());
+            return;
         }
 
         // An armed `svcCancelSynchronization` cancels the wait before it parks
@@ -3403,7 +3942,7 @@ impl KernelContext {
                 thread.sync_cancelled = false;
             }
             guest.write_register(0, u64::from(cancelled_code()));
-            return Ok(());
+            return;
         }
 
         // Otherwise block: register the thread on every event target, record
@@ -3424,7 +3963,6 @@ impl KernelContext {
             },
         );
         self.block_thread_timed(current_tid, timeout > 0);
-        Ok(())
     }
 
     /// C# `KThread.CancelSynchronization` (KThread.cs:744): a thread parked in
@@ -3606,7 +4144,7 @@ impl KernelContext {
                             Ok(total_memory.saturating_sub(system_resource))
                         }
                         info::SYSTEM_RESOURCE_SIZE_TOTAL => Ok(system_resource),
-                        info::SYSTEM_RESOURCE_SIZE_USED => Ok(0),
+                        info::SYSTEM_RESOURCE_SIZE_USED | info::IO_REGION_HINT => Ok(0),
                         info::ASLR_REGION_ADDRESS => Ok(layout.aslr_region_start),
                         info::ASLR_REGION_SIZE => {
                             Ok(layout.aslr_region_end - layout.aslr_region_start)
@@ -3672,7 +4210,7 @@ impl KernelContext {
                             }
                         }
                         info::IS_SVC_PERMITTED => {
-                            if handle != 0 {
+                            if handle != 0 && handle != SELF_PROCESS_HANDLE {
                                 Err(kernel_result::INVALID_HANDLE)
                             } else {
                                 Ok(u64::from(
@@ -3734,21 +4272,6 @@ impl KernelContext {
             KObjectId::Event(id) => Some(id),
             _ => None,
         }
-    }
-
-    /// A human-readable description of what the process handle table holds for
-    /// `handle`, for diagnostics when an SVC receives a handle of an
-    /// unexpected kind.
-    fn describe_handle(&self, pid: u64, handle: i32) -> String {
-        self.processes.get(&pid).map_or_else(
-            || "unknown process".to_owned(),
-            |process| {
-                process.handle_table.get_object(handle).map_or_else(
-                    || "not in the handle table".to_owned(),
-                    |object| format!("{object:?}"),
-                )
-            },
-        )
     }
 
     /// Whether the event `id` (a kernel-created or an HLE service event) is
@@ -4567,6 +5090,29 @@ fn unpack_a32_svc_regs(number: u32, guest: &impl GuestContext) -> [u64; 8] {
             regs[2] = r(2);
             regs[3] = pair(3, 4);
         }
+        // ControlCodeMemory(handle, op, u64 address, u64 size, u64 perm):
+        // R0=handle, R1=op, (R2,R3)=address, (R4,R5)=size, (R6,R7)=perm.
+        svc::CONTROL_CODE_MEMORY => {
+            regs[0] = r(0);
+            regs[1] = r(1);
+            regs[2] = pair(2, 3);
+            regs[3] = pair(4, 5);
+            regs[4] = pair(6, 7);
+        }
+        // SetProcessMemoryPermission(proc, u64 addr, u64 size, u32 perm).
+        svc::SET_PROCESS_MEMORY_PERMISSION => {
+            regs[0] = r(0);
+            regs[1] = pair(1, 2);
+            regs[2] = pair(3, 4);
+            regs[3] = r(5);
+        }
+        // MapProcessCodeMemory / UnmapProcessCodeMemory(proc, u64 dst, u64 src, u64 size).
+        svc::MAP_PROCESS_CODE_MEMORY | svc::UNMAP_PROCESS_CODE_MEMORY => {
+            regs[0] = r(0);
+            regs[1] = pair(1, 2);
+            regs[2] = pair(3, 4);
+            regs[3] = pair(5, 6);
+        }
         _ => {}
     }
     regs
@@ -4582,7 +5128,12 @@ fn pack_a32_svc_regs(number: u32, out: &[u64; 8], guest: &mut impl GuestContext)
             guest.write_register(2, 0);
             guest.write_register(3, 0);
         }
-        svc::GET_PROCESS_ID | svc::GET_THREAD_ID | svc::GET_INFO => {
+        svc::GET_PROCESS_ID
+        | svc::GET_THREAD_ID
+        | svc::GET_INFO
+        | svc::GET_RESOURCE_LIMIT_LIMIT_VALUE
+        | svc::GET_RESOURCE_LIMIT_CURRENT_VALUE
+        | svc::GET_RESOURCE_LIMIT_PEAK_VALUE => {
             guest.write_register(0, out[0] & 0xFFFF_FFFF);
             guest.write_register(1, out[1] & 0xFFFF_FFFF);
             guest.write_register(2, out[1] >> 32);
@@ -4606,6 +5157,7 @@ fn pack_a32_svc_regs(number: u32, out: &[u64; 8], guest: &mut impl GuestContext)
         | svc::GET_THREAD_PRIORITY
         | svc::WAIT_SYNCHRONIZATION
         | svc::CREATE_TRANSFER_MEMORY
+        | svc::CREATE_SHARED_MEMORY
         | svc::CREATE_CODE_MEMORY => {
             guest.write_register(0, out[0] & 0xFFFF_FFFF);
             guest.write_register(1, out[1] & 0xFFFF_FFFF);
@@ -5945,9 +6497,13 @@ mod tests {
                 .heap_region_start,
         );
         guest.write_register(2, 0x1000);
-        assert_eq!(
-            kernel.handle_svc(svc::MAP_MEMORY, &mut guest, tid),
-            Err(SvcError::InvalidArgument)
+        kernel
+            .handle_svc(svc::MAP_MEMORY, &mut guest, tid)
+            .expect("returns Horizon result in X0");
+        assert_ne!(
+            guest.read_register(0),
+            0,
+            "mapping unmapped source returns non-zero Horizon kernel Result in X0"
         );
     }
 
@@ -6464,17 +7020,23 @@ mod tests {
             .unwrap();
         assert_ne!(guest.read_register(1) as i32, 0);
 
-        // An out-of-range core and any other negative cpuid are rejected (rather
-        // than panicking the scheduler with an out-of-bounds core index).
+        // An out-of-range core and any other negative cpuid return Horizon
+        // `InvalidCpuCore` in X0 (rather than aborting the process).
         guest.write_register(5, 99);
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, tid)
+            .expect("returns Horizon result in X0");
         assert_eq!(
-            kernel.handle_svc(svc::CREATE_THREAD, &mut guest, tid),
-            Err(SvcError::InvalidArgument)
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_CPU_CORE)
         );
         guest.write_register(5, 0xFFFF_FFFF); // -1 (not a CreateThread sentinel)
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, tid)
+            .expect("returns Horizon result in X0");
         assert_eq!(
-            kernel.handle_svc(svc::CREATE_THREAD, &mut guest, tid),
-            Err(SvcError::InvalidArgument)
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_CPU_CORE)
         );
     }
 
@@ -6600,18 +7162,32 @@ mod tests {
             .unwrap();
         let thread_handle = guest.read_register(1) as i32;
 
+        // Passing a preferred core not present in the affinity mask is rejected
+        // with `InvalidCombination` (matching Horizon `svcSetThreadCoreMask`).
         guest.write_register(0, thread_handle as u64);
-        guest.write_register(1, 2); // preferred core
-        guest.write_register(2, 0b1010); // affinity mask
+        guest.write_register(1, 2); // preferred core 2
+        guest.write_register(2, 0b1010); // missing bit 2
         kernel
             .handle_svc(svc::SET_THREAD_CORE_MASK, &mut guest, tid)
             .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_COMBINATION)
+        );
+
+        guest.write_register(0, thread_handle as u64);
+        guest.write_register(1, 2); // preferred core
+        guest.write_register(2, 0b1110); // affinity mask (includes core 2)
+        kernel
+            .handle_svc(svc::SET_THREAD_CORE_MASK, &mut guest, tid)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
         guest.write_register(2, thread_handle as u64);
         kernel
             .handle_svc(svc::GET_THREAD_CORE_MASK, &mut guest, tid)
             .unwrap();
         assert_eq!(guest.read_register(1), 2);
-        assert_eq!(guest.read_register(2), 0b1010);
+        assert_eq!(guest.read_register(2), 0b1110);
     }
 
     #[test]
@@ -6660,9 +7236,30 @@ mod tests {
         assert_eq!(kernel.threads.get(&target).unwrap().preferred_core, 1);
 
         // `-1` (IdealCoreDontCare) with an affinity excluding the active core
-        // moves it to the highest permitted core.
+        // moves it to the highest permitted core AND preserves `-1` in
+        // `GetThreadCoreMask` so games inheriting parent masks via
+        // `GetThreadCoreMask` -> `SetThreadCoreMask` never get an invalid
+        // `(old_core, new_mask)` combination (Splatoon 3 v10.1.0 regression).
         pin(&mut kernel, &mut guest, 0xFFFF_FFFF, 0b1100);
         assert_eq!(kernel.threads.get(&target).unwrap().active_core, 3);
+        assert_eq!(kernel.threads.get(&target).unwrap().preferred_core, -1);
+
+        guest.write_register(2, handle as u64);
+        kernel
+            .handle_svc(svc::GET_THREAD_CORE_MASK, &mut guest, main)
+            .unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        let inherited_core = guest.read_register(1);
+        let inherited_mask = guest.read_register(2);
+        assert_eq!(inherited_core, 0xFFFF_FFFF);
+        assert_eq!(inherited_mask, 0b1100);
+
+        pin(&mut kernel, &mut guest, inherited_core, inherited_mask);
+        assert_eq!(
+            guest.read_register(0),
+            0,
+            "inheriting IdealCoreDontCare via GetThreadCoreMask -> SetThreadCoreMask must succeed"
+        );
     }
 
     #[test]

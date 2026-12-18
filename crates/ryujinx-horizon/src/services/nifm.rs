@@ -106,13 +106,18 @@ impl IpcService for NifmGeneralService {
                 reply.recv_data = self.client_id.to_le_bytes().to_vec();
                 reply
             }
+            // CreateScanRequest(2) -> object<IScanRequest>
+            2 => {
+                self.pending.push(Box::new(NifmScanRequest::default()));
+                ServiceReply::ok(vec![])
+            }
             // CreateRequest(u32 version) -> object<IRequest>
             4 => {
                 self.pending.push(Box::new(NifmRequest::new()));
                 ServiceReply::ok(vec![])
             }
-            // GetCurrentNetworkProfile() -> buffer<NetworkProfileData, 0x1a, 0x17c>
-            5 => {
+            // GetCurrentNetworkProfile(5) / GetNetworkProfile(6) -> buffer<NetworkProfileData, 0x1a, 0x17c>
+            5 | 6 => {
                 let ip = detect_local_ipv4();
                 let mut profile = vec![0u8; 0x17C];
                 let name = b"RyujinxNetwork";
@@ -132,21 +137,69 @@ impl IpcService for NifmGeneralService {
                 let ip = detect_local_ipv4();
                 ServiceReply::ok(ip.octets().to_vec())
             }
+            // GetCurrentAccessPoint(13) -> buffer<0x48>
+            13 => {
+                let mut ap = vec![0u8; 0x48];
+                let ssid = b"RyujinxNetwork";
+                ap[0x06] = u8::try_from(ssid.len()).unwrap_or(0);
+                ap[0x07..0x07 + ssid.len()].copy_from_slice(ssid);
+                let mut reply = ServiceReply::ok(vec![]);
+                reply.recv_data = ap;
+                reply
+            }
             // GetCurrentIpConfigInfo() -> (IpAddressSetting, DnsSetting)
             15 => {
                 let ip = detect_local_ipv4();
                 ServiceReply::ok(Self::write_ip_and_dns_settings(ip))
             }
+            // IsWirelessCommunicationEnabled(17) / IsAnyInternetRequestAccepted(21) /
+            // IsAnyForegroundRequestAccepted(22) -> bool (true).
+            17 | 21 | 22 => ServiceReply::ok(vec![1]),
             // GetInternetConnectionStatus() -> (type=WiFi(1), strength=3, state=Connected(4))
             18 => ServiceReply::ok(vec![1, 3, 4, 0]),
-            // IsAnyInternetRequestAccepted(client_id) -> bool
-            21 => ServiceReply::ok(vec![1]),
+            // IsEthernetCommunicationEnabled(20) -> bool
+            20 => ServiceReply::ok(vec![0]),
+            // ConfirmSystemAvailability(28)
+            28 => ServiceReply::ok(vec![]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
 
     fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
         std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::nifm::detail::IScanRequest`.
+#[derive(Default)]
+struct NifmScanRequest {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl IpcService for NifmScanRequest {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // Submit(0)
+            0 => {
+                self.event.signal();
+                ServiceReply::ok(vec![])
+            }
+            // IsProcessing(1) -> bool (false: finished)
+            1 => ServiceReply::ok(vec![0]),
+            // GetResult(2) / SetChannels(4)
+            2 | 4 => ServiceReply::ok(vec![]),
+            // GetSystemEventReadableHandle(3) -> handle<copy>
+            3 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
     }
 }
 
@@ -219,10 +272,12 @@ impl IpcService for NifmRequest {
                 self.update_state(RequestState::NotSubmitted);
                 ServiceReply::ok(vec![])
             }
-            // Submit()
+            // Submit() -- transition straight to `Accepted` and signal `event0`
+            // (matching Ryujinx `Request.Submit`) so guests polling `GetRequestState`
+            // without calling `GetResult` first never deadlock in `OnHold`.
             4 => {
                 if self.state == RequestState::NotSubmitted {
-                    self.update_state(RequestState::OnHold);
+                    self.update_state(RequestState::Accepted);
                 }
                 ServiceReply::ok(vec![])
             }
@@ -274,11 +329,6 @@ mod tests {
             RequestState::NotSubmitted as u32
         );
         assert_eq!(call(req.as_mut(), 4).result, 0);
-        assert_eq!(
-            u32::from_le_bytes(call(req.as_mut(), 0).output[0..4].try_into().unwrap()),
-            RequestState::OnHold as u32
-        );
-        assert_eq!(call(req.as_mut(), 1).result, RESULT_PENDING_CONNECTION);
         assert_eq!(
             u32::from_le_bytes(call(req.as_mut(), 0).output[0..4].try_into().unwrap()),
             RequestState::Accepted as u32

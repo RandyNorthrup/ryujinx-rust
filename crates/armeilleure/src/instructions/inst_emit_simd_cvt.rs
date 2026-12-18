@@ -257,6 +257,10 @@ pub fn emit_fcvtms_gp(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvts_gp(ctx, fp_rounding_mode::TOWARDS_MINUS_INFINITY, false);
 }
 
+pub fn emit_fcvtms_s(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvts_op_f(ctx, fp_rounding_mode::TOWARDS_MINUS_INFINITY, true);
+}
+
 pub fn emit_fcvtms_v(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvts_op_f(ctx, fp_rounding_mode::TOWARDS_MINUS_INFINITY, false);
 }
@@ -267,6 +271,14 @@ pub fn emit_fcvtms_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fcvtmu_gp(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvtu_gp(ctx, fp_rounding_mode::TOWARDS_MINUS_INFINITY, false);
+}
+
+pub fn emit_fcvtmu_s(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvtu_op_f(ctx, fp_rounding_mode::TOWARDS_MINUS_INFINITY, true);
+}
+
+pub fn emit_fcvtmu_v(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvtu_op_f(ctx, fp_rounding_mode::TOWARDS_MINUS_INFINITY, false);
 }
 
 // =========================================================================
@@ -339,6 +351,10 @@ pub fn emit_fcvtns_v(ctx: &mut ArmEmitterContext) {
 // Fcvtnu -- FP to Unsigned Int, Round to Nearest (Ties to Even)
 // =========================================================================
 
+pub fn emit_fcvtnu_gp(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvtu_gp(ctx, fp_rounding_mode::TO_NEAREST, false);
+}
+
 pub fn emit_fcvtnu_s(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvtu_op_f(ctx, fp_rounding_mode::TO_NEAREST, true);
 }
@@ -355,12 +371,28 @@ pub fn emit_fcvtps_gp(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvts_gp(ctx, fp_rounding_mode::TOWARDS_PLUS_INFINITY, false);
 }
 
+pub fn emit_fcvtps_s(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvts_op_f(ctx, fp_rounding_mode::TOWARDS_PLUS_INFINITY, true);
+}
+
+pub fn emit_fcvtps_v(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvts_op_f(ctx, fp_rounding_mode::TOWARDS_PLUS_INFINITY, false);
+}
+
 // =========================================================================
 // Fcvtpu -- FP to Unsigned Int, Round toward Plus Infinity
 // =========================================================================
 
 pub fn emit_fcvtpu_gp(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvtu_gp(ctx, fp_rounding_mode::TOWARDS_PLUS_INFINITY, false);
+}
+
+pub fn emit_fcvtpu_s(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvtu_op_f(ctx, fp_rounding_mode::TOWARDS_PLUS_INFINITY, true);
+}
+
+pub fn emit_fcvtpu_v(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvtu_op_f(ctx, fp_rounding_mode::TOWARDS_PLUS_INFINITY, false);
 }
 
 // =========================================================================

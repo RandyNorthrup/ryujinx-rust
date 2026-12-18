@@ -91,6 +91,8 @@ pub enum IoVariable {
     ViewportIndex = 40,
     /// Viewport mask (NV extension).
     ViewportMask = 41,
+    /// Sample ID (`gl_SampleID`).
+    SampleId = 42,
 }
 
 impl IoVariable {
@@ -142,6 +144,7 @@ impl IoVariable {
             39 => Some(Self::VertexIndex),
             40 => Some(Self::ViewportIndex),
             41 => Some(Self::ViewportMask),
+            42 => Some(Self::SampleId),
             _ => None,
         }
     }

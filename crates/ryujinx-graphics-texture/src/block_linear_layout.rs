@@ -116,11 +116,24 @@ impl BlockLinearLayout {
         offset
     }
 
-    /// Get the (start_offset, size) range covering a rectangle.
+    /// Get the (start_offset, size) range covering a rectangle at slice `z = 0`.
     #[must_use]
     pub fn get_rectangle_range(&self, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
-        let start = self.get_offset_xyz(x, y, 0);
-        let end = self.get_offset_xyz(x + width - 1, y + height - 1, 0) + self.tex_bpp;
+        self.get_rectangle_range_xyz(x, y, 0, width, height)
+    }
+
+    /// Get the (start_offset, size) range covering a 2D rectangle at slice `z`.
+    #[must_use]
+    pub fn get_rectangle_range_xyz(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+    ) -> (i32, i32) {
+        let start = self.get_offset_xyz(x, y, z);
+        let end = self.get_offset_xyz(x + width - 1, y + height - 1, z) + self.tex_bpp;
         (start, end - start)
     }
 

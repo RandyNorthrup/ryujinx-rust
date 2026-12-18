@@ -14,6 +14,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::services::UNKNOWN_COMMAND;
+use crate::services::amiibo::SharedAmiiboBridge;
 use crate::sf::event::ServiceEvent;
 use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
@@ -416,7 +417,7 @@ impl IpcService for MiiDatabaseService {
                     let count = u32::try_from(guard.miis.len()).unwrap_or(0);
                     let mut data = Vec::with_capacity(guard.miis.len() * MII_STORE_DATA_SIZE);
                     for m in &guard.miis {
-                        data.extend_from_slice(&m[..MII_STORE_DATA_SIZE]);
+                        data.extend_from_slice(&pack_mii_store_data(m));
                     }
                     drop(guard);
                     (count, data)
@@ -424,6 +425,15 @@ impl IpcService for MiiDatabaseService {
                 let mut reply = ServiceReply::ok(count.to_le_bytes().to_vec());
                 reply.recv_data = data;
                 reply
+            }
+            // Convert(10)(StoreData 68B) -> CharInfo (88B)
+            10 => {
+                let Some(store_slice) = ctx.input.get(0..MII_STORE_DATA_SIZE) else {
+                    return ServiceReply::err(mii_rc::INVALID_ARGUMENT);
+                };
+                let mut store = [0u8; MII_STORE_DATA_SIZE];
+                store.copy_from_slice(store_slice);
+                ServiceReply::ok(unpack_mii_store_data(&store).to_vec())
             }
             // FindIndex(11) / GetIndex(21)(CreateId) -> i32
             11 | 21 => {
@@ -469,12 +479,18 @@ impl IpcService for MiiDatabaseService {
                 }
                 ServiceReply::ok(vec![])
             }
-            // AddOrReplace(13)(StoreData / CharInfo)
+            // AddOrReplace(13)(StoreData 68B or CharInfo 88B)
             13 => {
                 if ctx.input.len() >= MII_STORE_DATA_SIZE {
-                    let mut entry = [0u8; MII_CHAR_INFO_SIZE];
-                    let copy_len = ctx.input.len().min(MII_CHAR_INFO_SIZE);
-                    entry[..copy_len].copy_from_slice(&ctx.input[..copy_len]);
+                    let entry = if ctx.input.len() >= MII_CHAR_INFO_SIZE {
+                        let mut e = [0u8; MII_CHAR_INFO_SIZE];
+                        e.copy_from_slice(&ctx.input[..MII_CHAR_INFO_SIZE]);
+                        e
+                    } else {
+                        let mut s = [0u8; MII_STORE_DATA_SIZE];
+                        s.copy_from_slice(&ctx.input[..MII_STORE_DATA_SIZE]);
+                        unpack_mii_store_data(&s)
+                    };
                     let full = {
                         let mut guard = self.db.lock();
                         if let Some(pos) = guard.miis.iter().position(|m| m[0..16] == entry[0..16])
@@ -521,6 +537,26 @@ impl IpcService for MiiDatabaseService {
                     self.updated = true;
                 }
                 ServiceReply::ok(vec![])
+            }
+            // UpdateLatest1(18)(StoreData 68B, u32 source_flag) -> StoreData (68B)
+            18 => {
+                let Some(store_slice) = ctx.input.get(0..MII_STORE_DATA_SIZE) else {
+                    return ServiceReply::err(mii_rc::INVALID_ARGUMENT);
+                };
+                let mut store = [0u8; MII_STORE_DATA_SIZE];
+                store.copy_from_slice(store_slice);
+                let unpacked = unpack_mii_store_data(&store);
+                let found = self
+                    .db
+                    .lock()
+                    .miis
+                    .iter()
+                    .find(|m| m[0..16] == unpacked[0..16])
+                    .copied();
+                found.map_or_else(
+                    || ServiceReply::err(mii_rc::NOT_FOUND),
+                    |m| ServiceReply::ok(pack_mii_store_data(&m).to_vec()),
+                )
             }
             // IsBrokenDatabaseWithClearFlag(20) -> bool
             20 => ServiceReply::ok(vec![0]),
@@ -1327,7 +1363,14 @@ impl IpcService for FriendService {
             // GetSnsAccountFriendList(20304): return 0 count.
             10100 | 10101 | 10110 | 10400 | 20100 | 20201 | 20300 | 20304 | 20400 | 20700 => {
                 if matches!(ctx.command_id, 10100 | 10101 | 10400) {
-                    let uid = ctx.input.get(0..16).map_or(0u128, |b| {
+                    // Horizon wire layout for 10100/10101/10400 is `(s32 offset @ 0, pad4, Uid @ 8..24)`;
+                    // fall back to `0..16` for compact 16-byte unit-test payloads.
+                    let uid_slice = if ctx.input.len() >= 24 {
+                        ctx.input.get(8..24)
+                    } else {
+                        ctx.input.get(0..16)
+                    };
+                    let uid = uid_slice.map_or(0u128, |b| {
                         u128::from_le_bytes(b.try_into().unwrap_or([0; 16]))
                     });
                     if uid == 0 {
@@ -1745,6 +1788,296 @@ impl IpcService for NgctService {
                     ..ServiceReply::ok(vec![])
                 }
             }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// Computes Switch Mii `StoreData` CRC-16/XMODEM (`poly = 0x1021`, `init = 0x0000`).
+fn mii_crc16(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Packs an 88-byte Horizon `CharInfo` into a valid 68-byte `StoreData` with
+/// Switch `CoreData` + `CreateId` + device/data CRC-16 checksums so
+/// `nn::mii::StoreData::IsValid()` succeeds.
+fn pack_mii_store_data(char_info: &[u8; MII_CHAR_INFO_SIZE]) -> [u8; MII_STORE_DATA_SIZE] {
+    let mut out = [0u8; MII_STORE_DATA_SIZE];
+    out[0x00..0x14].copy_from_slice(&char_info[0x10..0x24]);
+    out[0x14] = char_info[0x26];
+    out[0x15] = char_info[0x27];
+    out[0x16] = char_info[0x28];
+    out[0x17] = char_info[0x29];
+    out[0x18] = char_info[0x2A];
+    out[0x19] = char_info[0x2C];
+    out[0x1A] = char_info[0x2F];
+    out[0x1B..0x30].copy_from_slice(&char_info[0x33..0x48]);
+    out[0x30..0x40].copy_from_slice(&char_info[0x00..0x10]);
+    let data_crc = mii_crc16(&out[0x00..0x40]);
+    out[0x40..0x42].copy_from_slice(&data_crc.to_be_bytes());
+    let mut dev_buf = [0u8; 0x42 + 16];
+    dev_buf[..0x42].copy_from_slice(&out[..0x42]);
+    dev_buf[0x42..0x4A].copy_from_slice(b"RyuMiiNx");
+    let dev_crc = mii_crc16(&dev_buf);
+    out[0x42..0x44].copy_from_slice(&dev_crc.to_be_bytes());
+    out
+}
+
+/// Unpacks a 68-byte Horizon `StoreData` back into an 88-byte `CharInfo`.
+fn unpack_mii_store_data(store: &[u8; MII_STORE_DATA_SIZE]) -> [u8; MII_CHAR_INFO_SIZE] {
+    let mut out = [0u8; MII_CHAR_INFO_SIZE];
+    out[0x00..0x10].copy_from_slice(&store[0x30..0x40]);
+    out[0x10..0x24].copy_from_slice(&store[0x00..0x14]);
+    out[0x26] = store[0x14];
+    out[0x27] = store[0x15];
+    out[0x28] = store[0x16];
+    out[0x29] = if store[0x17] == 0 { 64 } else { store[0x17] };
+    out[0x2A] = if store[0x18] == 0 { 64 } else { store[0x18] };
+    out[0x2C] = store[0x19];
+    out[0x2F] = store[0x1A];
+    out[0x33..0x48].copy_from_slice(&store[0x1B..0x30]);
+    out
+}
+
+/// `nfc:user` (`nn::nfc::detail::IUserManager`): distinct from `nfp:user`, using
+/// Horizon NFC command IDs `400..=412` on its vended `IUser` interface.
+pub struct NfcUserManager {
+    amiibo: SharedAmiiboBridge,
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl NfcUserManager {
+    /// Creates an `nfc:user` manager backed by the shared [`SharedAmiiboBridge`].
+    #[must_use]
+    pub const fn new(amiibo: SharedAmiiboBridge) -> Self {
+        Self {
+            amiibo,
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for NfcUserManager {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 => {
+                self.pending
+                    .push(Box::new(NfcUserInterface::new(Arc::clone(&self.amiibo))));
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `nn::nfc::detail::IUser`: raw NFC polling interface (cmds `0..3` legacy & `400..=412` FW 4+).
+struct NfcUserInterface {
+    amiibo: SharedAmiiboBridge,
+    initialized: bool,
+    availability_event: ServiceEvent,
+    activate_event: ServiceEvent,
+    deactivate_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl NfcUserInterface {
+    fn new(amiibo: SharedAmiiboBridge) -> Self {
+        Self {
+            amiibo,
+            initialized: false,
+            availability_event: ServiceEvent::new(),
+            activate_event: ServiceEvent::new(),
+            deactivate_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for NfcUserInterface {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 | 400 => {
+                self.initialized = true;
+                ServiceReply::ok(vec![])
+            }
+            1 | 401 => {
+                self.initialized = false;
+                ServiceReply::ok(vec![])
+            }
+            2 | 402 => ServiceReply::ok(u32::from(self.initialized).to_le_bytes().to_vec()),
+            3 | 403 => ServiceReply::ok(vec![1]),
+            404 => ServiceReply {
+                recv_data: 1u64.to_le_bytes().to_vec(),
+                ..ServiceReply::ok(1i32.to_le_bytes().to_vec())
+            },
+            405 => {
+                let state: u32 = if self.amiibo.lock().active_tag().is_some() {
+                    2
+                } else {
+                    0
+                };
+                ServiceReply::ok(state.to_le_bytes().to_vec())
+            }
+            406 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
+            407 => {
+                self.pending_events.push(self.availability_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            408 | 409 => ServiceReply::ok(vec![]),
+            410 => {
+                let out = self
+                    .amiibo
+                    .lock()
+                    .active_tag()
+                    .map_or_else(|| vec![0u8; 0x58], |t| t.encode_tag_info().to_vec());
+                ServiceReply {
+                    recv_data: out,
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+            411 => {
+                self.pending_events.push(self.activate_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            412 => {
+                self.pending_events.push(self.deactivate_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `mnpp:app` (FW 14.0.0+ Nintendo EPD telemetry/diagnostics service).
+#[derive(Default)]
+pub struct MnppService;
+
+impl IpcService for MnppService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0..=10 | 100..=110 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `grc:c` / `grc:d` (`IGameRecordingService` — video capture control).
+#[derive(Default)]
+pub struct GrcService {
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl IpcService for GrcService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            1..=3 => {
+                self.pending.push(Box::<GrcRecorderSession>::default());
+                ServiceReply::ok(vec![])
+            }
+            0 | 4..=20 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Sub-session vended by `grc:c` / `grc:d`.
+#[derive(Default)]
+struct GrcRecorderSession;
+
+impl IpcService for GrcRecorderSession {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0..=30 => ServiceReply::ok(vec![]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `pdm:qry` (`IQueryService` — play-data history queries).
+#[derive(Default)]
+pub struct PdmQueryService;
+
+impl IpcService for PdmQueryService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0..=20 => ServiceReply::ok(vec![0u8; 8]),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `miiimg` (`IImageDatabaseService` — Mii portrait image database).
+#[derive(Default)]
+pub struct MiiImageService;
+
+impl IpcService for MiiImageService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 | 11 => ServiceReply::ok(vec![1]),
+            1 | 10 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
+            12 => ServiceReply::ok(vec![0]),
+            13 | 14 => ServiceReply::err(mii_rc::NOT_FOUND),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `npns:u` / `npns:s` (`INpnsUser` / `INpnsSystem` — push notification client).
+#[derive(Default)]
+pub struct NpnsService {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl IpcService for NpnsService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            1..=4 | 7 | 11..=15 | 21 | 23 | 25 => ServiceReply::ok(vec![]),
+            5 | 6 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// Minimal compliant stub service for secondary FW system ports (`jit:u`,
+/// `audctl`, `audrec:u`, `fgm*`, `bpc`, `clkrst`, `srepo:u`, `ns:*` secondary, etc.).
+#[derive(Default)]
+pub struct AuxiliarySystemService;
+
+impl IpcService for AuxiliarySystemService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0..=64 => ServiceReply::ok(vec![0u8; 8]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

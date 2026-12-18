@@ -296,9 +296,13 @@ fn emit_f2f(
         };
     }
 
-    if src_type == DstFmt::F32 && dst_type == DstFmt::F64 {
+    // `read_fp` unpacks `F16` into `F32` and `write_fp` repacks `F32` to `F16`,
+    // so both `F16` and `F32` have an effective IR width of FP32.
+    let eff_src_f64 = src_type == DstFmt::F64;
+    let eff_dst_f64 = dst_type == DstFmt::F64;
+    if !eff_src_f64 && eff_dst_f64 {
         src_b = context.fp32_convert_to_fp64(src_b);
-    } else if src_type == DstFmt::F64 && dst_type == DstFmt::F32 {
+    } else if eff_src_f64 && !eff_dst_f64 {
         src_b = context.fp64_convert_to_fp32(src_b);
     }
 
@@ -398,7 +402,7 @@ fn emit_i2f(
         ISrcFmt::U16 | ISrcFmt::S16 | ISrcFmt::U8 | ISrcFmt::S8
     );
 
-    let mut src_b = context.i_abs_neg(src, absolute, negate);
+    let mut src_b = src;
 
     if is_small_int {
         let size = if matches!(src_type, ISrcFmt::U16 | ISrcFmt::S16) {
@@ -415,6 +419,8 @@ fn emit_i2f(
             context.bitfield_extract_u32(src_b, offset, sz)
         };
     }
+
+    src_b = context.i_abs_neg(src_b, absolute, negate);
 
     src_b = if dst_type == DstFmt::F64 {
         if is_signed_int {

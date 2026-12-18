@@ -347,6 +347,8 @@ pub struct VertexBindingKey {
     pub stride: u32,
     /// Raw `VkVertexInputRate` (`VERTEX` or `INSTANCE`).
     pub input_rate_raw: i32,
+    /// Instance divisor (`1` for standard per-instance / per-vertex; `>= 2` via `VK_EXT_vertex_attribute_divisor`).
+    pub divisor: u32,
 }
 
 /// Hashable vertex attribute description for [`GraphicsPipelineKey`].
@@ -907,9 +909,33 @@ impl PipelineCacheStore {
                     .offset(a.offset)
             })
             .collect();
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        let max_div = device.max_vertex_attrib_divisor().max(1);
+        let divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> =
+            if device.vertex_attribute_divisor_supported() {
+                key.vertex_bindings
+                    .iter()
+                    .filter(|b| {
+                        b.input_rate_raw == vk::VertexInputRate::INSTANCE.as_raw()
+                            && b.divisor != 1
+                            && (b.divisor != 0 || device.vertex_attribute_zero_divisor_supported())
+                    })
+                    .map(|b| {
+                        vk::VertexInputBindingDivisorDescriptionEXT::default()
+                            .binding(b.binding)
+                            .divisor(b.divisor.min(max_div))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default()
+            .vertex_binding_divisors(&divisors);
+        let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attribs);
+        if !divisors.is_empty() {
+            vertex_input = vertex_input.push_next(&mut divisor_state);
+        }
 
         let topology = vk::PrimitiveTopology::from_raw(key.topology_raw);
         let topology_supports_restart = if device.primitive_topology_list_restart_supported() {
@@ -1155,9 +1181,34 @@ impl PipelineCacheStore {
                         .offset(a.offset)
                 })
                 .collect();
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            let max_div = device.max_vertex_attrib_divisor().max(1);
+            let divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> = if device
+                .vertex_attribute_divisor_supported()
+            {
+                key.vertex_bindings
+                    .iter()
+                    .filter(|b| {
+                        b.input_rate_raw == vk::VertexInputRate::INSTANCE.as_raw()
+                            && b.divisor != 1
+                            && (b.divisor != 0 || device.vertex_attribute_zero_divisor_supported())
+                    })
+                    .map(|b| {
+                        vk::VertexInputBindingDivisorDescriptionEXT::default()
+                            .binding(b.binding)
+                            .divisor(b.divisor.min(max_div))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default()
+                .vertex_binding_divisors(&divisors);
+            let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&bindings)
                 .vertex_attribute_descriptions(&attribs);
+            if !divisors.is_empty() {
+                vertex_input = vertex_input.push_next(&mut divisor_state);
+            }
             let topology = vk::PrimitiveTopology::from_raw(key.topology_raw);
             let topology_supports_restart = if device.primitive_topology_list_restart_supported() {
                 device.primitive_topology_patch_list_restart_supported()

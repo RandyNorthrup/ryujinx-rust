@@ -26,6 +26,9 @@ pub fn emit_brk(ctx: &mut ArmEmitterContext) {
     let id = ctx.ctx.const_i32(op.id as i32);
 
     ctx.ctx.store_to_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_exit_arm_fp_mode(ctx);
+    }
 
     #[allow(clippy::cast_possible_wrap)]
     let fn_addr = ctx
@@ -34,6 +37,9 @@ pub fn emit_brk(ctx: &mut ArmEmitterContext) {
     ctx.ctx.call(fn_addr, OperandType::None, &[address, id]);
 
     ctx.ctx.load_from_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_enter_arm_fp_mode(ctx);
+    }
 
     let ret_addr = ctx.ctx.const_i64(op.base.address as i64);
     emit_return(ctx, ret_addr);
@@ -51,6 +57,9 @@ pub fn emit_svc(ctx: &mut ArmEmitterContext) {
     let id = ctx.ctx.const_i32(op.id as i32);
 
     ctx.ctx.store_to_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_exit_arm_fp_mode(ctx);
+    }
 
     #[allow(clippy::cast_possible_wrap)]
     let fn_addr = ctx
@@ -59,6 +68,9 @@ pub fn emit_svc(ctx: &mut ArmEmitterContext) {
     ctx.ctx.call(fn_addr, OperandType::None, &[address, id]);
 
     ctx.ctx.load_from_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_enter_arm_fp_mode(ctx);
+    }
 
     // A supervisor call is a synchronization point (C# `InstEmitException.cs:37`):
     // if the SVC stopped this context (`svcExitThread` -- the handler calls
@@ -85,6 +97,9 @@ pub fn emit_und(ctx: &mut ArmEmitterContext) {
     let raw_op_code = ctx.ctx.const_i32(raw as i32);
 
     ctx.ctx.store_to_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_exit_arm_fp_mode(ctx);
+    }
 
     #[allow(clippy::cast_possible_wrap)]
     let fn_addr = ctx
@@ -94,6 +109,9 @@ pub fn emit_und(ctx: &mut ArmEmitterContext) {
         .call(fn_addr, OperandType::None, &[address, raw_op_code]);
 
     ctx.ctx.load_from_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_enter_arm_fp_mode(ctx);
+    }
 
     let ret_addr = ctx.ctx.const_i64(guest_addr as i64);
     emit_return(ctx, ret_addr);

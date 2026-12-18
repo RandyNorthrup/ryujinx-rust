@@ -33,7 +33,7 @@ pub const fn emit_isb(_ctx: &mut ArmEmitterContext) {
 
 /// `MRS` -- move system register to general-purpose register.
 pub fn emit_mrs(ctx: &mut ArmEmitterContext) {
-    let (rt, packed_id, address, _raw) = read_system_op(ctx);
+    let (rt, packed_id, _address, _raw) = read_system_op(ctx);
 
     match packed_id {
         0b11_011_0000_0000_001 => {
@@ -82,14 +82,14 @@ pub fn emit_mrs(ctx: &mut ArmEmitterContext) {
             set_int_or_zr(ctx, rt as i32, result);
         }
         _ => {
-            panic!("Unknown MRS at 0x{address:016X} (packed_id=0x{packed_id:X})");
+            super::inst_emit_exception::emit_und(ctx);
         }
     }
 }
 
 /// `MSR` -- move general-purpose register to system register.
 pub fn emit_msr(ctx: &mut ArmEmitterContext) {
-    let (_rt, packed_id, address, _raw) = read_system_op(ctx);
+    let (_rt, packed_id, _address, _raw) = read_system_op(ctx);
 
     match packed_id {
         0b11_011_0100_0010_000 => emit_set_nzcv(ctx),
@@ -98,7 +98,7 @@ pub fn emit_msr(ctx: &mut ArmEmitterContext) {
         0b11_011_1101_0000_010 => emit_set_tpidr_el0(ctx),
         0b11_011_1101_0000_101 => emit_set_tpidr2_el0(ctx),
         _ => {
-            panic!("Unknown MSR at 0x{address:016X} (packed_id=0x{packed_id:X})");
+            super::inst_emit_exception::emit_und(ctx);
         }
     }
 }

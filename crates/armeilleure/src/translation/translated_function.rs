@@ -25,7 +25,9 @@ pub struct TranslatedFunction {
     code_size: u32,
     /// Number of times this function has been called (used for tier-up decisions).
     call_counter: AtomicU32,
-    /// Size of the guest code region in bytes.
+    /// Lowest guest code address covered by this function (may be `< entry` for backward branches).
+    guest_start: u64,
+    /// Size of the guest code region in bytes (`guest_end - guest_start`).
     guest_size: u64,
     /// Whether this was compiled with high-quality code generation.
     high_cq: bool,
@@ -58,14 +60,35 @@ impl TranslatedFunction {
         guest_size: u64,
         high_cq: bool,
     ) -> Self {
+        Self::with_code_span(func, func_pointer, code_size, 0, guest_size, high_cq)
+    }
+
+    /// Create a new translated function recording both its exact guest span
+    /// `[guest_start, guest_start + guest_size)` (for accurate self-modifying
+    /// code invalidation across backward branches) and native machine-code size.
+    pub fn with_code_span(
+        func: GuestFunction,
+        func_pointer: *const u8,
+        code_size: u32,
+        guest_start: u64,
+        guest_size: u64,
+        high_cq: bool,
+    ) -> Self {
         Self {
             func,
             func_pointer,
             code_size,
             call_counter: AtomicU32::new(0),
+            guest_start,
             guest_size,
             high_cq,
         }
+    }
+
+    /// Lowest guest address covered by this translated function (`0` if unknown/PPTC-loaded).
+    #[must_use]
+    pub const fn guest_start(&self) -> u64 {
+        self.guest_start
     }
 
     /// Raw native machine code bytes in the JIT cache (empty if `code_size == 0`).

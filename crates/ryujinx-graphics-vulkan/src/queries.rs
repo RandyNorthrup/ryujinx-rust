@@ -34,7 +34,10 @@ pub const fn query_type_for(
         ),
         CounterType::PrimitivesGenerated => (
             vk::QueryType::PIPELINE_STATISTICS,
-            vk::QueryPipelineStatisticFlags::GEOMETRY_SHADER_PRIMITIVES,
+            vk::QueryPipelineStatisticFlags::from_raw(
+                vk::QueryPipelineStatisticFlags::INPUT_ASSEMBLY_PRIMITIVES.as_raw()
+                    | vk::QueryPipelineStatisticFlags::GEOMETRY_SHADER_PRIMITIVES.as_raw(),
+            ),
         ),
         CounterType::TransformFeedbackPrimitivesWritten => (
             vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT,
@@ -48,7 +51,9 @@ pub const fn query_type_for(
 pub const fn counter_type_supported(device: &VulkanDevice, counter_type: CounterType) -> bool {
     match counter_type {
         CounterType::SamplesPassed => true,
-        CounterType::PrimitivesGenerated => device.pipeline_statistics_supported(),
+        CounterType::PrimitivesGenerated => {
+            device.transform_feedback_queries_supported() || device.pipeline_statistics_supported()
+        }
         CounterType::TransformFeedbackPrimitivesWritten => {
             device.transform_feedback_queries_supported()
         }
@@ -60,6 +65,9 @@ pub struct VulkanQueryPool {
     device: Arc<VulkanDevice>,
     pool: vk::QueryPool,
     query_type: vk::QueryType,
+    pipeline_statistics: vk::QueryPipelineStatisticFlags,
+    /// For `TRANSFORM_FEEDBACK_STREAM_EXT`: `0` = `primitives_written`, `1` = `primitives_generated`.
+    tf_result_index: usize,
     count: u32,
 }
 
@@ -75,6 +83,18 @@ impl VulkanQueryPool {
         count: u32,
         pipeline_statistics: vk::QueryPipelineStatisticFlags,
     ) -> Result<Self, VulkanError> {
+        Self::new_with_tf_index(device, query_type, count, pipeline_statistics, 0)
+    }
+
+    /// Creates a query pool with an explicit result element index for
+    /// `TRANSFORM_FEEDBACK_STREAM_EXT` (`0` = written, `1` = generated).
+    fn new_with_tf_index(
+        device: Arc<VulkanDevice>,
+        query_type: vk::QueryType,
+        count: u32,
+        pipeline_statistics: vk::QueryPipelineStatisticFlags,
+        tf_result_index: usize,
+    ) -> Result<Self, VulkanError> {
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(query_type)
             .query_count(count)
@@ -85,6 +105,8 @@ impl VulkanQueryPool {
             device,
             pool,
             query_type,
+            pipeline_statistics,
+            tf_result_index,
             count,
         })
     }
@@ -158,7 +180,25 @@ impl VulkanQueryPool {
                     .device()
                     .get_query_pool_results(self.pool, slot, &mut data, flags)
             }?;
-            return Ok(data[0][0]);
+            return Ok(data[0][self.tf_result_index.min(1)]);
+        }
+        if self.query_type == vk::QueryType::PIPELINE_STATISTICS
+            && self.pipeline_statistics.as_raw().count_ones() == 2
+        {
+            // `[input_assembly_primitives, geometry_shader_primitives]`: prefer
+            // GS output count when a GS emitted primitives, else IA count for VS-only draws.
+            let mut data = [[0u64; 2]];
+            // SAFETY: `slot` is within the pool; `data` has 16-byte stride.
+            unsafe {
+                self.device
+                    .device()
+                    .get_query_pool_results(self.pool, slot, &mut data, flags)
+            }?;
+            return Ok(if data[0][1] > 0 {
+                data[0][1]
+            } else {
+                data[0][0]
+            });
         }
         let mut data = [0u64];
         // SAFETY: `slot` is within the pool; `data` receives one 64-bit result.
@@ -184,9 +224,24 @@ impl VulkanQueryPool {
                     .device()
                     .get_query_pool_results(self.pool, 0, &mut data, flags)
             }?;
+            let idx = self.tf_result_index.min(1);
             return Ok(data
                 .into_iter()
-                .fold(0u64, |acc, pair| acc.saturating_add(pair[0])));
+                .fold(0u64, |acc, pair| acc.saturating_add(pair[idx])));
+        }
+        if self.query_type == vk::QueryType::PIPELINE_STATISTICS
+            && self.pipeline_statistics.as_raw().count_ones() == 2
+        {
+            let mut data = vec![[0u64; 2]; used_count as usize];
+            // SAFETY: `0..used_count` is within the pool; each slot is 16 bytes.
+            unsafe {
+                self.device
+                    .device()
+                    .get_query_pool_results(self.pool, 0, &mut data, flags)
+            }?;
+            return Ok(data.into_iter().fold(0u64, |acc, pair| {
+                acc.saturating_add(if pair[1] > 0 { pair[1] } else { pair[0] })
+            }));
         }
         let mut data = vec![0u64; used_count as usize];
         // SAFETY: `0..used_count` is within the pool and submitted before waiting.
@@ -361,6 +416,24 @@ impl VulkanCounters {
                 clear_pending: false,
             }
         };
+        // Prefer `TRANSFORM_FEEDBACK_STREAM_EXT` index 1 (`primitives_generated`)
+        // for `PrimitivesGenerated` when supported so both VS-only and GS draws
+        // report exact hardware primitive counts; otherwise fall back to dual
+        // `INPUT_ASSEMBLY_PRIMITIVES | GEOMETRY_SHADER_PRIMITIVES` pipeline stats.
+        let (prims_pool, prims_indexed) = if device.transform_feedback_queries_supported() {
+            (
+                Some(VulkanQueryPool::new_with_tf_index(
+                    Arc::clone(device),
+                    vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT,
+                    QUERY_POOL_SLOTS,
+                    vk::QueryPipelineStatisticFlags::empty(),
+                    1,
+                )?),
+                true,
+            )
+        } else {
+            (make_pool(CounterType::PrimitivesGenerated)?, false)
+        };
         Ok(Self {
             device: Arc::clone(device),
             any_active: AtomicBool::new(false),
@@ -370,7 +443,7 @@ impl VulkanCounters {
                     device.occlusion_query_precise_supported(),
                     false,
                 ),
-                primitives: new_counter(make_pool(CounterType::PrimitivesGenerated)?, false, false),
+                primitives: new_counter(prims_pool, false, prims_indexed),
                 transform_feedback: new_counter(
                     make_pool(CounterType::TransformFeedbackPrimitivesWritten)?,
                     false,
@@ -571,7 +644,8 @@ mod tests {
             query_type_for(CounterType::PrimitivesGenerated),
             (
                 vk::QueryType::PIPELINE_STATISTICS,
-                vk::QueryPipelineStatisticFlags::GEOMETRY_SHADER_PRIMITIVES
+                vk::QueryPipelineStatisticFlags::INPUT_ASSEMBLY_PRIMITIVES
+                    | vk::QueryPipelineStatisticFlags::GEOMETRY_SHADER_PRIMITIVES
             )
         );
         assert_eq!(

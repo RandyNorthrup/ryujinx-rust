@@ -220,7 +220,7 @@ impl KProcessCapabilities {
             _ => {}
         }
 
-        let code_mask = 1i32 << (32 - (code.flag() + 1).leading_zeros());
+        let code_mask = 1i32 << code.flag().ilog2();
         // Single-instance capabilities must not be repeated.
         if (*mask0 & code_mask) & 0x1_e008 != 0 {
             return Err(kernel_result::INVALID_COMBINATION);
@@ -307,18 +307,18 @@ impl KProcessCapabilities {
                 self.kernel_release_version = cap;
             }
             CapabilityType::HandleTable => {
-                let handle_table_size = cap >> 26;
-                if handle_table_size > 0x3ff {
+                if (cap >> 26) != 0 {
                     return Err(kernel_result::RESERVED_VALUE);
                 }
-                self.handle_table_size = handle_table_size;
+                self.handle_table_size = (cap >> 16) & 0x3ff;
             }
             CapabilityType::DebugFlags => {
-                let debugging_flags = cap >> 19;
-                if debugging_flags > 3 {
+                // Bit 17 = AllowDebug, Bit 18 = ForceDebug, Bit 19 = ForceDebugProd (FW 13+).
+                let debugging_flags = cap >> 17;
+                if debugging_flags > 7 {
                     return Err(kernel_result::RESERVED_VALUE);
                 }
-                self.debugging_flags &= !3u32;
+                self.debugging_flags &= !7u32;
                 self.debugging_flags |= debugging_flags;
             }
             // MapRange is consumed in `parse`; Invalid/Padding return early above.
@@ -389,10 +389,20 @@ mod tests {
     #[test]
     fn handle_table_and_program_type() {
         let mut caps = KProcessCapabilities::default();
-        let handle_cap = 0x7fff | (40 << 26); // HandleTable size 40 (6-bit field)
+        let handle_cap = 0x7fff | (40 << 16); // HandleTable size 40 in bits [25:16]
         let prog_cap = 0x1fff | (3 << 14); // ProgramType 3
-        caps.parse_user(&[handle_cap, prog_cap]).unwrap();
+        let dbg_cap = 0xffff | (5 << 17); // AllowDebug | ForceDebugProd in bits [19:17]
+        caps.parse_user(&[handle_cap, prog_cap, dbg_cap]).unwrap();
         assert_eq!(caps.handle_table_size, 40);
         assert_eq!(caps.application_type, 3);
+        assert_eq!(caps.debugging_flags, 5);
+        // Duplicate single-instance HandleTable must be rejected.
+        assert!(caps.parse_user(&[handle_cap, handle_cap]).is_err());
+        // Non-zero reserved high bits [31:26] on HandleTable must be rejected.
+        assert!(
+            KProcessCapabilities::default()
+                .parse_user(&[0x7fff | (1 << 26)])
+                .is_err()
+        );
     }
 }

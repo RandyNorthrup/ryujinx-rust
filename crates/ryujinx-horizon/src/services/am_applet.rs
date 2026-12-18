@@ -311,12 +311,13 @@ impl IpcService for ILibraryAppletAccessor {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
             0 => self.event_reply(self.state_changed.event()), // GetAppletStateChangedEvent
+            // IsCompleted(1) -> bool.
+            1 => ServiceReply::ok(vec![u8::from(self.state_changed.is_signaled())]),
             105 => self.event_reply(self.pop_out_event.clone()), // GetPopOutDataEvent
             106 => self.event_reply(self.pop_interactive_out_event.clone()), // GetPopInteractiveOutDataEvent
             10 => self.start(),
-            // RequestExit(): C# signals the state-changed event (we run no real
-            // software applet, so completing it is the faithful response).
-            20 => {
+            // RequestExit(20) / Terminate(25): signal completion.
+            20 | 25 => {
                 self.state_changed.signal();
                 ServiceReply::ok(vec![])
             }
@@ -324,8 +325,8 @@ impl IpcService for ILibraryAppletAccessor {
                 result: self.applet.get_result(),
                 ..ServiceReply::default()
             },
-            // PresetLibraryAppletGpuTimeSliceZero(): host-inert.
-            60 => ServiceReply::ok(vec![]),
+            // SetOutOfFocusApplicationSuspendingEnabled(50) / PresetLibraryAppletGpuTimeSliceZero(60): host-inert.
+            50 | 60 => ServiceReply::ok(vec![]),
             // Unknown90(u64[4]): SDK 20+ sends this with all-zero args when an
             // applet is invoked; C# only rejects non-zero values (to learn their
             // meaning), so accept the zero case and flag anything else.

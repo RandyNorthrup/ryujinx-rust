@@ -110,11 +110,43 @@ pub type CacheInvalidationHandler = Box<dyn FnMut(u64, u64)>;
 /// address as `u64`, or `0` to yield back to the outer dispatcher.
 pub type JitResolveHandler = Box<dyn FnMut(u64) -> u64>;
 
+/// Handler invoked when guest code executes `BRK` / `BKPT`.
+///
+/// Receives the address of the breakpoint instruction and its immediate.
+pub type BreakHandler = Box<dyn FnMut(u64, i32)>;
+
+/// Handler invoked when guest code executes an undefined instruction (`UND`/`UDF`).
+///
+/// Receives the faulting guest address and raw instruction word.
+pub type UndefinedHandler = Box<dyn FnMut(u64, i32)>;
+
 thread_local! {
     static SVC_HANDLER: RefCell<Option<SupervisorCallHandler>> = const { RefCell::new(None) };
+    static BREAK_HANDLER: RefCell<Option<BreakHandler>> = const { RefCell::new(None) };
+    static UNDEFINED_HANDLER: RefCell<Option<UndefinedHandler>> = const { RefCell::new(None) };
     static SYNC_HANDLER: RefCell<Option<SynchronizationHandler>> = const { RefCell::new(None) };
     static ICACHE_HANDLER: RefCell<Option<CacheInvalidationHandler>> = const { RefCell::new(None) };
     static JIT_RESOLVE_HANDLER: RefCell<Option<JitResolveHandler>> = const { RefCell::new(None) };
+}
+
+/// Register the current thread's software-breakpoint (`BRK`/`BKPT`) handler.
+pub fn set_break_handler(handler: BreakHandler) {
+    BREAK_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+/// Remove the current thread's software-breakpoint handler.
+pub fn clear_break_handler() {
+    BREAK_HANDLER.with(|cell| *cell.borrow_mut() = None);
+}
+
+/// Register the current thread's undefined-instruction (`UND`/`UDF`) handler.
+pub fn set_undefined_handler(handler: UndefinedHandler) {
+    UNDEFINED_HANDLER.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+/// Remove the current thread's undefined-instruction handler.
+pub fn clear_undefined_handler() {
+    UNDEFINED_HANDLER.with(|cell| *cell.borrow_mut() = None);
 }
 
 /// Register the current thread's supervisor-call handler.
@@ -269,12 +301,17 @@ fn with_translator<R>(f: impl FnOnce(&dyn TranslatorRef) -> R) -> R {
 // Exception / callback entry points
 // =========================================================================
 
-/// Called by JIT code when a `BRK` instruction is executed.
+/// Called by JIT code when a `BRK` / `BKPT` instruction is executed.
 ///
-/// Uses the same handler slot as `SVC` (a breakpoint is delivered to the
-/// supervisor); the immediate distinguishes them at the kernel level.
+/// Dispatches strictly to the thread's registered [`BreakHandler`] (never into
+/// the `SVC` table, where a breakpoint immediate would invoke an unrelated
+/// syscall).
 pub extern "C" fn on_break(address: u64, imm: i32) {
-    dispatch_supervisor_call(address, imm);
+    BREAK_HANDLER.with(|cell| {
+        if let Some(handler) = cell.borrow_mut().as_mut() {
+            handler(address, imm);
+        }
+    });
 }
 
 /// Called by JIT code when an `SVC` instruction is executed.
@@ -285,10 +322,16 @@ pub extern "C" fn on_supervisor_call(address: u64, imm: i32) {
     dispatch_supervisor_call(address, imm);
 }
 
-/// Called by JIT code when an undefined instruction is executed.
-pub const extern "C" fn on_undefined(_address: u64, _op_code: i32) {
-    // NOTE: context.OnUndefined(address, opCode) -- delivered as a fault once
-    // the kernel exception path is wired (M6.2).
+/// Called by JIT code when an undefined instruction (`UND`/`UDF`) is executed.
+///
+/// Dispatches to the thread's registered [`UndefinedHandler`] so the runtime
+/// stops execution cleanly instead of re-entering the faulting PC forever.
+pub extern "C" fn on_undefined(address: u64, op_code: i32) {
+    UNDEFINED_HANDLER.with(|cell| {
+        if let Some(handler) = cell.borrow_mut().as_mut() {
+            handler(address, op_code);
+        }
+    });
 }
 
 /// Synchronization-point host call: refill the context's counter and report

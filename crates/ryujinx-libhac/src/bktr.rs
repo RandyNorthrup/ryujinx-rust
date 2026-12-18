@@ -34,10 +34,14 @@ pub struct PatchInfo {
     pub relocation_offset: u64,
     /// Size in bytes of the relocation tree.
     pub relocation_size: u64,
+    /// Number of entries recorded in the relocation `BucketTree::Header` (`+0x18`).
+    pub relocation_entry_count: u32,
     /// Section-relative byte offset of the encryption (`AesCtrExStorage`) tree.
     pub encryption_offset: u64,
     /// Size in bytes of the encryption tree.
     pub encryption_size: u64,
+    /// Number of entries recorded in the encryption `BucketTree::Header` (`+0x38`).
+    pub encryption_entry_count: u32,
 }
 
 impl PatchInfo {
@@ -49,16 +53,28 @@ impl PatchInfo {
         }
         let relocation_offset = read_u64(slice, 0x00)?;
         let relocation_size = read_u64(slice, 0x08)?;
+        let relocation_entry_count = if is_valid_bktr_header(&slice[0x10..0x20]) {
+            read_u32(slice, 0x18).unwrap_or(0)
+        } else {
+            0
+        };
         let encryption_offset = read_u64(slice, 0x20)?;
         let encryption_size = read_u64(slice, 0x28)?;
+        let encryption_entry_count = if is_valid_bktr_header(&slice[0x30..0x40]) {
+            read_u32(slice, 0x38).unwrap_or(0)
+        } else {
+            0
+        };
         if relocation_size == 0 && encryption_size == 0 {
             return None;
         }
         Some(Self {
             relocation_offset,
             relocation_size,
+            relocation_entry_count,
             encryption_offset,
             encryption_size,
+            encryption_entry_count,
         })
     }
 }
@@ -68,8 +84,153 @@ impl PatchInfo {
 pub struct CtrExEntry {
     /// Section-relative byte offset where this generation starts.
     pub offset: u64,
+    /// Encryption flag (`0` = AES-CTR encrypted, `1` = plaintext/unencrypted,
+    /// matching HOS `AesCtrCounterExtendedStorage::Encryption`).
+    pub encryption_value: u8,
     /// Per-range CTR generation (placed into counter bytes `4..8` big-endian).
     pub generation: u32,
+}
+
+/// Sparse-storage metadata parsed from `NcaFsHeader + 0x148` (`0x30` bytes, FW 9.0.0+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparseInfo {
+    /// Physical-offset-relative byte offset of the sparse bucket tree metadata.
+    pub meta_offset: u64,
+    /// Size in bytes of the sparse bucket tree metadata.
+    pub meta_size: u64,
+    /// Number of entries recorded in the sparse `BucketTree::Header` (`+0x18`).
+    pub entry_count: u32,
+    /// Base physical offset in the NCA where sparse data chunks start.
+    pub physical_offset: u64,
+    /// CTR generation used when encrypting the sparse bucket tree metadata (`<< 16`).
+    pub generation: u16,
+}
+
+impl SparseInfo {
+    /// Parses `NcaSparseInfo` from `fs_header[0x148..0x178]`.
+    #[must_use]
+    pub fn parse(slice: &[u8]) -> Option<Self> {
+        if slice.len() < 0x2A {
+            return None;
+        }
+        let meta_offset = read_u64(slice, 0x00)?;
+        let meta_size = read_u64(slice, 0x08)?;
+        if meta_size == 0 || !is_valid_bktr_header(&slice[0x10..0x20]) {
+            return None;
+        }
+        let entry_count = read_u32(slice, 0x18)?;
+        let physical_offset = read_u64(slice, 0x20)?;
+        let generation = u16::from_le_bytes([slice[0x28], slice[0x29]]);
+        Some(Self {
+            meta_offset,
+            meta_size,
+            entry_count,
+            physical_offset,
+            generation,
+        })
+    }
+}
+
+/// Parsed sparse bucket tree for an FW 9.0.0+ sparse NCA section.
+/// Mirrors C# `LibHac.FsSystem.SparseStorage`.
+#[derive(Debug, Clone)]
+pub struct SparseSection {
+    physical_offset: u64,
+    table: ParsedTree<IndirectEntry>,
+}
+
+impl SparseSection {
+    /// Storage index marking a zero-filled sparse hole (`-1` as `u32`).
+    const ZERO_STORAGE_INDEX: u32 = u32::MAX;
+
+    /// Parses a sparse section bucket tree via `read_meta(offset, buf)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcaError`] if the bucket tree metadata is truncated or malformed.
+    pub fn open_with_reader(
+        info: SparseInfo,
+        mut read_meta: impl FnMut(u64, &mut [u8]) -> Result<(), NcaError>,
+    ) -> Result<Self, NcaError> {
+        if info.entry_count == 0 {
+            return Ok(Self {
+                physical_offset: info.physical_offset,
+                table: ParsedTree {
+                    end_offset: u64::MAX,
+                    entries: Vec::new(),
+                },
+            });
+        }
+        let len = usize::try_from(info.meta_size).map_err(|_| NcaError::Truncated)?;
+        let mut bytes = vec![0u8; len];
+        read_meta(info.meta_offset, &mut bytes)?;
+        let table =
+            ParsedTree::parse_with_entry_count(&bytes, 0x14, Some(info.entry_count), |raw| {
+                Some(IndirectEntry {
+                    virtual_offset: read_u64(raw, 0)?,
+                    physical_offset: read_u64(raw, 8)?,
+                    storage_index: read_u32(raw, 16)?,
+                })
+            })?;
+        Ok(Self {
+            physical_offset: info.physical_offset,
+            table,
+        })
+    }
+
+    /// Reads `[offset, offset + buf.len())` through the sparse bucket tree,
+    /// zero-filling sparse holes and forwarding populated chunks to `read_phys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcaError`] if `offset + buf.len()` exceeds the sparse table or
+    /// `read_phys` fails.
+    pub fn read_range_with_reader(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        mut read_phys: impl FnMut(u64, &mut [u8]) -> Result<(), NcaError>,
+    ) -> Result<(), NcaError> {
+        if self.table.entries.is_empty() {
+            buf.fill(0);
+            return Ok(());
+        }
+        let len = u64::try_from(buf.len()).map_err(|_| NcaError::Truncated)?;
+        let end = offset.checked_add(len).ok_or(NcaError::Truncated)?;
+        if end > self.table.end_offset {
+            return Err(NcaError::Truncated);
+        }
+        let mut virt = offset;
+        let mut written = 0usize;
+        while written < buf.len() {
+            let idx = find_entry_index(&self.table.entries, |e| e.virtual_offset, virt)
+                .ok_or(NcaError::Truncated)?;
+            let entry = self.table.entries[idx];
+            let next_virt = self
+                .table
+                .entries
+                .get(idx + 1)
+                .map_or(self.table.end_offset, |e| e.virtual_offset);
+            if virt >= next_virt {
+                return Err(NcaError::Truncated);
+            }
+            let avail = usize::try_from(next_virt - virt).unwrap_or(usize::MAX);
+            let chunk = (buf.len() - written).min(avail);
+            if entry.storage_index == Self::ZERO_STORAGE_INDEX {
+                buf[written..written + chunk].fill(0);
+            } else {
+                let phys = self
+                    .physical_offset
+                    .checked_add(entry.physical_offset)
+                    .and_then(|p| p.checked_add(virt - entry.virtual_offset))
+                    .ok_or(NcaError::Truncated)?;
+                read_phys(phys, &mut buf[written..written + chunk])?;
+            }
+            written += chunk;
+            virt = virt.checked_add(chunk as u64).ok_or(NcaError::Truncated)?;
+        }
+        Ok(())
+    }
 }
 
 /// One entry in an `IndirectStorage` relocation bucket tree (`0x14` bytes).
@@ -90,30 +251,71 @@ struct ParsedTree<T> {
     entries: Vec<T>,
 }
 
+/// Computes `(entry_storage_offset, entry_set_count)` for a Horizon OS
+/// `BucketTree` (matching `BucketTree::QueryNodeStorageSize` / `GetNodeL2Count`
+/// / `GetEntrySetCount`), supporting both 1-level (`<= 2046` buckets) and
+/// 2-level (`> 2046` buckets) trees.
+const fn bucket_tree_layout(entry_size: usize, entry_count: usize) -> (usize, usize) {
+    if entry_count == 0 {
+        return (0, 0);
+    }
+    let entries_per_node = (NODE_SIZE - HEADER_SIZE) / entry_size;
+    let offsets_per_node = (NODE_SIZE - HEADER_SIZE) / 8;
+    let entry_set_count = entry_count.div_ceil(entries_per_node);
+    let node_l2_count = if entry_set_count <= offsets_per_node {
+        0
+    } else {
+        let n = entry_set_count.div_ceil(offsets_per_node);
+        (entry_set_count - (offsets_per_node - (n - 1))).div_ceil(offsets_per_node)
+    };
+    ((1 + node_l2_count) * NODE_SIZE, entry_set_count)
+}
+
 impl<T: Copy> ParsedTree<T> {
+    #[cfg(test)]
     fn parse(
         data: &[u8],
         entry_size: usize,
         parse_entry: impl Fn(&[u8]) -> Option<T>,
     ) -> Result<Self, NcaError> {
+        Self::parse_with_entry_count(data, entry_size, None, parse_entry)
+    }
+
+    fn parse_with_entry_count(
+        data: &[u8],
+        entry_size: usize,
+        header_entry_count: Option<u32>,
+        parse_entry: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<Self, NcaError> {
+        if header_entry_count == Some(0) {
+            return Ok(Self {
+                end_offset: 0,
+                entries: Vec::new(),
+            });
+        }
         if data.len() < NODE_SIZE {
             return Err(NcaError::Truncated);
         }
         // Node header (L1 offset table) at byte 0:
-        // +0x00: unused u32, +0x04: bucket_count u32, +0x08: end_offset u64.
-        let bucket_count = read_u32(data, 4).ok_or(NcaError::Truncated)? as usize;
+        // +0x00: index u32, +0x04: l1_count u32, +0x08: end_offset u64.
+        let l1_count = read_u32(data, 4).ok_or(NcaError::Truncated)? as usize;
         let end_offset = read_u64(data, 8).ok_or(NcaError::Truncated)?;
 
-        let mut entries = Vec::new();
+        let (entry_storage_offset, bucket_count) = match header_entry_count {
+            Some(ec) if ec > 0 => bucket_tree_layout(entry_size, ec as usize),
+            _ => (NODE_SIZE, l1_count),
+        };
+
+        let mut entries = Vec::with_capacity(header_entry_count.map_or(0, |c| c as usize));
         for b in 0..bucket_count {
-            let bucket_off = NODE_SIZE
+            let bucket_off = entry_storage_offset
                 .checked_add(b.checked_mul(NODE_SIZE).ok_or(NcaError::Truncated)?)
                 .ok_or(NcaError::Truncated)?;
             let bucket = data
                 .get(bucket_off..bucket_off + NODE_SIZE)
                 .ok_or(NcaError::Truncated)?;
             let count = read_u32(bucket, 4).ok_or(NcaError::Truncated)? as usize;
-            let entries_start = 0x10usize;
+            let entries_start = HEADER_SIZE;
             for i in 0..count {
                 let off = entries_start
                     .checked_add(i.checked_mul(entry_size).ok_or(NcaError::Truncated)?)
@@ -180,18 +382,8 @@ impl BktrSection {
             .patch_info
             .ok_or(NcaError::UnsupportedEncryption)?;
 
-        // Decrypt the relocation and encryption BKTR trees using AES-CTR with
-        // the section's base counter at their NCA-absolute offsets.
-        let reloc_bytes = decrypt_ctr_slice(
-            patch_nca.body_key_bytes(),
-            patch_sec.section_ctr_raw(),
-            patch_data,
-            patch_sec
-                .offset
-                .checked_add(patch_info.relocation_offset)
-                .ok_or(NcaError::Truncated)?,
-            patch_info.relocation_size,
-        )?;
+        // 1. Decrypt and parse the AesCtrEx encryption tree first using standard
+        // AES-CTR with the section's upper IV at its NCA-absolute offset.
         let enc_bytes = decrypt_ctr_slice(
             patch_nca.body_key_bytes(),
             patch_sec.section_ctr_raw(),
@@ -202,20 +394,80 @@ impl BktrSection {
                 .ok_or(NcaError::Truncated)?,
             patch_info.encryption_size,
         )?;
+        let enc_count =
+            (patch_info.encryption_entry_count > 0).then_some(patch_info.encryption_entry_count);
+        let encryption = ParsedTree::parse_with_entry_count(&enc_bytes, 0x10, enc_count, |raw| {
+            Some(CtrExEntry {
+                offset: read_u64(raw, 0)?,
+                encryption_value: *raw.get(8)?,
+                generation: read_u32(raw, 12)?,
+            })
+        })?;
 
-        Self::from_tree_bytes(
-            patch_nca,
-            patch_section_index,
-            base_nca,
+        // 2. Decrypt the relocation (`IndirectStorage`) tree:
+        //    - When `meta_data_hash_type != 0` (`ExistsPatchMetaHashLayer`),
+        //      HOS decrypts the patch-meta region with standard AES-CTR (`upper_iv`).
+        //    - Otherwise (standard BKTR update), HOS reads the indirect meta
+        //      through `AesCtrCounterExtendedStorage` (`CreateIndirectStorageMetaStorage`),
+        //      applying per-range CTR generations from the encryption tree.
+        let reloc_len =
+            usize::try_from(patch_info.relocation_size).map_err(|_| NcaError::Truncated)?;
+        let mut reloc_bytes = vec![0u8; reloc_len];
+        let reloc_end = patch_info
+            .relocation_offset
+            .checked_add(patch_info.relocation_size)
+            .ok_or(NcaError::Truncated)?;
+        let use_ctrex_for_reloc = patch_sec.meta_data_hash_type == 0
+            && !encryption.entries.is_empty()
+            && reloc_end <= encryption.end_offset;
+        if use_ctrex_for_reloc {
+            decrypt_ctrex_range(
+                &encryption,
+                patch_nca.body_key_bytes(),
+                patch_sec.section_ctr_raw(),
+                patch_sec.offset,
+                patch_data,
+                patch_info.relocation_offset,
+                &mut reloc_bytes,
+            )?;
+        } else {
+            ctr_read_exact(
+                patch_nca.body_key_bytes(),
+                patch_sec.section_ctr_raw(),
+                patch_data,
+                patch_sec
+                    .offset
+                    .checked_add(patch_info.relocation_offset)
+                    .ok_or(NcaError::Truncated)?,
+                &mut reloc_bytes,
+            )?;
+        }
+
+        let reloc_count =
+            (patch_info.relocation_entry_count > 0).then_some(patch_info.relocation_entry_count);
+        let relocation =
+            ParsedTree::parse_with_entry_count(&reloc_bytes, 0x14, reloc_count, |raw| {
+                Some(IndirectEntry {
+                    virtual_offset: read_u64(raw, 0)?,
+                    physical_offset: read_u64(raw, 8)?,
+                    storage_index: read_u32(raw, 16)?,
+                })
+            })?;
+
+        Ok(Self {
+            base_nca: base_nca.clone(),
             base_section_index,
-            base_sec.offset,
-            patch_sec.offset,
-            patch_sec.section_ctr_raw(),
-            patch_sec.data_offset,
-            patch_sec.data_size,
-            &reloc_bytes,
-            &enc_bytes,
-        )
+            base_section_offset: base_sec.offset,
+            patch_nca: patch_nca.clone(),
+            patch_section_index,
+            patch_section_offset: patch_sec.offset,
+            patch_section_ctr: patch_sec.section_ctr_raw(),
+            patch_body_key: *patch_nca.body_key_bytes(),
+            fs_data_offset: patch_sec.data_offset,
+            fs_data_size: patch_sec.data_size,
+            relocation,
+            encryption,
+        })
     }
 
     /// Parses the BKTR relocation and encryption trees from an already-decrypted
@@ -267,6 +519,10 @@ impl BktrSection {
         let mut enc_bytes = vec![0u8; enc_len];
         read_patch_plaintext(enc_abs, &mut enc_bytes)?;
 
+        let reloc_count =
+            (patch_info.relocation_entry_count > 0).then_some(patch_info.relocation_entry_count);
+        let enc_count =
+            (patch_info.encryption_entry_count > 0).then_some(patch_info.encryption_entry_count);
         Self::from_tree_bytes(
             patch_nca,
             patch_section_index,
@@ -277,6 +533,8 @@ impl BktrSection {
             patch_sec.section_ctr_raw(),
             patch_sec.data_offset,
             patch_sec.data_size,
+            reloc_count,
+            enc_count,
             &reloc_bytes,
             &enc_bytes,
         )
@@ -293,23 +551,28 @@ impl BktrSection {
         patch_section_ctr: u64,
         fs_data_offset: u64,
         fs_data_size: u64,
+        reloc_entry_count: Option<u32>,
+        enc_entry_count: Option<u32>,
         reloc_bytes: &[u8],
         enc_bytes: &[u8],
     ) -> Result<Self, NcaError> {
-        let relocation = ParsedTree::parse(reloc_bytes, 0x14, |raw| {
-            Some(IndirectEntry {
-                virtual_offset: read_u64(raw, 0)?,
-                physical_offset: read_u64(raw, 8)?,
-                storage_index: read_u32(raw, 16)?,
-            })
-        })?;
+        let relocation =
+            ParsedTree::parse_with_entry_count(reloc_bytes, 0x14, reloc_entry_count, |raw| {
+                Some(IndirectEntry {
+                    virtual_offset: read_u64(raw, 0)?,
+                    physical_offset: read_u64(raw, 8)?,
+                    storage_index: read_u32(raw, 16)?,
+                })
+            })?;
 
-        let encryption = ParsedTree::parse(enc_bytes, 0x10, |raw| {
-            Some(CtrExEntry {
-                offset: read_u64(raw, 0)?,
-                generation: read_u32(raw, 12)?,
-            })
-        })?;
+        let encryption =
+            ParsedTree::parse_with_entry_count(enc_bytes, 0x10, enc_entry_count, |raw| {
+                Some(CtrExEntry {
+                    offset: read_u64(raw, 0)?,
+                    encryption_value: *raw.get(8)?,
+                    generation: read_u32(raw, 12)?,
+                })
+            })?;
 
         Ok(Self {
             base_nca: base_nca.clone(),
@@ -466,45 +729,18 @@ impl BktrSection {
     pub fn read_patch_ctrex_range(
         &self,
         patch_data: &[u8],
-        mut phys: u64,
+        phys: u64,
         buf: &mut [u8],
     ) -> Result<(), NcaError> {
-        let mut written = 0usize;
-        while written < buf.len() {
-            let idx = find_entry_index(&self.encryption.entries, |e| e.offset, phys)
-                .ok_or(NcaError::Truncated)?;
-            let entry = self.encryption.entries[idx];
-            let next_off = self
-                .encryption
-                .entries
-                .get(idx + 1)
-                .map_or(self.encryption.end_offset, |e| e.offset);
-            if phys >= next_off {
-                return Err(NcaError::Truncated);
-            }
-            let avail = usize::try_from(next_off - phys).unwrap_or(usize::MAX);
-            let chunk = (buf.len() - written).min(avail);
-
-            let abs = self
-                .patch_section_offset
-                .checked_add(phys)
-                .ok_or(NcaError::Truncated)?;
-            // Counter upper 32 bits = section secure_value (high 32 bits of
-            // section_ctr); lower 32 bits = per-entry `generation`.
-            let ctr_upper =
-                (self.patch_section_ctr & 0xFFFF_FFFF_0000_0000) | u64::from(entry.generation);
-            ctr_read_exact(
-                &self.patch_body_key,
-                ctr_upper,
-                patch_data,
-                abs,
-                &mut buf[written..written + chunk],
-            )?;
-
-            written += chunk;
-            phys = phys.checked_add(chunk as u64).ok_or(NcaError::Truncated)?;
-        }
-        Ok(())
+        decrypt_ctrex_range(
+            &self.encryption,
+            &self.patch_body_key,
+            self.patch_section_ctr,
+            self.patch_section_offset,
+            patch_data,
+            phys,
+            buf,
+        )
     }
 
     /// Reference to the underlying patch NCA metadata.
@@ -518,6 +754,63 @@ impl BktrSection {
     pub const fn patch_section_index(&self) -> usize {
         self.patch_section_index
     }
+}
+
+/// Decrypts `[phys, phys + buf.len())` within a patch section using the parsed
+/// `AesCtrExStorage` encryption bucket tree.
+fn decrypt_ctrex_range(
+    encryption: &ParsedTree<CtrExEntry>,
+    patch_body_key: &[u8; 16],
+    patch_section_ctr: u64,
+    patch_section_offset: u64,
+    patch_data: &[u8],
+    mut phys: u64,
+    buf: &mut [u8],
+) -> Result<(), NcaError> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let idx =
+            find_entry_index(&encryption.entries, |e| e.offset, phys).ok_or(NcaError::Truncated)?;
+        let entry = encryption.entries[idx];
+        let next_off = encryption
+            .entries
+            .get(idx + 1)
+            .map_or(encryption.end_offset, |e| e.offset);
+        if phys >= next_off {
+            return Err(NcaError::Truncated);
+        }
+        let avail = usize::try_from(next_off - phys).unwrap_or(usize::MAX);
+        let chunk = (buf.len() - written).min(avail);
+
+        let abs = patch_section_offset
+            .checked_add(phys)
+            .ok_or(NcaError::Truncated)?;
+        if entry.encryption_value != 0 {
+            // `Encryption::NotEncrypted` (`1`, or any non-zero value): plaintext
+            // range inside the patch NCA (copied verbatim without AES-CTR).
+            let start = usize::try_from(abs).map_err(|_| NcaError::Truncated)?;
+            let stop = start.checked_add(chunk).ok_or(NcaError::Truncated)?;
+            let src = patch_data.get(start..stop).ok_or(NcaError::Truncated)?;
+            buf[written..written + chunk].copy_from_slice(src);
+        } else {
+            // `Encryption::Encrypted` (`0`): AES-128-CTR where counter upper
+            // 32 bits = section secure_value (high 32 bits of section_ctr) and
+            // lower 32 bits = per-entry `generation`.
+            let ctr_upper =
+                (patch_section_ctr & 0xFFFF_FFFF_0000_0000) | u64::from(entry.generation);
+            ctr_read_exact(
+                patch_body_key,
+                ctr_upper,
+                patch_data,
+                abs,
+                &mut buf[written..written + chunk],
+            )?;
+        }
+
+        written += chunk;
+        phys = phys.checked_add(chunk as u64).ok_or(NcaError::Truncated)?;
+    }
+    Ok(())
 }
 
 /// Binary searches sorted BKTR entries for the last entry whose key is `<= target`.
@@ -537,6 +830,8 @@ pub struct CompressionInfo {
     pub table_offset: u64,
     /// Size in bytes of the compression `BucketTree`.
     pub table_size: u64,
+    /// Number of entries recorded in the compression `BucketTree::Header` (`+0x18`).
+    pub entry_count: u32,
 }
 
 impl CompressionInfo {
@@ -551,9 +846,11 @@ impl CompressionInfo {
         if table_size == 0 || !is_valid_bktr_header(&slice[0x10..0x20]) {
             return None;
         }
+        let entry_count = read_u32(slice, 0x18)?;
         Some(Self {
             table_offset,
             table_size,
+            entry_count,
         })
     }
 }
@@ -626,7 +923,8 @@ impl CompressedSection {
         let table_len = usize::try_from(info.table_size).map_err(|_| NcaError::Truncated)?;
         let mut table_bytes = vec![0u8; table_len];
         read_raw(info.table_offset, &mut table_bytes)?;
-        let table = ParsedTree::parse(&table_bytes, 0x18, |raw| {
+        let entry_count = (info.entry_count > 0).then_some(info.entry_count);
+        let table = ParsedTree::parse_with_entry_count(&table_bytes, 0x18, entry_count, |raw| {
             Some(CompressedEntry {
                 virtual_offset: read_u64(raw, 0)?,
                 physical_offset: read_u64(raw, 8)?,
@@ -657,7 +955,7 @@ impl CompressedSection {
             .compression_info
             .ok_or(NcaError::UnsupportedEncryption)?;
         Self::open_with_reader(section_index, info, |off, buf| {
-            nca.read_section_fs_range(data, section_index, off, buf)
+            nca.read_section_fs_raw_range(data, section_index, off, buf)
         })
     }
 
@@ -689,7 +987,7 @@ impl CompressedSection {
         cache: &mut CompressedBlockCache,
     ) -> Result<(), NcaError> {
         self.read_range_with_reader(offset, buf, cache, |off, out| {
-            nca.read_section_fs_range(data, self.section_index, off, out)
+            nca.read_section_fs_raw_range(data, self.section_index, off, out)
         })
     }
 
@@ -865,6 +1163,7 @@ mod tests {
         let info = CompressionInfo {
             table_offset: table_off,
             table_size: tree.len() as u64,
+            entry_count: 3,
         };
         let reader = |off: u64, out: &mut [u8]| {
             let s = usize::try_from(off).unwrap();
@@ -909,6 +1208,7 @@ mod tests {
         let tree = ParsedTree::parse(&data, 0x10, |raw| {
             Some(CtrExEntry {
                 offset: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+                encryption_value: raw[8],
                 generation: u32::from_le_bytes(raw[12..16].try_into().ok()?),
             })
         })
@@ -916,6 +1216,7 @@ mod tests {
 
         assert_eq!(tree.end_offset, 0x2000);
         assert_eq!(tree.entries.len(), 2);
+        assert_eq!(tree.entries[0].encryption_value, 0);
         assert_eq!(
             find_entry_index(&tree.entries, |e| e.offset, 0x500),
             Some(0)
@@ -930,5 +1231,102 @@ mod tests {
         );
         assert!(is_valid_bktr_header(b"BKTR\x01\0\0\0\0\0\0\0\0\0\0\0"));
         assert!(!is_valid_bktr_header(b"NOPE000000000000"));
+    }
+
+    #[test]
+    fn ctrex_encryption_value_zero_decrypts_and_one_reads_plaintext() {
+        use super::{BktrSection, IndirectEntry, ctr_read_exact};
+        use crate::crypto::aes128_ctr;
+        use crate::nca::Nca;
+
+        let key = [0x42u8; 16];
+        let secure_value: u64 = 0x1122_3344_0000_0000;
+        let gen0: u32 = 7;
+
+        let plain0 = b"ENCRYPTED_RANGE!";
+        let plain1 = b"PLAINTEXT_RANGE!";
+        let mut patch_data = vec![0u8; 0x200];
+        // Encrypt [0x100..0x110] with CTR (secure_value | gen0, offset 0x100 >> 4).
+        let mut enc0 = *plain0;
+        let ctr = ((u128::from(secure_value | u64::from(gen0)) << 64) | u128::from(0x100u64 >> 4))
+            .to_be_bytes();
+        aes128_ctr(&key, &ctr, &mut enc0);
+        patch_data[0x100..0x110].copy_from_slice(&enc0);
+        // Leave [0x110..0x120] unencrypted (Encryption::NotEncrypted == 1).
+        patch_data[0x110..0x120].copy_from_slice(plain1);
+
+        let dummy_nca = Nca::test_dummy(key);
+        let bktr = BktrSection {
+            base_nca: dummy_nca.clone(),
+            base_section_index: 0,
+            base_section_offset: 0,
+            patch_nca: dummy_nca,
+            patch_section_index: 0,
+            patch_section_offset: 0x100,
+            patch_section_ctr: secure_value,
+            patch_body_key: key,
+            fs_data_offset: 0,
+            fs_data_size: 0x20,
+            relocation: ParsedTree {
+                end_offset: 0x20,
+                entries: vec![IndirectEntry {
+                    virtual_offset: 0,
+                    physical_offset: 0,
+                    storage_index: 1,
+                }],
+            },
+            encryption: ParsedTree {
+                end_offset: 0x20,
+                entries: vec![
+                    CtrExEntry {
+                        offset: 0,
+                        encryption_value: 0, // Encrypted
+                        generation: gen0,
+                    },
+                    CtrExEntry {
+                        offset: 0x10,
+                        encryption_value: 1, // NotEncrypted (plaintext)
+                        generation: 0,
+                    },
+                ],
+            },
+        };
+
+        let mut out = [0u8; 0x20];
+        bktr.read_patch_ctrex_range(&patch_data, 0, &mut out)
+            .unwrap();
+        assert_eq!(&out[0..0x10], plain0);
+        assert_eq!(&out[0x10..0x20], plain1);
+
+        // Sanity check ctr_read_exact helper directly too.
+        let mut check = [0u8; 0x10];
+        ctr_read_exact(
+            &key,
+            secure_value | u64::from(gen0),
+            &patch_data,
+            0x100,
+            &mut check,
+        )
+        .unwrap();
+        assert_eq!(&check, plain0);
+    }
+
+    #[test]
+    fn bucket_tree_layout_handles_single_and_two_level_trees() {
+        use super::bucket_tree_layout;
+        // 1-level tree: 0x14-byte IndirectEntry => 818 entries/node; 100 entries => 1 bucket, 0 L2 nodes.
+        assert_eq!(bucket_tree_layout(0x14, 100), (NODE_SIZE, 1));
+        // Exactly 2046 buckets fits in L1 with 0 L2 nodes.
+        assert_eq!(bucket_tree_layout(0x14, 2046 * 818), (NODE_SIZE, 2046));
+        // 2047 buckets spills into L2 (1 L2 node => entry storage starts at 2 * NODE_SIZE).
+        assert_eq!(
+            bucket_tree_layout(0x14, 2046 * 818 + 1),
+            (2 * NODE_SIZE, 2047)
+        );
+        // CompressedEntry (0x18 bytes => 682 entries/node): 2047 buckets => 2 * NODE_SIZE.
+        assert_eq!(
+            bucket_tree_layout(0x18, 2046 * 682 + 1),
+            (2 * NODE_SIZE, 2047)
+        );
     }
 }

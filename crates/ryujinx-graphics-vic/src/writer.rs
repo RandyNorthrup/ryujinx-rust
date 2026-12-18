@@ -75,22 +75,73 @@ pub fn write_nv12(
         }
     }
 
-    // Chroma plane: stride/size from the config chroma dims; copy clamped to the
-    // half-resolution luma copy extent (`(width+1) >> 1`).
+    // Chroma plane: 2x2 box-averaged downsampling matching hardware 4:2:0 filtering.
     let uv_stride = pitch(chroma_w, 2);
     let mut chroma = vec![0u8; chroma_h * uv_stride];
     let uv_copy_w = chroma_w.min((copy_w + 1) >> 1);
     let uv_copy_h = chroma_h.min((copy_h + 1) >> 1);
     for y in 0..uv_copy_h {
+        let y0 = y << 1;
+        let y1 = (y0 + 1).min(copy_h.saturating_sub(1));
         for x in 0..uv_copy_w {
-            let p = surface.pixel(x << 1, y << 1);
+            let x0 = x << 1;
+            let x1 = (x0 + 1).min(copy_w.saturating_sub(1));
+            let p00 = surface.pixel(x0, y0);
+            let p10 = surface.pixel(x1, y0);
+            let p01 = surface.pixel(x0, y1);
+            let p11 = surface.pixel(x1, y1);
+            let avg_g =
+                (u32::from(p00.g) + u32::from(p10.g) + u32::from(p01.g) + u32::from(p11.g) + 2)
+                    >> 2;
+            let avg_b =
+                (u32::from(p00.b) + u32::from(p10.b) + u32::from(p01.b) + u32::from(p11.b) + 2)
+                    >> 2;
             let offset = y * uv_stride + x * 2;
-            chroma[offset] = downsample(p.g);
-            chroma[offset + 1] = downsample(p.b);
+            chroma[offset] = downsample(u16::try_from(avg_g).unwrap_or(0x3ff));
+            chroma[offset + 1] = downsample(u16::try_from(avg_b).unwrap_or(0x3ff));
         }
     }
 
     (luma, chroma)
+}
+
+/// Encodes `surface` as `Y8___U8V8_N420` (NV21: Y plane + interleaved V, U plane).
+#[must_use]
+pub fn write_nv21(
+    surface: &Surface,
+    luma_w: usize,
+    luma_h: usize,
+    chroma_w: usize,
+    chroma_h: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let (luma, mut chroma) = write_nv12(surface, luma_w, luma_h, chroma_w, chroma_h);
+    for pair in chroma.chunks_exact_mut(2) {
+        pair.swap(0, 1);
+    }
+    (luma, chroma)
+}
+
+/// Encodes `surface` as 3-plane YUV 4:2:0 (`I420`: separate Y, U, V planes).
+#[must_use]
+pub fn write_yuv420_3plane(
+    surface: &Surface,
+    luma_w: usize,
+    luma_h: usize,
+    chroma_w: usize,
+    chroma_h: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (luma, uv) = write_nv12(surface, luma_w, luma_h, chroma_w, chroma_h);
+    let uv_stride = pitch(chroma_w, 2);
+    let p_stride = pitch(chroma_w, 1);
+    let mut u_plane = vec![0u8; chroma_h * p_stride];
+    let mut v_plane = vec![0u8; chroma_h * p_stride];
+    for y in 0..chroma_h {
+        for x in 0..chroma_w {
+            u_plane[y * p_stride + x] = uv[y * uv_stride + x * 2];
+            v_plane[y * p_stride + x] = uv[y * uv_stride + x * 2 + 1];
+        }
+    }
+    (luma, u_plane, v_plane)
 }
 
 #[cfg(test)]

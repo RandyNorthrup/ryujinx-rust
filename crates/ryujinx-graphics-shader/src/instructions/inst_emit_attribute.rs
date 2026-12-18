@@ -18,9 +18,9 @@
 
 use crate::constants;
 use crate::decoders::inst_decoders::{
-    InstAl2p, InstAld, InstAst, InstIpa, InstIsberd, InstOutC, InstOutI, InstOutR,
+    InstAl2p, InstAld, InstAst, InstIpa, InstIsberd, InstOutC, InstOutI, InstOutR, InstPixld,
 };
-use crate::decoders::operand_enums::{IpaOp, OutType};
+use crate::decoders::operand_enums::{IpaOp, OutType, PixMode};
 use crate::enums::{AttributeType, ShaderStage};
 use crate::ir::register_consts;
 use crate::ir::{IoVariable, Operand, Register, RegisterType, StorageKind};
@@ -353,6 +353,30 @@ pub fn isberd(context: &mut EmitterContext) {
     // Since PrimitiveIndex is hardcoded to zero, the offset is just VertexIndex.
     let src_a = get_src_reg(context, op.src_a() as i32, false);
     context.copy_to(get_dest(op.dest() as i32), src_a);
+}
+
+// =======================================================================
+// PIXLD (Pixel Load — MSAA sample id / coverage mask)
+// =======================================================================
+
+pub fn pixld(context: &mut EmitterContext) {
+    let op = unsafe { context.get_op::<InstPixld>() };
+    let val = match op.pix_mode() {
+        PixMode::MyIndex => context.load_io_indexed(
+            StorageKind::Input,
+            &[emitter_context::const_val(IoVariable::SampleId as i32)],
+        ),
+        PixMode::Covmask | PixMode::Covered => emitter_context::const_val(1),
+        PixMode::Offset | PixMode::CentroidOffset | PixMode::Unknown(_) => {
+            emitter_context::const_val(0)
+        }
+    };
+    context.copy_to(get_dest(op.dest() as i32), val);
+    let dest_pred = op.dest_pred() as i32;
+    if dest_pred != register_consts::PREDICATE_TRUE_INDEX {
+        let p_reg = Operand::from_register(Register::new(dest_pred, RegisterType::Predicate));
+        context.copy_to(p_reg, emitter_context::const_val(0));
+    }
 }
 
 // =======================================================================

@@ -118,6 +118,8 @@ pub fn report<R: Renderer + 'static>(
 ) {
     let op = argument & 3;
     let report_type = ((argument >> 23) & 0x1f) as u32;
+    // Bit 28: 0 = FourWords (16 bytes with timestamp), 1 = OneWord (4 bytes).
+    let four_words = ((argument >> 28) & 1) == 0;
 
     match op {
         0 => {
@@ -127,6 +129,7 @@ pub fn report<R: Renderer + 'static>(
                 memory_manager,
                 semaphore_address,
                 semaphore_payload,
+                four_words,
             );
         }
         2 => {
@@ -140,19 +143,80 @@ pub fn report<R: Renderer + 'static>(
                 render_target_scale,
             );
         }
+        3 => {
+            // Reduction (bits 12..15 = op, bit 17 = unsigned format).
+            let gpu_va = semaphore_address.pack();
+            if memory_manager.is_mapped(gpu_va) {
+                let red_op = (argument >> 12) & 0x7;
+                let unsigned = ((argument >> 17) & 1) != 0;
+                // SAFETY: `gpu_va` verified mapped above.
+                let mem: i32 = unsafe { memory_manager.read_val(gpu_va, false) };
+                let reduced = match red_op {
+                    0 => mem.wrapping_add(semaphore_payload),
+                    1 => {
+                        if unsigned {
+                            (mem as u32).min(semaphore_payload as u32) as i32
+                        } else {
+                            mem.min(semaphore_payload)
+                        }
+                    }
+                    2 => {
+                        if unsigned {
+                            (mem as u32).max(semaphore_payload as u32) as i32
+                        } else {
+                            mem.max(semaphore_payload)
+                        }
+                    }
+                    3 => {
+                        if (mem as u32) < (semaphore_payload as u32) {
+                            mem.wrapping_add(1)
+                        } else {
+                            0
+                        }
+                    }
+                    4 => {
+                        if (mem as u32) > 0 && (mem as u32) <= (semaphore_payload as u32) {
+                            mem.wrapping_sub(1)
+                        } else {
+                            semaphore_payload
+                        }
+                    }
+                    5 => mem & semaphore_payload,
+                    6 => mem | semaphore_payload,
+                    _ => mem ^ semaphore_payload,
+                };
+                release_semaphore(
+                    context,
+                    memory_manager,
+                    semaphore_address,
+                    reduced,
+                    four_words,
+                );
+            }
+        }
         _ => {}
     }
 }
 
-/// Writes (releases) a GPU semaphore value to guest memory.
+/// Writes (releases) a GPU semaphore value (4-byte or 16-byte timestamp struct) to guest memory.
 fn release_semaphore<R: Renderer>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
     semaphore_address: GpuVa,
     semaphore_payload: i32,
+    four_words: bool,
 ) {
-    let data = semaphore_payload.to_le_bytes();
-    memory_manager.write(semaphore_address.pack(), &data);
+    let gpu_va = semaphore_address.pack();
+    if four_words {
+        let counter_data = CounterData {
+            counter: u64::from(semaphore_payload as u32),
+            timestamp: context.get_timestamp(),
+        };
+        write_counter_data(memory_manager, gpu_va, counter_data);
+    } else {
+        let data = semaphore_payload.to_le_bytes();
+        memory_manager.write(gpu_va, &data);
+    }
     context.advance_sequence();
 }
 
@@ -169,10 +233,11 @@ fn report_counter<R: Renderer + 'static>(
     let ticks = context.get_timestamp();
 
     match report_type {
-        // Payload -- write immediately, no GPU counter needed.
+        // Payload -- write immediately, zero-extending 32-bit payload so bit 31
+        // does not sign-extend into the upper 32 bits.
         0 => {
             let counter_data = CounterData {
-                counter: semaphore_payload as u64,
+                counter: u64::from(semaphore_payload as u32),
                 timestamp: ticks,
             };
             write_counter_data(memory_manager, gpu_va, counter_data);
@@ -202,7 +267,15 @@ fn report_counter<R: Renderer + 'static>(
             );
             register_counter(memory_manager, gpu_va, evt, ticks);
         }
-        _ => {}
+        // All other Maxwell report types (ZcullStats, shader invocations, etc.):
+        // write a 0 counter + live GPU timestamp so guest spin-waits never deadlock.
+        _ => {
+            let counter_data = CounterData {
+                counter: 0,
+                timestamp: ticks,
+            };
+            write_counter_data(memory_manager, gpu_va, counter_data);
+        }
     }
 }
 

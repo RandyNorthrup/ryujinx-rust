@@ -457,6 +457,9 @@ struct StoreState {
     /// Guest paths currently opened for write per save id -- `LibHac`'s base
     /// `Fsa` layer returns `TargetLocked` for a second write-mode open.
     write_locks: Arc<Mutex<HashSet<(u64, String)>>>,
+    /// Save-data ids currently opened read-write (concurrent RW opens of the
+    /// same save return `TargetLocked`; read-only opens bypass this lock).
+    open_rw_saves: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl StoreState {
@@ -629,19 +632,35 @@ impl SaveDataStore {
         Ok(save_data_id)
     }
 
-    /// Resolve a save by attribute (fsp-srv open paths). Mirrors `LibHac`
-    /// `OpenSaveDataFileSystemCore`: indexer miss or a stale entry whose host
-    /// directory vanished are both `TargetNotFound` (the stale entry is
-    /// dropped, exactly like `LibHac` deleting it from the indexer).
+    /// Resolve a save by attribute for read-write access (fsp-srv open paths).
     ///
     /// # Errors
     ///
-    /// `TargetNotFound` when no save matches (or its directory vanished); the
-    /// fs data-corrupted result on host I/O failure.
+    /// `TargetNotFound` when no save matches (or its directory vanished);
+    /// `TargetLocked` when another read-write session holds this save;
+    /// `DataCorrupted` on host I/O failure.
     pub fn open(
         &self,
         space: u8,
         attribute: &SaveDataAttribute,
+    ) -> Result<(u64, SaveJournal), u32> {
+        self.open_with_mode(space, attribute, false)
+    }
+
+    /// Resolve a save by attribute with explicit read-only vs read-write mode.
+    ///
+    /// Read-only opens (`OpenReadOnlySaveDataFileSystem`) mount the committed
+    /// `/0` directory directly without resetting `/1` or locking out writers.
+    ///
+    /// # Errors
+    ///
+    /// `TargetNotFound` when no save matches (or its directory vanished);
+    /// `TargetLocked` on concurrent read-write opens; `DataCorrupted` on host I/O failure.
+    pub fn open_with_mode(
+        &self,
+        space: u8,
+        attribute: &SaveDataAttribute,
+        read_only: bool,
     ) -> Result<(u64, SaveJournal), u32> {
         let mut state = locked(&self.state);
         self.ensure_loaded(&mut state);
@@ -657,12 +676,20 @@ impl SaveDataStore {
             state.entries.remove(position);
             return Err(rc::TARGET_NOT_FOUND);
         }
-        let journaling = entry.attribute.ty != save_data_type::TEMPORARY;
+        let journaling = !read_only && entry.attribute.ty != save_data_type::TEMPORARY;
         let write_locks = Arc::clone(&state.write_locks);
+        let open_rw_saves = Arc::clone(&state.open_rw_saves);
         drop(state);
         Ok((
             entry.save_data_id,
-            SaveJournal::open(dir, journaling, entry.save_data_id, &write_locks)?,
+            SaveJournal::open(
+                dir,
+                journaling,
+                read_only,
+                entry.save_data_id,
+                &write_locks,
+                &open_rw_saves,
+            )?,
         ))
     }
 
@@ -1042,15 +1069,34 @@ pub struct SaveJournal {
     mode: JournalMode,
     save_data_id: u64,
     write_locks: Arc<Mutex<HashSet<(u64, String)>>>,
+    open_rw_saves: Option<Arc<Mutex<HashSet<u64>>>>,
+}
+
+impl Drop for SaveJournal {
+    fn drop(&mut self) {
+        if let Some(ref rw) = self.open_rw_saves {
+            locked(rw).remove(&self.save_data_id);
+        }
+    }
 }
 
 impl SaveJournal {
     fn open(
         save_dir: PathBuf,
         journaling: bool,
+        read_only: bool,
         save_data_id: u64,
         write_locks: &Arc<Mutex<HashSet<(u64, String)>>>,
+        open_rw_saves: &Arc<Mutex<HashSet<u64>>>,
     ) -> Result<Self, u32> {
+        let acquired_rw = if read_only {
+            None
+        } else {
+            if !locked(open_rw_saves).insert(save_data_id) {
+                return Err(rc::TARGET_LOCKED);
+            }
+            Some(Arc::clone(open_rw_saves))
+        };
         let mode = if journaling {
             JournalMode::Journaled
         } else {
@@ -1061,6 +1107,7 @@ impl SaveJournal {
             mode,
             save_data_id,
             write_locks: Arc::clone(write_locks),
+            open_rw_saves: acquired_rw,
         };
         std::fs::create_dir_all(journal.committed_dir()).map_err(|_| rc::DATA_CORRUPTED)?;
         if journaling {
@@ -1083,6 +1130,7 @@ impl SaveJournal {
             mode: JournalMode::Direct,
             save_data_id: 0,
             write_locks: Arc::new(Mutex::new(HashSet::new())),
+            open_rw_saves: None,
         })
     }
 
@@ -1102,21 +1150,47 @@ impl SaveJournal {
         }
     }
 
-    /// `Commit`: publish the working copy (`LibHac` synchronizes `/1` -> `/0`
-    /// through the temp dir `/_` so a crash never leaves a half-written
-    /// committed copy). Non-journaling saves and direct directories commit as a
-    /// no-op.
+    /// `Commit`: atomically publish `/1` -> `/0` via `/_` and `/old` backup
+    /// (recovering `/old` on failure) and stamp `ExtraData1` -> `ExtraData0`
+    /// with a fresh `commit_id` and UTC `timestamp`.
     fn commit(&self) -> Result<(), u32> {
         if self.mode != JournalMode::Journaled {
             return Ok(());
         }
         let temp = self.save_dir.join("_");
+        let backup = self.save_dir.join("_old");
+        let committed = self.committed_dir();
         if temp.exists() {
             std::fs::remove_dir_all(&temp).map_err(|_| rc::DATA_CORRUPTED)?;
         }
+        if backup.exists() {
+            std::fs::remove_dir_all(&backup).map_err(|_| rc::DATA_CORRUPTED)?;
+        }
         copy_dir(&self.working_dir(), &temp)?;
-        std::fs::remove_dir_all(self.committed_dir()).map_err(|_| rc::DATA_CORRUPTED)?;
-        std::fs::rename(&temp, self.committed_dir()).map_err(|_| rc::DATA_CORRUPTED)?;
+        let had_committed = committed.exists();
+        if had_committed {
+            std::fs::rename(&committed, &backup).map_err(|_| rc::DATA_CORRUPTED)?;
+        }
+        if std::fs::rename(&temp, &committed).is_err() {
+            if had_committed {
+                let _ = std::fs::rename(&backup, &committed);
+            }
+            return Err(rc::DATA_CORRUPTED);
+        }
+        if backup.exists() {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        // Update ExtraData1 -> ExtraData0 with fresh commit_id and UTC timestamp.
+        let extra0 = self.save_dir.join("ExtraData0");
+        if let Ok(bytes) = std::fs::read(&extra0) {
+            if let Some(mut extra) = SaveDataExtraData::parse(&bytes) {
+                extra.timestamp = posix_now();
+                extra.commit_id = fresh_commit_id();
+                let encoded = extra.encode();
+                let _ = std::fs::write(self.save_dir.join("ExtraData1"), encoded);
+                let _ = std::fs::write(&extra0, encoded);
+            }
+        }
         Ok(())
     }
 }
@@ -1177,6 +1251,8 @@ mod file_command {
     pub const FLUSH: u32 = 2;
     pub const SET_SIZE: u32 = 3;
     pub const GET_SIZE: u32 = 4;
+    pub const OPERATE_RANGE: u32 = 5;
+    pub const OPERATE_RANGE_WITH_BUFFER: u32 = 6;
 }
 
 /// `IDirectory` command ids.
@@ -1483,10 +1559,25 @@ impl HostFileSystem {
         ServiceReply::ok(vec![])
     }
 
-    /// `GetFreeSpaceSize`/`GetTotalSpaceSize(path) -> s64`: the host volume's
-    /// numbers, exactly like C# (`LibHac` `LocalFileSystem` reports the host
-    /// drive through `DriveInfo`).
+    /// `GetFreeSpaceSize`/`GetTotalSpaceSize(path) -> s64`: reports the save's
+    /// configured quota (`ExtraData0.data_size` minus working-dir usage) for
+    /// save filesystems, or the host volume's space for SD/BIS direct mounts.
     fn space_size(&self, free: bool) -> ServiceReply {
+        if self.journal.save_data_id != 0 {
+            if let Ok(bytes) = std::fs::read(self.journal.save_dir.join("ExtraData0")) {
+                if let Some(extra) = SaveDataExtraData::parse(&bytes) {
+                    if extra.data_size > 0 {
+                        let value = if free {
+                            let used = dir_used_bytes(&self.journal.working_dir());
+                            extra.data_size.saturating_sub(used).max(0)
+                        } else {
+                            extra.data_size
+                        };
+                        return ServiceReply::ok(value.to_le_bytes().to_vec());
+                    }
+                }
+            }
+        }
         match host_space(&self.journal.working_dir(), free) {
             Ok(size) => ServiceReply::ok(size.to_le_bytes().to_vec()),
             Err(e) => ServiceReply::err(e),
@@ -1588,6 +1679,26 @@ fn clean_dir(dir: &Path) -> Result<(), u32> {
     Ok(())
 }
 
+/// Recursively sums the byte size of all regular files under `dir`.
+fn dir_used_bytes(dir: &Path) -> i64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0i64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_used_bytes(&entry.path()));
+        } else if meta.is_file() {
+            let sz = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            total = total.saturating_add(sz);
+        }
+    }
+    total
+}
+
 /// The host volume's free / total bytes at `path` (the analogue of C#'s
 /// `DriveInfo.AvailableFreeSpace` / `TotalSize`, via
 /// `ryujinx_common::system_interop`).
@@ -1632,8 +1743,11 @@ impl FileObject {
             Err(e) => return ServiceReply::err(io_result(&e)),
         };
         let len = file.metadata().map_or(0, |m| m.len());
-        if offset > len {
-            return ServiceReply::err(rc::OUT_OF_RANGE);
+        if offset >= len {
+            return ServiceReply {
+                recv_data: Vec::new(),
+                ..ServiceReply::ok(0u64.to_le_bytes().to_vec())
+            };
         }
         let want = size.min(buffer_size).min(len - offset);
         let mut buf = vec![0u8; usize::try_from(want).unwrap_or(0)];
@@ -1722,6 +1836,17 @@ impl IpcService for FileObject {
                 Ok(meta) => ServiceReply::ok(meta.len().to_le_bytes().to_vec()),
                 Err(e) => ServiceReply::err(io_result(&e)),
             },
+            file_command::OPERATE_RANGE => ServiceReply::ok(vec![0u8; 0x40]),
+            file_command::OPERATE_RANGE_WITH_BUFFER => {
+                let out_size = ctx
+                    .request
+                    .out_buffer(0)
+                    .map_or(0, |(_, sz)| usize::try_from(sz.min(0x4000)).unwrap_or(0));
+                ServiceReply {
+                    recv_data: vec![0u8; out_size],
+                    ..ServiceReply::ok(vec![0u8; 0x40])
+                }
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -2267,8 +2392,10 @@ mod tests {
             0
         );
 
-        // A read-only session rejects mutations up front.
-        let (_, journal) = store.open(space_id::USER, &attribute).unwrap();
+        // A read-only session rejects mutations up front and coexists cleanly with an open RW handle.
+        let (_, journal) = store
+            .open_with_mode(space_id::USER, &attribute, true)
+            .unwrap();
         let mut ro = HostFileSystem::new(journal, true);
         let reply = dispatch_with(&mut ro, fs_command::DELETE_FILE, &[], vec![path("/a")], 0);
         assert_eq!(reply.result, rc::UNSUPPORTED_WRITE_FOR_READ_ONLY);
@@ -2590,6 +2717,8 @@ mod tests {
         };
         let reply = manager.dispatch_with_in_objects(&ctx, &[]);
         assert_eq!(reply.result, 0, "Commit");
+        drop(manager);
+        drop(fs);
 
         // The committed file survives a re-open.
         let (_, journal) = store.open(space_id::USER, &attribute).unwrap();

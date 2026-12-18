@@ -122,8 +122,9 @@ mod calc_flags {
     pub const INITIALIZE: u64 = 0x1;
     /// Switch the communicated strings to UTF-8.
     pub const SET_UTF8_MODE: u64 = 0x20;
-    /// Show the keyboard (`Appear | SetInputText | AppearTrigger`).
-    pub const MUST_SHOW: u64 = 0x4 | 0x8 | 0x1_0000;
+    /// Show the keyboard (`Appear | AppearTrigger`; `SetInputText` `0x8` is intentionally
+    /// excluded so startup pre-fill does not prematurely submit text).
+    pub const MUST_SHOW: u64 = 0x4 | 0x1_0000;
 }
 
 /// Builders for the inline-mode responses pushed on the interactive channel. Port
@@ -227,6 +228,8 @@ pub struct SoftwareKeyboardApplet {
     inline_state: InlineKeyboardState,
     /// Inline-mode string encoding (set by an inline `Calc` `SetUtf8Mode` flag).
     inline_encoding: Encoding,
+    /// Pending foreground text awaiting `TextCheckResult` on the interactive channel.
+    pending_check_text: Option<(String, Encoding)>,
 }
 
 impl SoftwareKeyboardApplet {
@@ -239,6 +242,7 @@ impl SoftwareKeyboardApplet {
             text,
             inline_state: InlineKeyboardState::Uninitialized,
             inline_encoding: Encoding::Utf16,
+            pending_check_text: None,
         }
     }
 
@@ -343,19 +347,33 @@ impl IApplet for SoftwareKeyboardApplet {
         let text = self.resolve_text(&config);
 
         if config.check_text {
-            // The application validates the text; submit it on the interactive
-            // channel (validation is assumed to succeed, as upstream does).
+            // Submit the candidate text on the interactive channel and wait for
+            // the application's `TextCheckResult` callback in `on_interactive_data`.
+            self.pending_check_text = Some((text.clone(), encoding));
             interactive.push(build_response(&text, encoding, true));
+            return RESULT_SUCCESS;
         }
         normal.push(build_response(&text, encoding, false));
         self.state_changed.signal();
         RESULT_SUCCESS
     }
 
-    fn on_interactive_data(&mut self, _normal: &AppletSession, interactive: &AppletSession) {
+    fn on_interactive_data(&mut self, normal: &AppletSession, interactive: &AppletSession) {
         let Some(data) = interactive.pop() else {
             return;
         };
+        if let Some((text, encoding)) = self.pending_check_text.take() {
+            // Foreground `TextCheckResult`: 0 = Success -> Accept; otherwise Cancel
+            // so games with custom validators never hang waiting for re-entry.
+            let check_result = read_u32(&data, 0);
+            let mut resp = build_response(&text, encoding, false);
+            if check_result != 0 {
+                resp[0..4].copy_from_slice(&1u32.to_le_bytes()); // Cancel
+            }
+            normal.push(resp);
+            self.state_changed.signal();
+            return;
+        }
         match read_u32(&data, 0) {
             request::CALC => self.handle_calc(&data, interactive),
             request::SET_USER_WORD_INFO => {

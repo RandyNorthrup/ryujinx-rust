@@ -22,6 +22,7 @@ use crate::services::save_data::{
     SaveDataFilter, SaveDataInfoReader, SharedSaveData, rc as fs_rc,
 };
 use crate::services::{UNKNOWN_COMMAND, result};
+use crate::sf::event::ServiceEvent;
 use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
 
 /// A read-only data storage (an `IStorage` backing): the running program's `RomFS`.
@@ -116,6 +117,8 @@ mod command {
     pub const GET_CACHE_STORAGE_SIZE: u32 = 34;
     /// `CreateSaveDataFileSystemWithHashSalt(SaveDataAttribute, SaveDataCreationInfo, SaveDataMetaInfo, HashSalt)`.
     pub const CREATE_SAVE_DATA_WITH_HASH_SALT: u32 = 35;
+    /// `GetCacheStorageTargetMedia() -> u32 media` (`1` = Nand).
+    pub const GET_CACHE_STORAGE_TARGET_MEDIA: u32 = 37;
     /// `OpenSaveDataFileSystem(u8 spaceId, SaveDataAttribute) -> object<IFileSystem>`.
     pub const OPEN_SAVE_DATA: u32 = 51;
     /// `OpenSaveDataFileSystemBySystemSaveDataId(u8 spaceId, SaveDataAttribute) -> object<IFileSystem>`.
@@ -148,9 +151,21 @@ mod command {
     pub const WRITE_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE: u32 = 70;
     /// `ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute(u8, attr, mask) -> buffer`.
     pub const READ_EXTRA_DATA_WITH_MASK_BY_ATTRIBUTE: u32 = 71;
+    /// `OpenSaveDataMetaFile(u8 spaceId, SaveDataAttribute, u32 metaType) -> object<IFile>`.
+    pub const OPEN_SAVE_DATA_META_FILE: u32 = 80;
+    /// `ListAccessibleSaveDataOwnerId(...) -> (u32 count, buffer)`.
+    pub const LIST_ACCESSIBLE_SAVE_DATA_OWNER_ID: u32 = 84;
+    /// `OpenSaveDataTransferProhibiter(u64 applicationId) -> object`.
+    pub const OPEN_SAVE_DATA_TRANSFER_PROHIBITER: u32 = 85;
+    /// `OpenImageDirectoryFileSystem(u32 id) -> object<IFileSystem>`.
+    pub const OPEN_IMAGE_DIRECTORY_FILE_SYSTEM: u32 = 100;
+    /// `OpenContentStorageFileSystem(u32 id) -> object<IFileSystem>`.
+    pub const OPEN_CONTENT_STORAGE_FILE_SYSTEM: u32 = 110;
     /// `OpenDataStorageByCurrentProcess() -> object<IStorage>` -- the running
     /// program's own `RomFS` as a raw storage stream.
     pub const OPEN_DATA_STORAGE_BY_CURRENT_PROCESS: u32 = 200;
+    /// `OpenDataStorageByApplicationId(u64 applicationId) -> object<IStorage>`.
+    pub const OPEN_DATA_STORAGE_BY_APPLICATION_ID: u32 = 201;
     /// `OpenDataStorageByDataId(u8 storage_id, u64 data_id) -> object<IStorage>`
     /// -- opens a firmware system-data archive or AOC data storage.
     pub const OPEN_DATA_STORAGE_BY_DATA_ID: u32 = 202;
@@ -158,14 +173,28 @@ mod command {
     /// running program's patched `RomFS` storage (mirrors C# `IFileSystemProxy`
     /// cmd 203, which returns the process's `RomFS`).
     pub const OPEN_PATCH_DATA_STORAGE_BY_CURRENT_PROCESS: u32 = 203;
+    /// `OpenDataStorageByProgramId(u64 programId) -> object<IStorage>`.
+    pub const OPEN_DATA_STORAGE_BY_PROGRAM_ID: u32 = 204;
     /// `OpenDataStorageWithProgramIndex(u8 program_index) -> object<IStorage>`.
     pub const OPEN_DATA_STORAGE_WITH_PROGRAM_INDEX: u32 = 205;
+    /// `OpenDeviceOperator() -> object<IDeviceOperator>`.
+    pub const OPEN_DEVICE_OPERATOR: u32 = 400;
+    /// `OpenSdCardDetectionEventNotifier() -> object<IEventNotifier>`.
+    pub const OPEN_SD_CARD_DETECTION_EVENT_NOTIFIER: u32 = 500;
+    /// `OpenGameCardDetectionEventNotifier() -> object<IEventNotifier>`.
+    pub const OPEN_GAME_CARD_DETECTION_EVENT_NOTIFIER: u32 = 501;
+    /// `SetSdCardEncryptionSeed(bytes<16> seed)`.
+    pub const SET_SD_CARD_ENCRYPTION_SEED: u32 = 601;
+    /// `DisableAutoSaveDataCreation()`.
+    pub const DISABLE_AUTO_SAVE_DATA_CREATION: u32 = 1003;
     /// `SetGlobalAccessLogMode(u32 mode)`.
     pub const SET_GLOBAL_ACCESS_LOG_MODE: u32 = 1004;
     /// `GetGlobalAccessLogMode() -> u32 mode`.
     pub const GET_GLOBAL_ACCESS_LOG_MODE: u32 = 1005;
     /// `OutputAccessLogToSdCard(buffer<bytes, 5> log_text)`.
     pub const OUTPUT_ACCESS_LOG_TO_SD_CARD: u32 = 1006;
+    /// `GetProgramIndexForAccessLog() -> (u32 index, u32 count)`.
+    pub const GET_PROGRAM_INDEX_FOR_ACCESS_LOG: u32 = 1011;
     /// `OpenMultiCommitManager() -> object<IMultiCommitManager>` (6.0.0+).
     pub const OPEN_MULTI_COMMIT_MANAGER: u32 = 1200;
 }
@@ -177,6 +206,8 @@ mod storage_command {
     pub const READ: u32 = 0;
     /// `GetSize() -> s64 size`.
     pub const GET_SIZE: u32 = 4;
+    /// `OperateRange(u32 op_id, s64 offset, s64 size) -> QueryRangeInfo (0x40)`.
+    pub const OPERATE_RANGE: u32 = 5;
 }
 
 /// An `IStorage` over a [`DataStorage`] (the program's `RomFS`). Serves `Read`
@@ -281,8 +312,90 @@ impl IpcService for StorageObject {
         match ctx.command_id {
             storage_command::GET_SIZE => ServiceReply::ok(self.data.size().to_le_bytes().to_vec()),
             storage_command::READ => self.read(ctx),
+            storage_command::OPERATE_RANGE => ServiceReply::ok(vec![0u8; 0x40]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
+    }
+}
+
+/// `IDeviceOperator` (`fsp-srv` cmd 400): queries SD card / game-card insertion & sizing.
+struct DeviceOperator {
+    sd_root: std::path::PathBuf,
+}
+
+impl IpcService for DeviceOperator {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // IsSdCardInserted(0) -> u8 (true).
+            0 => ServiceReply::ok(vec![1]),
+            // GetSdCardSpeedMode(1) -> i64 (1 = SDR104).
+            1 => ServiceReply::ok(1i64.to_le_bytes().to_vec()),
+            // GetSdCardCid(2) -> buffer<16>.
+            2 => {
+                let sz = ctx
+                    .request
+                    .out_buffer(0)
+                    .map_or(16, |(_, s)| usize::try_from(s.min(64)).unwrap_or(16));
+                ServiceReply {
+                    recv_data: vec![0u8; sz],
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+            // GetSdCardUserAreaSize(3) / GetSdCardProtectedAreaSize(4) -> i64.
+            3 => {
+                let bytes = ryujinx_common::system_interop::host_volume_space(&self.sd_root, false)
+                    .unwrap_or(32 * 1024 * 1024 * 1024);
+                let sz = i64::try_from(bytes).unwrap_or(i64::MAX);
+                ServiceReply::ok(sz.to_le_bytes().to_vec())
+            }
+            4 => ServiceReply::ok(0i64.to_le_bytes().to_vec()),
+            // IsGameCardInserted(200) -> u8 (false).
+            200 => ServiceReply::ok(vec![0]),
+            // GetGameCardHandle(202) -> u32 (0).
+            202 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `IEventNotifier` (`fsp-srv` cmds 500/501): vends a detection event handle.
+struct EventNotifier {
+    event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl EventNotifier {
+    fn new() -> Self {
+        Self {
+            event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for EventNotifier {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetEventHandle(0) -> copy handle.
+            0 => {
+                self.pending_events.push(self.event.clone());
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `ISaveDataTransferProhibiter` (`fsp-srv` cmd 85): lifetime token object.
+struct SaveDataTransferProhibiter;
+
+impl IpcService for SaveDataTransferProhibiter {
+    fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+        ServiceReply::ok(vec![])
     }
 }
 
@@ -386,7 +499,7 @@ impl FileSystemProxy {
         } else {
             self.resolve_attribute(attribute)
         };
-        let opened = self.save_data.open(space, &attribute);
+        let opened = self.save_data.open_with_mode(space, &attribute, read_only);
         if *FS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_FS_TRACE").is_some()) {
             // The save-data frontier needs the identity of each open (redacting raw
             // user_id bytes to avoid logging user identifiers in cleartext).
@@ -886,8 +999,76 @@ impl IpcService for FileSystemProxy {
             // special header; we model a single guest process. OutputAccessLogToSd
             // Card: the log text is a send buffer with no SD-card sink here. Both
             // are acknowledged with no output (a disabled access log).
-            command::SET_CURRENT_PROCESS | command::OUTPUT_ACCESS_LOG_TO_SD_CARD => {
+            command::SET_CURRENT_PROCESS
+            | command::OUTPUT_ACCESS_LOG_TO_SD_CARD
+            | command::SET_SD_CARD_ENCRYPTION_SEED
+            | command::DISABLE_AUTO_SAVE_DATA_CREATION => ServiceReply::ok(vec![]),
+            command::GET_CACHE_STORAGE_TARGET_MEDIA => {
+                ServiceReply::ok(1u32.to_le_bytes().to_vec())
+            }
+            command::OPEN_SAVE_DATA_META_FILE => ServiceReply::err(fs_rc::TARGET_NOT_FOUND),
+            command::LIST_ACCESSIBLE_SAVE_DATA_OWNER_ID => {
+                ServiceReply::ok(0u32.to_le_bytes().to_vec())
+            }
+            command::OPEN_SAVE_DATA_TRANSFER_PROHIBITER => {
+                self.pending.push(Box::new(SaveDataTransferProhibiter));
                 ServiceReply::ok(vec![])
+            }
+            command::OPEN_IMAGE_DIRECTORY_FILE_SYSTEM => {
+                let id = ctx
+                    .input
+                    .get(0..4)
+                    .map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+                let sub = match id {
+                    0 => "bis/user/album",
+                    1 => "sdcard/Nintendo/Album",
+                    _ => return ServiceReply::err(fs_rc::INVALID_ARGUMENT),
+                };
+                match HostFileSystem::open_direct_directory(self.save_data.root().join(sub), false)
+                {
+                    Ok(fs) => {
+                        self.pending.push(Box::new(fs));
+                        ServiceReply::ok(vec![])
+                    }
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            command::OPEN_CONTENT_STORAGE_FILE_SYSTEM => {
+                let id = ctx
+                    .input
+                    .get(0..4)
+                    .map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+                let sub = match id {
+                    0 => "bis/system/Contents",
+                    1 => "bis/user/Contents",
+                    2 => "sdcard/Nintendo/Contents",
+                    _ => return ServiceReply::err(fs_rc::INVALID_ARGUMENT),
+                };
+                match HostFileSystem::open_direct_directory(self.save_data.root().join(sub), false)
+                {
+                    Ok(fs) => {
+                        self.pending.push(Box::new(fs));
+                        ServiceReply::ok(vec![])
+                    }
+                    Err(e) => ServiceReply::err(e),
+                }
+            }
+            command::OPEN_DEVICE_OPERATOR => {
+                let sd_root = self.save_data.root().join("sdcard");
+                let _ = std::fs::create_dir_all(&sd_root);
+                self.pending.push(Box::new(DeviceOperator { sd_root }));
+                ServiceReply::ok(vec![])
+            }
+            command::OPEN_SD_CARD_DETECTION_EVENT_NOTIFIER
+            | command::OPEN_GAME_CARD_DETECTION_EVENT_NOTIFIER => {
+                self.pending.push(Box::new(EventNotifier::new()));
+                ServiceReply::ok(vec![])
+            }
+            command::GET_PROGRAM_INDEX_FOR_ACCESS_LOG => {
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                ServiceReply::ok(out)
             }
             // IsExFatSupported() -> u8: exFAT is part of every modern firmware (and
             // the standard Ryujinx setup reports it), so report supported. A
@@ -956,22 +1137,52 @@ impl IpcService for FileSystemProxy {
                 self.pending.push(Box::new(StorageObject::new(storage)));
                 ServiceReply::ok(vec![])
             }
+            // OpenDataStorageByApplicationId(201) / OpenDataStorageByProgramId(204):
+            // matches active process RomFS first, then falls back to `system_data_loader`.
+            command::OPEN_DATA_STORAGE_BY_APPLICATION_ID
+            | command::OPEN_DATA_STORAGE_BY_PROGRAM_ID => {
+                let Some(bytes) = ctx.input.get(0..8) else {
+                    return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
+                };
+                let target_id = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+                let active_id = *self.program_id.lock();
+                if target_id == active_id || (target_id & !0xF) == (active_id & !0xF) {
+                    let existing = self.data_storage.lock().clone();
+                    if let Some(data) = existing {
+                        self.pending.push(Box::new(StorageObject::new(data)));
+                        return ServiceReply::ok(vec![]);
+                    }
+                }
+                let loader = self.system_data_loader.lock().clone();
+                if let Some(storage) = loader.and_then(|f| f(3, target_id)) {
+                    self.pending.push(Box::new(StorageObject::new(storage)));
+                    return ServiceReply::ok(vec![]);
+                }
+                ServiceReply::err(fs_rc::TARGET_NOT_FOUND)
+            }
             // OpenDataStorageWithProgramIndex(u8 program_index) -> object<IStorage>:
-            // matches C# IFileSystemProxy cmd 205 (validates low nibble of the
-            // active program id and vends the process's RomFS).
+            // matches active program index first, then falls back to `system_data_loader`
+            // for multi-program collections.
             command::OPEN_DATA_STORAGE_WITH_PROGRAM_INDEX => {
                 let Some(&program_index) = ctx.input.first() else {
                     return ServiceReply::err(fs_rc::INVALID_ARGUMENT);
                 };
-                let active_index = (*self.program_id.lock() & 0xF) as u8;
-                if active_index != program_index {
-                    return ServiceReply::err(fs_rc::TARGET_NOT_FOUND);
+                let active_pid = *self.program_id.lock();
+                let active_index = (active_pid & 0xF) as u8;
+                if active_index == program_index {
+                    let Some(data) = self.data_storage.lock().clone() else {
+                        return ServiceReply::err(result(2, 1));
+                    };
+                    self.pending.push(Box::new(StorageObject::new(data)));
+                    return ServiceReply::ok(vec![]);
                 }
-                let Some(data) = self.data_storage.lock().clone() else {
-                    return ServiceReply::err(result(2, 1));
-                };
-                self.pending.push(Box::new(StorageObject::new(data)));
-                ServiceReply::ok(vec![])
+                let sub_pid = (active_pid & !0xF) | u64::from(program_index);
+                let loader = self.system_data_loader.lock().clone();
+                if let Some(storage) = loader.and_then(|f| f(3, sub_pid)) {
+                    self.pending.push(Box::new(StorageObject::new(storage)));
+                    return ServiceReply::ok(vec![]);
+                }
+                ServiceReply::err(fs_rc::TARGET_NOT_FOUND)
             }
             command::SET_GLOBAL_ACCESS_LOG_MODE => {
                 if let Some(bytes) = ctx.input.get(0..4) {

@@ -278,6 +278,36 @@ impl VsyncCompositor {
         }
     }
 
+    /// Quiesce window (10 ms) after the most recent cold-JIT compile during early
+    /// boot so consecutive compiles do not leak premature `VSync` ticks.
+    const BOOT_JIT_QUIESCE_NS: u64 = 10_000_000;
+    /// Maximum per-tick deferral while waiting for an early-boot cold-JIT burst.
+    const BOOT_JIT_MAX_DEFER: Duration = Duration::from_millis(400);
+
+    /// Politely defer an early-boot `VSync` pulse (`boot_frames < 40`) while a
+    /// cold-JIT compile burst is active so sibling asset-loader threads stay
+    /// ahead of frame-counted boot state machines. Returns `true` if deferred.
+    fn defer_boot_jit_burst(
+        boot_frames: u64,
+        stop_thread: &AtomicBool,
+        sleep_timer: &ryujinx_common::system_interop::HighResSleepTimer,
+    ) -> bool {
+        use ryujinx_common::performance_counter::PerformanceCounter;
+        if boot_frames >= 40
+            || !PerformanceCounter::is_jit_compile_burst_active(Self::BOOT_JIT_QUIESCE_NS)
+        {
+            return false;
+        }
+        let defer_deadline = std::time::Instant::now() + Self::BOOT_JIT_MAX_DEFER;
+        while PerformanceCounter::is_jit_compile_burst_active(Self::BOOT_JIT_QUIESCE_NS)
+            && !stop_thread.load(Ordering::Acquire)
+            && std::time::Instant::now() < defer_deadline
+        {
+            sleep_timer.sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
     /// Returns the shared live [`CompositorControl`] handle for mid-game `VSync`,
     /// Turbo, and Pause toggling.
     #[must_use]
@@ -408,16 +438,8 @@ impl VsyncCompositor {
                                 swap_interval = next_si.max(1);
                                 swap_interval_delay = (swap_interval - 1).max(0);
                             }
-                            if boot_frames < 40 && PerformanceCounter::active_jit_compiles() > 0 {
-                                let defer_deadline =
-                                    std::time::Instant::now() + Duration::from_millis(40);
-                                while PerformanceCounter::active_jit_compiles() > 0
-                                    && !stop_thread.load(Ordering::Acquire)
-                                    && std::time::Instant::now() < defer_deadline
-                                {
-                                    sleep_timer.sleep(Duration::from_millis(2));
-                                }
-                            }
+                            let _ =
+                                Self::defer_boot_jit_burst(boot_frames, &stop_thread, &sleep_timer);
                             vsync.signal();
                             if (!force_unbounded && swap_interval > 0)
                                 || (force_unbounded && boot_frames < 20)
@@ -438,7 +460,12 @@ impl VsyncCompositor {
                         }
                         // No frame was queued yet (e.g. boot, loading screen, or
                         // mid-frame CPU/GPU work): pace fallback VSync signals at
-                        // real-time 60 Hz cadence so games waiting on VSync never stall.
+                        // real-time 60 Hz cadence so games waiting on VSync never stall,
+                        // while politely yielding during early-boot cold-JIT bursts.
+                        if Self::defer_boot_jit_burst(boot_frames, &stop_thread, &sleep_timer) {
+                            next_vsync_wall =
+                                std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
+                        }
                         let now = std::time::Instant::now();
                         if now >= next_vsync_wall {
                             vsync.signal();
@@ -468,15 +495,11 @@ impl VsyncCompositor {
 
                     // Boot-only cold-JIT yield (first 40 frames) so sibling asset-loader
                     // threads compiling cold code stay ahead of frame-counted boot state
-                    // machines; zero cost once past initial boot.
-                    if boot_frames < 40 && PerformanceCounter::active_jit_compiles() > 0 {
-                        let defer_deadline = std::time::Instant::now() + Duration::from_millis(40);
-                        while PerformanceCounter::active_jit_compiles() > 0
-                            && !stop_thread.load(Ordering::Acquire)
-                            && std::time::Instant::now() < defer_deadline
-                        {
-                            sleep_timer.sleep(Duration::from_millis(2));
-                        }
+                    // machines (e.g. Pokémon Legends: Z-A `LanguageSelectText`); uses a
+                    // 10 ms quiesce window so brief gaps between consecutive cold-JIT
+                    // compiles do not leak premature VSync ticks. Zero cost on warm PPTC
+                    // or once past initial boot (`boot_frames >= 40`).
+                    if Self::defer_boot_jit_burst(boot_frames, &stop_thread, &sleep_timer) {
                         next_vsync_wall =
                             std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
                     }

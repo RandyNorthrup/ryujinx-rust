@@ -9,8 +9,11 @@
 //! a key from the (decrypted) key area or, for title-key content, the decrypted
 //! title key. Corresponds to C# `LibHac.Tools.FsSystem.NcaUtils.Nca`.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::bktr::{
-    BktrSection, CompressedBlockCache, CompressedSection, CompressionInfo, PatchInfo,
+    BktrSection, CompressedBlockCache, CompressedSection, CompressionInfo, PatchInfo, SparseInfo,
+    SparseSection,
 };
 use crate::crypto::{
     aes128_ctr, aes128_ecb_decrypt_block, aes128_xts_decrypt_nintendo, verify_rsa2048_pss_sha256,
@@ -94,6 +97,8 @@ pub struct NcaSection {
     pub fs_type: FsType,
     /// Body encryption.
     pub encryption: EncryptionType,
+    /// Metadata hash type (`fs_header[0x05]`: `0` = None, `1` = `HierarchicalIntegrity`).
+    pub meta_data_hash_type: u8,
     /// Offset of the actual file-system data within the (decrypted) section,
     /// past any hash/integrity layer described by the FS header.
     pub data_offset: u64,
@@ -103,6 +108,10 @@ pub struct NcaSection {
     section_ctr: u64,
     /// Optional BKTR patch info (`fs_header[0x100..0x140]`) for update NCAs.
     pub patch_info: Option<PatchInfo>,
+    /// Optional FW 9.0.0+ sparse-storage info (`fs_header[0x148..0x178]`).
+    pub sparse_info: Option<SparseInfo>,
+    /// Lazily parsed sparse bucket tree so random reads avoid re-parsing metadata.
+    sparse_cache: Arc<OnceLock<SparseSection>>,
     /// Optional FW 14.0.0+ compression info (`fs_header[0x178..0x1A0]`).
     pub compression_info: Option<CompressionInfo>,
 }
@@ -207,11 +216,29 @@ impl Nca {
             .get(0..HEADER_SIZE)
             .ok_or(NcaError::Truncated)?
             .to_vec();
-        aes128_xts_decrypt_nintendo(&k1, &k2, &mut header, 0, SECTOR_SIZE)
+        // Decrypt main header (sectors 0..2 = 0x000..0x400) first so we can check
+        // NCA3 vs NCA2 before decrypting the 4 FsHeaders at 0x400..0xC00.
+        aes128_xts_decrypt_nintendo(&k1, &k2, &mut header[0..0x400], 0, SECTOR_SIZE)
             .map_err(|_| NcaError::HeaderCrypto)?;
 
         let magic = &header[0x200..0x204];
-        if magic != b"NCA3" && magic != b"NCA2" {
+        if magic == b"NCA3" {
+            aes128_xts_decrypt_nintendo(&k1, &k2, &mut header[0x400..HEADER_SIZE], 2, SECTOR_SIZE)
+                .map_err(|_| NcaError::HeaderCrypto)?;
+        } else if magic == b"NCA2" {
+            // NCA2 encrypts each 0x200-byte FsHeader independently starting at sector 0.
+            for i in 0..SECTION_COUNT {
+                let off = 0x400 + i * SECTOR_SIZE;
+                aes128_xts_decrypt_nintendo(
+                    &k1,
+                    &k2,
+                    &mut header[off..off + SECTOR_SIZE],
+                    0,
+                    SECTOR_SIZE,
+                )
+                .map_err(|_| NcaError::HeaderCrypto)?;
+            }
+        } else {
             return Err(NcaError::BadMagic);
         }
 
@@ -258,6 +285,24 @@ impl Nca {
             header_sig1,
             signed_header,
         })
+    }
+
+    /// Constructs a minimal `Nca` for unit tests in sibling modules.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn test_dummy(body_key: [u8; 16]) -> Self {
+        Self {
+            content_type: ContentType::Program,
+            title_id: 0,
+            key_generation: 0,
+            rights_id: [0; 16],
+            content_size: 0,
+            sections: Vec::new(),
+            body_key,
+            xts_key: [0; 32],
+            header_sig1: [0; 256],
+            signed_header: [0; 0x200],
+        }
     }
 
     /// Raw 16-byte AES-128-CTR / BKTR body key for this NCA.
@@ -369,18 +414,24 @@ impl Nca {
             }
 
             let offset = u64::from(start_block) * SECTOR_SIZE as u64;
-            let size = u64::from(end_block - start_block) * SECTOR_SIZE as u64;
+            let block_count = end_block
+                .checked_sub(start_block)
+                .ok_or(NcaError::Truncated)?;
+            let size = u64::from(block_count) * SECTOR_SIZE as u64;
 
             let fs_header_off = 0x400 + i * SECTOR_SIZE;
             let fs_type = fs_type_from_byte(header[fs_header_off + 0x02]);
             let hash_type = header[fs_header_off + 0x03];
             let encryption = encryption_from_byte(header[fs_header_off + 0x04]);
+            let meta_data_hash_type = header[fs_header_off + 0x05];
             let section_ctr = read_u64(header, fs_header_off + 0x140).ok_or(NcaError::Truncated)?;
             let patch_info = if encryption == EncryptionType::Bktr {
                 PatchInfo::parse(&header[fs_header_off + 0x100..fs_header_off + 0x140])
             } else {
                 None
             };
+            let sparse_info =
+                SparseInfo::parse(&header[fs_header_off + 0x148..fs_header_off + 0x178]);
             let compression_info =
                 CompressionInfo::parse(&header[fs_header_off + 0x178..fs_header_off + 0x1A0]);
             let (data_offset, data_size) =
@@ -392,10 +443,13 @@ impl Nca {
                 size,
                 fs_type,
                 encryption,
+                meta_data_hash_type,
                 data_offset,
                 data_size,
                 section_ctr,
                 patch_info,
+                sparse_info,
+                sparse_cache: Arc::new(OnceLock::new()),
                 compression_info,
             });
         }
@@ -419,7 +473,10 @@ impl Nca {
             2 | 5 => {
                 let layer_count =
                     read_u32(header, superblock + 0x24).ok_or(NcaError::Truncated)? as usize;
-                let last = layer_count.checked_sub(1).ok_or(NcaError::Truncated)?;
+                if layer_count == 0 || layer_count > 5 {
+                    return Err(NcaError::Truncated);
+                }
+                let last = layer_count - 1;
                 let entry = superblock + 0x28 + last * 0x10;
                 let offset = read_u64(header, entry).ok_or(NcaError::Truncated)?;
                 let size = read_u64(header, entry + 8).ok_or(NcaError::Truncated)?;
@@ -532,8 +589,68 @@ impl Nca {
             .ok_or(NcaError::NoSection)?;
         let len = u64::try_from(buf.len()).map_err(|_| NcaError::Truncated)?;
         let end = section_offset.checked_add(len).ok_or(NcaError::Truncated)?;
-        if end > section.size {
+        if section.sparse_info.is_none() && end > section.size {
             return Err(NcaError::Truncated);
+        }
+        if let Some(sparse_info) = section.sparse_info {
+            // HOS `NcaFileSystemDriver::CreateSparseStorage`:
+            // 1. Sparse metadata lives at `sparse_info.physical_offset + meta_offset`,
+            //    encrypted with `upper_iv.generation = (sparse_info.generation as u32) << 16`.
+            // 2. `SparseStorage` sits BELOW the section cipher (`AesCtrStorage` / `AesXtsStorage`),
+            //    so populated chunks are copied raw from `physical_offset + entry.physical_offset`,
+            //    holes are zeroed, and the virtual slice is then decrypted at `section.offset + section_offset`.
+            let sparse = if let Some(cached) = section.sparse_cache.get() {
+                cached
+            } else {
+                let meta_ctr_upper = (section.section_ctr & 0xFFFF_FFFF_0000_0000)
+                    | (u64::from(sparse_info.generation) << 16);
+                let parsed = SparseSection::open_with_reader(sparse_info, |meta_off, out| {
+                    let abs = sparse_info
+                        .physical_offset
+                        .checked_add(meta_off)
+                        .ok_or(NcaError::Truncated)?;
+                    match section.encryption {
+                        EncryptionType::None => {
+                            let start = usize::try_from(abs).map_err(|_| NcaError::Truncated)?;
+                            let stop = start.checked_add(out.len()).ok_or(NcaError::Truncated)?;
+                            out.copy_from_slice(data.get(start..stop).ok_or(NcaError::Truncated)?);
+                            Ok(())
+                        }
+                        EncryptionType::Ctr | EncryptionType::Bktr => {
+                            ctr_read_range(&self.body_key, meta_ctr_upper, data, abs, out)
+                        }
+                        EncryptionType::Xts => {
+                            let rel = abs.checked_sub(section.offset).ok_or(NcaError::Truncated)?;
+                            xts_read_range(&self.xts_key, data, section.offset, rel, out)
+                        }
+                        EncryptionType::Unknown(_) => Err(NcaError::UnsupportedEncryption),
+                    }
+                })?;
+                let _ = section.sparse_cache.set(parsed);
+                section.sparse_cache.get().ok_or(NcaError::Truncated)?
+            };
+
+            sparse.read_range_with_reader(section_offset, buf, |phys, out| {
+                let start = usize::try_from(phys).map_err(|_| NcaError::Truncated)?;
+                let stop = start.checked_add(out.len()).ok_or(NcaError::Truncated)?;
+                out.copy_from_slice(data.get(start..stop).ok_or(NcaError::Truncated)?);
+                Ok(())
+            })?;
+
+            match section.encryption {
+                EncryptionType::None => Ok(()),
+                EncryptionType::Ctr => {
+                    let abs = section
+                        .offset
+                        .checked_add(section_offset)
+                        .ok_or(NcaError::Truncated)?;
+                    ctr_decrypt_in_place(&self.body_key, section.section_ctr, abs, buf);
+                    Ok(())
+                }
+                EncryptionType::Xts => xts_decrypt_in_place(&self.xts_key, section_offset, buf),
+                _ => Err(NcaError::UnsupportedEncryption),
+            }?;
+            return Ok(());
         }
         let abs = section
             .offset
@@ -575,10 +692,38 @@ impl Nca {
             .map(|s| s.data_size)
     }
 
-    /// On-demand read of section `index`'s file-system data: decrypt
-    /// `[offset, offset + buf.len())` of the FS data into `buf`, seeking directly
-    /// into the AES-CTR stream so a multi-GB `RomFS` is never decrypted whole
-    /// (only the touched 16-byte blocks are processed). `data` is the NCA bytes.
+    /// Reads raw (pre-LZ4) FS-data bytes `[offset, offset + buf.len())` of section
+    /// `index`, applying sparse-storage translation and section decryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcaError`] if the section is missing, out of bounds, or unsupported.
+    pub fn read_section_fs_raw_range(
+        &self,
+        data: &[u8],
+        index: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), NcaError> {
+        let section = self
+            .sections
+            .iter()
+            .find(|s| s.index == index)
+            .ok_or(NcaError::NoSection)?;
+        let len = u64::try_from(buf.len()).map_err(|_| NcaError::Truncated)?;
+        let end = offset.checked_add(len).ok_or(NcaError::Truncated)?;
+        if end > section.data_size {
+            return Err(NcaError::Truncated);
+        }
+        let sec_off = section
+            .data_offset
+            .checked_add(offset)
+            .ok_or(NcaError::Truncated)?;
+        self.read_section_raw_range(data, index, sec_off, buf)
+    }
+
+    /// On-demand read of section `index`'s file-system data: transparently handles
+    /// FW 9.0.0+ sparse storage, section decryption, and FW 14.0.0+ LZ4 compression.
     ///
     /// # Errors
     ///
@@ -597,36 +742,12 @@ impl Nca {
             .iter()
             .find(|s| s.index == index)
             .ok_or(NcaError::NoSection)?;
-        let len = u64::try_from(buf.len()).map_err(|_| NcaError::Truncated)?;
-        let end = offset.checked_add(len).ok_or(NcaError::Truncated)?;
-        if end > section.data_size {
-            return Err(NcaError::Truncated);
+        if section.compression_info.is_some() {
+            let compressed = CompressedSection::open(self, data, index)?;
+            let mut cache = CompressedBlockCache::default();
+            return compressed.read_fs_range_cached(self, data, offset, buf, &mut cache);
         }
-        // Byte offset of the requested FS bytes within the (encrypted) NCA file.
-        let abs = section
-            .offset
-            .checked_add(section.data_offset)
-            .and_then(|v| v.checked_add(offset))
-            .ok_or(NcaError::Truncated)?;
-        match section.encryption {
-            EncryptionType::None => {
-                let start = usize::try_from(abs).map_err(|_| NcaError::Truncated)?;
-                let stop = start.checked_add(buf.len()).ok_or(NcaError::Truncated)?;
-                buf.copy_from_slice(data.get(start..stop).ok_or(NcaError::Truncated)?);
-            }
-            EncryptionType::Xts => {
-                let sec_off = section
-                    .data_offset
-                    .checked_add(offset)
-                    .ok_or(NcaError::Truncated)?;
-                xts_read_range(&self.xts_key, data, section.offset, sec_off, buf)?;
-            }
-            EncryptionType::Ctr => {
-                ctr_read_range(&self.body_key, section.section_ctr, data, abs, buf)?;
-            }
-            _ => return Err(NcaError::UnsupportedEncryption),
-        }
-        Ok(())
+        self.read_section_fs_raw_range(data, index, offset, buf)
     }
 }
 
@@ -681,6 +802,46 @@ fn ctr_read_range(
     let mut tmp = data.get(start..stop).ok_or(NcaError::Truncated)?.to_vec();
     let ctr = build_ctr(section_ctr, aligned);
     aes128_ctr(body_key, &ctr, &mut tmp);
+    buf.copy_from_slice(&tmp[lead..lead + buf.len()]);
+    Ok(())
+}
+
+/// Decrypts `buf` in-place with AES-128-CTR at NCA-file virtual offset `abs`.
+fn ctr_decrypt_in_place(body_key: &[u8; 16], section_ctr: u64, abs: u64, buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    let aligned = abs & !0xF;
+    let lead = usize::try_from(abs - aligned).unwrap_or(0);
+    let mut tmp = vec![0u8; lead + buf.len()];
+    tmp[lead..].copy_from_slice(buf);
+    let ctr = build_ctr(section_ctr, aligned);
+    aes128_ctr(body_key, &ctr, &mut tmp);
+    buf.copy_from_slice(&tmp[lead..]);
+}
+
+/// Decrypts `buf` in-place with Nintendo AES-128-XTS at section-relative `section_rel_offset`.
+fn xts_decrypt_in_place(
+    xts_key: &[u8; 32],
+    section_rel_offset: u64,
+    buf: &mut [u8],
+) -> Result<(), NcaError> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let sector_sz = SECTOR_SIZE as u64;
+    let first_sector = section_rel_offset / sector_sz;
+    let lead = usize::try_from(section_rel_offset % sector_sz).map_err(|_| NcaError::Truncated)?;
+    let total_bytes = lead.checked_add(buf.len()).ok_or(NcaError::Truncated)?;
+    let sector_count = total_bytes.div_ceil(SECTOR_SIZE);
+    let read_len = sector_count
+        .checked_mul(SECTOR_SIZE)
+        .ok_or(NcaError::Truncated)?;
+    let mut tmp = vec![0u8; read_len];
+    tmp[lead..lead + buf.len()].copy_from_slice(buf);
+    let (k1, k2) = split_key32(xts_key);
+    aes128_xts_decrypt_nintendo(&k1, &k2, &mut tmp, u128::from(first_sector), SECTOR_SIZE)
+        .map_err(|_| NcaError::HeaderCrypto)?;
     buf.copy_from_slice(&tmp[lead..lead + buf.len()]);
     Ok(())
 }

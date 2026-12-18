@@ -33,27 +33,24 @@ pub fn get_render_enable(
 }
 
 /// Checks if the counter value at `gpu_va` is non-zero.
+///
+/// When a pending GPU counter event exists in [`CounterCache`], flushes it and
+/// writes back the resolved counter first; otherwise reads guest memory directly
+/// so CPU-, compute-, or semaphore-written predicates are evaluated accurately
+/// instead of silently culling geometry.
 fn counter_non_zero(memory_manager: &MemoryManager, gpu_va: u64) -> ConditionalRenderEnabled {
-    let evt = memory_manager.counter_cache().find_event(gpu_va);
-
-    match evt {
-        None => ConditionalRenderEnabled::False,
-        Some(evt) => {
-            // Host conditional rendering (GPU-side, evaluated from the query
-            // object) is not yet wired -- it needs the Pipeline trait to accept
-            // a `dyn CounterEvent` (`try_host_conditional_rendering_value`).
-            // Until then we take the correct CPU path: flush the query to
-            // resolve it, write the resolved result back to guest memory (the
-            // write-back sweep -- the role of C#'s `resultHandler`), then read it.
-            evt.flush();
-            memory_manager.flush_counter_writebacks();
-            let value: u64 = unsafe { memory_manager.read_val(gpu_va, true) };
-            if value != 0 {
-                ConditionalRenderEnabled::True
-            } else {
-                ConditionalRenderEnabled::False
-            }
-        }
+    if let Some(evt) = memory_manager.counter_cache().find_event(gpu_va) {
+        evt.flush();
+    }
+    memory_manager.flush_counter_writebacks();
+    if !memory_manager.is_mapped(gpu_va) {
+        return ConditionalRenderEnabled::False;
+    }
+    let value: u64 = unsafe { memory_manager.read_val(gpu_va, true) };
+    if value != 0 {
+        ConditionalRenderEnabled::True
+    } else {
+        ConditionalRenderEnabled::False
     }
 }
 

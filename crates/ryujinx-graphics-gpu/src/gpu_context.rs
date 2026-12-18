@@ -711,6 +711,7 @@ pub(crate) mod tests {
     pub struct MockTexture {
         width: i32,
         height: i32,
+        format: ryujinx_graphics_gal::Format,
         data: Arc<Mutex<Vec<u8>>>,
     }
 
@@ -719,6 +720,7 @@ pub(crate) mod tests {
             Self {
                 width: 1,
                 height: 1,
+                format: ryujinx_graphics_gal::Format::R8G8B8A8Unorm,
                 data: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -729,8 +731,13 @@ pub(crate) mod tests {
             Self {
                 width: info.width.max(1),
                 height: info.height.max(1),
+                format: info.format,
                 data: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        pub(crate) const fn format(&self) -> ryujinx_graphics_gal::Format {
+            self.format
         }
     }
     pub struct MockProgram;
@@ -986,6 +993,7 @@ pub(crate) mod tests {
             Self {
                 width: info.width.max(1),
                 height: info.height.max(1),
+                format: info.format,
                 data: Arc::clone(&self.data),
             }
         }

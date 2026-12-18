@@ -15,8 +15,8 @@
 use crate::integration::AudioMemoryManager;
 use crate::renderer::dsp::{
     AdpcmLoopContext, BiquadFilter, BiquadState, UpsamplerBufferState, adpcm_data_size,
-    adpcm_max_samples, decode_adpcm_slice, nibbles_from_sample_count, resample_low_quality,
-    saturate_to_i16, upsample,
+    adpcm_max_samples, decode_adpcm_slice, nibbles_from_sample_count, resample_default_quality,
+    resample_high_quality, resample_low_quality, saturate_to_i16, upsample,
 };
 use crate::renderer::effect::{
     CompressorEffect, DelayEffect, LimiterEffect, ReverbEarlyMode, ReverbEffect, ReverbLateMode,
@@ -28,9 +28,10 @@ use crate::renderer::parameter::voice::{
 };
 use crate::renderer::parameter::{
     AudioRendererConfiguration, EffectInParameter, EffectOutStatus, EffectType,
-    MemoryPoolInParameter, MixParameter, SampleFormat, SinkInParameter, SinkType, UpdateDataHeader,
-    VoiceChannelResourceInParameter, VoiceInParameter, WaveBufferInternal, compressor_parameters,
-    delay_parameters, limiter_parameters, reverb_parameter,
+    MemoryPoolInParameter, MixParameter, SampleFormat, SampleRateConversionQuality,
+    SinkInParameter, SinkType, UpdateDataHeader, VoiceChannelResourceInParameter, VoiceInParameter,
+    WaveBufferInternal, compressor_parameters, delay_parameters, limiter_parameters,
+    reverb_parameter,
 };
 use crate::renderer::server::behaviour::BehaviourInfo;
 use crate::renderer::server::splitter::{DestinationLayout, SplitterContext};
@@ -217,21 +218,50 @@ fn parse_reverb3d_as_reverb(data: &[u8]) -> Option<ReverbParameter> {
     })
 }
 
-/// Applies an in-place per-channel effect (limiter/compressor) to the first
-/// `channels` mix buffers.
-fn process_in_place<F: FnMut(&mut [&mut [f32]])>(
+/// Extracts `(inputs, outputs)` mix-buffer indices from an effect's standard
+/// `Input[6]` (`data[0..6]`) / `Output[6]` (`data[6..12]`) wire header.
+///
+/// Falls back to identity `[0..channels]` when a multi-channel synthetic test
+/// leaves the entire 12-byte channel map zeroed.
+fn effect_channel_routing(data: &[u8], channels: usize) -> (Vec<usize>, Vec<usize>) {
+    let channels = channels.min(6);
+    if data.len() < 12
+        || (channels > 1
+            && data[0..channels].iter().all(|&b| b == 0)
+            && data[6..6 + channels].iter().all(|&b| b == 0))
+    {
+        return ((0..channels).collect(), (0..channels).collect());
+    }
+    let inputs = (0..channels).map(|c| usize::from(data[c])).collect();
+    let outputs = (0..channels).map(|c| usize::from(data[6 + c])).collect();
+    (inputs, outputs)
+}
+
+/// Applies an in-place per-channel effect (`Delay`/`Limiter`/`Compressor`)
+/// honoring its explicit `Input[6]` -> `Output[6]` mix-buffer routing.
+fn process_routed_in_place<F: FnMut(&mut [&mut [f32]])>(
+    data: &[u8],
     channels: usize,
     mix_buffers: &mut [Vec<f32>],
     mut process: F,
 ) {
-    if channels == 0 || mix_buffers.len() < channels {
+    if channels == 0 || mix_buffers.is_empty() {
         return;
     }
-    let mut refs: Vec<&mut [f32]> = mix_buffers[..channels]
-        .iter_mut()
-        .map(Vec::as_mut_slice)
-        .collect();
-    process(&mut refs);
+    let (in_map, out_map) = effect_channel_routing(data, channels);
+    if in_map.iter().any(|&i| i >= mix_buffers.len())
+        || out_map.iter().any(|&o| o >= mix_buffers.len())
+    {
+        return;
+    }
+    let mut work: Vec<Vec<f32>> = in_map.iter().map(|&i| mix_buffers[i].clone()).collect();
+    {
+        let mut refs: Vec<&mut [f32]> = work.iter_mut().map(Vec::as_mut_slice).collect();
+        process(&mut refs);
+    }
+    for (buf, &out_idx) in work.into_iter().zip(&out_map) {
+        mix_buffers[out_idx] = buf;
+    }
 }
 
 /// Applies `EffectType::BiquadFilter` using `BiquadFilterEffectParameter1`
@@ -472,20 +502,25 @@ fn apply_effect(
             let Some(params) = delay_parameters(&effect.specific_data) else {
                 return;
             };
-            if !matches!(params.channel_count, 1 | 2) {
+            if !matches!(params.channel_count, 1 | 2 | 4 | 6) {
                 return;
             }
-            if !matches!(instance, EffectInstance::Delay(_)) {
+            let rebuild = !matches!(
+                instance,
+                EffectInstance::Delay(d) if d.channel_count() == params.channel_count
+            );
+            if rebuild {
                 *instance = EffectInstance::Delay(Box::new(DelayEffect::new(params)));
+            } else if let EffectInstance::Delay(delay) = instance {
+                delay.update_parameter(params);
             }
             if let EffectInstance::Delay(delay) = instance {
-                if mix_buffers.len() >= params.channel_count {
-                    let mut channels: Vec<&mut [f32]> = mix_buffers[..params.channel_count]
-                        .iter_mut()
-                        .map(Vec::as_mut_slice)
-                        .collect();
-                    delay.process(&mut channels);
-                }
+                process_routed_in_place(
+                    &effect.specific_data,
+                    params.channel_count,
+                    mix_buffers,
+                    |refs| delay.process(refs),
+                );
             }
         }
         EffectType::Reverb | EffectType::Reverb3d => {
@@ -498,21 +533,41 @@ fn apply_effect(
                 return;
             };
             let channels = params.channel_count;
-            if !matches!(channels, 1 | 2 | 4 | 6) || mix_buffers.len() < channels {
+            if !matches!(channels, 1 | 2 | 4 | 6) || mix_buffers.is_empty() {
                 return;
             }
-            if !matches!(instance, EffectInstance::Reverb(_)) {
+            let (in_map, out_map) = effect_channel_routing(&effect.specific_data, channels);
+            if in_map.iter().any(|&i| i >= mix_buffers.len())
+                || out_map.iter().any(|&o| o >= mix_buffers.len())
+            {
+                return;
+            }
+            let rebuild = !matches!(
+                instance,
+                EffectInstance::Reverb(r) if r.channel_count() == channels
+            );
+            if rebuild {
                 *instance =
                     EffectInstance::Reverb(Box::new(ReverbEffect::new(&params, long_pre_delay)));
+            } else if let EffectInstance::Reverb(reverb) = instance {
+                reverb.update_parameter(&params);
             }
             if let EffectInstance::Reverb(reverb) = instance {
-                let inputs: Vec<Vec<f32>> = mix_buffers[..channels].to_vec();
-                let input_refs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
-                let mut output_refs: Vec<&mut [f32]> = mix_buffers[..channels]
-                    .iter_mut()
-                    .map(Vec::as_mut_slice)
+                let inputs: Vec<Vec<f32>> =
+                    in_map.iter().map(|&i| mix_buffers[i].clone()).collect();
+                let mut outputs: Vec<Vec<f32>> = in_map
+                    .iter()
+                    .map(|&i| vec![0.0; mix_buffers[i].len()])
                     .collect();
-                reverb.process(&input_refs, &mut output_refs);
+                {
+                    let input_refs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+                    let mut output_refs: Vec<&mut [f32]> =
+                        outputs.iter_mut().map(Vec::as_mut_slice).collect();
+                    reverb.process(&input_refs, &mut output_refs);
+                }
+                for (buf, &out_idx) in outputs.into_iter().zip(&out_map) {
+                    mix_buffers[out_idx] = buf;
+                }
             }
         }
         EffectType::Limiter => {
@@ -520,11 +575,19 @@ fn apply_effect(
                 return;
             };
             let channels = params.channel_count;
-            if !matches!(instance, EffectInstance::Limiter(_)) {
+            let rebuild = !matches!(
+                instance,
+                EffectInstance::Limiter(l) if l.channel_count() == channels
+            );
+            if rebuild {
                 *instance = EffectInstance::Limiter(Box::new(LimiterEffect::new(params)));
+            } else if let EffectInstance::Limiter(limiter) = instance {
+                limiter.update_parameter(params);
             }
             if let EffectInstance::Limiter(limiter) = instance {
-                process_in_place(channels, mix_buffers, |refs| limiter.process(refs));
+                process_routed_in_place(&effect.specific_data, channels, mix_buffers, |refs| {
+                    limiter.process(refs);
+                });
             }
         }
         EffectType::Compressor => {
@@ -532,11 +595,19 @@ fn apply_effect(
                 return;
             };
             let channels = params.channel_count;
-            if !matches!(instance, EffectInstance::Compressor(_)) {
+            let rebuild = !matches!(
+                instance,
+                EffectInstance::Compressor(c) if c.channel_count() == channels
+            );
+            if rebuild {
                 *instance = EffectInstance::Compressor(Box::new(CompressorEffect::new(params)));
+            } else if let EffectInstance::Compressor(compressor) = instance {
+                compressor.update_parameter(params);
             }
             if let EffectInstance::Compressor(compressor) = instance {
-                process_in_place(channels, mix_buffers, |refs| compressor.process(refs));
+                process_routed_in_place(&effect.specific_data, channels, mix_buffers, |refs| {
+                    compressor.process(refs);
+                });
             }
         }
         EffectType::CaptureBuffer => {
@@ -1858,7 +1929,7 @@ fn read_streaming_ring_samples(
 /// ring directly from guest memory (decoding only the samples required for this
 /// frame), resamples by the pitch/sample-rate ratio, applies per-voice biquad
 /// filters, and mixes into the target mix buffers.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_voice(
     voice: &mut VoiceServerState,
     render_rate: u32,
@@ -1935,9 +2006,14 @@ fn render_voice(
                 *dst = f32::from(s);
             }
         } else {
-            // Compute exact source samples consumed by `resample_low_quality`,
-            // stream those advancing the real state, then probe 2 look-ahead
-            // samples with a copy of the state (zero double decoding).
+            // Compute exact source samples consumed by the resampler, stream
+            // those advancing the real state, then probe look-ahead samples
+            // matching the voice's configured SRC quality (zero double decoding).
+            let lookahead = match voice.src_quality {
+                SampleRateConversionQuality::High => 8,
+                SampleRateConversionQuality::Default => 4,
+                SampleRateConversionQuality::Low => 2,
+            };
             let mut sim_frac = voice.playback[channel].fraction;
             let mut consumed = 0usize;
             for _ in 0..sample_count {
@@ -1946,7 +2022,7 @@ fn render_voice(
                 consumed += num_traits::cast::<f32, usize>(step).unwrap_or(0);
                 sim_frac -= step;
             }
-            source_scratch.resize(consumed + 2, 0);
+            source_scratch.resize(consumed + lookahead, 0);
             if consumed > 0 {
                 read_streaming_ring_samples(
                     voice.sample_format,
@@ -1980,14 +2056,28 @@ fn render_voice(
                 adpcm_coefficients.as_ref(),
                 memory,
                 &mut raw_scratch,
-                &mut source_scratch[consumed..consumed + 2],
+                &mut source_scratch[consumed..consumed + lookahead],
             );
-            let _ = resample_low_quality(
-                &mut scratch,
-                &source_scratch,
-                ratio,
-                &mut voice.playback[channel].fraction,
-            );
+            let _ = match voice.src_quality {
+                SampleRateConversionQuality::High => resample_high_quality(
+                    &mut scratch,
+                    &source_scratch,
+                    ratio,
+                    &mut voice.playback[channel].fraction,
+                ),
+                SampleRateConversionQuality::Default => resample_default_quality(
+                    &mut scratch,
+                    &source_scratch,
+                    ratio,
+                    &mut voice.playback[channel].fraction,
+                ),
+                SampleRateConversionQuality::Low => resample_low_quality(
+                    &mut scratch,
+                    &source_scratch,
+                    ratio,
+                    &mut voice.playback[channel].fraction,
+                ),
+            };
         }
 
         if channel == 0 {

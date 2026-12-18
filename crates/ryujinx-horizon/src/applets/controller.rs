@@ -76,11 +76,11 @@ impl ControllerApplet {
 
     /// Builds a `ControllerSupportResultInfo` (12 bytes: `PlayerCount` sbyte, 3
     /// padding, `SelectedId` u32, `Result` u32 = success).
-    fn build_result(&self, player_count: i8) -> Vec<u8> {
+    fn build_result(player_count: i8, selected_id: u32) -> Vec<u8> {
         let mut response = Vec::with_capacity(12);
         response.extend_from_slice(&player_count.to_le_bytes()); // PlayerCount (sbyte)
         response.extend_from_slice(&[0u8; 3]); // padding
-        response.extend_from_slice(&self.outcome.primary_npad_id.to_le_bytes()); // SelectedId
+        response.extend_from_slice(&selected_id.to_le_bytes()); // SelectedId
         response.extend_from_slice(&0u32.to_le_bytes()); // Result (success)
         response
     }
@@ -128,8 +128,15 @@ impl IApplet for ControllerApplet {
             (player_min, player_max)
         };
         let player_count = self.outcome.player_count.clamp(min.min(max), min.max(max));
+        // If the game specifically requests Handheld-only style (bit 1 = 0x2),
+        // report `NpadIdType::Handheld` (`0x20`) instead of Player 1 (`0`).
+        let selected_id = if npad_style_set == (1 << 1) && self.outcome.primary_npad_id == 0 {
+            0x20
+        } else {
+            self.outcome.primary_npad_id
+        };
 
-        normal.push(self.build_result(player_count));
+        normal.push(Self::build_result(player_count, selected_id));
         self.state_changed.signal();
         RESULT_SUCCESS
     }

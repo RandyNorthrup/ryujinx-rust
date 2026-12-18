@@ -54,6 +54,7 @@ pub fn get_spirv_built_in(io_variable: IoVariable) -> Option<(spirv::BuiltIn, Ag
             AggregateType::VECTOR4 | AggregateType::FP32,
         ),
         IoVariable::PrimitiveId => (spirv::BuiltIn::PrimitiveId, AggregateType::S32),
+        IoVariable::SampleId => (spirv::BuiltIn::SampleId, AggregateType::S32),
         IoVariable::SubgroupEqMask => (
             spirv::BuiltIn::SubgroupEqMask,
             AggregateType::VECTOR4 | AggregateType::U32,

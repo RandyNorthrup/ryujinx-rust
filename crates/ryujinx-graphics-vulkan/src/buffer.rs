@@ -181,27 +181,51 @@ impl VulkanBuffer {
         self.used_ranges.push((sub_id, start, end));
     }
 
-    /// Returns `true` if `[offset, offset + len)` overlaps any unretired GPU
-    /// reference (`sub_id > retired`), lazily pruning retired entries.
-    fn is_range_in_use(&mut self, retired: u64, offset: usize, len: usize) -> bool {
+    /// Returns `Some((max_sub_id, covered_in_current))` if `[offset, offset + len)`
+    /// overlaps any unretired GPU reference (`sub_id > retired`), lazily pruning
+    /// retired entries. `covered_in_current` is `true` when the entire target
+    /// interval is already marked used in `current_sub`.
+    fn range_in_use_state(
+        &mut self,
+        retired: u64,
+        current_sub: u64,
+        offset: usize,
+        len: usize,
+    ) -> Option<(u64, bool)> {
         if self.whole_used_submission > retired {
-            return true;
+            return Some((
+                self.whole_used_submission,
+                self.whole_used_submission >= current_sub,
+            ));
         }
         let end = offset.saturating_add(len).min(self.size);
         if offset >= end {
-            return false;
+            return None;
         }
-        let mut in_use = false;
+        let mut max_sub = 0u64;
+        let mut covered_in_current = false;
         self.used_ranges.retain(|&(s, rs, re)| {
             if s <= retired {
                 return false;
             }
             if offset < re && end > rs {
-                in_use = true;
+                if s > max_sub {
+                    max_sub = s;
+                }
+                if s == current_sub && offset >= rs && end <= re {
+                    covered_in_current = true;
+                }
             }
             true
         });
-        in_use
+        (max_sub > 0).then_some((max_sub, covered_in_current))
+    }
+
+    /// Returns `true` if `[offset, offset + len)` overlaps any unretired GPU
+    /// reference (`sub_id > retired`), lazily pruning retired entries.
+    fn is_range_in_use(&mut self, retired: u64, offset: usize, len: usize) -> bool {
+        self.range_in_use_state(retired, u64::MAX, offset, len)
+            .is_some()
     }
 
     /// Write `data` at `offset` (clamped to the buffer's bounds).
@@ -314,9 +338,12 @@ impl BufferRegistry {
         let t_prof =
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         let dev = self.attached_device();
-        let retired = dev
-            .as_ref()
-            .map_or(u64::MAX, |d| d.retired_submission_id_fast());
+        let (current_sub, retired) = dev.as_ref().map_or((0, u64::MAX), |d| {
+            (
+                d.current_submission_id_fast(),
+                d.retired_submission_id_fast(),
+            )
+        });
         let in_use_info = {
             let mut buffers = self.buffers.lock().expect("buffers");
             let Some(buffer) = buffers.get_mut(&handle.as_raw()) else {
@@ -327,42 +354,60 @@ impl BufferRegistry {
                 return;
             }
             let len = end - offset;
-            let res = if buffer.is_range_in_use(retired, offset, len) {
-                Some((buffer.handle(), len))
+            let res = if let Some((max_sub, covered_in_current)) =
+                buffer.range_in_use_state(retired, current_sub, offset, len)
+            {
+                Some((buffer.handle(), len, max_sub, covered_in_current))
             } else {
                 buffer.write(offset, &data[..len]);
+                if let (Some(device), Some(alloc)) = (dev.as_ref(), buffer.allocation.as_ref()) {
+                    device.flush_allocation(alloc, offset as u64, len as u64);
+                }
                 None
             };
             drop(buffers);
             res
         };
 
-        if let (Some((vk_buf, len)), Some(device)) = (in_use_info, dev) {
-            // Reclaim any already-signaled fences non-blockingly: a ring-buffer
-            // slot from a finished frame may already be safe for direct memcpy.
-            let new_retired = device.recorder().reclaim_nonblocking(&device);
-            if new_retired > retired {
-                let mut buffers = self.buffers.lock().expect("buffers");
-                if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
-                    if !buffer.is_range_in_use(new_retired, offset, len) {
-                        buffer.write(offset, &data[..len]);
-                        if let Some(t0) = t_prof {
-                            ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
-                                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                                false,
-                            );
+        if let (Some((vk_buf, len, max_sub, covered_in_current)), Some(device)) = (in_use_info, dev)
+        {
+            // Only poll fences when every referencing submission is already
+            // submitted (`max_sub < current_sub`); a range referenced by the
+            // still-recording command buffer (`max_sub >= current_sub`) cannot
+            // possibly have retired yet.
+            let new_retired = if max_sub < current_sub {
+                let polled = device.recorder().reclaim_nonblocking(&device);
+                if polled > retired {
+                    let mut buffers = self.buffers.lock().expect("buffers");
+                    if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
+                        if !buffer.is_range_in_use(polled, offset, len) {
+                            buffer.write(offset, &data[..len]);
+                            if let Some(alloc) = buffer.allocation.as_ref() {
+                                device.flush_allocation(alloc, offset as u64, len as u64);
+                            }
+                            if let Some(t0) = t_prof {
+                                ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
+                                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                    false,
+                                );
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
-            }
+                polled
+            } else {
+                retired
+            };
 
             let slice = &data[..len];
             let sub_id = Self::record_gpu_buffer_update(&device, vk_buf, offset as u64, slice);
             if let Some(sub_id) = sub_id {
-                let mut buffers = self.buffers.lock().expect("buffers");
-                if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
-                    buffer.mark_range_used(sub_id, new_retired, offset, len);
+                if !(covered_in_current && sub_id == current_sub) {
+                    let mut buffers = self.buffers.lock().expect("buffers");
+                    if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
+                        buffer.mark_range_used(sub_id, new_retired, offset, len);
+                    }
                 }
             }
             if let Some(t0) = t_prof {
@@ -467,6 +512,9 @@ impl BufferRegistry {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, len);
         }
+        if let Some((_, ref alloc)) = dedicated {
+            device.flush_allocation(alloc, 0, len as u64);
+        }
         let region = vk::BufferCopy::default()
             .src_offset(staging_offset)
             .dst_offset(offset)
@@ -511,7 +559,8 @@ impl BufferRegistry {
     /// in flight, so GPU writes (compute / TF / copies) are visible to CPU reads.
     #[must_use]
     pub fn get_data(&self, handle: BufferHandle, offset: usize, size: usize) -> Vec<u8> {
-        if let Some(device) = self.attached_device() {
+        let attached = self.attached_device();
+        if let Some(device) = attached.as_ref() {
             let needs_flush = device.recorder().has_pending_work();
             if needs_flush {
                 let _ = device.flush_and_wait();
@@ -521,7 +570,16 @@ impl BufferRegistry {
             .lock()
             .expect("buffers")
             .get(&handle.as_raw())
-            .map_or_else(Vec::new, |buffer| buffer.read(offset, size))
+            .map_or_else(Vec::new, |buffer| {
+                if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref())
+                {
+                    let end = offset.saturating_add(size).min(buffer.size);
+                    if offset < end {
+                        device.invalidate_allocation(alloc, offset as u64, (end - offset) as u64);
+                    }
+                }
+                buffer.read(offset, size)
+            })
     }
 
     /// Fill `size` bytes at `offset` of `handle` with the 32-bit `value`
@@ -539,7 +597,12 @@ impl BufferRegistry {
             };
             if let Some((vk_buf, buf_size)) = target {
                 let end = offset.saturating_add(size).min(buf_size);
-                let fill_size = end.saturating_sub(offset) & !3usize;
+                let total_len = end.saturating_sub(offset);
+                if total_len == 0 {
+                    return;
+                }
+                let fill_size = total_len & !3usize;
+                let tail_len = total_len - fill_size;
                 if fill_size > 0 && offset % 4 == 0 {
                     let dev = device.device();
                     let pre = vk::BufferMemoryBarrier::default()
@@ -604,6 +667,44 @@ impl BufferRegistry {
                             .get_mut(&handle.as_raw())
                         {
                             b.mark_range_used(sub_id, retired, offset, fill_size);
+                        }
+                        // Handle 1..=3 trailing bytes when `total_len` is not 4-byte aligned.
+                        if tail_len > 0 {
+                            let bytes = value.to_le_bytes();
+                            let tail_off = offset + fill_size;
+                            if let Some(tail_sub) = Self::record_gpu_buffer_update(
+                                &device,
+                                vk_buf,
+                                tail_off as u64,
+                                &bytes[..tail_len],
+                            ) {
+                                if let Some(b) = self
+                                    .buffers
+                                    .lock()
+                                    .expect("buffers")
+                                    .get_mut(&handle.as_raw())
+                                {
+                                    b.mark_range_used(tail_sub, retired, tail_off, tail_len);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                } else {
+                    // Unaligned offset or < 4 bytes: issue ordered GPU staging copy.
+                    let bytes = value.to_le_bytes();
+                    let data: Vec<u8> = (0..total_len).map(|i| bytes[i % 4]).collect();
+                    if let Some(sub_id) =
+                        Self::record_gpu_buffer_update(&device, vk_buf, offset as u64, &data)
+                    {
+                        let retired = device.retired_submission_id_fast();
+                        if let Some(b) = self
+                            .buffers
+                            .lock()
+                            .expect("buffers")
+                            .get_mut(&handle.as_raw())
+                        {
+                            b.mark_range_used(sub_id, retired, offset, total_len);
                         }
                         return;
                     }

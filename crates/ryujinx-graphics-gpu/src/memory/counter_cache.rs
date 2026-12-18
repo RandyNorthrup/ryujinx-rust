@@ -72,37 +72,26 @@ impl CounterCache {
     /// Flushes the counter event at `gpu_va` if one exists.
     ///
     /// Returns `true` if a counter was found (and flushed), `false` otherwise.
-    ///
-    /// The `index > 0` guard (rather than `>= 0`) is a faithful port of C#
-    /// `CounterCache.FindAndFlush`, which also skips a match at index 0 -- so the
-    /// lowest-address counter is intentionally not flushed here, matching upstream
-    /// behaviour byte-for-byte. Do not "correct" it to `>= 0` without changing C#.
     #[must_use]
     pub fn find_and_flush(&self, gpu_va: u64) -> bool {
         let items = self.items.lock();
-        match binary_search(&items, gpu_va) {
-            // See the doc note: `index > 0` mirrors C# (skips the index-0 match).
-            Ok(index) if index > 0 => {
-                if let Some(ref evt) = items[index].event {
-                    evt.flush();
-                }
-                true
+        if let Ok(index) = binary_search(&items, gpu_va) {
+            if let Some(ref evt) = items[index].event {
+                evt.flush();
             }
-            _ => false,
+            true
+        } else {
+            false
         }
     }
 
     /// Finds the counter event at `gpu_va`, if any.
-    ///
-    /// As in [`find_and_flush`](Self::find_and_flush), the `index > 0` guard is a
-    /// faithful port of C# `CounterCache.FindEvent` (the index-0 match is skipped).
     #[must_use]
     pub fn find_event(&self, gpu_va: u64) -> Option<Arc<dyn CounterEvent>> {
         let items = self.items.lock();
         match binary_search(&items, gpu_va) {
-            // `index > 0` mirrors C# (skips the index-0 match); see the doc note.
-            Ok(index) if index > 0 => items[index].event.clone(),
-            _ => None,
+            Ok(index) => items[index].event.clone(),
+            Err(_) => None,
         }
     }
 

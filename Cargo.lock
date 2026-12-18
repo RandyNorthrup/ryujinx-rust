@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "armeilleure"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5084,7 +5084,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "ryujinx"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "armeilleure",
@@ -5125,7 +5125,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-audio"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5144,7 +5144,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-common"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5174,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-cpu"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "armeilleure",
  "libc",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-device"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-gal"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5215,7 +5215,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-gpu"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "brotli",
@@ -5241,7 +5241,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-host1x"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "mockall",
  "ryujinx-common",
@@ -5251,7 +5251,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-nvdec"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "ffmpeg-next",
@@ -5266,7 +5266,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-opengl"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5287,7 +5287,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-renderdoc"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "libc",
  "ryujinx-common",
@@ -5297,7 +5297,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-shader"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5312,7 +5312,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-texture"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "num-traits",
@@ -5324,7 +5324,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-vic"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "mockall",
@@ -5339,7 +5339,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-video"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "ryujinx-common",
@@ -5348,7 +5348,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-graphics-vulkan"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "ash",
  "bitflags 2.11.0",
@@ -5368,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-hle"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "armeilleure",
  "bitflags 2.11.0",
@@ -5410,7 +5410,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-hle-macros"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5419,7 +5419,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5450,7 +5450,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon-common"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -5458,7 +5458,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon-kernel-macros"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5467,7 +5467,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-horizon-macros"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5476,7 +5476,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-input"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "gilrs",
@@ -5492,7 +5492,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-kernel"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "proptest",
@@ -5504,7 +5504,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-libhac"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "aes",
  "byteorder",
@@ -5530,7 +5530,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-locale-macros"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5541,7 +5541,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-memory"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.11.0",
  "byteorder",
@@ -5560,7 +5560,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-sdl3-common"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "ryujinx-common",
  "sdl3",
@@ -5570,7 +5570,7 @@ dependencies = [
 
 [[package]]
 name = "ryujinx-shader-tools"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5949,7 +5949,7 @@ dependencies = [
 
 [[package]]
 name = "spv-generator"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "rspirv",

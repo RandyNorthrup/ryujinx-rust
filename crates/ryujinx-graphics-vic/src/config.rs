@@ -36,10 +36,12 @@ pub const SLOTS: usize = 8;
 
 const OUTPUT_CONFIG: usize = 0x10;
 const OUTPUT_SURFACE_CONFIG: usize = 0x20;
+const OUT_COLOR_MATRIX: usize = 0x30;
 const SLOTS_BASE: usize = 0x90;
 const SLOT_STRIDE: usize = 0xB0;
 const SLOT_SURFACE_CONFIG: usize = 0x40;
 const SLOT_COLOR_MATRIX: usize = 0x60;
+const SLOT_BLENDING: usize = 0xA0;
 
 fn read_word(buf: &[u8], byte_offset: usize) -> u64 {
     u64::from_le_bytes(
@@ -57,10 +59,23 @@ fn field_u16(word: u64, bit: u32, len: u32) -> u16 {
     u16::try_from(extract(word, bit, len)).expect("a <=16-bit field fits in u16")
 }
 
-/// The output target rectangle (port of the used `OutputConfig` fields). Edges
-/// are inclusive on the right/bottom (the engine adds one).
+/// The output target rectangle, background color, and orientation flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OutputConfig {
+    /// Background alpha (10-bit).
+    pub background_alpha: u16,
+    /// Background red/luma (10-bit).
+    pub background_r: u16,
+    /// Background green/U (10-bit).
+    pub background_g: u16,
+    /// Background blue/V (10-bit).
+    pub background_b: u16,
+    /// Flip final output horizontally.
+    pub output_flip_x: bool,
+    /// Flip final output vertically.
+    pub output_flip_y: bool,
+    /// Transpose final output `(x, y) <-> (y, x)`.
+    pub output_transpose: bool,
     /// Target rectangle left edge.
     pub left: u32,
     /// Target rectangle right edge (inclusive).
@@ -73,8 +88,16 @@ pub struct OutputConfig {
 
 impl OutputConfig {
     fn parse(buf: &[u8], base: usize) -> Self {
+        let w0 = read_word(buf, base);
         let w1 = read_word(buf, base + 8);
         Self {
+            background_alpha: field_u16(w0, 6, 10),
+            background_r: field_u16(w0, 16, 10),
+            background_g: field_u16(w0, 26, 10),
+            background_b: field_u16(w0, 36, 10),
+            output_flip_x: extract_bit(w0, 48),
+            output_flip_y: extract_bit(w0, 49),
+            output_transpose: extract_bit(w0, 50),
             left: field_u32(w1, 64, 14),
             right: field_u32(w1, 80, 14),
             top: field_u32(w1, 96, 14),
@@ -286,7 +309,7 @@ impl SlotFieldFlags {
     }
 }
 
-/// A slot's processing configuration (port of the used `SlotConfig` fields).
+/// A slot's processing configuration (port of `SlotConfig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SlotConfig {
     /// Whether this slot contributes to the composite.
@@ -301,6 +324,26 @@ pub struct SlotConfig {
     pub soft_clamp_low: u16,
     /// Upper soft-clamp bound for output components.
     pub soft_clamp_high: u16,
+    /// 10-bit planar/constant alpha (`word2` bits 160..170).
+    pub planar_alpha: u16,
+    /// Whether `planar_alpha` replaces per-pixel source alpha (`word2` bit 170).
+    pub constant_alpha: bool,
+    /// 14.16 fixed-point source crop rectangle left edge.
+    pub source_rect_left: u32,
+    /// 14.16 fixed-point source crop rectangle right edge.
+    pub source_rect_right: u32,
+    /// 14.16 fixed-point source crop rectangle top edge.
+    pub source_rect_top: u32,
+    /// 14.16 fixed-point source crop rectangle bottom edge.
+    pub source_rect_bottom: u32,
+    /// Per-slot destination rectangle left edge.
+    pub dst_rect_left: u32,
+    /// Per-slot destination rectangle right edge (inclusive).
+    pub dst_rect_right: u32,
+    /// Per-slot destination rectangle top edge.
+    pub dst_rect_top: u32,
+    /// Per-slot destination rectangle bottom edge (inclusive).
+    pub dst_rect_bottom: u32,
 }
 
 impl SlotConfig {
@@ -308,6 +351,9 @@ impl SlotConfig {
         let w0 = read_word(buf, base);
         let w1 = read_word(buf, base + 8);
         let w2 = read_word(buf, base + 16);
+        let w4 = read_word(buf, base + 32);
+        let w5 = read_word(buf, base + 40);
+        let w6 = read_word(buf, base + 48);
         let mut flags = 0u8;
         if extract_bit(w0, 6) {
             flags |= SlotFieldFlags::IS_EVEN;
@@ -328,6 +374,85 @@ impl SlotConfig {
             deinterlace_mode: field_u32(w1, 104, 4),
             soft_clamp_low: field_u16(w2, 128, 10),
             soft_clamp_high: field_u16(w2, 138, 10),
+            planar_alpha: field_u16(w2, 160, 10),
+            constant_alpha: extract_bit(w2, 170),
+            source_rect_left: field_u32(w4, 256, 30),
+            source_rect_right: field_u32(w4, 288, 30),
+            source_rect_top: field_u32(w5, 320, 30),
+            source_rect_bottom: field_u32(w5, 352, 30),
+            dst_rect_left: field_u32(w6, 384, 14),
+            dst_rect_right: field_u32(w6, 400, 14),
+            dst_rect_top: field_u32(w6, 416, 14),
+            dst_rect_bottom: field_u32(w6, 432, 14),
+        }
+    }
+}
+
+/// Per-slot alpha blending configuration (`BlendingSlotStruct` at slot `+0xA0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct BlendingSlotConfig {
+    /// Blend constant `K1` (10-bit).
+    pub alpha_k1: u16,
+    /// Blend constant `K2` (10-bit).
+    pub alpha_k2: u16,
+    /// Source color blend factor selector (`0..=7`).
+    pub src_fact_c: u8,
+    /// Destination color blend factor selector (`0..=7`).
+    pub dst_fact_c: u8,
+    /// Source alpha blend factor selector (`0..=7`).
+    pub src_fact_a: u8,
+    /// Destination alpha blend factor selector (`0..=7`).
+    pub dst_fact_a: u8,
+    /// Channel override values (10-bit).
+    pub override_r: u16,
+    /// Channel override green.
+    pub override_g: u16,
+    /// Channel override blue.
+    pub override_b: u16,
+    /// Channel override alpha.
+    pub override_a: u16,
+    /// Whether to override red.
+    pub use_override_r: bool,
+    /// Whether to override green.
+    pub use_override_g: bool,
+    /// Whether to override blue.
+    pub use_override_b: bool,
+    /// Whether to override alpha.
+    pub use_override_a: bool,
+    /// Channel write masks (true = suppress write to channel).
+    pub mask_r: bool,
+    /// Channel mask green.
+    pub mask_g: bool,
+    /// Channel mask blue.
+    pub mask_b: bool,
+    /// Channel mask alpha.
+    pub mask_a: bool,
+}
+
+impl BlendingSlotConfig {
+    fn parse(buf: &[u8], base: usize) -> Self {
+        let w0 = read_word(buf, base);
+        let w1 = read_word(buf, base + 8);
+        Self {
+            alpha_k1: field_u16(w0, 0, 10),
+            alpha_k2: field_u16(w0, 16, 10),
+            src_fact_c: u8::try_from(field_u32(w0, 32, 3)).unwrap_or(0),
+            dst_fact_c: u8::try_from(field_u32(w0, 36, 3)).unwrap_or(0),
+            src_fact_a: u8::try_from(field_u32(w0, 40, 3)).unwrap_or(0),
+            dst_fact_a: u8::try_from(field_u32(w0, 44, 3)).unwrap_or(0),
+            override_r: field_u16(w1, 66, 10),
+            override_g: field_u16(w1, 76, 10),
+            override_b: field_u16(w1, 86, 10),
+            override_a: field_u16(w1, 96, 10),
+            use_override_r: extract_bit(w1, 108),
+            use_override_g: extract_bit(w1, 109),
+            use_override_b: extract_bit(w1, 110),
+            use_override_a: extract_bit(w1, 111),
+            mask_r: extract_bit(w1, 112),
+            mask_g: extract_bit(w1, 113),
+            mask_b: extract_bit(w1, 114),
+            mask_a: extract_bit(w1, 115),
         }
     }
 }
@@ -372,8 +497,8 @@ impl SlotSurfaceConfig {
     }
 }
 
-/// One composite slot: its config, source-surface description, and the
-/// colour-conversion matrix applied to it.
+/// One composite slot: its config, source-surface description, color matrix,
+/// and alpha blending parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SlotInfo {
     /// Processing configuration.
@@ -382,6 +507,8 @@ pub struct SlotInfo {
     pub surface_config: SlotSurfaceConfig,
     /// Colour-conversion matrix.
     pub color_matrix: ColorMatrix,
+    /// Alpha blending and channel override configuration.
+    pub blending: BlendingSlotConfig,
 }
 
 impl SlotInfo {
@@ -390,6 +517,7 @@ impl SlotInfo {
             config: SlotConfig::parse(buf, base),
             surface_config: SlotSurfaceConfig::parse(buf, base + SLOT_SURFACE_CONFIG),
             color_matrix: ColorMatrix::parse(&buf[base + SLOT_COLOR_MATRIX..]).unwrap_or_default(),
+            blending: BlendingSlotConfig::parse(buf, base + SLOT_BLENDING),
         }
     }
 }
@@ -397,10 +525,12 @@ impl SlotInfo {
 /// The parsed VIC config struct.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigStruct {
-    /// The output target rectangle.
+    /// The output target rectangle, background color, and flip/transpose flags.
     pub output_config: OutputConfig,
     /// The output surface description.
     pub output_surface_config: OutputSurfaceConfig,
+    /// Optional output-stage color conversion matrix (`0x30`).
+    pub out_color_matrix: ColorMatrix,
     /// The eight composite slots.
     pub slots: [SlotInfo; SLOTS],
 }
@@ -416,6 +546,7 @@ impl ConfigStruct {
         Some(Self {
             output_config: OutputConfig::parse(buf, OUTPUT_CONFIG),
             output_surface_config: OutputSurfaceConfig::parse(buf, OUTPUT_SURFACE_CONFIG),
+            out_color_matrix: ColorMatrix::parse(&buf[OUT_COLOR_MATRIX..]).unwrap_or_default(),
             slots: core::array::from_fn(|i| SlotInfo::parse(buf, SLOTS_BASE + i * SLOT_STRIDE)),
         })
     }

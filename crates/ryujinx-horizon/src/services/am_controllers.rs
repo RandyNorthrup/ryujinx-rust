@@ -174,7 +174,9 @@ impl IpcService for ISelfController {
             //   100     SetAlbumImageTakenNotificationEnabled
             //   130     SetRecordVolumeMuted
             // (the setters' values are write-only on hardware too -- never read).
-            0..=2 | 10..=14 | 16 | 19 | 50 | 65 | 100 | 130 => ServiceReply::ok(vec![]),
+            0..=2 | 10..=16 | 19 | 20 | 50 | 51 | 60 | 61 | 64 | 65 | 72 | 100 | 110 | 130 => {
+                ServiceReply::ok(vec![])
+            }
             3 => self.enter_fatal_section(),
             4 => self.leave_fatal_section(),
             // GetLibraryAppletLaunchableEvent (9) -> handle<copy>.
@@ -196,6 +198,8 @@ impl IpcService for ISelfController {
             }
             // GetIdleTimeDetectionExtension() -> u32.
             63 => ServiceReply::ok(self.idle_time_detection_extension.to_le_bytes().to_vec()),
+            // GetCurrentIlluminance(66) -> f32 lux (ambient daylight).
+            66 => ServiceReply::ok(10_000f32.to_le_bytes().to_vec()),
             // IsIlluminanceAvailable() -> bool (always available).
             67 => ServiceReply::ok(vec![1]),
             // SetAutoSleepDisabled(u8).
@@ -219,8 +223,8 @@ impl IpcService for ISelfController {
                 }
                 ServiceReply::ok(vec![])
             }
-            // GetAccumulatedSuspendedTickValue() -> u64 (0 -- never suspended here).
-            90 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
+            // GetAccumulatedSuspendedTickValue(90) / GetAppletResourceUserIdOfCallerApplet(140) -> u64 (0).
+            90 | 140 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
             // GetAccumulatedSuspendedTickChangedEvent() -> handle<copy>.
             91 => self.event_reply(self.accumulated_suspended_tick_changed_event.clone()),
             // SaveCurrentScreenshot(s32 album_report_option).
@@ -303,6 +307,8 @@ impl IpcService for IAudioController {
                 self.transparent_volume_rate = rate;
                 ServiceReply::ok(vec![])
             }
+            // GetAppletResourceUserIdOfCallerApplet(140) -> u64 (0).
+            140 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -329,8 +335,12 @@ impl IpcService for IWindowController {
         match ctx.command_id {
             // GetAppletResourceUserId() -> nn::applet::AppletResourceUserId (i64).
             1 => ServiceReply::ok(self.applet_resource_user_id.to_le_bytes().to_vec()),
-            // AcquireForegroundRights().
-            10 => ServiceReply::ok(vec![]),
+            // AcquireForegroundRights(10) / ReleaseForegroundRights(11) /
+            // RejectToChangeIntoBackground(12) / SetAppletWindowVisibility(20) /
+            // SetAppletGpuTimeSlice(21).
+            10..=12 | 20 | 21 => ServiceReply::ok(vec![]),
+            // GetAppletResourceUserIdOfCallerApplet(140) -> u64 (0).
+            140 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -412,6 +422,8 @@ impl IpcService for IDisplayController {
             15 => self.release(false),
             16 => self.acquire(true),
             18 => self.acquire(false),
+            // GetAppletResourceUserIdOfCallerApplet(140) -> u64 (0).
+            140 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

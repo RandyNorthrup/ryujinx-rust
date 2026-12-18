@@ -132,6 +132,29 @@ impl CompressorEffect {
         }
     }
 
+    /// Configured channel count.
+    #[must_use]
+    pub const fn channel_count(&self) -> usize {
+        self.params.channel_count
+    }
+
+    /// Dynamically updates compressor parameters while preserving live gain and
+    /// level detector envelopes.
+    pub fn update_parameter(&mut self, params: CompressorParameters) {
+        let ratio_inverse = 1.0 / params.ratio.max(1.0e-4);
+        let makeup_gain = if params.makeup_gain_enabled {
+            (params.threshold * 0.5).mul_add(ratio_inverse - 1.0, -3.0)
+        } else {
+            0.0
+        };
+        self.ratio_inverse = ratio_inverse;
+        self.gain_reduction_slope = (1.0 - ratio_inverse) / CHANNEL_COUNT_MAX_F;
+        self.knee_low = params.threshold - KNEE_HALF_WIDTH;
+        self.knee_high = params.threshold + KNEE_HALF_WIDTH;
+        self.output_gain_linear = decibel_to_linear(params.output_gain + makeup_gain);
+        self.params = params;
+    }
+
     /// The target gain (linear) for a detector level `y` (dB). Below the knee
     /// the gain is unity; above the upper knee it follows the ratio line; inside
     /// the knee it follows the quadratic soft knee.

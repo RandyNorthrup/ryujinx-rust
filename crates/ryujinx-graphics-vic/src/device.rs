@@ -17,18 +17,18 @@ use ryujinx_graphics_texture::layout_converter::{
 };
 use ryujinx_graphics_texture::size_calculator::get_block_linear_texture_size;
 
-use crate::blender::blend_one;
+use crate::blender::{apply_output_postprocess, blend_slot, fill_background};
 use crate::common::pitch;
 use crate::config::{
     CONFIG_STRUCT_SIZE, ConfigStruct, DeinterlaceMode, FrameFormat, OutputConfig,
     OutputSurfaceConfig, SlotConfig, SlotFieldFlags, SlotInfo,
 };
 use crate::format::PixelFormat;
-use crate::reader::read_nv12;
+use crate::reader::{read_nv12, read_nv21, read_rgba, read_yuv420_3plane};
 use crate::registers::VicRegisters;
 use crate::scaler::{deinterlace_bob, deinterlace_motion_adaptive, deinterlace_weave};
 use crate::surface::{Rectangle, Surface};
-use crate::writer::{write_a8b8g8r8, write_a8r8g8b8, write_nv12};
+use crate::writer::{write_a8b8g8r8, write_a8r8g8b8, write_nv12, write_nv21, write_yuv420_3plane};
 
 /// Converts a `u32` field to `usize` (always lossless on the supported targets).
 fn usz(value: u32) -> usize {
@@ -154,7 +154,9 @@ impl<M: DeviceMemory> VicDevice<M> {
         let out_width = usz(config.output_surface_config.surface_width) + 1;
         let out_height = usz(config.output_surface_config.surface_height) + 1;
         let mut output = Surface::new(out_width, out_height);
+        fill_background(&mut output, &config.output_config);
 
+        let rect = target_rect(&config.output_config, out_width, out_height);
         for (slot_index, slot) in config.slots.iter().enumerate() {
             if !slot.config.slot_enable {
                 continue;
@@ -162,17 +164,18 @@ impl<M: DeviceMemory> VicDevice<M> {
             let Some(source) = self.read_source(slot, slot_index) else {
                 continue;
             };
-            let rect = target_rect(&config.output_config, out_width, out_height);
-            blend_one(
+            blend_slot(
                 &mut output,
                 &source,
+                &slot.config,
                 &slot.color_matrix,
-                slot.config.soft_clamp_low,
-                slot.config.soft_clamp_high,
+                &slot.blending,
                 rect,
             );
         }
 
+        let output =
+            apply_output_postprocess(output, &config.output_config, &config.out_color_matrix);
         self.write_output(&output, &config.output_surface_config);
         true
     }
@@ -213,8 +216,16 @@ impl<M: DeviceMemory> VicDevice<M> {
             return false;
         }
         if slot.color_matrix.is_enabled()
+            || config.out_color_matrix.is_enabled()
+            || config.output_config.output_flip_x
+            || config.output_config.output_flip_y
+            || config.output_config.output_transpose
             || slot.config.soft_clamp_low != 0
             || slot.config.soft_clamp_high < 0x3fc
+            || (slot.config.source_rect_right > slot.config.source_rect_left
+                && slot.config.source_rect_bottom > slot.config.source_rect_top)
+            || slot.config.dst_rect_right > 0
+            || slot.config.dst_rect_bottom > 0
         {
             return false;
         }
@@ -368,18 +379,17 @@ impl<M: DeviceMemory> VicDevice<M> {
         true
     }
 
-    /// Reads an NV12 source surface for `slot` from guest memory (with full
-    /// field/interlaced deinterlacing per C# `SurfaceReader.ReadBuffer`).
-    /// Returns `None` for unsupported formats.
+    /// Reads a source surface for `slot` from guest memory (supports NV12,
+    /// NV21, 3-plane I420, and RGBA/BGRA/RGBX/BGRX, with deinterlacing).
     fn read_source(&self, slot: &SlotInfo, slot_index: usize) -> Option<Surface> {
         let surface_config = &slot.surface_config;
-        if PixelFormat::from_u32(surface_config.pixel_format) != Some(PixelFormat::Y8V8U8N420) {
+        let Some(fmt) = PixelFormat::from_u32(surface_config.pixel_format) else {
             tracing::warn!(
                 format = surface_config.pixel_format,
                 "VIC: unsupported input format"
             );
             return None;
-        }
+        };
 
         let gob = 1usize << surface_config.block_height;
         let linear = surface_config.block_kind == 0;
@@ -391,51 +401,129 @@ impl<M: DeviceMemory> VicDevice<M> {
         let frame_format = FrameFormat::from_u32(slot.config.frame_format);
         let height_shift = usize::from(frame_format.is_field());
 
-        let luma_layout = PlaneLayout {
-            width: luma_width,
-            height: luma_height,
-            bytes_per_pixel: 1,
-            gob,
-            linear,
-        };
-        let chroma_layout = PlaneLayout {
-            width: chroma_width,
-            height: chroma_height,
-            bytes_per_pixel: 2,
-            gob,
-            linear,
-        };
-
-        let y_plane = self.read_slot_plane(&slot.config, slot_index, true, &luma_layout);
-        let uv_plane = self.read_slot_plane(&slot.config, slot_index, false, &chroma_layout);
-
-        Some(read_nv12(
-            &y_plane,
-            pitch(luma_width, 1),
-            &uv_plane,
-            pitch(chroma_width, 2),
-            luma_width,
-            luma_height << height_shift,
-        ))
+        match fmt {
+            PixelFormat::A8B8G8R8
+            | PixelFormat::A8R8G8B8
+            | PixelFormat::X8B8G8R8
+            | PixelFormat::X8R8G8B8 => {
+                let rgba_layout = PlaneLayout {
+                    width: luma_width,
+                    height: luma_height,
+                    bytes_per_pixel: 4,
+                    gob,
+                    linear,
+                };
+                let plane = self.read_slot_plane(&slot.config, slot_index, 0, &rgba_layout);
+                let swap_rb = matches!(fmt, PixelFormat::A8R8G8B8 | PixelFormat::X8R8G8B8);
+                let opaque = matches!(fmt, PixelFormat::X8B8G8R8 | PixelFormat::X8R8G8B8);
+                Some(read_rgba(
+                    &plane,
+                    pitch(luma_width, 4),
+                    luma_width,
+                    luma_height << height_shift,
+                    swap_rb,
+                    opaque,
+                ))
+            }
+            PixelFormat::Y8V8U8N420 | PixelFormat::Y8U8V8N420 => {
+                let luma_layout = PlaneLayout {
+                    width: luma_width,
+                    height: luma_height,
+                    bytes_per_pixel: 1,
+                    gob,
+                    linear,
+                };
+                let chroma_layout = PlaneLayout {
+                    width: chroma_width,
+                    height: chroma_height,
+                    bytes_per_pixel: 2,
+                    gob,
+                    linear,
+                };
+                let y_plane = self.read_slot_plane(&slot.config, slot_index, 0, &luma_layout);
+                let uv_plane = self.read_slot_plane(&slot.config, slot_index, 1, &chroma_layout);
+                if fmt == PixelFormat::Y8U8V8N420 {
+                    Some(read_nv21(
+                        &y_plane,
+                        pitch(luma_width, 1),
+                        &uv_plane,
+                        pitch(chroma_width, 2),
+                        luma_width,
+                        luma_height << height_shift,
+                    ))
+                } else {
+                    Some(read_nv12(
+                        &y_plane,
+                        pitch(luma_width, 1),
+                        &uv_plane,
+                        pitch(chroma_width, 2),
+                        luma_width,
+                        luma_height << height_shift,
+                    ))
+                }
+            }
+            PixelFormat::Y8U8V8P420 => {
+                let luma_layout = PlaneLayout {
+                    width: luma_width,
+                    height: luma_height,
+                    bytes_per_pixel: 1,
+                    gob,
+                    linear,
+                };
+                let chroma_layout = PlaneLayout {
+                    width: chroma_width,
+                    height: chroma_height,
+                    bytes_per_pixel: 1,
+                    gob,
+                    linear,
+                };
+                let y_plane = self.read_slot_plane(&slot.config, slot_index, 0, &luma_layout);
+                let u_plane = self.read_slot_plane(&slot.config, slot_index, 1, &chroma_layout);
+                let v_plane = self.read_slot_plane(&slot.config, slot_index, 2, &chroma_layout);
+                Some(read_yuv420_3plane(
+                    &y_plane,
+                    pitch(luma_width, 1),
+                    &u_plane,
+                    pitch(chroma_width, 1),
+                    &v_plane,
+                    pitch(chroma_width, 1),
+                    luma_width,
+                    luma_height << height_shift,
+                ))
+            }
+        }
     }
 
-    /// Reads one plane (luma or chroma) for `slot_index`, applying strided
-    /// field placement and deinterlacing when `frame_format` is a field or
-    /// interlaced format. Port of C# `SurfaceReader.ReadBuffer`.
+    /// Reads one plane (`plane_idx`: 0 = luma/RGBA, 1 = `chroma_u`/UV, 2 = `chroma_v`)
+    /// for `slot_index`, applying strided field placement and deinterlacing.
     fn read_slot_plane(
         &self,
         config: &SlotConfig,
         slot_index: usize,
-        is_luma: bool,
+        plane_idx: u8,
         layout: &PlaneLayout,
     ) -> Vec<u8> {
+        let is_luma = plane_idx == 0;
         let frame_format = FrameFormat::from_u32(config.frame_format);
         let is_field = frame_format.is_field();
-        let is_top_field = frame_format.is_top_field(is_luma);
+        let is_top_field = if frame_format.is_interlaced() {
+            let is_current_top = if is_luma {
+                config.field_flags.contains(SlotFieldFlags::IS_EVEN)
+            } else {
+                config.field_flags.contains(SlotFieldFlags::CHROMA_EVEN)
+            };
+            is_current_top ^ frame_format.is_interlaced_bottom_first()
+        } else {
+            frame_format.is_top_field(is_luma)
+        };
         let stride = pitch(layout.width, layout.bytes_per_pixel);
         let plane_addr = |frame_idx: usize| {
             let offs = self.registers.surface_offsets(slot_index, frame_idx);
-            if is_luma { offs.luma } else { offs.chroma_u }
+            match plane_idx {
+                0 => offs.luma,
+                1 => offs.chroma_u,
+                _ => offs.chroma_v,
+            }
         };
 
         let mut buffer = if is_field {
@@ -446,11 +534,25 @@ impl<M: DeviceMemory> VicDevice<M> {
         };
 
         if is_field || frame_format.is_interlaced() {
+            let extract_comp_field = |full: Vec<u8>| -> Vec<u8> {
+                if is_field {
+                    return full;
+                }
+                // For full-frame interlaced inputs, extract the complementary half-height field.
+                let start_row = usize::from(is_top_field);
+                let mut half = Vec::with_capacity(full.len() / 2);
+                let mut row = start_row;
+                while (row + 1) * stride <= full.len() {
+                    half.extend_from_slice(&full[row * stride..(row + 1) * stride]);
+                    row += 2;
+                }
+                half
+            };
             let prev = if config
                 .field_flags
                 .contains(SlotFieldFlags::PREV_FIELD_ENABLE)
             {
-                self.read_plane(plane_addr(1), layout)
+                extract_comp_field(self.read_plane(plane_addr(1), layout))
             } else {
                 Vec::new()
             };
@@ -458,7 +560,7 @@ impl<M: DeviceMemory> VicDevice<M> {
                 .field_flags
                 .contains(SlotFieldFlags::NEXT_FIELD_ENABLE)
             {
-                self.read_plane(plane_addr(2), layout)
+                extract_comp_field(self.read_plane(plane_addr(2), layout))
             } else {
                 Vec::new()
             };
@@ -467,21 +569,8 @@ impl<M: DeviceMemory> VicDevice<M> {
                 Some(DeinterlaceMode::Weave) => {
                     deinterlace_weave(&mut buffer, &prev, row_bytes, stride, is_top_field);
                 }
-                Some(DeinterlaceMode::BobField) => {
+                Some(DeinterlaceMode::BobField | DeinterlaceMode::Bob) => {
                     deinterlace_bob(&mut buffer, row_bytes, stride, is_top_field);
-                }
-                Some(DeinterlaceMode::Bob) => {
-                    let is_current_top = if is_luma {
-                        config.field_flags.contains(SlotFieldFlags::IS_EVEN)
-                    } else {
-                        config.field_flags.contains(SlotFieldFlags::CHROMA_EVEN)
-                    };
-                    deinterlace_bob(
-                        &mut buffer,
-                        row_bytes,
-                        stride,
-                        is_current_top ^ frame_format.is_interlaced_bottom_first(),
-                    );
                 }
                 Some(DeinterlaceMode::NewBob | DeinterlaceMode::Disi1) => {
                     deinterlace_motion_adaptive(
@@ -606,17 +695,23 @@ impl<M: DeviceMemory> VicDevice<M> {
             Some(PixelFormat::A8B8G8R8 | PixelFormat::X8B8G8R8) => {
                 self.write_plane(offsets.luma, &write_a8b8g8r8(output), &rgba);
             }
-            Some(PixelFormat::A8R8G8B8) => {
+            Some(PixelFormat::A8R8G8B8 | PixelFormat::X8R8G8B8) => {
                 self.write_plane(offsets.luma, &write_a8r8g8b8(output), &rgba);
             }
-            Some(PixelFormat::Y8V8U8N420) => {
+            Some(PixelFormat::Y8V8U8N420 | PixelFormat::Y8U8V8N420) => {
                 // C# `WriteNv12` sizes the luma/chroma planes from `OutLumaWidth+1`/
                 // `OutChromaWidth+1` (word1), NOT the composited surface size.
                 let luma_w = usz(config.luma_width) + 1;
                 let luma_h = usz(config.luma_height) + 1;
                 let chroma_w = usz(config.chroma_width) + 1;
                 let chroma_h = usz(config.chroma_height) + 1;
-                let (luma, chroma) = write_nv12(output, luma_w, luma_h, chroma_w, chroma_h);
+                let (luma, chroma) = if PixelFormat::from_u32(config.pixel_format)
+                    == Some(PixelFormat::Y8U8V8N420)
+                {
+                    write_nv21(output, luma_w, luma_h, chroma_w, chroma_h)
+                } else {
+                    write_nv12(output, luma_w, luma_h, chroma_w, chroma_h)
+                };
                 let luma_layout = PlaneLayout {
                     width: luma_w,
                     height: luma_h,
@@ -633,6 +728,31 @@ impl<M: DeviceMemory> VicDevice<M> {
                 };
                 self.write_plane(offsets.luma, &luma, &luma_layout);
                 self.write_plane(offsets.chroma_u, &chroma, &chroma_layout);
+            }
+            Some(PixelFormat::Y8U8V8P420) => {
+                let luma_w = usz(config.luma_width) + 1;
+                let luma_h = usz(config.luma_height) + 1;
+                let chroma_w = usz(config.chroma_width) + 1;
+                let chroma_h = usz(config.chroma_height) + 1;
+                let (luma, u_plane, v_plane) =
+                    write_yuv420_3plane(output, luma_w, luma_h, chroma_w, chroma_h);
+                let luma_layout = PlaneLayout {
+                    width: luma_w,
+                    height: luma_h,
+                    bytes_per_pixel: 1,
+                    gob,
+                    linear,
+                };
+                let chroma_layout = PlaneLayout {
+                    width: chroma_w,
+                    height: chroma_h,
+                    bytes_per_pixel: 1,
+                    gob,
+                    linear,
+                };
+                self.write_plane(offsets.luma, &luma, &luma_layout);
+                self.write_plane(offsets.chroma_u, &u_plane, &chroma_layout);
+                self.write_plane(offsets.chroma_v, &v_plane, &chroma_layout);
             }
             None => tracing::warn!(
                 format = config.pixel_format,

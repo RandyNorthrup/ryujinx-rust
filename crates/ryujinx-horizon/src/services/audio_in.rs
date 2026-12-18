@@ -12,6 +12,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use ryujinx_audio::common::SampleFormat;
 use ryujinx_audio::input::{AudioInputManager, AudioInputSystem};
@@ -89,9 +92,37 @@ pub struct AudioIn {
     /// `buffer_tag -> (data_pointer, data_size)`, so a released capture buffer's
     /// guest memory can be filled with the captured samples (silence here).
     pending: HashMap<u64, (u64, u64)>,
+    /// Background 5 ms worker polling `AudioInputSystem::update` so
+    /// `buffer_event` signals while the guest blocks in `svcWaitSynchronization`.
+    worker_stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl AudioIn {
+    fn start_worker(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        self.worker_stop.store(false, Ordering::Release);
+        let system = Arc::clone(&self.system);
+        let stop = Arc::clone(&self.worker_stop);
+        self.worker = std::thread::Builder::new()
+            .name("AudioIn.Update".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    system.update();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .ok();
+    }
+
+    fn stop_worker(&mut self) {
+        self.worker_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
     /// Command 3/7/8/10: queue a capture buffer (read its `AudioUserBuffer`
     /// from `MapAlias` `A` or `AutoSelect` `X` pointer).
     fn append_buffer(&mut self, ctx: &ServiceContext) -> ServiceReply {
@@ -186,11 +217,15 @@ impl IpcService for AudioIn {
             0 => ServiceReply::ok((self.system.state() as u32).to_le_bytes().to_vec()),
             // Start.
             1 => match self.system.start() {
-                Ok(()) => ServiceReply::ok(vec![]),
+                Ok(()) => {
+                    self.start_worker();
+                    ServiceReply::ok(vec![])
+                }
                 Err(err) => ServiceReply::err(map_err(err)),
             },
             // Stop.
             2 => {
+                self.stop_worker();
                 self.system.stop();
                 ServiceReply::ok(vec![])
             }
@@ -232,6 +267,12 @@ impl IpcService for AudioIn {
 
     fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+}
+
+impl Drop for AudioIn {
+    fn drop(&mut self) {
+        self.stop_worker();
     }
 }
 
@@ -303,6 +344,8 @@ impl AudioInManager {
             buffer_event,
             pending_events: Vec::new(),
             pending: HashMap::new(),
+            worker_stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
         }));
 
         // AudioInputConfiguration: SampleRate, ChannelCount, SampleFormat(+pad),

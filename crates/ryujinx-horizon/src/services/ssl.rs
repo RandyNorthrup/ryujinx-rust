@@ -14,8 +14,12 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme, StreamOwned,
+};
 
 use crate::services::bsd::SharedBsdTable;
 use crate::services::{UNKNOWN_COMMAND, result};
@@ -297,6 +301,78 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Custom certificate verifier used ONLY when the guest explicitly clears
+/// `VerifyOption::PeerCa` (bit 0) via `ISslConnection::SetVerifyOption`.
+#[derive(Debug)]
+struct GuestNoVerifyCertVerifier;
+
+impl ServerCertVerifier for GuestNoVerifyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+/// Load system PEM CA certificates when available (Linux/Unix standard bundle
+/// locations) so HTTPS works even when the guest relies on built-in system CAs.
+fn load_system_root_certs(roots: &mut RootCertStore) {
+    const SYSTEM_CA_PATHS: &[&str] = &[
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ];
+    for path in SYSTEM_CA_PATHS {
+        if let Ok(bytes) = std::fs::read(path) {
+            for der in decode_certs(1, &bytes) {
+                let _ = roots.add(CertificateDer::from(der));
+            }
+            if !roots.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
 /// `nn::ssl::sf::ISslConnection` backed by [`rustls::StreamOwned`].
 pub struct SslConnection {
     bsd: SharedBsdTable,
@@ -305,9 +381,14 @@ pub struct SslConnection {
     socket_fd: Option<i32>,
     raw_stream: Option<TcpStream>,
     tls_stream: Option<StreamOwned<ClientConnection, TcpStream>>,
+    peek_buf: Vec<u8>,
     host_name: String,
     verify_option: u32,
     io_mode: u32,
+    session_cache_mode: u32,
+    renegotiation_mode: u32,
+    alpn_protocols: Vec<Vec<u8>>,
+    io_timeout_ms: u32,
     do_not_close_socket: bool,
 }
 
@@ -320,9 +401,14 @@ impl SslConnection {
             socket_fd: None,
             raw_stream: None,
             tls_stream: None,
+            peek_buf: Vec::new(),
             host_name: String::new(),
             verify_option: 3, // PeerCa | HostName
             io_mode: 1,       // Blocking
+            session_cache_mode: 0,
+            renegotiation_mode: 0,
+            alpn_protocols: Vec::new(),
+            io_timeout_ms: 0,
             do_not_close_socket: false,
         }
     }
@@ -353,35 +439,54 @@ impl SslConnection {
     }
 
     fn do_handshake(&mut self) -> Result<(), u32> {
-        if self.tls_stream.is_some() {
-            return Ok(());
+        // Initialize the `StreamOwned` once and store it BEFORE driving
+        // `complete_io`, so a non-blocking `WouldBlock` never drops the live
+        // socket/handshake state on subsequent retries.
+        if self.tls_stream.is_none() {
+            let Some(tcp) = self.raw_stream.take() else {
+                return Err(ssl_result::NO_SOCKET);
+            };
+
+            let mut roots = RootCertStore::empty();
+            for (_, der) in &self.pki.lock().server_certs {
+                let _ = roots.add(CertificateDer::from(der.clone()));
+            }
+            if roots.is_empty() {
+                load_system_root_certs(&mut roots);
+            }
+
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let builder = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|_| ssl_result::CONNECTION_RESET)?;
+            let mut config = if (self.verify_option & 1) == 0 {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(GuestNoVerifyCertVerifier))
+                    .with_no_client_auth()
+            } else {
+                builder.with_root_certificates(roots).with_no_client_auth()
+            };
+            if !self.alpn_protocols.is_empty() {
+                config.alpn_protocols.clone_from(&self.alpn_protocols);
+            }
+
+            let host = if self.host_name.is_empty() {
+                "localhost".to_owned()
+            } else {
+                self.host_name.clone()
+            };
+            let server_name =
+                ServerName::try_from(host).map_err(|_| ssl_result::CONNECTION_RESET)?;
+            let conn = ClientConnection::new(Arc::new(config), server_name)
+                .map_err(|_| ssl_result::CONNECTION_RESET)?;
+            self.tls_stream = Some(StreamOwned::new(conn, tcp));
         }
-        let Some(tcp) = self.raw_stream.take() else {
+
+        let Some(ref mut tls) = self.tls_stream else {
             return Err(ssl_result::NO_SOCKET);
         };
-
-        let mut roots = RootCertStore::empty();
-        for (_, der) in &self.pki.lock().server_certs {
-            let _ = roots.add(CertificateDer::from(der.clone()));
-        }
-
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|_| ssl_result::CONNECTION_RESET)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-
-        let host = if self.host_name.is_empty() {
-            "localhost".to_owned()
-        } else {
-            self.host_name.clone()
-        };
-        let server_name = ServerName::try_from(host).map_err(|_| ssl_result::CONNECTION_RESET)?;
-        let conn = ClientConnection::new(Arc::new(config), server_name)
-            .map_err(|_| ssl_result::CONNECTION_RESET)?;
-        let mut tls = StreamOwned::new(conn, tcp);
         while tls.conn.is_handshaking() {
             if let Err(err) = tls.conn.complete_io(&mut tls.sock) {
                 return Err(if err.kind() == io::ErrorKind::WouldBlock {
@@ -391,7 +496,6 @@ impl SslConnection {
                 });
             }
         }
-        self.tls_stream = Some(tls);
         Ok(())
     }
 }
@@ -502,10 +606,23 @@ impl IpcService for SslConnection {
             },
             // Read(10) -> (u32 read_count, buf)
             10 => {
+                let cap = Self::recv_buf_cap(ctx);
+                if !self.peek_buf.is_empty() {
+                    let take = cap.min(self.peek_buf.len());
+                    let data: Vec<u8> = self.peek_buf.drain(..take).collect();
+                    let mut reply = ServiceReply::ok(
+                        u32::try_from(take)
+                            .unwrap_or(u32::MAX)
+                            .to_le_bytes()
+                            .to_vec(),
+                    );
+                    reply.recv_data = data;
+                    return reply;
+                }
                 let Some(ref mut tls) = self.tls_stream else {
                     return ServiceReply::err(ssl_result::NO_SOCKET);
                 };
-                let mut buf = vec![0u8; Self::recv_buf_cap(ctx)];
+                let mut buf = vec![0u8; cap];
                 match tls.read(&mut buf) {
                     Ok(n) => {
                         buf.truncate(n);
@@ -539,12 +656,76 @@ impl IpcService for SslConnection {
             }
             // Pending(12) -> u32
             12 => {
-                let pending = self
-                    .tls_stream
-                    .as_ref()
-                    .map_or(0u32, |t| u32::from(t.conn.wants_read()));
+                let pending = u32::try_from(self.peek_buf.len()).unwrap_or(u32::MAX).max(
+                    self.tls_stream
+                        .as_ref()
+                        .map_or(0u32, |t| u32::from(t.conn.wants_read())),
+                );
                 ServiceReply::ok(pending.to_le_bytes().to_vec())
             }
+            // Peek(13) -> (u32 peek_count, buf)
+            13 => {
+                let cap = Self::recv_buf_cap(ctx);
+                if self.peek_buf.is_empty() {
+                    let Some(ref mut tls) = self.tls_stream else {
+                        return ServiceReply::err(ssl_result::NO_SOCKET);
+                    };
+                    let mut buf = vec![0u8; cap];
+                    match tls.read(&mut buf) {
+                        Ok(n) => {
+                            buf.truncate(n);
+                            self.peek_buf = buf;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            return ServiceReply::err(ssl_result::WOULD_BLOCK);
+                        }
+                        Err(_) => return ServiceReply::err(ssl_result::CONNECTION_RESET),
+                    }
+                }
+                let take = cap.min(self.peek_buf.len());
+                let mut reply = ServiceReply::ok(
+                    u32::try_from(take)
+                        .unwrap_or(u32::MAX)
+                        .to_le_bytes()
+                        .to_vec(),
+                );
+                reply.recv_data = self.peek_buf[..take].to_vec();
+                reply
+            }
+            // Poll(14)(u32 poll_event, u32 timeout_ms) -> u32 out_event
+            14 => {
+                let requested = ctx
+                    .input
+                    .get(0..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map_or(0, u32::from_le_bytes);
+                let mut ready = requested & 2; // Write ready
+                if (requested & 1) != 0 && (!self.peek_buf.is_empty() || self.tls_stream.is_some())
+                {
+                    ready |= 1;
+                }
+                ServiceReply::ok(ready.to_le_bytes().to_vec())
+            }
+            // GetVerifyCertError(15) / FlushSessionCache(19) / GetCipherInfo(25)
+            15 | 19 | 25 => ServiceReply::ok(vec![]),
+            // GetNeededServerCertBufferSize(16) -> u32
+            16 => ServiceReply::ok(4096u32.to_le_bytes().to_vec()),
+            // SetSessionCacheMode(17) / GetSessionCacheMode(18)
+            17 => {
+                if let Some(bytes) = ctx.input.get(0..4).and_then(|b| b.try_into().ok()) {
+                    self.session_cache_mode = u32::from_le_bytes(bytes);
+                }
+                ServiceReply::ok(vec![])
+            }
+            18 => ServiceReply::ok(self.session_cache_mode.to_le_bytes().to_vec()),
+            // SetRenegotiationMode(20) / GetRenegotiationMode(21)
+            20 => {
+                if let Some(bytes) = ctx.input.get(0..4).and_then(|b| b.try_into().ok()) {
+                    self.renegotiation_mode = u32::from_le_bytes(bytes);
+                }
+                ServiceReply::ok(vec![])
+            }
+            21 => ServiceReply::ok(self.renegotiation_mode.to_le_bytes().to_vec()),
             // SetOption(22) / GetOption(23)
             22 => {
                 if let (Some(opt), Some(val)) = (
@@ -561,6 +742,56 @@ impl IpcService for SslConnection {
                 ServiceReply::ok(vec![])
             }
             23 => ServiceReply::ok(vec![u8::from(self.do_not_close_socket)]),
+            // GetVerifyCertErrors(24) -> (u32 total, u32 written)
+            24 => ServiceReply::ok(vec![0u8; 8]),
+            // SetNextAlpnProto(26)(buf length-prefixed ALPN list)
+            26 => {
+                let raw = Self::read_send_buf(ctx, memory);
+                self.alpn_protocols.clear();
+                let mut i = 0;
+                while i < raw.len() {
+                    let len = usize::from(raw[i]);
+                    i += 1;
+                    if len == 0 || i + len > raw.len() {
+                        break;
+                    }
+                    self.alpn_protocols.push(raw[i..i + len].to_vec());
+                    i += len;
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetNextAlpnProto(27) -> (u32 state, u32 len, buf)
+            27 => {
+                let proto = self
+                    .tls_stream
+                    .as_ref()
+                    .and_then(|t| t.conn.alpn_protocol())
+                    .unwrap_or(&[]);
+                let state = u32::from(!proto.is_empty());
+                let len = u32::try_from(proto.len()).unwrap_or(0);
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&state.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                let mut reply = ServiceReply::ok(out);
+                reply.recv_data = proto.to_vec();
+                reply
+            }
+            // SetIoTimeout(34) / GetIoTimeout(35)
+            34 => {
+                if let Some(bytes) = ctx.input.get(0..4).and_then(|b| b.try_into().ok()) {
+                    self.io_timeout_ms = u32::from_le_bytes(bytes);
+                }
+                ServiceReply::ok(vec![])
+            }
+            35 => ServiceReply::ok(self.io_timeout_ms.to_le_bytes().to_vec()),
+            // Shutdown / close-notify (28..=33, 36)
+            28..=33 | 36 => {
+                if let Some(ref mut tls) = self.tls_stream {
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                }
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
 
-//! Sample-rate conversion for voice playback. Mirrors the low-quality path of
-//! C# `Renderer/Dsp/ResamplerHelper` (the windowed-sinc Default/High qualities
-//! are a follow-up).
+//! Sample-rate conversion for voice playback. Mirrors C#
+//! `Renderer/Dsp/ResamplerHelper`:
+//! - `Low` (`resample_low_quality`): linear interpolation / zero-lag fast path.
+//! - `Default` (`resample_default_quality`): 4-point windowed-sinc polyphase
+//!   interpolation (matching Switch's 4-tap `ResamplerHelper.ResampleDefault`).
+//! - `High` (`resample_high_quality`): 8-point windowed-sinc polyphase
+//!   interpolation (matching Switch's 8-tap `ResamplerHelper.ResampleHigh`).
 //!
 //! The renderer's mix buffers hold sample values as `f32` (the `i16` value
 //! carried as a float, not normalized), so the resampler reads `i16` source
 //! samples and writes value-preserving `f32`.
 
-/// Resamples `input` (`i16` source samples) into `output` at `ratio`.
+use core::f32::consts::PI;
+
+/// Resamples `input` (`i16` source samples) into `output` at `ratio` using
+/// fast 2-point linear interpolation (`SampleRateConversionQuality::Low`).
 ///
 /// `ratio = source_rate / target_rate`; `fraction` is the sub-sample position
 /// carried across calls for drift-free continuity. One output sample is produced
-/// per `output` slot. Mirrors C# `ResamplerHelper.ResampleLowQuality`. Returns
-/// the number of `input` samples consumed (so the caller can advance the voice
-/// by exactly that much).
+/// per `output` slot. Returns the number of `input` samples consumed.
 pub fn resample_low_quality(
     output: &mut [f32],
     input: &[i16],
@@ -24,19 +29,12 @@ pub fn resample_low_quality(
 ) -> usize {
     let mut index = 0usize;
     for slot in output.iter_mut() {
-        // Hold the current source sample, or step to the next when the fraction
-        // has advanced past it.
-        let sample = if *fraction > 1.0 {
-            input.get(index + 1).copied()
-        } else {
-            input.get(index).copied()
-        }
-        .unwrap_or(0);
-
-        *slot = f32::from(sample);
+        let s0 = f32::from(input.get(index).copied().unwrap_or(0));
+        let s1 = f32::from(input.get(index + 1).copied().unwrap_or(0));
+        let t = fraction.clamp(0.0, 1.0);
+        *slot = (s1 - s0).mul_add(t, s0);
 
         *fraction += ratio;
-        // `trunc` of a non-negative ratio accumulator is the whole-sample step.
         let step = fraction.trunc();
         index += num_traits::cast::<f32, usize>(step).unwrap_or(0);
         *fraction -= step;
@@ -44,9 +42,109 @@ pub fn resample_low_quality(
     index
 }
 
+/// Evaluates a normalized Blackman-windowed sinc kernel for a `taps`-point
+/// polyphase filter at sub-sample offset `frac` in `[0, 1)`.
+fn polyphase_sinc_sample(input: &[i16], index: usize, frac: f32, taps: usize, cutoff: f32) -> f32 {
+    let half = i32::try_from(taps / 2).unwrap_or(2);
+    let half_f = f32::from(i16::try_from(half).unwrap_or(2));
+    let mut acc = 0.0f32;
+    let mut weight_sum = 0.0f32;
+    for k in 0..taps {
+        // Center the kernel around `index + frac` using available look-ahead /
+        // clamping cleanly at buffer boundaries.
+        let rel = i32::try_from(k).unwrap_or(0) - (half - 1);
+        let pos = index
+            .saturating_add_signed(isize::try_from(rel).unwrap_or(0))
+            .min(input.len().saturating_sub(1));
+        let sample = input.get(pos).copied().map_or(0.0, f32::from);
+
+        let x = f32::from(i16::try_from(rel).unwrap_or(0)) - frac;
+        let sinc = if x.abs() < 1.0e-5 {
+            1.0
+        } else {
+            let px = PI * cutoff * x;
+            px.sin() / px
+        };
+        // Blackman window over `[-half, +half]`.
+        let u = (x + half_f) / (2.0 * half_f);
+        let window = if (0.0..=1.0).contains(&u) {
+            0.08f32.mul_add(
+                (4.0 * PI * u).cos(),
+                0.5f32.mul_add(-(2.0 * PI * u).cos(), 0.42),
+            )
+        } else {
+            0.0
+        };
+        let w = sinc * window;
+        acc = sample.mul_add(w, acc);
+        weight_sum += w;
+    }
+    if weight_sum.abs() > 1.0e-6 {
+        acc / weight_sum
+    } else {
+        input.get(index).copied().map_or(0.0, f32::from)
+    }
+}
+
+/// Resamples `input` into `output` using an `N`-tap Blackman-windowed sinc
+/// polyphase filter (`taps = 4` for `Default`, `taps = 8` for `High`).
+///
+/// Automatically scales the low-pass cutoff `min(1.0, 0.92 / ratio)` when
+/// downsampling (`ratio > 1.0`) to suppress high-frequency aliasing while
+/// preserving exact DC unity gain and exact sample consumption.
+pub fn resample_polyphase(
+    output: &mut [f32],
+    input: &[i16],
+    ratio: f32,
+    fraction: &mut f32,
+    taps: usize,
+) -> usize {
+    let taps = taps.clamp(2, 8);
+    let cutoff = if ratio > 1.0 {
+        (0.92 / ratio).clamp(0.15, 1.0)
+    } else {
+        1.0
+    };
+    let mut index = 0usize;
+    for slot in output.iter_mut() {
+        let frac = fraction.clamp(0.0, 1.0);
+        *slot = if input.is_empty() {
+            0.0
+        } else {
+            polyphase_sinc_sample(input, index, frac, taps, cutoff)
+        };
+
+        *fraction += ratio;
+        let step = fraction.trunc();
+        index += num_traits::cast::<f32, usize>(step).unwrap_or(0);
+        *fraction -= step;
+    }
+    index
+}
+
+/// 4-point windowed-sinc resampling (`SampleRateConversionQuality::Default`).
+pub fn resample_default_quality(
+    output: &mut [f32],
+    input: &[i16],
+    ratio: f32,
+    fraction: &mut f32,
+) -> usize {
+    resample_polyphase(output, input, ratio, fraction, 4)
+}
+
+/// 8-point windowed-sinc resampling (`SampleRateConversionQuality::High`).
+pub fn resample_high_quality(
+    output: &mut [f32],
+    input: &[i16],
+    ratio: f32,
+    fraction: &mut f32,
+) -> usize {
+    resample_polyphase(output, input, ratio, fraction, 8)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resample_low_quality;
+    use super::{resample_default_quality, resample_high_quality, resample_low_quality};
 
     fn approx(a: &[f32], b: &[f32]) {
         assert_eq!(a.len(), b.len());
@@ -61,39 +159,50 @@ mod tests {
         let mut output = [0.0f32; 4];
         let mut fraction = 0.0;
         let consumed = resample_low_quality(&mut output, &input, 1.0, &mut fraction);
-        // ratio 1.0: each output advances one input sample (value-preserving).
         approx(&output, &[10.0, 20.0, 30.0, 40.0]);
         assert_eq!(consumed, 4);
     }
 
     #[test]
     fn downsample_by_two_skips_every_other_sample() {
-        // ratio 2.0: consume two input samples per output.
         let input = [1i16, 2, 3, 4, 5, 6, 7, 8];
         let mut output = [0.0f32; 4];
         let mut fraction = 0.0;
         let consumed = resample_low_quality(&mut output, &input, 2.0, &mut fraction);
         assert_eq!(consumed, 8);
-        // First output is input[0]; then index advances by 2 each step.
         approx(&output, &[1.0, 3.0, 5.0, 7.0]);
     }
 
     #[test]
-    fn upsample_holds_and_repeats_samples() {
-        // ratio 0.5: ~two outputs per input; the fraction carries continuity.
-        let input = [100i16, 200, 300];
+    fn upsample_interpolates_smoothly() {
+        let input = [100i16, 200, 300, 400];
         let mut output = [0.0f32; 6];
         let mut fraction = 0.0;
         resample_low_quality(&mut output, &input, 0.5, &mut fraction);
-        // Output stays bounded by the input range (no out-of-bounds, holds last).
-        assert!(output.iter().all(|&s| (0.0..=300.0).contains(&s)));
+        assert!(output.iter().all(|&s| (100.0..=400.0).contains(&s)));
         assert!((output[0] - 100.0).abs() < 1e-4);
+        assert!((output[1] - 150.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn polyphase_preserves_dc_and_matches_sample_consumption() {
+        let dc = [1234i16; 32];
+        let mut out4 = [0.0f32; 12];
+        let mut out8 = [0.0f32; 12];
+        let mut f4 = 0.0;
+        let mut f8 = 0.0;
+        let c4 = resample_default_quality(&mut out4, &dc, 1.5, &mut f4);
+        let c8 = resample_high_quality(&mut out8, &dc, 1.5, &mut f8);
+        assert_eq!(c4, 18);
+        assert_eq!(c8, 18);
+        for (&a, &b) in out4.iter().zip(&out8) {
+            assert!((a - 1234.0).abs() < 1e-2, "4-tap DC drift: {a}");
+            assert!((b - 1234.0).abs() < 1e-2, "8-tap DC drift: {b}");
+        }
     }
 
     #[test]
     fn fraction_carries_across_calls() {
-        // Two half-frames at ratio 1.5 should consume the same total as one full
-        // frame -- the fraction state makes the boundary seamless.
         let input: Vec<i16> = (0..16).collect();
         let mut frac_split = 0.0;
         let mut out_a = [0.0f32; 4];

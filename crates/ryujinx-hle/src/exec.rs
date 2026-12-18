@@ -39,8 +39,10 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use armeilleure::instructions::{
-    clear_cache_invalidation_handler, clear_supervisor_call_handler, clear_synchronization_handler,
+    clear_break_handler, clear_cache_invalidation_handler, clear_supervisor_call_handler,
+    clear_synchronization_handler, clear_undefined_handler, set_break_handler,
     set_cache_invalidation_handler, set_supervisor_call_handler, set_synchronization_handler,
+    set_undefined_handler,
 };
 use armeilleure::memory::MemoryManager;
 use armeilleure::state::{NativeContext, PState};
@@ -69,6 +71,8 @@ pub const SVC_EXIT_PROCESS: u32 = 0x07;
 pub const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 /// `svcUnmapSharedMemory(W0 handle, X1 address, X2 size)`.
 pub const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
+/// `svcSendSyncRequestWithUserBuffer(X0 user_buffer, X1 size, W2 handle)`.
+pub const SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER: u32 = 0x22;
 /// `svcBreak`: the guest requests a debug break / process termination.
 pub const SVC_BREAK: u32 = 0x26;
 /// Bit set in a `svcBreak` reason to mean "notify the debugger only, do not
@@ -590,10 +594,17 @@ fn parse_process_capabilities(image: &ProgramImage) -> KProcessCapabilities {
         capabilities.svc_access_mask.fill(0xff);
         capabilities.allowed_cpu_cores_mask = 0xf;
         capabilities.allowed_thread_prios_mask = u64::MAX;
-    } else {
-        capabilities
-            .parse_user(&image.kernel_capabilities)
-            .expect("parse program NPDM kernel capabilities");
+    } else if let Err(err) = capabilities.parse_user(&image.kernel_capabilities) {
+        tracing::warn!(
+            "Failed to parse NPDM kernel capabilities ({err:?}); falling back to permissive capabilities"
+        );
+        capabilities.svc_access_mask.fill(0xff);
+        if capabilities.allowed_cpu_cores_mask == 0 {
+            capabilities.allowed_cpu_cores_mask = 0xf;
+        }
+        if capabilities.allowed_thread_prios_mask == 0 {
+            capabilities.allowed_thread_prios_mask = u64::MAX;
+        }
     }
     capabilities
 }
@@ -647,16 +658,26 @@ fn zero_a32_tail_regs(ctx: &NativeContext, is_64bit: bool, first_unused: usize) 
 fn handle_svc(svc: u32, env: &mut SvcEnv) {
     let mask_addr = |v: u64| if env.is_64bit { v } else { v & 0xFFFF_FFFF };
     match svc {
-        SVC_SEND_SYNC_REQUEST => {
-            let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
+        SVC_SEND_SYNC_REQUEST | SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER => {
+            let (ipc_addr, handle) = if svc == SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER {
+                (
+                    mask_addr(env.ctx.get_x(0)),
+                    u32::try_from(env.ctx.get_x(2) & 0xFFFF_FFFF).unwrap_or(0),
+                )
+            } else {
+                (
+                    env.ipc_buffer,
+                    u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0),
+                )
+            };
             let pid = env.kernel.thread(env.tid).map_or(0, |t| t.owner_process_id);
-            maybe_dump_terminate_chain(env.ctx, env.space, env.ipc_buffer);
+            maybe_dump_terminate_chain(env.ctx, env.space, ipc_addr);
             let outcome = dispatch_send_sync_request_ex(
                 env.server,
                 env.kernel,
                 pid,
                 env.space,
-                env.ipc_buffer,
+                ipc_addr,
                 handle,
                 Some(env.dynamic_code_ranges),
                 Some(env.invalidate_jit),
@@ -731,9 +752,20 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
         }
         ryujinx_kernel::kernel::svc::CONTROL_CODE_MEMORY => {
             let op = u32::try_from(env.ctx.get_x(1) & 0xFFFF_FFFF).unwrap_or(u32::MAX);
-            let address = mask_addr(env.ctx.get_x(2));
-            let size = mask_addr(env.ctx.get_x(3));
-            let permission = u32::try_from(env.ctx.get_x(4) & 0xFFFF_FFFF).unwrap_or(0);
+            let (address, size, permission) = if env.is_64bit {
+                (
+                    env.ctx.get_x(2),
+                    env.ctx.get_x(3),
+                    u32::try_from(env.ctx.get_x(4) & 0xFFFF_FFFF).unwrap_or(0),
+                )
+            } else {
+                let r = |i: usize| env.ctx.get_x(i) & 0xFFFF_FFFF;
+                (
+                    r(2) | (r(3) << 32),
+                    r(4) | (r(5) << 32),
+                    u32::try_from(r(6)).unwrap_or(0),
+                )
+            };
             let mut guest = NativeGuestContext::new(env.ctx, env.space);
             let res = if env.is_64bit {
                 env.kernel.handle_svc(svc, &mut guest, env.tid)
@@ -809,13 +841,20 @@ fn handle_map_shared_memory_svc(env: &mut SvcEnv) {
 /// Handle `svcUnmapSharedMemory(W0 handle, X1/R1 address, X2/R2 size)`.
 fn handle_unmap_shared_memory_svc(env: &mut SvcEnv) {
     let mask_addr = |v: u64| if env.is_64bit { v } else { v & 0xFFFF_FFFF };
+    let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
     let address = mask_addr(env.ctx.get_x(1));
     let size = mask_addr(env.ctx.get_x(2));
     let pid = env.kernel.thread(env.tid).map(|t| t.owner_process_id);
-    match pid.map_or(
+    let outcome = pid.map_or(
         Err(ryujinx_horizon_common::kernel_result::INVALID_HANDLE),
-        |pid| env.kernel.unmap_shared_memory(pid, address, size),
-    ) {
+        |pid| {
+            let khandle = i32::from_ne_bytes(handle.to_ne_bytes());
+            env.kernel
+                .unmap_kernel_shared_memory(pid, khandle, address, size)
+                .unwrap_or_else(|| env.kernel.unmap_shared_memory(pid, address, size))
+        },
+    );
+    match outcome {
         Ok(()) => {
             env.shmem
                 .lock()
@@ -974,15 +1013,22 @@ fn map_shared_memory(
     size: u64,
     permission: KMemoryPermission,
 ) -> Result<Option<ShmemMapping>, ryujinx_horizon_common::Result> {
-    let memory = env
-        .server
-        .memory(handle)
-        .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
     let pid = env
         .kernel
         .thread(env.tid)
         .map(|t| t.owner_process_id)
         .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+    let Some(memory) = env.server.memory(handle) else {
+        let khandle = i32::from_ne_bytes(handle.to_ne_bytes());
+        if let Some(res) = env
+            .kernel
+            .map_kernel_shared_memory(pid, khandle, address, size, permission)
+        {
+            res?;
+            return Ok(None);
+        }
+        return Err(ryujinx_horizon_common::kernel_result::INVALID_HANDLE);
+    };
 
     // Map the guest pages with their final protection ONCE; never re-mprotect
     // them on later ticks.
@@ -1445,6 +1491,12 @@ struct ThreadedShared {
     /// `LoadNro`/`UnloadNro`) so every guest thread flushes its private L1 JIT
     /// cache and in-flight Tier-1 compiles discard stale code.
     jit_epoch: Arc<AtomicU64>,
+    /// Set whenever a static-image function is newly compiled (Tier-0) or
+    /// upgraded (Tier-1) so warm sessions skip rewriting unchanged PPTC files.
+    pptc_dirty: Arc<AtomicBool>,
+    /// Static main-program code span `[image_base, image_end)` eligible for PPTC.
+    image_base: u64,
+    image_end: u64,
     /// Optional lock-free direct-indexed 64-bit dispatch table (`[image_base, image_end)`).
     fast_table: Option<Arc<FastJitTable>>,
     /// Non-blocking queue feeding background Tier-1 optimizing compiler workers.
@@ -1499,6 +1551,9 @@ struct ThreadedShared {
     shmem: Arc<Mutex<Vec<ShmemMapping>>>,
     /// Dynamically mapped NRO executable code ranges (`ldr:ro` `LoadNro`).
     dynamic_code_ranges: DynamicCodeRanges,
+    /// Worker-thread owned `(tls_addr, tag_handle)` pairs so `retire_guest_thread`
+    /// releases both the kernel handle and 4 KiB TLS mapping on exit.
+    worker_resources: Arc<Mutex<HashMap<ThreadId, (u64, i32)>>>,
 }
 
 /// Everything one guest thread's host thread needs to start running.
@@ -1653,25 +1708,51 @@ impl SysmoduleExecutor {
         let jit_l2: JitL2Cache = Arc::new(RwLock::new(HashMap::with_capacity(8192)));
         let fast_table = FastJitTable::new(image_base, image_end).map(Arc::new);
         let build_fp = current_binary_fingerprint();
-        if let Some(ref pptc_path) = pptc_cache_path {
-            let loaded = load_pptc_native_cache(
-                pptc_path,
-                image_fingerprint,
-                build_fp,
-                image_base,
-                image_end,
-                &translator,
-                &jit_l2,
-                fast_table.as_deref(),
-            );
+        let mut loaded_from_versioned = false;
+        let mut pptc_loaded = 0usize;
+        if let Some(ref base_pptc_path) = pptc_cache_path {
+            let versioned = pptc_versioned_path(base_pptc_path, image_fingerprint);
+            let (loaded, loaded_path) = if versioned.exists() {
+                loaded_from_versioned = true;
+                (
+                    load_pptc_native_cache(
+                        &versioned,
+                        image_fingerprint,
+                        build_fp,
+                        image_base,
+                        image_end,
+                        &translator,
+                        &jit_l2,
+                        fast_table.as_deref(),
+                    ),
+                    versioned,
+                )
+            } else {
+                // Seamless one-time migration fallback from legacy single-file `pptc.bin`.
+                (
+                    load_pptc_native_cache(
+                        base_pptc_path,
+                        image_fingerprint,
+                        build_fp,
+                        image_base,
+                        image_end,
+                        &translator,
+                        &jit_l2,
+                        fast_table.as_deref(),
+                    ),
+                    base_pptc_path.clone(),
+                )
+            };
+            pptc_loaded = loaded;
             if loaded > 0 {
                 tracing::info!(
                     count = loaded,
-                    path = %pptc_path.display(),
+                    path = %loaded_path.display(),
                     "loaded native PPTC JIT cache"
                 );
             }
         }
+        let pptc_dirty = Arc::new(AtomicBool::new(pptc_loaded > 0 && !loaded_from_versioned));
         let (tier1_tx, tier1_rx) = mpsc::sync_channel::<(u64, bool)>(16_384);
         let tier1_queued = Arc::new(Mutex::new(HashSet::with_capacity(8192)));
         let dynamic_code_ranges: DynamicCodeRanges = Arc::new(std::sync::RwLock::new(Vec::new()));
@@ -1690,6 +1771,9 @@ impl SysmoduleExecutor {
             translator,
             jit_l2,
             jit_epoch,
+            pptc_dirty,
+            image_base,
+            image_end,
             fast_table,
             tier1_tx,
             tier1_queued,
@@ -1711,6 +1795,7 @@ impl SysmoduleExecutor {
             title_id,
             shmem: Arc::new(Mutex::new(Vec::new())),
             dynamic_code_ranges: Arc::clone(&dynamic_code_ranges),
+            worker_resources: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let read = make_image_instruction_reader(
@@ -1802,15 +1887,18 @@ impl SysmoduleExecutor {
                 s.tier1_ns as f64 / 1e6,
             );
         }
-        if let Some(ref pptc_path) = pptc_cache_path {
-            save_pptc_native_cache(
-                pptc_path,
-                image_fingerprint,
-                build_fp,
-                image_base,
-                image_end,
-                &shared.jit_l2,
-            );
+        if let Some(ref base_pptc_path) = pptc_cache_path {
+            if shared.pptc_dirty.load(Ordering::Acquire) {
+                let target = pptc_versioned_path(base_pptc_path, image_fingerprint);
+                save_pptc_native_cache(
+                    &target,
+                    image_fingerprint,
+                    build_fp,
+                    image_base,
+                    image_end,
+                    &shared.jit_l2,
+                );
+            }
         }
         // Drop `shared` (closing `tier1_tx`) so Tier-1 workers exit promptly.
         drop(shared);
@@ -2022,9 +2110,72 @@ fn load_pptc_native_cache(
     }
 }
 
+/// Derive the per-image-version PPTC cache path (`pptc_<image_fp>.bin`) in the
+/// same directory as `base`, preventing Base vs Update ROM launches of the same
+/// Title ID from clobbering each other's native JIT cache.
+fn pptc_versioned_path(base: &std::path::Path, image_fp: u64) -> std::path::PathBuf {
+    base.with_file_name(format!("pptc_{image_fp:016x}.bin"))
+}
+
+/// Parse raw `(pc, is_thumb) -> (guest_size, flags, code)` records from an
+/// existing on-disk PPTC blob if its magic, XXH3 checksum, and `(image_fp, build_fp)`
+/// match. Returns an empty map if absent, stale, or corrupt.
+fn parse_existing_pptc_records(
+    bytes: &[u8],
+    expected_image_fp: u64,
+    expected_build_fp: u64,
+    image_base: u64,
+    image_end: u64,
+) -> HashMap<(u64, bool), (u64, u8, &[u8])> {
+    let mut out = HashMap::new();
+    if bytes.len() < 36 || &bytes[0..8] != PPTC_MAGIC {
+        return out;
+    }
+    let payload_end = bytes.len() - 8;
+    let stored_checksum = u64::from_le_bytes(bytes[payload_end..].try_into().unwrap());
+    if stored_checksum != pptc_checksum(&bytes[..payload_end]) {
+        return out;
+    }
+    let image_fp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let build_fp = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    if image_fp != expected_image_fp || build_fp != expected_build_fp {
+        return out;
+    }
+    let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+    let mut pos = 28usize;
+    out.reserve(count.min(65_536));
+    for _ in 0..count {
+        if pos + 21 > payload_end {
+            out.clear();
+            return out;
+        }
+        let pc = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let guest_size = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let flags = bytes[pos + 16];
+        let is_thumb = (flags & 1) != 0;
+        let code_len = u32::from_le_bytes(bytes[pos + 17..pos + 21].try_into().unwrap()) as usize;
+        pos += 21;
+        if code_len == 0 || pos + code_len > payload_end {
+            out.clear();
+            return out;
+        }
+        let code = &bytes[pos..pos + code_len];
+        pos += code_len;
+        if pc >= image_base && pc < image_end {
+            out.insert((pc, is_thumb), (guest_size, flags, code));
+        }
+    }
+    if pos != payload_end {
+        out.clear();
+    }
+    out
+}
+
 /// Atomically persist all compiled native functions in `jit_l2` within the
-/// static image `[image_base, image_end)` to `path` (dynamic NRO addresses are
-/// excluded so NRO relocations across runs never poison the on-disk cache).
+/// static image `[image_base, image_end)` to `path`, merging with any valid
+/// matching on-disk entries so shorter sessions never shrink an existing cache
+/// or downgrade Tier-1 functions back to Tier-0. Dynamic NRO addresses are
+/// excluded so NRO relocations across runs never poison the on-disk cache.
 fn save_pptc_native_cache(
     path: &std::path::Path,
     image_fp: u64,
@@ -2033,12 +2184,46 @@ fn save_pptc_native_cache(
     image_end: u64,
     jit_l2: &JitL2Cache,
 ) {
+    let existing_bytes = std::fs::read(path).ok();
+    let existing = existing_bytes.as_deref().map_or_else(HashMap::new, |b| {
+        parse_existing_pptc_records(b, image_fp, build_fp, image_base, image_end)
+    });
+
     let l2 = jit_l2.read().expect("jit_l2");
-    let valid_count = l2
-        .iter()
-        .filter(|&(&(pc, _), f)| pc >= image_base && pc < image_end && !f.code_bytes().is_empty())
-        .count();
-    if valid_count == 0 {
+    let mut merged: Vec<(u64, u64, u8, &[u8])> = Vec::with_capacity(l2.len().max(existing.len()));
+    let mut total_code = 0usize;
+
+    for (&(pc, is_thumb), func) in l2.iter() {
+        if pc < image_base || pc >= image_end {
+            continue;
+        }
+        let code = func.code_bytes();
+        if code.is_empty() || u32::try_from(code.len()).is_err() {
+            continue;
+        }
+        // Preserve superior Tier-1 code already on disk if this session only
+        // ran Tier-0 for the same address.
+        if let Some(&(disk_guest_size, disk_flags, disk_code)) = existing.get(&(pc, is_thumb)) {
+            let disk_high_cq = (disk_flags & 2) != 0;
+            if disk_high_cq && !func.high_cq() && u32::try_from(disk_code.len()).is_ok() {
+                total_code += disk_code.len();
+                merged.push((pc, disk_guest_size, disk_flags, disk_code));
+                continue;
+            }
+        }
+        let flags = u8::from(is_thumb) | (u8::from(func.high_cq()) << 1);
+        total_code += code.len();
+        merged.push((pc, func.guest_size(), flags, code));
+    }
+
+    for (&(pc, is_thumb), &(disk_guest_size, disk_flags, disk_code)) in &existing {
+        if !l2.contains_key(&(pc, is_thumb)) && u32::try_from(disk_code.len()).is_ok() {
+            total_code += disk_code.len();
+            merged.push((pc, disk_guest_size, disk_flags, disk_code));
+        }
+    }
+
+    if merged.is_empty() {
         return;
     }
     if let Some(parent) = path.parent() {
@@ -2046,36 +2231,23 @@ fn save_pptc_native_cache(
             return;
         }
     }
-    let count = u32::try_from(valid_count).unwrap_or(u32::MAX);
-    let total_code: usize = l2
-        .iter()
-        .filter(|&(&(pc, _), _)| pc >= image_base && pc < image_end)
-        .map(|(_, f)| f.code_bytes().len())
-        .sum();
+    let count = u32::try_from(merged.len()).unwrap_or(u32::MAX);
     let mut buf = Vec::with_capacity(36 + (count as usize) * 21 + total_code);
     buf.extend_from_slice(PPTC_MAGIC);
     buf.extend_from_slice(&image_fp.to_le_bytes());
     buf.extend_from_slice(&build_fp.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
-    for (&(pc, is_thumb), func) in l2.iter() {
-        if pc < image_base || pc >= image_end {
-            continue;
-        }
-        let code = func.code_bytes();
-        if code.is_empty() {
-            continue;
-        }
-        let Ok(code_len) = u32::try_from(code.len()) else {
-            continue;
-        };
-        let flags = u8::from(is_thumb) | (u8::from(func.high_cq()) << 1);
+    for (pc, guest_size, flags, code) in merged.into_iter().take(count as usize) {
+        let code_len = u32::try_from(code.len()).expect("checked u32 code length");
         buf.extend_from_slice(&pc.to_le_bytes());
-        buf.extend_from_slice(&func.guest_size().to_le_bytes());
+        buf.extend_from_slice(&guest_size.to_le_bytes());
         buf.push(flags);
         buf.extend_from_slice(&code_len.to_le_bytes());
         buf.extend_from_slice(code);
     }
     drop(l2);
+    drop(existing);
+    drop(existing_bytes);
     let checksum = pptc_checksum(&buf);
     buf.extend_from_slice(&checksum.to_le_bytes());
     let tmp = path.with_extension("bin.tmp");
@@ -2118,6 +2290,9 @@ fn spawn_tier1_workers(
             let translator = Arc::clone(&shared.translator);
             let jit_l2 = Arc::clone(&shared.jit_l2);
             let jit_epoch = Arc::clone(&shared.jit_epoch);
+            let pptc_dirty = Arc::clone(&shared.pptc_dirty);
+            let image_base = shared.image_base;
+            let image_end = shared.image_end;
             let fast_table = shared.fast_table.clone();
             let stop = Arc::clone(&shared.stop);
             let is_64bit = shared.is_64bit;
@@ -2173,6 +2348,9 @@ fn spawn_tier1_workers(
                             }
                             l2.insert((pc, is_thumb), Arc::new(func));
                             drop(l2);
+                            if pc >= image_base && pc < image_end {
+                                pptc_dirty.store(true, Ordering::Release);
+                            }
                             if let Some(ref ft) = fast_table {
                                 if !is_thumb {
                                     ft.insert(pc, fn_ptr, true);
@@ -3092,6 +3270,39 @@ fn install_supervisor_call_handler(
     set_cache_invalidation_handler(Box::new(move |addr, size| {
         invalidate_jit_range(&icache_shared, addr, addr.saturating_add(size));
     }));
+    let brk_shared = shared.clone();
+    set_break_handler(Box::new(move |addr, imm| {
+        // SAFETY: `ctx` lives on the running thread for the whole `execute` call.
+        let ctx = unsafe { &*ctx_ptr };
+        let reason = u64::from(u32::from_ne_bytes(imm.to_ne_bytes()));
+        tracing::error!("Guest breakpoint (BRK/BKPT #{imm:#x}) at PC={addr:#x} on tid={tid}");
+        if let Ok(mut exit) = brk_shared.exit.lock() {
+            if !exit.is_terminal() {
+                exit.broke = Some(reason);
+            }
+        }
+        brk_shared.stop.store(true, Ordering::Release);
+        brk_shared.sched_notify.notify_all_core_slots();
+        ctx.stop_running();
+    }));
+    let und_shared = shared.clone();
+    set_undefined_handler(Box::new(move |addr, raw_opcode| {
+        // SAFETY: `ctx` lives on the running thread for the whole `execute` call.
+        let ctx = unsafe { &*ctx_ptr };
+        let op = u32::from_ne_bytes(raw_opcode.to_ne_bytes());
+        tracing::error!("Guest undefined instruction ({op:#010x}) at PC={addr:#x} on tid={tid}");
+        if let Ok(mut exit) = und_shared.exit.lock() {
+            if !exit.is_terminal() {
+                exit.svc_error = Some((
+                    0xFFFF,
+                    format!("undefined instruction {op:#010x} at {addr:#x}"),
+                ));
+            }
+        }
+        und_shared.stop.store(true, Ordering::Release);
+        und_shared.sched_notify.notify_all_core_slots();
+        ctx.stop_running();
+    }));
 }
 
 /// Open the env-gated per-dispatch block-trace writer (`RYUJINX_BLOCK_TRACE`,
@@ -3131,19 +3342,33 @@ fn invalidate_jit_range(shared: &ThreadedShared, start: u64, end: u64) {
     if start >= end {
         return;
     }
+    let mut evicted_pcs: Vec<u64> = Vec::new();
     {
         let mut l2 = shared.jit_l2.write().expect("jit_l2");
         l2.retain(|&(pc, _), func| {
-            let fn_end = pc.saturating_add(func.guest_size().max(4));
-            fn_end <= start || pc >= end
+            let fn_start = if func.guest_start() != 0 {
+                func.guest_start()
+            } else {
+                pc
+            };
+            let fn_end = fn_start.saturating_add(func.guest_size().max(4));
+            let overlaps = fn_end > start && fn_start < end;
+            if overlaps {
+                evicted_pcs.push(pc);
+            }
+            !overlaps
         });
     }
     if let Some(ref ft) = shared.fast_table {
         ft.invalidate_range(start, end);
+        for &pc in &evicted_pcs {
+            ft.invalidate_range(pc, pc.saturating_add(4));
+        }
     }
     {
         let mut queued = shared.tier1_queued.lock().expect("tier1_queued");
-        queued.retain(|&(pc, _)| pc < start || pc >= end);
+        let evicted_set: HashSet<u64> = evicted_pcs.into_iter().collect();
+        queued.retain(|&(pc, _)| (pc < start || pc >= end) && !evicted_set.contains(&pc));
     }
     shared.jit_epoch.fetch_add(1, Ordering::AcqRel);
 }
@@ -3249,10 +3474,16 @@ fn lookup_l2_or_compile(
     };
     let entry = {
         let mut l2 = shared.jit_l2.write().expect("jit_l2");
-        Arc::clone(
-            l2.entry((pc, is_thumb))
-                .or_insert_with(|| Arc::new(compiled)),
-        )
+        let mut inserted = false;
+        let entry = Arc::clone(l2.entry((pc, is_thumb)).or_insert_with(|| {
+            inserted = true;
+            Arc::new(compiled)
+        }));
+        drop(l2);
+        if inserted && pc >= shared.image_base && pc < shared.image_end {
+            shared.pptc_dirty.store(true, Ordering::Release);
+        }
+        entry
     };
     if let Some(ref ft) = shared.fast_table {
         if !is_thumb {
@@ -3324,6 +3555,15 @@ fn run_guest_fast_loop(
     }
 
     while !shared.stop.load(Ordering::Relaxed) {
+        if shared.pause.load(Ordering::Relaxed) {
+            release_held_core(&shared.sched_notify, tid, activity);
+            while shared.pause.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+        }
         if (activity.sched_flags.load(Ordering::Relaxed) != 0
             || activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE)
             && (!wait_until_selected_or_stop(activity, tid, pc, ctx, shared) || !ctx.get_running())
@@ -3511,6 +3751,8 @@ fn run_guest_host_thread(
         run_guest_fast_loop(&mut l1, start, track_threads, &ctx, &activity, shared, read);
         release_held_core(&shared.sched_notify, tid, &activity);
         activity.is_paused.store(true, Ordering::Release);
+        clear_undefined_handler();
+        clear_break_handler();
         clear_cache_invalidation_handler();
         clear_synchronization_handler();
         clear_supervisor_call_handler();
@@ -3625,21 +3867,49 @@ fn run_guest_host_thread(
     }
     release_held_core(&shared.sched_notify, tid, &activity);
     activity.is_paused.store(true, Ordering::Release);
+    clear_undefined_handler();
+    clear_break_handler();
     clear_cache_invalidation_handler();
     clear_synchronization_handler();
     clear_supervisor_call_handler();
     retire_guest_thread(shared, tid);
 }
 
-/// Ensure a retiring guest thread is terminated/unscheduled in the kernel and
+/// Ensure a retiring guest thread is terminated/unscheduled in the kernel,
+/// reclaim its worker handle + TLS page, prune per-thread runtime maps, and
 /// reschedule its virtual core so any waiting thread runs immediately.
 fn retire_guest_thread(shared: &ThreadedShared, tid: ThreadId) {
+    let worker_res = shared
+        .worker_resources
+        .lock()
+        .expect("worker_resources")
+        .remove(&tid);
     let mut kernel = shared.kernel.lock();
     if kernel.thread(tid).is_some_and(|t| !t.terminated) {
         kernel.terminate_thread_by_id(tid);
     }
+    if let Some((tls_addr, tag_handle)) = worker_res {
+        if tag_handle != 0 {
+            let _ = kernel.close_handle(shared.pid, tag_handle);
+        }
+        let _ =
+            kernel.unmap_process_region(shared.pid, tls_addr, TLS_PAGES, MemoryState::THREAD_LOCAL);
+    }
     reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
     drop(kernel);
+    let _ = shared
+        .thread_activity
+        .lock()
+        .expect("thread_activity")
+        .remove(&tid);
+    let _ = shared.registry.lock().expect("registry").remove(&tid);
+    let _ = shared.pcs.lock().expect("pcs").remove(&tid);
+    let _ = shared.thread_regs.lock().expect("thread_regs").remove(&tid);
+    let _ = shared
+        .thread_vregs
+        .lock()
+        .expect("thread_vregs")
+        .remove(&tid);
 }
 
 /// Dump the spin trace plus the SIMD/FP register state at the stop point. The
@@ -4094,7 +4364,7 @@ fn service_threaded_svc(
         } else {
             Vec::new()
         };
-        if svc == SVC_SEND_SYNC_REQUEST {
+        if svc == SVC_SEND_SYNC_REQUEST || svc == SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER {
             // Immediately deliver any `ServiceEvent::signal()` triggered by the
             // IPC service (e.g. `AudioRenderer::Start`, `nvdrv`, `vi`) before
             // releasing `kernel`, instead of waiting up to 1-5 ms for the
@@ -4140,7 +4410,7 @@ fn service_threaded_svc(
     if schedule_timeout {
         shared.time_manager.unschedule_future_invocation(tid);
     }
-    if is_condvar_wait {
+    if is_condvar_wait && did_block {
         let result = shared.kernel.lock().take_condvar_result(tid);
         ctx.set_x(0, u64::from(result));
         zero_a32_tail_regs(ctx, shared.is_64bit, 1);
@@ -5122,10 +5392,14 @@ fn build_worker_start(
             )
             .ok()?;
         *next_tls = tls + TLS_PAGES * PAGE_SIZE;
-        let tag = kernel
-            .generate_thread_handle(pid, tid)
-            .map_or(0, |h| u32::from_ne_bytes(h.to_ne_bytes()));
+        let tag_handle = kernel.generate_thread_handle(pid, tid).unwrap_or(0);
+        let tag = u32::from_ne_bytes(tag_handle.to_ne_bytes());
         drop(kernel);
+        shared
+            .worker_resources
+            .lock()
+            .expect("worker_resources")
+            .insert(tid, (tls, tag_handle));
         (entry, arg, stack, tag, tls)
     };
     shared
@@ -5788,6 +6062,87 @@ mod tests {
             pptc.with_extension("bin.corrupt.bak").exists(),
             "corrupted pptc.bin must be quarantined to .corrupt.bak"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptc_save_merges_existing_entries_without_shrinking() {
+        let dir = std::env::temp_dir().join(format!("ryujinx_pptc_merge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pptc = dir.join("pptc_deadbeef.bin");
+
+        let translator = armeilleure::translation::Translator::new();
+        let read_ret = |_pc: u64| Some(0xD65F_03C0u32); // AArch64 RET
+        let fn_alpha_opt = translator
+            .translate_function(0x0800_0000, true, read_ret)
+            .expect("translate alpha Tier-1");
+        let fn_beta_fast = translator
+            .translate_function(0x0800_0100, false, read_ret)
+            .expect("translate beta Tier-0");
+
+        // Session 1 saves {alpha (Tier-1), beta (Tier-0)}.
+        let l2_s1: super::JitL2Cache =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        {
+            let mut g = l2_s1.write().unwrap();
+            g.insert((0x0800_0000, false), std::sync::Arc::new(fn_alpha_opt));
+            g.insert((0x0800_0100, false), std::sync::Arc::new(fn_beta_fast));
+        }
+        super::save_pptc_native_cache(
+            &pptc,
+            0xABCD_1234,
+            0x5678_9ABC,
+            0x0800_0000,
+            0x0900_0000,
+            &l2_s1,
+        );
+
+        // Session 2 only compiles alpha (Tier-0) and new gamma (Tier-0) — beta is absent.
+        let fn_alpha_fast = translator
+            .translate_function(0x0800_0000, false, read_ret)
+            .expect("translate alpha Tier-0");
+        let fn_gamma_fast = translator
+            .translate_function(0x0800_0200, false, read_ret)
+            .expect("translate gamma Tier-0");
+        let l2_s2: super::JitL2Cache =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        {
+            let mut g = l2_s2.write().unwrap();
+            g.insert((0x0800_0000, false), std::sync::Arc::new(fn_alpha_fast));
+            g.insert((0x0800_0200, false), std::sync::Arc::new(fn_gamma_fast));
+        }
+        super::save_pptc_native_cache(
+            &pptc,
+            0xABCD_1234,
+            0x5678_9ABC,
+            0x0800_0000,
+            0x0900_0000,
+            &l2_s2,
+        );
+
+        // Reloading must yield all 3 functions {A, B, C}, with A preserving Tier-1!
+        let l2_reloaded: super::JitL2Cache =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+        let loaded = super::load_pptc_native_cache(
+            &pptc,
+            0xABCD_1234,
+            0x5678_9ABC,
+            0x0800_0000,
+            0x0900_0000,
+            &translator,
+            &l2_reloaded,
+            None,
+        );
+        assert_eq!(loaded, 3, "merged PPTC must keep A, B, and C");
+        let g = l2_reloaded.read().unwrap();
+        assert!(
+            g.get(&(0x0800_0000, false)).unwrap().high_cq(),
+            "existing Tier-1 entry must not be downgraded to Tier-0"
+        );
+        assert!(g.contains_key(&(0x0800_0100, false)), "B preserved");
+        assert!(g.contains_key(&(0x0800_0200, false)), "C added");
+        drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

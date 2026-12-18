@@ -1732,6 +1732,12 @@ fn register_a64_simd(list: &mut Vec<InstInfo>) {
         OpCodeSimdCvt::create,
     );
     set(
+        "010111100x100001101110xxxxxxxxxx",
+        list,
+        InstName::Fcvtms_S,
+        OpCodeSimd::create,
+    );
+    set(
         "0>0011100<100001101110xxxxxxxxxx",
         list,
         InstName::Fcvtms_V,
@@ -1742,6 +1748,18 @@ fn register_a64_simd(list: &mut Vec<InstInfo>) {
         list,
         InstName::Fcvtmu_Gp,
         OpCodeSimdCvt::create,
+    );
+    set(
+        "011111100x100001101110xxxxxxxxxx",
+        list,
+        InstName::Fcvtmu_S,
+        OpCodeSimd::create,
+    );
+    set(
+        "0>1011100<100001101110xxxxxxxxxx",
+        list,
+        InstName::Fcvtmu_V,
+        OpCodeSimd::create,
     );
     set(
         "0x0011100x100001011010xxxxxxxxxx",
@@ -1768,6 +1786,12 @@ fn register_a64_simd(list: &mut Vec<InstInfo>) {
         OpCodeSimd::create,
     );
     set(
+        "x00111100x100001000000xxxxxxxxxx",
+        list,
+        InstName::Fcvtnu_Gp,
+        OpCodeSimdCvt::create,
+    );
+    set(
         "011111100x100001101010xxxxxxxxxx",
         list,
         InstName::Fcvtnu_S,
@@ -1786,10 +1810,34 @@ fn register_a64_simd(list: &mut Vec<InstInfo>) {
         OpCodeSimdCvt::create,
     );
     set(
+        "010111101x100001101010xxxxxxxxxx",
+        list,
+        InstName::Fcvtps_S,
+        OpCodeSimd::create,
+    );
+    set(
+        "0>0011101<100001101010xxxxxxxxxx",
+        list,
+        InstName::Fcvtps_V,
+        OpCodeSimd::create,
+    );
+    set(
         "x00111100x101001000000xxxxxxxxxx",
         list,
         InstName::Fcvtpu_Gp,
         OpCodeSimdCvt::create,
+    );
+    set(
+        "011111101x100001101010xxxxxxxxxx",
+        list,
+        InstName::Fcvtpu_S,
+        OpCodeSimd::create,
+    );
+    set(
+        "0>1011101<100001101010xxxxxxxxxx",
+        list,
+        InstName::Fcvtpu_V,
+        OpCodeSimd::create,
     );
     set(
         "x00111100x111000000000xxxxxxxxxx",

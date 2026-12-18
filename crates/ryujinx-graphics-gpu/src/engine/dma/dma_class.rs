@@ -34,12 +34,62 @@ use crate::memory::{BufferCache, PTE_UNMAPPED};
 /// Register byte offset of `launch_dma` in `DmaClassState`.
 pub const LAUNCH_DMA_OFFSET: i32 = 0x300;
 
+/// Maximum per-thread DMA scratch buffer size retained for reuse (16 MiB).
+const MAX_DMA_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+
 thread_local! {
     /// Reusable per-thread scratch buffer for 2D DMA source reads up to 16 MiB
     /// (avoids per-frame `VirtualAlloc` + page faults + `VirtualFree` TLB
-    /// shootdowns on large streaming video/UI textures like 1600x900 NV12).
+    /// shootdowns on large streaming video/UI/asset textures).
     static DMA_SRC_SCRATCH: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-thread scratch buffer for 2D DMA destination read-modify-write
+    /// buffers up to 16 MiB.
+    static DMA_DST_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII wrapper that borrows a reusable thread-local `Vec<u8>` scratch buffer
+/// and returns it on drop, avoiding `RefCell` re-entrancy hazards.
+struct DmaScratch {
+    buf: Vec<u8>,
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl DmaScratch {
+    fn take(slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>, len: usize) -> Self {
+        let mut buf = if len <= MAX_DMA_SCRATCH_BYTES {
+            slot.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        } else {
+            Vec::new()
+        };
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        Self { buf, slot }
+    }
+
+    fn as_slice(&self, len: usize) -> &[u8] {
+        &self.buf[..len]
+    }
+
+    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        &mut self.buf[..len]
+    }
+}
+
+impl Drop for DmaScratch {
+    fn drop(&mut self) {
+        if self.buf.capacity() <= MAX_DMA_SCRATCH_BYTES && !self.buf.is_empty() {
+            let buf = std::mem::take(&mut self.buf);
+            let _ = self.slot.try_with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if buf.capacity() > guard.capacity() {
+                    *guard = buf;
+                }
+            });
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -168,7 +218,7 @@ impl<R: Renderer> DmaClass<R> {
             None => return,
         };
 
-        let address = (u64::from(self.state.state().set_semaphore_a) << 32)
+        let address = (u64::from(self.state.state().set_semaphore_a & 0xFF) << 32)
             | u64::from(self.state.state().set_semaphore_b);
 
         if sem_type == 1 {
@@ -267,16 +317,24 @@ impl<R: Renderer> DmaClass<R> {
         let dst = self.read_dst_texture();
         let src = self.read_src_texture();
 
-        let (src_region_x, src_region_y) = if src_linear {
-            (0, 0)
+        let (src_region_x, src_region_y, src_region_z) = if src_linear {
+            (0, 0, 0)
         } else {
-            (i32::from(src.region_x), i32::from(src.region_y))
+            (
+                i32::from(src.region_x),
+                i32::from(src.region_y),
+                src.region_z,
+            )
         };
 
-        let (dst_region_x, dst_region_y) = if dst_linear {
-            (0, 0)
+        let (dst_region_x, dst_region_y, dst_region_z) = if dst_linear {
+            (0, 0, 0)
         } else {
-            (i32::from(dst.region_x), i32::from(dst.region_y))
+            (
+                i32::from(dst.region_x),
+                i32::from(dst.region_y),
+                dst.region_z,
+            )
         };
 
         let src_stride = state.pitch_in as i32;
@@ -287,18 +345,30 @@ impl<R: Renderer> DmaClass<R> {
         let dst_gob_y = dst.memory_layout.unpack_gob_blocks_in_y() as i32;
         let dst_gob_z = dst.memory_layout.unpack_gob_blocks_in_z() as i32;
 
-        let src_calculator = OffsetCalculator::new(
+        let mut src_calculator = OffsetCalculator::new(
             src.width, src.height, src_stride, src_linear, src_gob_y, src_gob_z, src_bpp,
         );
+        src_calculator.set_z(src_region_z);
 
-        let dst_calculator = OffsetCalculator::new(
+        let mut dst_calculator = OffsetCalculator::new(
             dst.width, dst.height, dst_stride, dst_linear, dst_gob_y, dst_gob_z, dst_bpp,
         );
+        dst_calculator.set_z(dst_region_z);
 
-        let (mut src_base_offset, src_size) =
-            src_calculator.get_rectangle_range(src_region_x, src_region_y, x_count, y_count);
-        let (mut dst_base_offset, dst_size) =
-            dst_calculator.get_rectangle_range(dst_region_x, dst_region_y, x_count, y_count);
+        let (mut src_base_offset, src_size) = src_calculator.get_rectangle_range_z(
+            src_region_x,
+            src_region_y,
+            src_region_z,
+            x_count,
+            y_count,
+        );
+        let (mut dst_base_offset, dst_size) = dst_calculator.get_rectangle_range_z(
+            dst_region_x,
+            dst_region_y,
+            dst_region_z,
+            x_count,
+            y_count,
+        );
 
         if src_linear && src_stride < 0 {
             src_base_offset += src_stride * (y_count - 1);
@@ -308,9 +378,10 @@ impl<R: Renderer> DmaClass<R> {
             dst_base_offset += dst_stride * (y_count - 1);
         }
 
-        // Check if remapping is identity (direct component copy).
+        // Check if remapping is identity (direct component copy with matching component count).
         let is_identity_remap = !remap
-            || (state.set_remap_components_dst_x() == SetRemapComponentsDst::SrcX
+            || (src_components == dst_components
+                && state.set_remap_components_dst_x() == SetRemapComponentsDst::SrcX
                 && (dst_components < 2
                     || state.set_remap_components_dst_y() == SetRemapComponentsDst::SrcY)
                 && (dst_components < 3
@@ -387,52 +458,13 @@ impl<R: Renderer> DmaClass<R> {
             );
         }
 
-        // Fast zero-alloc streaming upload path for complete linear-to-texture
-        // DMA copies (e.g. NV12/RGBA video & dynamic UI textures): read guest
-        // memory straight into the pre-faulted thread-local scratch buffer and
-        // upload directly into the Vulkan staging ring without allocating/freeing
-        // multi-megabyte `Vec<u8>`s every frame.
-        if complete_source
-            && complete_dest
-            && src_linear
-            && is_identity_remap
-            && src_size > 0
-            && (src_size as usize) <= 16 * 1024 * 1024
-        {
-            if let Some((_, ref texture_cache)) = caches {
-                if let Some(target) = texture_cache.find_texture_for_dma(
-                    mm, dst_gpu_va, dst_bpp, dst_stride, dst.height, x_count, y_count, dst_linear,
-                    dst_gob_y, dst_gob_z,
-                ) {
-                    let t_info = target.info();
-                    let target_row_bytes =
-                        t_info.width * i32::from(t_info.format_info.bytes_per_pixel);
-                    let tightly_packed_linear = src_stride == target_row_bytes
-                        && x_count * src_bpp == target_row_bytes
-                        && y_count == t_info.height
-                        && (src_size as usize) == (target_row_bytes * t_info.height) as usize;
-                    if tightly_packed_linear {
-                        let uploaded = DMA_SRC_SCRATCH.with(|cell| {
-                            let mut buf = cell.borrow_mut();
-                            let need = src_size as usize;
-                            if buf.len() < need {
-                                buf.resize(need, 0);
-                            }
-                            let slice = &mut buf[..need];
-                            mm.read_bytes_into(src_start_va, slice, true);
-                            target.synchronize_memory();
-                            target.set_data_linear_slice(slice)
-                        });
-                        if uploaded {
-                            target.signal_modified();
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-
-        let src_span = mm.get_span(src_start_va, src_size as usize, true);
+        // Read guest source bytes into a reusable pre-faulted thread-local
+        // scratch buffer (up to 16 MiB) to avoid per-copy multi-MB heap
+        // alloc/free + OS page-fault overhead on streaming textures & assets.
+        let src_len = src_size as usize;
+        let mut src_scratch = DmaScratch::take(&DMA_SRC_SCRATCH, src_len);
+        mm.read_bytes_into(src_start_va, src_scratch.as_mut_slice(src_len), true);
+        let src_span = src_scratch.as_slice(src_len);
 
         // Direct texture SetData fast path (C# DmaClass.cs:340-399).
         if complete_source && complete_dest && (!dst_linear || src_linear) && is_identity_remap {
@@ -449,10 +481,11 @@ impl<R: Renderer> DmaClass<R> {
                         && x_count * src_bpp == target_row_bytes
                         && y_count == t_info.height
                         && src_span.len() == (target_row_bytes * t_info.height) as usize;
-                    let data = if tightly_packed_linear {
-                        src_span
+                    target.synchronize_memory();
+                    let uploaded = if tightly_packed_linear {
+                        target.set_data_linear_slice(src_span)
                     } else if src_linear {
-                        layout_converter::convert_linear_strided_to_linear(
+                        let data = layout_converter::convert_linear_strided_to_linear(
                             t_info.width,
                             t_info.height,
                             1,
@@ -460,11 +493,12 @@ impl<R: Renderer> DmaClass<R> {
                             x_count * src_bpp,
                             src_stride,
                             i32::from(t_info.format_info.bytes_per_pixel),
-                            &src_span,
-                        )
+                            src_span,
+                        );
+                        target.set_data_linear(data)
                     } else {
                         let size_info = SizeInfo::new_linear(target.size() as i32);
-                        layout_converter::convert_block_linear_to_linear_multilevel(
+                        let data = layout_converter::convert_block_linear_to_linear_multilevel(
                             src.width,
                             src.height,
                             src.depth.max(1),
@@ -478,23 +512,21 @@ impl<R: Renderer> DmaClass<R> {
                             src_gob_z,
                             1,
                             &size_info,
-                            &src_span,
-                        )
+                            src_span,
+                        );
+                        target.set_data_linear(data)
                     };
-                    target.synchronize_memory();
-                    if target.set_data_linear(data) {
+                    if uploaded {
                         target.signal_modified();
-                        return;
                     }
-                    // `set_data_linear` failed after consuming `src_span`; bail
-                    // safely (only happens for disposed/null host textures).
                     return;
                 }
             }
 
             // Check if layouts match for direct copy.
             if src_calculator.layout_matches(&dst_calculator) {
-                mm.write(dst_start_va, &src_span);
+                mm.write(dst_start_va, src_span);
+                drop(src_scratch);
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                     invalidate_gpu_va_caches(
                         mm,
@@ -519,7 +551,10 @@ impl<R: Renderer> DmaClass<R> {
             );
         }
 
-        let mut dst_span = mm.get_span(dst_start_va, dst_size as usize, false);
+        let dst_len = dst_size as usize;
+        let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, dst_len);
+        mm.read_bytes_into(dst_start_va, dst_scratch.as_mut_slice(dst_len), false);
+        let dst_span = dst_scratch.as_mut_slice(dst_len);
 
         let src_params = TextureParams {
             region_x: src_region_x,
@@ -541,48 +576,56 @@ impl<R: Renderer> DmaClass<R> {
         if is_identity_remap {
             match src_bpp {
                 1 => copy_typed::<u8>(
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
                     y_count,
                 ),
                 2 => copy_typed::<u16>(
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
+                    &dst_params,
+                    &src_params,
+                    x_count,
+                    y_count,
+                ),
+                3 => copy_typed::<UInt24>(
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
                     y_count,
                 ),
                 4 => copy_typed::<u32>(
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
                     y_count,
                 ),
                 8 => copy_typed::<u64>(
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
                     y_count,
                 ),
                 12 => copy_typed::<Bpp12Pixel>(
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
                     y_count,
                 ),
                 16 => copy_typed::<u128>(
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
@@ -594,8 +637,8 @@ impl<R: Renderer> DmaClass<R> {
             match component_size {
                 1 => copy_shuffle::<u8>(
                     state,
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
@@ -603,8 +646,8 @@ impl<R: Renderer> DmaClass<R> {
                 ),
                 2 => copy_shuffle::<u16>(
                     state,
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
@@ -612,8 +655,8 @@ impl<R: Renderer> DmaClass<R> {
                 ),
                 3 => copy_shuffle::<UInt24>(
                     state,
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
@@ -621,8 +664,8 @@ impl<R: Renderer> DmaClass<R> {
                 ),
                 4 => copy_shuffle::<u32>(
                     state,
-                    &mut dst_span,
-                    &src_span,
+                    dst_span,
+                    src_span,
                     &dst_params,
                     &src_params,
                     x_count,
@@ -632,7 +675,9 @@ impl<R: Renderer> DmaClass<R> {
             }
         }
 
-        mm.write(dst_start_va, &dst_span);
+        mm.write(dst_start_va, dst_span);
+        drop(dst_scratch);
+        drop(src_scratch);
         if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
             invalidate_gpu_va_caches(
                 mm,
@@ -924,40 +969,69 @@ fn copy_typed<T: Copy>(
         }
     } else if src.bpp == dst.bpp && matches!(t_size, 1 | 2 | 4 | 8 | 16) && src.linear != dst.linear
     {
-        // Fast 16-byte GOB-aligned copy: within any 16-byte GOB span (`(x*bpp) & 0xf == 0`),
-        // block-linear and linear layouts are both contiguous, cutting `get_offset` calls
-        // by 4x-16x compared to per-pixel copying.
+        // Fast 16-byte GOB-aligned copy: within any 16-byte GOB span on the
+        // block-linear side (`(bl_px * bpp) & 0xf == 0`), both layouts are
+        // contiguous regardless of the linear side's X alignment, and the linear
+        // offset advances linearly along each row without repeated `get_offset`
+        // calls.
         let mut src_calc = src.calculator.clone();
         let mut dst_calc = dst.calculator.clone();
         let elems_per_chunk = (16 / t_size) as i32;
         let src_len = src_span.len();
         let dst_len = dst_span.len();
 
-        for y in 0..y_count {
-            src_calc.set_y(src.region_y + y);
-            dst_calc.set_y(dst.region_y + y);
-
-            let mut x = 0i32;
-            while x < x_count {
-                let src_px = src.region_x + x;
-                let dst_px = dst.region_x + x;
-                let aligned_16 = ((src_px * src.bpp) & 0xf) == 0 && ((dst_px * dst.bpp) & 0xf) == 0;
-                if aligned_16 && x + elems_per_chunk <= x_count {
-                    let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
-                    let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
-                    if src_offset + 16 <= src_len && dst_offset + 16 <= dst_len {
-                        dst_span[dst_offset..dst_offset + 16]
-                            .copy_from_slice(&src_span[src_offset..src_offset + 16]);
+        if src.linear {
+            for y in 0..y_count {
+                src_calc.set_y(src.region_y + y);
+                dst_calc.set_y(dst.region_y + y);
+                let mut src_offset = (src_calc.get_offset(src.region_x) - src.base_offset) as usize;
+                let mut x = 0i32;
+                while x < x_count {
+                    let dst_px = dst.region_x + x;
+                    if ((dst_px * dst.bpp) & 0xf) == 0 && x + elems_per_chunk <= x_count {
+                        let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
+                        if src_offset + 16 <= src_len && dst_offset + 16 <= dst_len {
+                            dst_span[dst_offset..dst_offset + 16]
+                                .copy_from_slice(&src_span[src_offset..src_offset + 16]);
+                        }
+                        src_offset += 16;
+                        x += elems_per_chunk;
+                    } else {
+                        let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
+                        if src_offset + t_size <= src_len && dst_offset + t_size <= dst_len {
+                            dst_span[dst_offset..dst_offset + t_size]
+                                .copy_from_slice(&src_span[src_offset..src_offset + t_size]);
+                        }
+                        src_offset += t_size;
+                        x += 1;
                     }
-                    x += elems_per_chunk;
-                } else {
-                    let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
-                    let dst_offset = (dst_calc.get_offset(dst_px) - dst.base_offset) as usize;
-                    if src_offset + t_size <= src_len && dst_offset + t_size <= dst_len {
-                        dst_span[dst_offset..dst_offset + t_size]
-                            .copy_from_slice(&src_span[src_offset..src_offset + t_size]);
+                }
+            }
+        } else {
+            for y in 0..y_count {
+                src_calc.set_y(src.region_y + y);
+                dst_calc.set_y(dst.region_y + y);
+                let mut dst_offset = (dst_calc.get_offset(dst.region_x) - dst.base_offset) as usize;
+                let mut x = 0i32;
+                while x < x_count {
+                    let src_px = src.region_x + x;
+                    if ((src_px * src.bpp) & 0xf) == 0 && x + elems_per_chunk <= x_count {
+                        let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
+                        if src_offset + 16 <= src_len && dst_offset + 16 <= dst_len {
+                            dst_span[dst_offset..dst_offset + 16]
+                                .copy_from_slice(&src_span[src_offset..src_offset + 16]);
+                        }
+                        dst_offset += 16;
+                        x += elems_per_chunk;
+                    } else {
+                        let src_offset = (src_calc.get_offset(src_px) - src.base_offset) as usize;
+                        if src_offset + t_size <= src_len && dst_offset + t_size <= dst_len {
+                            dst_span[dst_offset..dst_offset + t_size]
+                                .copy_from_slice(&src_span[src_offset..src_offset + t_size]);
+                        }
+                        dst_offset += t_size;
+                        x += 1;
                     }
-                    x += 1;
                 }
             }
         }

@@ -82,6 +82,7 @@ impl IpcService for Logger {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
             logger_command::LOG => {
+                const MAX_LOG_PACKETS: usize = 4096;
                 // The log packet travels in an AutoSelect buffer, which (small
                 // enough for the pointer path) arrives as a resolved send buffer,
                 // not in the inline CMIF args -- read it from there, falling back
@@ -98,7 +99,13 @@ impl IpcService for Logger {
                         String::from_utf8_lossy(packet)
                     );
                 }
-                self.sink.lock().expect("log sink").push(packet.to_vec());
+                let mut guard = self.sink.lock().expect("log sink");
+                // Cap retained packets to prevent unbounded host RAM growth in long sessions.
+                if guard.len() >= MAX_LOG_PACKETS {
+                    guard.drain(..1024);
+                }
+                guard.push(packet.to_vec());
+                drop(guard);
                 ServiceReply::ok(vec![])
             }
             // `SetDestination` selects file/UART/etc.; nothing is captured host-side.

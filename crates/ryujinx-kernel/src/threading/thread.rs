@@ -33,8 +33,8 @@ pub struct KThread {
     /// `true` when the thread is scheduled onto `active_core`; `false` while
     /// detached onto suggested queues by `svcSleepThread(-2)` (`YieldToAnyThread`).
     pub active_core_valid: bool,
-    /// Preferred (ideal) core.
-    pub preferred_core: usize,
+    /// Preferred (ideal) virtual core (`-1` = `IdealCoreDontCare`, `0..4` = core index).
+    pub preferred_core: i32,
     /// Affinity mask of cores the thread may run on.
     pub affinity_mask: u64,
     /// Monotonic scheduler tick captured when this thread was last descheduled
@@ -71,7 +71,7 @@ pub struct KThread {
     /// Original `base_priority` saved before pinning (restored on unpin).
     pub pinned_saved_base_priority: usize,
     /// Original `preferred_core` saved before pinning (restored on unpin).
-    pub pinned_saved_preferred_core: usize,
+    pub pinned_saved_preferred_core: i32,
     /// Original `affinity_mask` saved before pinning (restored on unpin).
     pub pinned_saved_affinity_mask: u64,
 }
@@ -91,6 +91,7 @@ impl KThread {
         priority: usize,
         preferred_core: usize,
     ) -> Self {
+        let pref_i32 = i32::try_from(preferred_core).unwrap_or(0);
         Self {
             id,
             owner_process_id,
@@ -100,7 +101,7 @@ impl KThread {
             sched_state: ThreadSchedState::PAUSED,
             active_core: preferred_core,
             active_core_valid: true,
-            preferred_core,
+            preferred_core: pref_i32,
             affinity_mask: 1u64 << preferred_core,
             last_scheduled_time: 0,
             entrypoint,
@@ -115,7 +116,7 @@ impl KThread {
             is_pinned: false,
             pinned_core: None,
             pinned_saved_base_priority: priority,
-            pinned_saved_preferred_core: preferred_core,
+            pinned_saved_preferred_core: pref_i32,
             pinned_saved_affinity_mask: 1u64 << preferred_core,
         }
     }

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use ryujinx_graphics_device::DeviceState;
 use ryujinx_graphics_gal::Renderer;
 use ryujinx_graphics_gal::traits::Pipeline;
+use ryujinx_memory::range::AddressRange;
 
 use super::compute_class_state::ComputeClassState;
 use super::compute_qmd::ComputeQmd;
@@ -191,12 +192,33 @@ impl<R: Renderer> ComputeClass<R> {
     {
         use core::mem::offset_of;
         let read_u32 = |off: usize| self.state.field::<u32>(off);
-        let qmd_va = u64::from(read_u32(offset_of!(ComputeClassState, send_pcas_a))) << 8;
-        if deps.memory_manager.translate(qmd_va) == PTE_UNMAPPED {
-            return;
+        let mut qmd_va = u64::from(read_u32(offset_of!(ComputeClassState, send_pcas_a))) << 8;
+        let mut chain_steps = 0usize;
+        while qmd_va != 0 && chain_steps < 64 {
+            chain_steps += 1;
+            if deps.memory_manager.translate(qmd_va) == PTE_UNMAPPED {
+                return;
+            }
+            // SAFETY: `ComputeQmd` is a `#[repr(C)]` array of 64 `i32` words (all bit patterns valid).
+            let qmd: ComputeQmd =
+                unsafe { deps.memory_manager.read_val::<ComputeQmd>(qmd_va, true) };
+            self.dispatch_single_qmd(&qmd, deps);
+
+            if qmd.dependent_qmd_schedule_enable() && qmd.dependent_qmd_pointer() != 0 {
+                qmd_va = u64::from(qmd.dependent_qmd_pointer() as u32) << 8;
+            } else {
+                break;
+            }
         }
-        // SAFETY: `ComputeQmd` is a `#[repr(C)]` array of 64 `i32` words (all bit patterns valid).
-        let qmd: ComputeQmd = unsafe { deps.memory_manager.read_val::<ComputeQmd>(qmd_va, true) };
+    }
+
+    fn dispatch_single_qmd(&mut self, qmd: &ComputeQmd, deps: &mut StateUpdaterDeps<'_, R>)
+    where
+        R: 'static,
+        R::Program: 'static,
+    {
+        use core::mem::offset_of;
+        let read_u32 = |off: usize| self.state.field::<u32>(off);
 
         let prog_hi =
             u64::from(read_u32(offset_of!(ComputeClassState, set_program_region_a)) & 0xFF);
@@ -217,6 +239,15 @@ impl<R: Renderer> ComputeClass<R> {
 
         for index in 0..TOTAL_CP_UNIFORM_BUFFERS {
             if !qmd.constant_buffer_valid(index) {
+                // Explicitly unbind disabled CB slots so stale bindings from a
+                // prior dispatch cannot bleed into the new compute kernel.
+                deps.buffer_manager.set_compute_uniform_buffer(
+                    deps.buffer_cache,
+                    deps.memory_manager,
+                    index,
+                    0,
+                    0,
+                );
                 continue;
             }
             let gpu_va = u64::from(qmd.constant_buffer_addr_lower(index) as u32)
@@ -306,14 +337,17 @@ impl<R: Renderer> ComputeClass<R> {
         if let Some(Some(stage0)) = cs.shaders.first() {
             if let Some(ref info) = stage0.info {
                 for sb in &info.s_buffers {
-                    let base = deps
-                        .buffer_manager
-                        .get_compute_uniform_buffer_address(usize::from(sb.sb_cb_slot));
-                    if base == PTE_UNMAPPED {
+                    let bounds = deps.buffer_manager.get_uniform_buffer_bounds(
+                        true,
+                        0,
+                        usize::from(sb.sb_cb_slot),
+                    );
+                    let desc_off = u64::from(sb.sb_cb_offset) * 4;
+                    let Some(sb_desc) =
+                        read_compute_sb_descriptor_bounds(deps.memory_manager, bounds, desc_off)
+                    else {
                         continue;
-                    }
-                    let desc_addr = base.wrapping_add(u64::from(sb.sb_cb_offset) * 4);
-                    let sb_desc = read_compute_sb_descriptor(deps.memory_manager, desc_addr);
+                    };
                     let sb_va = sb_desc.pack_address();
                     let size = if usize::from(sb.sb_cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER {
                         u64::from(sb_desc.size as u32)
@@ -375,14 +409,14 @@ impl<R: Renderer> ComputeClass<R> {
                 if !(0..32).contains(&cbuf_slot) {
                     return 0;
                 }
-                let base = bm.get_compute_uniform_buffer_address(cbuf_slot as usize);
-                if base == PTE_UNMAPPED {
-                    return 0;
-                }
-                let addr = base.wrapping_add(u64::from(word_offset as u32) * 4);
+                let bounds = bm.get_uniform_buffer_bounds(true, 0, cbuf_slot as usize);
+                let byte_off = u64::from(word_offset as u32) * 4;
                 let mut bytes = [0u8; 4];
-                mm.physical().read(addr, &mut bytes);
-                i32::from_le_bytes(bytes)
+                if read_bounds_bytes(mm, bounds, byte_off, &mut bytes) {
+                    i32::from_le_bytes(bytes)
+                } else {
+                    0
+                }
             };
             let _ = deps.texture_manager.commit_compute_bindings(
                 deps.context.renderer(),
@@ -409,10 +443,169 @@ impl<R: Renderer> ComputeClass<R> {
             qmd.cta_raster_height(),
             qmd.cta_raster_depth(),
         );
+
+        // Emit QMD completion semaphores (Release0 / Release1) after compute dispatch.
+        if qmd.semaphore_release_enable0() {
+            let addr = u64::from(qmd.release0_address_lower() as u32)
+                | (u64::from((qmd.release0_address_upper() as u32) & 0xFF) << 32);
+            release_qmd_semaphore(
+                deps.context,
+                deps.memory_manager,
+                addr,
+                qmd.release0_payload(),
+                qmd.release0_structure_size(),
+                qmd.release0_reduction_enable(),
+                qmd.release0_reduction_op(),
+                qmd.release0_reduction_format(),
+            );
+        }
+        if qmd.semaphore_release_enable1() {
+            let addr = u64::from(qmd.release1_address_lower() as u32)
+                | (u64::from((qmd.release1_address_upper() as u32) & 0xFF) << 32);
+            release_qmd_semaphore(
+                deps.context,
+                deps.memory_manager,
+                addr,
+                qmd.release1_payload(),
+                qmd.release1_structure_size(),
+                qmd.release1_reduction_enable(),
+                qmd.release1_reduction_op(),
+                qmd.release1_reduction_format(),
+            );
+        }
     }
 }
 
+/// Reads `out.len()` bytes across potentially non-contiguous physical sub-ranges of `bounds`.
+fn read_bounds_bytes(
+    memory_manager: &crate::memory::MemoryManager,
+    bounds: &crate::memory::BufferBounds,
+    mut byte_off: u64,
+    out: &mut [u8],
+) -> bool {
+    let mut written = 0usize;
+    for i in 0..bounds.range.count() {
+        let sub = bounds.range.get_sub_range(i);
+        if byte_off >= sub.size() {
+            byte_off -= sub.size();
+            continue;
+        }
+        if sub.address() == PTE_UNMAPPED {
+            return false;
+        }
+        let avail = (sub.size() - byte_off) as usize;
+        let take = avail.min(out.len() - written);
+        memory_manager.physical().read(
+            sub.address().wrapping_add(byte_off),
+            &mut out[written..written + take],
+        );
+        written += take;
+        byte_off = 0;
+        if written == out.len() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads a storage-buffer descriptor from a compute uniform buffer spanning
+/// potentially non-contiguous physical GPU pages.
+fn read_compute_sb_descriptor_bounds(
+    memory_manager: &crate::memory::MemoryManager,
+    bounds: &crate::memory::BufferBounds,
+    byte_off: u64,
+) -> Option<SbDescriptor> {
+    let mut bytes = [0u8; core::mem::size_of::<SbDescriptor>()];
+    if !read_bounds_bytes(memory_manager, bounds, byte_off, &mut bytes) {
+        return None;
+    }
+    let w = |i: usize| {
+        u32::from_le_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ])
+    };
+    Some(SbDescriptor {
+        address_low: w(0),
+        address_high: w(1),
+        size: w(2) as i32,
+        padding: w(3) as i32,
+    })
+}
+
+/// Writes a Maxwell compute QMD Release0/Release1 semaphore (with optional
+/// 16-byte timestamp and reduction operation) to guest GPU memory.
+#[allow(clippy::too_many_arguments)]
+fn release_qmd_semaphore<R: Renderer>(
+    context: &crate::gpu_context::GpuContext<R>,
+    memory_manager: &crate::memory::MemoryManager,
+    address: u64,
+    payload: i32,
+    structure_size: super::compute_qmd_enums::StructureSize,
+    reduction_enable: bool,
+    reduction_op: super::compute_qmd_enums::ReductionOp,
+    reduction_format: super::compute_qmd_enums::ReductionFormat,
+) {
+    use super::compute_qmd_enums::{ReductionFormat, ReductionOp, StructureSize};
+    if address == 0 || !memory_manager.is_mapped(address) {
+        return;
+    }
+    let final_val = if reduction_enable {
+        // SAFETY: `address` was verified mapped above.
+        let mem: i32 = unsafe { memory_manager.read_val(address, false) };
+        let signed = matches!(reduction_format, ReductionFormat::Signed32);
+        match reduction_op {
+            ReductionOp::RedAdd => mem.wrapping_add(payload),
+            ReductionOp::RedMin => {
+                if signed {
+                    mem.min(payload)
+                } else {
+                    (mem as u32).min(payload as u32) as i32
+                }
+            }
+            ReductionOp::RedMax => {
+                if signed {
+                    mem.max(payload)
+                } else {
+                    (mem as u32).max(payload as u32) as i32
+                }
+            }
+            ReductionOp::RedInc => {
+                if (mem as u32) < (payload as u32) {
+                    mem.wrapping_add(1)
+                } else {
+                    0
+                }
+            }
+            ReductionOp::RedDec => {
+                if (mem as u32) > 0 && (mem as u32) <= (payload as u32) {
+                    mem.wrapping_sub(1)
+                } else {
+                    payload
+                }
+            }
+            ReductionOp::RedAnd => mem & payload,
+            ReductionOp::RedOr => mem | payload,
+            ReductionOp::RedXor => mem ^ payload,
+        }
+    } else {
+        payload
+    };
+    if matches!(structure_size, StructureSize::FourWords) {
+        let mut buf = [0u8; 16];
+        buf[0..4].copy_from_slice(&final_val.to_le_bytes());
+        buf[8..16].copy_from_slice(&context.get_timestamp().to_le_bytes());
+        memory_manager.write(address, &buf);
+    } else {
+        memory_manager.write(address, &final_val.to_le_bytes());
+    }
+    context.advance_sequence();
+}
+
 /// Reads a storage-buffer descriptor from physical memory.
+#[allow(dead_code)]
 fn read_compute_sb_descriptor(
     memory_manager: &crate::memory::MemoryManager,
     address: u64,

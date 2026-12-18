@@ -15,6 +15,60 @@ use super::error::ErrorApplet;
 use super::player_select::PlayerSelectApplet;
 use super::software_keyboard::SoftwareKeyboardApplet;
 
+/// Lightweight `MiiEdit` library applet (`AppletId::MiiEdit = 0x12`) returning
+/// a valid `0x60`-byte `MiiEditAppletOutput` with a well-formed default `CharInfo`.
+struct MiiEditApplet {
+    state_changed: AppletStateChangedEvent,
+}
+
+impl IApplet for MiiEditApplet {
+    fn start(
+        &mut self,
+        normal: &super::session::AppletSession,
+        _interactive: &super::session::AppletSession,
+    ) -> u32 {
+        // Consume launch parameters + input arguments.
+        let _launch = normal.pop();
+        let _input = normal.pop();
+        let mut out = vec![0u8; 0x60];
+        // Result (u32 @ 0) = 0 (Success).
+        // CharInfo starts at offset 4 (0x58 bytes):
+        // CreateId (16 bytes @ 4..20): valid non-zero UUID.
+        out[4..20].copy_from_slice(&[
+            0x53, 0x57, 0x49, 0x54, 0x43, 0x48, 0x45, 0x4D, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01,
+        ]);
+        // UTF-16LE nickname at CharInfo+0x10 (offset 20): "SwitchEmu"
+        for (i, unit) in "SwitchEmu".encode_utf16().enumerate() {
+            let off = 20 + i * 2;
+            out[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        // Default valid facial proportions so `CharInfo::Verify()` passes:
+        out[4 + 0x29] = 64; // height
+        out[4 + 0x2A] = 64; // build
+        out[4 + 0x2C] = 1; // hair_type
+        out[4 + 0x2F] = 1; // eye_type
+        out[4 + 0x33] = 4; // eye_scale
+        out[4 + 0x34] = 3; // eye_aspect
+        out[4 + 0x35] = 4; // eye_rotate
+        out[4 + 0x36] = 2; // eye_x
+        out[4 + 0x37] = 12; // eye_y
+        out[4 + 0x3C] = 4; // eyebrow_scale
+        out[4 + 0x3D] = 3; // eyebrow_aspect
+        out[4 + 0x3E] = 6; // eyebrow_rotate
+        out[4 + 0x3F] = 2; // eyebrow_x
+        out[4 + 0x40] = 10; // eyebrow_y
+        out[4 + 0x42] = 4; // nose_scale
+        out[4 + 0x43] = 9; // nose_y
+        out[4 + 0x45] = 4; // mouth_scale
+        out[4 + 0x46] = 3; // mouth_aspect
+        out[4 + 0x47] = 13; // mouth_y
+        normal.push(out);
+        self.state_changed.signal();
+        super::applet::RESULT_SUCCESS
+    }
+}
+
 /// Creates library applets.
 pub struct AppletManager;
 
@@ -35,9 +89,12 @@ impl AppletManager {
                 state_changed,
                 context.selected_user,
             )),
-            AppletId::LibAppletWeb | AppletId::LibAppletShop | AppletId::LibAppletOff => {
-                Box::new(BrowserApplet::new(state_changed))
-            }
+            AppletId::LibAppletWeb
+            | AppletId::LibAppletShop
+            | AppletId::LibAppletOff
+            | AppletId::LibAppletWhitelisted
+            | AppletId::LibAppletAuth => Box::new(BrowserApplet::new(state_changed)),
+            AppletId::MiiEdit => Box::new(MiiEditApplet { state_changed }),
             AppletId::Controller => Box::new(ControllerApplet::new(
                 state_changed,
                 context.controller_support,
@@ -67,7 +124,7 @@ mod tests {
     fn unimplemented_id_falls_back_to_dummy() {
         let event = AppletStateChangedEvent::new();
         let mut applet =
-            AppletManager::create(AppletId::MiiEdit, event.clone(), &AppletContext::new());
+            AppletManager::create(AppletId::DataErase, event.clone(), &AppletContext::new());
 
         let host = AppletSession::new();
         applet.start(&host.consumer(), &AppletSession::new());
@@ -75,6 +132,22 @@ mod tests {
         assert!(event.is_signaled());
         // The dummy applet pushes an 8-byte success result.
         assert_eq!(host.pop(), Some(vec![0u8; 8]));
+    }
+
+    #[test]
+    fn mii_edit_applet_returns_valid_char_info_output() {
+        let event = AppletStateChangedEvent::new();
+        let mut applet =
+            AppletManager::create(AppletId::MiiEdit, event.clone(), &AppletContext::new());
+        let host = AppletSession::new();
+        host.push(vec![0u8; 0x20]);
+        host.push(vec![0u8; 0x100]);
+        applet.start(&host.consumer(), &AppletSession::new());
+        assert!(event.is_signaled());
+        let out = host.pop().expect("MiiEdit output");
+        assert_eq!(out.len(), 0x60);
+        assert_eq!(&out[0..4], &0u32.to_le_bytes());
+        assert_ne!(&out[4..20], &[0u8; 16]);
     }
 
     #[test]

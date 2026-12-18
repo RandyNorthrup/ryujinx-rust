@@ -8,10 +8,10 @@
 
 #![allow(dead_code, clippy::cast_possible_wrap)]
 
-use crate::decoders::{OpCode32, OpCode32Simd};
+use crate::decoders::{OpCode32, OpCode32Simd, OpCodeT32};
 use crate::intermediate_repr::OperandType;
 use crate::state::{FpState, Fpscr, NativeContext, PState, RegisterAlias, RegisterConsts};
-use crate::translation::ArmEmitterContext;
+use crate::translation::{ArmEmitterContext, CurrOp};
 
 use super::inst_emit_helper::{
     get_flag, get_fp_flag, get_int_a32, set_flag, set_fp_flag, set_int_a32,
@@ -31,100 +31,87 @@ const fn tpidrro_el0_offset() -> i64 {
 // Public emitters
 // =========================================================================
 
-/// `MCR` -- move to coprocessor from ARM register.
+/// `MCR` -- move to coprocessor from ARM register (A32/T32).
 pub fn emit_mcr(ctx: &mut ArmEmitterContext) {
     let curr = ctx.curr_op.expect("no current opcode");
-    let op = match curr.as_a32() {
-        OpCode32::System(v) => v,
+    let op = match curr {
+        CurrOp::A32(OpCode32::System(v)) | CurrOp::T32(OpCodeT32::System(v)) => v,
         _ => panic!("emit_mcr: expected System opcode"),
     };
 
     if op.coproc != 15 || op.opc1 != 0 {
-        // Undefined instruction.
-        // NOTE: Undefined trap callback wiring is deferred to NativeInterface
-        // runtime integration. Current behavior mirrors existing no-op fallback.
+        super::inst_emit_exception::emit_und(ctx);
         return;
     }
 
     match op.cr_n {
-        13 => {
-            // Process and Thread Info.
-            assert!(
-                op.cr_m == 0,
-                "Unknown MCR CRm 0x{:X} at 0x{:X} (0x{:X})",
-                op.cr_m,
-                op.base.address,
-                op.base.raw_op_code
-            );
-            match op.opc2 {
-                2 => emit_set_tpidr_el0(ctx, op.rt),
-                _ => panic!(
-                    "Unknown MCR Opc2 0x{:X} at 0x{:X} (0x{:X})",
-                    op.opc2, op.base.address, op.base.raw_op_code
-                ),
-            }
+        13 if op.cr_m == 0 && op.opc2 == 2 => {
+            // TPIDRURW (TPIDR_EL0).
+            emit_set_tpidr_el0(ctx, op.rt);
         }
-        7 => {
-            // Cache and Memory barrier.
-            match op.cr_m {
-                10 => match op.opc2 {
-                    5 => {} // Data Memory Barrier Register -- no-op.
-                    _ => panic!(
-                        "Unknown MCR Opc2 0x{:X} at 0x{:X} (0x{:X})",
-                        op.opc2, op.base.address, op.base.raw_op_code
-                    ),
-                },
-                _ => panic!(
-                    "Unknown MCR CRm 0x{:X} at 0x{:X} (0x{:X})",
-                    op.cr_m, op.base.address, op.base.raw_op_code
-                ),
+        7 => match (op.cr_m, op.opc2) {
+            // CP15DSB / CP15DMB: full hardware memory barrier.
+            (10, 4 | 5) => {
+                ctx.ctx.memory_barrier();
             }
-        }
-        _ => panic!(
-            "Unknown MCR 0x{:X} at 0x{:X}",
-            op.base.raw_op_code, op.base.address
-        ),
+            // CP15ISB / DCCMVAC / DCCMVAU / DCCIMVAC: host coherent / sync boundary.
+            (5, 4) | (10 | 11 | 14, 1) => {}
+            // ICIMVAU (c7, c5, 1): invalidate instruction cache line for SMC.
+            (5, 1) => {
+                let raw_t = get_int_a32(ctx, op.rt as i32);
+                let addr64 = ctx.ctx.zero_extend32(OperandType::I64, raw_t);
+                let line_bytes = ctx
+                    .ctx
+                    .const_i64(super::inst_emit_system::DCZ_SIZE_IN_BYTES);
+                #[allow(clippy::cast_possible_wrap)]
+                let fn_addr = ctx.ctx.const_i64(
+                    native_interface::invalidate_cache_line as *const () as usize as i64,
+                );
+                ctx.ctx
+                    .call(fn_addr, OperandType::None, &[addr64, line_bytes]);
+            }
+            _ => super::inst_emit_exception::emit_und(ctx),
+        },
+        _ => super::inst_emit_exception::emit_und(ctx),
     }
 }
 
-/// `MRC` -- move to ARM register from coprocessor.
+/// `MRC` -- move to ARM register from coprocessor (A32/T32).
 pub fn emit_mrc(ctx: &mut ArmEmitterContext) {
     let curr = ctx.curr_op.expect("no current opcode");
-    let op = match curr.as_a32() {
-        OpCode32::System(v) => v,
+    let op = match curr {
+        CurrOp::A32(OpCode32::System(v)) | CurrOp::T32(OpCodeT32::System(v)) => v,
         _ => panic!("emit_mrc: expected System opcode"),
     };
 
     if op.coproc != 15 || op.opc1 != 0 {
-        // Undefined instruction.
-        // NOTE: Undefined trap callback wiring is deferred to NativeInterface
-        // runtime integration. Current behavior mirrors existing no-op fallback.
+        super::inst_emit_exception::emit_und(ctx);
         return;
     }
 
-    let result = match op.cr_n {
-        13 => {
-            // Process and Thread Info.
-            assert!(
-                op.cr_m == 0,
-                "Unknown MRC CRm 0x{:X} at 0x{:X} (0x{:X})",
-                op.cr_m,
-                op.base.address,
-                op.base.raw_op_code
-            );
-            match op.opc2 {
-                2 => emit_get_tpidr_el0(ctx),
-                3 => emit_get_tpidrro_el0(ctx),
-                _ => panic!(
-                    "Unknown MRC Opc2 0x{:X} at 0x{:X} (0x{:X})",
-                    op.opc2, op.base.address, op.base.raw_op_code
-                ),
-            }
+    let result = match (op.cr_n, op.cr_m, op.opc2) {
+        // CTR (Cache Type Register).
+        (0, 0, 1) =>
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            ctx.ctx.const_i32(native_interface::CTR_EL0 as u32 as i32)
         }
-        _ => panic!(
-            "Unknown MRC 0x{:X} at 0x{:X}",
-            op.base.raw_op_code, op.base.address
-        ),
+        // TPIDRURW (TPIDR_EL0) / TPIDRURO (TPIDRRO_EL0).
+        (13, 0, 2) => emit_get_tpidr_el0(ctx),
+        (13, 0, 3) => emit_get_tpidrro_el0(ctx),
+        // CNTFRQ (Counter Frequency).
+        (14, 0, 0) => {
+            #[allow(clippy::cast_possible_wrap)]
+            let fn_addr = ctx
+                .ctx
+                .const_i64(native_interface::get_cntfrq_el0 as *const () as usize as i64);
+            let res64 = ctx.ctx.call(fn_addr, OperandType::I64, &[]);
+            ctx.ctx.convert_i64_to_i32(res64)
+        }
+        _ => {
+            super::inst_emit_exception::emit_und(ctx);
+            return;
+        }
     };
 
     if op.rt == RegisterAlias::AARCH32_PC as u32 {
@@ -135,61 +122,54 @@ pub fn emit_mrc(ctx: &mut ArmEmitterContext) {
     }
 }
 
-/// `MRRC` -- move to two ARM registers from coprocessor.
+/// `MRRC` -- move to two ARM registers from coprocessor (A32/T32).
 pub fn emit_mrrc(ctx: &mut ArmEmitterContext) {
     let curr = ctx.curr_op.expect("no current opcode");
-    let op = match curr.as_a32() {
-        OpCode32::System(v) => v,
+    let op = match curr {
+        CurrOp::A32(OpCode32::System(v)) | CurrOp::T32(OpCodeT32::System(v)) => v,
         _ => panic!("emit_mrrc: expected System opcode"),
     };
 
     if op.coproc != 15 {
-        // Undefined instruction.
-        // NOTE: Undefined trap callback wiring is deferred to NativeInterface
-        // runtime integration. Current behavior mirrors existing no-op fallback.
+        super::inst_emit_exception::emit_und(ctx);
         return;
     }
 
     let opc = op.mrrc_op;
-    match op.cr_m {
-        14 => match opc {
-            0 => {
-                // Timer: CNTPCT_EL0
-                #[allow(clippy::cast_possible_wrap)]
-                let fn_addr = ctx
-                    .ctx
-                    .const_i64(native_interface::get_cntpct_el0 as *const () as usize as i64);
-                let result = ctx.ctx.call(fn_addr, OperandType::I64, &[]);
+    let helper_ptr = match (op.cr_m, opc) {
+        (14, 0) => native_interface::get_cntpct_el0 as *const (),
+        (14, 1) => native_interface::get_cntvct_el0 as *const (),
+        _ => {
+            super::inst_emit_exception::emit_und(ctx);
+            return;
+        }
+    };
 
-                let low32 = ctx.ctx.convert_i64_to_i32(result);
-                set_int_a32(ctx, op.rt as i32, low32);
+    #[allow(clippy::cast_possible_wrap)]
+    let fn_addr = ctx.ctx.const_i64(helper_ptr as usize as i64);
+    let result = ctx.ctx.call(fn_addr, OperandType::I64, &[]);
 
-                let shift = ctx.ctx.const_i32(32);
-                let high_i64 = ctx.ctx.shift_right_ui(result, shift);
-                let high32 = ctx.ctx.convert_i64_to_i32(high_i64);
-                set_int_a32(ctx, op.cr_n as i32, high32);
-            }
-            _ => panic!(
-                "Unknown MRRC Opc1 0x{:X} at 0x{:X} (0x{:X})",
-                opc, op.base.address, op.base.raw_op_code
-            ),
-        },
-        _ => panic!(
-            "Unknown MRRC 0x{:X} at 0x{:X}",
-            op.base.raw_op_code, op.base.address
-        ),
-    }
+    let low32 = ctx.ctx.convert_i64_to_i32(result);
+    set_int_a32(ctx, op.rt as i32, low32);
+
+    let shift = ctx.ctx.const_i32(32);
+    let high_i64 = ctx.ctx.shift_right_ui(result, shift);
+    let high32 = ctx.ctx.convert_i64_to_i32(high_i64);
+    set_int_a32(ctx, op.cr_n as i32, high32);
 }
 
-/// `MRS` -- move status register to ARM register (A32).
+/// `MRS` -- move status register to ARM register (A32/T32).
 pub fn emit_mrs_32(ctx: &mut ArmEmitterContext) {
     let curr = ctx.curr_op.expect("no current opcode");
-    let op = match curr.as_a32() {
-        OpCode32::Mrs(v) => v,
+    let op = match curr {
+        CurrOp::A32(OpCode32::Mrs(v)) | CurrOp::T32(OpCodeT32::Mrs(v)) => v,
         _ => panic!("emit_mrs_32: expected Mrs opcode"),
     };
 
-    assert!(!op.r, "SPSR not implemented");
+    if op.r {
+        super::inst_emit_exception::emit_und(ctx);
+        return;
+    }
 
     let mut spsr = {
         let v = get_flag(ctx, PState::VFlag);
@@ -197,46 +177,44 @@ pub fn emit_mrs_32(ctx: &mut ArmEmitterContext) {
         ctx.ctx.shift_left(v, shift)
     };
 
-    let c = get_flag(ctx, PState::CFlag);
-    let c_shift = ctx.ctx.const_i32(PState::CFlag as i32);
-    let c_shifted = ctx.ctx.shift_left(c, c_shift);
-    spsr = ctx.ctx.bitwise_or(spsr, c_shifted);
-
-    let z = get_flag(ctx, PState::ZFlag);
-    let z_shift = ctx.ctx.const_i32(PState::ZFlag as i32);
-    let z_shifted = ctx.ctx.shift_left(z, z_shift);
-    spsr = ctx.ctx.bitwise_or(spsr, z_shifted);
-
-    let n = get_flag(ctx, PState::NFlag);
-    let n_shift = ctx.ctx.const_i32(PState::NFlag as i32);
-    let n_shifted = ctx.ctx.shift_left(n, n_shift);
-    spsr = ctx.ctx.bitwise_or(spsr, n_shifted);
-
-    let q = get_flag(ctx, PState::QFlag);
-    let q_shift = ctx.ctx.const_i32(PState::QFlag as i32);
-    let q_shifted = ctx.ctx.shift_left(q, q_shift);
-    spsr = ctx.ctx.bitwise_or(spsr, q_shifted);
-
-    // NOTE: Remaining CPSR flags (GE, x, c) are not yet implemented; only NZCV+Q are handled.
+    for flag in [
+        PState::CFlag,
+        PState::ZFlag,
+        PState::NFlag,
+        PState::QFlag,
+        PState::Ge0Flag,
+        PState::Ge1Flag,
+        PState::Ge2Flag,
+        PState::Ge3Flag,
+    ] {
+        let bit = get_flag(ctx, flag);
+        let shift = ctx.ctx.const_i32(flag as i32);
+        let shifted = ctx.ctx.shift_left(bit, shift);
+        spsr = ctx.ctx.bitwise_or(spsr, shifted);
+    }
 
     set_int_a32(ctx, op.rd as i32, spsr);
 }
 
-/// `MSR` -- move ARM register to status register (A32).
+/// `MSR` -- move ARM register to status register (A32/T32).
 pub fn emit_msr_32(ctx: &mut ArmEmitterContext) {
     let curr = ctx.curr_op.expect("no current opcode");
-    let op = match curr.as_a32() {
-        OpCode32::MsrReg(v) => v,
+    let op = match curr {
+        CurrOp::A32(OpCode32::MsrReg(v)) | CurrOp::T32(OpCodeT32::MsrReg(v)) => v,
         _ => panic!("emit_msr_32: expected MsrReg opcode"),
     };
 
-    assert!(!op.r, "SPSR not implemented");
+    if op.r {
+        super::inst_emit_exception::emit_und(ctx);
+        return;
+    }
+
+    let value = get_int_a32(ctx, op.rn as i32);
+    let one = ctx.ctx.const_i32(1);
 
     if op.mask & 8 != 0 {
-        let value = get_int_a32(ctx, op.rn as i32);
         emit_set_nzcv(ctx, value);
 
-        let one = ctx.ctx.const_i32(1);
         let q_shift = ctx.ctx.const_i32(PState::QFlag as i32);
         let q_shifted = ctx.ctx.shift_right_ui(value, q_shift);
         let q = ctx.ctx.bitwise_and(q_shifted, one);
@@ -244,15 +222,17 @@ pub fn emit_msr_32(ctx: &mut ArmEmitterContext) {
     }
 
     if op.mask & 4 != 0 {
-        // NOTE: APSR_g (GE flags) not yet implemented.
-    }
-
-    if op.mask & 2 != 0 {
-        // NOTE: CPSR_x extension bits not yet implemented.
-    }
-
-    if op.mask & 1 != 0 {
-        // NOTE: CPSR_c control bits not yet implemented.
+        for flag in [
+            PState::Ge0Flag,
+            PState::Ge1Flag,
+            PState::Ge2Flag,
+            PState::Ge3Flag,
+        ] {
+            let shift = ctx.ctx.const_i32(flag as i32);
+            let shifted = ctx.ctx.shift_right_ui(value, shift);
+            let bit = ctx.ctx.bitwise_and(shifted, one);
+            set_flag(ctx, flag, bit);
+        }
     }
 }
 
@@ -283,16 +263,11 @@ pub fn emit_vmrs(ctx: &mut ArmEmitterContext) {
     }
 
     match op.sreg {
-        0b0000 => panic!("FPSID: Supervisor Only"),
         0b0001 => emit_get_fpscr(ctx, op.rt),
         0b0101 => emit_get_mvfr(ctx, op.rt, MVFR2_A57),
         0b0110 => emit_get_mvfr(ctx, op.rt, MVFR1_A57),
         0b0111 => emit_get_mvfr(ctx, op.rt, MVFR0_A57),
-        0b1000 => panic!("FPEXC: Supervisor Only"),
-        _ => panic!(
-            "Unknown VMRS 0x{:X} at 0x{:X}",
-            op.base.raw_op_code, op.base.address
-        ),
+        _ => super::inst_emit_exception::emit_und(ctx),
     }
 }
 
@@ -305,16 +280,11 @@ pub fn emit_vmsr(ctx: &mut ArmEmitterContext) {
     };
 
     match op.sreg {
-        0b0000 => panic!("FPSID: Supervisor Only"),
         0b0001 => emit_set_fpscr(ctx, op.rt),
         // MVFR0/1/2 are read-only feature registers; writes are ignored (RAZ/WI
         // on real hardware) rather than faulting.
         0b0101..=0b0111 => {}
-        0b1000 => panic!("FPEXC: Supervisor Only"),
-        _ => panic!(
-            "Unknown VMSR 0x{:X} at 0x{:X}",
-            op.base.raw_op_code, op.base.address
-        ),
+        _ => super::inst_emit_exception::emit_und(ctx),
     }
 }
 
@@ -402,14 +372,16 @@ fn emit_get_tpidr_el0(ctx: &mut ArmEmitterContext) -> crate::intermediate_repr::
     let native_ctx = ctx.ctx.load_argument(OperandType::I64, 0);
     let off = ctx.ctx.const_i64(tpidr_el0_offset());
     let addr = ctx.ctx.add(native_ctx, off);
-    ctx.ctx.load(OperandType::I64, addr)
+    let val64 = ctx.ctx.load(OperandType::I64, addr);
+    ctx.ctx.convert_i64_to_i32(val64)
 }
 
 fn emit_get_tpidrro_el0(ctx: &mut ArmEmitterContext) -> crate::intermediate_repr::OperandId {
     let native_ctx = ctx.ctx.load_argument(OperandType::I64, 0);
     let off = ctx.ctx.const_i64(tpidrro_el0_offset());
     let addr = ctx.ctx.add(native_ctx, off);
-    ctx.ctx.load(OperandType::I64, addr)
+    let val64 = ctx.ctx.load(OperandType::I64, addr);
+    ctx.ctx.convert_i64_to_i32(val64)
 }
 
 fn emit_set_tpidr_el0(ctx: &mut ArmEmitterContext, rt: u32) {

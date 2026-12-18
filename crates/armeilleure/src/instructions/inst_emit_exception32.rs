@@ -41,6 +41,9 @@ pub fn emit_svc_32(ctx: &mut ArmEmitterContext) {
     let id_op = ctx.ctx.const_i32(id as i32);
 
     ctx.ctx.store_to_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_exit_arm_fp_mode(ctx);
+    }
 
     #[allow(clippy::cast_possible_wrap)]
     let fn_addr = ctx
@@ -49,6 +52,9 @@ pub fn emit_svc_32(ctx: &mut ArmEmitterContext) {
     ctx.ctx.call(fn_addr, OperandType::None, &[addr_op, id_op]);
 
     ctx.ctx.load_from_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_enter_arm_fp_mode(ctx);
+    }
 
     // A supervisor call is a synchronization point (C# `InstEmitException32.cs:21`):
     // a stopped context returns to the dispatcher here instead of executing the
@@ -64,6 +70,9 @@ pub fn emit_trap_32(ctx: &mut ArmEmitterContext) {
     let id_op = ctx.ctx.const_i32(id as i32);
 
     ctx.ctx.store_to_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_exit_arm_fp_mode(ctx);
+    }
 
     #[allow(clippy::cast_possible_wrap)]
     let fn_addr = ctx
@@ -72,6 +81,9 @@ pub fn emit_trap_32(ctx: &mut ArmEmitterContext) {
     ctx.ctx.call(fn_addr, OperandType::None, &[addr_op, id_op]);
 
     ctx.ctx.load_from_context();
+    if ctx.needs_fp_sync() {
+        super::arm_fp_mode::emit_enter_arm_fp_mode(ctx);
+    }
 
     let ret_addr = ctx.ctx.const_i64(address as i64);
     emit_return(ctx, ret_addr);

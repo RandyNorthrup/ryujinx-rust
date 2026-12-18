@@ -447,16 +447,32 @@ pub unsafe extern "C" fn x86_vcvtph2ps(out: *mut u8, src: *const u8) {
 
 /// Intel `VCVTPS2PH(src, imm8)`: converts 4 f32 lanes to 4 low f16 lanes.
 ///
+/// Honors `imm8[2]` (bit 2): when set (`imm8 & 4 != 0`), selects the rounding
+/// mode from host `MXCSR.RC` (bits `[14:13]`, which tracks the guest FPCR
+/// rounding mode inside FP-synced blocks); otherwise uses `imm8[1:0]`.
+///
 /// # Safety
 ///
 /// `out` and `src` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_vcvtps2ph(out: *mut u8, src: *const u8, imm: u32) {
+    let effective_rm = if (imm & 4) != 0 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            (crate::instructions::arm_fp_mode::host_get_mxcsr() >> 13) & 3
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    } else {
+        imm & 3
+    };
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let v = unsafe { read_v128(src) };
     let mut res = V128::ZERO;
     for i in 0..4usize {
         let f = v.extract_u32(i);
-        res.insert_u16(i, f32_to_f16_bits(f, imm));
+        res.insert_u16(i, f32_to_f16_bits(f, effective_rm));
     }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     unsafe { write_v128(out, res) };

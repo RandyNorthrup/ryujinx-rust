@@ -291,27 +291,32 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             return false;
         }
 
-        // NVDEC writeback is block-linear. Only progressive frames are produced
-        // by the libavcodec path; interlaced field writeback is a follow-up.
-        if frame.field() != FrameField::Progressive {
-            return false;
-        }
-
         let surface_index = pic.output_surface_index() as usize;
         if surface_index >= SURFACE_SLOTS {
             return false;
         }
-        let luma_address = extend_offset(
-            self.registers
-                .picture_luma_offset_raw(surface_index)
-                .wrapping_add(pic.luma_frame_offset()),
-        );
-        let chroma_address = extend_offset(
-            self.registers
-                .picture_chroma_offset_raw(surface_index)
-                .wrapping_add(pic.chroma_frame_offset()),
-        );
-        surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+        let base_luma = self.registers.picture_luma_offset_raw(surface_index);
+        let base_chroma = self.registers.picture_chroma_offset_raw(surface_index);
+
+        if frame.field() == FrameField::Interlaced {
+            let luma_top = extend_offset(base_luma.wrapping_add(pic.luma_top_field_offset()));
+            let luma_bottom = extend_offset(base_luma.wrapping_add(pic.luma_bottom_field_offset()));
+            let chroma_top = extend_offset(base_chroma.wrapping_add(pic.chroma_top_field_offset()));
+            let chroma_bottom =
+                extend_offset(base_chroma.wrapping_add(pic.chroma_bottom_field_offset()));
+            surface_writer::write_interlaced(
+                &self.memory,
+                &frame,
+                luma_top,
+                luma_bottom,
+                chroma_top,
+                chroma_bottom,
+            );
+        } else {
+            let luma_address = extend_offset(base_luma.wrapping_add(pic.luma_frame_offset()));
+            let chroma_address = extend_offset(base_chroma.wrapping_add(pic.chroma_frame_offset()));
+            surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+        }
         true
     }
 

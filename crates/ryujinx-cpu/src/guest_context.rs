@@ -44,14 +44,43 @@ impl<M: MemoryManager> GuestContext for NativeGuestContext<'_, M> {
     }
 
     fn read_memory(&self, address: u64, len: usize) -> Vec<u8> {
-        (0..len as u64)
-            .map(|i| self.memory.read_u8(address + i))
-            .collect()
+        let mut out = Vec::with_capacity(len);
+        let mut page_mapped = false;
+        let mut last_page = u64::MAX;
+        for i in 0..len as u64 {
+            let Some(addr) = address.checked_add(i) else {
+                out.push(0);
+                continue;
+            };
+            let page = addr >> 12;
+            if page != last_page {
+                page_mapped = self.memory.is_mapped(addr);
+                last_page = page;
+            }
+            out.push(if page_mapped {
+                self.memory.read_u8(addr)
+            } else {
+                0
+            });
+        }
+        out
     }
 
     fn write_memory(&mut self, address: u64, data: &[u8]) {
+        let mut page_mapped = false;
+        let mut last_page = u64::MAX;
         for (i, &byte) in data.iter().enumerate() {
-            self.memory.write_u8(address + i as u64, byte);
+            let Some(addr) = address.checked_add(i as u64) else {
+                break;
+            };
+            let page = addr >> 12;
+            if page != last_page {
+                page_mapped = self.memory.is_mapped(addr);
+                last_page = page;
+            }
+            if page_mapped {
+                self.memory.write_u8(addr, byte);
+            }
         }
     }
 

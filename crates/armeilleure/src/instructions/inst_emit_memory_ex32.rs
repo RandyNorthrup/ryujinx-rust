@@ -183,20 +183,23 @@ pub fn emit_stlh(ctx: &mut ArmEmitterContext) {
 
 fn emit_ex_load(ctx: &mut ArmEmitterContext, size: i32, acc_type: AccessType) {
     let curr = ctx.curr_op.expect("no current opcode");
-    let (rn, rt, rt2) = match curr {
-        crate::translation::CurrOp::A32(OpCode32::MemLdEx(v)) => (v.mem.rn, v.mem.rt, v.mem.rt | 1),
+    let (rn, rt, rt2, immediate) = match curr {
+        crate::translation::CurrOp::A32(OpCode32::MemLdEx(v)) => {
+            (v.mem.rn, v.mem.rt, v.mem.rt | 1, 0)
+        }
         crate::translation::CurrOp::T32(crate::decoders::OpCodeT32::MemLdEx(v)) => {
-            (v.rn, v.rt, v.rt2)
+            (v.rn, v.rt, v.rt2, v.immediate)
         }
         _ => panic!("emit_ex_load: expected A32 or T32 MemLdEx opcode"),
     };
 
-    let address = get_int_a32(ctx, rn as i32);
-    let address = ctx.ctx.copy(address);
-
-    if acc_type.is_ordered() {
-        emit_barrier(ctx);
-    }
+    let base_addr = get_int_a32(ctx, rn as i32);
+    let address = if immediate != 0 {
+        let off = ctx.ctx.const_i32(immediate);
+        ctx.ctx.add(base_addr, off)
+    } else {
+        ctx.ctx.copy(base_addr)
+    };
 
     let value = emit_load_exclusive(ctx, address, acc_type.is_exclusive(), size);
     if size == DWORD_SIZE_LOG2 {
@@ -230,22 +233,35 @@ fn emit_ex_load(ctx: &mut ArmEmitterContext, size: i32, acc_type: AccessType) {
     } else {
         set_int_a32(ctx, rt as i32, value);
     }
+
+    if acc_type.is_ordered() {
+        emit_barrier(ctx);
+    }
 }
 
 fn emit_ex_store(ctx: &mut ArmEmitterContext, size: i32, acc_type: AccessType) {
     let curr = ctx.curr_op.expect("no current opcode");
-    let (rn, rt, rt2, rd) = match curr {
+    let (rn, rt, rt2, rd, immediate) = match curr {
         crate::translation::CurrOp::A32(OpCode32::MemStEx(v)) => {
-            (v.mem.rn, v.mem.rt, v.mem.rt | 1, v.rd)
+            (v.mem.rn, v.mem.rt, v.mem.rt | 1, v.rd, 0)
         }
         crate::translation::CurrOp::T32(crate::decoders::OpCodeT32::MemStEx(v)) => {
-            (v.rn, v.rt, v.rt2, v.rd)
+            (v.rn, v.rt, v.rt2, v.rd, v.immediate)
         }
         _ => panic!("emit_ex_store: expected A32 or T32 MemStEx opcode"),
     };
 
-    let address = get_int_a32(ctx, rn as i32);
-    let address = ctx.ctx.copy(address);
+    if acc_type.is_ordered() {
+        emit_barrier(ctx);
+    }
+
+    let base_addr = get_int_a32(ctx, rn as i32);
+    let address = if immediate != 0 {
+        let off = ctx.ctx.const_i32(immediate);
+        ctx.ctx.add(base_addr, off)
+    } else {
+        ctx.ctx.copy(base_addr)
+    };
 
     if size == DWORD_SIZE_LOG2 {
         let lo = get_int_a32(ctx, rt as i32);

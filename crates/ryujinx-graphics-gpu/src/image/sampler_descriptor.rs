@@ -72,36 +72,60 @@ pub struct SamplerDescriptor {
 }
 
 impl SamplerDescriptor {
+    const fn address_mode_from_bits(bits: u32) -> AddressMode {
+        match bits & 7 {
+            0 => AddressMode::Repeat,
+            1 => AddressMode::MirroredRepeat,
+            2 => AddressMode::ClampToEdge,
+            3 => AddressMode::ClampToBorder,
+            4 => AddressMode::Clamp,
+            5 => AddressMode::MirrorClampToEdge,
+            6 => AddressMode::MirrorClampToBorder,
+            _ => AddressMode::MirrorClamp,
+        }
+    }
+
     /// Unpacks texture wrap mode along the U axis.
     #[must_use]
     pub const fn unpack_address_u(&self) -> AddressMode {
-        // Safety: AddressMode repr(u8) covers 0..=7, mask is 3 bits.
-        unsafe { core::mem::transmute((self.word0 & 7) as u8) }
+        Self::address_mode_from_bits(self.word0)
     }
 
     /// Unpacks texture wrap mode along the V axis.
     #[must_use]
     pub const fn unpack_address_v(&self) -> AddressMode {
-        unsafe { core::mem::transmute(((self.word0 >> 3) & 7) as u8) }
+        Self::address_mode_from_bits(self.word0 >> 3)
     }
 
     /// Unpacks texture wrap mode along the P axis.
     #[must_use]
     pub const fn unpack_address_p(&self) -> AddressMode {
-        unsafe { core::mem::transmute(((self.word0 >> 6) & 7) as u8) }
+        Self::address_mode_from_bits(self.word0 >> 6)
     }
 
     /// Unpacks depth comparison mode (relevant for shadow samplers).
     #[must_use]
     pub const fn unpack_compare_mode(&self) -> CompareMode {
-        unsafe { core::mem::transmute(((self.word0 >> 9) & 1) as u8) }
+        if ((self.word0 >> 9) & 1) != 0 {
+            CompareMode::CompareRToTexture
+        } else {
+            CompareMode::None
+        }
     }
 
     /// Unpacks depth comparison operation. Values 1..=8 map to `CompareOp`.
     #[must_use]
     pub const fn unpack_compare_op(&self) -> CompareOp {
-        // C#: (CompareOp)(((Word0 >> 10) & 7) + 1)
-        unsafe { core::mem::transmute(((self.word0 >> 10) & 7) + 1) }
+        match (self.word0 >> 10) & 7 {
+            0 => CompareOp::Never,
+            1 => CompareOp::Less,
+            2 => CompareOp::Equal,
+            3 => CompareOp::LessOrEqual,
+            4 => CompareOp::Greater,
+            5 => CompareOp::NotEqual,
+            6 => CompareOp::GreaterOrEqual,
+            _ => CompareOp::Always,
+        }
     }
 
     /// Returns `true` if sRGB conversion is enabled.
@@ -116,20 +140,27 @@ impl SamplerDescriptor {
         MAX_ANISOTROPY_LUT[((self.word0 >> 20) & 7) as usize]
     }
 
-    /// Unpacks the magnification filter.
+    /// Unpacks the magnification filter (safe against invalid 0/3 encodings).
     #[must_use]
     pub const fn unpack_mag_filter(&self) -> MagFilter {
-        // Safety: GPU writes 1 (Nearest) or 2 (Linear).
-        unsafe { core::mem::transmute((self.word1 & 3) as u8) }
+        match self.word1 & 3 {
+            2 => MagFilter::Linear,
+            _ => MagFilter::Nearest,
+        }
     }
 
-    /// Unpacks the combined minification + mipmap filter.
+    /// Unpacks the combined minification + mipmap filter (safe against invalid 0/3 encodings).
     #[must_use]
-    pub fn unpack_min_filter(&self) -> MinFilter {
-        let min_filter: SamplerMinFilter =
-            unsafe { core::mem::transmute(((self.word1 >> 4) & 3) as u8) };
-        let mip_filter: SamplerMipFilter =
-            unsafe { core::mem::transmute(((self.word1 >> 6) & 3) as u8) };
+    pub const fn unpack_min_filter(&self) -> MinFilter {
+        let min_filter = match (self.word1 >> 4) & 3 {
+            2 => SamplerMinFilter::Linear,
+            _ => SamplerMinFilter::Nearest,
+        };
+        let mip_filter = match (self.word1 >> 6) & 3 {
+            2 => SamplerMipFilter::Nearest,
+            3 => SamplerMipFilter::Linear,
+            _ => SamplerMipFilter::None,
+        };
         Self::convert_filter(min_filter, mip_filter)
     }
 
@@ -161,10 +192,14 @@ impl SamplerDescriptor {
         (self.word1 & (1 << 9)) != 0
     }
 
-    /// Unpacks the reduction filter.
+    /// Unpacks the reduction filter (safe against reserved encoding `3`).
     #[must_use]
     pub const fn unpack_reduction_filter(&self) -> ReductionFilter {
-        unsafe { core::mem::transmute(((self.word1 >> 10) & 3) as u8) }
+        match (self.word1 >> 10) & 3 {
+            1 => ReductionFilter::Minimum,
+            2 => ReductionFilter::Maximum,
+            _ => ReductionFilter::Average,
+        }
     }
 
     /// Unpacks the level-of-detail bias (signed 13-bit fixed-point).

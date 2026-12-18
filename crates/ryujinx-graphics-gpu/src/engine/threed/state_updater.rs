@@ -1398,8 +1398,12 @@ where
     /// Updates host line width based on guest GPU state. Mirrors C#
     /// `StateUpdater.UpdateLineState`.
     fn update_line_state(&mut self, state: &State, deps: &mut StateUpdaterDeps<'_, R>) {
-        let width = state.field::<f32>(offset_of!(ThreedClassState, line_width_smooth));
         let smooth = read_bool(state, offset_of!(ThreedClassState, line_smooth_enable));
+        let width = if smooth {
+            state.field::<f32>(offset_of!(ThreedClassState, line_width_smooth))
+        } else {
+            state.field::<f32>(offset_of!(ThreedClassState, line_width_aliased))
+        };
 
         self.pipeline.line_width = width;
         deps.context
@@ -1805,21 +1809,6 @@ where
                 state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_dst_factor)),
             );
 
-            let descriptor = BlendDescriptor {
-                enable,
-                blend_constant,
-                color_op: blend_op_from_raw(
-                    state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, color_op)),
-                ),
-                color_src_factor: filter_blend_factor(state, color_src, 0),
-                color_dst_factor: filter_blend_factor(state, color_dst, 0),
-                alpha_op: blend_op_from_raw(
-                    state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_op)),
-                ),
-                alpha_src_factor: filter_blend_factor(state, alpha_src, 0),
-                alpha_dst_factor: filter_blend_factor(state, alpha_dst, 0),
-            };
-
             if enable
                 && (color_src.is_dual_source()
                     || color_dst.is_dual_source()
@@ -1829,7 +1818,24 @@ where
                 dual_source_blend_enabled = true;
             }
 
+            let color_op = blend_op_from_raw(
+                state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, color_op)),
+            );
+            let alpha_op = blend_op_from_raw(
+                state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_op)),
+            );
+
             for index in 0..TOTAL_RENDER_TARGETS {
+                let descriptor = BlendDescriptor {
+                    enable,
+                    blend_constant,
+                    color_op,
+                    color_src_factor: filter_blend_factor(state, color_src, index),
+                    color_dst_factor: filter_blend_factor(state, color_dst, index),
+                    alpha_op,
+                    alpha_src_factor: filter_blend_factor(state, alpha_src, index),
+                    alpha_dst_factor: filter_blend_factor(state, alpha_dst, index),
+                };
                 self.pipeline.blend_descriptors[index] = descriptor;
                 deps.context
                     .renderer()

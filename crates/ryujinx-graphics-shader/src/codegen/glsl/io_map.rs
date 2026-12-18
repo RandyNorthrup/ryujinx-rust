@@ -84,6 +84,7 @@ pub fn get_glsl_variable(
             AggregateType::VECTOR4 | AggregateType::FP32,
         ),
         IoVariable::PrimitiveId => get_primitive_id_variable_name(definitions.stage, is_output),
+        IoVariable::SampleId => ("gl_SampleID".to_owned(), AggregateType::S32),
         IoVariable::SubgroupEqMask => {
             get_subgroup_mask_variable_name(host_capabilities.supports_shader_ballot, "Eq")
         }

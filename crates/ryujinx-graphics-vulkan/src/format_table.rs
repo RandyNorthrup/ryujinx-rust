@@ -227,6 +227,11 @@ pub fn select_image_format_and_usage(
                 vk::Format::R16G16B16_SFLOAT,
                 vk::Format::R16G16B16A16_SFLOAT,
             ],
+            vk::Format::A4B4G4R4_UNORM_PACK16_EXT => &[
+                vk::Format::A4B4G4R4_UNORM_PACK16_EXT,
+                vk::Format::R4G4B4A4_UNORM_PACK16,
+                vk::Format::R8G8B8A8_UNORM,
+            ],
             vk::Format::R32G32B32_SFLOAT => &[
                 vk::Format::R32G32B32_SFLOAT,
                 vk::Format::R32G32B32A32_SFLOAT,
@@ -354,7 +359,27 @@ pub const fn vk_format_block_info(format: vk::Format) -> (u32, u32, u32) {
         | vk::Format::R5G6B5_UNORM_PACK16
         | vk::Format::A1R5G5B5_UNORM_PACK16
         | vk::Format::R5G5B5A1_UNORM_PACK16
-        | vk::Format::A4B4G4R4_UNORM_PACK16_EXT => (1, 1, 2),
+        | vk::Format::A4B4G4R4_UNORM_PACK16_EXT
+        | vk::Format::R4G4B4A4_UNORM_PACK16 => (1, 1, 2),
+
+        vk::Format::R8G8B8_UNORM
+        | vk::Format::R8G8B8_SNORM
+        | vk::Format::R8G8B8_UINT
+        | vk::Format::R8G8B8_SINT
+        | vk::Format::R8G8B8_USCALED
+        | vk::Format::R8G8B8_SSCALED => (1, 1, 3),
+
+        vk::Format::R16G16B16_SFLOAT
+        | vk::Format::R16G16B16_UNORM
+        | vk::Format::R16G16B16_SNORM
+        | vk::Format::R16G16B16_UINT
+        | vk::Format::R16G16B16_SINT
+        | vk::Format::R16G16B16_USCALED
+        | vk::Format::R16G16B16_SSCALED => (1, 1, 6),
+
+        vk::Format::R32G32B32_SFLOAT | vk::Format::R32G32B32_UINT | vk::Format::R32G32B32_SINT => {
+            (1, 1, 12)
+        }
 
         vk::Format::R16G16B16A16_SFLOAT
         | vk::Format::R16G16B16A16_UNORM
@@ -614,6 +639,197 @@ pub fn supports_scaled_vertex_formats(
         }
     }
     true
+}
+
+/// Returns `true` if `physical_device` supports 3D optimal-tiling compressed
+/// images (probed via `vkGetPhysicalDeviceImageFormatProperties` on BC1/BC7).
+#[must_use]
+pub fn supports_3d_compressed_formats(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    const PROBE: [vk::Format; 2] = [
+        vk::Format::BC1_RGBA_UNORM_BLOCK,
+        vk::Format::BC7_UNORM_BLOCK,
+    ];
+    PROBE.iter().all(|&fmt| {
+        // SAFETY: `physical_device` belongs to `instance`.
+        unsafe {
+            instance.get_physical_device_image_format_properties(
+                physical_device,
+                fmt,
+                vk::ImageType::TYPE_3D,
+                vk::ImageTiling::OPTIMAL,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageCreateFlags::empty(),
+            )
+        }
+        .is_ok()
+    })
+}
+
+/// Returns `true` if `physical_device` supports `UNIFORM_TEXEL_BUFFER` for
+/// signed-normalized (`SNORM`) texel buffer formats.
+#[must_use]
+pub fn supports_snorm_texel_buffers(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    const PROBE: [vk::Format; 4] = [
+        vk::Format::R8_SNORM,
+        vk::Format::R8G8_SNORM,
+        vk::Format::R8G8B8A8_SNORM,
+        vk::Format::R16_SNORM,
+    ];
+    PROBE.iter().all(|&fmt| {
+        buffer_vk_format_supports(
+            instance,
+            physical_device,
+            vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER,
+            fmt,
+        )
+    })
+}
+
+/// Unpack combined depth+stencil bytes into separate `DEPTH` (4 BPP) and `STENCIL` (1 BPP) planes.
+///
+/// Supports `S8D24`, `D24S8`, and `D32FS8`, converting `D24 -> F32` when the host
+/// image falls back to `D32_SFLOAT_S8_UINT` (e.g. AMD GPUs). Returns `None` if
+/// `(gal_fmt, aspect)` is not a combined depth+stencil format.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn unpack_depth_stencil_planes(
+    gal_fmt: Format,
+    vk_fmt: vk::Format,
+    aspect: vk::ImageAspectFlags,
+    src: &[u8],
+    texel_count: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    if !aspect.contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        return None;
+    }
+    let to_f32 = vk_fmt == vk::Format::D32_SFLOAT_S8_UINT;
+    let mut depth_plane = Vec::with_capacity(texel_count * 4);
+    let mut stencil_plane = Vec::with_capacity(texel_count);
+
+    match gal_fmt {
+        Format::D32FloatS8Uint => {
+            for i in 0..texel_count {
+                let off = i * 8;
+                if off + 5 <= src.len() {
+                    depth_plane.extend_from_slice(&src[off..off + 4]);
+                    stencil_plane.push(src[off + 4]);
+                } else {
+                    depth_plane.extend_from_slice(&0u32.to_le_bytes());
+                    stencil_plane.push(0);
+                }
+            }
+        }
+        Format::S8UintD24Unorm => {
+            for i in 0..texel_count {
+                let off = i * 4;
+                let word = if off + 4 <= src.len() {
+                    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+                } else {
+                    0
+                };
+                let s8 = (word & 0xFF) as u8;
+                let d24 = word >> 8;
+                if to_f32 {
+                    let f = (d24 as f32) / 16_777_215.0;
+                    depth_plane.extend_from_slice(&f.to_le_bytes());
+                } else {
+                    depth_plane.extend_from_slice(&d24.to_le_bytes());
+                }
+                stencil_plane.push(s8);
+            }
+        }
+        Format::D24UnormS8Uint => {
+            for i in 0..texel_count {
+                let off = i * 4;
+                let word = if off + 4 <= src.len() {
+                    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+                } else {
+                    0
+                };
+                let d24 = word & 0x00FF_FFFF;
+                let s8 = (word >> 24) as u8;
+                if to_f32 {
+                    let f = (d24 as f32) / 16_777_215.0;
+                    depth_plane.extend_from_slice(&f.to_le_bytes());
+                } else {
+                    depth_plane.extend_from_slice(&d24.to_le_bytes());
+                }
+                stencil_plane.push(s8);
+            }
+        }
+        _ => return None,
+    }
+
+    Some((depth_plane, stencil_plane))
+}
+
+/// Pack separate `DEPTH` (4 BPP) and `STENCIL` (1 BPP) planes back into guest format.
+///
+/// Reconstructs `S8D24`, `D24S8`, or `D32FS8`, converting `F32 -> D24` when reading
+/// back from a `D32_SFLOAT_S8_UINT` fallback image.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn pack_depth_stencil_planes(
+    gal_fmt: Format,
+    vk_fmt: vk::Format,
+    depth_plane: &[u8],
+    stencil_plane: &[u8],
+    texel_count: usize,
+) -> Vec<u8> {
+    let from_f32 = vk_fmt == vk::Format::D32_SFLOAT_S8_UINT;
+    match gal_fmt {
+        Format::D32FloatS8Uint => {
+            let mut out = Vec::with_capacity(texel_count * 8);
+            for i in 0..texel_count {
+                let doff = i * 4;
+                if doff + 4 <= depth_plane.len() {
+                    out.extend_from_slice(&depth_plane[doff..doff + 4]);
+                } else {
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+                out.push(stencil_plane.get(i).copied().unwrap_or(0));
+                out.extend_from_slice(&[0u8; 3]);
+            }
+            out
+        }
+        Format::S8UintD24Unorm | Format::D24UnormS8Uint => {
+            let mut out = Vec::with_capacity(texel_count * 4);
+            for i in 0..texel_count {
+                let doff = i * 4;
+                let d_raw = if doff + 4 <= depth_plane.len() {
+                    u32::from_le_bytes([
+                        depth_plane[doff],
+                        depth_plane[doff + 1],
+                        depth_plane[doff + 2],
+                        depth_plane[doff + 3],
+                    ])
+                } else {
+                    0
+                };
+                let d24 = if from_f32 {
+                    let f = f32::from_bits(d_raw).clamp(0.0, 1.0);
+                    (f * 16_777_215.0).round() as u32 & 0x00FF_FFFF
+                } else {
+                    d_raw & 0x00FF_FFFF
+                };
+                let s8 = u32::from(stencil_plane.get(i).copied().unwrap_or(0));
+                let packed = if gal_fmt == Format::S8UintD24Unorm {
+                    (d24 << 8) | s8
+                } else {
+                    (s8 << 24) | d24
+                };
+                out.extend_from_slice(&packed.to_le_bytes());
+            }
+            out
+        }
+        _ => depth_plane.to_vec(),
+    }
 }
 
 #[cfg(test)]

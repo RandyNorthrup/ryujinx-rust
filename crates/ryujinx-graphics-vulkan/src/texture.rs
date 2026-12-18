@@ -282,13 +282,24 @@ impl VulkanTexture {
                 u32::try_from(info.depth).unwrap_or(6).max(6),
                 vk::ImageCreateFlags::CUBE_COMPATIBLE,
             ),
-            Target::Texture2DArray | Target::Texture2DMultisampleArray => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::TYPE_2D_ARRAY,
-                1,
-                u32::try_from(info.depth).unwrap_or(1).max(1),
-                vk::ImageCreateFlags::empty(),
-            ),
+            Target::Texture2DArray | Target::Texture2DMultisampleArray => {
+                let arr_layers = u32::try_from(info.depth).unwrap_or(1).max(1);
+                let cube_flag = if info.target == Target::Texture2DArray
+                    && arr_layers >= 6
+                    && width == height
+                {
+                    vk::ImageCreateFlags::CUBE_COMPATIBLE
+                } else {
+                    vk::ImageCreateFlags::empty()
+                };
+                (
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageViewType::TYPE_2D_ARRAY,
+                    1,
+                    arr_layers,
+                    cube_flag,
+                )
+            }
             _ => (
                 vk::ImageType::TYPE_2D,
                 vk::ImageViewType::TYPE_2D,
@@ -301,9 +312,18 @@ impl VulkanTexture {
         let (vk_format, usage, aspect) =
             select_image_format_and_usage(device.instance(), device.physical_device(), info.format);
         // Allow compatible-class format reinterpretation views (e.g. R8G8B8A8_UNORM
-        // presentation view over an R8G8B8A8_SRGB render target, or SRGB over UNORM+STORAGE).
+        // presentation view over an R8G8B8A8_SRGB render target, SRGB over UNORM+STORAGE,
+        // and raw integer texel views over BCn/ASTC compressed 2D images).
         let flags = if aspect == vk::ImageAspectFlags::COLOR {
-            flags | vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+            let mut f =
+                flags | vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+            if vk_format_is_compressed(vk_format)
+                && image_type == vk::ImageType::TYPE_2D
+                && info.samples <= 1
+            {
+                f |= vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE;
+            }
+            f
         } else {
             flags
         };
@@ -853,6 +873,7 @@ impl VulkanTexture {
                 self.image,
                 layout,
                 self.aspect,
+                self.gal_format,
                 self.vk_format,
                 self.width,
                 self.height,
@@ -867,13 +888,18 @@ impl VulkanTexture {
         }
         // Multi-mip / multi-layer upload: guest `convert_to_host_compatible_format`
         // lays out mip levels outer (`0..levels`), layers inner (`0..layers`),
-        // with rows aligned to `HOST_STRIDE_ALIGNMENT` (4 bytes).
+        // with rows aligned to `HOST_STRIDE_ALIGNMENT` (4 bytes). Use guest format
+        // size for combined D24S8/S8D24 when host fell back to D32_SFLOAT_S8_UINT.
+        let guest_vk_fmt = match self.gal_format {
+            Format::S8UintD24Unorm | Format::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
+            _ => self.vk_format,
+        };
         let mut offset = 0usize;
         for level in 0..self.levels {
             let w = (self.width >> level).max(1);
             let h = (self.height >> level).max(1);
             let d = (self.depth >> level).max(1);
-            let slice_len = vk_format_aligned_image_byte_size(self.vk_format, w, h) * (d as usize);
+            let slice_len = vk_format_aligned_image_byte_size(guest_vk_fmt, w, h) * (d as usize);
             for layer in 0..self.layers {
                 if offset + slice_len > pixels.len() {
                     break;
@@ -887,6 +913,7 @@ impl VulkanTexture {
                     self.image,
                     layout,
                     self.aspect,
+                    self.gal_format,
                     self.vk_format,
                     w,
                     h,
@@ -923,6 +950,7 @@ impl VulkanTexture {
             self.image,
             old,
             self.aspect,
+            self.gal_format,
             self.vk_format,
             self.width,
             self.height,
@@ -970,6 +998,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.image,
                 old,
                 self.aspect,
+                self.gal_format,
                 self.vk_format,
                 w,
                 h,
@@ -1008,6 +1037,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.image,
                 old,
                 self.aspect,
+                self.gal_format,
                 self.vk_format,
                 w,
                 h,
@@ -1453,7 +1483,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         range: ryujinx_graphics_gal::BufferRange,
         layer: i32,
         level: i32,
-        _stride: i32,
+        stride: i32,
     ) {
         if self.image == vk::Image::null() {
             return;
@@ -1472,7 +1502,24 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let w = (self.width >> lvl).max(1);
         let h = (self.height >> lvl).max(1);
         let buf_off = u64::try_from(range.offset).unwrap_or(0);
-        let needed = vk_format_image_byte_size(self.vk_format, w, h) as u64;
+        let (bw, bh, bpb) = vk_format_block_info(self.vk_format);
+        let (buffer_row_length, needed) = if stride > 0 {
+            let stride_u = u32::try_from(stride).unwrap_or(0);
+            if bpb > 0 && stride_u % bpb == 0 {
+                let row_texels = (stride_u / bpb).saturating_mul(bw);
+                let blocks_y = h.div_ceil(bh);
+                let need = u64::from(stride_u).saturating_mul(u64::from(blocks_y));
+                if row_texels >= w {
+                    (row_texels, need)
+                } else {
+                    (0, vk_format_image_byte_size(self.vk_format, w, h) as u64)
+                }
+            } else {
+                (0, vk_format_image_byte_size(self.vk_format, w, h) as u64)
+            }
+        } else {
+            (0, vk_format_image_byte_size(self.vk_format, w, h) as u64)
+        };
         if buf_off.saturating_add(needed) > buf_size as u64 {
             return;
         }
@@ -1487,6 +1534,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 z_off,
                 buffer,
                 buf_off,
+                buffer_row_length,
                 w,
                 h,
             )
@@ -1730,6 +1778,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 self.image,
                 self.current_layout(),
                 self.aspect,
+                self.gal_format,
                 self.vk_format,
                 self.base_level + lvl,
                 arr_layer,
@@ -1753,13 +1802,24 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let Some((vk_buffer, buf_size)) = registry.vk_buffer_marked(buffer.handle, sub_id) else {
             return;
         };
-        let offset = u64::try_from(buffer.offset).unwrap_or(0);
+        let raw_offset = u64::try_from(buffer.offset).unwrap_or(0);
+        let align = self.device.min_texel_buffer_offset_alignment().max(1);
+        let offset = raw_offset & !(align - 1);
         if offset >= buf_size as u64 {
             return;
         }
         let avail = (buf_size as u64) - offset;
         let req = u64::try_from(buffer.size).unwrap_or(0);
-        let range = if req == 0 { avail } else { req.min(avail) };
+        let (_, _, bpb) = vk_format_block_info(self.texel_format);
+        let elem_bytes = u64::from(bpb.max(1));
+        let max_bytes =
+            u64::from(self.device.max_texel_buffer_elements()).saturating_mul(elem_bytes);
+        let raw_range = if req == 0 {
+            avail
+        } else {
+            req.saturating_add(raw_offset - offset).min(avail)
+        };
+        let range = ((raw_range.min(max_bytes)) / elem_bytes) * elem_bytes;
         if range == 0 {
             return;
         }

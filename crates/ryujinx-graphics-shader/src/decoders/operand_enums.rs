@@ -1188,6 +1188,7 @@ pub enum BSelect4 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, num_enum::FromPrimitive)]
 #[repr(u8)]
 pub enum VideoScale {
+    None = 0,
     Shr7 = 1,
     Shr15 = 2,
     /// Catch-all for an instruction-field encoding this enum does not yet

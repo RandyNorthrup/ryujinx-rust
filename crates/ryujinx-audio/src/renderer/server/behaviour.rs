@@ -42,9 +42,11 @@ const REVISION_13: i32 = 13 << 24;
 const REVISION_14: i32 = 14 << 24;
 /// REV15: float biquad-filter coefficients (system update 19.0.0).
 const REVISION_15: i32 = 15 << 24;
+/// REV16: Switch firmware 22.0–23.6 audio renderer revision (`"REV@"` = `0x40564552`).
+const REVISION_16: i32 = 16 << 24;
 
 /// The last revision this implementation supports.
-const LAST_REVISION: i32 = REVISION_15;
+const LAST_REVISION: i32 = REVISION_16;
 
 /// The target revision magic supported by this implementation.
 const PROCESS_REVISION: i32 = BASE_REVISION_MAGIC + LAST_REVISION;
@@ -299,8 +301,11 @@ mod tests {
         assert!(BehaviourInfo::check_valid_revision(
             BehaviourInfo::revision_magic(15)
         ));
-        assert!(!BehaviourInfo::check_valid_revision(
+        assert!(BehaviourInfo::check_valid_revision(
             BehaviourInfo::revision_magic(16)
+        ));
+        assert!(!BehaviourInfo::check_valid_revision(
+            BehaviourInfo::revision_magic(17)
         ));
     }
 

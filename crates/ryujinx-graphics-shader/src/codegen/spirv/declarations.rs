@@ -268,29 +268,36 @@ fn declare_samplers(context: &mut CodeGenContext<'_>) {
             0
         };
 
-        let (image_type, sampled_image_type) = if sampler.sampler_type == SamplerType::NONE {
-            let s = context.module.type_sampler();
-            (s, s)
-        } else {
-            let dim = sampler_type_to_dim(sampler.sampler_type);
-            let fp32_ty = context.type_fp32();
+        let (image_type, sampled_image_type, is_plain_image) =
+            if sampler.sampler_type == SamplerType::NONE {
+                let s = context.module.type_sampler();
+                (s, s, true)
+            } else {
+                let dim = sampler_type_to_dim(sampler.sampler_type);
+                let fp32_ty = context.type_fp32();
 
-            let img_type = context.module.type_image(
-                fp32_ty,
-                dim,
-                u32::from(sampler.sampler_type.is_shadow()),
-                u32::from(sampler.sampler_type.is_array()),
-                u32::from(sampler.sampler_type.is_multisample()),
-                1, // sampled
-                spirv::ImageFormat::Unknown,
-                None,
-            );
+                let img_type = context.module.type_image(
+                    fp32_ty,
+                    dim,
+                    u32::from(sampler.sampler_type.is_shadow()),
+                    u32::from(sampler.sampler_type.is_array()),
+                    u32::from(sampler.sampler_type.is_multisample()),
+                    1, // sampled
+                    spirv::ImageFormat::Unknown,
+                    None,
+                );
 
-            let sampled_img = context.module.type_sampled_image(img_type);
-            (img_type, sampled_img)
-        };
+                // Vulkan forbids `OpTypeSampledImage` wrapping `DimBuffer`
+                // (`VUID-StandaloneSpirv-OpTypeImage-04656`).
+                if dim == spirv::Dim::DimBuffer {
+                    (img_type, img_type, true)
+                } else {
+                    let sampled_img = context.module.type_sampled_image(img_type);
+                    (img_type, sampled_img, sampler.separate)
+                }
+            };
 
-        let sampled_or_separate = if sampler.separate {
+        let sampled_or_separate = if is_plain_image {
             image_type
         } else {
             sampled_image_type
@@ -334,6 +341,7 @@ fn declare_samplers(context: &mut CodeGenContext<'_>) {
                 sampled_image_pointer_type: ptr_type,
                 image: variable,
                 is_indexed: sampler.array_length != 1,
+                is_plain_image,
             },
         );
         context.samplers_types.insert(

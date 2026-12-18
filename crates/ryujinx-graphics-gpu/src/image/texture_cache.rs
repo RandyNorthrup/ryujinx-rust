@@ -231,33 +231,36 @@ impl<R: Renderer> TextureCache<R> {
         let mut best: Option<Arc<Texture<R>>> = None;
         let mut best_sequence = 0;
 
-        for candidate in self.textures.find_overlaps_range(address, 1) {
-            let overlap = candidate.texture;
+        self.textures
+            .for_each_overlap_range(address, 1, |candidate| {
+                let overlap = &candidate.texture;
 
-            if overlap.is_disposed() {
-                continue;
-            }
-
-            if overlap.is_exact_match(info, flags) == TextureMatchQuality::NoMatch {
-                continue;
-            }
-
-            if let Some(range) = range {
-                if overlap.range() != *range {
-                    continue;
+                if overlap.is_disposed() {
+                    return;
                 }
-            } else if overlap.info().gpu_address != info.gpu_address || overlap.changed_mapping() {
-                continue;
-            }
 
-            let sequence = overlap
-                .with_group(TextureGroup::modified_sequence)
-                .unwrap_or(0);
-            if best.is_none() || sequence > best_sequence {
-                best_sequence = sequence;
-                best = Some(overlap);
-            }
-        }
+                if overlap.is_exact_match(info, flags) == TextureMatchQuality::NoMatch {
+                    return;
+                }
+
+                if let Some(range) = range {
+                    if overlap.range() != *range {
+                        return;
+                    }
+                } else if overlap.info().gpu_address != info.gpu_address
+                    || overlap.changed_mapping()
+                {
+                    return;
+                }
+
+                let sequence = overlap
+                    .with_group(TextureGroup::modified_sequence)
+                    .unwrap_or(0);
+                if best.is_none() || sequence > best_sequence {
+                    best_sequence = sequence;
+                    best = Some(Arc::clone(overlap));
+                }
+            });
 
         best
     }
@@ -686,40 +689,47 @@ impl<R: Renderer> TextureCache<R> {
         }
 
         let mut matched: Option<Arc<Texture<R>>> = None;
+        let mut ambiguous = false;
 
-        for candidate in self.textures.find_overlaps_range(address, 1) {
-            let tex = candidate.texture;
-            if tex.is_disposed() {
-                continue;
-            }
-            let info = tex.info();
-            let format = info.format_info;
-
-            if info.depth_or_layers > 1 || info.levels > 1 || format.is_compressed() {
-                continue;
-            }
-
-            let is_match = if linear {
-                info.is_linear && info.stride == stride && y_count == info.height
-            } else {
-                let size_match = x_count * bpp == info.width * i32::from(format.bytes_per_pixel)
-                    && height == info.height;
-                let format_match = !info.is_linear
-                    && info.gob_blocks_in_y == gob_blocks_in_y
-                    && info.gob_blocks_in_z == gob_blocks_in_z;
-                size_match && format_match
-            };
-
-            if is_match {
-                if let Some(ref prev) = matched {
-                    if !Arc::ptr_eq(prev, &tex) {
-                        return None;
-                    }
-                } else {
-                    matched = Some(tex);
+        self.textures
+            .for_each_overlap_range(address, 1, |candidate| {
+                if ambiguous {
+                    return;
                 }
-            }
-        }
+                let tex = &candidate.texture;
+                if tex.is_disposed() {
+                    return;
+                }
+                let info = tex.info();
+                let format = info.format_info;
+
+                if info.depth_or_layers > 1 || info.levels > 1 || format.is_compressed() {
+                    return;
+                }
+
+                let is_match = if linear {
+                    info.is_linear && info.stride == stride && y_count == info.height
+                } else {
+                    let size_match = x_count * bpp
+                        == info.width * i32::from(format.bytes_per_pixel)
+                        && height == info.height;
+                    let format_match = !info.is_linear
+                        && info.gob_blocks_in_y == gob_blocks_in_y
+                        && info.gob_blocks_in_z == gob_blocks_in_z;
+                    size_match && format_match
+                };
+
+                if is_match {
+                    if let Some(ref prev) = matched {
+                        if !Arc::ptr_eq(prev, tex) {
+                            ambiguous = true;
+                            matched = None;
+                        }
+                    } else {
+                        matched = Some(Arc::clone(tex));
+                    }
+                }
+            });
 
         matched
     }

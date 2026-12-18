@@ -314,6 +314,11 @@ impl InstAtomCas {
     }
     #[inline(always)]
     #[must_use]
+    pub fn imm20(self) -> u32 {
+        ((self.0 >> 28) & 0xFFFFF) as u32
+    }
+    #[inline(always)]
+    #[must_use]
     pub fn bc_rz(self) -> u32 {
         ((self.0 >> 50) & 0x3) as u32
     }
@@ -417,6 +422,11 @@ impl InstAtomsCas {
     #[must_use]
     pub fn atoms_bc_rz(self) -> u32 {
         ((self.0 >> 28) & 0x3) as u32
+    }
+    #[inline(always)]
+    #[must_use]
+    pub fn imm22(self) -> u32 {
+        ((self.0 >> 30) & 0x3FFFFF) as u32
     }
 }
 

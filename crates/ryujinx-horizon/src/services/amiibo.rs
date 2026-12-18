@@ -362,7 +362,34 @@ impl AmiiboTag {
     #[must_use]
     pub fn encode_register_info(&self) -> [u8; 0x100] {
         let mut out = [0u8; 0x100];
-        // Minimal valid Mii owner placeholder at [0x00..0x58] (creation_date starts at 0x58).
+        // Valid default Mii owner CharInfo at [0x00..0x58] so `CharInfo::Verify()` passes.
+        out[0x00..0x10].copy_from_slice(&[
+            0x53, 0x57, 0x49, 0x54, 0x43, 0x48, 0x45, 0x4D, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x02,
+        ]);
+        for (i, unit) in "SwitchEmu".encode_utf16().enumerate() {
+            let off = 0x10 + i * 2;
+            out[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        out[0x29] = 64; // height
+        out[0x2A] = 64; // build
+        out[0x2C] = 1; // hair_type
+        out[0x2F] = 1; // eye_type
+        out[0x33] = 4; // eye_scale
+        out[0x34] = 3; // eye_aspect
+        out[0x35] = 4; // eye_rotate
+        out[0x36] = 2; // eye_x
+        out[0x37] = 12; // eye_y
+        out[0x3C] = 4; // eyebrow_scale
+        out[0x3D] = 3; // eyebrow_aspect
+        out[0x3E] = 6; // eyebrow_rotate
+        out[0x3F] = 2; // eyebrow_x
+        out[0x40] = 10; // eyebrow_y
+        out[0x42] = 4; // nose_scale
+        out[0x43] = 9; // nose_y
+        out[0x45] = 4; // mouth_scale
+        out[0x46] = 3; // mouth_aspect
+        out[0x47] = 13; // mouth_y
         out[0x58..0x5A].copy_from_slice(&self.last_write_date.0.to_le_bytes());
         out[0x5A] = self.last_write_date.1;
         out[0x5B] = self.last_write_date.2;

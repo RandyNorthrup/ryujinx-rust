@@ -26,7 +26,7 @@ use ryujinx_input::{KeyboardStateSnapshot, MouseStateSnapshot};
 
 use super::devices::{
     DebugPadState, KeyboardState, MouseState, TouchPoint, TouchScreenState, keyboard_state,
-    mouse_state,
+    mouse_state_with_prev,
 };
 use super::npad::{
     DeviceType, NpadCommonState, NpadGcTriggerState, NpadSystemProperties, SixAxisSensorState,
@@ -280,6 +280,7 @@ pub struct HidSharedMemory {
     keyboard_sampling: u64,
     mouse: RingLifo<MouseState>,
     mouse_sampling: u64,
+    last_mouse_pos: Option<(i32, i32)>,
 }
 
 impl Default for HidSharedMemory {
@@ -300,6 +301,7 @@ impl HidSharedMemory {
             keyboard_sampling: 0,
             mouse: RingLifo::new(),
             mouse_sampling: 0,
+            last_mouse_pos: None,
         }
     }
 
@@ -347,10 +349,13 @@ impl HidSharedMemory {
             .write(keyboard_state(snapshot, self.keyboard_sampling));
     }
 
-    /// Writes a new mouse sample from a host snapshot.
+    /// Writes a new mouse sample from a host snapshot, computing per-sample
+    /// cursor deltas from the previously sampled coordinates.
     pub fn update_mouse(&mut self, snapshot: &MouseStateSnapshot) {
         self.mouse_sampling += 1;
-        self.mouse.write(mouse_state(snapshot, self.mouse_sampling));
+        let state = mouse_state_with_prev(snapshot, self.mouse_sampling, self.last_mouse_pos);
+        self.last_mouse_pos = Some((state.x, state.y));
+        self.mouse.write(state);
     }
 
     /// Serializes the full `0x40000`-byte block: every section at its C#

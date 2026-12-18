@@ -92,6 +92,13 @@ impl OffsetCalculator {
         }
     }
 
+    /// Set the Z slice coordinate for iterative scanning of 3D / array block-linear textures.
+    pub fn set_z(&mut self, z: i32) {
+        if !self.is_linear {
+            self.layout_converter.as_mut().unwrap().set_z(z);
+        }
+    }
+
     /// Get byte offset for pixel (x, y).
     #[inline]
     #[must_use]
@@ -131,15 +138,28 @@ impl OffsetCalculator {
         }
     }
 
-    /// Get the (start_offset, size) range covering a rectangle.
+    /// Get the (start_offset, size) range covering a rectangle at slice `z = 0`.
     #[must_use]
     pub fn get_rectangle_range(&self, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+        self.get_rectangle_range_z(x, y, 0, width, height)
+    }
+
+    /// Get the (start_offset, size) range covering a rectangle at slice `z`.
+    #[must_use]
+    pub fn get_rectangle_range_z(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+    ) -> (i32, i32) {
         if !self.is_linear {
             return self
                 .layout_converter
                 .as_ref()
                 .unwrap()
-                .get_rectangle_range(x, y, width, height);
+                .get_rectangle_range_xyz(x, y, z, width, height);
         }
 
         let start = y * self.stride.abs() + x * self.bytes_per_pixel;

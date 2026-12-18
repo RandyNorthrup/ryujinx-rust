@@ -4724,6 +4724,13 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         OpCodeT16MemStack::create,
     );
     set_t16(
+        "10111110xxxxxxxx",
+        t32,
+        InstName::Trap,
+        Arm32Emitter::Trap,
+        OpCodeT16Exception::create,
+    );
+    set_t16(
         "1011111100000000",
         t32,
         InstName::Nop,
@@ -4929,6 +4936,34 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         OpCodeT32BImm24::create,
     );
     set_t32(
+        "111100111011111110x011110010xxxx",
+        t32,
+        InstName::Clrex,
+        Arm32Emitter::Clrex,
+        OpCodeT32::create,
+    );
+    set_t32(
+        "111100111011111110x011110101xxxx",
+        t32,
+        InstName::Dmb,
+        Arm32Emitter::Dmb,
+        OpCodeT32::create,
+    );
+    set_t32(
+        "111100111011111110x011110100xxxx",
+        t32,
+        InstName::Dsb,
+        Arm32Emitter::Dsb,
+        OpCodeT32::create,
+    );
+    set_t32(
+        "111100111011111110x011110110xxxx",
+        t32,
+        InstName::Isb,
+        Arm32Emitter::Nop,
+        OpCodeT32::create,
+    );
+    set_t32(
         "111110101011xxxx1111xxxx1000xxxx",
         t32,
         InstName::Clz,
@@ -5125,25 +5160,60 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         OpCodeT32MemMult::create,
     );
     set_t32(
-        "111110000101xxxxxxxx10x1xxxxxxxx",
+        "111010000101xxxxxxxx1111xxxxxxxx",
+        t32,
+        InstName::Ldrex,
+        Arm32Emitter::Ldrex,
+        OpCodeT32MemLdEx::create,
+    );
+    set_t32(
+        "111010001101xxxxxxxx111101001111",
+        t32,
+        InstName::Ldrexb,
+        Arm32Emitter::Ldrexb,
+        OpCodeT32MemLdEx::create,
+    );
+    set_t32(
+        "111010001101xxxxxxxxxxxx01111111",
+        t32,
+        InstName::Ldrexd,
+        Arm32Emitter::Ldrexd,
+        OpCodeT32MemLdEx::create,
+    );
+    set_t32(
+        "111010001101xxxxxxxx111101011111",
+        t32,
+        InstName::Ldrexh,
+        Arm32Emitter::Ldrexh,
+        OpCodeT32MemLdEx::create,
+    );
+    set_t32(
+        "111110000101<<<<xxxx10x1xxxxxxxx",
         t32,
         InstName::Ldr,
         Arm32Emitter::Ldr,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110000101xxxxxxxx1100xxxxxxxx",
+        "111110000101<<<<xxxx1100xxxxxxxx",
         t32,
         InstName::Ldr,
         Arm32Emitter::Ldr,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110000101xxxxxxxx11x1xxxxxxxx",
+        "111110000101<<<<xxxx11x1xxxxxxxx",
         t32,
         InstName::Ldr,
         Arm32Emitter::Ldr,
         OpCodeT32MemImm8::create,
+    );
+    set_t32(
+        "1111100001011111xxxxxxxxxxxxxxxx",
+        t32,
+        InstName::Ldr,
+        Arm32Emitter::Ldr,
+        OpCodeT32MemImm12::create,
     );
     set_t32(
         "111110001101xxxxxxxxxxxxxxxxxxxx",
@@ -5160,25 +5230,32 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         OpCodeT32MemRsImm::create,
     );
     set_t32(
-        "111110000001xxxxxxxx10x1xxxxxxxx",
+        "111110000001<<<<xxxx10x1xxxxxxxx",
         t32,
         InstName::Ldrb,
         Arm32Emitter::Ldrb,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110000001xxxx<<<<1100xxxxxxxx",
+        "111110000001<<<<<<<<1100xxxxxxxx",
         t32,
         InstName::Ldrb,
         Arm32Emitter::Ldrb,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110000001xxxxxxxx11x1xxxxxxxx",
+        "111110000001<<<<xxxx11x1xxxxxxxx",
         t32,
         InstName::Ldrb,
         Arm32Emitter::Ldrb,
         OpCodeT32MemImm8::create,
+    );
+    set_t32(
+        "1111100000011111<<<<xxxxxxxxxxxx",
+        t32,
+        InstName::Ldrb,
+        Arm32Emitter::Ldrb,
+        OpCodeT32MemImm12::create,
     );
     set_t32(
         "111110001001xxxx<<<<xxxxxxxxxxxx",
@@ -5209,25 +5286,32 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         OpCodeT32MemImm8D::create,
     );
     set_t32(
-        "111110000011xxxxxxxx10x1xxxxxxxx",
+        "111110000011<<<<xxxx10x1xxxxxxxx",
         t32,
         InstName::Ldrh,
         Arm32Emitter::Ldrh,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110000011xxxx<<<<1100xxxxxxxx",
+        "111110000011<<<<<<<<1100xxxxxxxx",
         t32,
         InstName::Ldrh,
         Arm32Emitter::Ldrh,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110000011xxxxxxxx11x1xxxxxxxx",
+        "111110000011<<<<xxxx11x1xxxxxxxx",
         t32,
         InstName::Ldrh,
         Arm32Emitter::Ldrh,
         OpCodeT32MemImm8::create,
+    );
+    set_t32(
+        "1111100000111111<<<<xxxxxxxxxxxx",
+        t32,
+        InstName::Ldrh,
+        Arm32Emitter::Ldrh,
+        OpCodeT32MemImm12::create,
     );
     set_t32(
         "111110001011xxxx<<<<xxxxxxxxxxxx",
@@ -5244,25 +5328,32 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         OpCodeT32MemRsImm::create,
     );
     set_t32(
-        "111110010001xxxxxxxx10x1xxxxxxxx",
+        "111110010001<<<<xxxx10x1xxxxxxxx",
         t32,
         InstName::Ldrsb,
         Arm32Emitter::Ldrsb,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110010001xxxx<<<<1100xxxxxxxx",
+        "111110010001<<<<<<<<1100xxxxxxxx",
         t32,
         InstName::Ldrsb,
         Arm32Emitter::Ldrsb,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110010001xxxxxxxx11x1xxxxxxxx",
+        "111110010001<<<<xxxx11x1xxxxxxxx",
         t32,
         InstName::Ldrsb,
         Arm32Emitter::Ldrsb,
         OpCodeT32MemImm8::create,
+    );
+    set_t32(
+        "1111100100011111<<<<xxxxxxxxxxxx",
+        t32,
+        InstName::Ldrsb,
+        Arm32Emitter::Ldrsb,
+        OpCodeT32MemImm12::create,
     );
     set_t32(
         "111110011001xxxx<<<<xxxxxxxxxxxx",
@@ -5279,25 +5370,32 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         OpCodeT32MemRsImm::create,
     );
     set_t32(
-        "111110010011xxxxxxxx10x1xxxxxxxx",
+        "111110010011<<<<xxxx10x1xxxxxxxx",
         t32,
         InstName::Ldrsh,
         Arm32Emitter::Ldrsh,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110010011xxxx<<<<1100xxxxxxxx",
+        "111110010011<<<<<<<<1100xxxxxxxx",
         t32,
         InstName::Ldrsh,
         Arm32Emitter::Ldrsh,
         OpCodeT32MemImm8::create,
     );
     set_t32(
-        "111110010011xxxxxxxx11x1xxxxxxxx",
+        "111110010011<<<<xxxx11x1xxxxxxxx",
         t32,
         InstName::Ldrsh,
         Arm32Emitter::Ldrsh,
         OpCodeT32MemImm8::create,
+    );
+    set_t32(
+        "1111100100111111<<<<xxxxxxxxxxxx",
+        t32,
+        InstName::Ldrsh,
+        Arm32Emitter::Ldrsh,
+        OpCodeT32MemImm12::create,
     );
     set_t32(
         "111110011011xxxx<<<<xxxxxxxxxxxx",
@@ -5312,6 +5410,69 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         InstName::Ldrsh,
         Arm32Emitter::Ldrsh,
         OpCodeT32MemRsImm::create,
+    );
+    set_t32(
+        "11101110xxx0xxxxxxxx111xxxx1xxxx",
+        t32,
+        InstName::Mcr,
+        Arm32Emitter::Mcr,
+        OpCodeT32::create_system,
+    );
+    set_t32(
+        "11101110xxx1xxxxxxxx111xxxx1xxxx",
+        t32,
+        InstName::Mrc,
+        Arm32Emitter::Mrc,
+        OpCodeT32::create_system,
+    );
+    set_t32(
+        "111011000101xxxxxxxx111xxxxxxxxx",
+        t32,
+        InstName::Mrrc,
+        Arm32Emitter::Mrrc,
+        OpCodeT32::create_system,
+    );
+    set_t32(
+        "11110011111x111110x0xxxx00000000",
+        t32,
+        InstName::Mrs,
+        Arm32Emitter::Mrs,
+        OpCodeT32::create_mrs,
+    );
+    set_t32(
+        "11110011100xxxxx10x0xxxx00000000",
+        t32,
+        InstName::Msr,
+        Arm32Emitter::Msr,
+        OpCodeT32::create_msr_reg,
+    );
+    set_t32(
+        "111110101001xxxx1111xxxx1010xxxx",
+        t32,
+        InstName::Rbit,
+        Arm32Emitter::Rbit,
+        OpCodeT32AluReg::create,
+    );
+    set_t32(
+        "111110101001xxxx1111xxxx1000xxxx",
+        t32,
+        InstName::Rev,
+        Arm32Emitter::Rev,
+        OpCodeT32AluReg::create,
+    );
+    set_t32(
+        "111110101001xxxx1111xxxx1001xxxx",
+        t32,
+        InstName::Rev16,
+        Arm32Emitter::Rev16,
+        OpCodeT32AluReg::create,
+    );
+    set_t32(
+        "111110101001xxxx1111xxxx1011xxxx",
+        t32,
+        InstName::Revsh,
+        Arm32Emitter::Revsh,
+        OpCodeT32AluReg::create,
     );
     set_t32(
         "111110110000xxxx<<<<xxxx0000xxxx",
@@ -5592,6 +5753,34 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         InstName::Ssub8,
         Arm32Emitter::Ssub8,
         OpCodeT32AluReg::create,
+    );
+    set_t32(
+        "111010000100xxxxxxxxxxxxxxxxxxxx",
+        t32,
+        InstName::Strex,
+        Arm32Emitter::Strex,
+        OpCodeT32MemStEx::create,
+    );
+    set_t32(
+        "111010001100xxxxxxxx11110100xxxx",
+        t32,
+        InstName::Strexb,
+        Arm32Emitter::Strexb,
+        OpCodeT32MemStEx::create,
+    );
+    set_t32(
+        "111010001100xxxxxxxxxxxx0111xxxx",
+        t32,
+        InstName::Strexd,
+        Arm32Emitter::Strexd,
+        OpCodeT32MemStEx::create,
+    );
+    set_t32(
+        "111010001100xxxxxxxx11110101xxxx",
+        t32,
+        InstName::Strexh,
+        Arm32Emitter::Strexh,
+        OpCodeT32MemStEx::create,
     );
     set_t32(
         "111010001100xxxxxxxx111110101111",
@@ -6115,9 +6304,14 @@ mod tests {
                 continue;
             }
             let word = match info.emitter {
+                Arm32Emitter::Mcr => 0x0F50_EE0D, // Thumb MCR p15, 0, R0, c13, c0, 2 (TPIDRURW)
+                Arm32Emitter::Mrc => 0x0F70_EE1D, // Thumb MRC p15, 0, R0, c13, c0, 3 (TPIDRURO)
+                Arm32Emitter::Mrrc => 0x0F0E_EC51, // Thumb MRRC p15, 0, R0, R1, c14 (CNTPCT)
+                Arm32Emitter::Mrs => 0x8000_F3EF, // Thumb MRS R0, APSR
+                Arm32Emitter::Msr => 0x8800_F380, // Thumb MSR APSR_nzcvq, R0
                 Arm32Emitter::Vmrs => 0x0A10_EEF1, // Thumb VMRS R0, FPSCR (halfwords swapped)
                 Arm32Emitter::Vmsr => 0x0A10_EEE1, // Thumb VMSR FPSCR, R0 (halfwords swapped)
-                Arm32Emitter::It => 0x0000_BF08,   // IT EQ
+                Arm32Emitter::It => 0x0000_BF08,  // IT EQ
                 Arm32Emitter::Vldm => 0x0B04_EC90, // Thumb VLDMIA R0, {D0-D1}
                 Arm32Emitter::Vstm => 0x0B04_EC80, // Thumb VSTMIA R0, {D0-D1}
                 Arm32Emitter::Vdup1 => 0x0C00_FFB4, // Thumb VDUP.32 D0, D0[0]

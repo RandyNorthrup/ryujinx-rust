@@ -255,16 +255,9 @@ fn dispatch(
     } else if op == Instruction::CEILING.opcode() {
         gen_unary_fp(ctx, inst, sources, Module::glsl_ceil)
     } else if op == Instruction::CLAMP.opcode() {
-        gen_ternary(
-            ctx,
-            inst,
-            sources,
-            force_precise,
-            Module::glsl_f_clamp,
-            Module::glsl_s_clamp,
-        )
+        gen_clamp(ctx, inst, sources, force_precise)
     } else if op == Instruction::CLAMP_U32.opcode() {
-        gen_ternary_u32(ctx, sources, Module::glsl_u_clamp)
+        gen_clamp_u32(ctx, sources)
     } else if op == Instruction::COMMENT.opcode() {
         OperationResult::INVALID
     } else if op == Instruction::COMPARE_EQUAL.opcode() {
@@ -494,7 +487,7 @@ fn dispatch(
             inst,
             sources,
             force_precise,
-            Module::glsl_f_max,
+            Module::glsl_n_max,
             Module::glsl_s_max,
         )
     } else if op == Instruction::MAXIMUM_U32.opcode() {
@@ -515,7 +508,7 @@ fn dispatch(
             inst,
             sources,
             force_precise,
-            Module::glsl_f_min,
+            Module::glsl_n_min,
             Module::glsl_s_min,
         )
     } else if op == Instruction::MINIMUM_U32.opcode() {
@@ -811,6 +804,62 @@ fn gen_binary_bool(
     )
 }
 
+/// Emits `clamp(x, lo, hi)` via explicit min/max pairs (`NMin(NMax(x, lo), hi)`
+/// for floats, `SMax(SMin(x, hi), lo)` for signed integers).
+///
+/// Using `NMin`/`NMax` instead of `GLSL.std.450 FClamp` avoids Intel Windows
+/// Vulkan driver miscompilations of `OpFClamp` AND matches Maxwell `.SAT`
+/// IEEE-754 `minNum`/`maxNum` semantics (`saturate(NaN) == 0.0`).
+fn gen_clamp(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    force_precise: bool,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let lo = ctx.get_fp64(sources[1]);
+        let hi = ctx.get_fp64(sources[2]);
+        let rt = ctx.type_fp64();
+        let clamped_lo = ctx.module.glsl_n_max(rt, a, lo).expect("n_max");
+        maybe_no_contraction(ctx, clamped_lo, force_precise);
+        let r = ctx.module.glsl_n_min(rt, clamped_lo, hi).expect("n_min");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP64, r)
+    } else if inst.contains(Instruction::FP32) {
+        let a = ctx.get_fp32(sources[0]);
+        let lo = ctx.get_fp32(sources[1]);
+        let hi = ctx.get_fp32(sources[2]);
+        let rt = ctx.type_fp32();
+        let clamped_lo = ctx.module.glsl_n_max(rt, a, lo).expect("n_max");
+        maybe_no_contraction(ctx, clamped_lo, force_precise);
+        let r = ctx.module.glsl_n_min(rt, clamped_lo, hi).expect("n_min");
+        maybe_no_contraction(ctx, r, force_precise);
+        OperationResult::new(AggregateType::FP32, r)
+    } else {
+        let a = ctx.get_s32(sources[0]);
+        let lo = ctx.get_s32(sources[1]);
+        let hi = ctx.get_s32(sources[2]);
+        let rt = ctx.type_s32();
+        let clamped_hi = ctx.module.glsl_s_min(rt, a, hi).expect("s_min");
+        let r = ctx.module.glsl_s_max(rt, clamped_hi, lo).expect("s_max");
+        OperationResult::new(AggregateType::S32, r)
+    }
+}
+
+/// Emits unsigned `clamp(x, lo, hi)` via `UMax(UMin(x, hi), lo)` to avoid
+/// driver bugs in `GLSL.std.450 UClamp`.
+fn gen_clamp_u32(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
+    let a = ctx.get_u32(sources[0]);
+    let lo = ctx.get_u32(sources[1]);
+    let hi = ctx.get_u32(sources[2]);
+    let rt = ctx.type_u32();
+    let clamped_hi = ctx.module.glsl_u_min(rt, a, hi).expect("u_min");
+    let r = ctx.module.glsl_u_max(rt, clamped_hi, lo).expect("u_max");
+    OperationResult::new(AggregateType::U32, r)
+}
+
+#[allow(dead_code)]
 fn gen_ternary(
     ctx: &mut CodeGenContext<'_>,
     inst: Instruction,
@@ -966,13 +1015,28 @@ fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
     let wg = ctx
         .module
         .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
-    let sem = ctx.module.constant_bit32(
-        u32_ty,
-        (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE).bits(),
-    );
-    ctx.module
-        .control_barrier(wg, wg, sem)
-        .expect("control_barrier");
+    if ctx.definitions.stage == crate::enums::ShaderStage::TessellationControl {
+        // Vulkan forbids `WorkgroupMemory` semantics in TessellationControl
+        // (`VUID-StandaloneSpirv-OpControlBarrier-04650`).
+        let inv = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Invocation as u32);
+        let none = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
+        ctx.module
+            .control_barrier(wg, inv, none)
+            .expect("control_barrier");
+    } else {
+        let sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits(),
+        );
+        ctx.module
+            .control_barrier(wg, wg, sem)
+            .expect("control_barrier");
+    }
     OperationResult::INVALID
 }
 
@@ -1696,7 +1760,7 @@ fn gen_image_atomic(
         si += 1;
         image = ctx
             .module
-            .access_chain(image_ptr_type, image, [tex_index])
+            .access_chain(declaration.image_pointer_type, image, [tex_index])
             .expect("ac");
         mark_non_uniform(ctx, image);
     }
@@ -2089,17 +2153,17 @@ fn gen_texture_sample(
     }
 
     // Offsets
-    let offsets: Option<Vec<Word>> = if has_offset {
-        let v = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
-        Some(vec![v])
+    let (offsets, offsets_are_const): (Option<Vec<Word>>, bool) = if has_offset {
+        let (v, is_const) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+        (Some(vec![v]), is_const)
     } else if has_offsets {
-        let o0 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
-        let o1 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
-        let o2 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
-        let o3 = assemble_const_int_vector(ctx, sources, &mut si, coords_count);
-        Some(vec![o0, o1, o2, o3])
+        let (o0, c0) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+        let (o1, c1) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+        let (o2, c2) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+        let (o3, c3) = assemble_int_offset_vector(ctx, sources, &mut si, coords_count);
+        (Some(vec![o0, o1, o2, o3]), c0 && c1 && c2 && c3)
     } else {
-        None
+        (None, true)
     };
 
     // LOD bias
@@ -2155,7 +2219,11 @@ fn gen_texture_sample(
 
     if has_offset {
         if let Some(ref off) = offsets {
-            operands_mask |= spirv::ImageOperands::CONST_OFFSET;
+            if offsets_are_const {
+                operands_mask |= spirv::ImageOperands::CONST_OFFSET;
+            } else {
+                operands_mask |= spirv::ImageOperands::OFFSET;
+            }
             operands_list.push(Operand::IdRef(off[0]));
         }
     } else if has_offsets {
@@ -2165,9 +2233,14 @@ fn gen_texture_sample(
             let iv2 = ctx.module.type_vector(s32_ty, 2);
             let four = ctx.module.constant_bit32(u32_ty, 4);
             let arr_type = ctx.module.type_array(iv2, four);
-            let composite = ctx
-                .module
-                .constant_composite(arr_type, [off[0], off[1], off[2], off[3]]);
+            let composite = if offsets_are_const {
+                ctx.module
+                    .constant_composite(arr_type, [off[0], off[1], off[2], off[3]])
+            } else {
+                ctx.module
+                    .composite_construct(arr_type, [off[0], off[1], off[2], off[3]])
+                    .expect("cc_offsets")
+            };
             operands_list.push(Operand::IdRef(composite));
         }
     }
@@ -2186,7 +2259,7 @@ fn gen_texture_sample(
         fp32_ty
     };
 
-    if int_coords {
+    if int_coords && (tex_data.sampler_binding >= 0 || !declaration.is_plain_image) {
         image = ctx
             .module
             .image(declaration.image_type, image)
@@ -2287,11 +2360,13 @@ fn gen_texture_query_samples(
     let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
-    let image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
-    let image = ctx
-        .module
-        .image(declaration.image_type, image)
-        .expect("image");
+    let mut image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    if tex_data.sampler_binding >= 0 || !declaration.is_plain_image {
+        image = ctx
+            .module
+            .image(declaration.image_type, image)
+            .expect("image");
+    }
     let s32_ty = ctx.type_s32();
     let r = ctx
         .module
@@ -2311,11 +2386,13 @@ fn gen_texture_query_size(
     let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
-    let image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
-    let image = ctx
-        .module
-        .image(declaration.image_type, image)
-        .expect("image");
+    let mut image = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
+    if tex_data.sampler_binding >= 0 || !declaration.is_plain_image {
+        image = ctx
+            .module
+            .image(declaration.image_type, image)
+            .expect("image");
+    }
 
     // index == 3 => query levels count
     if index == 3 {
@@ -2438,10 +2515,12 @@ fn load_sampled_image(
             mark_non_uniform(ctx, image);
         }
     } else {
-        image = ctx
-            .module
-            .load(declaration.sampled_image_type, image, None)
-            .expect("load");
+        let load_ty = if declaration.is_plain_image {
+            declaration.image_type
+        } else {
+            declaration.sampled_image_type
+        };
+        image = ctx.module.load(load_ty, image, None).expect("load");
         if image_indexed {
             mark_non_uniform(ctx, image);
         }
@@ -2498,25 +2577,45 @@ fn assemble_fp_coords(
     }
 }
 
-fn assemble_const_int_vector(
+fn assemble_int_offset_vector(
     ctx: &mut CodeGenContext<'_>,
     sources: &[NodeId],
     si: &mut usize,
     count: usize,
-) -> Word {
+) -> (Word, bool) {
     if count > 1 {
         let mut elems = Vec::with_capacity(count);
+        let mut all_const = true;
         for _ in 0..count {
-            elems.push(ctx.get(AggregateType::S32, sources[*si]));
+            let src = sources[*si];
+            if !matches!(
+                ctx.arena.get(src),
+                AstNodeData::Operand(op) if op.op_type == OperandType::Constant
+            ) {
+                all_const = false;
+            }
+            elems.push(ctx.get(AggregateType::S32, src));
             *si += 1;
         }
         let s32_ty = ctx.type_s32();
         let vec_type = ctx.module.type_vector(s32_ty, count as u32);
-        ctx.module.constant_composite(vec_type, &elems)
+        let word = if all_const {
+            ctx.module.constant_composite(vec_type, &elems)
+        } else {
+            ctx.module
+                .composite_construct(vec_type, &elems)
+                .expect("cc_offset")
+        };
+        (word, all_const)
     } else {
-        let v = ctx.get(AggregateType::S32, sources[*si]);
+        let src = sources[*si];
+        let is_const = matches!(
+            ctx.arena.get(src),
+            AstNodeData::Operand(op) if op.op_type == OperandType::Constant
+        );
+        let v = ctx.get(AggregateType::S32, src);
         *si += 1;
-        v
+        (v, is_const)
     }
 }
 

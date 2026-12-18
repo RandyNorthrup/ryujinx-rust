@@ -332,11 +332,7 @@ impl FfmpegDecoder {
             return false;
         }
 
-        if !matches!(frame.format(), Pixel::YUV420P | Pixel::YUVJ420P) {
-            return false;
-        }
-        copy_frame(&frame, output);
-        true
+        copy_frame(&frame, output)
     }
 
     /// Flushes the decoder at end-of-stream and copies any remaining buffered
@@ -377,17 +373,23 @@ impl FfmpegDecoder {
             tracing::debug!(ret, "libavcodec receive_frame failed");
             return false;
         }
-        if !matches!(frame.format(), Pixel::YUV420P | Pixel::YUVJ420P) {
-            return false; // only planar 4:2:0 (limited or full range) is supported here
-        }
-        copy_frame(&frame, output);
-        true
+        copy_frame(&frame, output)
     }
 }
 
-/// Copies a decoded YUV 4:2:0 frame's planes (which carry per-row stride) into a
-/// tightly-packed [`FrameBuffer`], clamped to the output's dimensions.
-fn copy_frame(frame: &VideoFrame, output: &mut FrameBuffer) {
+/// Copies a decoded video frame into a tightly-packed 8-bit YUV 4:2:0
+/// [`FrameBuffer`], supporting `YUV420P`, `YUVJ420P`, `GRAY8`, `YUV420P10LE`,
+/// `YUV422P`/`YUVJ422P`, and `YUV444P`/`YUVJ444P`, and propagating interlaced
+/// frame field flags. Returns `false` if the pixel format is unsupported.
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+fn copy_frame(frame: &VideoFrame, output: &mut FrameBuffer) -> bool {
+    let field = if frame.is_interlaced() {
+        ryujinx_graphics_video::surface::FrameField::Interlaced
+    } else {
+        ryujinx_graphics_video::surface::FrameField::Progressive
+    };
+    output.set_field(field);
+
     let frame_height = frame.height() as usize;
     let frame_width = frame.width() as usize;
     let y_height = frame_height.min(output.height());
@@ -397,34 +399,149 @@ fn copy_frame(frame: &VideoFrame, output: &mut FrameBuffer) {
     let out_width = output.width();
     let out_uv_width = output.uv_width();
 
-    let (y_src, y_stride) = (frame.data(0), frame.stride(0));
-    let (u_src, u_stride) = (frame.data(1), frame.stride(1));
-    let (v_src, v_stride) = (frame.data(2), frame.stride(2));
-
-    copy_plane(
-        y_src,
-        y_stride,
-        output.y_plane_mut(),
-        out_width,
-        y_width,
-        y_height,
-    );
-    copy_plane(
-        u_src,
-        u_stride,
-        output.u_plane_mut(),
-        out_uv_width,
-        uv_width,
-        uv_height,
-    );
-    copy_plane(
-        v_src,
-        v_stride,
-        output.v_plane_mut(),
-        out_uv_width,
-        uv_width,
-        uv_height,
-    );
+    match frame.format() {
+        Pixel::YUV420P | Pixel::YUVJ420P => {
+            let (y_src, y_stride) = (frame.data(0), frame.stride(0));
+            let (u_src, u_stride) = (frame.data(1), frame.stride(1));
+            let (v_src, v_stride) = (frame.data(2), frame.stride(2));
+            copy_plane(
+                y_src,
+                y_stride,
+                output.y_plane_mut(),
+                out_width,
+                y_width,
+                y_height,
+            );
+            copy_plane(
+                u_src,
+                u_stride,
+                output.u_plane_mut(),
+                out_uv_width,
+                uv_width,
+                uv_height,
+            );
+            copy_plane(
+                v_src,
+                v_stride,
+                output.v_plane_mut(),
+                out_uv_width,
+                uv_width,
+                uv_height,
+            );
+            true
+        }
+        Pixel::GRAY8 => {
+            let (y_src, y_stride) = (frame.data(0), frame.stride(0));
+            copy_plane(
+                y_src,
+                y_stride,
+                output.y_plane_mut(),
+                out_width,
+                y_width,
+                y_height,
+            );
+            output.u_plane_mut().fill(128);
+            output.v_plane_mut().fill(128);
+            true
+        }
+        Pixel::YUV420P10LE => {
+            let copy_10bit = |src: &[u8],
+                              src_stride: usize,
+                              dst: &mut [u8],
+                              dst_stride: usize,
+                              w: usize,
+                              h: usize| {
+                for row in 0..h {
+                    let srow = &src[row * src_stride..];
+                    let drow = &mut dst[row * dst_stride..row * dst_stride + w];
+                    for (x, out_px) in drow.iter_mut().enumerate() {
+                        let lo = srow.get(x * 2).copied().unwrap_or(0);
+                        let hi = srow.get(x * 2 + 1).copied().unwrap_or(0);
+                        let sample10 = u16::from_le_bytes([lo, hi]);
+                        *out_px = ((sample10 >> 2) & 0xFF) as u8;
+                    }
+                }
+            };
+            copy_10bit(
+                frame.data(0),
+                frame.stride(0),
+                output.y_plane_mut(),
+                out_width,
+                y_width,
+                y_height,
+            );
+            copy_10bit(
+                frame.data(1),
+                frame.stride(1),
+                output.u_plane_mut(),
+                out_uv_width,
+                uv_width,
+                uv_height,
+            );
+            copy_10bit(
+                frame.data(2),
+                frame.stride(2),
+                output.v_plane_mut(),
+                out_uv_width,
+                uv_width,
+                uv_height,
+            );
+            true
+        }
+        Pixel::YUV422P | Pixel::YUVJ422P => {
+            copy_plane(
+                frame.data(0),
+                frame.stride(0),
+                output.y_plane_mut(),
+                out_width,
+                y_width,
+                y_height,
+            );
+            let downsample_v = |src: &[u8], src_stride: usize, dst: &mut [u8]| {
+                for y in 0..uv_height {
+                    let r0 = (y * 2).min(y_height.saturating_sub(1));
+                    let r1 = (r0 + 1).min(y_height.saturating_sub(1));
+                    for x in 0..uv_width {
+                        let a = u16::from(src.get(r0 * src_stride + x).copied().unwrap_or(128));
+                        let b = u16::from(src.get(r1 * src_stride + x).copied().unwrap_or(128));
+                        dst[y * out_uv_width + x] = ((a + b + 1) >> 1) as u8;
+                    }
+                }
+            };
+            downsample_v(frame.data(1), frame.stride(1), output.u_plane_mut());
+            downsample_v(frame.data(2), frame.stride(2), output.v_plane_mut());
+            true
+        }
+        Pixel::YUV444P | Pixel::YUVJ444P => {
+            copy_plane(
+                frame.data(0),
+                frame.stride(0),
+                output.y_plane_mut(),
+                out_width,
+                y_width,
+                y_height,
+            );
+            let downsample_2x2 = |src: &[u8], src_stride: usize, dst: &mut [u8]| {
+                for y in 0..uv_height {
+                    let r0 = (y * 2).min(y_height.saturating_sub(1));
+                    let r1 = (r0 + 1).min(y_height.saturating_sub(1));
+                    for x in 0..uv_width {
+                        let c0 = (x * 2).min(y_width.saturating_sub(1));
+                        let c1 = (c0 + 1).min(y_width.saturating_sub(1));
+                        let s00 = u16::from(src.get(r0 * src_stride + c0).copied().unwrap_or(128));
+                        let s10 = u16::from(src.get(r0 * src_stride + c1).copied().unwrap_or(128));
+                        let s01 = u16::from(src.get(r1 * src_stride + c0).copied().unwrap_or(128));
+                        let s11 = u16::from(src.get(r1 * src_stride + c1).copied().unwrap_or(128));
+                        dst[y * out_uv_width + x] = ((s00 + s10 + s01 + s11 + 2) >> 2) as u8;
+                    }
+                }
+            };
+            downsample_2x2(frame.data(1), frame.stride(1), output.u_plane_mut());
+            downsample_2x2(frame.data(2), frame.stride(2), output.v_plane_mut());
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Copies `height` rows of `width` bytes from a strided source plane into a

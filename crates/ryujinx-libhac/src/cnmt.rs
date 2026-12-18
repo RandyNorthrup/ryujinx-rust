@@ -43,6 +43,8 @@ pub enum ContentMetaType {
     AddOnContent,
     /// A delta between two patches.
     Delta,
+    /// A data patch for add-on content (FW 15.0.0+, `0x84`).
+    DataPatch,
     /// Any other value.
     Unknown(u8),
 }
@@ -59,6 +61,7 @@ impl From<u8> for ContentMetaType {
             0x81 => Self::Patch,
             0x82 => Self::AddOnContent,
             0x83 => Self::Delta,
+            0x84 => Self::DataPatch,
             other => Self::Unknown(other),
         }
     }

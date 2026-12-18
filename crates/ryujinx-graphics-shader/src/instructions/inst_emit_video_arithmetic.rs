@@ -88,6 +88,7 @@ pub fn vmad(context: &mut EmitterContext) {
         || op.avg_mode() == AvgMode::NegA;
 
     let shift = match op.video_scale() {
+        VideoScale::None => 0,
         VideoScale::Shr7 => 7,
         VideoScale::Shr15 => 15,
         VideoScale::Unknown(v) => {

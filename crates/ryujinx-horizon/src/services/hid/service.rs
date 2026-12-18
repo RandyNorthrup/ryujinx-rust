@@ -398,6 +398,145 @@ fn read_live_gamepad(pad: &dyn ryujinx_input::Gamepad) -> GamepadStateSnapshot {
     snap
 }
 
+/// Converts an internal npad slot index (`0..=8`) back to its wire `NpadIdType`.
+const fn index_to_npad_id(index: usize) -> u32 {
+    match index {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        7 => 7,
+        8 => 32,
+        _ => 16,
+    }
+}
+
+/// Per-controller `SixAxis` orientation integrator converting host/DSU gyro (`deg/s`)
+/// and accelerometer (`G`) samples into Switch HID units (`rev/s`, integrated
+/// `angle` in revolutions, and orthonormal 3×3 `direction` matrix).
+#[derive(Debug, Clone, Copy)]
+struct SixAxisIntegrator {
+    angle: [f32; 3],
+    /// Unit quaternion `(w, x, y, z)` representing controller orientation.
+    quat: [f32; 4],
+    last_tick: Option<std::time::Instant>,
+}
+
+impl Default for SixAxisIntegrator {
+    fn default() -> Self {
+        Self {
+            angle: [0.0; 3],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            last_tick: None,
+        }
+    }
+}
+
+impl SixAxisIntegrator {
+    fn integrate(
+        &mut self,
+        accel: [f32; 3],
+        gyro_deg_per_sec: [f32; 3],
+        sensitivity: f32,
+    ) -> MotionInput {
+        let now = std::time::Instant::now();
+        let dt = self.last_tick.map_or(1.0 / 60.0, |prev| {
+            now.saturating_duration_since(prev)
+                .as_secs_f32()
+                .clamp(0.001, 0.1)
+        });
+        self.last_tick = Some(now);
+
+        // Switch HID `SixAxisSensorState.angular_velocity` is in revolutions/sec (`deg/s / 360.0`).
+        let scale = sensitivity / 360.0;
+        let angular_velocity = [
+            gyro_deg_per_sec[0] * scale,
+            gyro_deg_per_sec[1] * scale,
+            gyro_deg_per_sec[2] * scale,
+        ];
+        for i in 0..3 {
+            self.angle[i] = angular_velocity[i].mul_add(dt, self.angle[i]);
+        }
+
+        // Convert rev/s -> rad/s and integrate orientation quaternion with optional
+        // complementary accelerometer gravity correction toward Switch rest `(0, 0, -1)`.
+        let mut omega = [
+            angular_velocity[0] * std::f32::consts::TAU,
+            angular_velocity[1] * std::f32::consts::TAU,
+            angular_velocity[2] * std::f32::consts::TAU,
+        ];
+        let accel_norm = accel[0]
+            .mul_add(accel[0], accel[1].mul_add(accel[1], accel[2] * accel[2]))
+            .sqrt();
+        if (0.5..=1.5).contains(&accel_norm) {
+            let ax = accel[0] / accel_norm;
+            let ay = accel[1] / accel_norm;
+            let az = accel[2] / accel_norm;
+            let [qw, qx, qy, qz] = self.quat;
+            // Rotate world rest gravity `(0, 0, -1)` into sensor frame via q^-1.
+            let gx = -2.0 * qx.mul_add(qz, -(qw * qy));
+            let gy = -2.0 * qy.mul_add(qz, qw * qx);
+            let gz = -2.0f32.mul_add(qx.mul_add(qx, qy * qy), -1.0);
+            // Cross product `measured x expected` corrects pitch/roll gyro drift.
+            let kp = 0.05;
+            omega[0] = ay.mul_add(gz, -(az * gy)).mul_add(kp, omega[0]);
+            omega[1] = az.mul_add(gx, -(ax * gz)).mul_add(kp, omega[1]);
+            omega[2] = ax.mul_add(gy, -(ay * gx)).mul_add(kp, omega[2]);
+        }
+
+        let [qw, qx, qy, qz] = self.quat;
+        let half_dt = 0.5 * dt;
+        let dw = qz.mul_add(-omega[2], qy.mul_add(-omega[1], -qx * omega[0])) * half_dt;
+        let dx = qz.mul_add(-omega[1], qy.mul_add(omega[2], qw * omega[0])) * half_dt;
+        let dy = qz.mul_add(omega[0], qx.mul_add(-omega[2], qw * omega[1])) * half_dt;
+        let dz = qy.mul_add(-omega[0], qx.mul_add(omega[1], qw * omega[2])) * half_dt;
+        let nw = qw + dw;
+        let nx = qx + dx;
+        let ny = qy + dy;
+        let nz = qz + dz;
+        let qnorm = nw
+            .mul_add(nw, nx.mul_add(nx, ny.mul_add(ny, nz * nz)))
+            .sqrt();
+        if qnorm > 1e-6 && qnorm.is_finite() {
+            self.quat = [nw / qnorm, nx / qnorm, ny / qnorm, nz / qnorm];
+        } else {
+            self.quat = [1.0, 0.0, 0.0, 0.0];
+        }
+
+        let [w, x, y, z] = self.quat;
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let xy = x * y;
+        let xz = x * z;
+        let yz = y * z;
+        let wx = w * x;
+        let wy = w * y;
+        let wz = w * z;
+        let direction = [
+            2.0f32.mul_add(-(yy + zz), 1.0),
+            2.0 * (xy - wz),
+            2.0 * (xz + wy),
+            2.0 * (xy + wz),
+            2.0f32.mul_add(-(xx + zz), 1.0),
+            2.0 * (yz - wx),
+            2.0 * (xz - wy),
+            2.0 * (yz + wx),
+            2.0f32.mul_add(-(xx + yy), 1.0),
+        ];
+
+        MotionInput {
+            acceleration: accel,
+            angular_velocity,
+            angle: self.angle,
+            direction,
+        }
+    }
+}
+
 /// Boolean IPC configuration flags owned by `IHidServer`.
 #[derive(Debug, Clone, Copy)]
 struct HidFlags {
@@ -458,6 +597,10 @@ pub struct HidState {
     pub touches: Vec<TouchPoint>,
     /// Optional per-player live six-axis motion overrides.
     pub motion: [Option<MotionInput>; MAX_CONTROLLERS],
+    /// Per-player `SixAxis` orientation & angle integrators for live host/DSU motion.
+    motion_integrators: [SixAxisIntegrator; MAX_CONTROLLERS],
+    /// Wire `NpadIdType` (`0..=7`, `32` Handheld, or `16` Unknown) of the most recently active controller.
+    last_active_npad: u32,
     /// Whether host keyboard keys also drive Player 1's Pro Controller.
     pub keyboard_as_player1: bool,
     /// Configurable keyboard-to-Pro-Controller keymap for Player 1.
@@ -518,6 +661,8 @@ impl HidState {
             mouse: MouseStateSnapshot::default(),
             touches: Vec::new(),
             motion: [None; MAX_CONTROLLERS],
+            motion_integrators: [SixAxisIntegrator::default(); MAX_CONTROLLERS],
+            last_active_npad: 16, // NpadIdType::Unknown until a pad activates/reports input
             keyboard_as_player1: true,
             keymap: KeyboardProKeymap::default(),
             vibration_values: [VibrationValue::default(); MAX_CONTROLLERS],
@@ -646,18 +791,9 @@ impl HidState {
                         let gyro = sanitize_vec3(pad.motion(MotionInputId::Gyroscope), 2000.0);
                         let sens = self.gyro_sensitivity.clamp(0.1, 4.0);
                         if accel.iter().any(|&v| v != 0.0) || gyro.iter().any(|&v| v != 0.0) {
-                            motions.push((
-                                player,
-                                MotionInput {
-                                    acceleration: accel,
-                                    angular_velocity: [
-                                        gyro[0] * sens,
-                                        gyro[1] * sens,
-                                        gyro[2] * sens,
-                                    ],
-                                    ..MotionInput::default()
-                                },
-                            ));
+                            let sample =
+                                self.motion_integrators[player].integrate(accel, gyro, sens);
+                            motions.push((player, sample));
                         }
                         s
                     });
@@ -670,14 +806,9 @@ impl HidState {
                         let accel = sanitize_vec3(sample.acceleration, 16.0);
                         let gyro = sanitize_vec3(sample.angular_velocity, 2000.0);
                         motions.retain(|&(p, _)| p != player);
-                        motions.push((
-                            player,
-                            MotionInput {
-                                acceleration: accel,
-                                angular_velocity: [gyro[0] * sens, gyro[1] * sens, gyro[2] * sens],
-                                ..MotionInput::default()
-                            },
-                        ));
+                        let integrated =
+                            self.motion_integrators[player].integrate(accel, gyro, sens);
+                        motions.push((player, integrated));
                     }
                 }
             }
@@ -739,7 +870,16 @@ impl HidState {
                 motions.retain(|&(p, _)| p != player);
                 motions.push((player, m));
             }
-            inputs.push((player, map_snapshot(&snap)));
+            let mapped = map_snapshot(&snap);
+            if !mapped.buttons.is_empty()
+                || mapped.l_stick.dx.abs() > 8000
+                || mapped.l_stick.dy.abs() > 8000
+                || mapped.r_stick.dx.abs() > 8000
+                || mapped.r_stick.dy.abs() > 8000
+            {
+                self.last_active_npad = index_to_npad_id(player);
+            }
+            inputs.push((player, mapped));
         }
 
         self.npads
@@ -971,12 +1111,15 @@ impl IpcService for HidServer {
             // and pre-fills the sample rings with 17 priming updates.
             103 | 109 => self.activate_npad(),
             // SetNpadJoyAssignmentModeSingleByDefault(122) /
-            // SetNpadJoyAssignmentModeSingle(123) /
-            // SetNpadJoyAssignmentModeSingleWithDestination(133): all write
-            // Single into the npad's shared-memory JoyAssignmentMode. For 133,
-            // C#'s `npadIdTypeIsSet` is always false, so the conditional
-            // response fields are never written -- the reply carries no data.
-            122 | 123 | 133 => self.set_joy_assignment(ctx, JOY_ASSIGNMENT_SINGLE),
+            // SetNpadJoyAssignmentModeSingle(123): write Single into the npad's
+            // shared-memory JoyAssignmentMode.
+            122 | 123 => self.set_joy_assignment(ctx, JOY_ASSIGNMENT_SINGLE),
+            // SetNpadJoyAssignmentModeSingleWithDestination(133) -> (bool is_set, pad3, u32 npad_id):
+            // updates joy assignment mode and returns `(false, 0)` (8 bytes).
+            133 => {
+                let _ = self.set_joy_assignment(ctx, JOY_ASSIGNMENT_SINGLE);
+                ServiceReply::ok(vec![0u8; 8])
+            }
             // SetNpadJoyAssignmentModeDual(npadId, aruid).
             124 => self.set_joy_assignment(ctx, JOY_ASSIGNMENT_DUAL),
             // IsUnintendedHomeButtonInputProtectionEnabled(u32, aruid) -> bool.
@@ -1371,10 +1514,34 @@ impl HidServer {
             402 | 403 => ServiceReply::ok(vec![1]),
             // HasLeftRightBattery(404) -> (bool left, bool right): both present.
             404 => ServiceReply::ok(vec![1, 1]),
-            // GetNpadInterfaceType(405) -> u8: C# always writes 0.
-            405 => ServiceReply::ok(vec![0]),
-            // GetNpadLeftRightInterfaceType(406) -> (u8 left, u8 right): 0, 0.
-            406 => ServiceReply::ok(vec![0, 0]),
+            // GetNpadInterfaceType(405)(u32 npadId) -> u8 (`0`=None, `1`=Bluetooth, `3`=Rail).
+            405 => {
+                let npad_id = read_u32(ctx.input, 0);
+                let idx = npad_id_to_index(npad_id);
+                let iface = {
+                    let guard = self.state.lock();
+                    if idx < MAX_CONTROLLERS && guard.npads.is_configured(idx) {
+                        if idx == 8 { 3u8 } else { 1u8 }
+                    } else {
+                        0u8
+                    }
+                };
+                ServiceReply::ok(vec![iface])
+            }
+            // GetNpadLeftRightInterfaceType(406)(u32 npadId) -> (u8 left, u8 right).
+            406 => {
+                let npad_id = read_u32(ctx.input, 0);
+                let idx = npad_id_to_index(npad_id);
+                let iface = {
+                    let guard = self.state.lock();
+                    if idx < MAX_CONTROLLERS && guard.npads.is_configured(idx) {
+                        if idx == 8 { 3u8 } else { 1u8 }
+                    } else {
+                        0u8
+                    }
+                };
+                ServiceReply::ok(vec![iface, iface])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -1479,14 +1646,18 @@ impl IpcService for HidSystemServer {
             // ApplyNpadSystemCommonPolicy(303) / EnableAssigningSingleOnSlSrPress(304) /
             // DisableAssigningSingleOnSlSrPress(305) / SetHomeButtonEnabled(308) / etc.
             301..=305 | 308..=313 | 321..=324 | 500..=510 => ServiceReply::ok(vec![]),
-            // GetLastActiveNpad(306) -> u32
+            // GetLastActiveNpad(306) -> u32 (`NpadIdType`: 0..=7 Player1..8, 32 Handheld, 16 Unknown)
             306 => {
                 let active = {
                     let guard = self.state.lock();
-                    let count = (0..MAX_CONTROLLERS)
-                        .filter(|&i| guard.npads.is_configured(i))
-                        .count();
-                    u32::try_from(count).unwrap_or(0)
+                    let last_idx = npad_id_to_index(guard.last_active_npad);
+                    if last_idx < MAX_CONTROLLERS && guard.npads.is_configured(last_idx) {
+                        guard.last_active_npad
+                    } else {
+                        (0..MAX_CONTROLLERS)
+                            .find(|&i| guard.npads.is_configured(i))
+                            .map_or(16, index_to_npad_id)
+                    }
                 };
                 ServiceReply::ok(active.to_le_bytes().to_vec())
             }
@@ -1495,8 +1666,25 @@ impl IpcService for HidSystemServer {
                 let style = u64::from(self.state.lock().npads.supported_style_sets);
                 ServiceReply::ok(style.to_le_bytes().to_vec())
             }
-            // GetAppletFooterUiType(314)(u32 npad_id) -> u8 (0 = None / SwitchProController = 3)
-            314 => ServiceReply::ok(vec![3u8]),
+            // GetAppletFooterUiType(314)(u32 npad_id) -> u8
+            314 => {
+                let npad_id = read_u32(ctx.input, 0);
+                let idx = npad_id_to_index(npad_id);
+                let ui_type = {
+                    let guard = self.state.lock();
+                    guard
+                        .shared_memory
+                        .npads
+                        .get(idx)
+                        .map_or(0, |n| n.applet_footer_ui_type)
+                };
+                let ui_type = if ui_type == 0 {
+                    if idx == 8 { 1 } else { 3 }
+                } else {
+                    ui_type
+                };
+                ServiceReply::ok(vec![ui_type])
+            }
             // GetUniquePadsFromNpad(100) / GetUniquePadIds(703) -> i64 count = 0
             100 | 703 => ServiceReply::ok(0i64.to_le_bytes().to_vec()),
             // GetMaskedSupportedNpadStyleSet(31) -> u32

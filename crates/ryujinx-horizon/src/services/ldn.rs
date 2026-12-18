@@ -285,7 +285,7 @@ impl Default for LdnLanConfig {
     fn default() -> Self {
         Self {
             bind_ip: Ipv4Addr::UNSPECIFIED,
-            scan_target: Ipv4Addr::LOCALHOST,
+            scan_target: Ipv4Addr::BROADCAST,
             discovery_port: DEFAULT_LDN_DISCOVERY_PORT,
         }
     }

@@ -73,6 +73,26 @@ enum NvDevice {
     HostVic,
 }
 
+/// Per-fd `/dev/nvhost-as-gpu` address space state (mirrors C# `NvHostAsGpuDeviceFile`).
+#[derive(Debug)]
+struct AsGpuFile {
+    space: GpuAddressSpace,
+    backend_id: Option<u64>,
+    big_page_shift: u32,
+}
+
+impl AsGpuFile {
+    fn new(backend_id: Option<u64>) -> Self {
+        Self {
+            // Spans the full range advertised via GetVaRegions (`AS_GPU_VA_REGIONS`):
+            // 4 GiB small-page base up to 128 GiB big-page limit.
+            space: GpuAddressSpace::new(0x1_0000_0000, 0x1F_0000_0000),
+            backend_id,
+            big_page_shift: 16, // 64 KiB default big page size
+        }
+    }
+}
+
 /// The `nvdrv` session: fd table + the per-session GPU resources.
 #[derive(Debug)]
 pub struct NvDrv {
@@ -87,12 +107,10 @@ pub struct NvDrv {
     /// Shared `nvmap` handle table (C# per-process `NvMapDeviceFile.Maps`),
     /// shared across `nvdrv` sessions and with the display compositor.
     nvmap: Arc<parking_lot::Mutex<NvMap>>,
-    as_gpu: GpuAddressSpace,
-    /// The GPU-executor address space backing `as_gpu`'s mappings, created at
-    /// the first `/dev/nvhost-as-gpu` open (backend path). One per session --
-    /// C# creates one per as-gpu fd, but a game opens exactly one; a second
-    /// open shares this space (documented divergence).
-    as_backend: Option<u64>,
+    /// Per-fd `/dev/nvhost-as-gpu` address spaces (independent per open, destroyed on close).
+    as_spaces: HashMap<u32, AsGpuFile>,
+    /// `channel_fd` -> bound `as_gpu_fd` (recorded by `BindChannel` for accurate legacy VA lookup).
+    channel_as_fd: HashMap<u32, u32>,
     syncpoints: Arc<dyn GpuSyncpoints>,
     /// The HLE min/max syncpoint mirror (C# `Horizon.HostSyncpoint`), shared
     /// across `nvdrv` sessions; the authority for fence expiry and submit-time
@@ -208,12 +226,8 @@ impl NvDrv {
             next_syncpoint: 1,
             nvmap: Arc::new(parking_lot::Mutex::new(NvMap::new())),
             ctrl_events: HashMap::new(),
-            // The GPU virtual address space the guest maps into. It must span the
-            // full range we advertise via GetVaRegions (`AS_GPU_VA_REGIONS`): the
-            // small-page region base (4 GiB) up to the big-page region end
-            // (128 GiB).
-            as_gpu: GpuAddressSpace::new(0x1_0000_0000, 0x1F_0000_0000),
-            as_backend: None,
+            as_spaces: HashMap::new(),
+            channel_as_fd: HashMap::new(),
             syncpoints: Arc::new(LocalSyncpoints::new()),
             host_syncpt: Arc::new(NvHostSyncpt::new()),
             device_syncpoints: [0; MAX_MODULE_SYNCPOINT],
@@ -299,21 +313,26 @@ impl NvDrv {
             self.ctrl_events
                 .insert(fd, Box::new(std::array::from_fn(|_| CtrlEvent::default())));
         }
-        if device == NvDevice::HostAsGpu && self.as_backend.is_none() {
-            if let Some(gpu) = &self.gpu {
-                // C# NvHostAsGpuDeviceFile's constructor:
-                // `Gpu.CreateMemoryManager(owner, ...)`.
-                self.as_backend = Some(gpu.create_address_space());
-            }
+        if device == NvDevice::HostAsGpu {
+            let backend_id = self.gpu.as_ref().map(|gpu| gpu.create_address_space());
+            self.as_spaces.insert(fd, AsGpuFile::new(backend_id));
         }
         Some(fd)
     }
 
     /// Close an fd. Mirrors `Close` (the channel path additionally destroys
     /// the GPU channel and releases its syncpoint, C#
-    /// `NvHostChannelDeviceFile.Close`).
+    /// `NvHostChannelDeviceFile.Close`, and `/dev/nvhost-as-gpu` destroys its
+    /// dedicated address space).
     pub fn close(&mut self, fd: u32) {
         self.fds.remove(&fd);
+        if let Some(as_file) = self.as_spaces.remove(&fd) {
+            if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
+                gpu.destroy_address_space(as_id);
+            }
+            self.channel_as_fd.retain(|_, &mut as_fd| as_fd != fd);
+        }
+        self.channel_as_fd.remove(&fd);
         if let Some(mut events) = self.ctrl_events.remove(&fd) {
             for slot in &mut events {
                 slot.waiter_gen.fetch_add(1, Ordering::AcqRel);
@@ -374,7 +393,7 @@ impl NvDrv {
         let nr = code & 0xFF;
         let result = match device {
             NvDevice::Map => self.nvmap_ioctl(nr, data),
-            NvDevice::HostAsGpu => self.as_gpu_ioctl(nr, data),
+            NvDevice::HostAsGpu => self.as_gpu_ioctl(fd, nr, data, None),
             NvDevice::HostCtrl => self.ctrl_ioctl(fd, nr, data),
             NvDevice::HostGpu | NvDevice::HostNvdec | NvDevice::HostVic => {
                 self.gpu_ioctl(fd, code, data, memory, inline_in)
@@ -403,6 +422,11 @@ impl NvDrv {
         match device {
             NvDevice::HostCtrlGpu => {
                 let result = Self::ctrl_gpu_ioctl3(nr, data, inline_out);
+                nv_trace(device, nr, code, data, result);
+                result
+            }
+            NvDevice::HostAsGpu => {
+                let result = self.as_gpu_ioctl(fd, nr, data, Some(inline_out));
                 nv_trace(device, nr, code, data, result);
                 result
             }
@@ -456,10 +480,8 @@ impl NvDrv {
                 }
                 nv_result::SUCCESS
             }
-            // ZbcSetTable (0x03): NVN zeroes/configures the ZBC clear-color table during
-            // device init (required by Persona 5 Royal and newer NVN runtimes); upstream
-            // Ryujinx stubs it to Success.
-            0x03 => nv_result::SUCCESS,
+            // ZbcSetTable (0x03) / ZbcQueryTable (0x04) / FlushL2 (0x07).
+            0x03 | 0x04 | 0x07 => nv_result::SUCCESS,
             // GetCharacteristics { u64 buffer_size; u64 buffer_address;
             //                      GpuCharacteristics[0xa0] }.
             0x05 => {
@@ -604,7 +626,16 @@ impl NvDrv {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn as_gpu_ioctl(&mut self, nr: u32, data: &mut [u8]) -> u32 {
+    fn as_gpu_ioctl(
+        &mut self,
+        fd: u32,
+        nr: u32,
+        data: &mut [u8],
+        inline_out: Option<&mut [u8]>,
+    ) -> u32 {
+        if !self.as_spaces.contains_key(&fd) {
+            return nv_result::INVALID_INPUT;
+        }
         match nr {
             // AllocSpace { in u32 pages, page_size, flags; pad; in/out u64 offset }
             0x02 => {
@@ -614,11 +645,12 @@ impl NvDrv {
                 let flags = read_u32(data, 8);
                 let offset_or_align = read_u64(data, 16);
                 let size = pages.saturating_mul(page_size);
+                let space = &mut self.as_spaces.get_mut(&fd).expect("as_gpu fd").space;
                 let res = if (flags & FIXED_OFFSET) != 0 {
-                    self.as_gpu.alloc_space_fixed(offset_or_align, size)
+                    space.alloc_space_fixed(offset_or_align, size)
                 } else {
                     let align = offset_or_align.max(page_size);
-                    self.as_gpu.alloc_space(size, align)
+                    space.alloc_space(size, align)
                 };
                 if let Ok(va) = res {
                     write_u64(data, 16, va);
@@ -634,9 +666,10 @@ impl NvDrv {
                 let pages = u64::from(read_u32(data, 8));
                 let page_size = u64::from(read_u32(data, 12)).max(0x1000);
                 let size = pages.saturating_mul(page_size);
-                match self.as_gpu.free_space(offset, size) {
+                let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                match as_file.space.free_space(offset, size) {
                     Ok(()) => {
-                        if let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend) {
+                        if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
                             gpu.as_unmap(as_id, offset, size);
                         }
                         nv_result::SUCCESS
@@ -645,15 +678,7 @@ impl NvDrv {
                 }
             }
             // MapBufferEx { u32 flags, kind, handle, page_size; u64 buffer_offset,
-            //               mapping_size; in/out u64 offset }. Maps an nvmap
-            // handle's memory into the channel's GPU address space. Mirrors C#
-            // `MapBufferEx`:
-            // - RemapSubRange (0x100): re-map a sub-range of the buffer already
-            //   mapped at `offset` to `offset + buffer_offset`.
-            // - FixedOffset (0x1): map at the guest-provided GPU VA `offset` (the
-            //   guest reserved that region via AllocSpace).
-            // - otherwise: auto-allocate a GPU VA (the Offset field held an
-            //   alignment, not a VA). A zero mapping size means the whole handle.
+            //               mapping_size; in/out u64 offset }.
             0x06 => {
                 const FIXED_OFFSET: u32 = 0x1;
                 const REMAP_SUB_RANGE: u32 = 0x100;
@@ -663,7 +688,8 @@ impl NvDrv {
                 let offset = read_u64(data, 32);
 
                 if (flags & REMAP_SUB_RANGE) != 0 {
-                    let Some((nvmap_handle, base)) = self.as_gpu.translate(offset) else {
+                    let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                    let Some((nvmap_handle, base)) = as_file.space.translate(offset) else {
                         return nv_result::INVALID_INPUT;
                     };
                     let mapping = GpuMapping {
@@ -671,9 +697,15 @@ impl NvDrv {
                         buffer_offset: base + buffer_offset,
                         size: read_u64(data, 24),
                     };
-                    return match self.as_gpu.map_fixed(offset + buffer_offset, mapping) {
+                    let backend_id = as_file.backend_id;
+                    return match as_file.space.map_fixed(offset + buffer_offset, mapping) {
                         Ok(()) => {
-                            self.mirror_map_to_gpu(offset + buffer_offset, &mapping, data);
+                            self.mirror_map_to_gpu(
+                                backend_id,
+                                offset + buffer_offset,
+                                &mapping,
+                                data,
+                            );
                             nv_result::SUCCESS
                         }
                         Err(_) => nv_result::INVALID_INPUT,
@@ -698,13 +730,15 @@ impl NvDrv {
                     buffer_offset,
                     size,
                 };
+                let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                let backend_id = as_file.backend_id;
                 let mapped = if (flags & FIXED_OFFSET) != 0 {
-                    self.as_gpu.map_fixed(offset, mapping).map(|()| offset)
+                    as_file.space.map_fixed(offset, mapping).map(|()| offset)
                 } else {
-                    self.as_gpu.map_auto_aligned(mapping, page_size)
+                    as_file.space.map_auto_aligned(mapping, page_size)
                 };
                 mapped.map_or(nv_result::INVALID_INPUT, |va| {
-                    self.mirror_map_to_gpu(va, &mapping, data);
+                    self.mirror_map_to_gpu(backend_id, va, &mapping, data);
                     write_u64(data, 32, va);
                     nv_result::SUCCESS
                 })
@@ -712,9 +746,10 @@ impl NvDrv {
             // UnmapBuffer { in u64 offset }
             0x05 => {
                 let offset = read_u64(data, 0);
-                match self.as_gpu.unmap(offset) {
+                let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                match as_file.space.unmap(offset) {
                     Ok(mapping) => {
-                        if let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend) {
+                        if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
                             gpu.as_unmap(as_id, offset, mapping.size);
                         }
                         nv_result::SUCCESS
@@ -723,40 +758,41 @@ impl NvDrv {
                 }
             }
             // GetVaRegions { u64 unused; u32 buffer_size; u32 pad;
-            //                VaRegion[2] regions }, where
-            // VaRegion { u64 offset; u32 page_size; u32 pad; u64 pages }.
-            // Reports the GPU address space's two managed sub-regions (small-page
-            // and big-page) so the guest's NVN allocator can carve GPU VA out of
-            // them. Mirrors C# `GetVaRegions`: write up to `buffer_size / 0x18`
-            // entries (capped at the two regions), then set `buffer_size` to the
-            // full `2 * 0x18`. Failing it leaves the allocator uninitialised and
-            // the guest jumps through a bad pointer.
+            //                VaRegion[2] regions } (+ optional Ioctl3 inline_out buffer).
             0x08 => {
                 let write_entries = read_u32(data, 8) as usize / VA_REGION_SIZE;
                 for (i, &(start, limit, page_size)) in
                     AS_GPU_VA_REGIONS.iter().enumerate().take(write_entries)
                 {
                     let base = 16 + i * VA_REGION_SIZE;
-                    write_u64(data, base, start); // offset
-                    write_u32(data, base + 8, page_size); // page_size
-                    write_u32(data, base + 12, 0); // padding
-                    write_u64(data, base + 16, (limit - start) / u64::from(page_size)); // pages
+                    let pages = (limit - start) / u64::from(page_size);
+                    write_u64(data, base, start);
+                    write_u32(data, base + 8, page_size);
+                    write_u32(data, base + 12, 0);
+                    write_u64(data, base + 16, pages);
+                }
+                if let Some(inline) = inline_out {
+                    let inline_entries = inline.len() / VA_REGION_SIZE;
+                    for (i, &(start, limit, page_size)) in
+                        AS_GPU_VA_REGIONS.iter().enumerate().take(inline_entries)
+                    {
+                        let base = i * VA_REGION_SIZE;
+                        let pages = (limit - start) / u64::from(page_size);
+                        write_u64(inline, base, start);
+                        write_u32(inline, base + 8, page_size);
+                        write_u32(inline, base + 12, 0);
+                        write_u64(inline, base + 16, pages);
+                    }
                 }
                 write_u32(data, 8, VA_REGIONS_TOTAL_SIZE);
                 nv_result::SUCCESS
             }
-            // BindChannel (0x01) { in s32 channel_fd } -- associates an
-            // nvhost-gpu channel with this address space's GPU memory manager
-            // (C# `channelDeviceFile.Channel.BindMemory(_asContext.Gmm)`). The
-            // backend path performs the real binding (the channel's engine set
-            // materializes over this address space's page table); the legacy
-            // path's single shared `self.as_gpu` makes it implicit. Always
-            // Success -- *failing* it makes the guest tear down the
-            // just-opened GPU channel (it closes the fd), after which no
-            // `SubmitGpfifo` is ever issued.
+            // BindChannel (0x01) { in s32 channel_fd }
             0x01 => {
-                if let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend) {
-                    let channel_fd = read_u32(data, 0);
+                let channel_fd = read_u32(data, 0);
+                self.channel_as_fd.insert(channel_fd, fd);
+                let backend_id = self.as_spaces.get(&fd).and_then(|a| a.backend_id);
+                if let (Some(gpu), Some(as_id)) = (&self.gpu, backend_id) {
                     if let Some(&backend_channel) = self.backend_channels.get(&channel_fd) {
                         gpu.bind_channel(backend_channel, as_id);
                     } else {
@@ -765,29 +801,38 @@ impl NvDrv {
                 }
                 nv_result::SUCCESS
             }
-            // InitializeEx (0x09) { in u32 flags, s32 as_fd, u32 big_page_size, ..;
-            //   u64 unknown[3] } -- mirrors C# `NvHostAsGpuDeviceFile` returning Success.
-            0x09 => nv_result::SUCCESS,
+            // InitializeEx (0x09) { in u32 flags, s32 as_fd, u32 big_page_size, .. }
+            0x09 => {
+                let big_page_size = read_u32(data, 8);
+                if big_page_size >= 0x1000 && big_page_size.is_power_of_two() {
+                    if let Some(as_file) = self.as_spaces.get_mut(&fd) {
+                        as_file.big_page_shift = big_page_size.trailing_zeros();
+                    }
+                }
+                nv_result::SUCCESS
+            }
             // Remap (0x14): array of 20-byte RemapArguments { u16 flags, u16 kind,
             // s32 nvmap_handle, u32 map_offset, u32 gpu_offset, u32 pages }.
             0x14 => {
+                let shift = self.as_spaces.get(&fd).map_or(16, |a| a.big_page_shift);
                 for entry in data.chunks_exact(20) {
                     let kind = u8::try_from(u16::from_le_bytes([entry[2], entry[3]]) & 0xFF)
                         .expect("masked to byte");
                     let nvmap_handle = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
                     let map_offset = u64::from(u32::from_le_bytes([
                         entry[8], entry[9], entry[10], entry[11],
-                    ])) << 16;
+                    ])) << shift;
                     let gpu_va = u64::from(u32::from_le_bytes([
                         entry[12], entry[13], entry[14], entry[15],
-                    ])) << 16;
+                    ])) << shift;
                     let size = u64::from(u32::from_le_bytes([
                         entry[16], entry[17], entry[18], entry[19],
-                    ])) << 16;
+                    ])) << shift;
 
+                    let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
                     if nvmap_handle == 0 {
-                        let _ = self.as_gpu.unmap(gpu_va);
-                        if let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend) {
+                        let _ = as_file.space.unmap(gpu_va);
+                        if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
                             gpu.as_unmap(as_id, gpu_va, size);
                         }
                     } else {
@@ -800,9 +845,9 @@ impl NvDrv {
                             buffer_offset: map_offset,
                             size,
                         };
-                        let _ = self.as_gpu.map_fixed(gpu_va, mapping);
+                        let _ = as_file.space.map_fixed(gpu_va, mapping);
                         if backing.allocated
-                            && let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend)
+                            && let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id)
                         {
                             let cpu_va = backing.address.wrapping_add(map_offset);
                             gpu.as_map(as_id, cpu_va, gpu_va, size, kind);
@@ -815,14 +860,15 @@ impl NvDrv {
         }
     }
 
-    /// Mirror a successful `MapBufferEx` into the GPU executor's page table:
-    /// the mapping's guest CPU address (`nvmap` backing + offset) lands at
-    /// `gpu_va` with the ioctl's kind byte (C# `gmm.Map(physicalAddress,
-    /// gpu_va, size, (PteKind)arguments.Kind)`). An unallocated handle maps
-    /// nothing -- translation then reports the range unmapped, exactly like
-    /// C# mapping an address the backing store never covers.
-    fn mirror_map_to_gpu(&self, gpu_va: u64, mapping: &GpuMapping, data: &[u8]) {
-        let (Some(gpu), Some(as_id)) = (&self.gpu, self.as_backend) else {
+    /// Mirror a successful `MapBufferEx` into the GPU executor's page table.
+    fn mirror_map_to_gpu(
+        &self,
+        backend_id: Option<u64>,
+        gpu_va: u64,
+        mapping: &GpuMapping,
+        data: &[u8],
+    ) {
+        let (Some(gpu), Some(as_id)) = (&self.gpu, backend_id) else {
             return;
         };
         let backing = {
@@ -1726,11 +1772,17 @@ impl NvDrv {
         nv_result::SUCCESS
     }
 
-    /// Translate a GPU virtual address to the backing guest CPU address through the
-    /// channel's shared GPU address space (`as_gpu`) and the `nvmap` handle it maps.
-    /// Returns `None` if `gpu_va` is unmapped or its handle is unallocated.
-    fn translate_gpu(&self, gpu_va: u64) -> Option<u64> {
-        let (handle, offset) = self.as_gpu.translate(gpu_va)?;
+    /// Translate a GPU virtual address for `channel_fd` to the backing guest CPU
+    /// address through the channel's bound address space (falling back to any open
+    /// address space if unbound).
+    fn translate_gpu_for(&self, channel_fd: u32, gpu_va: u64) -> Option<u64> {
+        let (handle, offset) = if let Some(&as_fd) = self.channel_as_fd.get(&channel_fd) {
+            self.as_spaces.get(&as_fd)?.space.translate(gpu_va)?
+        } else {
+            self.as_spaces
+                .values()
+                .find_map(|a| a.space.translate(gpu_va))?
+        };
         let (allocated, address) = self
             .nvmap
             .lock()
@@ -1770,7 +1822,7 @@ impl NvDrv {
             if words == 0 {
                 continue;
             }
-            let Some(cpu_addr) = self.translate_gpu(gpu_va) else {
+            let Some(cpu_addr) = self.translate_gpu_for(fd, gpu_va) else {
                 continue;
             };
             let push: Vec<i32> = memory
@@ -1794,7 +1846,7 @@ impl NvDrv {
 
         // Apply the decoded effects against guest memory / the syncpoint set.
         for effect in effects {
-            self.apply_host1x_effect(effect, memory, syncpoints);
+            self.apply_host1x_effect(fd, effect, memory, syncpoints);
         }
     }
 
@@ -1804,6 +1856,7 @@ impl NvDrv {
     /// `GPFifoClass.Semaphored` / `Syncpointb`.
     fn apply_host1x_effect(
         &mut self,
+        fd: u32,
         effect: Host1xEffect,
         memory: &dyn RequestMemory,
         syncpoints: &dyn GpuSyncpoints,
@@ -1814,7 +1867,7 @@ impl NvDrv {
                 payload,
                 sixteen_bytes,
             } => {
-                if let Some(cpu_addr) = self.translate_gpu(address) {
+                if let Some(cpu_addr) = self.translate_gpu_for(fd, address) {
                     self.write_semaphore(cpu_addr, payload, sixteen_bytes);
                 }
             }
@@ -1825,7 +1878,7 @@ impl NvDrv {
                 unsigned,
                 sixteen_bytes,
             } => {
-                if let Some(cpu_addr) = self.translate_gpu(address) {
+                if let Some(cpu_addr) = self.translate_gpu_for(fd, address) {
                     let current =
                         i32::from_le_bytes(memory.read(cpu_addr, 4).try_into().unwrap_or([0; 4]));
                     let value = reduce_semaphore(op, unsigned, current, payload);
@@ -2111,14 +2164,26 @@ mod nvdrv_command {
     pub const INITIALIZE: u32 = 3;
     /// `QueryEvent(fd, event_id) -> (errno, handle<copy,event>)`.
     pub const QUERY_EVENT: u32 = 4;
+    /// `MapSharedMem(fd, nvmap_handle, size, handle<copy>) -> errno`.
+    pub const MAP_SHARED_MEM: u32 = 5;
+    /// `GetStatus() -> (MemoryInfo, errno)`.
+    pub const GET_STATUS: u32 = 6;
+    /// `ForceSetClientPID(u64 pid) -> errno`.
+    pub const FORCE_SET_CLIENT_PID: u32 = 7;
     /// `SetClientPID(u64 pid) -> errno`.
     pub const SET_CLIENT_PID: u32 = 8;
+    /// `DumpGraphicsMemoryInfo()`.
+    pub const DUMP_GRAPHICS_MEMORY_INFO: u32 = 9;
+    /// `InitializeDevtools(...) -> errno`.
+    pub const INITIALIZE_DEVTOOLS: u32 = 10;
     /// `Ioctl2(fd, code, buffer, inline_in) -> (errno, buffer)`.
     pub const IOCTL2: u32 = 11;
     /// `Ioctl3(fd, code, buffer) -> (errno, buffer, inline_out)`.
     pub const IOCTL3: u32 = 12;
     /// `FinishInitialize(unknown<8>)`.
     pub const FINISH_INITIALIZE: u32 = 13;
+    /// `SetGraphicsFirmwareMemoryMarginEnabled()`.
+    pub const SET_GRAPHICS_FIRMWARE_MEMORY_MARGIN_ENABLED: u32 = 14;
 }
 
 /// The `nvdrv` IPC service (`INvDrvServices`): wraps the [`NvDrv`] router as an
@@ -2412,17 +2477,21 @@ impl NvDrvService {
                 }
                 ServiceReply::ok(nv_result::SUCCESS.to_le_bytes().to_vec())
             }
-            nvdrv_command::INITIALIZE => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
-            // SetClientPID stores the caller pid (unused here) and acks with the
-            // `NvResult` success word (C# writes `(int)0`).
-            nvdrv_command::SET_CLIENT_PID => {
+            nvdrv_command::INITIALIZE
+            | nvdrv_command::MAP_SHARED_MEM
+            | nvdrv_command::FORCE_SET_CLIENT_PID
+            | nvdrv_command::SET_CLIENT_PID
+            | nvdrv_command::INITIALIZE_DEVTOOLS => {
                 ServiceReply::ok(nv_result::SUCCESS.to_le_bytes().to_vec())
             }
-            // FinishInitialize (3.0.0+) replies with NO raw data (C# writes
-            // nothing). The guest SDK's CMIF client checks the out-payload size,
-            // so a spurious success word here reads as a client-side failure and
-            // flips the nv library onto its legacy carveout-first init path.
-            nvdrv_command::FINISH_INITIALIZE => ServiceReply::ok(vec![]),
+            nvdrv_command::GET_STATUS => ServiceReply::ok(vec![0u8; 0x24]),
+            // FinishInitialize (3.0.0+) / DumpGraphicsMemoryInfo / SetGraphicsFirmwareMemoryMarginEnabled:
+            // reply with NO raw data.
+            nvdrv_command::FINISH_INITIALIZE
+            | nvdrv_command::DUMP_GRAPHICS_MEMORY_INFO
+            | nvdrv_command::SET_GRAPHICS_FIRMWARE_MEMORY_MARGIN_ENABLED => {
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

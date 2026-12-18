@@ -16,6 +16,7 @@ use ryujinx_graphics_shader::enums::{SamplerType, ShaderStage, TextureFormat, Te
 use ryujinx_graphics_shader::gpu_accessor::GpuAccessor as GpuAccessorTrait;
 use ryujinx_graphics_shader::program::GpuGraphicsState;
 use ryujinx_graphics_shader::texture_handle;
+use ryujinx_memory::range::AddressRange;
 
 use crate::constants;
 use crate::image::{ITextureDescriptor, TextureDescriptor, TextureTarget, TextureTargetConverter};
@@ -116,22 +117,36 @@ impl GpuAccessor {
             return 0;
         }
         let slot = cbuf_slot as usize;
-        let base_address = if self.compute {
-            self.buffer_manager.get_compute_uniform_buffer_address(slot)
-        } else {
-            self.buffer_manager
-                .get_graphics_uniform_buffer_address(self.stage_index as usize, slot)
-        };
-        if base_address == PTE_UNMAPPED {
-            return 0;
+        let bounds = self.buffer_manager.get_uniform_buffer_bounds(
+            self.compute,
+            self.stage_index as usize,
+            slot,
+        );
+        let mut rem = u64::from(word_offset as u32) * 4;
+        let mut bytes = [0u8; 4];
+        let mut written = 0usize;
+        for i in 0..bounds.range.count() {
+            let sub = bounds.range.get_sub_range(i);
+            if rem >= sub.size() {
+                rem -= sub.size();
+                continue;
+            }
+            if sub.address() == PTE_UNMAPPED {
+                return 0;
+            }
+            let avail = (sub.size() - rem) as usize;
+            let take = avail.min(4 - written);
+            self.memory_manager.physical().read(
+                sub.address().wrapping_add(rem),
+                &mut bytes[written..written + take],
+            );
+            written += take;
+            rem = 0;
+            if written == 4 {
+                return i32::from_le_bytes(bytes);
+            }
         }
-        let addr = base_address.wrapping_add(u64::from(word_offset as u32) * 4);
-        let bytes = self.memory_manager.physical().get_span(addr, 4, false);
-        if bytes.len() >= 4 {
-            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        } else {
-            0
-        }
+        0
     }
 
     /// Reads a packed Maxwell texture/sampler handle from the bound constant
@@ -170,33 +185,31 @@ impl GpuAccessor {
         let texture_id = texture_handle::unpack_texture_id(packed_id);
         let pool_va = self.state.pool_state.texture_pool_gpu_va;
         let max_id = self.state.pool_state.texture_pool_maximum_id;
-        let pool_pa = self.memory_manager.translate(pool_va);
 
-        if pool_pa != PTE_UNMAPPED && texture_id >= 0 && texture_id <= max_id {
-            let desc_addr = pool_pa.wrapping_add(u64::from(texture_id as u32) * 32);
-            let bytes = self
-                .memory_manager
-                .physical()
-                .get_span(desc_addr, 32, false);
-            if bytes.len() >= 32 {
-                let w = |i: usize| {
-                    u32::from_le_bytes([
-                        bytes[i * 4],
-                        bytes[i * 4 + 1],
-                        bytes[i * 4 + 2],
-                        bytes[i * 4 + 3],
-                    ])
-                };
-                return TextureDescriptor {
-                    word0: w(0),
-                    word1: w(1),
-                    word2: w(2),
-                    word3: w(3),
-                    word4: w(4),
-                    word5: w(5),
-                    word6: w(6),
-                    word7: w(7),
-                };
+        if pool_va != 0 && texture_id >= 0 && texture_id <= max_id {
+            let desc_va = pool_va.wrapping_add(u64::from(texture_id as u32) * 32);
+            if self.memory_manager.is_mapped(desc_va) {
+                let bytes = self.memory_manager.get_span(desc_va, 32, false);
+                if bytes.len() >= 32 {
+                    let w = |i: usize| {
+                        u32::from_le_bytes([
+                            bytes[i * 4],
+                            bytes[i * 4 + 1],
+                            bytes[i * 4 + 2],
+                            bytes[i * 4 + 3],
+                        ])
+                    };
+                    return TextureDescriptor {
+                        word0: w(0),
+                        word1: w(1),
+                        word2: w(2),
+                        word3: w(3),
+                        word4: w(4),
+                        word5: w(5),
+                        word6: w(6),
+                        word7: w(7),
+                    };
+                }
             }
         }
 
@@ -212,22 +225,36 @@ impl GpuAccessor {
 
 impl GpuAccessorTrait for GpuAccessor {
     fn constant_buffer_1_read(&self, offset: i32) -> u32 {
-        let base_address = if self.compute {
-            self.buffer_manager.get_compute_uniform_buffer_address(1)
-        } else {
-            self.buffer_manager
-                .get_graphics_uniform_buffer_address(self.stage_index as usize, 1)
-        };
-        if base_address == PTE_UNMAPPED {
-            return 0;
+        let bounds = self.buffer_manager.get_uniform_buffer_bounds(
+            self.compute,
+            self.stage_index as usize,
+            1,
+        );
+        let mut rem = u64::from(offset as u32);
+        let mut bytes = [0u8; 4];
+        let mut written = 0usize;
+        for i in 0..bounds.range.count() {
+            let sub = bounds.range.get_sub_range(i);
+            if rem >= sub.size() {
+                rem -= sub.size();
+                continue;
+            }
+            if sub.address() == PTE_UNMAPPED {
+                return 0;
+            }
+            let avail = (sub.size() - rem) as usize;
+            let take = avail.min(4 - written);
+            self.memory_manager.physical().read(
+                sub.address().wrapping_add(rem),
+                &mut bytes[written..written + take],
+            );
+            written += take;
+            rem = 0;
+            if written == 4 {
+                return u32::from_le_bytes(bytes);
+            }
         }
-        let addr = base_address.wrapping_add(u64::from(offset as u32));
-        let bytes = self.memory_manager.physical().get_span(addr, 4, false);
-        if bytes.len() >= 4 {
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        } else {
-            0
-        }
+        0
     }
 
     fn log(&self, message: &str) {

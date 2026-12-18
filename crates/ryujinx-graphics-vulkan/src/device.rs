@@ -251,6 +251,10 @@ struct OptionalDeviceExtensions {
     extended_dynamic_state2: bool,
     memory_budget: bool,
     push_descriptor: bool,
+    formats_4444: bool,
+    vertex_attribute_divisor: bool,
+    provoking_vertex: bool,
+    line_rasterization: bool,
 }
 
 /// Lowers the current worker thread's OS scheduling priority so background LTO
@@ -416,6 +420,9 @@ pub(crate) struct SamplerCacheKey {
 pub struct VulkanDevice {
     /// Batched command buffer pool, active render pass tracker, and sync manager.
     recorder: parking_lot::Mutex<crate::cb_pool::CommandRecorder>,
+    /// Lock-free mirror of `CommandRecorder::current_submission_id` for zero-lock
+    /// submission snapshots in draw/dispatch and buffer hazard fast paths.
+    current_submission_atomic: std::sync::atomic::AtomicU64,
     /// Lock-free mirror of `CommandRecorder::retired_submission_id` for zero-lock
     /// buffer hazard fast-path checks in `BufferRegistry::set_data`.
     retired_submission_atomic: std::sync::atomic::AtomicU64,
@@ -488,6 +495,12 @@ pub struct VulkanDevice {
     /// Clamped physical-device sampler limits (`maxSamplerAnisotropy`, `maxSamplerLodBias`).
     max_sampler_anisotropy: f32,
     max_sampler_lod_bias: f32,
+    /// Physical-device texel buffer, storage buffer, and memory-coherency limits.
+    min_texel_buffer_offset_alignment: u64,
+    max_texel_buffer_elements: u32,
+    max_storage_buffer_range: u64,
+    max_vertex_attrib_divisor: u32,
+    non_coherent_atom_size: u64,
     /// Global `UPDATE_AFTER_BIND` descriptor pool budget (`maxUpdateAfterBindDescriptorsInAllPools`).
     max_uab_descriptors_in_all_pools: u64,
     /// Native physical-device subgroup size (`VkPhysicalDeviceSubgroupProperties::subgroupSize`).
@@ -591,6 +604,20 @@ bitflags::bitflags! {
         const EXTENDED_DYNAMIC_STATE2 = 1 << 23;
         /// `VK_EXT_memory_budget` (real-time per-heap VRAM usage & budget).
         const MEMORY_BUDGET = 1 << 24;
+        /// `VK_EXT_4444_formats` (`formatA4B4G4R4`).
+        const FORMAT_A4B4G4R4 = 1 << 25;
+        /// `VK_EXT_vertex_attribute_divisor` (`vertexAttributeInstanceRateDivisor`).
+        const VERTEX_ATTRIBUTE_DIVISOR = 1 << 26;
+        /// `VK_EXT_vertex_attribute_divisor` (`vertexAttributeInstanceRateZeroDivisor`).
+        const VERTEX_ATTRIBUTE_ZERO_DIVISOR = 1 << 27;
+        /// Core `depthBounds` test (`depthBoundsTestEnable`).
+        const DEPTH_BOUNDS = 1 << 28;
+        /// Vulkan 1.2 `samplerFilterMinmax` (Min/Max reduction filter).
+        const SAMPLER_FILTER_MINMAX = 1 << 29;
+        /// `VK_EXT_line_rasterization` (`smoothLines`).
+        const LINE_SMOOTH = 1 << 30;
+        /// `VK_EXT_provoking_vertex` (`provokingVertexLast`).
+        const PROVOKING_VERTEX_LAST = 1 << 31;
     }
 }
 
@@ -618,6 +645,12 @@ impl DeviceFeatures {
         extended_dynamic_state: bool,
         extended_dynamic_state2: bool,
         memory_budget: bool,
+        format_a4b4g4r4: bool,
+        vertex_attribute_divisor: bool,
+        vertex_attribute_zero_divisor: bool,
+        sampler_filter_minmax: bool,
+        line_smooth: bool,
+        provoking_vertex_last: bool,
     ) -> Self {
         let mut set = Self::empty();
         set.set(Self::DEPTH_CLAMP, features.depth_clamp != 0);
@@ -663,6 +696,16 @@ impl DeviceFeatures {
         set.set(Self::EXTENDED_DYNAMIC_STATE, extended_dynamic_state);
         set.set(Self::EXTENDED_DYNAMIC_STATE2, extended_dynamic_state2);
         set.set(Self::MEMORY_BUDGET, memory_budget);
+        set.set(Self::FORMAT_A4B4G4R4, format_a4b4g4r4);
+        set.set(Self::VERTEX_ATTRIBUTE_DIVISOR, vertex_attribute_divisor);
+        set.set(
+            Self::VERTEX_ATTRIBUTE_ZERO_DIVISOR,
+            vertex_attribute_zero_divisor,
+        );
+        set.set(Self::DEPTH_BOUNDS, features.depth_bounds != 0);
+        set.set(Self::SAMPLER_FILTER_MINMAX, sampler_filter_minmax);
+        set.set(Self::LINE_SMOOTH, line_smooth);
+        set.set(Self::PROVOKING_VERTEX_LAST, provoking_vertex_last);
         set
     }
 }
@@ -813,14 +856,16 @@ impl VulkanDevice {
         let eds2_ext = exts.extended_dynamic_state2;
         let memory_budget_ext = exts.memory_budget;
         let push_descriptor_ext = exts.push_descriptor;
+        let formats_4444_ext = exts.formats_4444;
+        let vtx_divisor_ext = exts.vertex_attribute_divisor;
+        let provoking_vertex_ext = exts.provoking_vertex;
+        let line_rast_ext = exts.line_rasterization;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
             .queue_priorities(&priorities);
         let queue_infos = [queue_info];
-        let mut tf_features =
-            vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
         let mut depth_clip_features =
             vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
         let mut uint8_idx_features =
@@ -828,9 +873,10 @@ impl VulkanDevice {
 
         // Query Vulkan 1.1 & 1.2 core features (`shaderDrawParameters`,
         // `drawIndirectCount`, non-uniform descriptor indexing, output layer/viewport)
-        // plus optional `VK_EXT_robustness2` features.
+        // plus optional `VK_EXT_robustness2` & extended features.
         let mut vk11_supported = vk::PhysicalDeviceVulkan11Features::default();
         let mut vk12_supported = vk::PhysicalDeviceVulkan12Features::default();
+        let mut tf_query = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
         let mut robustness2_query = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let mut custom_border_query = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
         let mut list_restart_query =
@@ -841,9 +887,16 @@ impl VulkanDevice {
             vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
         let mut eds1_query = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
         let mut eds2_query = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+        let mut formats_4444_query = vk::PhysicalDevice4444FormatsFeaturesEXT::default();
+        let mut vtx_divisor_query = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default();
+        let mut provoking_vtx_query = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
+        let mut line_rast_query = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default();
         let mut feats2_query = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut vk11_supported)
             .push_next(&mut vk12_supported);
+        if tf_supported {
+            feats2_query = feats2_query.push_next(&mut tf_query);
+        }
         if robustness2_supported {
             feats2_query = feats2_query.push_next(&mut robustness2_query);
         }
@@ -865,8 +918,23 @@ impl VulkanDevice {
         if eds2_ext {
             feats2_query = feats2_query.push_next(&mut eds2_query);
         }
+        if formats_4444_ext {
+            feats2_query = feats2_query.push_next(&mut formats_4444_query);
+        }
+        if vtx_divisor_ext {
+            feats2_query = feats2_query.push_next(&mut vtx_divisor_query);
+        }
+        if provoking_vertex_ext {
+            feats2_query = feats2_query.push_next(&mut provoking_vtx_query);
+        }
+        if line_rast_ext {
+            feats2_query = feats2_query.push_next(&mut line_rast_query);
+        }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_features2(physical_device, &mut feats2_query) };
+        let mut tf_features = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default()
+            .transform_feedback(tf_query.transform_feedback != 0)
+            .geometry_streams(tf_query.geometry_streams != 0);
         // Query subgroup properties & optional subgroup-size-control properties
         // up front so we can pin compute shaders to 32-lane warps (Maxwell warp
         // width) on variable-SIMD GPUs (e.g. Intel Xe SIMD8/16/32) when legal.
@@ -874,6 +942,8 @@ impl VulkanDevice {
         let mut subgroup_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT::default();
         let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut push_desc_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+        let mut vtx_divisor_props =
+            vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::default();
         let mut vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
         let mut props2_pre = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut vk12_props)
@@ -887,6 +957,9 @@ impl VulkanDevice {
         if push_descriptor_ext {
             props2_pre = props2_pre.push_next(&mut push_desc_props);
         }
+        if vtx_divisor_ext {
+            props2_pre = props2_pre.push_next(&mut vtx_divisor_props);
+        }
         // SAFETY: `physical_device` came from `instance`.
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2_pre) };
         let max_push_descriptors = if push_descriptor_ext {
@@ -894,6 +967,19 @@ impl VulkanDevice {
         } else {
             0
         };
+        let format_a4b4g4r4_supported = formats_4444_ext && formats_4444_query.format_a4b4g4r4 != 0;
+        let vtx_divisor_supported =
+            vtx_divisor_ext && vtx_divisor_query.vertex_attribute_instance_rate_divisor != 0;
+        let vtx_zero_divisor_supported = vtx_divisor_supported
+            && vtx_divisor_query.vertex_attribute_instance_rate_zero_divisor != 0;
+        let max_vertex_attrib_divisor = if vtx_divisor_supported {
+            vtx_divisor_props.max_vertex_attrib_divisor.max(1)
+        } else {
+            1
+        };
+        let provoking_vertex_last_supported =
+            provoking_vertex_ext && provoking_vtx_query.provoking_vertex_last != 0;
+        let line_smooth_supported = line_rast_ext && line_rast_query.smooth_lines != 0;
         let gpl_supported = gpl_ext && gpl_features_query.graphics_pipeline_library != 0;
         let gpl_fast_linking =
             gpl_supported && gpl_props.graphics_pipeline_library_fast_linking != 0;
@@ -942,10 +1028,15 @@ impl VulkanDevice {
         let descriptor_update_after_bind = descriptor_indexing && sampled_uab && storage_uab;
         let descriptor_partially_bound =
             descriptor_indexing && vk12_supported.descriptor_binding_partially_bound != 0;
+        let sampler_filter_minmax = vk12_supported.sampler_filter_minmax != 0;
         let mut vk12_enabled = vk::PhysicalDeviceVulkan12Features::default()
             .descriptor_indexing(descriptor_indexing)
             .draw_indirect_count(draw_indirect_count)
             .sampler_mirror_clamp_to_edge(sampler_mirror_clamp_to_edge)
+            .sampler_filter_minmax(sampler_filter_minmax)
+            .shader_float16(vk12_supported.shader_float16 != 0)
+            .shader_int8(vk12_supported.shader_int8 != 0)
+            .storage_buffer8_bit_access(vk12_supported.storage_buffer8_bit_access != 0)
             .shader_output_layer(vk12_supported.shader_output_layer != 0)
             .shader_output_viewport_index(vk12_supported.shader_output_viewport_index != 0)
             .shader_sampled_image_array_non_uniform_indexing(sampled_non_uniform)
@@ -993,6 +1084,16 @@ impl VulkanDevice {
             .extended_dynamic_state(eds1_supported);
         let mut eds2_enabled = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
             .extended_dynamic_state2(eds2_supported);
+        let mut formats_4444_enabled = vk::PhysicalDevice4444FormatsFeaturesEXT::default()
+            .format_a4b4g4r4(format_a4b4g4r4_supported);
+        let mut vtx_divisor_enabled =
+            vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default()
+                .vertex_attribute_instance_rate_divisor(vtx_divisor_supported)
+                .vertex_attribute_instance_rate_zero_divisor(vtx_zero_divisor_supported);
+        let mut provoking_vtx_enabled = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default()
+            .provoking_vertex_last(provoking_vertex_last_supported);
+        let mut line_rast_enabled = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default()
+            .smooth_lines(line_smooth_supported);
 
         // Counter-query + core graphics features gated on device support.
         let (enabled_features, counter_caps) =
@@ -1032,6 +1133,18 @@ impl VulkanDevice {
         }
         if eds2_supported {
             device_info = device_info.push_next(&mut eds2_enabled);
+        }
+        if format_a4b4g4r4_supported {
+            device_info = device_info.push_next(&mut formats_4444_enabled);
+        }
+        if vtx_divisor_supported {
+            device_info = device_info.push_next(&mut vtx_divisor_enabled);
+        }
+        if provoking_vertex_last_supported {
+            device_info = device_info.push_next(&mut provoking_vtx_enabled);
+        }
+        if line_smooth_supported {
+            device_info = device_info.push_next(&mut line_rast_enabled);
         }
 
         // SAFETY: the create info is valid and outlives the call; the device is
@@ -1089,6 +1202,12 @@ impl VulkanDevice {
             };
         let max_sampler_anisotropy = phys_props.limits.max_sampler_anisotropy.max(1.0);
         let max_sampler_lod_bias = phys_props.limits.max_sampler_lod_bias.max(0.0);
+        let min_texel_buffer_offset_alignment =
+            phys_props.limits.min_texel_buffer_offset_alignment.max(1);
+        let max_texel_buffer_elements = phys_props.limits.max_texel_buffer_elements.max(65_536);
+        let max_storage_buffer_range =
+            u64::from(phys_props.limits.max_storage_buffer_range).max(65_536);
+        let non_coherent_atom_size = phys_props.limits.non_coherent_atom_size.max(1);
         let supported_sample_counts = (phys_props.limits.framebuffer_color_sample_counts
             & phys_props.limits.framebuffer_depth_sample_counts
             & phys_props.limits.framebuffer_stencil_sample_counts)
@@ -1096,6 +1215,7 @@ impl VulkanDevice {
 
         let result = Self {
             recorder: parking_lot::Mutex::new(recorder),
+            current_submission_atomic: std::sync::atomic::AtomicU64::new(1),
             retired_submission_atomic: std::sync::atomic::AtomicU64::new(0),
             live_handles: parking_lot::Mutex::new(initial_live),
             sampler_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -1150,9 +1270,20 @@ impl VulkanDevice {
                 eds1_supported,
                 eds2_supported,
                 memory_budget_ext,
+                format_a4b4g4r4_supported,
+                vtx_divisor_supported,
+                vtx_zero_divisor_supported,
+                sampler_filter_minmax,
+                line_smooth_supported,
+                provoking_vertex_last_supported,
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
+            min_texel_buffer_offset_alignment,
+            max_texel_buffer_elements,
+            max_storage_buffer_range,
+            max_vertex_attrib_divisor,
+            non_coherent_atom_size,
             max_uab_descriptors_in_all_pools,
             subgroup_size,
             compute_required_subgroup_size,
@@ -1243,6 +1374,11 @@ impl VulkanDevice {
             has_extension(&device_exts, ash::ext::extended_dynamic_state2::NAME);
         let memory_budget = has_extension(&device_exts, ash::ext::memory_budget::NAME);
         let push_descriptor = has_extension(&device_exts, ash::khr::push_descriptor::NAME);
+        let formats_4444 = has_extension(&device_exts, c"VK_EXT_4444_formats");
+        let vertex_attribute_divisor =
+            has_extension(&device_exts, c"VK_EXT_vertex_attribute_divisor");
+        let provoking_vertex = has_extension(&device_exts, c"VK_EXT_provoking_vertex");
+        let line_rasterization = has_extension(&device_exts, c"VK_EXT_line_rasterization");
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -1287,6 +1423,18 @@ impl VulkanDevice {
         if push_descriptor {
             ptrs.push(ash::khr::push_descriptor::NAME.as_ptr());
         }
+        if formats_4444 {
+            ptrs.push(c"VK_EXT_4444_formats".as_ptr());
+        }
+        if vertex_attribute_divisor {
+            ptrs.push(c"VK_EXT_vertex_attribute_divisor".as_ptr());
+        }
+        if provoking_vertex {
+            ptrs.push(c"VK_EXT_provoking_vertex".as_ptr());
+        }
+        if line_rasterization {
+            ptrs.push(c"VK_EXT_line_rasterization".as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -1303,6 +1451,10 @@ impl VulkanDevice {
             extended_dynamic_state2,
             memory_budget,
             push_descriptor,
+            formats_4444,
+            vertex_attribute_divisor,
+            provoking_vertex,
+            line_rasterization,
         }
     }
 
@@ -1350,6 +1502,24 @@ impl VulkanDevice {
             .shader_cull_distance(supported.shader_cull_distance != 0)
             .shader_float64(supported.shader_float64 != 0)
             .shader_int64(supported.shader_int64 != 0)
+            .shader_int16(supported.shader_int16 != 0)
+            .depth_bounds(supported.depth_bounds != 0)
+            .shader_tessellation_and_geometry_point_size(
+                supported.shader_tessellation_and_geometry_point_size != 0,
+            )
+            .shader_storage_image_multisample(supported.shader_storage_image_multisample != 0)
+            .shader_uniform_buffer_array_dynamic_indexing(
+                supported.shader_uniform_buffer_array_dynamic_indexing != 0,
+            )
+            .shader_storage_buffer_array_dynamic_indexing(
+                supported.shader_storage_buffer_array_dynamic_indexing != 0,
+            )
+            .shader_sampled_image_array_dynamic_indexing(
+                supported.shader_sampled_image_array_dynamic_indexing != 0,
+            )
+            .shader_storage_image_array_dynamic_indexing(
+                supported.shader_storage_image_array_dynamic_indexing != 0,
+            )
             .texture_compression_bc(supported.texture_compression_bc != 0)
             .texture_compression_etc2(supported.texture_compression_etc2 != 0)
             .texture_compression_astc_ldr(supported.texture_compression_astc_ldr != 0)
@@ -1704,6 +1874,148 @@ impl VulkanDevice {
         self.features.contains(DeviceFeatures::MEMORY_BUDGET)
     }
 
+    /// Whether `VK_EXT_4444_formats` (`formatA4B4G4R4`) is enabled.
+    #[must_use]
+    pub const fn format_a4b4g4r4_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::FORMAT_A4B4G4R4)
+    }
+
+    /// Whether `VK_EXT_vertex_attribute_divisor` (`vertexAttributeInstanceRateDivisor`) is enabled.
+    #[must_use]
+    pub const fn vertex_attribute_divisor_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::VERTEX_ATTRIBUTE_DIVISOR)
+    }
+
+    /// Whether `VK_EXT_vertex_attribute_divisor` supports divisor 0.
+    #[must_use]
+    pub const fn vertex_attribute_zero_divisor_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::VERTEX_ATTRIBUTE_ZERO_DIVISOR)
+    }
+
+    /// Maximum vertex attribute instance divisor supported by the device (`1` if extension absent).
+    #[must_use]
+    pub const fn max_vertex_attrib_divisor(&self) -> u32 {
+        self.max_vertex_attrib_divisor
+    }
+
+    /// Whether core `depthBounds` test is enabled.
+    #[must_use]
+    pub const fn depth_bounds_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::DEPTH_BOUNDS)
+    }
+
+    /// Whether Vulkan 1.2 `samplerFilterMinmax` is enabled.
+    #[must_use]
+    pub const fn sampler_filter_minmax_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::SAMPLER_FILTER_MINMAX)
+    }
+
+    /// Whether `VK_EXT_line_rasterization` (`smoothLines`) is enabled.
+    #[must_use]
+    pub const fn smooth_lines_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::LINE_SMOOTH)
+    }
+
+    /// Whether `VK_EXT_provoking_vertex` (`provokingVertexLast`) is enabled.
+    #[must_use]
+    pub const fn provoking_vertex_last_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::PROVOKING_VERTEX_LAST)
+    }
+
+    /// Physical-device `minTexelBufferOffsetAlignment` limit.
+    #[must_use]
+    pub const fn min_texel_buffer_offset_alignment(&self) -> u64 {
+        self.min_texel_buffer_offset_alignment
+    }
+
+    /// Physical-device `maxTexelBufferElements` limit.
+    #[must_use]
+    pub const fn max_texel_buffer_elements(&self) -> u32 {
+        self.max_texel_buffer_elements
+    }
+
+    /// Physical-device `maxStorageBufferRange` limit in bytes.
+    #[must_use]
+    pub const fn max_storage_buffer_range(&self) -> u64 {
+        self.max_storage_buffer_range
+    }
+
+    /// Flush a host-written mapped allocation range to device visibility when
+    /// the backing memory type is not `HOST_COHERENT`.
+    pub(crate) fn flush_allocation(
+        &self,
+        alloc: &gpu_allocator::vulkan::Allocation,
+        offset: u64,
+        size: u64,
+    ) {
+        if size == 0
+            || alloc
+                .memory_properties()
+                .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            return;
+        }
+        let atom = self.non_coherent_atom_size.max(1);
+        let abs_start = alloc.offset().saturating_add(offset);
+        let aligned_start = abs_start & !(atom - 1);
+        let abs_end = abs_start.saturating_add(size);
+        let aligned_end = abs_end.saturating_add(atom - 1) & !(atom - 1);
+        let alloc_end = alloc.offset().saturating_add(alloc.size());
+        let range_size = if aligned_end > alloc_end {
+            vk::WHOLE_SIZE
+        } else {
+            aligned_end.saturating_sub(aligned_start)
+        };
+        // SAFETY: `alloc` is host-mapped and `aligned_start`/`range_size` honor `nonCoherentAtomSize`.
+        let _ = unsafe {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(alloc.memory())
+                .offset(aligned_start)
+                .size(range_size)];
+            self.device.flush_mapped_memory_ranges(&range)
+        };
+    }
+
+    /// Invalidate a host-mapped allocation range before CPU reads when the
+    /// backing memory type is not `HOST_COHERENT`.
+    pub(crate) fn invalidate_allocation(
+        &self,
+        alloc: &gpu_allocator::vulkan::Allocation,
+        offset: u64,
+        size: u64,
+    ) {
+        if size == 0
+            || alloc
+                .memory_properties()
+                .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            return;
+        }
+        let atom = self.non_coherent_atom_size.max(1);
+        let abs_start = alloc.offset().saturating_add(offset);
+        let aligned_start = abs_start & !(atom - 1);
+        let abs_end = abs_start.saturating_add(size);
+        let aligned_end = abs_end.saturating_add(atom - 1) & !(atom - 1);
+        let alloc_end = alloc.offset().saturating_add(alloc.size());
+        let range_size = if aligned_end > alloc_end {
+            vk::WHOLE_SIZE
+        } else {
+            aligned_end.saturating_sub(aligned_start)
+        };
+        // SAFETY: `alloc` is host-mapped and `aligned_start`/`range_size` honor `nonCoherentAtomSize`.
+        let _ = unsafe {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(alloc.memory())
+                .offset(aligned_start)
+                .size(range_size)];
+            self.device.invalidate_mapped_memory_ranges(&range)
+        };
+    }
+
     /// The `VK_EXT_extended_dynamic_state` loader, if enabled.
     #[must_use]
     pub(crate) const fn extended_dynamic_state_loader(
@@ -2044,6 +2356,20 @@ impl VulkanDevice {
     /// Lock the batched command recorder.
     pub(crate) fn recorder(&self) -> parking_lot::MutexGuard<'_, crate::cb_pool::CommandRecorder> {
         self.recorder.lock()
+    }
+
+    /// Lock-free snapshot of the current (recording/next) GPU submission id.
+    #[inline]
+    pub(crate) fn current_submission_id_fast(&self) -> u64 {
+        self.current_submission_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Update the lock-free current submission id mirror (called by `CommandRecorder`).
+    #[inline]
+    pub(crate) fn set_current_submission_id_fast(&self, id: u64) {
+        self.current_submission_atomic
+            .store(id, std::sync::atomic::Ordering::Release);
     }
 
     /// Lock-free snapshot of the highest retired GPU submission id.
@@ -2566,15 +2892,20 @@ impl VulkanDevice {
         caps.supports_bc45_compression = supports_bc45;
         caps.supports_bc67_compression = supports_bc67;
         caps.supports_etc2_compression = supports_etc2;
-        caps.supports_3d_texture_compression = true;
+        caps.supports_3d_texture_compression = crate::format_table::supports_3d_compressed_formats(
+            &self.instance,
+            self.physical_device,
+        );
         caps.supports_bgra_format = true;
-        caps.supports_r4g4b4a4_format = supports_r4g4b4a4;
+        caps.supports_r4g4b4a4_format = self.format_a4b4g4r4_supported() && supports_r4g4b4a4;
         caps.supports_5bit_component_format = supports_5bit;
         caps.supports_scaled_vertex_formats = crate::format_table::supports_scaled_vertex_formats(
             &self.instance,
             self.physical_device,
         );
-        caps.supports_snorm_buffer_texture_format = true;
+        caps.supports_snorm_buffer_texture_format =
+            crate::format_table::supports_snorm_texel_buffers(&self.instance, self.physical_device);
+        caps.needs_fragment_output_specialization = true;
         caps.supports_separate_sampler = true;
         caps.supports_mismatching_view_format = true;
         caps.supports_geometry_shader = features.geometry_shader == vk::TRUE;
@@ -5724,6 +6055,7 @@ impl VulkanDevice {
             image,
             old_layout,
             vk::ImageAspectFlags::COLOR,
+            ryujinx_graphics_gal::Format::R8G8B8A8Unorm,
             vk::Format::R8G8B8A8_UNORM,
             width,
             height,
@@ -5743,12 +6075,13 @@ impl VulkanDevice {
     /// Honors `HOST_STRIDE_ALIGNMENT = 4` when `data` uses host-aligned row
     /// strides (as produced by `ryujinx-graphics-texture`), while remaining
     /// compatible with tightly packed callers when `data.len() < aligned_bytes`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn upload_image_bytes(
         &self,
         image: vk::Image,
         old_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
+        gal_format: ryujinx_graphics_gal::Format,
         vk_format: vk::Format,
         width: u32,
         height: u32,
@@ -5762,32 +6095,6 @@ impl VulkanDevice {
         if data.is_empty() || width == 0 || height == 0 {
             return Ok(old_layout);
         }
-        let (bw, bh, bpb) = crate::format_table::vk_format_block_info(vk_format);
-        let blocks_x = width.div_ceil(bw) as usize;
-        let blocks_y = height.div_ceil(bh) as usize;
-        let tight_row = blocks_x * (bpb as usize);
-        let aligned_row = crate::format_table::vk_format_aligned_row_stride(vk_format, width);
-        let tight_bytes = tight_row * blocks_y * (depth as usize);
-        let aligned_bytes = aligned_row * blocks_y * (depth as usize);
-        let use_aligned = aligned_row != tight_row && data.len() >= aligned_bytes;
-
-        let (buffer_row_length, byte_len, repack_rows) = if use_aligned {
-            if aligned_row % (bpb as usize) == 0 {
-                let row_texels =
-                    u32::try_from((aligned_row / (bpb as usize)) * (bw as usize)).unwrap_or(0);
-                (row_texels, data.len().max(aligned_bytes), false)
-            } else {
-                (0, tight_bytes, true)
-            }
-        } else {
-            (0, data.len().max(tight_bytes), false)
-        };
-
-        let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            vk::ImageAspectFlags::DEPTH
-        } else {
-            aspect
-        };
         let device = &self.device;
         let to_dst = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -5821,6 +6128,148 @@ impl VulkanDevice {
                     .base_array_layer(layer)
                     .layer_count(1),
             );
+
+        // Combined Depth+Stencil formats must upload DEPTH (4 BPP) and STENCIL
+        // (1 BPP) as two distinct `VkBufferImageCopy` regions (Vulkan forbids
+        // combining both aspects in one copy, and D32FS8/S8D24/AMD fallback
+        // require unpacking).
+        let texel_count = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(depth as usize);
+        if let Some((depth_plane, stencil_plane)) = crate::format_table::unpack_depth_stencil_planes(
+            gal_format,
+            vk_format,
+            aspect,
+            data,
+            texel_count,
+        ) {
+            let depth_len = depth_plane.len();
+            let stencil_off = (depth_len + 15) & !15;
+            let byte_len = stencil_off + stencil_plane.len();
+            let mut rec = self.recorder.lock();
+            rec.end_render_pass(self);
+            let (_, cmd) = rec.ensure_recording(self)?;
+            let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
+                None;
+            let (staging, staging_offset, dst_ptr) =
+                if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
+                    (buf, off, ptr)
+                } else {
+                    let (buf, alloc) = self.create_host_buffer(
+                        byte_len,
+                        vk::BufferUsageFlags::TRANSFER_SRC,
+                        gpu_allocator::MemoryLocation::CpuToGpu,
+                    )?;
+                    let ptr = alloc
+                        .mapped_ptr()
+                        .expect("CpuToGpu mapped")
+                        .as_ptr()
+                        .cast::<u8>();
+                    dedicated_staging = Some((buf, alloc));
+                    (buf, 0u64, ptr)
+                };
+            // SAFETY: staging covers `byte_len` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(depth_plane.as_ptr(), dst_ptr, depth_len);
+                std::ptr::copy_nonoverlapping(
+                    stencil_plane.as_ptr(),
+                    dst_ptr.add(stencil_off),
+                    stencil_plane.len(),
+                );
+            }
+            if let Some((_, ref alloc)) = dedicated_staging {
+                self.flush_allocation(alloc, 0, byte_len as u64);
+            }
+            let regions = [
+                vk::BufferImageCopy::default()
+                    .buffer_offset(staging_offset)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .mip_level(level)
+                            .base_array_layer(layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: 0,
+                        y: 0,
+                        z: z_offset,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth,
+                    }),
+                vk::BufferImageCopy::default()
+                    .buffer_offset(staging_offset + stencil_off as u64)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::STENCIL)
+                            .mip_level(level)
+                            .base_array_layer(layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: 0,
+                        y: 0,
+                        z: z_offset,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth,
+                    }),
+            ];
+            // SAFETY: `cmd` is recording outside a render pass.
+            unsafe {
+                cmd_barrier(device, cmd, &to_dst);
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &regions,
+                );
+                cmd_barrier(device, cmd, &to_general);
+            }
+            if let Some((buf, alloc)) = dedicated_staging {
+                rec.defer_drop(
+                    self,
+                    crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                    byte_len as u64,
+                );
+            }
+            rec.note_command(self)?;
+            drop(rec);
+            return Ok(vk::ImageLayout::GENERAL);
+        }
+
+        let (bw, bh, bpb) = crate::format_table::vk_format_block_info(vk_format);
+        let blocks_x = width.div_ceil(bw) as usize;
+        let blocks_y = height.div_ceil(bh) as usize;
+        let tight_row = blocks_x * (bpb as usize);
+        let aligned_row = crate::format_table::vk_format_aligned_row_stride(vk_format, width);
+        let tight_bytes = tight_row * blocks_y * (depth as usize);
+        let aligned_bytes = aligned_row * blocks_y * (depth as usize);
+        let use_aligned = aligned_row != tight_row && data.len() >= aligned_bytes;
+
+        let (buffer_row_length, byte_len, repack_rows) = if use_aligned {
+            if aligned_row % (bpb as usize) == 0 {
+                let row_texels =
+                    u32::try_from((aligned_row / (bpb as usize)) * (bw as usize)).unwrap_or(0);
+                (row_texels, data.len().max(aligned_bytes), false)
+            } else {
+                (0, tight_bytes, true)
+            }
+        } else {
+            (0, data.len().max(tight_bytes), false)
+        };
+
+        let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            aspect
+        };
 
         let mut rec = self.recorder.lock();
         rec.end_render_pass(self);
@@ -5867,6 +6316,9 @@ impl VulkanDevice {
                     std::ptr::write_bytes(dst_ptr.add(copy_len), 0, byte_len - copy_len);
                 }
             }
+        }
+        if let Some((_, ref alloc)) = dedicated_staging {
+            self.flush_allocation(alloc, 0, byte_len as u64);
         }
 
         let region = [vk::BufferImageCopy::default()
@@ -5921,12 +6373,13 @@ impl VulkanDevice {
     /// # Errors
     ///
     /// Returns [`VulkanError`] if the upload fails.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn upload_pixels_region(
         &self,
         image: vk::Image,
         old_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
+        gal_format: ryujinx_graphics_gal::Format,
         vk_format: vk::Format,
         level: u32,
         layer: u32,
@@ -5939,12 +6392,6 @@ impl VulkanDevice {
         if pixels.is_empty() || min_bytes == 0 || width == 0 || height == 0 {
             return Ok(old_layout);
         }
-        let byte_len = pixels.len().max(min_bytes);
-        let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            vk::ImageAspectFlags::DEPTH
-        } else {
-            aspect
-        };
         let device = &self.device;
         let to_dst = Self::subresource_barrier(
             image,
@@ -5962,6 +6409,120 @@ impl VulkanDevice {
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::GENERAL,
         );
+        let texel_count = (width as usize).saturating_mul(height as usize);
+        if let Some((depth_plane, stencil_plane)) = crate::format_table::unpack_depth_stencil_planes(
+            gal_format,
+            vk_format,
+            aspect,
+            pixels,
+            texel_count,
+        ) {
+            let depth_len = depth_plane.len();
+            let stencil_off = (depth_len + 15) & !15;
+            let byte_len = stencil_off + stencil_plane.len();
+            let mut rec = self.recorder.lock();
+            rec.end_render_pass(self);
+            let (_, cmd) = rec.ensure_recording(self)?;
+            let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
+                None;
+            let (staging, staging_offset, dst_ptr) =
+                if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
+                    (buf, off, ptr)
+                } else {
+                    let (buf, alloc) = self.create_host_buffer(
+                        byte_len,
+                        vk::BufferUsageFlags::TRANSFER_SRC,
+                        gpu_allocator::MemoryLocation::CpuToGpu,
+                    )?;
+                    let ptr = alloc
+                        .mapped_ptr()
+                        .expect("CpuToGpu mapped")
+                        .as_ptr()
+                        .cast::<u8>();
+                    dedicated_staging = Some((buf, alloc));
+                    (buf, 0u64, ptr)
+                };
+            // SAFETY: staging covers `byte_len` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(depth_plane.as_ptr(), dst_ptr, depth_len);
+                std::ptr::copy_nonoverlapping(
+                    stencil_plane.as_ptr(),
+                    dst_ptr.add(stencil_off),
+                    stencil_plane.len(),
+                );
+            }
+            if let Some((_, ref alloc)) = dedicated_staging {
+                self.flush_allocation(alloc, 0, byte_len as u64);
+            }
+            let regions = [
+                vk::BufferImageCopy::default()
+                    .buffer_offset(staging_offset)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .mip_level(level)
+                            .base_array_layer(layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: offset.0,
+                        y: offset.1,
+                        z: offset.2,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    }),
+                vk::BufferImageCopy::default()
+                    .buffer_offset(staging_offset + stencil_off as u64)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::STENCIL)
+                            .mip_level(level)
+                            .base_array_layer(layer)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: offset.0,
+                        y: offset.1,
+                        z: offset.2,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    }),
+            ];
+            // SAFETY: `cmd` is recording outside a render pass.
+            unsafe {
+                cmd_barrier(device, cmd, &to_dst);
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &regions,
+                );
+                cmd_barrier(device, cmd, &to_general);
+            }
+            if let Some((buf, alloc)) = dedicated_staging {
+                rec.defer_drop(
+                    self,
+                    crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                    byte_len as u64,
+                );
+            }
+            rec.note_command(self)?;
+            drop(rec);
+            return Ok(vk::ImageLayout::GENERAL);
+        }
+        let byte_len = pixels.len().max(min_bytes);
+        let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            aspect
+        };
         let mut rec = self.recorder.lock();
         rec.end_render_pass(self);
         let (_, cmd) = rec.ensure_recording(self)?;
@@ -5991,6 +6552,9 @@ impl VulkanDevice {
             if byte_len > pixels.len() {
                 std::ptr::write_bytes(dst_ptr.add(pixels.len()), 0, byte_len - pixels.len());
             }
+        }
+        if let Some((_, ref alloc)) = dedicated_staging {
+            self.flush_allocation(alloc, 0, byte_len as u64);
         }
 
         let region = [vk::BufferImageCopy::default()
@@ -6055,6 +6619,7 @@ impl VulkanDevice {
         z_offset: i32,
         buffer: vk::Buffer,
         buffer_offset: u64,
+        buffer_row_length: u32,
         width: u32,
         height: u32,
     ) -> Result<vk::ImageLayout, VulkanError> {
@@ -6066,6 +6631,7 @@ impl VulkanDevice {
         };
         let region = [vk::BufferImageCopy::default()
             .buffer_offset(buffer_offset)
+            .buffer_row_length(buffer_row_length)
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(copy_aspect)
@@ -6124,12 +6690,13 @@ impl VulkanDevice {
     /// Matches `ryujinx-graphics-texture`'s linear layout: mip levels outer
     /// (`0..levels`), array layers inner (`0..layers`), depth slices inner,
     /// with each row padded to `HOST_STRIDE_ALIGNMENT` (4 bytes).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn download_image_subresources(
         &self,
         image: vk::Image,
         old_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
+        gal_format: ryujinx_graphics_gal::Format,
         vk_format: vk::Format,
         width: u32,
         height: u32,
@@ -6143,6 +6710,156 @@ impl VulkanDevice {
         let levels = levels.max(1);
         let layers = layers.max(1);
         let depth = depth.max(1);
+
+        // Combined Depth+Stencil download: copy DEPTH (4 BPP) and STENCIL
+        // (1 BPP) planes separately and repack into guest format layout.
+        if aspect.contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            && matches!(
+                gal_format,
+                ryujinx_graphics_gal::Format::D32FloatS8Uint
+                    | ryujinx_graphics_gal::Format::S8UintD24Unorm
+                    | ryujinx_graphics_gal::Format::D24UnormS8Uint
+            )
+        {
+            let mut slice_texels = Vec::with_capacity((levels as usize) * (layers as usize));
+            let mut total_texels = 0usize;
+            for lvl in 0..levels {
+                let w = (width >> lvl).max(1);
+                let h = (height >> lvl).max(1);
+                let d = (depth >> lvl).max(1);
+                let count = (w as usize)
+                    .saturating_mul(h as usize)
+                    .saturating_mul(d as usize);
+                for lyr in 0..layers {
+                    slice_texels.push((lvl, lyr, w, h, d, count));
+                    total_texels = total_texels.saturating_add(count);
+                }
+            }
+            if total_texels == 0 {
+                return Ok((Vec::new(), old_layout));
+            }
+            let depth_total_bytes = total_texels * 4;
+            let stencil_base_off = (depth_total_bytes + 15) & !15;
+            let total_bytes = stencil_base_off + total_texels;
+            let mut regions = Vec::with_capacity(slice_texels.len() * 2);
+            let mut d_off = 0usize;
+            let mut s_off = stencil_base_off;
+            for &(lvl, lyr, w, h, d, count) in &slice_texels {
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(d_off as u64)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                                .mip_level(base_level + lvl)
+                                .base_array_layer(base_layer + lyr)
+                                .layer_count(1),
+                        )
+                        .image_offset(vk::Offset3D {
+                            x: 0,
+                            y: 0,
+                            z: z_offset,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: d,
+                        }),
+                );
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(s_off as u64)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::STENCIL)
+                                .mip_level(base_level + lvl)
+                                .base_array_layer(base_layer + lyr)
+                                .layer_count(1),
+                        )
+                        .image_offset(vk::Offset3D {
+                            x: 0,
+                            y: 0,
+                            z: z_offset,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: d,
+                        }),
+                );
+                d_off += count * 4;
+                s_off += count;
+            }
+            let (readback, readback_alloc) = self.create_host_buffer(
+                total_bytes,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                gpu_allocator::MemoryLocation::GpuToCpu,
+            )?;
+            let device = &self.device;
+            let to_src = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(aspect)
+                        .base_mip_level(base_level)
+                        .level_count(levels)
+                        .base_array_layer(base_layer)
+                        .layer_count(layers),
+                );
+            let to_general = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(aspect)
+                        .base_mip_level(base_level)
+                        .level_count(levels)
+                        .base_array_layer(base_layer)
+                        .layer_count(layers),
+                );
+            let result = self.one_time_submit(|cmd| {
+                // SAFETY: `cmd` is recording outside a render pass.
+                unsafe {
+                    cmd_barrier(device, cmd, &to_src);
+                    device.cmd_copy_image_to_buffer(
+                        cmd,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        readback,
+                        &regions,
+                    );
+                    cmd_barrier(device, cmd, &to_general);
+                }
+            });
+            let data = result.map(|()| {
+                self.invalidate_allocation(&readback_alloc, 0, total_bytes as u64);
+                let ptr = readback_alloc.mapped_ptr().expect("GpuToCpu mapped");
+                // SAFETY: fence waited; mapped region covers `total_bytes`.
+                let raw =
+                    unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), total_bytes) };
+                crate::format_table::pack_depth_stencil_planes(
+                    gal_format,
+                    vk_format,
+                    &raw[..depth_total_bytes],
+                    &raw[stencil_base_off..stencil_base_off + total_texels],
+                    total_texels,
+                )
+            });
+            self.destroy_buffer_alloc(readback, readback_alloc);
+            return data.map(|d| (d, vk::ImageLayout::GENERAL));
+        }
+
         let (bw, bh, bpb) = crate::format_table::vk_format_block_info(vk_format);
         let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageAspectFlags::DEPTH
@@ -6260,6 +6977,7 @@ impl VulkanDevice {
             }
         });
         let data = result.map(|()| {
+            self.invalidate_allocation(&readback_alloc, 0, total_bytes as u64);
             let ptr = readback_alloc.mapped_ptr().expect("GpuToCpu mapped");
             // SAFETY: fence waited; mapped region covers `total_bytes`.
             let raw = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), total_bytes) };
@@ -6300,6 +7018,7 @@ impl VulkanDevice {
         image: vk::Image,
         old_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
+        gal_format: ryujinx_graphics_gal::Format,
         vk_format: vk::Format,
         width: u32,
         height: u32,
@@ -6309,8 +7028,8 @@ impl VulkanDevice {
         z_offset: i32,
     ) -> Result<(Vec<u8>, vk::ImageLayout), VulkanError> {
         self.download_image_subresources(
-            image, old_layout, aspect, vk_format, width, height, depth, level, 1, layer, 1,
-            z_offset,
+            image, old_layout, aspect, gal_format, vk_format, width, height, depth, level, 1,
+            layer, 1, z_offset,
         )
     }
 
@@ -6355,6 +7074,7 @@ impl VulkanDevice {
         });
 
         let data = result.map(|()| {
+            self.invalidate_allocation(&readback_alloc, 0, byte_len as u64);
             let ptr = readback_alloc.mapped_ptr().expect("GpuToCpu mapped");
             // SAFETY: fence waited; mapped region covers `byte_len`.
             unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), byte_len).to_vec() }
@@ -6485,6 +7205,7 @@ impl VulkanDevice {
             }
         });
         let data = result.map(|()| {
+            self.invalidate_allocation(&readback_alloc, 0, byte_len as u64);
             let ptr = readback_alloc.mapped_ptr().expect("GpuToCpu mapped");
             // SAFETY: fence waited; mapped region covers `byte_len` bytes.
             let bytes = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), byte_len) };
@@ -6509,11 +7230,32 @@ impl VulkanDevice {
         offset: vk::DeviceSize,
         range: vk::DeviceSize,
     ) -> Result<vk::BufferView, VulkanError> {
+        if !crate::format_table::buffer_vk_format_supports(
+            &self.instance,
+            self.physical_device,
+            vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER,
+            format,
+        ) && !crate::format_table::buffer_vk_format_supports(
+            &self.instance,
+            self.physical_device,
+            vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER,
+            format,
+        ) {
+            return Err(VulkanError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+        }
+        let (_, _, bpb) = crate::format_table::vk_format_block_info(format);
+        let elem_bytes = u64::from(bpb.max(1));
+        let max_bytes = u64::from(self.max_texel_buffer_elements).saturating_mul(elem_bytes);
+        let clamped_range = range.min(max_bytes);
+        let aligned_range = (clamped_range / elem_bytes) * elem_bytes;
+        if aligned_range == 0 {
+            return Err(VulkanError::Vk(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+        }
         let info = vk::BufferViewCreateInfo::default()
             .buffer(buffer)
             .format(format)
             .offset(offset)
-            .range(range);
+            .range(aligned_range);
         // SAFETY: valid create info; the returned view is owned by the caller.
         let view = unsafe { self.device.create_buffer_view(&info, None) }?;
         self.live_handles.lock().buffer_views.insert(view.as_raw());

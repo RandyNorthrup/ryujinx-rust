@@ -19,7 +19,7 @@
 use super::bit_utils;
 use super::condition::Condition;
 use super::inst_name::InstName;
-use super::opcode32::OpCode32Base;
+use super::opcode32::{OpCode32Base, OpCode32Mrs, OpCode32MsrReg, OpCode32System};
 use super::shift_type::ShiftType;
 
 /// PC register alias for ARM32.
@@ -108,13 +108,63 @@ pub enum OpCodeT32 {
     MovImm16(OpCodeT32MovImm16),
     /// Table branch (TBB/TBH).
     Tb(OpCodeT32Tb),
+    /// Coprocessor system instruction (MRC/MCR/MRRC).
+    System(OpCode32System),
+    /// Move status register to register (MRS).
+    Mrs(OpCode32Mrs),
+    /// Move register to status register (MSR).
+    MsrReg(OpCode32MsrReg),
 }
 
 impl OpCodeT32 {
-    /// Create a base instruction with no extra fields (NOP/Hint etc.).
+    /// Create a base instruction with no extra fields (NOP/Hint/Barrier etc.).
     #[must_use]
     pub const fn create(inst_name: InstName, address: u64, op_code: u32) -> Self {
         Self::Base(base_t32(inst_name, address, op_code))
+    }
+
+    /// Create a Thumb-2 coprocessor system instruction (`MRC`/`MCR`/`MRRC`).
+    #[must_use]
+    pub const fn create_system(inst_name: InstName, address: u64, op_code: u32) -> Self {
+        Self::System(OpCode32System {
+            base: base_t32(inst_name, address, op_code),
+            opc1: (op_code >> 21) & 7,
+            cr_n: (op_code >> 16) & 0xF,
+            rt: (op_code >> 12) & 0xF,
+            opc2: (op_code >> 5) & 7,
+            cr_m: op_code & 0xF,
+            mrrc_op: (op_code >> 4) & 0xF,
+            coproc: (op_code >> 8) & 0xF,
+        })
+    }
+
+    /// Create a Thumb-2 `MRS` instruction (T1 encoding: `R` at bit 20, `Rd` at `[11:8]`).
+    #[must_use]
+    pub const fn create_mrs(inst_name: InstName, address: u64, op_code: u32) -> Self {
+        Self::Mrs(OpCode32Mrs {
+            base: base_t32(inst_name, address, op_code),
+            r: ((op_code >> 20) & 1) != 0,
+            rd: (op_code >> 8) & 0xF,
+        })
+    }
+
+    /// Create a Thumb-2 `MSR (register)` instruction (T1 encoding: `R` at bit 20,
+    /// `Rn` at `[19:16]`, `mask` at `[11:8]`).
+    #[must_use]
+    pub const fn create_msr_reg(inst_name: InstName, address: u64, op_code: u32) -> Self {
+        let rn = (op_code >> 16) & 0xF;
+        let mask = (op_code >> 8) & 0xF;
+        if rn == PC_REG || mask == 0 {
+            return Self::undefined(address, op_code);
+        }
+        Self::MsrReg(OpCode32MsrReg {
+            base: base_t32(inst_name, address, op_code),
+            r: ((op_code >> 20) & 1) != 0,
+            mask,
+            rd: 0,
+            banked: false,
+            rn,
+        })
     }
 
     /// Instruction name.
@@ -161,6 +211,9 @@ impl OpCodeT32 {
             Self::MemRsImm(v) => &v.base,
             Self::MovImm16(v) => &v.alu.base,
             Self::Tb(v) => &v.base,
+            Self::System(v) => &v.base,
+            Self::Mrs(v) => &v.base,
+            Self::MsrReg(v) => &v.base,
         }
     }
 
@@ -415,8 +468,13 @@ pub struct OpCodeT32AluReg {
 
 impl OpCodeT32AluReg {
     const fn decode(inst_name: InstName, address: u64, op_code: u32) -> Self {
+        let mut alu = OpCodeT32Alu::decode(inst_name, address, op_code);
+        // None of the T32 register-only data processing forms (CLZ, RBIT, REV*,
+        // S/UXT*, parallel add/sub, SEL) update NZCV flags; bit 20 is part of
+        // the opcode space instead.
+        alu.set_flags = false;
         Self {
-            alu: OpCodeT32Alu::decode(inst_name, address, op_code),
+            alu,
             rm: op_code & 0xF,
         }
     }
@@ -722,10 +780,11 @@ impl OpCodeT32MemImm12 {
         true
     }
 
-    /// Add (always true).
+    /// Add (`U` bit 23: `true` for standard imm12 and positive literals, `false`
+    /// for negative PC-relative literal loads with `Rn == PC, U == 0`).
     #[must_use]
     pub const fn add(&self) -> bool {
-        true
+        ((self.base.raw_op_code >> 23) & 1) != 0
     }
 
     /// Create as `OpCodeT32::MemImm12`.
@@ -788,6 +847,7 @@ pub struct OpCodeT32MemLdEx {
     pub rt: u32,
     pub rt2: u32,
     pub rn: u32,
+    pub immediate: i32,
 }
 
 impl OpCodeT32MemLdEx {
@@ -809,32 +869,42 @@ impl OpCodeT32MemLdEx {
         true
     }
 
-    /// Indexed (always false).
+    /// Indexed (`true` when `LDREX` carries an `imm8 << 2` offset).
     #[must_use]
     pub const fn index(&self) -> bool {
-        false
+        self.immediate != 0
     }
 
-    /// Add (always false).
+    /// Add (`true` when `LDREX` carries a positive `imm8 << 2` offset).
     #[must_use]
     pub const fn add(&self) -> bool {
-        false
+        self.immediate != 0
     }
 
-    /// Immediate (always 0).
+    /// Immediate byte offset (`imm8 << 2` for T32 `LDREX`, `0` for `LDREXB/H/D`/`LDA*`).
     #[must_use]
     pub const fn immediate(&self) -> i32 {
-        0
+        self.immediate
     }
 
     /// Create as `OpCodeT32::MemLdEx`.
     #[must_use]
     pub const fn create(inst_name: InstName, address: u64, op_code: u32) -> OpCodeT32 {
+        let is_word_ldrex = matches!(inst_name, InstName::Ldrex);
         OpCodeT32::MemLdEx(Self {
             base: base_t32(inst_name, address, op_code),
-            rt2: (op_code >> 8) & 0xF,
+            rt2: if is_word_ldrex {
+                0
+            } else {
+                (op_code >> 8) & 0xF
+            },
             rt: (op_code >> 12) & 0xF,
             rn: (op_code >> 16) & 0xF,
+            immediate: if is_word_ldrex {
+                ((op_code & 0xFF) << 2) as i32
+            } else {
+                0
+            },
         })
     }
 }
@@ -851,6 +921,7 @@ pub struct OpCodeT32MemStEx {
     pub rt: u32,
     pub rt2: u32,
     pub rn: u32,
+    pub immediate: i32,
 }
 
 impl OpCodeT32MemStEx {
@@ -866,33 +937,49 @@ impl OpCodeT32MemStEx {
         false
     }
 
-    /// Indexed (always false).
+    /// Indexed (`true` when `STREX` carries an `imm8 << 2` offset).
     #[must_use]
     pub const fn index(&self) -> bool {
-        false
+        self.immediate != 0
     }
 
-    /// Add (always false).
+    /// Add (`true` when `STREX` carries a positive `imm8 << 2` offset).
     #[must_use]
     pub const fn add(&self) -> bool {
-        false
+        self.immediate != 0
     }
 
-    /// Immediate (always 0).
+    /// Immediate byte offset (`imm8 << 2` for T32 `STREX`, `0` for `STREXB/H/D`/`STL*`).
     #[must_use]
     pub const fn immediate(&self) -> i32 {
-        0
+        self.immediate
     }
 
     /// Create as `OpCodeT32::MemStEx`.
     #[must_use]
     pub const fn create(inst_name: InstName, address: u64, op_code: u32) -> OpCodeT32 {
+        let is_word_strex = matches!(inst_name, InstName::Strex);
         OpCodeT32::MemStEx(Self {
             base: base_t32(inst_name, address, op_code),
-            rd: op_code & 0xF,
-            rt2: (op_code >> 8) & 0xF,
+            // T32 `STREX` encodes status register `Rd` in bits [11:8] and `imm8`
+            // in bits [7:0]; `STREXB/H/D` and `STLEX*` encode `Rd` in bits [3:0].
+            rd: if is_word_strex {
+                (op_code >> 8) & 0xF
+            } else {
+                op_code & 0xF
+            },
+            rt2: if is_word_strex {
+                0
+            } else {
+                (op_code >> 8) & 0xF
+            },
             rt: (op_code >> 12) & 0xF,
             rn: (op_code >> 16) & 0xF,
+            immediate: if is_word_strex {
+                ((op_code & 0xFF) << 2) as i32
+            } else {
+                0
+            },
         })
     }
 }
@@ -984,10 +1071,11 @@ impl OpCodeT32MemRsImm {
         true
     }
 
-    /// Add (always true).
+    /// Add (`U` bit 23: `true` for standard imm12 and positive literals, `false`
+    /// for negative PC-relative literal loads with `Rn == PC, U == 0`).
     #[must_use]
     pub const fn add(&self) -> bool {
-        true
+        ((self.base.raw_op_code >> 23) & 1) != 0
     }
 
     /// Create as `OpCodeT32::MemRsImm`.

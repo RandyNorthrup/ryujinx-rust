@@ -209,10 +209,10 @@ impl Default for BootConfig {
     fn default() -> Self {
         Self {
             version: SystemVersion {
-                major: 22,
-                minor: 1,
+                major: 23,
+                minor: 6,
                 micro: 0,
-                display_version: "22.1.0".to_owned(),
+                display_version: "23.6.0".to_owned(),
             },
             posix_time: 1_700_000_000,
             use_host_clock: false,
@@ -276,6 +276,8 @@ pub struct ServiceHost {
     displays: SharedDisplay,
     /// Shared Add-On Content (DLC) title ID registry for `aoc:u`.
     aoc_titles: SharedAocRegistry,
+    /// Shared NACP `AddOnContentBaseId` slot reported by `aoc:u`.
+    aoc_base_id: ProgramIdSlot,
     /// Shared `dmnt:cht` cheat manager synchronized with the live Atmosphère Cheat VM.
     cheat_manager: SharedCheatManager,
     /// Shared virtual Amiibo / NFC tag bridge (`nfp:user` / `nfp:sys` / `nfc:user`).
@@ -547,14 +549,15 @@ impl ServiceHost {
             );
         }
         let aoc_titles: SharedAocRegistry = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let aoc_base_id: ProgramIdSlot = Arc::new(parking_lot::Mutex::new(0));
         register(
             &mut server,
             &mut boot_order,
             "aoc:u",
-            Box::new(AddOnContentManager::with_shared(
-                Arc::clone(&program_id),
-                Arc::clone(&aoc_titles),
-            )),
+            Box::new(
+                AddOnContentManager::with_shared(Arc::clone(&program_id), Arc::clone(&aoc_titles))
+                    .with_aoc_base_id(Arc::clone(&aoc_base_id)),
+            ),
         );
         register(&mut server, &mut boot_order, "lbl", Box::<Lbl>::default());
         register(&mut server, &mut boot_order, "ts", Box::<Ptm>::default());
@@ -654,6 +657,7 @@ impl ServiceHost {
             hid_state,
             displays,
             aoc_titles,
+            aoc_base_id,
             cheat_manager,
             amiibo,
         }
@@ -704,6 +708,11 @@ impl ServiceHost {
     /// Registers mounted Add-On Content (DLC) title IDs reported by `aoc:u`.
     pub fn set_add_on_contents(&self, title_ids: Vec<u64>) {
         *self.aoc_titles.lock() = title_ids;
+    }
+
+    /// Sets the active application's NACP `AddOnContentBaseId` (`0x3070`) for `aoc:u`.
+    pub fn set_aoc_base_id(&self, base_id: u64) {
+        *self.aoc_base_id.lock() = base_id;
     }
 
     /// Clone the shared `nvmap` table used by all `nvdrv` sessions (for sharing
@@ -842,14 +851,14 @@ impl ServiceHost {
         }
         if control.bcat_delivery_cache_storage_size > 0 {
             self.save_data.ensure_application_bcat_storage(
-                title_id,
+                application_id,
                 control.save_data_owner_id,
                 control.bcat_delivery_cache_storage_size,
             )?;
         }
         if control.temporary_storage_size > 0 {
             self.save_data.ensure_application_temporary_storage(
-                title_id,
+                application_id,
                 control.save_data_owner_id,
                 control.temporary_storage_size,
             )?;
@@ -896,10 +905,11 @@ fn register_networking_and_extra(
 ) {
     use crate::services::bsd::{BsdClient, BsdSocketTable};
     use crate::services::extra::{
-        EsService, LrLocationResolverManager, MiiDatabaseState, MiiStaticService,
-        NcmContentManager, NfpManager, NgcService, NgctService, NimService, NotificationServices,
-        NotificationServicesForApplication, NtcStaticService, OlscService, RoInterface,
-        UsbHsService, WlanInfService,
+        AuxiliarySystemService, EsService, GrcService, LrLocationResolverManager, MiiDatabaseState,
+        MiiImageService, MiiStaticService, MnppService, NcmContentManager, NfcUserManager,
+        NfpManager, NgcService, NgctService, NimService, NotificationServices,
+        NotificationServicesForApplication, NpnsService, NtcStaticService, OlscService,
+        PdmQueryService, RoInterface, UsbHsService, WlanInfService,
     };
     use crate::services::ldn::{LdnLanConfig, LdnUserServiceCreator};
     use crate::services::nifm::NifmStaticService;
@@ -1006,13 +1016,22 @@ fn register_networking_and_extra(
         "lr",
         Box::new(|| Box::<LrLocationResolverManager>::default()),
     );
-    for port in ["nfp:user", "nfp:sys", "nfc:user"] {
+    for port in ["nfp:user", "nfp:sys"] {
         let bridge = Arc::clone(amiibo);
         register_factory(
             server,
             order,
             port,
             Box::new(move || Box::new(NfpManager::new(Arc::clone(&bridge)))),
+        );
+    }
+    for port in ["nfc:user", "nfc:mf:u", "nfc:am"] {
+        let bridge = Arc::clone(amiibo);
+        register_factory(
+            server,
+            order,
+            port,
+            Box::new(move || Box::new(NfcUserManager::new(Arc::clone(&bridge)))),
         );
     }
     for port in ["nim", "nim:eca"] {
@@ -1061,12 +1080,60 @@ fn register_networking_and_extra(
         "ngc:u",
         Box::new(|| Box::<NgcService>::default()),
     );
+    for port in ["ngct", "ngct:u"] {
+        register_factory(
+            server,
+            order,
+            port,
+            Box::new(|| Box::<NgctService>::default()),
+        );
+    }
     register_factory(
         server,
         order,
-        "ngct",
-        Box::new(|| Box::<NgctService>::default()),
+        "mnpp:app",
+        Box::new(|| Box::<MnppService>::default()),
     );
+    for port in ["grc:c", "grc:d"] {
+        register_factory(
+            server,
+            order,
+            port,
+            Box::new(|| Box::<GrcService>::default()),
+        );
+    }
+    register_factory(
+        server,
+        order,
+        "pdm:qry",
+        Box::new(|| Box::<PdmQueryService>::default()),
+    );
+    register_factory(
+        server,
+        order,
+        "miiimg",
+        Box::new(|| Box::<MiiImageService>::default()),
+    );
+    for port in ["npns:u", "npns:s"] {
+        register_factory(
+            server,
+            order,
+            port,
+            Box::new(|| Box::<NpnsService>::default()),
+        );
+    }
+    for port in [
+        "jit:u", "audctl", "audrec:u", "audout:a", "audin:a", "audren:a", "ns:ec", "ns:vm",
+        "ns:rid", "ns:web", "ns:su", "acc:aa", "erpt:r", "set:cal", "set:fd", "spl:fs", "spl:ssl",
+        "spl:es", "spl:mig", "fgm", "fgm:0", "fgm:9", "bpc", "clkrst", "srepo:u",
+    ] {
+        register_factory(
+            server,
+            order,
+            port,
+            Box::new(|| Box::<AuxiliarySystemService>::default()),
+        );
+    }
 }
 
 /// Register `fsp-srv` as a per-session factory sharing the program's `RomFS`
@@ -1417,7 +1484,7 @@ mod tests {
             order.iter().any(|n| n == "hid:dbg"),
             "missing service hid:dbg"
         );
-        assert_eq!(order.len(), 125);
+        assert_eq!(order.len(), 160);
     }
 
     #[test]
@@ -1443,7 +1510,7 @@ mod tests {
 
         let (r, out) = call(&mut host, "set:sys", set_cmd::GET_FIRMWARE_VERSION, &[]);
         assert_eq!(r, 0);
-        assert_eq!(&out[0..3], &[22, 1, 0]);
+        assert_eq!(&out[0..3], &[23, 6, 0]);
 
         // time:u vends an ISystemClock (GetStandardUserSystemClock); GetCurrentTime
         // on it reports the configured POSIX time.
@@ -1478,7 +1545,7 @@ mod tests {
         use crate::services::pm::command as pm_cmd;
 
         let mut host = headless_boot();
-        assert_eq!(host.boot_order().len(), 125, "all system services booted");
+        assert_eq!(host.boot_order().len(), 160, "all system services booted");
 
         // ns reports the qlaunch application record.
         let (r, out) = call(

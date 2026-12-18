@@ -18,9 +18,10 @@ use crate::decoders::inst_decoders::{
     InstIadd3C, InstIadd3I, InstIadd3R, InstIadd32i, InstIaddC, InstIaddI, InstIaddR, InstImad32i,
     InstImadC, InstImadI, InstImadR, InstImadRc, InstImul32i, InstImulC, InstImulI, InstImulR,
     InstIscadd32i, InstIscaddC, InstIscaddI, InstIscaddR, InstLeaC, InstLeaHiC, InstLeaHiR,
-    InstLeaI, InstLeaR, InstXmadC, InstXmadI, InstXmadR, InstXmadRc,
+    InstLeaI, InstLeaR, InstPrmtC, InstPrmtI, InstPrmtR, InstPrmtRc, InstXmadC, InstXmadI,
+    InstXmadR, InstXmadRc,
 };
-use crate::decoders::operand_enums::{AvgMode, HalfSelect, Lrs, XmadCop, XmadCop2};
+use crate::decoders::operand_enums::{AvgMode, HalfSelect, Lrs, PMode, XmadCop, XmadCop2};
 use crate::ir::{Operand, OperandType};
 use crate::translation::emitter_context::{self, EmitterContext};
 
@@ -992,4 +993,158 @@ fn set_iadd_flags(
     context.copy_to(get_vf(), vf);
 
     set_zn_flags(context, res, true, extended);
+}
+
+// =======================================================================
+// PRMT (byte permute — all 4 encoding forms and all 7 Maxwell modes)
+// =======================================================================
+
+/// Extracts byte `idx` (`0..=7`, where `0..=3` are bytes of `a` and `4..=7`
+/// are bytes of `c`) as an unsigned 8-bit value in bits `0..8`.
+fn prmt_select_byte(context: &mut EmitterContext, a: Operand, c: Operand, idx: Operand) -> Operand {
+    let idx_mod4 = context.bitwise_and(idx, emitter_context::const_val(3));
+    let shift = context.shift_left(idx_mod4, emitter_context::const_val(3));
+    let bit4 = context.bitwise_and(idx, emitter_context::const_val(4));
+    let from_c = context.i_compare_not_equal(bit4, emitter_context::const_val(0));
+    let src = context.conditional_select(from_c, c, a);
+    let shifted = context.shift_right_u32(src, shift);
+    context.bitwise_and(shifted, emitter_context::const_val(0xFF))
+}
+
+pub fn prmt(context: &mut EmitterContext) {
+    let raw = context.curr_op.raw_op_code;
+    let top6 = (raw >> 58) & 0x3F;
+    let (rd, src_a, sel, src_c, mode) = match top6 {
+        0b01_0110 => {
+            let op = unsafe { context.get_op::<InstPrmtR>() };
+            (
+                op.dest() as i32,
+                get_src_reg(context, op.src_a() as i32, false),
+                get_src_reg(context, op.src_b() as i32, false),
+                get_src_reg(context, op.src_c() as i32, false),
+                op.p_mode(),
+            )
+        }
+        0b00_1101 => {
+            let op = unsafe { context.get_op::<InstPrmtI>() };
+            (
+                op.dest() as i32,
+                get_src_reg(context, op.src_a() as i32, false),
+                get_src_imm(context, imm20_to_sint(op.imm20() as i32), false),
+                get_src_reg(context, op.src_c() as i32, false),
+                op.p_mode(),
+            )
+        }
+        0b01_0010 => {
+            let op = unsafe { context.get_op::<InstPrmtC>() };
+            (
+                op.dest() as i32,
+                get_src_reg(context, op.src_a() as i32, false),
+                get_src_cbuf(
+                    context,
+                    op.cbuf_slot() as i32,
+                    op.cbuf_offset() as i32,
+                    false,
+                ),
+                get_src_reg(context, op.src_c() as i32, false),
+                op.p_mode(),
+            )
+        }
+        _ => {
+            let op = unsafe { context.get_op::<InstPrmtRc>() };
+            (
+                op.dest() as i32,
+                get_src_reg(context, op.src_a() as i32, false),
+                get_src_reg(context, op.src_c() as i32, false),
+                get_src_cbuf(
+                    context,
+                    op.cbuf_slot() as i32,
+                    op.cbuf_offset() as i32,
+                    false,
+                ),
+                op.p_mode(),
+            )
+        }
+    };
+
+    let s2 = context.bitwise_and(sel, emitter_context::const_val(3));
+    let mut result = emitter_context::const_val(0);
+
+    match mode {
+        PMode::F4e => {
+            for i in 0..4i32 {
+                let idx = context.i_add(s2, emitter_context::const_val(i));
+                let byte = prmt_select_byte(context, src_a, src_c, idx);
+                let placed = context.shift_left(byte, emitter_context::const_val(i * 8));
+                result = context.bitwise_or(result, placed);
+            }
+        }
+        PMode::B4e => {
+            for i in 0..4i32 {
+                let sum = context.i_add(s2, emitter_context::const_val(8 - i));
+                let idx = context.bitwise_and(sum, emitter_context::const_val(7));
+                let byte = prmt_select_byte(context, src_a, src_c, idx);
+                let placed = context.shift_left(byte, emitter_context::const_val(i * 8));
+                result = context.bitwise_or(result, placed);
+            }
+        }
+        PMode::Rc8 => {
+            let byte = prmt_select_byte(context, src_a, src_c, s2);
+            for i in 0..4i32 {
+                let placed = context.shift_left(byte, emitter_context::const_val(i * 8));
+                result = context.bitwise_or(result, placed);
+            }
+        }
+        PMode::Ecl => {
+            for i in 0..4i32 {
+                let ci = emitter_context::const_val(i);
+                let idx = context.i_maximum_s32(ci, s2);
+                let byte = prmt_select_byte(context, src_a, src_c, idx);
+                let placed = context.shift_left(byte, emitter_context::const_val(i * 8));
+                result = context.bitwise_or(result, placed);
+            }
+        }
+        PMode::Ecr => {
+            for i in 0..4i32 {
+                let ci = emitter_context::const_val(i);
+                let idx = context.i_minimum_s32(ci, s2);
+                let byte = prmt_select_byte(context, src_a, src_c, idx);
+                let placed = context.shift_left(byte, emitter_context::const_val(i * 8));
+                result = context.bitwise_or(result, placed);
+            }
+        }
+        PMode::Rc16 => {
+            let lo_bit = context.bitwise_and(s2, emitter_context::const_val(1));
+            let is_hi = context.i_compare_not_equal(lo_bit, emitter_context::const_val(0));
+            let lo16 = context.bitwise_and(src_a, emitter_context::const_val(0xFFFF));
+            let hi16 = context.shift_right_u32(src_a, emitter_context::const_val(16));
+            let half = context.conditional_select(is_hi, hi16, lo16);
+            let upper = context.shift_left(half, emitter_context::const_val(16));
+            result = context.bitwise_or(half, upper);
+        }
+        PMode::Unknown(_) => {
+            // Default mode (0): 4 independent 4-bit selectors (bits 0..3 = byte idx 0..7, bit 3 = sign-fill).
+            for i in 0..4i32 {
+                let shifted_sel = context.shift_right_u32(sel, emitter_context::const_val(i * 4));
+                let nib = context.bitwise_and(shifted_sel, emitter_context::const_val(0xF));
+                let idx = context.bitwise_and(nib, emitter_context::const_val(7));
+                let raw_byte = prmt_select_byte(context, src_a, src_c, idx);
+                let sign_flag = context.bitwise_and(nib, emitter_context::const_val(8));
+                let sign_mode =
+                    context.i_compare_not_equal(sign_flag, emitter_context::const_val(0));
+                let msb = context.bitwise_and(raw_byte, emitter_context::const_val(0x80));
+                let sign_bit = context.i_compare_not_equal(msb, emitter_context::const_val(0));
+                let sign_byte = context.conditional_select(
+                    sign_bit,
+                    emitter_context::const_val(0xFF),
+                    emitter_context::const_val(0),
+                );
+                let byte = context.conditional_select(sign_mode, sign_byte, raw_byte);
+                let placed = context.shift_left(byte, emitter_context::const_val(i * 8));
+                result = context.bitwise_or(result, placed);
+            }
+        }
+    }
+
+    context.copy_to(get_dest(rd), result);
 }

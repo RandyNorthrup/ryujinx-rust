@@ -90,6 +90,86 @@ pub fn write(
     mem.write(chroma_address, &chroma);
 }
 
+/// Writes an interlaced `surface` to the four NVDEC field addresses.
+///
+/// Splits even rows (top field) and odd rows (bottom field) into half-height
+/// block-linear luma & chroma surfaces for PAFF/MBAFF H.264 streams.
+pub fn write_interlaced(
+    mem: &dyn DeviceMemory,
+    surface: &dyn Surface,
+    luma_top: u64,
+    luma_bottom: u64,
+    chroma_top: u64,
+    chroma_bottom: u64,
+) {
+    let width = surface.width();
+    let full_h = surface.height();
+    let field_h = full_h / 2;
+    let stride = surface.stride();
+    if width == 0 || field_h == 0 {
+        return;
+    }
+
+    let y_src = surface.y_plane();
+    let mut y_top = vec![0u8; width * field_h];
+    let mut y_bot = vec![0u8; width * field_h];
+    for row in 0..field_h {
+        let t_off = (row * 2) * stride;
+        let b_off = (row * 2 + 1) * stride;
+        y_top[row * width..(row + 1) * width].copy_from_slice(&y_src[t_off..t_off + width]);
+        y_bot[row * width..(row + 1) * width].copy_from_slice(&y_src[b_off..b_off + width]);
+    }
+    let mut luma_bl = vec![0u8; block_linear_size(to_i32(width), to_i32(field_h), 1)];
+    convert_linear_to_block_linear(
+        &mut luma_bl,
+        to_i32(width),
+        to_i32(field_h),
+        to_i32(width),
+        1,
+        GOB_BLOCKS_IN_Y,
+        &y_top,
+    );
+    mem.write(luma_top, &luma_bl);
+    luma_bl.fill(0);
+    convert_linear_to_block_linear(
+        &mut luma_bl,
+        to_i32(width),
+        to_i32(field_h),
+        to_i32(width),
+        1,
+        GOB_BLOCKS_IN_Y,
+        &y_bot,
+    );
+    mem.write(luma_bottom, &luma_bl);
+
+    let uv_w = surface.uv_width();
+    let uv_field_h = surface.uv_height() / 2;
+    let uv_stride = surface.uv_stride();
+    if uv_w == 0 || uv_field_h == 0 {
+        return;
+    }
+    let u_src = surface.u_plane();
+    let v_src = surface.v_plane();
+    let mut u_top = vec![0u8; uv_w * uv_field_h];
+    let mut v_top = vec![0u8; uv_w * uv_field_h];
+    let mut u_bot = vec![0u8; uv_w * uv_field_h];
+    let mut v_bot = vec![0u8; uv_w * uv_field_h];
+    for row in 0..uv_field_h {
+        let t_off = (row * 2) * uv_stride;
+        let b_off = (row * 2 + 1) * uv_stride;
+        u_top[row * uv_w..(row + 1) * uv_w].copy_from_slice(&u_src[t_off..t_off + uv_w]);
+        v_top[row * uv_w..(row + 1) * uv_w].copy_from_slice(&v_src[t_off..t_off + uv_w]);
+        u_bot[row * uv_w..(row + 1) * uv_w].copy_from_slice(&u_src[b_off..b_off + uv_w]);
+        v_bot[row * uv_w..(row + 1) * uv_w].copy_from_slice(&v_src[b_off..b_off + uv_w]);
+    }
+    let mut chroma_bl = vec![0u8; block_linear_size(to_i32(uv_w), to_i32(uv_field_h), 2)];
+    write_chroma(&mut chroma_bl, &u_top, &v_top, uv_w, uv_w, uv_field_h);
+    mem.write(chroma_top, &chroma_bl);
+    chroma_bl.fill(0);
+    write_chroma(&mut chroma_bl, &u_bot, &v_bot, uv_w, uv_w, uv_field_h);
+    mem.write(chroma_bottom, &chroma_bl);
+}
+
 /// Interleaves the U and V planes (NV12 semi-planar: `U V U V ...`) into a
 /// contiguous linear buffer and swizzles it into block-linear layout via
 /// [`convert_linear_to_block_linear`].

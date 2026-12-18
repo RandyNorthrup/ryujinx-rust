@@ -456,6 +456,8 @@ pub struct CommonStateGetter {
     /// The default-display-resolution-change event handed back by
     /// `GetDefaultDisplayResolutionChangeEvent`; never signalled here.
     display_resolution_changed_event: ServiceEvent,
+    /// HDCP authentication state change event (`cmd 63`); never signalled here.
+    hdcp_auth_state_changed_event: ServiceEvent,
     /// Events staged to be handed back as copy handles by the server.
     pending_events: Vec<ServiceEvent>,
 }
@@ -469,6 +471,7 @@ impl CommonStateGetter {
             vr_mode_enabled: false,
             acquired_sleep_lock_event: ServiceEvent::new(),
             display_resolution_changed_event: ServiceEvent::new(),
+            hdcp_auth_state_changed_event: ServiceEvent::new(),
             pending_events: Vec::new(),
         }
     }
@@ -599,6 +602,28 @@ impl IpcService for CommonStateGetter {
             }
             // GetSettingsPlatformRegion() -> u8: Global (1); China (2) is not modelled.
             csg_command::GET_SETTINGS_PLATFORM_REGION => ServiceReply::ok(vec![1]),
+            // GetWakeupCount(14) -> u64 (0).
+            14 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
+            // GetCradleStatus(40) -> u8 (1 = docked, 0 = handheld).
+            40 => {
+                let docked = matches!(
+                    self.applet.lock().expect("applet state").operation_mode(),
+                    OperationMode::Console
+                );
+                ServiceReply::ok(vec![u8::from(docked)])
+            }
+            // IsInControllerFirmwareUpdateSection(55) -> bool (false).
+            55 => ServiceReply::ok(vec![0]),
+            // GetHdcpAuthenticationStateChangeEvent(63) -> handle<copy>.
+            63 => {
+                self.pending_events
+                    .push(self.hdcp_auth_state_changed_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // CancelCpuBoostMode(67) / PerformSystemButtonPressingIfInFocus(70): ack Success.
+            67 | 70 => ServiceReply::ok(vec![]),
+            // GetBuiltInDisplayType(68) -> s32 (0 = LCD).
+            68 => ServiceReply::ok(0i32.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -859,14 +884,55 @@ impl ApplicationFunctions {
                 ServiceReply::ok(vec![])
             }
             // ExtendSaveData(25): type(u64)@0, Uid(16)@8, saveSize(i64)@24,
-            // journalSize(i64)@32; stores both and writes (u32)ResultCode.Success.
+            // journalSize(i64)@32; updates backing SaveDataStore if present and writes Success.
             25 => {
-                self.default_save_data_size = read_i64(ctx.input, 24);
-                self.default_journal_save_data_size = read_i64(ctx.input, 32);
+                let save_size = read_i64(ctx.input, 24);
+                let journal_size = read_i64(ctx.input, 32);
+                self.default_save_data_size = save_size;
+                self.default_journal_save_data_size = journal_size;
+                let application_id = *self.program_id.lock() & !0xF;
+                if application_id != 0 && ctx.input.len() >= 24 {
+                    let uid = (read_u64(ctx.input, 8), read_u64(ctx.input, 16));
+                    let space = crate::services::save_data::space_id::USER;
+                    if let Some(info) = self.save_data.list(Some(space)).into_iter().find(|i| {
+                        i.attribute.program_id == application_id && i.attribute.user_id == uid
+                    }) {
+                        let _ = self.save_data.extend(
+                            space,
+                            info.save_data_id,
+                            save_size,
+                            journal_size,
+                        );
+                    }
+                }
                 ServiceReply::ok(0u32.to_le_bytes().to_vec())
             }
-            // GetSaveDataSize(26)/GetSaveDataSizeMax(28) -> (i64 saveSize, i64 journalSize).
-            26 | 28 => {
+            // GetSaveDataSize(26): looks up backing SaveDataStore sizes when present.
+            26 => {
+                let mut save_size = self.default_save_data_size;
+                let mut journal_size = self.default_journal_save_data_size;
+                let application_id = *self.program_id.lock() & !0xF;
+                if application_id != 0 && ctx.input.len() >= 24 {
+                    let uid = (read_u64(ctx.input, 8), read_u64(ctx.input, 16));
+                    let space = crate::services::save_data::space_id::USER;
+                    if let Some(info) = self.save_data.list(Some(space)).into_iter().find(|i| {
+                        i.attribute.program_id == application_id && i.attribute.user_id == uid
+                    }) {
+                        if let Ok(extra) = self
+                            .save_data
+                            .read_extra_data(Some(space), info.save_data_id)
+                        {
+                            save_size = extra.data_size;
+                            journal_size = extra.journal_size;
+                        }
+                    }
+                }
+                let mut out = save_size.to_le_bytes().to_vec();
+                out.extend_from_slice(&journal_size.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // GetSaveDataSizeMax(28) -> (i64 saveSize, i64 journalSize).
+            28 => {
                 let mut out = self.default_save_data_size.to_le_bytes().to_vec();
                 out.extend_from_slice(&self.default_journal_save_data_size.to_le_bytes());
                 ServiceReply::ok(out)
@@ -1016,8 +1082,20 @@ impl ApplicationFunctions {
                 out[..n].copy_from_slice(&bytes[..n]);
                 ServiceReply::ok(out.to_vec())
             }
-            // GetPseudoDeviceId returns a zero `nn::util::Uuid` (16 bytes).
-            af_command::GET_PSEUDO_DEVICE_ID => ServiceReply::ok(vec![0u8; 16]),
+            // GetPseudoDeviceId returns a deterministic non-zero RFC-4122 v4 UUID derived
+            // from the active application program ID (never all-zeros, which fails assertions
+            // in UE4/RE Engine/telemetry SDKs).
+            af_command::GET_PSEUDO_DEVICE_ID => {
+                let seed = (*self.program_id.lock()).wrapping_add(0x5357_4954_4348_454D);
+                let lo = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+                let hi = lo.wrapping_mul(0x94D0_49BB_1331_11EB) ^ 0x6C62_272E_07BB_0142;
+                let mut uuid = [0u8; 16];
+                uuid[0..8].copy_from_slice(&lo.to_le_bytes());
+                uuid[8..16].copy_from_slice(&hi.to_le_bytes());
+                uuid[6] = (uuid[6] & 0x0F) | 0x40; // UUID version 4
+                uuid[8] = (uuid[8] & 0x3F) | 0x80; // RFC 4122 variant
+                ServiceReply::ok(uuid.to_vec())
+            }
             // Host-inert acknowledgements (identical bodies, so merged):
             // `SetMediaPlaybackStateForApplication(bool)`,
             // `InitializeGamePlayRecording(u64, handle<copy>)`,
@@ -1074,6 +1152,12 @@ impl ApplicationFunctions {
                 self.pending_events.push(self.unknown_event.clone());
                 ServiceReply::ok(vec![])
             }
+            // GetLaunchRequiredVersion(2) / GetLastApplicationExitReason(190) -> u32 (0).
+            2 | 190 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
+            // FlushPlayLog(112) -> ().
+            112 => ServiceReply::ok(vec![]),
+            // TryPopFromNotificationStorageChannel(151) -> IStorage (NotAvailable).
+            151 => ServiceReply::err(rc::NOT_AVAILABLE),
             // The infra-adjacent command block (save-data sizing, cache storage max,
             // home-button blocking, copyright framebuffer, play statistics, user channel,
             // program execution, JIT) -- delegated to keep this dispatch small.
@@ -1490,7 +1574,12 @@ mod tests {
         let end = dv.iter().position(|&b| b == 0).unwrap_or(dv.len());
         assert_eq!(&dv[..end], b"1.2.3");
         let pid = call(&mut af, af_command::GET_PSEUDO_DEVICE_ID, &[]).output;
-        assert_eq!(pid, vec![0u8; 16]);
+        assert_eq!(pid.len(), 16);
+        assert_ne!(
+            pid,
+            vec![0u8; 16],
+            "pseudo device id must be a valid non-zero UUID"
+        );
 
         // Host-inert acks succeed with no payload.
         for id in [

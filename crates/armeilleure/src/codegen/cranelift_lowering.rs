@@ -3068,15 +3068,6 @@ fn lower_fp_round(builder: &mut FunctionBuilder, a: Value, mode: u64) -> Value {
         builder.ins().f64const(0.5f64)
     };
 
-    // floor(v), built from trunc (which rounds toward zero): a negative value with
-    // a dropped fraction (v < trunc(v)) rounds one too high, so subtract one.
-    let floor = |b: &mut FunctionBuilder, v: Value| -> Value {
-        let t = b.ins().trunc(v);
-        let lt = b.ins().fcmp(FloatCC::LessThan, v, t);
-        let tm = b.ins().fsub(t, one);
-        b.ins().select(lt, tm, t)
-    };
-
     match mode {
         // TOWARDS_ZERO.
         3 => builder.ins().trunc(a),
@@ -3087,28 +3078,44 @@ fn lower_fp_round(builder: &mut FunctionBuilder, a: Value, mode: u64) -> Value {
             let tp = builder.ins().fadd(t, one);
             builder.ins().select(gt, tp, t)
         }
-        // TOWARDS_MINUS_INFINITY (floor).
-        2 => floor(builder, a),
-        // TO_NEAREST_AWAY (ties away from zero): trunc(x + copysign(0.5, x)).
-        4 => {
-            let bias = builder.ins().fcopysign(half, a);
-            let biased = builder.ins().fadd(a, bias);
-            builder.ins().trunc(biased)
+        // TOWARDS_MINUS_INFINITY (floor): trunc, -1 when a negative fraction was dropped.
+        2 => {
+            let t = builder.ins().trunc(a);
+            let lt = builder.ins().fcmp(FloatCC::LessThan, a, t);
+            let tm = builder.ins().fsub(t, one);
+            builder.ins().select(lt, tm, t)
         }
-        // TO_NEAREST (ties to even): r = floor(x + 0.5) rounds halves up; correct
-        // a halfway case (r - x == 0.5) whose result is odd down to the even one.
+        // TO_NEAREST_AWAY (ties away from zero): compare exact fractional part
+        // `fabs(a - trunc(a)) >= 0.5`. Exact for `0.5 - 1 ULP`, exact on odd
+        // integers in `[2^23, 2^24)` / `[2^52, 2^53)`, and invariant to host
+        // MXCSR rounding mode (`RN`/`RTZ`/`RM`/`RP`).
+        4 => {
+            let t = builder.ins().trunc(a);
+            let diff = builder.ins().fsub(a, t);
+            let frac = builder.ins().fabs(diff);
+            let ge_half = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, frac, half);
+            let step = builder.ins().fcopysign(one, a);
+            let away = builder.ins().fadd(t, step);
+            builder.ins().select(ge_half, away, t)
+        }
+        // TO_NEAREST (ties to even): round away from zero iff `frac > 0.5` or
+        // (`frac == 0.5 && trunc(a)` is odd). Exact on boundary values, odd
+        // large integers, NaN/Inf, and invariant to host MXCSR rounding mode.
         _ => {
-            let xph = builder.ins().fadd(a, half);
-            let r = floor(builder, xph);
-            let rmx = builder.ins().fsub(r, a);
-            let is_tie = builder.ins().fcmp(FloatCC::Equal, rmx, half);
-            // r is odd when floor(r/2) != r/2.
-            let halfr = builder.ins().fmul(r, half);
-            let fhr = floor(builder, halfr);
-            let is_odd = builder.ins().fcmp(FloatCC::NotEqual, halfr, fhr);
-            let need = builder.ins().band(is_tie, is_odd);
-            let rm = builder.ins().fsub(r, one);
-            builder.ins().select(need, rm, r)
+            let t = builder.ins().trunc(a);
+            let diff = builder.ins().fsub(a, t);
+            let frac = builder.ins().fabs(diff);
+            let gt_half = builder.ins().fcmp(FloatCC::GreaterThan, frac, half);
+            let eq_half = builder.ins().fcmp(FloatCC::Equal, frac, half);
+            // `t` is odd iff `t * 0.5 != trunc(t * 0.5)` (`* 0.5` is exact).
+            let half_t = builder.ins().fmul(t, half);
+            let trunc_half_t = builder.ins().trunc(half_t);
+            let t_odd = builder.ins().fcmp(FloatCC::NotEqual, half_t, trunc_half_t);
+            let tie_odd = builder.ins().band(eq_half, t_odd);
+            let round_away = builder.ins().bor(gt_half, tie_odd);
+            let step = builder.ins().fcopysign(one, a);
+            let away = builder.ins().fadd(t, step);
+            builder.ins().select(round_away, away, t)
         }
     }
 }

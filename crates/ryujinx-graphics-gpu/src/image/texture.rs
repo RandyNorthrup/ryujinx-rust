@@ -69,7 +69,8 @@ use ryujinx_graphics_texture::layout_converter::{
     convert_linear_to_block_linear_multilevel, convert_linear_to_linear_strided,
 };
 use ryujinx_graphics_texture::pixel_converter::{
-    convert_a1b5g5r5_to_r8g8b8a8, convert_r4g4_to_r4g4b4a4, convert_r4g4b4a4_to_r8g8b8a8,
+    convert_a1b5g5r5_to_r8g8b8a8, convert_b5g5r5a1_to_r8g8b8a8, convert_b5g6r5_to_r8g8b8a8,
+    convert_multilevel, convert_r4g4_to_r4g4b4a4, convert_r4g4b4a4_to_r8g8b8a8,
     convert_r5g5b5_to_r8g8b8a8, convert_r5g6b5_to_r8g8b8a8,
 };
 use ryujinx_graphics_texture::size_info::SizeInfo;
@@ -244,17 +245,45 @@ fn convert_host_incompatible_format(
     }
 
     // R4G4 -> R4G4B4A4 (or R8G8B8A8 when even that is unsupported).
+    let depth = slice_depth;
     if !caps.supports_r4g4_format && format == Format::R4G4Unorm {
-        let converted = convert_r4g4_to_r4g4b4a4(&linear, width);
+        let converted = convert_multilevel(
+            &linear,
+            width,
+            height,
+            depth,
+            levels,
+            layers,
+            1,
+            convert_r4g4_to_r4g4b4a4,
+        );
         return if caps.supports_r4g4b4a4_format {
             converted
         } else {
-            convert_r4g4b4a4_to_r8g8b8a8(&converted, width)
+            convert_multilevel(
+                &converted,
+                width,
+                height,
+                depth,
+                levels,
+                layers,
+                2,
+                convert_r4g4b4a4_to_r8g8b8a8,
+            )
         };
     }
 
     if format == Format::R4G4B4A4Unorm && !caps.supports_r4g4b4a4_format {
-        return convert_r4g4b4a4_to_r8g8b8a8(&linear, width);
+        return convert_multilevel(
+            &linear,
+            width,
+            height,
+            depth,
+            levels,
+            layers,
+            2,
+            convert_r4g4b4a4_to_r8g8b8a8,
+        );
     }
 
     // Other 16-bit packed formats when the host lacks 5-bit component support.
@@ -263,14 +292,79 @@ fn convert_host_incompatible_format(
         && format.is_16_bit_packed()
     {
         match format {
-            Format::B5G6R5Unorm | Format::R5G6B5Unorm => {
-                return convert_r5g6b5_to_r8g8b8a8(&linear, width);
+            Format::R5G6B5Unorm => {
+                return convert_multilevel(
+                    &linear,
+                    width,
+                    height,
+                    depth,
+                    levels,
+                    layers,
+                    2,
+                    convert_r5g6b5_to_r8g8b8a8,
+                );
             }
-            Format::B5G5R5A1Unorm | Format::R5G5B5X1Unorm | Format::R5G5B5A1Unorm => {
-                return convert_r5g5b5_to_r8g8b8a8(&linear, width, format == Format::R5G5B5X1Unorm);
+            Format::B5G6R5Unorm => {
+                return convert_multilevel(
+                    &linear,
+                    width,
+                    height,
+                    depth,
+                    levels,
+                    layers,
+                    2,
+                    convert_b5g6r5_to_r8g8b8a8,
+                );
             }
-            Format::A1B5G5R5Unorm => return convert_a1b5g5r5_to_r8g8b8a8(&linear, width),
-            Format::R4G4B4A4Unorm => return convert_r4g4b4a4_to_r8g8b8a8(&linear, width),
+            Format::R5G5B5X1Unorm | Format::R5G5B5A1Unorm => {
+                let force_a = format == Format::R5G5B5X1Unorm;
+                return convert_multilevel(
+                    &linear,
+                    width,
+                    height,
+                    depth,
+                    levels,
+                    layers,
+                    2,
+                    |d, w| convert_r5g5b5_to_r8g8b8a8(d, w, force_a),
+                );
+            }
+            Format::B5G5R5A1Unorm => {
+                return convert_multilevel(
+                    &linear,
+                    width,
+                    height,
+                    depth,
+                    levels,
+                    layers,
+                    2,
+                    convert_b5g5r5a1_to_r8g8b8a8,
+                );
+            }
+            Format::A1B5G5R5Unorm => {
+                return convert_multilevel(
+                    &linear,
+                    width,
+                    height,
+                    depth,
+                    levels,
+                    layers,
+                    2,
+                    convert_a1b5g5r5_to_r8g8b8a8,
+                );
+            }
+            Format::R4G4B4A4Unorm => {
+                return convert_multilevel(
+                    &linear,
+                    width,
+                    height,
+                    depth,
+                    levels,
+                    layers,
+                    2,
+                    convert_r4g4b4a4_to_r8g8b8a8,
+                );
+            }
             _ => {}
         }
     }
@@ -319,6 +413,9 @@ struct TextureState<R: Renderer> {
     array_view_texture: Option<R::Texture>,
     /// Target of the array-view texture.
     array_view_target: Target,
+    /// Host texture used for format-override view conversion (e.g. non-sRGB sampler
+    /// sampling an sRGB texture descriptor).
+    format_view_texture: Option<(Target, Format, R::Texture)>,
     /// Host texture used for flushing at 1x scale.
     flush_host_texture: Option<R::Texture>,
     /// Host texture used for set-data at 1x scale.
@@ -532,6 +629,7 @@ impl<R: Renderer> Texture<R> {
                 scaled_set_score: 0,
                 array_view_texture: None,
                 array_view_target: Target::Texture2D,
+                format_view_texture: None,
                 flush_host_texture: None,
                 set_host_texture: None,
                 changed_mapping: false,
@@ -605,6 +703,7 @@ impl<R: Renderer> Texture<R> {
                 scaled_set_score: 0,
                 array_view_texture: None,
                 array_view_target: Target::Texture2D,
+                format_view_texture: None,
                 flush_host_texture: None,
                 set_host_texture: None,
                 changed_mapping: false,
@@ -813,6 +912,74 @@ impl<R: Renderer> Texture<R> {
         f(None)
     }
 
+    /// Like [`with_target_host_texture`](Self::with_target_host_texture), but
+    /// also honors an optional host [`Format`] override (for example, when a
+    /// Maxwell sampler clears its sRGB bit while sampling an sRGB texture
+    /// descriptor, matching C# `TexturePool.GetForBinding`).
+    pub fn with_target_and_format_host_texture<T>(
+        &self,
+        target: Target,
+        format_override: Option<Format>,
+        f: impl FnOnce(Option<&R::Texture>) -> T,
+    ) -> T {
+        let Some(override_fmt) = format_override else {
+            return self.with_target_host_texture(target, f);
+        };
+        {
+            let state = self.state.read();
+            if state.info.format_info.format == override_fmt {
+                drop(state);
+                return self.with_target_host_texture(target, f);
+            }
+            if let Some((cached_target, cached_fmt, ref view)) = state.format_view_texture {
+                if cached_target == target && cached_fmt == override_fmt {
+                    return f(Some(view));
+                }
+            }
+            if state.host_texture.is_none()
+                || (state.target != target
+                    && !Self::is_same_dimensions_target(state.info.target, target))
+            {
+                return f(None);
+            }
+        }
+
+        let mut old_view: Option<R::Texture> = None;
+        let result = {
+            let mut state = self.state.write();
+            if state.info.format_info.format == override_fmt {
+                drop(state);
+                return self.with_target_host_texture(target, f);
+            }
+            let hit = state
+                .format_view_texture
+                .as_ref()
+                .is_some_and(|(ct, cf, _)| *ct == target && *cf == override_fmt);
+            if !hit {
+                if let Some(host) = state.host_texture.as_ref() {
+                    let caps = self.context.capabilities();
+                    let mut create_info = get_create_info(&state.info, &caps, state.scale_factor);
+                    create_info.format = override_fmt;
+                    if state.target != target {
+                        create_info.target = target;
+                        create_info.depth = if target == Target::CubemapArray { 6 } else { 1 };
+                    }
+                    let view = ryujinx_graphics_gal::Texture::create_view(host, create_info, 0, 0);
+                    old_view = state
+                        .format_view_texture
+                        .replace((target, override_fmt, view))
+                        .map(|(_, _, old)| old);
+                }
+            }
+            let state = parking_lot::RwLockWriteGuard::downgrade(state);
+            f(state.format_view_texture.as_ref().map(|(_, _, v)| v))
+        };
+        if let Some(old) = old_view {
+            ryujinx_graphics_gal::Texture::release(&old);
+        }
+        result
+    }
+
     /// A read guard mapped to the host texture, or `None` if no host texture
     /// has been allocated. Unlike [`with_host_texture`](Self::with_host_texture)
     /// this lets a caller collect host-texture references from *several*
@@ -923,15 +1090,16 @@ impl<R: Renderer> Texture<R> {
         self.disposed.load(Ordering::Acquire)
     }
 
-    /// Releases all owned host texture handles (main, array-view, flush, set).
+    /// Releases all owned host texture handles (main, array-view, format-view, flush, set).
     fn release_host_textures(&self) {
-        let (host, array_view, flush_tex, set_tex) = {
+        let (host, array_view, format_view, flush_tex, set_tex) = {
             let mut state = self.state.write();
             state.invalidated_sequence = state.invalidated_sequence.wrapping_add(1);
             bump_global_texture_invalidate_gen();
             (
                 state.host_texture.take(),
                 state.array_view_texture.take(),
+                state.format_view_texture.take().map(|(_, _, v)| v),
                 state.flush_host_texture.take(),
                 state.set_host_texture.take(),
             )
@@ -940,6 +1108,9 @@ impl<R: Renderer> Texture<R> {
             ryujinx_graphics_gal::Texture::release(&tex);
         }
         if let Some(tex) = array_view {
+            ryujinx_graphics_gal::Texture::release(&tex);
+        }
+        if let Some(tex) = format_view {
             ryujinx_graphics_gal::Texture::release(&tex);
         }
         if let Some(tex) = flush_tex {
@@ -2367,6 +2538,9 @@ impl<R: Renderer> Texture<R> {
                 if let Some(old_av) = state.array_view_texture.take() {
                     old_textures.push(old_av);
                 }
+                if let Some((_, _, old_fv)) = state.format_view_texture.take() {
+                    old_textures.push(old_fv);
+                }
                 if (effective_scale - 1.0).abs() <= f32::EPSILON {
                     if let Some(old_flush) = state.flush_host_texture.take() {
                         old_textures.push(old_flush);
@@ -2420,6 +2594,9 @@ impl<R: Renderer> Texture<R> {
                     }
                     if let Some(old_av) = view_state.array_view_texture.take() {
                         old_view_textures.push(old_av);
+                    }
+                    if let Some((_, _, old_fv)) = view_state.format_view_texture.take() {
+                        old_view_textures.push(old_fv);
                     }
                     if (effective_scale - 1.0).abs() <= f32::EPSILON {
                         if let Some(old_flush) = view_state.flush_host_texture.take() {
@@ -3129,5 +3306,46 @@ mod tests {
             a.with_host_texture(|h| h.map(|t| (t.width(), t.height()))),
             Some((32, 16))
         );
+    }
+
+    #[test]
+    fn with_target_and_format_host_texture_creates_and_caches_linear_view() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x40000));
+        let mut info = make_info(16, 16, Target::Texture2D);
+        info.format_info = FormatInfo::new(Format::R8G8B8A8Srgb, 1, 1, 4, 4);
+        let size_info = SizeInfo::new_linear(16 * 16 * 4);
+        let tex = Texture::new(
+            ctx,
+            pm,
+            info,
+            size_info,
+            MultiRange::single(0x1000, 16 * 16 * 4),
+            TextureScaleMode::Eligible,
+        );
+        tex.create_default_host_texture();
+
+        // No override keeps the original sRGB format.
+        let orig_fmt = tex.with_target_and_format_host_texture(Target::Texture2D, None, |h| {
+            h.map(gpu_tests::MockTexture::format)
+        });
+        assert_eq!(orig_fmt, Some(Format::R8G8B8A8Srgb));
+
+        // Linear override (non-sRGB Maxwell sampler) creates & caches an Unorm view.
+        let linear_fmt = tex.with_target_and_format_host_texture(
+            Target::Texture2D,
+            Some(Format::R8G8B8A8Unorm),
+            |h| h.map(gpu_tests::MockTexture::format),
+        );
+        assert_eq!(linear_fmt, Some(Format::R8G8B8A8Unorm));
+
+        // Repeated call hits the cached view cleanly.
+        let cached_fmt = tex.with_target_and_format_host_texture(
+            Target::Texture2D,
+            Some(Format::R8G8B8A8Unorm),
+            |h| h.map(gpu_tests::MockTexture::format),
+        );
+        assert_eq!(cached_fmt, Some(Format::R8G8B8A8Unorm));
     }
 }

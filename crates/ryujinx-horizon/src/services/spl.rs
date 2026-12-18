@@ -56,6 +56,8 @@ pub mod config_item {
     pub const DEVICE_UNIQUE_KEY_GENERATION: u32 = 16;
     /// Package2 hash (blacklisted outside safe mode -> `InvalidArguments`).
     pub const PACKAGE2_HASH: u32 = 17;
+    /// FW 23.0.0+ platform security config item 18 (`0`).
+    pub const FW23_CONFIG_ITEM_18: u32 = 18;
 }
 
 mod rc {
@@ -145,15 +147,17 @@ impl SecurePlatform {
             | config_item::DRAM_ID
             | config_item::HARDWARE_TYPE
             | config_item::IS_RECOVERY_BOOT
-            | config_item::MEMORY_MODE => Ok(0),
+            | config_item::MEMORY_MODE
+            | config_item::FW23_CONFIG_ITEM_18 => Ok(0),
+            // Fuse version (FW 23.x retail burn count = 20) and non-zero deterministic device id.
+            config_item::FUSE_VERSION => Ok(20),
+            config_item::DEVICE_ID => Ok(0x5357_4954_4348_0001),
             // HardwareState: 0 = Development, 1 = Production (retail).
             config_item::HARDWARE_STATE => Ok(if self.is_development { 0 } else { 1 }),
             config_item::IS_DEVELOPMENT_FUNCTION_ENABLED => {
                 Ok(if self.is_development { 1 } else { 0 })
             }
             config_item::SECURITY_ENGINE_INTERRUPT_NUMBER
-            | config_item::FUSE_VERSION
-            | config_item::DEVICE_ID
             | config_item::KERNEL_CONFIGURATION
             | config_item::IS_CHARGER_HIZ_MODE_ENABLED
             | config_item::QUEST_STATE
@@ -206,6 +210,10 @@ impl IpcService for SecurePlatform {
                 }
                 ServiceReply::ok(fill_random(&mut self.rng_state, size))
             }
+            // IsDevelopment(11) -> bool.
+            11 => ServiceReply::ok(vec![u8::from(self.is_development)]),
+            // GetBootReason(25) -> u32 (0 = Normal).
+            25 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

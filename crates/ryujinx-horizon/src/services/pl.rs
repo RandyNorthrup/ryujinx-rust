@@ -213,10 +213,29 @@ impl SharedFontManager {
             std::array::from_fn(|ty| (state.font_data_offset(ty), state.font_size(ty)))
         };
 
+        // Order fonts by requested 8-byte `LanguageCode` (matching Horizon's
+        // CJK glyph-priority rules for Simplified/Traditional Chinese & Korean).
+        let lang_raw = ctx.input.get(0..8).unwrap_or(&[]);
+        let lang_end = lang_raw
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(lang_raw.len());
+        let lang = std::str::from_utf8(&lang_raw[..lang_end]).unwrap_or("");
+        let order: [usize; SHARED_FONT_COUNT] = if lang.starts_with("zh-Hans") || lang == "zh-CN" {
+            [1, 2, 0, 5, 3, 4]
+        } else if lang.starts_with("zh-Hant") || lang == "zh-TW" {
+            [3, 0, 5, 1, 2, 4]
+        } else if lang.starts_with("ko") {
+            [4, 0, 5, 1, 2, 3]
+        } else {
+            [0, 5, 1, 2, 3, 4]
+        };
+
         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut loaded: u32 = 0;
-        for (ty, &(offset, size)) in metadata.iter().enumerate() {
-            let off = u64::try_from(ty).unwrap_or(0) * 4;
+        for (slot, &ty) in order.iter().enumerate() {
+            let (offset, size) = metadata[ty];
+            let off = u64::try_from(slot).unwrap_or(0) * 4;
             if off + 4 > types_size || off + 4 > offsets_size || off + 4 > sizes_size {
                 break;
             }

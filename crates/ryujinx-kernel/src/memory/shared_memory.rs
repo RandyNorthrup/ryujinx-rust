@@ -46,6 +46,12 @@ impl KSharedMemory {
         }
     }
 
+    /// Physical pages backing this shared-memory object.
+    #[must_use]
+    pub const fn page_list(&self) -> &KPageList {
+        &self.page_list
+    }
+
     /// Maps the shared memory into `process_pid`'s page table at `address`.
     ///
     /// # Errors
@@ -185,6 +191,12 @@ impl KTransferMemory {
     #[must_use]
     pub const fn page_list(&self) -> &KPageList {
         &self.page_list
+    }
+
+    /// Permission granted to the borrower of this transfer-memory object.
+    #[must_use]
+    pub const fn permission(&self) -> KMemoryPermission {
+        self.permission
     }
 
     /// Maps the transfer memory into a borrower's page table.

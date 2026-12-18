@@ -27,8 +27,20 @@ pub mod command {
     pub const INITIALIZE: u32 = 1;
     /// `CheckFreeCommunicationPermission()` -- ok, or restricted error.
     pub const CHECK_FREE_COMMUNICATION_PERMISSION: u32 = 1001;
+    /// `ConfirmLaunchApplicationPermission(...)`.
+    pub const CONFIRM_LAUNCH_APPLICATION_PERMISSION: u32 = 1002;
+    /// `ConfirmSnsPostPermission()`.
+    pub const CONFIRM_SNS_POST_PERMISSION: u32 = 1004;
+    /// `ConfirmStereoVisionPermission()`.
+    pub const CONFIRM_STEREO_VISION_PERMISSION: u32 = 1013;
+    /// `GetSafetyLevel() -> u32`.
+    pub const GET_SAFETY_LEVEL: u32 = 1014;
     /// `IsRestrictionEnabled() -> bool`.
     pub const IS_RESTRICTION_ENABLED: u32 = 1031;
+    /// `GetCurrentSettings() -> RestrictionSettings (0x20)`.
+    pub const GET_CURRENT_SETTINGS: u32 = 1035;
+    /// `IsStereoVisionPermitted() -> bool`.
+    pub const IS_STEREO_VISION_PERMITTED: u32 = 1065;
 }
 
 mod rc {
@@ -93,8 +105,11 @@ impl ParentalControl {
 impl IpcService for ParentalControl {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            // Begin a session -- no host state to set up.
-            command::INITIALIZE => ServiceReply::ok(vec![]),
+            // Begin a session / confirm unrestricted capabilities.
+            command::INITIALIZE
+            | command::CONFIRM_LAUNCH_APPLICATION_PERMISSION
+            | command::CONFIRM_SNS_POST_PERMISSION
+            | command::CONFIRM_STEREO_VISION_PERMISSION => ServiceReply::ok(vec![]),
             command::CHECK_FREE_COMMUNICATION_PERMISSION => {
                 if self.restrictions_enabled {
                     ServiceReply::err(rc::FREE_COMMUNICATION_DISABLED)
@@ -102,8 +117,13 @@ impl IpcService for ParentalControl {
                     ServiceReply::ok(vec![])
                 }
             }
+            command::GET_SAFETY_LEVEL => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
             command::IS_RESTRICTION_ENABLED => {
                 ServiceReply::ok(vec![u8::from(self.restrictions_enabled)])
+            }
+            command::GET_CURRENT_SETTINGS => ServiceReply::ok(vec![0u8; 0x20]),
+            command::IS_STEREO_VISION_PERMITTED => {
+                ServiceReply::ok(vec![u8::from(!self.restrictions_enabled)])
             }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }

@@ -218,7 +218,9 @@ impl Ncz {
         let need = out.len() - written;
         match &self.compression {
             NczCompression::Block {
-                block_size, blocks, ..
+                block_size,
+                decompressed_size,
+                blocks,
             } => {
                 let mut pos = payload_off;
                 let mut dst_pos = written;
@@ -232,11 +234,22 @@ impl Ncz {
                     let comp = ncz_data
                         .get(file_off..file_off + comp_len)
                         .ok_or(NszError::MalformedNcz)?;
-                    let decomp = if comp_len == *block_size {
-                        // Uncompressed literal block fallback per NCZBLOCK spec.
+                    let block_start = (blk_idx as u64).saturating_mul(*block_size as u64);
+                    let expected_uncomp = usize::try_from(
+                        decompressed_size
+                            .saturating_sub(block_start)
+                            .min(*block_size as u64),
+                    )
+                    .unwrap_or(*block_size);
+                    // Uncompressed literal block fallback per NCZBLOCK spec, including
+                    // final tail blocks whose uncompressed length < block_size.
+                    let is_zstd_frame = comp.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]);
+                    let decomp = if comp_len == *block_size
+                        || (comp_len == expected_uncomp && !is_zstd_frame)
+                    {
                         comp.to_vec()
                     } else {
-                        zstd::bulk::decompress(comp, *block_size)
+                        zstd::bulk::decompress(comp, expected_uncomp.max(*block_size))
                             .map_err(|e| NszError::Zstd(e.to_string()))?
                     };
                     let take = (decomp.len().saturating_sub(blk_in)).min(out.len() - dst_pos);
@@ -314,18 +327,28 @@ impl Ncz {
                 }
             }
             NczCompression::Block {
-                block_size, blocks, ..
+                block_size,
+                decompressed_size,
+                blocks,
             } => {
-                for &(file_off, comp_len) in blocks {
+                for (blk_idx, &(file_off, comp_len)) in blocks.iter().enumerate() {
                     let comp = ncz_data
                         .get(file_off..file_off + comp_len)
                         .ok_or(NszError::MalformedNcz)?;
-                    if comp_len == *block_size {
+                    let block_start = (blk_idx as u64).saturating_mul(*block_size as u64);
+                    let expected_uncomp = usize::try_from(
+                        decompressed_size
+                            .saturating_sub(block_start)
+                            .min(*block_size as u64),
+                    )
+                    .unwrap_or(*block_size);
+                    let is_zstd_frame = comp.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]);
+                    if comp_len == *block_size || (comp_len == expected_uncomp && !is_zstd_frame) {
                         out.write_all(comp)
                             .map_err(|e| NszError::Zstd(e.to_string()))?;
                         written = written.saturating_add(comp.len() as u64);
                     } else {
-                        let decomp = zstd::bulk::decompress(comp, *block_size)
+                        let decomp = zstd::bulk::decompress(comp, expected_uncomp.max(*block_size))
                             .map_err(|e| NszError::Zstd(e.to_string()))?;
                         out.write_all(&decomp)
                             .map_err(|e| NszError::Zstd(e.to_string()))?;
@@ -360,7 +383,7 @@ impl Ncz {
     pub fn apply_section_crypto(&self, nca_offset: u64, buf: &mut [u8]) {
         let range_end = nca_offset.saturating_add(buf.len() as u64);
         for sec in &self.sections {
-            if sec.crypto_type != 3 {
+            if sec.crypto_type != 3 && sec.crypto_type != 4 {
                 continue;
             }
             let sec_end = sec.offset.saturating_add(sec.size);

@@ -707,8 +707,7 @@ impl BufferManager {
             self.transform_feedback_buffers_dirty = false;
 
             if capabilities.supports_transform_feedback {
-                let mut tfbs =
-                    vec![BufferRange::EMPTY; constants::TOTAL_TRANSFORM_FEEDBACK_BUFFERS];
+                let mut tfbs = [BufferRange::EMPTY; constants::TOTAL_TRANSFORM_FEEDBACK_BUFFERS];
 
                 for index in 0..constants::TOTAL_TRANSFORM_FEEDBACK_BUFFERS {
                     let tfb = &self.transform_feedback_buffers[index];
@@ -726,10 +725,10 @@ impl BufferManager {
             } else if self.has_transform_feedback_outputs {
                 let alignment = capabilities.storage_buffer_offset_alignment as u64;
 
-                let mut buffers = vec![
-                    BufferAssignment::new(0, BufferRange::EMPTY);
-                    constants::TOTAL_TRANSFORM_FEEDBACK_BUFFERS
-                ];
+                let mut buffers =
+                    std::array::from_fn::<_, { constants::TOTAL_TRANSFORM_FEEDBACK_BUFFERS }, _>(
+                        |_| BufferAssignment::new(0, BufferRange::EMPTY),
+                    );
 
                 for index in 0..constants::TOTAL_TRANSFORM_FEEDBACK_BUFFERS {
                     let tfb = &self.transform_feedback_buffers[index];

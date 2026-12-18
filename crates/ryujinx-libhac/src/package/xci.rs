@@ -90,6 +90,32 @@ impl Xci {
             .iter()
             .filter(|e| Path::new(&e.name).extension() == Some("nca".as_ref()))
     }
+
+    /// Iterates the `.ncz` (Zstd-compressed NCA) entries in the secure partition
+    /// of an XCZ gamecard image.
+    pub fn ncz_entries(&self) -> impl Iterator<Item = &PartitionEntry> {
+        self.secure
+            .entries()
+            .iter()
+            .filter(|e| Path::new(&e.name).extension() == Some("ncz".as_ref()))
+    }
+
+    /// Iterates both `.nca` and `.ncz` content entries in the secure partition
+    /// (supports both standard `.xci` and compressed `.xcz` images).
+    pub fn content_entries(&self) -> impl Iterator<Item = &PartitionEntry> {
+        self.secure.entries().iter().filter(|e| {
+            matches!(
+                Path::new(&e.name).extension().and_then(|s| s.to_str()),
+                Some("nca" | "ncz")
+            )
+        })
+    }
+
+    /// Returns `true` if the secure partition contains any `.ncz` entries (`.xcz`).
+    #[must_use]
+    pub fn is_xcz(&self) -> bool {
+        self.ncz_entries().next().is_some()
+    }
 }
 
 #[cfg(test)]

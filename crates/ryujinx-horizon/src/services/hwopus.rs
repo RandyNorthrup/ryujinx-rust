@@ -166,17 +166,22 @@ impl HardwareOpusDecoder {
         reset: bool,
         with_perf: bool,
     ) -> ServiceReply {
-        let Some(input_desc) = ctx.request.send_buffers.first() else {
+        let Some((in_addr, in_size)) = ctx.request.in_buffer(0) else {
             return ServiceReply::err(rc::INVALID_LENGTH);
         };
-        let Some(output_desc) = ctx.request.recv_buffers.first() else {
+        let Some((out_addr, out_size)) = ctx.request.out_buffer(0) else {
             return ServiceReply::err(rc::INVALID_LENGTH);
         };
 
-        let input_len = usize::try_from(input_desc.size).unwrap_or(0);
-        let output_len = usize::try_from(output_desc.size).unwrap_or(0);
-        let mut input = vec![0u8; input_len];
-        self.memory.read(input_desc.address, &mut input);
+        let input_len = usize::try_from(in_size).unwrap_or(0);
+        let output_len = usize::try_from(out_size).unwrap_or(0);
+        let input = if let Some(data) = ctx.request.send_data.first().filter(|d| !d.is_empty()) {
+            data.clone()
+        } else {
+            let mut buf = vec![0u8; input_len];
+            self.memory.read(in_addr, &mut buf);
+            buf
+        };
         let mut pcm = vec![0i16; output_len / 2];
 
         match self.decoder.decode_interleaved(&input, &mut pcm, reset) {
@@ -187,11 +192,25 @@ impl HardwareOpusDecoder {
                 for &sample in &pcm[..written] {
                     bytes.extend_from_slice(&sample.to_le_bytes());
                 }
-                self.memory.write(output_desc.address, &bytes);
+                if out_addr != 0 {
+                    self.memory.write(out_addr, &bytes);
+                }
 
                 let consumed = u32::try_from(result.consumed).unwrap_or(0);
                 let samples = u32::try_from(result.samples).unwrap_or(0);
-                ServiceReply::ok(decode_reply(consumed, samples, with_perf))
+                ServiceReply {
+                    recv_data: if ctx
+                        .request
+                        .recv_buffers
+                        .first()
+                        .is_none_or(|b| b.address == 0)
+                    {
+                        bytes
+                    } else {
+                        Vec::new()
+                    },
+                    ..ServiceReply::ok(decode_reply(consumed, samples, with_perf))
+                }
             }
             Err(error) => ServiceReply::err(codec_result(error)),
         }
@@ -338,15 +357,19 @@ impl HardwareOpusDecoderManager {
         ServiceReply::ok(size.to_le_bytes().to_vec())
     }
 
-    /// Reads the multi-stream parameter block from the request's pointer buffer.
+    /// Reads the multi-stream parameter block from the request's pointer/in buffer.
     fn read_multistream_parameter(
         &self,
         ctx: &ServiceContext,
         ex: bool,
     ) -> Option<MultiStreamParameter> {
-        let descriptor = ctx.request.send_statics.first()?;
-        let mut block = vec![0u8; MultiStreamParameter::size(ex)];
-        self.memory.read(descriptor.address, &mut block);
+        let size = MultiStreamParameter::size(ex);
+        if let Some(data) = ctx.request.send_data.first().filter(|d| d.len() >= size) {
+            return MultiStreamParameter::from_bytes(&data[..size], ex);
+        }
+        let (addr, _) = ctx.request.in_buffer(0)?;
+        let mut block = vec![0u8; size];
+        self.memory.read(addr, &mut block);
         MultiStreamParameter::from_bytes(&block, ex)
     }
 

@@ -242,20 +242,17 @@ impl GPFifoClass {
         let address = self.semaphore_address();
         let mut value = self.state.state().semaphore_c as i32;
         let operation = self.semaphored_operation();
+        let is_sixteen_bytes =
+            self.semaphored_release_size() == SemaphoredReleaseSize::SixteenBytes;
 
-        if self.semaphored_release_size() == SemaphoredReleaseSize::SixteenBytes {
-            // SAFETY: Writing fixed-size values to GPU-mapped memory.
-            unsafe {
-                memory.write_val(address + 4, 0i32);
-                memory.write_val(address + 8, timestamp);
-            }
-        }
-
-        // TODO: Acquire operations (Wait), interrupts for invalid combinations.
         match operation {
             Some(SemaphoredOperation::Release) => {
-                // SAFETY: Writing payload to GPU-mapped semaphore address.
+                // SAFETY: Writing payload (and optional 16-byte timestamp) to GPU-mapped memory.
                 unsafe {
+                    if is_sixteen_bytes {
+                        memory.write_val(address + 4, 0i32);
+                        memory.write_val(address + 8, timestamp);
+                    }
                     memory.write_val(address, value);
                 }
             }
@@ -299,12 +296,46 @@ impl GPFifoClass {
                     }
                 }
 
-                // SAFETY: Writing reduced value to GPU-mapped semaphore address.
+                // SAFETY: Writing reduced value (and optional 16-byte timestamp) to GPU-mapped memory.
                 unsafe {
+                    if is_sixteen_bytes {
+                        memory.write_val(address + 4, 0i32);
+                        memory.write_val(address + 8, timestamp);
+                    }
                     memory.write_val(address, value);
                 }
             }
-            _ => {}
+            Some(
+                op @ (SemaphoredOperation::Acquire
+                | SemaphoredOperation::AcqGeq
+                | SemaphoredOperation::AcqAnd),
+            ) => {
+                // Bounded wait for CPU/cross-channel semaphore release without
+                // clobbering guest memory.
+                let signed = self.semaphored_format() == SemaphoredFormat::Signed;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+                while memory.is_mapped(address) {
+                    // SAFETY: Reading 32-bit semaphore word from GPU-mapped memory.
+                    let mem: i32 = unsafe { memory.read_val(address, false) };
+                    let satisfied = match op {
+                        SemaphoredOperation::Acquire => mem == value,
+                        SemaphoredOperation::AcqGeq => {
+                            if signed {
+                                mem.wrapping_sub(value) >= 0
+                            } else {
+                                (mem as u32) >= (value as u32)
+                            }
+                        }
+                        SemaphoredOperation::AcqAnd => (mem & value) != 0,
+                        _ => true,
+                    };
+                    if satisfied || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            None => {}
         }
     }
 

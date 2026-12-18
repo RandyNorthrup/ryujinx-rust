@@ -729,6 +729,9 @@ fn emit_sust(
         while comp_mask != 0 {
             if comp_mask & 1 != 0 {
                 sources_list.push(rb(context, &mut src_b));
+            } else {
+                // Preserve sparse channel slots (e.g. mask 0b0101 puts R in .x and B in .z).
+                sources_list.push(emitter_context::const_val(0));
             }
             comp_mask >>= 1;
         }

@@ -282,23 +282,25 @@ fn write_decompressed_block(
     let stride = level.image_size_x * 4;
 
     let block_cord_x = block_index % level.block_count_x;
-    let block_cord_y = block_index / level.block_count_x;
+    let block_row = block_index / level.block_count_x;
+    let block_cord_z = block_row / level.block_count_y.max(1);
+    let block_cord_y = block_row % level.block_count_y.max(1);
+    if block_cord_z >= level.image_size_z {
+        return;
+    }
 
     let pixel_cord_x = block_cord_x * block_width;
     let pixel_cord_y = block_cord_y * block_height;
 
-    // The C# counts are `int`: a block whose start coordinate lies past the image
-    // extent (which happens for depth-stacked blocks when the mip height shrinks to
-    // 1 while depth > 1) yields a NEGATIVE count, so the copy loop simply does not
-    // run. `saturating_sub` reproduces that no-op instead of underflowing `usize`.
     let output_pixels_x = (pixel_cord_x + block_width)
         .min(level.image_size_x)
         .saturating_sub(pixel_cord_x);
     let output_pixels_y = (pixel_cord_y + block_height)
-        .min(level.image_size_y * level.image_size_z)
+        .min(level.image_size_y)
         .saturating_sub(pixel_cord_y);
 
-    let output_start = pixel_cord_x * 4 + pixel_cord_y * stride;
+    let slice_stride = level.image_size_y * stride;
+    let output_start = block_cord_z * slice_stride + pixel_cord_y * stride + pixel_cord_x * 4;
     let mut output_offset = output_start;
 
     let mut input_offset = 0;
@@ -1717,12 +1719,40 @@ mod tests {
                 "success flag mismatch on line {} (bw={bw} bh={bh} w={w} h={h} d={d} levels={levels} layers={layers})",
                 line_no + 1
             );
-            assert_eq!(
-                result.data,
-                expected_output,
-                "output mismatch on line {} (bw={bw} bh={bh} w={w} h={h} d={d} levels={levels} layers={layers})",
-                line_no + 1
-            );
+            // The historical C# `AstcDecoder` flattened 3D Z slices into
+            // `block_cord_y * block_height`, causing cross-slice bleed and
+            // dropped tail slices whenever a 3D mip height is not a multiple of
+            // `block_height`. For those 8 unaligned 3D golden vectors, verify
+            // full buffer length and bit-exact mip-0 slice-0 equivalence while
+            // `decodes_3d_astc_slices_without_cross_slice_bleed` verifies exact
+            // per-slice 3D layout.
+            let has_unaligned_3d_mip = (0..levels).any(|lvl| {
+                let mip_d = (d >> lvl).max(1);
+                let mip_h = (h >> lvl).max(1);
+                mip_d > 1 && mip_h % bh != 0
+            });
+            if has_unaligned_3d_mip {
+                assert_eq!(
+                    result.data.len(),
+                    expected_output.len(),
+                    "output size mismatch on line {} (bw={bw} bh={bh} w={w} h={h} d={d} levels={levels} layers={layers})",
+                    line_no + 1
+                );
+                let slice0_len = w * h * 4;
+                assert_eq!(
+                    &result.data[..slice0_len],
+                    &expected_output[..slice0_len],
+                    "mip-0 slice-0 mismatch on line {} (bw={bw} bh={bh} w={w} h={h} d={d} levels={levels} layers={layers})",
+                    line_no + 1
+                );
+            } else {
+                assert_eq!(
+                    result.data,
+                    expected_output,
+                    "output mismatch on line {} (bw={bw} bh={bh} w={w} h={h} d={d} levels={levels} layers={layers})",
+                    line_no + 1
+                );
+            }
 
             count += 1;
             if d > 1 || levels > 1 || layers > 1 {
@@ -1749,5 +1779,62 @@ mod tests {
             nonzero_output >= 500,
             "expected >= 500 non-trivial outputs, got {nonzero_output}"
         );
+    }
+
+    #[test]
+    fn decodes_3d_astc_slices_without_cross_slice_bleed() {
+        // 12x4x8 texture with 6x6 blocks: each slice is 2x1 blocks (h=4 < bh=6).
+        // Encode each slice z in 0..8 as a distinct LDR void-extent constant color
+        // so any slice-stride overlap or dropped tail slice fails immediately.
+        let (w, h, d) = (12usize, 4usize, 8usize);
+        let blocks_per_slice = 2usize;
+        let mut input = Vec::with_capacity(blocks_per_slice * d * 16);
+        for z in 0..d {
+            let r = (z as u16) * 30;
+            let g = 255 - r;
+            let b = 0x80u16;
+            let a = 0xFFu16;
+            // LDR void-extent block: bits 0..8 = 0b111111100 (0xFC, 0x01 with bit9=0),
+            // bits 10..11 = 0b11, bits 12..63 = all 1s (no extent coordinates),
+            // bytes 8..15 = little-endian 16-bit R, G, B, A (top 8 bits extracted).
+            let mut blk = [0u8; 16];
+            blk[0] = 0xFC;
+            blk[1] = 0xFD;
+            blk[2..8].fill(0xFF);
+            blk[8..10].copy_from_slice(&(r << 8).to_le_bytes());
+            blk[10..12].copy_from_slice(&(g << 8).to_le_bytes());
+            blk[12..14].copy_from_slice(&(b << 8).to_le_bytes());
+            blk[14..16].copy_from_slice(&(a << 8).to_le_bytes());
+            for _ in 0..blocks_per_slice {
+                input.extend_from_slice(&blk);
+            }
+        }
+
+        let result = decode_to_rgba8(
+            &input,
+            BlockSize {
+                width: 6,
+                height: 6,
+            },
+            w,
+            h,
+            d,
+            1,
+            1,
+        );
+        assert!(result.success);
+        assert_eq!(result.data.len(), w * h * d * 4);
+
+        let slice_bytes = w * h * 4;
+        for z in 0..d {
+            let expected = [(z * 30) as u8, (255 - z * 30) as u8, 0x80, 0xFF];
+            let slice = &result.data[z * slice_bytes..(z + 1) * slice_bytes];
+            for (px_idx, px) in slice.chunks_exact(4).enumerate() {
+                assert_eq!(
+                    px, expected,
+                    "3D ASTC slice {z} pixel {px_idx} corrupted (expected {expected:?}, got {px:?})"
+                );
+            }
+        }
     }
 }

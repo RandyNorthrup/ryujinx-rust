@@ -454,10 +454,13 @@ fn remix_frame(src: &[f32], dst: &mut [f32], gain: f32) {
             *d = s * gain;
         }
     } else if in_ch == 6 && out_ch == 2 {
-        // Standard ITU-R BS.775 5.1 -> stereo downmix (FL, FR, FC, LFE, RL, RR).
-        let center = src[2] * CENTER_SURROUND_COEFF;
-        let left = src[4].mul_add(CENTER_SURROUND_COEFF, src[0] + center);
-        let right = src[5].mul_add(CENTER_SURROUND_COEFF, src[1] + center);
+        // Standard ITU-R BS.775 5.1 -> stereo downmix (FL, FR, FC, LFE, RL, RR)
+        // with LFE (-6 dB * 0.707) and headroom normalization to prevent hard clipping.
+        const LFE_COEFF: f32 = 0.5 * CENTER_SURROUND_COEFF;
+        const NORM: f32 = 1.0 / (1.0 + 2.0 * CENTER_SURROUND_COEFF + LFE_COEFF);
+        let center_lfe = src[2].mul_add(CENTER_SURROUND_COEFF, src[3] * LFE_COEFF);
+        let left = src[4].mul_add(CENTER_SURROUND_COEFF, src[0] + center_lfe) * NORM;
+        let right = src[5].mul_add(CENTER_SURROUND_COEFF, src[1] + center_lfe) * NORM;
         dst[0] = left.clamp(-1.0, 1.0) * gain;
         dst[1] = right.clamp(-1.0, 1.0) * gain;
     } else if in_ch == 1 {
@@ -717,9 +720,12 @@ mod tests {
         let src = [0.25, -0.25, 0.5, 0.1, 0.2, -0.4];
         let mut dst = [0.0f32; 2];
         super::remix_frame(&src, &mut dst, 0.5);
-        let c = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
-        let expected_l = 0.2f32.mul_add(std::f32::consts::FRAC_1_SQRT_2, 0.25 + c) * 0.5;
-        let expected_r = (-0.4f32).mul_add(std::f32::consts::FRAC_1_SQRT_2, -0.25 + c) * 0.5;
+        let c_s = std::f32::consts::FRAC_1_SQRT_2;
+        let lfe_c = 0.5 * c_s;
+        let norm = 1.0 / (2.0f32.mul_add(c_s, 1.0) + lfe_c);
+        let center_lfe = 0.5f32.mul_add(c_s, 0.1 * lfe_c);
+        let expected_l = 0.2f32.mul_add(c_s, 0.25 + center_lfe) * norm * 0.5;
+        let expected_r = (-0.4f32).mul_add(c_s, -0.25 + center_lfe) * norm * 0.5;
         assert!((dst[0] - expected_l).abs() < 1e-6);
         assert!((dst[1] - expected_r).abs() < 1e-6);
     }

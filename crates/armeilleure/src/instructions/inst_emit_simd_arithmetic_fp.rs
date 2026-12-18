@@ -23,7 +23,7 @@
     clippy::zero_prefixed_literal
 )]
 
-use crate::intermediate_repr::Intrinsic;
+use crate::intermediate_repr::{Intrinsic, OperandType};
 use crate::translation::ArmEmitterContext;
 
 use super::inst_emit_helper::get_vec;
@@ -154,16 +154,37 @@ pub fn emit_fadd_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_faddp_s(ctx: &mut ArmEmitterContext) {
     let op = read_simd_op(ctx);
+    let n = get_vec(ctx, op.rn as i32);
 
     if (op.size & 1) == 0 {
-        let n = get_vec(ctx, op.rn as i32);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_HADDPS, &[n, n]);
+        let e0 = ctx.ctx.vector_extract(OperandType::FP32, n, 0);
+        let e1 = ctx.ctx.vector_extract(OperandType::FP32, n, 1);
+        let zero = ctx.ctx.vector_zero();
+        let v0 = ctx.ctx.vector_insert(zero, e0, 0);
+        let v1 = ctx.ctx.vector_insert(zero, e1, 0);
+        let res = emit_sse41_process_nans_op_f(
+            ctx,
+            |c, o1, o2| c.ctx.add_intrinsic(Intrinsic::X86_ADDSS, &[o1, o2]),
+            true,
+            Some(v0),
+            Some(v1),
+        );
         let res = ctx.ctx.vector_zero_upper96(res);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
     } else {
-        let n = get_vec(ctx, op.rn as i32);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_HADDPD, &[n, n]);
+        let e0 = ctx.ctx.vector_extract(OperandType::FP64, n, 0);
+        let e1 = ctx.ctx.vector_extract(OperandType::FP64, n, 1);
+        let zero = ctx.ctx.vector_zero();
+        let v0 = ctx.ctx.vector_insert(zero, e0, 0);
+        let v1 = ctx.ctx.vector_insert(zero, e1, 0);
+        let res = emit_sse41_process_nans_op_f(
+            ctx,
+            |c, o1, o2| c.ctx.add_intrinsic(Intrinsic::X86_ADDSD, &[o1, o2]),
+            true,
+            Some(v0),
+            Some(v1),
+        );
         let res = ctx.ctx.vector_zero_upper64(res);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);

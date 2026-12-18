@@ -133,10 +133,6 @@ fn emit_ldr_ex(ctx: &mut ArmEmitterContext, acc_type: AccessType, pair: bool) {
         _ => panic!("emit_ldr_ex: expected MemEx opcode"),
     };
 
-    if acc_type.is_ordered() {
-        emit_barrier(ctx);
-    }
-
     let address = get_int_or_sp(ctx, op.mem.rn as i32);
     let address = ctx.ctx.copy(address);
 
@@ -167,6 +163,12 @@ fn emit_ldr_ex(ctx: &mut ArmEmitterContext, acc_type: AccessType, pair: bool) {
         let value = emit_load_exclusive(ctx, address, acc_type.is_exclusive(), op.mem.size as i32);
         set_int_or_zr(ctx, op.mem.rt as i32, value);
     }
+
+    // Load-acquire (`LDAR`/`LDAXR`/`LDAXP`) prevents subsequent accesses from
+    // being reordered before the load.
+    if acc_type.is_ordered() {
+        emit_barrier(ctx);
+    }
 }
 
 fn emit_str_ex(ctx: &mut ArmEmitterContext, acc_type: AccessType, pair: bool) {
@@ -175,6 +177,12 @@ fn emit_str_ex(ctx: &mut ArmEmitterContext, acc_type: AccessType, pair: bool) {
         OpCode::MemEx(v) => v,
         _ => panic!("emit_str_ex: expected MemEx opcode"),
     };
+
+    // Store-release (`STLR`/`STLXR`/`STLXP`) ensures all prior memory accesses
+    // are globally visible before the store.
+    if acc_type.is_ordered() {
+        emit_barrier(ctx);
+    }
 
     let address = get_int_or_sp(ctx, op.mem.rn as i32);
     let address = ctx.ctx.copy(address);
@@ -188,9 +196,12 @@ fn emit_str_ex(ctx: &mut ArmEmitterContext, acc_type: AccessType, pair: bool) {
         let t2 = get_int_or_zr(ctx, op.rt2 as i32);
 
         let value = if size == 2 {
+            // Zero-extend low 32 bits of `Xt` so stale upper bits do not corrupt `Wt2 << 32`.
+            let t_lo32 = ctx.ctx.convert_i64_to_i32(t);
+            let t_lo = ctx.ctx.zero_extend32(OperandType::I64, t_lo32);
             let shift = ctx.ctx.const_i32(32);
             let shifted = ctx.ctx.shift_left(t2, shift);
-            ctx.ctx.bitwise_or(t, shifted)
+            ctx.ctx.bitwise_or(t_lo, shifted)
         } else {
             let zero = ctx.ctx.vector_zero();
             let v = ctx.ctx.vector_insert(zero, t, 0);

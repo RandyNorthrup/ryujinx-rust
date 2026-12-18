@@ -25,6 +25,8 @@ use ryujinx_graphics_shader::texture_handle;
 
 use crate::constants::TEXTURE_HANDLE_SIZE_IN_BYTES;
 
+use super::ITextureDescriptor;
+use super::format_table;
 use super::sampler::Sampler;
 use super::sampler_pool::SamplerPool;
 use super::sampler_pool_cache::SamplerPoolCache;
@@ -979,25 +981,40 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                     // Sampler is optional (matches C# `TextureBindingsManager`:
                     // `texelFetch`/`TLD` and buffer textures may have no valid
                     // sampler entry; the backend binds a default/dummy sampler).
-                    let host_sampler = sampler_pool
+                    let sampler_opt = sampler_pool
                         .as_deref_mut()
-                        .and_then(|sp| sp.get(sampler_id))
-                        .map(|s| s.get_host_sampler(false));
+                        .and_then(|sp| sp.get(sampler_id));
+                    let allow_srgb = sampler_opt.is_none_or(Sampler::is_srgb);
+                    let host_sampler = sampler_opt.map(|s| s.get_host_sampler(false));
 
-                    let did_bind = texture.with_target_host_texture(info.target, |host| {
-                        if let Some(host) = host {
-                            pipeline.set_texture_and_sampler(
-                                stage,
-                                info.binding,
-                                host,
-                                host_sampler,
-                            );
-                            true
-                        } else {
-                            pipeline.unbind_texture(stage, info.binding);
-                            false
-                        }
-                    });
+                    // Maxwell samplers can disable sRGB decoding on an sRGB TIC via
+                    // Word0 bit 13 (`!sampler.is_srgb()`). Match C# `TexturePool.GetForBinding`
+                    // by binding a non-sRGB format view when sRGB decoding is cleared.
+                    let format_override = if !allow_srgb && descriptor.unpack_srgb() {
+                        format_table::try_get_texture_format(descriptor.unpack_format(), false)
+                            .map(|fi| fi.format)
+                    } else {
+                        None
+                    };
+
+                    let did_bind = texture.with_target_and_format_host_texture(
+                        info.target,
+                        format_override,
+                        |host| {
+                            if let Some(host) = host {
+                                pipeline.set_texture_and_sampler(
+                                    stage,
+                                    info.binding,
+                                    host,
+                                    host_sampler,
+                                );
+                                true
+                            } else {
+                                pipeline.unbind_texture(stage, info.binding);
+                                false
+                            }
+                        },
+                    );
                     stage_singles[index] = Some(CachedSingleTexture {
                         packed,
                         inv_seq: texture.invalidated_sequence(),

@@ -18,6 +18,8 @@ use ryujinx_graphics_video::vp8::{Vp8Decoder, Vp8PictureInfo};
 /// A libavcodec-backed VP8 decoder.
 pub struct FfmpegVp8Decoder {
     inner: FfmpegDecoder,
+    last_width: u16,
+    last_height: u16,
 }
 
 impl FfmpegVp8Decoder {
@@ -33,6 +35,8 @@ impl FfmpegVp8Decoder {
             .ok_or_else(|| FfmpegError::Unavailable("VP8: no codec id".to_owned()))?;
         Ok(Self {
             inner: FfmpegDecoder::new(codec_id, "VP8")?,
+            last_width: 0,
+            last_height: 0,
         })
     }
 
@@ -55,6 +59,16 @@ impl Vp8Decoder for FfmpegVp8Decoder {
         output: &mut FrameBuffer,
         bitstream: &[u8],
     ) -> bool {
+        if picture_info.key_frame
+            && (picture_info.frame_width != self.last_width
+                || picture_info.frame_height != self.last_height)
+        {
+            if self.last_width != 0 || self.last_height != 0 {
+                self.inner.reset();
+            }
+            self.last_width = picture_info.frame_width;
+            self.last_height = picture_info.frame_height;
+        }
         let mut frame = reconstruct_frame_header(picture_info);
         frame.extend_from_slice(bitstream);
         self.inner.decode_into(output, &frame)

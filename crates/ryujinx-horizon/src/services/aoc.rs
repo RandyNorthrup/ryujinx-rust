@@ -65,6 +65,8 @@ pub struct AddOnContentManager {
     application_title_id: u64,
     /// Shared slot holding the running application's program id (updated on `bind_application`).
     program_id: ProgramIdSlot,
+    /// Shared slot holding the NACP `AddOnContentBaseId` (`0` = fallback to `title_id + 0x1000`).
+    aoc_base_id: ProgramIdSlot,
     /// Shared registry of installed DLC title IDs.
     aoc_titles: SharedAocRegistry,
     /// The add-on-content-list-changed event, re-vended on each `GetAddOnContentListChangedEvent`.
@@ -86,6 +88,7 @@ impl AddOnContentManager {
         Self {
             application_title_id,
             program_id: Arc::new(Mutex::new(application_title_id)),
+            aoc_base_id: Arc::new(Mutex::new(0)),
             aoc_titles: Arc::new(Mutex::new(Vec::new())),
             list_changed_event: ServiceEvent::new(),
             pending_events: Vec::new(),
@@ -99,10 +102,19 @@ impl AddOnContentManager {
         Self {
             application_title_id: 0,
             program_id,
+            aoc_base_id: Arc::new(Mutex::new(0)),
             aoc_titles,
             list_changed_event: ServiceEvent::new(),
             pending_events: Vec::new(),
         }
+    }
+
+    /// Attach a shared NACP `AddOnContentBaseId` slot (used when a title's
+    /// `control.nacp` specifies a custom DLC base ID distinct from `title_id + 0x1000`).
+    #[must_use]
+    pub fn with_aoc_base_id(mut self, aoc_base_id: ProgramIdSlot) -> Self {
+        self.aoc_base_id = aoc_base_id;
+        self
     }
 
     fn current_app_id(&self) -> u64 {
@@ -113,9 +125,18 @@ impl AddOnContentManager {
         }
     }
 
+    fn effective_base_id(&self, app_id: u64) -> u64 {
+        let nacp_base = *self.aoc_base_id.lock();
+        if nacp_base != 0 && (app_id == 0 || app_id == self.current_app_id()) {
+            nacp_base
+        } else {
+            base_id(app_id)
+        }
+    }
+
     /// Returns sorted 0-based AOC indices (`dlc_tid - base_id`) belonging to `app_id`.
     fn indices_for(&self, app_id: u64) -> Vec<u32> {
-        let base = base_id(app_id);
+        let base = self.effective_base_id(app_id);
         let mut indices: Vec<u32> = self
             .aoc_titles
             .lock()
@@ -166,21 +187,27 @@ impl IpcService for AddOnContentManager {
                 let start = read_u32(ctx.input, 0) as usize;
                 let max_count = read_u32(ctx.input, 4) as usize;
                 let indices = self.indices_for(self.current_app_id());
-                list_reply(&indices, start, max_count)
+                let out_cap = ctx.request.out_buffer(0).map(|(_, sz)| sz);
+                list_reply(&indices, start, max_count, out_cap)
             }
             command::LIST_BY_APPLICATION_ID => {
                 let app_id = read_u64(ctx.input);
                 let start = read_u32(ctx.input, 8) as usize;
                 let max_count = read_u32(ctx.input, 12) as usize;
                 let indices = self.indices_for(app_id);
-                list_reply(&indices, start, max_count)
+                let out_cap = ctx.request.out_buffer(0).map(|(_, sz)| sz);
+                list_reply(&indices, start, max_count, out_cap)
             }
-            command::BASE_ID => {
-                ServiceReply::ok(base_id(self.current_app_id()).to_le_bytes().to_vec())
-            }
-            command::BASE_ID_BY_APPLICATION_ID => {
-                ServiceReply::ok(base_id(read_u64(ctx.input)).to_le_bytes().to_vec())
-            }
+            command::BASE_ID => ServiceReply::ok(
+                self.effective_base_id(self.current_app_id())
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            command::BASE_ID_BY_APPLICATION_ID => ServiceReply::ok(
+                self.effective_base_id(read_u64(ctx.input))
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
             // Prepare / notify / mount-status: nothing to do host-side (no DLC).
             command::PREPARE
             | command::PREPARE_BY_APPLICATION_ID
@@ -219,10 +246,19 @@ fn read_u32(input: &[u8], offset: usize) -> u32 {
         .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-/// Build the `ListAddOnContent` reply `(u32 count, buffer<u32>)`.
-fn list_reply(indices: &[u32], start: usize, max_count: usize) -> ServiceReply {
+/// Build the `ListAddOnContent` reply `(u32 count, buffer<u32>)`, clamped to
+/// the caller's receive buffer capacity when present.
+fn list_reply(
+    indices: &[u32],
+    start: usize,
+    max_count: usize,
+    out_buf_bytes: Option<u64>,
+) -> ServiceReply {
     let slice = indices.get(start..).unwrap_or(&[]);
-    let take = slice.len().min(max_count);
+    let buf_cap = out_buf_bytes.filter(|&sz| sz > 0).map_or(usize::MAX, |sz| {
+        usize::try_from(sz / 4).unwrap_or(usize::MAX)
+    });
+    let take = slice.len().min(max_count).min(buf_cap);
     let mut recv_data = Vec::with_capacity(take * 4);
     for &idx in &slice[..take] {
         recv_data.extend_from_slice(&idx.to_le_bytes());

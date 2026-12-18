@@ -560,12 +560,8 @@ pub fn dispatch(context: &mut EmitterContext, op: &InstOp) {
         InstName::Vote => inst_emit_warp::vote(context),
 
         // -- Unimplemented (stub) ---------------------------------------------
-        InstName::AtomCas => {
-            context.log("Shader instruction AtomCas is not implemented.");
-        }
-        InstName::AtomsCas => {
-            context.log("Shader instruction AtomsCas is not implemented.");
-        }
+        InstName::AtomCas => inst_emit_memory::atom_cas(context),
+        InstName::AtomsCas => inst_emit_memory::atoms_cas(context),
         InstName::B2r => {
             context.log("Shader instruction B2r is not implemented.");
         }
@@ -623,18 +619,14 @@ pub fn dispatch(context: &mut EmitterContext, op: &InstOp) {
         InstName::Pexit => {
             context.log("Shader instruction Pexit is not implemented.");
         }
-        InstName::Pixld => {
-            context.log("Shader instruction Pixld is not implemented.");
-        }
+        InstName::Pixld => inst_emit_attribute::pixld(context),
         InstName::Plongjmp => {
             context.log("Shader instruction Plongjmp is not implemented.");
         }
         InstName::Pret => {
             context.log("Shader instruction Pret is not implemented.");
         }
-        InstName::Prmt => {
-            context.log("Shader instruction Prmt is not implemented.");
-        }
+        InstName::Prmt => inst_emit_integer_arithmetic::prmt(context),
         InstName::R2b => {
             context.log("Shader instruction R2b is not implemented.");
         }

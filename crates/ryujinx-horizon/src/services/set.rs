@@ -126,6 +126,22 @@ impl IpcService for Set {
             ),
             // GetQuestFlag() -> bool: false (a retail, non-kiosk unit).
             cmd::GET_QUEST_FLAG => ServiceReply::ok(vec![0]),
+            // GetKeyboardLayout(7) -> u32 (`1` = EnglishUs).
+            7 => ServiceReply::ok(1u32.to_le_bytes().to_vec()),
+            // GetDeviceNickName(11) -> buffer<0x80> ("SwitchEmu").
+            11 => {
+                let mut out = vec![0u8; 0x80];
+                let name = b"SwitchEmu";
+                out[..name.len()].copy_from_slice(name);
+                if ctx.request.out_buffer(0).is_some() {
+                    ServiceReply {
+                        recv_data: out,
+                        ..ServiceReply::ok(vec![])
+                    }
+                } else {
+                    ServiceReply::ok(out)
+                }
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

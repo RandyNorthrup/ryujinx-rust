@@ -1180,6 +1180,20 @@ impl CommandRecorder {
         let fence = self.slots[idx].fence;
         let sub_id = self.slots[idx].submission_id;
 
+        // Flush any non-coherent host staging chunks written for this submission.
+        if let Some(chunk) = &self.active_staging {
+            if let Some(alloc) = &chunk.allocation {
+                device.flush_allocation(alloc, 0, chunk.offset as u64);
+            }
+        }
+        for chunk in &self.in_flight_staging {
+            if chunk.last_used_sub_id == sub_id {
+                if let Some(alloc) = &chunk.allocation {
+                    device.flush_allocation(alloc, 0, chunk.offset as u64);
+                }
+            }
+        }
+
         // SAFETY: `cmd` is recording and outside any render pass.
         unsafe { dev.end_command_buffer(cmd) }?;
 
@@ -1223,6 +1237,7 @@ impl CommandRecorder {
         self.bound_compute_push0 = (vk::PipelineLayout::null(), 0, 0);
         self.queued.push_back(idx);
         self.current_submission_id += 1;
+        device.set_current_submission_id_fast(self.current_submission_id);
         self.cb_generation += 1;
 
         self.reclaim(device, false)?;

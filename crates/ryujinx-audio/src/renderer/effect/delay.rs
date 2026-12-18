@@ -75,17 +75,16 @@ pub struct DelayEffect {
 }
 
 impl DelayEffect {
-    /// Creates a delay effect for the given parameters.
+    /// Creates a delay effect for the given parameters (1, 2, 4, or 6 channels).
     ///
     /// # Panics
     ///
-    /// Panics if `channel_count` is not 1 (mono) or 2 (stereo). The 4/6-channel
-    /// surround feedback routing is a follow-up.
+    /// Panics if `channel_count` is not 1, 2, 4, or 6.
     #[must_use]
     pub fn new(params: DelayParameters) -> Self {
         assert!(
-            matches!(params.channel_count, 1 | 2),
-            "delay supports mono and stereo"
+            matches!(params.channel_count, 1 | 2 | 4 | 6),
+            "delay supports 1, 2, 4, or 6 channels"
         );
         let mut lines = Vec::with_capacity(params.channel_count);
         for _ in 0..params.channel_count {
@@ -104,6 +103,22 @@ impl DelayEffect {
         };
         effect.update_gains();
         effect
+    }
+
+    /// Configured channel count.
+    #[must_use]
+    pub const fn channel_count(&self) -> usize {
+        self.params.channel_count
+    }
+
+    /// Dynamically updates delay parameters (time, gains, spread, low-pass)
+    /// without clearing delay-line contents. Mirrors C# `DelayState.UpdateParameter`.
+    pub fn update_parameter(&mut self, params: DelayParameters) {
+        self.params = params;
+        for line in &mut self.lines {
+            line.set_delay(params.delay_time_ms);
+        }
+        self.update_gains();
     }
 
     /// Recomputes the derived feedback/low-pass gains. Mirrors C#
@@ -134,11 +149,112 @@ impl DelayEffect {
     /// Panics if `channels.len()` does not match the configured channel count.
     pub fn process(&mut self, channels: &mut [&mut [f32]]) {
         assert_eq!(channels.len(), self.params.channel_count);
-        if channels.len() == 1 {
-            self.process_mono(channels[0]);
-        } else {
-            let (left, right) = channels.split_at_mut(1);
-            self.process_stereo(left[0], right[0]);
+        match channels.len() {
+            1 => self.process_mono(channels[0]),
+            2 => {
+                let (left, right) = channels.split_at_mut(1);
+                self.process_stereo(left[0], right[0]);
+            }
+            4 => self.process_quad(channels),
+            6 => self.process_surround_51(channels),
+            _ => unreachable!("DelayEffect only accepts 1, 2, 4, or 6 channels"),
+        }
+    }
+
+    fn process_quad(&mut self, channels: &mut [&mut [f32]]) {
+        let sample_count = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+        let (in_gain, dry_gain, out_gain) = (
+            self.params.in_gain,
+            self.params.dry_gain,
+            self.params.out_gain,
+        );
+        let (base, cross) = (self.feedback_base_gain, self.feedback_cross_gain * 0.5);
+        for i in 0..sample_count {
+            let input = [
+                channels[0][i] * INTERNAL_GAIN,
+                channels[1][i] * INTERNAL_GAIN,
+                channels[2][i] * INTERNAL_GAIN,
+                channels[3][i] * INTERNAL_GAIN,
+            ];
+            let delayed = [
+                self.lines[0].read(),
+                self.lines[1].read(),
+                self.lines[2].read(),
+                self.lines[3].read(),
+            ];
+            // Quad (FL, FR, RL, RR): adjacent pair cross-coupling matching Switch DelayCommand.
+            let pre = [
+                input[0].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[0], cross * (delayed[1] + delayed[2])),
+                ),
+                input[1].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[1], cross * (delayed[0] + delayed[3])),
+                ),
+                input[2].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[2], cross * (delayed[0] + delayed[3])),
+                ),
+                input[3].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[3], cross * (delayed[1] + delayed[2])),
+                ),
+            ];
+            for ch in 0..4 {
+                self.low_pass_store(ch, pre[ch]);
+                channels[ch][i] =
+                    input[ch].mul_add(dry_gain, delayed[ch] * out_gain) / INTERNAL_GAIN;
+            }
+        }
+    }
+
+    fn process_surround_51(&mut self, channels: &mut [&mut [f32]]) {
+        let sample_count = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+        let (in_gain, dry_gain, out_gain, raw_fb) = (
+            self.params.in_gain,
+            self.params.dry_gain,
+            self.params.out_gain,
+            self.params.feedback_gain,
+        );
+        let (base, cross) = (self.feedback_base_gain, self.feedback_cross_gain * 0.5);
+        for i in 0..sample_count {
+            let mut input = [0.0f32; 6];
+            let mut delayed = [0.0f32; 6];
+            for ch in 0..6 {
+                input[ch] = channels[ch][i] * INTERNAL_GAIN;
+                delayed[ch] = self.lines[ch].read();
+            }
+            // 5.1 (FL=0, FR=1, FC=2, LFE=3, RL=4, RR=5):
+            // FL/FR/RL/RR cross-spread with FC; LFE uses isolated mono feedback.
+            let pre = [
+                input[0].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[0], cross * (delayed[2] + delayed[4])),
+                ),
+                input[1].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[1], cross * (delayed[2] + delayed[5])),
+                ),
+                input[2].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[2], cross * (delayed[0] + delayed[1])),
+                ),
+                input[3].mul_add(in_gain, raw_fb * delayed[3]),
+                input[4].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[4], cross * (delayed[0] + delayed[5])),
+                ),
+                input[5].mul_add(
+                    in_gain,
+                    base.mul_add(delayed[5], cross * (delayed[1] + delayed[4])),
+                ),
+            ];
+            for ch in 0..6 {
+                self.low_pass_store(ch, pre[ch]);
+                channels[ch][i] =
+                    input[ch].mul_add(dry_gain, delayed[ch] * out_gain) / INTERNAL_GAIN;
+            }
         }
     }
 

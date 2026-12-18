@@ -28,17 +28,110 @@ pub fn read_nv12(
     width: usize,
     height: usize,
 ) -> Surface {
+    read_semiplanar_420(y_plane, y_stride, uv_plane, uv_stride, width, height, false)
+}
+
+/// Reads a `width` x `height` NV21 surface (`Y8___U8V8_N420`, interleaved V, U)
+/// into an RGBA16 surface (R = Y, G = U, B = V, A = opaque).
+#[must_use]
+pub fn read_nv21(
+    y_plane: &[u8],
+    y_stride: usize,
+    vu_plane: &[u8],
+    vu_stride: usize,
+    width: usize,
+    height: usize,
+) -> Surface {
+    read_semiplanar_420(y_plane, y_stride, vu_plane, vu_stride, width, height, true)
+}
+
+fn read_semiplanar_420(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    swap_uv: bool,
+) -> Surface {
     let mut surface = Surface::new(width, height);
     for y in 0..height {
         let uv_base = (y >> 1) * uv_stride;
         for x in 0..width {
-            // Chroma is half-resolution: a V/U pair every two luma columns.
             let uv_offset = uv_base + (x & !1);
+            let c0 = uv_plane.get(uv_offset).copied().unwrap_or(128);
+            let c1 = uv_plane.get(uv_offset + 1).copied().unwrap_or(128);
+            let (u, v) = if swap_uv { (c1, c0) } else { (c0, c1) };
             *surface.pixel_mut(x, y) = Pixel {
-                r: upsample(y_plane[y * y_stride + x]),
-                g: upsample(uv_plane[uv_offset]),
-                b: upsample(uv_plane[uv_offset + 1]),
+                r: upsample(y_plane.get(y * y_stride + x).copied().unwrap_or(0)),
+                g: upsample(u),
+                b: upsample(v),
                 a: 0x3ff,
+            };
+        }
+    }
+    surface
+}
+
+/// Reads a 3-plane YUV 4:2:0 (`I420`, `Y8___U8___V8_N420`) surface into an
+/// RGBA16 surface (R = Y, G = U, B = V, A = opaque).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn read_yuv420_3plane(
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    width: usize,
+    height: usize,
+) -> Surface {
+    let mut surface = Surface::new(width, height);
+    for y in 0..height {
+        let cy = y >> 1;
+        for x in 0..width {
+            let cx = x >> 1;
+            *surface.pixel_mut(x, y) = Pixel {
+                r: upsample(y_plane.get(y * y_stride + x).copied().unwrap_or(0)),
+                g: upsample(u_plane.get(cy * u_stride + cx).copied().unwrap_or(128)),
+                b: upsample(v_plane.get(cy * v_stride + cx).copied().unwrap_or(128)),
+                a: 0x3ff,
+            };
+        }
+    }
+    surface
+}
+
+/// Reads an 8-bit 4-channel RGBA/BGRA/RGBX/BGRX surface into an RGBA16 surface.
+#[must_use]
+pub fn read_rgba(
+    plane: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    swap_rb: bool,
+    opaque_alpha: bool,
+) -> Surface {
+    let mut surface = Surface::new(width, height);
+    for y in 0..height {
+        let row = y * stride;
+        for x in 0..width {
+            let off = row + x * 4;
+            let c0 = plane.get(off).copied().unwrap_or(0);
+            let c1 = plane.get(off + 1).copied().unwrap_or(0);
+            let c2 = plane.get(off + 2).copied().unwrap_or(0);
+            let c3 = if opaque_alpha {
+                0xff
+            } else {
+                plane.get(off + 3).copied().unwrap_or(0xff)
+            };
+            let (r, b) = if swap_rb { (c2, c0) } else { (c0, c2) };
+            *surface.pixel_mut(x, y) = Pixel {
+                r: upsample(r),
+                g: upsample(c1),
+                b: upsample(b),
+                a: if opaque_alpha { 0x3ff } else { upsample(c3) },
             };
         }
     }

@@ -800,6 +800,12 @@ impl IpcService for ISteadyClock {
             0 => ServiceReply::ok(steady_time_point(self.shared.steady_seconds()).to_vec()),
             // GetTestOffset (2) / GetInternalOffset (200) -> nn::TimeSpanType (0).
             2 | 200 => ServiceReply::ok(0i64.to_le_bytes().to_vec()),
+            // GetRtcValue(100) -> i64 current POSIX seconds.
+            100 => ServiceReply::ok(self.shared.posix().to_le_bytes().to_vec()),
+            // IsRtcResetDetected(101) -> bool (false).
+            101 => ServiceReply::ok(vec![0]),
+            // GetSetupResultValue(102) -> u32 (0 = Success).
+            102 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
             _ => ServiceReply::err(rc::UNKNOWN_COMMAND),
         }
     }
@@ -949,6 +955,14 @@ impl ITimeZoneService {
             .find(|(n, _)| *n == name)
             .map(|(_, t)| t.clone())
         else {
+            // Built-in UTC fallback when no firmware TimeZoneBinary archive is loaded.
+            if name == "UTC" || name == "Etc/UTC" || name == "GMT" {
+                let rule = time_zone::TimeZoneRule::new();
+                return ServiceReply {
+                    recv_data: rule.as_bytes().to_vec(),
+                    ..ServiceReply::ok(vec![])
+                };
+            }
             return ServiceReply::err(time_zone::time_rc::TIME_ZONE_NOT_FOUND);
         };
         let mut rule = time_zone::TimeZoneRule::new();
@@ -1045,6 +1059,35 @@ impl IpcService for ITimeZoneService {
             }
             3 => self.load_location_name_list(ctx),
             4 => self.load_time_zone_rule(ctx),
+            // GetTimeZoneRuleVersion(5) -> 0x10-byte version string ("2026a").
+            5 => {
+                let mut ver = [0u8; 0x10];
+                ver[..5].copy_from_slice(b"2026a");
+                ServiceReply::ok(ver.to_vec())
+            }
+            // GetDeviceLocationNameAndUpdatedTime(6) -> (LocationName 0x24 + pad4 + SteadyClockTimePoint 0x18).
+            6 => {
+                let mut out = location_name(&self.shared.time_zone.lock().location);
+                out.extend_from_slice(&[0u8; 4]);
+                out.extend_from_slice(&steady_time_point(0));
+                ServiceReply::ok(out)
+            }
+            // ParseTimeZoneBinary(8): parses send_data[0] TZif into recv_data TimeZoneRule.
+            8 => {
+                let Some(tzif) = ctx.request.send_data.first() else {
+                    return ServiceReply::err(time_zone::time_rc::TIME_ZONE_CONVERSION_FAILED);
+                };
+                let mut rule = time_zone::TimeZoneRule::new();
+                if !time_zone::parse_time_zone_binary(&mut rule, tzif) {
+                    return ServiceReply::err(time_zone::time_rc::TIME_ZONE_CONVERSION_FAILED);
+                }
+                ServiceReply {
+                    recv_data: rule.as_bytes().to_vec(),
+                    ..ServiceReply::ok(vec![])
+                }
+            }
+            // GetDeviceLocationNameOperationEventReadableHandle(9) -> unsignalled event copy handle.
+            9 => ServiceReply::ok(vec![]),
             100 => self.to_calendar(ctx, false),
             101 => self.to_calendar(ctx, true),
             201 => self.to_posix(ctx, false),

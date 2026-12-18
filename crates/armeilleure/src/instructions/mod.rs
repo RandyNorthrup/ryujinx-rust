@@ -64,11 +64,13 @@ mod inst_emit_system32;
 pub(crate) mod math_helper;
 pub(crate) mod native_interface;
 pub use native_interface::{
-    CacheInvalidationHandler, JitResolveHandler, SupervisorCallHandler, SynchronizationHandler,
-    check_synchronization, clear_cache_invalidation_handler, clear_jit_resolve_handler,
-    clear_supervisor_call_handler, clear_synchronization_handler, resolve_jit_target,
+    BreakHandler, CacheInvalidationHandler, JitResolveHandler, SupervisorCallHandler,
+    SynchronizationHandler, UndefinedHandler, check_synchronization, clear_break_handler,
+    clear_cache_invalidation_handler, clear_jit_resolve_handler, clear_supervisor_call_handler,
+    clear_synchronization_handler, clear_undefined_handler, resolve_jit_target, set_break_handler,
     set_cache_invalidation_handler, set_jit_resolve_handler, set_supervisor_call_handler,
-    set_synchronization_handler, swap_jit_resolve_handler, swap_synchronization_handler,
+    set_synchronization_handler, set_undefined_handler, swap_jit_resolve_handler,
+    swap_synchronization_handler,
 };
 pub(crate) mod soft_fallback;
 #[allow(missing_docs)]
@@ -188,13 +190,14 @@ pub use inst_emit_simd_cmp::{
 pub use inst_emit_simd_crypto::{emit_aesd_v, emit_aese_v, emit_aesimc_v, emit_aesmc_v};
 pub use inst_emit_simd_cvt::{
     emit_fcvt_s, emit_fcvtas_gp, emit_fcvtas_s, emit_fcvtas_v, emit_fcvtau_gp, emit_fcvtau_s,
-    emit_fcvtau_v, emit_fcvtl_v, emit_fcvtms_gp, emit_fcvtms_v, emit_fcvtmu_gp, emit_fcvtn_v,
-    emit_fcvtns_gp, emit_fcvtns_s, emit_fcvtns_v, emit_fcvtnu_s, emit_fcvtnu_v, emit_fcvtps_gp,
-    emit_fcvtpu_gp, emit_fcvtzs_gp, emit_fcvtzs_gp_fixed, emit_fcvtzs_s, emit_fcvtzs_v,
-    emit_fcvtzs_v_fixed, emit_fcvtzu_gp, emit_fcvtzu_gp_fixed, emit_fcvtzu_s, emit_fcvtzu_v,
-    emit_fcvtzu_v_fixed, emit_scvtf_gp, emit_scvtf_gp_fixed, emit_scvtf_s, emit_scvtf_s_fixed,
-    emit_scvtf_v, emit_scvtf_v_fixed, emit_ucvtf_gp, emit_ucvtf_gp_fixed, emit_ucvtf_s,
-    emit_ucvtf_s_fixed, emit_ucvtf_v, emit_ucvtf_v_fixed,
+    emit_fcvtau_v, emit_fcvtl_v, emit_fcvtms_gp, emit_fcvtms_s, emit_fcvtms_v, emit_fcvtmu_gp,
+    emit_fcvtmu_s, emit_fcvtmu_v, emit_fcvtn_v, emit_fcvtns_gp, emit_fcvtns_s, emit_fcvtns_v,
+    emit_fcvtnu_gp, emit_fcvtnu_s, emit_fcvtnu_v, emit_fcvtps_gp, emit_fcvtps_s, emit_fcvtps_v,
+    emit_fcvtpu_gp, emit_fcvtpu_s, emit_fcvtpu_v, emit_fcvtzs_gp, emit_fcvtzs_gp_fixed,
+    emit_fcvtzs_s, emit_fcvtzs_v, emit_fcvtzs_v_fixed, emit_fcvtzu_gp, emit_fcvtzu_gp_fixed,
+    emit_fcvtzu_s, emit_fcvtzu_v, emit_fcvtzu_v_fixed, emit_scvtf_gp, emit_scvtf_gp_fixed,
+    emit_scvtf_s, emit_scvtf_s_fixed, emit_scvtf_v, emit_scvtf_v_fixed, emit_ucvtf_gp,
+    emit_ucvtf_gp_fixed, emit_ucvtf_s, emit_ucvtf_s_fixed, emit_ucvtf_v, emit_ucvtf_v_fixed,
 };
 pub use inst_emit_simd_hash::{
     emit_sha1c_v, emit_sha1h_v, emit_sha1m_v, emit_sha1p_v, emit_sha1su0_v, emit_sha1su1_v,

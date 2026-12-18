@@ -736,13 +736,16 @@ fn generate_id_token(user_id: UserId) -> Vec<u8> {
     let device_id = derive_device_bytes(&uid_bytes, b"di");
     let device_account_id = derive_device_bytes(&uid_bytes, b"bs:did");
 
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_700_000_000, |d| d.as_secs());
     let header = serde_json::json!({ "alg": "HS256", "typ": "id_token" });
     let payload = serde_json::json!({
         "sub": hex_lower(&uid_bytes),
         "aud": TOKEN_AUDIENCE,
         "iss": TOKEN_ISSUER,
-        "iat": 0,
-        "exp": 10_800, // C# sets Expires = now + 3h; offline there is no wall clock.
+        "iat": now,
+        "exp": now.saturating_add(10_800), // valid for 3 hours from issuance
         "jku": format!("{TOKEN_ISSUER}/1.0.0/certificates"),
         "di": hex_lower(&device_id),
         "sn": TOKEN_SERIAL,

@@ -301,22 +301,159 @@ fn modifiers_of(snapshot: &KeyboardStateSnapshot) -> KeyboardModifier {
     modifiers
 }
 
-/// Builds a keyboard state from a host snapshot with `sampling_number`.
-///
-/// The modifier mask is mapped; the per-key HID-usage bitmap is a follow-up (the
-/// software-keyboard applet is the usual text-input path), so `keys` is empty.
-#[must_use]
-pub fn keyboard_state(snapshot: &KeyboardStateSnapshot, sampling_number: u64) -> KeyboardState {
-    KeyboardState {
-        sampling_number,
-        modifiers: modifiers_of(snapshot),
-        keys: [0; 4],
+/// Maps a [`Key`] to its standard USB HID Keyboard/Keypad Page (`0x07`) usage code.
+const fn key_to_hid_usage(key: Key) -> Option<u8> {
+    match key {
+        Key::A => Some(0x04),
+        Key::B => Some(0x05),
+        Key::C => Some(0x06),
+        Key::D => Some(0x07),
+        Key::E => Some(0x08),
+        Key::F => Some(0x09),
+        Key::G => Some(0x0A),
+        Key::H => Some(0x0B),
+        Key::I => Some(0x0C),
+        Key::J => Some(0x0D),
+        Key::K => Some(0x0E),
+        Key::L => Some(0x0F),
+        Key::M => Some(0x10),
+        Key::N => Some(0x11),
+        Key::O => Some(0x12),
+        Key::P => Some(0x13),
+        Key::Q => Some(0x14),
+        Key::R => Some(0x15),
+        Key::S => Some(0x16),
+        Key::T => Some(0x17),
+        Key::U => Some(0x18),
+        Key::V => Some(0x19),
+        Key::W => Some(0x1A),
+        Key::X => Some(0x1B),
+        Key::Y => Some(0x1C),
+        Key::Z => Some(0x1D),
+        Key::Number1 => Some(0x1E),
+        Key::Number2 => Some(0x1F),
+        Key::Number3 => Some(0x20),
+        Key::Number4 => Some(0x21),
+        Key::Number5 => Some(0x22),
+        Key::Number6 => Some(0x23),
+        Key::Number7 => Some(0x24),
+        Key::Number8 => Some(0x25),
+        Key::Number9 => Some(0x26),
+        Key::Number0 => Some(0x27),
+        Key::Enter => Some(0x28),
+        Key::Escape => Some(0x29),
+        Key::BackSpace => Some(0x2A),
+        Key::Tab => Some(0x2B),
+        Key::Space => Some(0x2C),
+        Key::Minus => Some(0x2D),
+        Key::Plus => Some(0x2E),
+        Key::BracketLeft => Some(0x2F),
+        Key::BracketRight => Some(0x30),
+        Key::BackSlash => Some(0x31),
+        Key::Semicolon => Some(0x33),
+        Key::Quote => Some(0x34),
+        Key::Grave | Key::Tilde => Some(0x35),
+        Key::Comma => Some(0x36),
+        Key::Period => Some(0x37),
+        Key::Slash => Some(0x38),
+        Key::CapsLock => Some(0x39),
+        Key::F1 => Some(0x3A),
+        Key::F2 => Some(0x3B),
+        Key::F3 => Some(0x3C),
+        Key::F4 => Some(0x3D),
+        Key::F5 => Some(0x3E),
+        Key::F6 => Some(0x3F),
+        Key::F7 => Some(0x40),
+        Key::F8 => Some(0x41),
+        Key::F9 => Some(0x42),
+        Key::F10 => Some(0x43),
+        Key::F11 => Some(0x44),
+        Key::F12 => Some(0x45),
+        Key::PrintScreen => Some(0x46),
+        Key::ScrollLock => Some(0x47),
+        Key::Pause => Some(0x48),
+        Key::Insert => Some(0x49),
+        Key::Home => Some(0x4A),
+        Key::PageUp => Some(0x4B),
+        Key::Delete => Some(0x4C),
+        Key::End => Some(0x4D),
+        Key::PageDown => Some(0x4E),
+        Key::Right => Some(0x4F),
+        Key::Left => Some(0x50),
+        Key::Down => Some(0x51),
+        Key::Up => Some(0x52),
+        Key::NumLock => Some(0x53),
+        Key::KeypadDivide => Some(0x54),
+        Key::KeypadMultiply => Some(0x55),
+        Key::KeypadSubtract => Some(0x56),
+        Key::KeypadAdd => Some(0x57),
+        Key::KeypadEnter => Some(0x58),
+        Key::Keypad1 => Some(0x59),
+        Key::Keypad2 => Some(0x5A),
+        Key::Keypad3 => Some(0x5B),
+        Key::Keypad4 => Some(0x5C),
+        Key::Keypad5 => Some(0x5D),
+        Key::Keypad6 => Some(0x5E),
+        Key::Keypad7 => Some(0x5F),
+        Key::Keypad8 => Some(0x60),
+        Key::Keypad9 => Some(0x61),
+        Key::Keypad0 => Some(0x62),
+        Key::KeypadDecimal => Some(0x63),
+        Key::Menu => Some(0x65),
+        Key::F13 => Some(0x68),
+        Key::F14 => Some(0x69),
+        Key::F15 => Some(0x6A),
+        Key::F16 => Some(0x6B),
+        Key::F17 => Some(0x6C),
+        Key::F18 => Some(0x6D),
+        Key::F19 => Some(0x6E),
+        Key::F20 => Some(0x6F),
+        Key::F21 => Some(0x70),
+        Key::F22 => Some(0x71),
+        Key::F23 => Some(0x72),
+        Key::F24 => Some(0x73),
+        Key::Clear => Some(0x9C),
+        Key::ControlLeft => Some(0xE0),
+        Key::ShiftLeft => Some(0xE1),
+        Key::AltLeft => Some(0xE2),
+        Key::WinLeft => Some(0xE3),
+        Key::ControlRight => Some(0xE4),
+        Key::ShiftRight => Some(0xE5),
+        Key::AltRight => Some(0xE6),
+        Key::WinRight => Some(0xE7),
+        _ => None,
     }
 }
 
-/// Builds a mouse state from a host snapshot with `sampling_number`.
+/// Builds a keyboard state from a host snapshot with `sampling_number`, populating
+/// both the modifier mask and the full 256-bit USB HID usage bitmap.
 #[must_use]
-pub fn mouse_state(snapshot: &MouseStateSnapshot, sampling_number: u64) -> MouseState {
+pub fn keyboard_state(snapshot: &KeyboardStateSnapshot, sampling_number: u64) -> KeyboardState {
+    let mut keys = [0u64; 4];
+    for &key in &Key::ALL {
+        if snapshot.is_pressed(key) {
+            if let Some(usage) = key_to_hid_usage(key) {
+                let word = usize::from(usage >> 6);
+                let bit = u32::from(usage & 63);
+                keys[word] |= 1u64 << bit;
+            }
+        }
+    }
+    KeyboardState {
+        sampling_number,
+        modifiers: modifiers_of(snapshot),
+        keys,
+    }
+}
+
+/// Builds a mouse state from a host snapshot with `sampling_number` and optional
+/// previous position `(prev_x, prev_y)` to compute per-sample cursor deltas.
+#[must_use]
+pub fn mouse_state_with_prev(
+    snapshot: &MouseStateSnapshot,
+    sampling_number: u64,
+    prev_pos: Option<(i32, i32)>,
+) -> MouseState {
     // C# `NpadManager` casts the host position/scroll with `(int)`, which
     // TRUNCATES toward zero rather than rounding.
     let to_int = |value: f32| num_traits::cast::<f32, i32>(value.trunc()).unwrap_or(0);
@@ -330,17 +467,28 @@ pub fn mouse_state(snapshot: &MouseStateSnapshot, sampling_number: u64) -> Mouse
     if snapshot.is_pressed(HostMouseButton::Button3) {
         buttons |= MouseButton::MIDDLE;
     }
+    let x = to_int(snapshot.position.0);
+    let y = to_int(snapshot.position.1);
+    let (delta_x, delta_y) = prev_pos.map_or((0, 0), |(px, py)| {
+        (x.saturating_sub(px), y.saturating_sub(py))
+    });
     MouseState {
         sampling_number,
-        x: to_int(snapshot.position.0),
-        y: to_int(snapshot.position.1),
-        delta_x: 0,
-        delta_y: 0,
+        x,
+        y,
+        delta_x,
+        delta_y,
         wheel_delta_x: to_int(snapshot.scroll.0),
         wheel_delta_y: to_int(snapshot.scroll.1),
         buttons,
         attributes: MouseAttribute::TRANSFERABLE | MouseAttribute::IS_CONNECTED,
     }
+}
+
+/// Builds a mouse state from a host snapshot with `sampling_number`.
+#[must_use]
+pub fn mouse_state(snapshot: &MouseStateSnapshot, sampling_number: u64) -> MouseState {
+    mouse_state_with_prev(snapshot, sampling_number, None)
 }
 
 #[cfg(test)]

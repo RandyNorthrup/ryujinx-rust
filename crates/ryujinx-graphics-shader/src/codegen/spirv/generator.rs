@@ -84,6 +84,131 @@ pub fn generate(
         .module
         .add_capability(spirv::Capability::SampledBuffer);
 
+    // Emit dynamic texture/image capabilities matching actual shader declarations.
+    let mut needs_runtime_array = false;
+    let mut needs_sampled_1d = false;
+    let mut needs_sampled_cube_array = false;
+    let mut needs_uniform_tb_non_uniform = false;
+    for tex in context.properties.textures().values() {
+        let base = tex.sampler_type.base_type();
+        if base == crate::enums::SamplerType::TEXTURE_1D.bits() {
+            needs_sampled_1d = true;
+        }
+        if base == crate::enums::SamplerType::TEXTURE_CUBE.bits() && tex.sampler_type.is_array() {
+            needs_sampled_cube_array = true;
+        }
+        if tex.array_length == 0 {
+            needs_runtime_array = true;
+        }
+        if base == crate::enums::SamplerType::TEXTURE_BUFFER.bits() && tex.array_length != 1 {
+            needs_uniform_tb_non_uniform = true;
+        }
+    }
+    let mut needs_image_1d = false;
+    let mut needs_image_cube_array = false;
+    let mut needs_storage_ms = false;
+    let mut needs_storage_unformatted = false;
+    let mut needs_storage_extended = false;
+    let mut needs_storage_tb_non_uniform = false;
+    for img in context.properties.images().values() {
+        let base = img.sampler_type.base_type();
+        if base == crate::enums::SamplerType::TEXTURE_1D.bits() {
+            needs_image_1d = true;
+        }
+        if base == crate::enums::SamplerType::TEXTURE_CUBE.bits() && img.sampler_type.is_array() {
+            needs_image_cube_array = true;
+        }
+        if img.sampler_type.is_multisample() {
+            needs_storage_ms = true;
+        }
+        if img.format == crate::enums::TextureFormat::Unknown {
+            needs_storage_unformatted = true;
+        } else if !matches!(
+            img.format,
+            crate::enums::TextureFormat::R32Float
+                | crate::enums::TextureFormat::R32Sint
+                | crate::enums::TextureFormat::R32Uint
+                | crate::enums::TextureFormat::R8G8B8A8Unorm
+                | crate::enums::TextureFormat::R8G8B8A8Snorm
+                | crate::enums::TextureFormat::R8G8B8A8Sint
+                | crate::enums::TextureFormat::R8G8B8A8Uint
+                | crate::enums::TextureFormat::R16G16B16A16Float
+                | crate::enums::TextureFormat::R16G16B16A16Sint
+                | crate::enums::TextureFormat::R16G16B16A16Uint
+                | crate::enums::TextureFormat::R32G32B32A32Float
+                | crate::enums::TextureFormat::R32G32B32A32Sint
+                | crate::enums::TextureFormat::R32G32B32A32Uint
+        ) {
+            needs_storage_extended = true;
+        }
+        if img.array_length == 0 {
+            needs_runtime_array = true;
+        }
+        if base == crate::enums::SamplerType::TEXTURE_BUFFER.bits() && img.array_length != 1 {
+            needs_storage_tb_non_uniform = true;
+        }
+    }
+    if needs_sampled_1d {
+        context.module.add_capability(spirv::Capability::Sampled1D);
+    }
+    if needs_image_1d {
+        context.module.add_capability(spirv::Capability::Image1D);
+    }
+    if needs_sampled_cube_array {
+        context
+            .module
+            .add_capability(spirv::Capability::SampledCubeArray);
+    }
+    if needs_image_cube_array {
+        context
+            .module
+            .add_capability(spirv::Capability::ImageCubeArray);
+    }
+    if needs_storage_ms {
+        context
+            .module
+            .add_capability(spirv::Capability::StorageImageMultisample);
+    }
+    if needs_storage_unformatted {
+        context
+            .module
+            .add_capability(spirv::Capability::StorageImageReadWithoutFormat);
+        context
+            .module
+            .add_capability(spirv::Capability::StorageImageWriteWithoutFormat);
+    }
+    if needs_storage_extended {
+        context
+            .module
+            .add_capability(spirv::Capability::StorageImageExtendedFormats);
+    }
+    if needs_runtime_array {
+        context.module.add_extension("SPV_EXT_descriptor_indexing");
+        context
+            .module
+            .add_capability(spirv::Capability::RuntimeDescriptorArray);
+    }
+    if context
+        .host_capabilities
+        .supports_shader_non_uniform_indexing
+        && (needs_uniform_tb_non_uniform || needs_storage_tb_non_uniform)
+    {
+        context.module.add_extension("SPV_EXT_descriptor_indexing");
+        context
+            .module
+            .add_capability(spirv::Capability::ShaderNonUniform);
+        if needs_uniform_tb_non_uniform {
+            context
+                .module
+                .add_capability(spirv::Capability::UniformTexelBufferArrayNonUniformIndexing);
+        }
+        if needs_storage_tb_non_uniform {
+            context
+                .module
+                .add_capability(spirv::Capability::StorageTexelBufferArrayNonUniformIndexing);
+        }
+    }
+
     if context.host_capabilities.supports_shader_float64 {
         context.module.add_capability(spirv::Capability::Float64);
     }
@@ -109,6 +234,14 @@ pub fn generate(
             {
                 context.module.add_capability(spirv::Capability::Geometry);
             }
+            if context.info.io_definitions.contains(&IoDefinition::simple(
+                StorageKind::Input,
+                IoVariable::SampleId,
+            )) {
+                context
+                    .module
+                    .add_capability(spirv::Capability::SampleRateShading);
+            }
             if context.host_capabilities.supports_fragment_shader_interlock {
                 context
                     .module
@@ -120,6 +253,23 @@ pub fn generate(
         }
         ShaderStage::Geometry => {
             context.module.add_capability(spirv::Capability::Geometry);
+            context
+                .module
+                .add_capability(spirv::Capability::ClipDistance);
+            context
+                .module
+                .add_capability(spirv::Capability::CullDistance);
+            context
+                .module
+                .add_capability(spirv::Capability::GeometryPointSize);
+            if context.info.io_definitions.contains(&IoDefinition::simple(
+                StorageKind::Output,
+                IoVariable::ViewportIndex,
+            )) {
+                context
+                    .module
+                    .add_capability(spirv::Capability::MultiViewport);
+            }
             if context.definitions.gp_passthrough
                 && context
                     .host_capabilities
@@ -137,8 +287,23 @@ pub fn generate(
             context
                 .module
                 .add_capability(spirv::Capability::Tessellation);
+            context
+                .module
+                .add_capability(spirv::Capability::ClipDistance);
+            context
+                .module
+                .add_capability(spirv::Capability::CullDistance);
+            context
+                .module
+                .add_capability(spirv::Capability::TessellationPointSize);
         }
         ShaderStage::Vertex => {
+            context
+                .module
+                .add_capability(spirv::Capability::ClipDistance);
+            context
+                .module
+                .add_capability(spirv::Capability::CullDistance);
             context
                 .module
                 .add_capability(spirv::Capability::DrawParameters);
@@ -373,7 +538,10 @@ fn add_execution_modes(context: &mut CodeGenContext<'_>, spv_func: spv_generator
             );
         }
         ShaderStage::Fragment => {
-            if context.definitions.origin_upper_left() {
+            // Vulkan SPIR-V forbids `OriginLowerLeft` (`VUID-StandaloneSpirv-OriginLowerLeft-04653`).
+            if context.target_api == crate::translation::target::TargetApi::Vulkan
+                || context.definitions.origin_upper_left()
+            {
                 context
                     .module
                     .add_execution_mode(spv_func, spirv::ExecutionMode::OriginUpperLeft);

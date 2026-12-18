@@ -73,9 +73,16 @@ impl SystemVersion {
         out[0] = self.major;
         out[1] = self.minor;
         out[2] = self.micro;
+        // Platform string at 0x08..0x28: "NX"
+        out[0x08..0x0A].copy_from_slice(b"NX");
         let dv = self.display_version.as_bytes();
         let n = dv.len().min(0x18 - 1); // null-terminated, 0x18-byte field
         out[DISPLAY_VERSION_OFFSET..DISPLAY_VERSION_OFFSET + n].copy_from_slice(&dv[..n]);
+        // DisplayTitle string at 0x80..0x100: "NintendoSDK Firmware for NX <version>"
+        let title = format!("NintendoSDK Firmware for NX {}", self.display_version);
+        let tb = title.as_bytes();
+        let tn = tb.len().min(0x80 - 1);
+        out[0x80..0x80 + tn].copy_from_slice(&tb[..tn]);
         out
     }
 
@@ -124,6 +131,25 @@ impl SetSys {
         settings.insert("ns.platform_region!platform_region".to_owned(), vec![1]);
         settings.insert("systemlanguage!language".to_owned(), lang);
         settings.insert("region!region".to_owned(), 1u32.to_le_bytes().to_vec()); // USA
+        settings.insert(
+            "time!standard_user_clock_initial_year".to_owned(),
+            2026i32.to_le_bytes().to_vec(),
+        );
+        settings.insert(
+            "time!standard_steady_clock_test_offset_minutes".to_owned(),
+            0i32.to_le_bytes().to_vec(),
+        );
+        settings.insert(
+            "time!standard_steady_clock_rtc_update_interval_minutes".to_owned(),
+            5i32.to_le_bytes().to_vec(),
+        );
+        settings.insert(
+            "audio!audio_output_mode_hdmi".to_owned(),
+            1u32.to_le_bytes().to_vec(),
+        );
+        settings.insert("hid!is_dbgc_enabled".to_owned(), vec![0]);
+        settings.insert("nv!nv_debug_enabled".to_owned(), vec![0]);
+        settings.insert("am!is_debug_mode_enabled".to_owned(), vec![0]);
         Self {
             version,
             settings,
@@ -267,6 +293,24 @@ impl IpcService for SetSys {
                 id.resize(16, 0);
                 ServiceReply::ok(id)
             }
+            // GetLanguageCode(0) -> u64 ("en-US").
+            0 => {
+                let mut lang = [0u8; 8];
+                lang[..5].copy_from_slice(b"en-US");
+                ServiceReply::ok(lang.to_vec())
+            }
+            // GetTvSettings(31) -> TvSettings (0x20 bytes; 1080p, Stereo, RGB Full).
+            31 => {
+                let mut tv = vec![0u8; 0x20];
+                tv[4..8].copy_from_slice(&2u32.to_le_bytes()); // TvResolution = 1080p
+                ServiceReply::ok(tv)
+            }
+            // GetAudioOutputMode(35) / GetPlatformRegion(99) / GetRegionCode(146) -> s32 (1).
+            35 | 99 | 146 => ServiceReply::ok(1i32.to_le_bytes().to_vec()),
+            // GetKeyboardLayout(64) -> u32 (1 = EnglishUs).
+            64 => ServiceReply::ok(1u32.to_le_bytes().to_vec()),
+            // GetTouchScreenMode(113) -> u32 (0 = Standard).
+            113 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

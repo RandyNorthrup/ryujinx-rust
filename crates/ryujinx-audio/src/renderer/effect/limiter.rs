@@ -80,6 +80,23 @@ impl LimiterEffect {
         }
     }
 
+    /// Configured channel count.
+    #[must_use]
+    pub const fn channel_count(&self) -> usize {
+        self.params.channel_count
+    }
+
+    /// Dynamically updates limiter parameters while preserving live detector
+    /// envelopes and look-ahead delay history.
+    pub fn update_parameter(&mut self, params: LimiterParameters) {
+        let max_len = self.params.delay_sample_count_max;
+        self.params = LimiterParameters {
+            delay_sample_count_max: max_len,
+            delay_sample_count: params.delay_sample_count.min(max_len),
+            ..params
+        };
+    }
+
     /// Processes `channels` (one buffer per channel) in place.
     ///
     /// # Panics

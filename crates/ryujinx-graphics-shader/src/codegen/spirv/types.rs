@@ -19,6 +19,10 @@ pub struct SamplerDeclaration {
     pub image: Word,
     /// Whether this is an indexed (array) sampler.
     pub is_indexed: bool,
+    /// Whether the underlying `UniformConstant` variable has pointee `image_type`
+    /// (separate texture, standalone sampler, or `DimBuffer` texel buffer) rather
+    /// than `OpTypeSampledImage`.
+    pub is_plain_image: bool,
 }
 
 /// A declared image variable with its associated SPIR-V types.

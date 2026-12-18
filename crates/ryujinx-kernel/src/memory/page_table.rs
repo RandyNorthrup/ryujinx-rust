@@ -451,6 +451,27 @@ impl KPageTable {
         Ok(())
     }
 
+    /// Returns `true` iff every page in `[address, address + size)` is a
+    /// `CODE_MEMORY_ALLOWED`, `READ_AND_WRITE`, attribute-free mapping eligible
+    /// for `svcCreateCodeMemory`.
+    #[must_use]
+    pub fn can_borrow_code_memory(&self, address: u64, size: u64) -> bool {
+        self.check_range(
+            address,
+            size,
+            &RangeExpectation {
+                state_mask: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                state_expected: MemoryState::CODE_MEMORY_ALLOWED.bits(),
+                perm_mask: KMemoryPermission::all().bits(),
+                perm_expected: KMemoryPermission::READ_AND_WRITE.bits(),
+                attr_mask: MemoryAttribute::MASK.bits(),
+                attr_expected: MemoryAttribute::NONE.bits(),
+                attr_ignore: 0,
+            },
+        )
+        .is_some()
+    }
+
     /// `svcCreateCodeMemory`: borrow the owner's `[address, size)` pages for a
     /// `KCodeMemory` object. The range must be `CodeMemoryAllowed`, read-write,
     /// and attribute-free; its permission becomes `None` and it is marked
@@ -673,8 +694,7 @@ impl KPageTable {
         let mut cursor = self
             .layout
             .code_region_start
-            .max(self.layout.addr_space_start)
-            .max(0x800_0000);
+            .max(self.layout.addr_space_start);
         let limit = self.layout.addr_space_end;
         while cursor < limit {
             if let Some(&(_, region_end)) = reserved
@@ -828,6 +848,29 @@ impl KPageTable {
         Ok(())
     }
 
+    /// Returns `true` iff every page in `[address, address + size)` is mapped
+    /// (i.e. no sub-block has `MemoryState::UNMAPPED` and the range does not
+    /// overflow).
+    fn range_fully_mapped(&self, address: u64, size: u64) -> bool {
+        let Some(end) = address.checked_add(size) else {
+            return false;
+        };
+        if size == 0 {
+            return true;
+        }
+        let mut cur = address;
+        while cur < end {
+            let Some(block) = self.block_manager.find_block(cur) else {
+                return false;
+            };
+            if block.state == MemoryState::UNMAPPED {
+                return false;
+            }
+            cur = block.end_address();
+        }
+        true
+    }
+
     /// `svcSetProcessMemoryPermission`: reprotects a mapped module-code range
     /// and promotes writable segments to `MOD_CODE_MUTABLE` (mirrors C#
     /// `KPageTableBase.SetProcessMemoryPermission`).
@@ -844,7 +887,7 @@ impl KPageTable {
         if size == 0 {
             return Ok(());
         }
-        if self.is_unmapped(address, size) {
+        if !self.range_fully_mapped(address, size) {
             return Err(kernel_result::INVALID_MEM_STATE);
         }
         let pages_count = size / PAGE_SIZE;
@@ -969,7 +1012,7 @@ impl KPageTable {
         size: u64,
         permission: KMemoryPermission,
     ) -> Result<(), ResultCode> {
-        if self.is_unmapped(address, size) {
+        if !self.range_fully_mapped(address, size) {
             return Err(kernel_result::INVALID_MEM_STATE);
         }
         let pages_count = size / PAGE_SIZE;
@@ -993,7 +1036,7 @@ impl KPageTable {
         mask: MemoryAttribute,
         value: MemoryAttribute,
     ) -> Result<(), ResultCode> {
-        if self.is_unmapped(address, size) {
+        if !self.range_fully_mapped(address, size) {
             return Err(kernel_result::INVALID_MEM_STATE);
         }
         let pages_count = size / PAGE_SIZE;
@@ -1064,6 +1107,13 @@ impl KPageTable {
                 {
                     for (va, pages) in mapped.iter().rev() {
                         let _ = self.backend.unmap(*va, *pages);
+                        self.block_manager.set_block_state(
+                            *va,
+                            *pages,
+                            KMemoryPermission::NONE,
+                            MemoryState::UNMAPPED,
+                            MemoryAttribute::NONE,
+                        );
                     }
                     return Err(err);
                 }
