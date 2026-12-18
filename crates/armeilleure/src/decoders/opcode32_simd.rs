@@ -1743,23 +1743,23 @@ mod tests {
     fn vmov_imm_cmode15_op0_decodes_fp32_not_i64() {
         // VMOV.F32 Q0, #1.0 -> cmode=1111 (15), op=0, imm8=0x70 (a=0, b=1, cdefgh=0x30)
         // Expected IEEE-754 float bits: 0x3F80_0000 (1.0f), size=2 (32-bit).
-        let (imm, size) = get_simd_immediate_and_size(0x70, 15, 0);
+        let (imm, size) = get_simd_immediate_and_size(15, 0, 0x70);
         assert_eq!(size, 2);
         assert_eq!(imm as u32, 1.0_f32.to_bits());
 
         // VMOV.F32 Q0, #-1.0 -> cmode=1111 (15), op=0, imm8=0xF0 (a=1, b=1, cdefgh=0x30)
         // Expected IEEE-754 float bits: 0xBF80_0000 (-1.0f), size=2 (32-bit).
-        let (imm_neg, size_neg) = get_simd_immediate_and_size(0xF0, 15, 0);
+        let (imm_neg, size_neg) = get_simd_immediate_and_size(15, 0, 0xF0);
         assert_eq!(size_neg, 2);
         assert_eq!(imm_neg as u32, (-1.0_f32).to_bits());
 
         // VMOV.I64 Q0, #0xFF00_0000_0000_00FF -> cmode=1110 (14), op=1, imm8=0x81.
-        let (imm64, size64) = get_simd_immediate_and_size(0x81, 14, 1);
+        let (imm64, size64) = get_simd_immediate_and_size(14, 1, 0x81);
         assert_eq!(size64, 3);
         assert_eq!(imm64 as u64, 0xFF00_0000_0000_00FF);
 
         // VMOV.I8 Q0, #0x5A -> cmode=1110 (14), op=0, imm8=0x5A.
-        let (imm8, size8) = get_simd_immediate_and_size(0x5A, 14, 0);
+        let (imm8, size8) = get_simd_immediate_and_size(14, 0, 0x5A);
         assert_eq!(size8, 0);
         assert_eq!(imm8, 0x5A);
     }

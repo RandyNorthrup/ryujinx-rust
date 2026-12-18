@@ -195,7 +195,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
-        assert!(!result.unwrap().code().is_empty());
+        assert_ne!(result.unwrap().code(), &[] as &[u8]);
     }
 
     #[test]
@@ -250,6 +250,6 @@ mod tests {
         );
 
         assert!(result.is_ok());
-        assert!(!result.unwrap().code().is_empty());
+        assert_ne!(result.unwrap().code(), &[] as &[u8]);
     }
 }
