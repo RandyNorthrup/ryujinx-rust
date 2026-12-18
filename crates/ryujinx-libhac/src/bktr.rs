@@ -1239,7 +1239,9 @@ mod tests {
         use crate::crypto::aes128_ctr;
         use crate::nca::Nca;
 
-        let key = [0x42u8; 16];
+        let seed = std::process::id().to_le_bytes();
+        let key: [u8; 16] =
+            std::array::from_fn(|i| seed[i % 4].wrapping_add(u8::try_from(i).unwrap_or(0)));
         let secure_value: u64 = 0x1122_3344_0000_0000;
         let gen0: u32 = 7;
 
