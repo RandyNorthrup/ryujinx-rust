@@ -115,7 +115,7 @@ mod tests {
         let target = host_architecture();
         let result = compile(&mut cctx, target);
         assert!(result.is_ok());
-        assert_ne!(result.unwrap().code(), &[]);
+        assert!(!result.unwrap().code().is_empty());
     }
 
     #[test]

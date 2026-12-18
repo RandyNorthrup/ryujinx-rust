@@ -1768,10 +1768,10 @@ mod tests {
     fn vrecpe_u32_decodes_32bit_size() {
         // VRECPE.U32 D0, D1: F=0 (bit 8 = 0), size=10 (bits [19:18] = 2).
         let op = OpCode32SimdData::create_sqrte(InstName::Vrecpe, 0x1000, 0xF3BB_0401, false);
-        let OpCode32Simd::Simd(data) = op else {
-            panic!("expected Simd variant");
+        let OpCode32Simd::SimdSqrte(data) = op else {
+            panic!("expected SimdSqrte variant");
         };
-        assert!(!data.f_flag);
+        assert!(!data.f);
         assert_eq!(data.size, 2);
     }
 }

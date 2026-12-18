@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn reloc_info_empty() {
         let info = RelocInfo::EMPTY;
-        assert_eq!(info.entries(), &[]);
+        assert!(info.entries().is_empty());
     }
 
     #[test]

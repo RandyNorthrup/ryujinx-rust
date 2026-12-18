@@ -522,8 +522,8 @@ pub fn decode_a32_function(
 #[cfg(test)]
 mod tests {
     use super::{
-        InstName, OpCodeTable, decode_function, decode_single_block, direct_branch_target,
-        is_block_terminator,
+        InstName, OpCodeTable, OpCodeTableArm32, decode_a32_single_block, decode_function,
+        decode_single_block, direct_branch_target, is_block_terminator,
     };
 
     /// Reads from a slice of instruction words based at `base`.
@@ -853,17 +853,17 @@ mod tests {
     #[test]
     fn thumb_it_block_is_not_truncated_by_max_instructions() {
         let table = OpCodeTableArm32::new();
-        // 0x1000: ITTEE EQ (0xBF06, 4 predicated instructions)
+        // 0x1000: ITTEE EQ (0xBF07, 4 predicated instructions)
         // 0x1002..0x1008: 4x NOP (0xBF00)
         // Setting max_instructions=2 must still decode through the end of the IT block (5 insts).
         let words: [(u64, u32); 5] = [
-            (0x1000, 0xBF06),
+            (0x1000, 0xBF07),
             (0x1002, 0xBF00),
             (0x1004, 0xBF00),
             (0x1006, 0xBF00),
             (0x1008, 0xBF00),
         ];
-        let block = decode_a32_single_block(&table, 0x1000, true, 2, u64::MAX, |a| {
+        let block = decode_a32_single_block(&table, 0x1000, true, u64::MAX, 2, |a| {
             words.iter().find(|&&(addr, _)| addr == a).map(|&(_, w)| w)
         });
         assert_eq!(block.op_codes.len(), 5);

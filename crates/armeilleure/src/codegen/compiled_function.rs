@@ -66,7 +66,7 @@ mod tests {
         let cf = CompiledFunction::new(code.clone(), UnwindInfo::default(), RelocInfo::EMPTY);
         assert_eq!(cf.code(), &code[..]);
         assert_eq!(cf.unwind_info().push_entries, []);
-        assert_eq!(cf.reloc_info().entries(), &[]);
+        assert!(cf.reloc_info().entries().is_empty());
     }
 
     #[test]
