@@ -1,0 +1,33 @@
+# Metroid Prime Remastered — Frigate Orpheon Live 3D First-Person Visor Stress Script
+# Advances title -> Slot 1 -> Normal -> Samus lands on Frigate Orpheon ->
+# continuous 3D FPS strafing, 360-degree camera rotation, Power Beam firing & jumping.
+t12000+250:btn:A
+t15000+250:btn:A
+t18000+250:btn:A
+t21000+250:btn:A
+t24000+250:btn:A
+t27000+250:btn:A
+t30000+250:btn:A
+t33000+250:btn:A
+t36000+250:btn:A
+t42000+250:btn:A
+t48000+250:btn:A
+t55000+300:btn:PLUS
+t58000+300:btn:A
+t63000+300:btn:PLUS
+t66000+300:btn:A
+t71000+300:btn:PLUS
+t74000+300:btn:A
+t79000+300:btn:PLUS
+t82000+300:btn:A
+# Live First-Person Samus Visor stress window (135s..208s, covers both Switch & Unbounded NVMe timing)
+t135000+10000:stick:L:0.0,1.0
+t145000+10000:stick:L:0.85,0.4
+t155000+10000:stick:L:-0.85,0.4
+t165000+10000:stick:L:0.0,1.0
+t175000+10000:stick:L:0.75,0.5
+t185000+10000:stick:L:-0.75,0.5
+t195000+13000:stick:L:0.0,1.0
+t135000+73000:stick:R:0.65,0.0
+every:t400:136000:150:btn:ZR
+every:t1100:136500:180:btn:B

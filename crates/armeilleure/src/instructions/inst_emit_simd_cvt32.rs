@@ -299,7 +299,8 @@ pub fn emit_vcvt_tb(ctx: &mut ArmEmitterContext) {
         } else {
             OperandType::FP32
         };
-        let mut res = extract_scalar(ctx, src_ty, vm);
+        let scalar = extract_scalar(ctx, src_ty, vm);
+        let mut res = ctx.ctx.vector_create_scalar(scalar);
         if size == 1 {
             let zero = ctx.ctx.vector_zero();
             res = ctx.ctx.add_intrinsic(Intrinsic::X86_CVTSD2SS, &[zero, res]);

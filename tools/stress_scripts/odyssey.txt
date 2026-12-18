@@ -1,0 +1,28 @@
+# Super Mario Odyssey — Cap Kingdom Live 3D Open-World Gameplay Stress Script
+# Assumes File1.bin exists (loads directly into Cap Kingdom).
+# Wait past Joy-Con splash (~20s) -> A on Resume (22s..31s covers both Switch & Unbounded) ->
+# pitch R-stick down to complete "Look Around" -> B wake up -> continuous live 3D running, 360-degree camera rotation, jumping & Cappy throws!
+t22000+250:btn:A
+t25000+250:btn:A
+t28000+250:btn:A
+t31000+250:btn:A
+# Tilt camera down behind Mario (clears Look Around) & jump up into full 3D control (covers both modes)
+t42000+3000:stick:R:0.0,-1.0
+t45500+2000:stick:R:0.8,-0.5
+t48000+2000:stick:R:-0.8,0.5
+t50500+1500:stick:R:0.0,1.0
+t52500+300:btn:B
+t53500+300:btn:A
+t54500+300:btn:B
+t56000+2500:stick:R:0.0,-1.0
+t59000+300:btn:B
+t60000+300:btn:B
+# Full live 3D Cap Kingdom exploration & combat-move stress (62s..102s):
+t62000+10000:stick:L:0.0,1.0
+t72000+10000:stick:L:0.65,0.75
+t82000+10000:stick:L:-0.65,0.75
+t92000+10000:stick:L:0.0,1.0
+t62000+40000:stick:R:0.65,0.0
+every:t950:62500:180:btn:B
+every:t1400:62900:180:btn:Y
+every:t2800:63300:150:btn:ZL

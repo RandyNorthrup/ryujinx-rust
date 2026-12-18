@@ -612,6 +612,14 @@ pub struct TestHarnessConfig {
     pub input_script: Option<InputScript>,
     /// Optional path to write the final JSON [`TestRunReport`].
     pub report_json: Option<PathBuf>,
+    /// Optional start timestamp (ms since launch) for strict in-game stress
+    /// telemetry (excludes boot, title screens, menus, and loading).
+    pub bench_start_ms: Option<u64>,
+    /// Optional 1-indexed start frame for framerate-independent strict in-game
+    /// stress telemetry (excludes boot, title screens, menus, and loading).
+    pub bench_start_frame: Option<u64>,
+    /// Optional CSV path to dump per-frame presentation timestamps (`frame,elapsed_us,dt_ms`).
+    pub frametime_csv: Option<PathBuf>,
     /// Starting sequence number for `shot_NN_*.png` files (preserved across
     /// `ExecuteProgram` sub-program relaunches so earlier screenshots are not
     /// overwritten).
@@ -624,6 +632,8 @@ impl TestHarnessConfig {
     pub fn is_active(&self) -> bool {
         self.screenshot_dir.is_some()
             || self.single_screenshot.is_some()
+            || self.bench_start_ms.is_some()
+            || self.bench_start_frame.is_some()
             || self
                 .input_script
                 .as_ref()
@@ -654,6 +664,138 @@ pub struct ScreenshotMetrics {
     pub diff_from_prev: Option<f32>,
 }
 
+/// Strict in-game stress performance metrics computed exclusively over
+/// `[window_start_ms, window_end_ms]` (excluding boot, title screens, and menus).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct InGameBenchStats {
+    /// Configured start of the in-game measurement window (ms since launch).
+    pub window_start_ms: u64,
+    /// Timestamp of the final presented frame inside the window (ms since launch).
+    pub window_end_ms: u64,
+    /// Number of frames presented inside the in-game stress window.
+    pub frames: u64,
+    /// Sustained FPS inside the in-game stress window.
+    pub steady_fps: f64,
+    /// Median (50th percentile) frame time in milliseconds.
+    pub p50_ms: f64,
+    /// 95th percentile frame time in milliseconds.
+    pub p95_ms: f64,
+    /// 99th percentile frame time in milliseconds.
+    pub p99_ms: f64,
+    /// Effective 1% low FPS (`1000.0 / p99_ms`).
+    pub low_1pct_fps: f64,
+    /// Standard deviation of frame intervals in milliseconds.
+    pub jitter_ms: f64,
+    /// Peak resident process memory observed during the in-game stress window (MiB).
+    pub peak_ram_mb: u64,
+}
+
+/// Computes strict in-game frame-pacing statistics from microsecond present
+/// timestamps `timestamps_us`, ignoring all frames before `window_start_ms`
+/// and/or `window_start_frame` (1-indexed).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn compute_in_game_stats(
+    timestamps_us: &[u64],
+    window_start_ms: Option<u64>,
+    window_start_frame: Option<u64>,
+    peak_ram_mb: u64,
+) -> Option<InGameBenchStats> {
+    let start_us = window_start_ms.map_or(0, |ms| ms.saturating_mul(1000));
+    let start_idx = window_start_frame.map_or(0, |f| {
+        usize::try_from(f.saturating_sub(1)).unwrap_or(usize::MAX)
+    });
+    let win: Vec<u64> = timestamps_us
+        .iter()
+        .enumerate()
+        .filter(|&(idx, &t)| idx >= start_idx && t >= start_us)
+        .map(|(_, &t)| t)
+        .collect();
+    if win.len() < 2 {
+        return None;
+    }
+    let first_us = win[0];
+    let last_us = *win.last()?;
+    let span_s = (last_us.saturating_sub(first_us)) as f64 / 1_000_000.0;
+    let frames = u64::try_from(win.len()).unwrap_or(u64::MAX);
+    let steady_fps = if span_s > 0.0 {
+        ((frames.saturating_sub(1)) as f64) / span_s
+    } else {
+        0.0
+    };
+
+    let mut dts_ms: Vec<f64> = win
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]) as f64 / 1000.0)
+        .collect();
+    let count_f = dts_ms.len().max(1) as f64;
+    let mean_dt = dts_ms.iter().sum::<f64>() / count_f;
+    let var_dt = dts_ms
+        .iter()
+        .map(|&d| {
+            let diff = d - mean_dt;
+            diff * diff
+        })
+        .sum::<f64>()
+        / count_f;
+    let jitter_ms = var_dt.sqrt();
+
+    dts_ms.sort_by(f64::total_cmp);
+    let pct = |p: f64| -> f64 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let idx = (((dts_ms.len().saturating_sub(1)) as f64) * p).round() as usize;
+        dts_ms[idx.min(dts_ms.len().saturating_sub(1))]
+    };
+    let p50_ms = pct(0.50);
+    let p95_ms = pct(0.95);
+    let p99_ms = pct(0.99);
+    let low_1pct_fps = if p99_ms > 0.001 { 1000.0 / p99_ms } else { 0.0 };
+
+    Some(InGameBenchStats {
+        window_start_ms: first_us / 1000,
+        window_end_ms: last_us / 1000,
+        frames,
+        steady_fps,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        low_1pct_fps,
+        jitter_ms,
+        peak_ram_mb,
+    })
+}
+
+/// Writes per-frame microsecond present timestamps to a CSV file
+/// (`frame,elapsed_us,dt_ms`).
+///
+/// # Errors
+///
+/// Returns an error if parent directories cannot be created or writing fails.
+pub fn write_frametime_csv(path: &Path, timestamps_us: &[u64]) -> Result<()> {
+    use std::fmt::Write as _;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create frametime csv dir {}", parent.display()))?;
+        }
+    }
+    let mut out = String::with_capacity(timestamps_us.len().saturating_mul(24).saturating_add(32));
+    out.push_str("frame,elapsed_us,dt_ms\n");
+    let mut prev_us = 0u64;
+    for (idx, &ts_us) in timestamps_us.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let dt_ms = if idx == 0 {
+            0.0
+        } else {
+            ts_us.saturating_sub(prev_us) as f64 / 1000.0
+        };
+        prev_us = ts_us;
+        let _ = writeln!(out, "{},{ts_us},{dt_ms:.3}", idx + 1);
+    }
+    std::fs::write(path, out).with_context(|| format!("write frametime csv {}", path.display()))?;
+    Ok(())
+}
+
 /// Output produced by the background harness monitor thread on shutdown.
 #[derive(Debug, Clone, Default)]
 pub struct HarnessOutcome {
@@ -661,6 +803,8 @@ pub struct HarnessOutcome {
     pub screenshots: Vec<ScreenshotMetrics>,
     /// Total ticks where at least one scripted input event was active.
     pub input_active_ticks: u64,
+    /// Peak resident memory observed during the benchmark window (MiB).
+    pub peak_ram_mb: u64,
 }
 
 /// Complete machine-readable JSON report emitted by `--report-json`.
@@ -678,6 +822,9 @@ pub struct TestRunReport {
     pub elapsed_ms: u64,
     /// Average presented FPS across the run.
     pub avg_fps: f64,
+    /// Strict in-game stress statistics when `--bench-start-ms` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_game_stats: Option<InGameBenchStats>,
     /// Audio submission metrics.
     pub audio: AudioMetricsSnapshot,
     /// Captured screenshots and image telemetry.
@@ -799,11 +946,26 @@ pub fn spawn_monitor(
         let mut shot_seq = cfg.shot_seq_start;
 
         let mut script_was_active = false;
+        let bench_start_ms = cfg.bench_start_ms.unwrap_or(0);
+        let bench_start_frame = cfg.bench_start_frame.unwrap_or(0);
+        let mut last_ram_sample_ms = 0u64;
 
         loop {
             let is_done = done.load(Ordering::Acquire);
             let frame = gpu.presented_frames();
             let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+            if !is_done
+                && elapsed_ms >= bench_start_ms
+                && frame >= bench_start_frame
+                && elapsed_ms.saturating_sub(last_ram_sample_ms) >= 100
+            {
+                last_ram_sample_ms = elapsed_ms;
+                let rss_mb = ryujinx_common::system_interop::process_resident_memory_mib();
+                if rss_mb > outcome.peak_ram_mb {
+                    outcome.peak_ram_mb = rss_mb;
+                }
+            }
 
             // 1. Apply scripted inputs while running.
             if !is_done {
@@ -972,8 +1134,36 @@ pub fn write_report_json(path: &Path, report: &TestRunReport) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputScript, parse_button};
+    use super::{InputScript, compute_in_game_stats, parse_button};
     use ryujinx_input::{GamepadButtonInputId, StickInputId};
+
+    #[test]
+    fn compute_in_game_stats_excludes_title_screen_frames() {
+        // 500 fast 1000-FPS title-screen frames during [100ms, 600ms) followed by
+        // 120 steady 60-FPS in-game frames during [10_000ms, 12_000ms).
+        let mut ts = Vec::new();
+        for i in 0..500u64 {
+            ts.push(100_000 + i * 1_000);
+        }
+        for i in 0..121u64 {
+            ts.push(10_000_000 + i * 16_667);
+        }
+        let stats =
+            compute_in_game_stats(&ts, Some(10_000), None, 2048).expect("in-game window stats");
+        assert_eq!(stats.frames, 121);
+        assert!(
+            (stats.steady_fps - 60.0).abs() < 0.2,
+            "fps={}",
+            stats.steady_fps
+        );
+        assert!((stats.p99_ms - 16.667).abs() < 0.05, "p99={}", stats.p99_ms);
+        assert_eq!(stats.peak_ram_mb, 2048);
+
+        let by_frame =
+            compute_in_game_stats(&ts, None, Some(501), 2048).expect("frame-based window stats");
+        assert_eq!(by_frame.frames, 121);
+        assert!((by_frame.steady_fps - 60.0).abs() < 0.2);
+    }
 
     #[test]
     fn parses_frame_time_and_repeat_input_events() {

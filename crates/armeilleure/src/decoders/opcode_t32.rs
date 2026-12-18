@@ -667,7 +667,8 @@ impl OpCodeT32BImm20 {
         let s = (op_code >> 26) & 1;
 
         let imm32 = imm11 | (imm6 << 11) | (j1 << 17) | (j2 << 18) | (s << 19);
-        let imm32 = ((imm32 as i32) << 13) >> 12;
+        // Sign-extend 20-bit signed halfword offset (`s` is bit 19) and shift left by 1.
+        let imm32 = ((imm32 as i32) << 12) >> 11;
 
         base.cond = Condition::from_raw_truncate(((op_code >> 22) & 0xF) as u8);
 
@@ -1071,11 +1072,10 @@ impl OpCodeT32MemRsImm {
         true
     }
 
-    /// Add (`U` bit 23: `true` for standard imm12 and positive literals, `false`
-    /// for negative PC-relative literal loads with `Rn == PC, U == 0`).
+    /// Add (always `true` for T32 register-indexed `[Rn, Rm, LSL #imm2]` loads/stores).
     #[must_use]
     pub const fn add(&self) -> bool {
-        ((self.base.raw_op_code >> 23) & 1) != 0
+        true
     }
 
     /// Create as `OpCodeT32::MemRsImm`.
@@ -1138,5 +1138,53 @@ impl OpCodeT32Tb {
             rm: op_code & 0xF,
             rn: (op_code >> 16) & 0xF,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t32_mem_rs_imm_always_adds_offset() {
+        // LDR.W R0, [R1, R2, LSL #2]: bit 23 is 0 in encoding, must still add.
+        let op = OpCodeT32MemRsImm::create(InstName::Ldr, 0x1000, 0xF851_0022);
+        let OpCodeT32::MemRsImm(mem) = op else {
+            panic!("expected MemRsImm");
+        };
+        assert!(mem.add());
+        assert_eq!(mem.rn, 1);
+        assert_eq!(mem.rm, 2);
+        assert_eq!(mem.immediate, 2);
+    }
+
+    #[test]
+    fn t32_mem_imm12_respects_u_bit_for_pc_literals() {
+        // LDR.W R0, [PC, #-4]: U=0 (bit 23 clear).
+        let neg = OpCodeT32MemImm12::create(InstName::Ldr, 0x1000, 0xF85F_0004);
+        let OpCodeT32::MemImm12(neg_mem) = neg else {
+            panic!("expected MemImm12");
+        };
+        assert!(!neg_mem.add());
+
+        // LDR.W R0, [PC, #+4]: U=1 (bit 23 set).
+        let pos = OpCodeT32MemImm12::create(InstName::Ldr, 0x1000, 0xF8DF_0004);
+        let OpCodeT32::MemImm12(pos_mem) = pos else {
+            panic!("expected MemImm12");
+        };
+        assert!(pos_mem.add());
+    }
+
+    #[test]
+    fn t32_b_imm20_preserves_sign_bit_for_large_negative_branch() {
+        // BNE.W #-524288 (0xFFF8_0000): S=1 (bit 26), J2=0 (bit 11), J1=0 (bit 13),
+        // imm6=0, imm11=0 -> signed 20-bit imm = -524288 halfwords = -1048576 bytes.
+        // PC = 0x200000 + 4 = 0x200004 -> target = 0x100004.
+        let word = (1u32 << 26) | (1u32 << 22); // cond=NE, S=1, J1=0, J2=0, imm6=0, imm11=0
+        let op = OpCodeT32BImm20::create(InstName::B, 0x0020_0000, word);
+        let OpCodeT32::BImm20(b) = op else {
+            panic!("expected BImm20");
+        };
+        assert_eq!(b.immediate, 0x0020_0004 - 0x0010_0000);
     }
 }

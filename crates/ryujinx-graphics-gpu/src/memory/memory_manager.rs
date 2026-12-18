@@ -154,6 +154,9 @@ pub struct MemoryManager {
     /// Pending GPU-counter write-backs: results to write to guest memory once
     /// the GPU finishes counting. See [`flush_counter_writebacks`](Self::flush_counter_writebacks).
     counter_writebacks: parking_lot::Mutex<Vec<PendingCounterWrite>>,
+    /// Monotonic counter incremented on every GPU page-table `map`/`unmap` so
+    /// descriptor pools can detect sparse texture tile remaps in O(1).
+    remap_generation: AtomicU64,
 }
 
 /// A GPU counter result waiting to be written back to guest memory.
@@ -185,7 +188,16 @@ impl MemoryManager {
             unmap_handlers: parking_lot::Mutex::new(Vec::new()),
             counter_cache: super::counter_cache::CounterCache::new(),
             counter_writebacks: parking_lot::Mutex::new(Vec::new()),
+            remap_generation: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic counter bumped on every [`map`](Self::map) and [`unmap`](Self::unmap)
+    /// so texture pools can refresh sparsely mapped textures when tiles stream in or out.
+    #[must_use]
+    pub fn remap_generation(&self) -> u64 {
+        self.remap_generation
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Registers an unmap event handler.
@@ -494,6 +506,8 @@ impl MemoryManager {
             self.set_pte(va + offset, pack_pte(pa + offset, kind));
             offset += PAGE_SIZE;
         }
+        self.remap_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
 
         run_remap_actions(e);
     }
@@ -512,6 +526,8 @@ impl MemoryManager {
             self.set_pte(va + offset, PTE_UNMAPPED);
             offset += PAGE_SIZE;
         }
+        self.remap_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
 
         run_remap_actions(e);
     }
@@ -538,7 +554,12 @@ impl MemoryManager {
             {
                 return false;
             }
-            if self.translate(cur) + PAGE_SIZE != self.translate(cur + PAGE_SIZE) {
+            let curr_pa = self.translate(cur);
+            let next_pa = self.translate(cur + PAGE_SIZE);
+            if curr_pa == PTE_UNMAPPED
+                || next_pa == PTE_UNMAPPED
+                || curr_pa.checked_add(PAGE_SIZE) != Some(next_pa)
+            {
                 return false;
             }
             cur += PAGE_SIZE;
@@ -568,9 +589,11 @@ impl MemoryManager {
             let curr_pa = self.translate(cur);
             let next_pa = self.translate(cur + PAGE_SIZE);
 
-            if (curr_pa != PTE_UNMAPPED || next_pa != PTE_UNMAPPED)
-                && curr_pa + PAGE_SIZE != next_pa
-            {
+            let contiguous = (curr_pa == PTE_UNMAPPED && next_pa == PTE_UNMAPPED)
+                || (curr_pa != PTE_UNMAPPED
+                    && next_pa != PTE_UNMAPPED
+                    && curr_pa.checked_add(PAGE_SIZE) == Some(next_pa));
+            if !contiguous {
                 regions.push(MemoryRange::new(region_start, region_size));
                 region_start = next_pa;
                 region_size = 0;
@@ -644,24 +667,29 @@ impl MemoryManager {
     /// Returns [`PTE_UNMAPPED`] if no page in the range is mapped.
     #[must_use]
     pub fn translate_first_mapped(&self, va: u64, size: u64) -> u64 {
-        if !self.validate_address(va) {
+        if !self.validate_address(va) || size == 0 {
             return PTE_UNMAPPED;
         }
 
-        let end_va = va + size;
+        let end_va = va.saturating_add(size).min(1u64 << ADDRESS_SPACE_BITS);
+        let l0_span = (PT_LVL1_SIZE as u64) * PAGE_SIZE;
         let mut cur = va;
-        let mut pte = self.get_pte(cur);
 
-        while cur < end_va && pte == PTE_UNMAPPED {
+        while cur < end_va {
+            let l0 = ((cur >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            let Some(table) = self.page_table[l0].get() else {
+                cur = (cur & !(l0_span - 1)).saturating_add(l0_span);
+                continue;
+            };
+            let l1 = ((cur >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize;
+            let pte = table[l1].load(std::sync::atomic::Ordering::Acquire);
+            if pte != PTE_UNMAPPED {
+                return unpack_pa_from_pte(pte) + (cur & PAGE_MASK);
+            }
             cur += PAGE_SIZE - (cur & PAGE_MASK);
-            pte = self.get_pte(cur);
         }
 
-        if pte == PTE_UNMAPPED {
-            return PTE_UNMAPPED;
-        }
-
-        unpack_pa_from_pte(pte) + (cur & PAGE_MASK)
+        PTE_UNMAPPED
     }
 
     /// Returns the number of contiguously mapped bytes starting at `va`.
@@ -1356,5 +1384,18 @@ mod tests {
             0,
             "invalidated counter dropped without writing"
         );
+    }
+
+    #[test]
+    fn get_physical_regions_handles_unmapped_to_mapped_transition_without_overflow() {
+        let mm = make_mm(0x10000);
+        // Leave page 0 unmapped (`PTE_UNMAPPED == u64::MAX`) and map page 1 at PA 0x2000.
+        mm.map(0x2000, PAGE_SIZE, PAGE_SIZE, PteKind::Pitch);
+        let regions = mm.get_physical_regions(0, PAGE_SIZE * 2);
+        assert_eq!(regions.count(), 2);
+        assert_eq!(regions.get_sub_range(0).address(), PTE_UNMAPPED);
+        assert_eq!(regions.get_sub_range(0).size(), PAGE_SIZE);
+        assert_eq!(regions.get_sub_range(1).address(), 0x2000);
+        assert_eq!(regions.get_sub_range(1).size(), PAGE_SIZE);
     }
 }

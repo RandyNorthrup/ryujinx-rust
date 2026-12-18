@@ -796,8 +796,9 @@ impl<R: Renderer> TextureGroup<R> {
                 let mut current_layer_handles = layer_handles;
 
                 for i in 0..level_handles {
-                    for _j in 0..current_layer_handles {
-                        let (view_start, views) = self.get_3d_level_range(i);
+                    for j in 0..current_layer_handles {
+                        let (mut view_start, views) = self.get_3d_level_range(i);
+                        view_start += j;
                         let views = if self.has_layer_views { 1 } else { views };
 
                         handles_list.push(self.generate_handle(view_start, views));
@@ -1359,6 +1360,88 @@ mod tests {
         assert!(
             !group.check_dirty_range(0, 0, 1, 1, false),
             "clean after consume (reprotect)"
+        );
+    }
+
+    #[test]
+    fn texture_group_3d_subdivided_tracks_every_z_slice_including_sparse() {
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use ryujinx_memory::range::MemoryRange;
+        use std::sync::Arc;
+
+        // 4-slice 3D texture where slices 0..2 are unmapped (sparse hole) and slices 2..4 are mapped.
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+        let info = TextureInfo {
+            gpu_address: 0x2000_0000,
+            width: 32,
+            height: 32,
+            depth_or_layers: 4,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 0,
+            is_linear: false,
+            gob_blocks_in_y: 1,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            target: Target::Texture3D,
+            format_info: FormatInfo::DEFAULT,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let slice_bytes = 0x1000i32;
+        let range = MultiRange::new(vec![
+            MemoryRange::unmapped((slice_bytes * 2) as u64),
+            MemoryRange::new(0x4000, (slice_bytes * 2) as u64),
+        ]);
+        let ctx = Arc::new(crate::gpu_context::tests::make_test_gpu_context());
+        let mut group = TextureGroup::new(
+            ctx,
+            pm,
+            info,
+            Target::Texture3D,
+            range,
+            (slice_bytes * 4) as u64,
+            &Capabilities::default(),
+            Vec::new(),
+        );
+        group.initialize(
+            vec![0, slice_bytes, slice_bytes * 2, slice_bytes * 3],
+            vec![slice_bytes],
+            false,
+            false,
+        );
+
+        let handles = group.handles.lock();
+        assert_eq!(handles.len(), 4);
+        assert_eq!(handles[0].offset(), 0);
+        assert_eq!(handles[1].offset(), slice_bytes);
+        assert_eq!(handles[2].offset(), slice_bytes * 2);
+        assert_eq!(handles[3].offset(), slice_bytes * 3);
+        assert!(
+            handles[0].handles().is_empty(),
+            "slice 0 is in unmapped hole"
+        );
+        assert!(
+            handles[1].handles().is_empty(),
+            "slice 1 is in unmapped hole"
+        );
+        assert!(
+            !handles[2].handles().is_empty(),
+            "slice 2 must track mapped memory"
+        );
+        assert!(
+            !handles[3].handles().is_empty(),
+            "slice 3 must track mapped memory"
+        );
+        drop(handles);
+
+        assert!(
+            group.synchronize_memory_range(0, 0, 4, 1),
+            "sparse 3D texture with mapped tail slices must report needs_load=true on first sync"
         );
     }
 }

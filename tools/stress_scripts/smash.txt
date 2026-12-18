@@ -1,0 +1,33 @@
+# Super Smash Bros. Ultimate (v13.0.4 BKTR) — Battlefield Live 3D Combat Stress Script
+# Advances Title -> Smash -> Smash -> Ruleset -> Fighter Select (~58s) -> moves P1 cursor UP 300ms onto fighter ->
+# A selects fighter -> PLUS -> Stage Select -> RIGHT + A selects Battlefield -> LIVE 3D SMASH COMBAT!
+t18000+250:btn:A
+t24000+250:btn:A
+t30000+250:btn:A
+t36000+250:btn:A
+t42000+250:btn:A
+t46000+250:btn:A
+t50000+250:btn:A
+t54000+250:btn:A
+# Fighter Select (~60s): move P1 hand UP 650ms onto Kirby/DK portrait -> A -> PLUS
+t63500+650:stick:L:0.0,1.0
+t64600+300:btn:A
+t66000+300:btn:PLUS
+t67500+300:btn:PLUS
+# Stage Select (~66-70s): Battlefield is top-left / next to Random -> move RIGHT 450ms + A
+t70000+300:btn:A
+t72000+300:btn:A
+# Live 3D Battlefield/Green Greens Smash Battle stress window (90s..130s)
+t90000+4000:stick:L:1.0,0.0
+t94000+4000:stick:L:-1.0,0.0
+t98000+4000:stick:L:1.0,0.0
+t102000+4000:stick:L:-1.0,0.0
+t106000+4000:stick:L:1.0,0.0
+t110000+4000:stick:L:-1.0,0.0
+t114000+4000:stick:L:1.0,0.0
+t118000+4000:stick:L:-1.0,0.0
+t122000+8000:stick:L:1.0,0.0
+every:t480:90300:150:btn:A
+every:t850:90600:150:btn:B
+every:t1100:90900:150:btn:X
+every:t1800:91200:150:btn:ZR

@@ -13,7 +13,6 @@
 //! prior contents without stalling the CPU. `get_data` flushes pending GPU work
 //! before reading back, and `delete` defers destruction until fence retirement.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use ash::vk;
@@ -59,11 +58,163 @@ pub struct VulkanBuffer {
     size: usize,
     /// Highest command-buffer submission id that referenced the entire buffer.
     whole_used_submission: u64,
-    /// Coalesced `(sub_id, start, end)` byte intervals referenced by unretired
-    /// GPU submissions. Adjacent writes in a streaming ring buffer coalesce into
-    /// a single entry per submission, keeping non-overlapping `set_data` calls on
-    /// the zero-stall direct `memcpy` path without breaking open render passes.
+    /// Highest command-buffer submission id that genuinely *wrote* to the entire
+    /// buffer on the GPU (storage-texel/copy-from-image/overflowed ranges).
+    real_gpu_written_submission: u64,
+    /// Per-range `(sub_id, start, end)` GPU writes (SSBO/TF/fill/copy-dst) so a
+    /// GPU write to one sub-region of a large merged buffer never forces a fence
+    /// stall when reading a disjoint byte range (such as an indexed-quad IB).
+    real_gpu_written_ranges: Vec<(u64, usize, usize)>,
+    /// Highest command-buffer submission id that queued a CPU-sourced GPU upload
+    /// (`record_gpu_buffer_update`) into this buffer.
+    gpu_update_submission: u64,
+    /// Monotonic generation bumped on every CPU or GPU write to this buffer
+    /// (used to validate cached derived buffers like expanded quad index buffers).
+    write_gen: u64,
+    /// Set lazily once this buffer is read as a `PrimitiveTopology::Quads` index
+    /// buffer so subsequent `record_gpu_buffer_update` writes retain a small
+    /// unretired CPU overlay and never stall the GPU to read back CPU bytes.
+    is_quad_index_source: bool,
+    /// Whether `pending_gpu_updates` exceeded its memory cap and must fall back
+    /// to a GPU wait until `gpu_update_submission` retires.
+    pending_overflow: bool,
+    /// Total bytes retained in `pending_gpu_updates`.
+    pending_bytes: usize,
+    /// Unretired CPU-sourced `(sub_id, offset, bytes)` updates queued via
+    /// `record_gpu_buffer_update`, populated only when `is_quad_index_source`.
+    pending_gpu_updates: Vec<(u64, usize, Vec<u8>)>,
+    /// Coalesced `(sub_id, start, end)` byte intervals referenced by older
+    /// unretired GPU submissions (`sub_id < cur_used_sub`).
     used_ranges: Vec<(u64, usize, usize)>,
+    /// Submission id corresponding to the sorted, non-overlapping current-CB
+    /// interval list `used_ranges_cur` (enables `O(log N)` binary search on
+    /// per-draw buffer range marking instead of `O(N)` scans).
+    cur_used_sub: u64,
+    /// Sorted, non-overlapping `(start, end)` byte intervals referenced by
+    /// `cur_used_sub`.
+    used_ranges_cur: Vec<(usize, usize)>,
+    /// Mirror epoch corresponding to `active_mirrors` (cleared lazily once
+    /// `CommandRecorder::end_render_pass` flushes deferred copies and bumps the epoch).
+    mirror_epoch: u64,
+    /// Active mid-render-pass staging mirrors `(dst_off, len, staging_buf, staging_off)`
+    /// allowing read-only UBO/VB/IB draws in the same render pass to bind the updated
+    /// bytes directly from staging memory without breaking the render pass.
+    active_mirrors: Vec<(usize, usize, vk::Buffer, u64)>,
+}
+
+/// Result of checking whether a read-only buffer binding can be served directly
+/// from an active mid-render-pass staging mirror.
+#[derive(Clone, Copy)]
+pub(crate) enum ResolvedBufferRange {
+    /// No overlapping mid-pass mirror exists: bind the canonical `VkBuffer`.
+    Canonical { buf: vk::Buffer, buf_size: usize },
+    /// An active mid-pass mirror completely covers `[offset, offset + len)`.
+    Mirrored {
+        buf: vk::Buffer,
+        offset: u64,
+        len: usize,
+    },
+    /// A partial-overlap mirror exists: caller must end the render pass to flush
+    /// deferred mirror copies into the canonical buffer and re-resolve.
+    NeedsMirrorFlush,
+}
+
+/// Internal lookup outcome for [`VulkanBuffer::lookup_mirror`].
+enum MirrorLookup {
+    Canonical,
+    Mirrored(vk::Buffer, u64),
+    NeedsFlush,
+}
+
+/// One slot in the generational [`BufferTable`].
+struct BufferSlot {
+    generation: u32,
+    buffer: Option<VulkanBuffer>,
+}
+
+/// Generational flat table mapping [`BufferHandle`] (`(gen << 32) | slot`) to
+/// live [`VulkanBuffer`]s with `O(1)` direct array indexing and zero hashing.
+#[derive(Default)]
+struct BufferTable {
+    slots: Vec<BufferSlot>,
+    free_slots: Vec<u32>,
+}
+
+impl BufferTable {
+    fn insert(&mut self, buffer: VulkanBuffer) -> BufferHandle {
+        if let Some(slot_idx) = self.free_slots.pop() {
+            let slot = &mut self.slots[slot_idx as usize];
+            slot.generation = if slot.generation == u32::MAX {
+                1
+            } else {
+                slot.generation + 1
+            };
+            slot.buffer = Some(buffer);
+            let raw = (u64::from(slot.generation) << 32) | u64::from(slot_idx);
+            BufferHandle::from_raw(raw)
+        } else {
+            let slot_idx = u32::try_from(self.slots.len()).expect("buffer table overflow");
+            self.slots.push(BufferSlot {
+                generation: 1,
+                buffer: Some(buffer),
+            });
+            let raw = (1u64 << 32) | u64::from(slot_idx);
+            BufferHandle::from_raw(raw)
+        }
+    }
+
+    #[inline]
+    fn get(&self, handle: BufferHandle) -> Option<&VulkanBuffer> {
+        let raw = handle.as_raw();
+        if raw == 0 {
+            return None;
+        }
+        let slot_idx = (raw & 0xFFFF_FFFF) as usize;
+        let generation = (raw >> 32) as u32;
+        let slot = self.slots.get(slot_idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.buffer.as_ref()
+    }
+
+    #[inline]
+    fn get_mut(&mut self, handle: BufferHandle) -> Option<&mut VulkanBuffer> {
+        let raw = handle.as_raw();
+        if raw == 0 {
+            return None;
+        }
+        let slot_idx = (raw & 0xFFFF_FFFF) as usize;
+        let generation = (raw >> 32) as u32;
+        let slot = self.slots.get_mut(slot_idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.buffer.as_mut()
+    }
+
+    fn remove(&mut self, handle: BufferHandle) -> Option<VulkanBuffer> {
+        let raw = handle.as_raw();
+        if raw == 0 {
+            return None;
+        }
+        let slot_idx = (raw & 0xFFFF_FFFF) as usize;
+        let generation = (raw >> 32) as u32;
+        let slot = self.slots.get_mut(slot_idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let removed = slot.buffer.take()?;
+        if let Ok(idx_u32) = u32::try_from(slot_idx) {
+            self.free_slots.push(idx_u32);
+        }
+        Some(removed)
+    }
+
+    fn drain_all(&mut self) -> impl Iterator<Item = VulkanBuffer> + '_ {
+        self.free_slots.clear();
+        self.slots.drain(..).filter_map(|slot| slot.buffer)
+    }
 }
 
 impl VulkanBuffer {
@@ -90,7 +241,19 @@ impl VulkanBuffer {
             allocation: Some(allocation),
             size,
             whole_used_submission: 0,
+            real_gpu_written_submission: 0,
+            real_gpu_written_ranges: Vec::new(),
+            gpu_update_submission: 0,
+            write_gen: 1,
+            is_quad_index_source: false,
+            pending_overflow: false,
+            pending_bytes: 0,
+            pending_gpu_updates: Vec::new(),
             used_ranges: Vec::new(),
+            cur_used_sub: 0,
+            used_ranges_cur: Vec::new(),
+            mirror_epoch: 0,
+            active_mirrors: Vec::new(),
         })
     }
 
@@ -106,13 +269,252 @@ impl VulkanBuffer {
         self.size
     }
 
+    /// Whether this buffer currently has live mid-pass staging mirrors for `cur_epoch`.
+    fn has_active_mirrors(&mut self, cur_epoch: u64) -> bool {
+        if self.active_mirrors.is_empty() {
+            return false;
+        }
+        if self.mirror_epoch != cur_epoch {
+            self.active_mirrors.clear();
+            return false;
+        }
+        true
+    }
+
+    /// Whether any active mid-pass staging mirror overlaps `[offset, offset + len)`.
+    fn has_overlapping_mirror(&mut self, cur_epoch: u64, offset: usize, len: usize) -> bool {
+        if !self.has_active_mirrors(cur_epoch) {
+            return false;
+        }
+        let end = offset.saturating_add(len);
+        self.active_mirrors
+            .iter()
+            .any(|&(mo, ml, _, _)| offset < mo.saturating_add(ml) && end > mo)
+    }
+
+    /// Record a mid-pass staging mirror `(offset, len) -> (stg_buf, stg_off)`
+    /// for `cur_epoch`, dropping any earlier mirror completely superseded by it.
+    fn record_mirror(
+        &mut self,
+        cur_epoch: u64,
+        offset: usize,
+        len: usize,
+        stg_buf: vk::Buffer,
+        stg_off: u64,
+    ) {
+        if self.mirror_epoch != cur_epoch {
+            self.active_mirrors.clear();
+            self.mirror_epoch = cur_epoch;
+        }
+        let new_end = offset.saturating_add(len);
+        self.active_mirrors
+            .retain(|&(mo, ml, _, _)| !(offset <= mo && new_end >= mo.saturating_add(ml)));
+        self.active_mirrors.push((offset, len, stg_buf, stg_off));
+    }
+
+    /// Look up whether `[offset, offset + len)` is cleanly canonical, fully
+    /// covered by the newest overlapping mid-pass mirror, or partially overlapped.
+    fn lookup_mirror(&mut self, cur_epoch: u64, offset: usize, len: usize) -> MirrorLookup {
+        if !self.has_active_mirrors(cur_epoch) {
+            return MirrorLookup::Canonical;
+        }
+        let end = offset.saturating_add(len);
+        for &(mo, ml, stg_buf, stg_off) in self.active_mirrors.iter().rev() {
+            let m_end = mo.saturating_add(ml);
+            if offset < m_end && end > mo {
+                if mo <= offset && m_end >= end {
+                    return MirrorLookup::Mirrored(stg_buf, stg_off + (offset - mo) as u64);
+                }
+                return MirrorLookup::NeedsFlush;
+            }
+        }
+        MirrorLookup::Canonical
+    }
+
     /// Record that submission `sub_id` referenced the entire buffer on the GPU.
     fn mark_used_whole(&mut self, sub_id: u64) {
         if sub_id > self.whole_used_submission {
             self.whole_used_submission = sub_id;
         }
+        if self.cur_used_sub <= self.whole_used_submission {
+            self.used_ranges_cur.clear();
+            self.cur_used_sub = 0;
+        }
         self.used_ranges
             .retain(|&(s, _, _)| s > self.whole_used_submission);
+    }
+
+    /// Record that submission `sub_id` genuinely wrote to the entire buffer on
+    /// the GPU (storage texel buffer, image->buffer, or range overflow).
+    fn mark_real_gpu_written(&mut self, sub_id: u64) {
+        if sub_id > self.real_gpu_written_submission {
+            self.real_gpu_written_submission = sub_id;
+        }
+        self.real_gpu_written_ranges
+            .retain(|&(s, _, _)| s > self.real_gpu_written_submission);
+        self.write_gen = self.write_gen.wrapping_add(1);
+    }
+
+    /// Record that submission `sub_id` genuinely wrote to `[offset, offset + len)`
+    /// on the GPU (writable SSBO, transform feedback, fill, copy-dst).
+    fn mark_real_gpu_written_range(
+        &mut self,
+        sub_id: u64,
+        retired: u64,
+        offset: usize,
+        len: usize,
+    ) {
+        self.write_gen = self.write_gen.wrapping_add(1);
+        if len == 0 || sub_id <= self.real_gpu_written_submission {
+            return;
+        }
+        let start = offset.min(self.size);
+        let end = offset.saturating_add(len).min(self.size);
+        if start >= end {
+            return;
+        }
+        if start == 0 && end >= self.size {
+            self.mark_real_gpu_written(sub_id);
+            return;
+        }
+        if self.real_gpu_written_ranges.len() >= PRUNE_RANGES_THRESHOLD {
+            self.real_gpu_written_ranges
+                .retain(|&(s, _, _)| s > retired);
+        }
+        for &(s, rs, re) in self.real_gpu_written_ranges.iter().rev().take(8) {
+            if s == sub_id && start >= rs && end <= re {
+                return;
+            }
+        }
+        if let Some(last) = self.real_gpu_written_ranges.last_mut() {
+            if last.0 == sub_id && start <= last.2 && end >= last.1 {
+                last.1 = last.1.min(start);
+                last.2 = last.2.max(end);
+                return;
+            }
+        }
+        if self.real_gpu_written_ranges.len() >= MAX_TRACKED_RANGES {
+            let max_s = self
+                .real_gpu_written_ranges
+                .iter()
+                .map(|&(s, _, _)| s)
+                .fold(sub_id, u64::max);
+            self.mark_real_gpu_written(max_s);
+            return;
+        }
+        self.real_gpu_written_ranges.push((sub_id, start, end));
+    }
+
+    /// Highest unretired submission id (`> retired`) that genuinely wrote on
+    /// the GPU to any byte overlapping `[offset, offset + size)`, or `0`.
+    fn real_gpu_written_sub_for_range(&mut self, retired: u64, offset: usize, size: usize) -> u64 {
+        let mut max_sub = if self.real_gpu_written_submission > retired {
+            self.real_gpu_written_submission
+        } else {
+            0
+        };
+        if self.real_gpu_written_ranges.is_empty() {
+            return max_sub;
+        }
+        let end = offset.saturating_add(size).min(self.size);
+        self.real_gpu_written_ranges.retain(|&(s, rs, re)| {
+            if s <= retired {
+                return false;
+            }
+            if offset < re && end > rs && s > max_sub {
+                max_sub = s;
+            }
+            true
+        });
+        max_sub
+    }
+
+    /// Prune retired CPU-sourced GPU updates (`s <= retired`) and clear the
+    /// overflow latch once all prior updates have retired.
+    fn prune_pending_updates(&mut self, retired: u64) {
+        if !self.pending_gpu_updates.is_empty() {
+            let mut new_bytes = 0usize;
+            self.pending_gpu_updates.retain(|(s, _, data)| {
+                if *s > retired {
+                    new_bytes += data.len();
+                    true
+                } else {
+                    false
+                }
+            });
+            self.pending_bytes = new_bytes;
+        }
+        if self.pending_overflow && self.gpu_update_submission <= retired {
+            self.pending_overflow = false;
+        }
+    }
+
+    /// Record that submission `sub_id` queued a CPU-sourced GPU upload
+    /// (`vkCmdUpdateBuffer` / staging copy) of `data` at `offset`.
+    fn mark_gpu_update(&mut self, sub_id: u64, retired: u64, offset: usize, data: &[u8]) {
+        const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+        if sub_id > self.gpu_update_submission {
+            self.gpu_update_submission = sub_id;
+        }
+        self.write_gen = self.write_gen.wrapping_add(1);
+        if self.is_quad_index_source {
+            self.prune_pending_updates(retired);
+            if !self.pending_overflow {
+                if self.pending_bytes.saturating_add(data.len()) <= MAX_PENDING_BYTES {
+                    self.pending_bytes += data.len();
+                    self.pending_gpu_updates
+                        .push((sub_id, offset, data.to_vec()));
+                } else {
+                    self.pending_gpu_updates.clear();
+                    self.pending_bytes = 0;
+                    self.pending_overflow = true;
+                }
+            }
+        }
+    }
+
+    /// Insert/coalesce `[start, end)` into the sorted non-overlapping list
+    /// `self.used_ranges_cur` in `O(log N)` lookup time.
+    fn insert_cur_range(&mut self, start: usize, end: usize) {
+        let ranges = &mut self.used_ranges_cur;
+        // Find first interval with `rs > start` so `idx - 1` (if any) has the largest `rs <= start`.
+        let idx = ranges.partition_point(|&(rs, _)| rs <= start);
+        if idx > 0 {
+            let (prev_s, prev_e) = ranges[idx - 1];
+            if end <= prev_e {
+                // Fully contained in existing interval (O(log N) hot-path hit!).
+                return;
+            }
+            if start <= prev_e {
+                // Overlaps or touches `idx - 1`: extend right and absorb any covered successors.
+                let mut new_end = end;
+                let mut absorb_end = idx;
+                while absorb_end < ranges.len() && ranges[absorb_end].0 <= new_end {
+                    new_end = new_end.max(ranges[absorb_end].1);
+                    absorb_end += 1;
+                }
+                ranges[idx - 1] = (prev_s, new_end);
+                if absorb_end > idx {
+                    ranges.drain(idx..absorb_end);
+                }
+                return;
+            }
+        }
+        // Does not touch `idx - 1`: check overlap with `idx..`.
+        let mut new_end = end;
+        let mut absorb_end = idx;
+        while absorb_end < ranges.len() && ranges[absorb_end].0 <= new_end {
+            new_end = new_end.max(ranges[absorb_end].1);
+            absorb_end += 1;
+        }
+        if absorb_end > idx {
+            ranges[idx] = (start, new_end);
+            if absorb_end > idx + 1 {
+                ranges.drain(idx + 1..absorb_end);
+            }
+        } else {
+            ranges.insert(idx, (start, new_end));
+        }
     }
 
     /// Record that submission `sub_id` referenced `[offset, offset + len)`,
@@ -130,44 +532,48 @@ impl VulkanBuffer {
             self.mark_used_whole(sub_id);
             return;
         }
+        // Fast O(log N) path for the active submission (99.9% of calls).
+        if sub_id == self.cur_used_sub {
+            self.insert_cur_range(start, end);
+            if self.used_ranges_cur.len() >= MAX_TRACKED_RANGES {
+                self.mark_used_whole(sub_id);
+            }
+            return;
+        }
+        if sub_id > self.cur_used_sub {
+            // Flush prior `cur_used_sub` intervals into `used_ranges` if still unretired.
+            let old_sub = self.cur_used_sub;
+            if old_sub > retired && !self.used_ranges_cur.is_empty() {
+                if self.used_ranges.len() >= PRUNE_RANGES_THRESHOLD {
+                    self.used_ranges.retain(|&(s, _, _)| s > retired);
+                }
+                if self
+                    .used_ranges
+                    .len()
+                    .saturating_add(self.used_ranges_cur.len())
+                    >= MAX_TRACKED_RANGES
+                {
+                    let max_s = self
+                        .used_ranges
+                        .iter()
+                        .map(|&(s, _, _)| s)
+                        .fold(old_sub, u64::max);
+                    self.mark_used_whole(max_s);
+                } else {
+                    for (rs, re) in self.used_ranges_cur.drain(..) {
+                        self.used_ranges.push((old_sub, rs, re));
+                    }
+                }
+            } else {
+                self.used_ranges_cur.clear();
+            }
+            self.cur_used_sub = sub_id;
+            self.used_ranges_cur.push((start, end));
+            return;
+        }
+        // Rare older submission (`sub_id < cur_used_sub`): record in `used_ranges`.
         if self.used_ranges.len() >= PRUNE_RANGES_THRESHOLD {
             self.used_ranges.retain(|&(s, _, _)| s > retired);
-        }
-        // Fast path: check recent entries for full containment or adjacent/overlapping merge.
-        for &(s, rs, re) in self.used_ranges.iter().rev().take(8) {
-            if s == sub_id && start >= rs && end <= re {
-                return;
-            }
-        }
-        if let Some(last) = self.used_ranges.last_mut() {
-            if last.0 == sub_id && start <= last.2 && end >= last.1 {
-                last.1 = last.1.min(start);
-                last.2 = last.2.max(end);
-                return;
-            }
-        }
-        let mut merged_start = start;
-        let mut merged_end = end;
-        let mut merged_idx: Option<usize> = None;
-        let mut i = 0;
-        while i < self.used_ranges.len() {
-            let (s, rs, re) = self.used_ranges[i];
-            if s == sub_id && merged_start <= re && merged_end >= rs {
-                merged_start = merged_start.min(rs);
-                merged_end = merged_end.max(re);
-                if let Some(mi) = merged_idx {
-                    self.used_ranges[mi].1 = merged_start;
-                    self.used_ranges[mi].2 = merged_end;
-                    self.used_ranges.swap_remove(i);
-                    continue;
-                }
-                self.used_ranges[i] = (sub_id, merged_start, merged_end);
-                merged_idx = Some(i);
-            }
-            i += 1;
-        }
-        if merged_idx.is_some() {
-            return;
         }
         if self.used_ranges.len() >= MAX_TRACKED_RANGES {
             let max_s = self
@@ -204,20 +610,46 @@ impl VulkanBuffer {
         }
         let mut max_sub = 0u64;
         let mut covered_in_current = false;
-        self.used_ranges.retain(|&(s, rs, re)| {
-            if s <= retired {
-                return false;
-            }
-            if offset < re && end > rs {
-                if s > max_sub {
-                    max_sub = s;
+        if self.cur_used_sub > retired {
+            let ranges = &self.used_ranges_cur;
+            let idx = ranges.partition_point(|&(rs, _)| rs < end);
+            // Any overlapping interval must end at or before `idx - 1` (since `rs < end` for `< idx`).
+            // Walk backwards while `re > offset`.
+            let mut k = idx;
+            while k > 0 {
+                let (rs, re) = ranges[k - 1];
+                if re <= offset {
+                    break;
                 }
-                if s == current_sub && offset >= rs && end <= re {
+                // `rs < end && re > offset` -> overlap!
+                if self.cur_used_sub > max_sub {
+                    max_sub = self.cur_used_sub;
+                }
+                if self.cur_used_sub == current_sub && offset >= rs && end <= re {
                     covered_in_current = true;
+                    break;
                 }
+                k -= 1;
             }
-            true
-        });
+        } else if !self.used_ranges_cur.is_empty() {
+            self.used_ranges_cur.clear();
+        }
+        if !self.used_ranges.is_empty() {
+            self.used_ranges.retain(|&(s, rs, re)| {
+                if s <= retired {
+                    return false;
+                }
+                if offset < re && end > rs {
+                    if s > max_sub {
+                        max_sub = s;
+                    }
+                    if s == current_sub && offset >= rs && end <= re {
+                        covered_in_current = true;
+                    }
+                }
+                true
+            });
+        }
         (max_sub > 0).then_some((max_sub, covered_in_current))
     }
 
@@ -249,48 +681,45 @@ impl VulkanBuffer {
         }
     }
 
-    /// Read `size` bytes at `offset` (clamped to the buffer's bounds).
-    fn read(&self, offset: usize, size: usize) -> Vec<u8> {
+    /// Read `size` bytes at `offset` into `out` (clamped to the buffer's bounds).
+    fn read_into(&self, offset: usize, size: usize, out: &mut Vec<u8>) {
+        out.clear();
         let Some(allocation) = self.allocation.as_ref() else {
-            return Vec::new();
+            return;
         };
         let Some(ptr) = allocation.mapped_ptr() else {
-            return Vec::new();
+            return;
         };
         let end = offset.saturating_add(size).min(self.size);
         if offset >= end {
-            return Vec::new();
+            return;
         }
         let len = end - offset;
-        let mut out = vec![0u8; len];
+        out.resize(len, 0);
         // SAFETY: the source is within the mapped, host-visible allocation.
         unsafe {
             let src = ptr.as_ptr().cast::<u8>().add(offset);
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), len);
         }
+    }
+
+    /// Read `size` bytes at `offset` (clamped to the buffer's bounds).
+    fn read(&self, offset: usize, size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.read_into(offset, size, &mut out);
         out
     }
 }
 
 /// Maps opaque GAL [`BufferHandle`]s to live [`VulkanBuffer`]s. Owned by the
-/// renderer; handle ids start at 1 (0 is [`BufferHandle::NULL`]).
+/// renderer; handles encode `(generation << 32) | slot_idx` (`0` is [`BufferHandle::NULL`]).
+#[derive(Default)]
 pub struct BufferRegistry {
-    buffers: Mutex<HashMap<u64, VulkanBuffer>>,
-    next_id: Mutex<u64>,
+    buffers: Mutex<BufferTable>,
     /// Weak reference to the owning device so `get_data` / `set_data` / `fill` /
     /// `copy` coordinate with batched command-buffer execution without forming
     /// an `Arc` cycle or taking a lock on every buffer write.
     device: OnceLock<Weak<VulkanDevice>>,
-}
-
-impl Default for BufferRegistry {
-    fn default() -> Self {
-        Self {
-            buffers: Mutex::new(HashMap::new()),
-            next_id: Mutex::new(1),
-            device: OnceLock::new(),
-        }
-    }
 }
 
 // Lock poisoning is the only panic path in these methods (a poisoned lock means
@@ -314,14 +743,7 @@ impl BufferRegistry {
     /// Returns [`VulkanError`] if buffer creation fails.
     pub fn create(&self, device: &VulkanDevice, size: usize) -> Result<BufferHandle, VulkanError> {
         let buffer = VulkanBuffer::new(device, size)?;
-        let id = {
-            let mut next = self.next_id.lock().expect("buffer id");
-            let id = *next;
-            *next += 1;
-            id
-        };
-        self.buffers.lock().expect("buffers").insert(id, buffer);
-        Ok(BufferHandle::from_raw(id))
+        Ok(self.buffers.lock().expect("buffers").insert(buffer))
     }
 
     /// Write `data` at `offset` into the buffer `handle` refers to.
@@ -346,7 +768,7 @@ impl BufferRegistry {
         });
         let in_use_info = {
             let mut buffers = self.buffers.lock().expect("buffers");
-            let Some(buffer) = buffers.get_mut(&handle.as_raw()) else {
+            let Some(buffer) = buffers.get_mut(handle) else {
                 return;
             };
             let end = offset.saturating_add(data.len()).min(buffer.size);
@@ -357,9 +779,22 @@ impl BufferRegistry {
             let res = if let Some((max_sub, covered_in_current)) =
                 buffer.range_in_use_state(retired, current_sub, offset, len)
             {
-                Some((buffer.handle(), len, max_sub, covered_in_current))
+                let can_mirror = len <= 65_536
+                    && !buffer.is_quad_index_source
+                    && buffer.real_gpu_written_sub_for_range(retired, offset, len) == 0;
+                Some((
+                    buffer.handle(),
+                    len,
+                    max_sub,
+                    covered_in_current,
+                    can_mirror,
+                ))
             } else {
+                if buffer.is_quad_index_source {
+                    buffer.prune_pending_updates(retired);
+                }
                 buffer.write(offset, &data[..len]);
+                buffer.write_gen = buffer.write_gen.wrapping_add(1);
                 if let (Some(device), Some(alloc)) = (dev.as_ref(), buffer.allocation.as_ref()) {
                     device.flush_allocation(alloc, offset as u64, len as u64);
                 }
@@ -369,7 +804,8 @@ impl BufferRegistry {
             res
         };
 
-        if let (Some((vk_buf, len, max_sub, covered_in_current)), Some(device)) = (in_use_info, dev)
+        if let (Some((vk_buf, len, max_sub, covered_in_current, can_mirror)), Some(device)) =
+            (in_use_info, dev)
         {
             // Only poll fences when every referencing submission is already
             // submitted (`max_sub < current_sub`); a range referenced by the
@@ -379,9 +815,13 @@ impl BufferRegistry {
                 let polled = device.recorder().reclaim_nonblocking(&device);
                 if polled > retired {
                     let mut buffers = self.buffers.lock().expect("buffers");
-                    if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
+                    if let Some(buffer) = buffers.get_mut(handle) {
                         if !buffer.is_range_in_use(polled, offset, len) {
+                            if buffer.is_quad_index_source {
+                                buffer.prune_pending_updates(polled);
+                            }
                             buffer.write(offset, &data[..len]);
+                            buffer.write_gen = buffer.write_gen.wrapping_add(1);
                             if let Some(alloc) = buffer.allocation.as_ref() {
                                 device.flush_allocation(alloc, offset as u64, len as u64);
                             }
@@ -401,11 +841,44 @@ impl BufferRegistry {
             };
 
             let slice = &data[..len];
+            // Mid-render-pass mirror fast path: copy small updates into a
+            // 256-byte-aligned staging slice WITHOUT ending the open render pass;
+            // subsequent read-only draws bind the mirror directly and the copy
+            // back to `vk_buf` is batched automatically when the pass ends.
+            if can_mirror {
+                let mirror = device.recorder().try_alloc_mirror_upload(
+                    &device,
+                    vk_buf,
+                    offset as u64,
+                    slice,
+                );
+                if let Some((sub_id, stg_buf, stg_off, cur_epoch)) = mirror {
+                    let mut buffers = self.buffers.lock().expect("buffers");
+                    if let Some(buffer) = buffers.get_mut(handle) {
+                        buffer.record_mirror(cur_epoch, offset, len, stg_buf, stg_off);
+                        buffer.mark_gpu_update(sub_id, new_retired, offset, slice);
+                        if !(covered_in_current && sub_id == current_sub) {
+                            buffer.mark_range_used(sub_id, new_retired, offset, len);
+                        }
+                    }
+                    drop(buffers);
+                    device.bump_mirror_bucket_gen(handle);
+                    if let Some(t0) = t_prof {
+                        ryujinx_common::performance_counter::perf_prof::record_vk_buf_set(
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            false,
+                        );
+                    }
+                    return;
+                }
+            }
+
             let sub_id = Self::record_gpu_buffer_update(&device, vk_buf, offset as u64, slice);
             if let Some(sub_id) = sub_id {
-                if !(covered_in_current && sub_id == current_sub) {
-                    let mut buffers = self.buffers.lock().expect("buffers");
-                    if let Some(buffer) = buffers.get_mut(&handle.as_raw()) {
+                let mut buffers = self.buffers.lock().expect("buffers");
+                if let Some(buffer) = buffers.get_mut(handle) {
+                    buffer.mark_gpu_update(sub_id, new_retired, offset, slice);
+                    if !(covered_in_current && sub_id == current_sub) {
                         buffer.mark_range_used(sub_id, new_retired, offset, len);
                     }
                 }
@@ -426,7 +899,8 @@ impl BufferRegistry {
 
     /// Record an ordered GPU-side buffer update onto `device`'s active command
     /// buffer (uses `vkCmdUpdateBuffer` for small 4-byte-aligned writes, or a
-    /// deferred staging buffer + `vkCmdCopyBuffer` otherwise).
+    /// deferred staging buffer + `vkCmdCopyBuffer` otherwise), coalescing
+    /// consecutive pre/post pipeline barriers via [`CommandRecorder`].
     fn record_gpu_buffer_update(
         device: &VulkanDevice,
         dst: vk::Buffer,
@@ -436,50 +910,16 @@ impl BufferRegistry {
         let dev = device.device();
         let stages = buffer_pipeline_stages(device);
         let len = data.len();
-        let pre_barrier = vk::BufferMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(dst)
-            .offset(offset)
-            .size(len as u64);
-        let post_barrier = vk::BufferMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(dst)
-            .offset(offset)
-            .size(len as u64);
 
         if len <= 65_536 && offset % 4 == 0 && len % 4 == 0 {
             let mut rec = device.recorder();
-            rec.end_render_pass(device);
-            let (_, cmd) = rec.ensure_recording(device).ok()?;
+            let (_, cmd) = rec.begin_buffer_upload_in_batch(device, dst, stages).ok()?;
             let sub_id = rec.current_submission_id();
-            // SAFETY: `cmd` is recording outside a render pass; `offset` and
-            // `data.len()` are multiples of 4 and `<= 65536`.
+            // SAFETY: `cmd` is recording outside a render pass with the batch
+            // pre-barrier already emitted; `offset` and `data.len()` are
+            // multiples of 4 and `<= 65536`.
             unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    stages,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[pre_barrier],
-                    &[],
-                );
                 dev.cmd_update_buffer(cmd, dst, offset, data);
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    stages,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[post_barrier],
-                    &[],
-                );
             }
             let _ = rec.note_command(device);
             drop(rec);
@@ -487,8 +927,7 @@ impl BufferRegistry {
         }
 
         let mut rec = device.recorder();
-        rec.end_render_pass(device);
-        let (_, cmd) = rec.ensure_recording(device).ok()?;
+        let (_, cmd) = rec.begin_buffer_upload_in_batch(device, dst, stages).ok()?;
         let sub_id = rec.current_submission_id();
 
         let mut dedicated: Option<(vk::Buffer, Allocation)> = None;
@@ -519,28 +958,11 @@ impl BufferRegistry {
             .src_offset(staging_offset)
             .dst_offset(offset)
             .size(len as u64);
-        // SAFETY: `cmd` is recording outside a render pass; `staging` stays alive
-        // until this submission retires.
+        // SAFETY: `cmd` is recording outside a render pass with the batch
+        // pre-barrier already emitted; `staging` stays alive until this
+        // submission retires.
         unsafe {
-            dev.cmd_pipeline_barrier(
-                cmd,
-                stages,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[pre_barrier],
-                &[],
-            );
             dev.cmd_copy_buffer(cmd, staging, dst, &[region]);
-            dev.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                stages,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[post_barrier],
-                &[],
-            );
         }
         if let Some((buf, alloc)) = dedicated {
             rec.defer_drop(
@@ -554,22 +976,173 @@ impl BufferRegistry {
         Some(sub_id)
     }
 
+    /// Returns the buffer's current monotonic write generation (used to validate
+    /// CPU-cached derived views such as expanded quad index buffers).
+    #[must_use]
+    pub(crate) fn write_generation(&self, handle: BufferHandle) -> Option<u64> {
+        self.buffers
+            .lock()
+            .expect("buffers")
+            .get(handle)
+            .map(|b| b.write_gen)
+    }
+
+    /// Read `size` bytes at `offset` into `out` for CPU-side `Quads` index
+    /// buffer expansion without stalling on CPU-sourced GPU updates.
+    ///
+    /// Lazily enables per-buffer unretired CPU update shadowing on the first
+    /// call for `handle`, so subsequent dynamic `set_data` -> `draw_indexed`
+    /// sequences read the latest CPU-uploaded indices with zero GPU flushes or
+    /// fence waits.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(crate) fn read_quad_index_data(
+        &self,
+        handle: BufferHandle,
+        offset: usize,
+        size: usize,
+        out: &mut Vec<u8>,
+    ) {
+        out.clear();
+        let attached = self.attached_device();
+        let sync_target = {
+            let retired = attached
+                .as_ref()
+                .map_or(u64::MAX, |d| d.retired_submission_id_fast());
+            let cur_epoch = attached.as_ref().map_or(0, |d| d.mirror_epoch_fast());
+            let mut buffers = self.buffers.lock().expect("buffers");
+            let Some(buffer) = buffers.get_mut(handle) else {
+                return;
+            };
+            let was_tracked = buffer.is_quad_index_source;
+            let has_mirrors = buffer.has_active_mirrors(cur_epoch);
+            buffer.is_quad_index_source = true;
+            let real_sub = buffer.real_gpu_written_sub_for_range(retired, offset, size);
+            let upd_sub = buffer.gpu_update_submission;
+            let need_sync = if real_sub > retired {
+                Some(real_sub.max(upd_sub))
+            } else if (has_mirrors || !was_tracked || buffer.pending_overflow) && upd_sub > retired
+            {
+                Some(upd_sub)
+            } else {
+                None
+            };
+            if need_sync.is_none() {
+                buffer.prune_pending_updates(retired);
+                let end = offset.saturating_add(size).min(buffer.size);
+                if offset >= end {
+                    return;
+                }
+                let len = end - offset;
+                // Ultra-fast path: latest unretired CPU update completely covers
+                // `[offset..end]` — copy directly from CPU RAM without touching
+                // mapped GPU memory.
+                if let Some((_, p_off, p_data)) = buffer.pending_gpu_updates.last() {
+                    if *p_off <= offset && p_off.saturating_add(p_data.len()) >= end {
+                        let rel = offset - *p_off;
+                        out.extend_from_slice(&p_data[rel..rel + len]);
+                        return;
+                    }
+                }
+                if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref())
+                {
+                    device.invalidate_allocation(alloc, offset as u64, len as u64);
+                }
+                buffer.read_into(offset, len, out);
+                for &(_, p_off, ref p_data) in &buffer.pending_gpu_updates {
+                    let p_end = p_off.saturating_add(p_data.len());
+                    let ov_start = offset.max(p_off);
+                    let ov_end = end.min(p_end);
+                    if ov_start < ov_end {
+                        let ov_len = ov_end - ov_start;
+                        out[ov_start - offset..ov_start - offset + ov_len]
+                            .copy_from_slice(&p_data[ov_start - p_off..ov_start - p_off + ov_len]);
+                    }
+                }
+                return;
+            }
+            need_sync
+        };
+
+        if let (Some(sync_sub), Some(device)) = (sync_target, attached.as_ref()) {
+            let mut retired = device.retired_submission_id_fast();
+            if sync_sub > retired {
+                retired = device.reclaim_nonblocking();
+            }
+            if sync_sub > retired {
+                let _ = device.wait_or_flush_submission(sync_sub);
+            }
+        }
+        let retired = attached
+            .as_ref()
+            .map_or(u64::MAX, |d| d.retired_submission_id_fast());
+        let mut buffers = self.buffers.lock().expect("buffers");
+        let Some(buffer) = buffers.get_mut(handle) else {
+            return;
+        };
+        buffer.prune_pending_updates(retired);
+        let end = offset.saturating_add(size).min(buffer.size);
+        if offset >= end {
+            return;
+        }
+        let len = end - offset;
+        if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref()) {
+            device.invalidate_allocation(alloc, offset as u64, len as u64);
+        }
+        buffer.read_into(offset, len, out);
+        for &(_, p_off, ref p_data) in &buffer.pending_gpu_updates {
+            let p_end = p_off.saturating_add(p_data.len());
+            let ov_start = offset.max(p_off);
+            let ov_end = end.min(p_end);
+            if ov_start < ov_end {
+                let ov_len = ov_end - ov_start;
+                out[ov_start - offset..ov_start - offset + ov_len]
+                    .copy_from_slice(&p_data[ov_start - p_off..ov_start - p_off + ov_len]);
+            }
+        }
+    }
+
     /// Read `size` bytes at `offset` from the buffer `handle` refers to.
-    /// Flushes pending GPU work first if a device is attached and commands are
-    /// in flight, so GPU writes (compute / TF / copies) are visible to CPU reads.
+    ///
+    /// Only flushes/waits on the GPU when this specific buffer has an unretired
+    /// GPU write (`max(real_gpu_written, gpu_update) > retired_submission_id`).
+    /// Read-only CPU-populated buffers read directly from persistently mapped
+    /// host memory with zero GPU stalls.
     #[must_use]
     pub fn get_data(&self, handle: BufferHandle, offset: usize, size: usize) -> Vec<u8> {
         let attached = self.attached_device();
         if let Some(device) = attached.as_ref() {
-            let needs_flush = device.recorder().has_pending_work();
-            if needs_flush {
-                let _ = device.flush_and_wait();
+            let retired_fast = device.retired_submission_id_fast();
+            let cur_epoch = device.mirror_epoch_fast();
+            let (gpu_written_sub, has_mirrors) = {
+                let mut buffers = self.buffers.lock().expect("buffers");
+                buffers.get_mut(handle).map_or((0, false), |b| {
+                    let has_m = b.has_active_mirrors(cur_epoch);
+                    let real_sub = b.real_gpu_written_sub_for_range(retired_fast, offset, size);
+                    let upd_sub = if b.gpu_update_submission > retired_fast {
+                        b.gpu_update_submission
+                    } else {
+                        0
+                    };
+                    (real_sub.max(upd_sub), has_m)
+                })
+            };
+            if has_mirrors {
+                device.end_render_pass();
+            }
+            if gpu_written_sub > 0 {
+                let mut retired = retired_fast;
+                if gpu_written_sub > retired {
+                    retired = device.reclaim_nonblocking();
+                }
+                if gpu_written_sub > retired {
+                    let _ = device.wait_or_flush_submission(gpu_written_sub);
+                }
             }
         }
         self.buffers
             .lock()
             .expect("buffers")
-            .get(&handle.as_raw())
+            .get(handle)
             .map_or_else(Vec::new, |buffer| {
                 if let (Some(device), Some(alloc)) = (attached.as_ref(), buffer.allocation.as_ref())
                 {
@@ -593,7 +1166,7 @@ impl BufferRegistry {
         if let Some(device) = self.attached_device() {
             let target = {
                 let buffers = self.buffers.lock().expect("buffers");
-                buffers.get(&handle.as_raw()).map(|b| (b.handle(), b.size))
+                buffers.get(handle).map(|b| (b.handle(), b.size))
             };
             if let Some((vk_buf, buf_size)) = target {
                 let end = offset.saturating_add(size).min(buf_size);
@@ -660,13 +1233,9 @@ impl BufferRegistry {
                         }
                         let _ = rec.note_command(&device);
                         drop(rec);
-                        if let Some(b) = self
-                            .buffers
-                            .lock()
-                            .expect("buffers")
-                            .get_mut(&handle.as_raw())
-                        {
+                        if let Some(b) = self.buffers.lock().expect("buffers").get_mut(handle) {
                             b.mark_range_used(sub_id, retired, offset, fill_size);
+                            b.mark_real_gpu_written_range(sub_id, retired, offset, fill_size);
                         }
                         // Handle 1..=3 trailing bytes when `total_len` is not 4-byte aligned.
                         if tail_len > 0 {
@@ -678,13 +1247,13 @@ impl BufferRegistry {
                                 tail_off as u64,
                                 &bytes[..tail_len],
                             ) {
-                                if let Some(b) = self
-                                    .buffers
-                                    .lock()
-                                    .expect("buffers")
-                                    .get_mut(&handle.as_raw())
+                                if let Some(b) =
+                                    self.buffers.lock().expect("buffers").get_mut(handle)
                                 {
                                     b.mark_range_used(tail_sub, retired, tail_off, tail_len);
+                                    b.mark_real_gpu_written_range(
+                                        tail_sub, retired, tail_off, tail_len,
+                                    );
                                 }
                             }
                         }
@@ -698,13 +1267,9 @@ impl BufferRegistry {
                         Self::record_gpu_buffer_update(&device, vk_buf, offset as u64, &data)
                     {
                         let retired = device.retired_submission_id_fast();
-                        if let Some(b) = self
-                            .buffers
-                            .lock()
-                            .expect("buffers")
-                            .get_mut(&handle.as_raw())
-                        {
+                        if let Some(b) = self.buffers.lock().expect("buffers").get_mut(handle) {
                             b.mark_range_used(sub_id, retired, offset, total_len);
+                            b.mark_real_gpu_written_range(sub_id, retired, offset, total_len);
                         }
                         return;
                     }
@@ -712,7 +1277,7 @@ impl BufferRegistry {
             }
         }
         let buffers = self.buffers.lock().expect("buffers");
-        if let Some(buffer) = buffers.get(&handle.as_raw()) {
+        if let Some(buffer) = buffers.get(handle) {
             let bytes = value.to_le_bytes();
             let data: Vec<u8> = (0..size).map(|i| bytes[i % 4]).collect();
             buffer.write(offset, &data);
@@ -736,14 +1301,11 @@ impl BufferRegistry {
         if let Some(device) = self.attached_device() {
             let pair = {
                 let buffers = self.buffers.lock().expect("buffers");
-                buffers
-                    .get(&src.as_raw())
-                    .zip(buffers.get(&dst.as_raw()))
-                    .map(|(s, d)| {
-                        let s_avail = s.size.saturating_sub(src_offset);
-                        let d_avail = d.size.saturating_sub(dst_offset);
-                        (s.handle(), d.handle(), size.min(s_avail).min(d_avail))
-                    })
+                buffers.get(src).zip(buffers.get(dst)).map(|(s, d)| {
+                    let s_avail = s.size.saturating_sub(src_offset);
+                    let d_avail = d.size.saturating_sub(dst_offset);
+                    (s.handle(), d.handle(), size.min(s_avail).min(d_avail))
+                })
             };
             if let Some((src_buf, dst_buf, copy_size)) = pair {
                 if copy_size > 0 {
@@ -867,11 +1429,14 @@ impl BufferRegistry {
                         drop(rec);
                         {
                             let mut buffers = self.buffers.lock().expect("buffers");
-                            if let Some(s) = buffers.get_mut(&src.as_raw()) {
+                            if let Some(s) = buffers.get_mut(src) {
                                 s.mark_range_used(sub_id, retired, src_offset, copy_size);
                             }
-                            if let Some(d) = buffers.get_mut(&dst.as_raw()) {
+                            if let Some(d) = buffers.get_mut(dst) {
                                 d.mark_range_used(sub_id, retired, dst_offset, copy_size);
+                                d.mark_real_gpu_written_range(
+                                    sub_id, retired, dst_offset, copy_size,
+                                );
                             }
                         }
                         return;
@@ -880,10 +1445,10 @@ impl BufferRegistry {
             }
         }
         let buffers = self.buffers.lock().expect("buffers");
-        let Some(data) = buffers.get(&src.as_raw()).map(|b| b.read(src_offset, size)) else {
+        let Some(data) = buffers.get(src).map(|b| b.read(src_offset, size)) else {
             return;
         };
-        if let Some(dest) = buffers.get(&dst.as_raw()) {
+        if let Some(dest) = buffers.get(dst) {
             dest.write(dst_offset, &data);
         }
     }
@@ -894,17 +1459,18 @@ impl BufferRegistry {
         self.buffers
             .lock()
             .expect("buffers")
-            .get(&handle.as_raw())
+            .get(handle)
             .map(VulkanBuffer::handle)
     }
 
     /// Acquire a single mutable lock over all registered buffers so draw setup
     /// can resolve and range-mark every bound buffer without repeated locking.
     #[must_use]
-    pub(crate) fn lock_guard(&self, retired: u64) -> BufferRegistryGuard<'_> {
+    pub(crate) fn lock_guard(&self, retired: u64, mirror_epoch: u64) -> BufferRegistryGuard<'_> {
         BufferRegistryGuard {
             guard: self.buffers.lock().expect("buffers"),
             retired,
+            mirror_epoch,
         }
     }
 
@@ -917,12 +1483,55 @@ impl BufferRegistry {
         sub_id: u64,
     ) -> Option<(vk::Buffer, usize)> {
         let mut buffers = self.buffers.lock().expect("buffers");
-        let res = buffers.get_mut(&handle.as_raw()).map(|buf| {
+        let res = buffers.get_mut(handle).map(|buf| {
             buf.mark_used_whole(sub_id);
             (buf.handle(), buf.size())
         });
         drop(buffers);
         res
+    }
+
+    /// Look up `(vk::Buffer, size_bytes)` for `handle`, mark the whole buffer
+    /// used by `sub_id`, AND record that `sub_id` writes to it on the GPU.
+    #[must_use]
+    pub(crate) fn vk_buffer_marked_written(
+        &self,
+        handle: BufferHandle,
+        sub_id: u64,
+    ) -> Option<(vk::Buffer, usize)> {
+        let mut buffers = self.buffers.lock().expect("buffers");
+        let res = buffers.get_mut(handle).map(|buf| {
+            buf.mark_used_whole(sub_id);
+            buf.mark_real_gpu_written(sub_id);
+            (buf.handle(), buf.size())
+        });
+        drop(buffers);
+        res
+    }
+
+    /// Mark a batch of `(handle, offset, len)` buffer ranges as written on the
+    /// GPU by `sub_id` (`len == usize::MAX` marks the whole buffer).
+    pub(crate) fn mark_gpu_written_ranges(
+        &self,
+        ranges: &[(BufferHandle, usize, usize)],
+        sub_id: u64,
+        retired: u64,
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut buffers = self.buffers.lock().expect("buffers");
+        for &(handle, offset, len) in ranges {
+            if handle != BufferHandle::NULL {
+                if let Some(buf) = buffers.get_mut(handle) {
+                    if len == usize::MAX {
+                        buf.mark_real_gpu_written(sub_id);
+                    } else {
+                        buf.mark_real_gpu_written_range(sub_id, retired, offset, len);
+                    }
+                }
+            }
+        }
     }
 
     /// Mark a batch of `(handle, offset, len)` buffer ranges as referenced by
@@ -941,7 +1550,7 @@ impl BufferRegistry {
             if handle == BufferHandle::NULL {
                 continue;
             }
-            if let Some(buf) = buffers.get_mut(&handle.as_raw()) {
+            if let Some(buf) = buffers.get_mut(handle) {
                 if len == usize::MAX {
                     buf.mark_used_whole(sub_id);
                 } else {
@@ -954,12 +1563,9 @@ impl BufferRegistry {
     /// Delete the buffer `handle` refers to, deferring destruction via `device`
     /// until any in-flight command buffer referencing it retires.
     pub fn delete(&self, device: &VulkanDevice, handle: BufferHandle) {
-        let removed = self
-            .buffers
-            .lock()
-            .expect("buffers")
-            .remove(&handle.as_raw());
+        let removed = self.buffers.lock().expect("buffers").remove(handle);
         if let Some(mut buffer) = removed {
+            device.bump_buf_resolve_gen();
             let weight = buffer.size as u64;
             device.defer_drop(
                 DeferredResource::Buffer(buffer.buffer, buffer.allocation.take()),
@@ -972,7 +1578,7 @@ impl BufferRegistry {
     pub fn clear(&self, device: &VulkanDevice) {
         let _ = device.flush_and_wait();
         let mut buffers = self.buffers.lock().expect("buffers");
-        for (_, mut buffer) in buffers.drain() {
+        for mut buffer in buffers.drain_all() {
             if let Some(allocation) = buffer.allocation.take() {
                 device.destroy_buffer_alloc(buffer.buffer, allocation);
             }
@@ -983,11 +1589,79 @@ impl BufferRegistry {
 /// Locked handle onto [`BufferRegistry`] allowing single-lock resolution and
 /// range-marking of every buffer bound by a draw or compute dispatch.
 pub(crate) struct BufferRegistryGuard<'a> {
-    guard: MutexGuard<'a, HashMap<u64, VulkanBuffer>>,
+    guard: MutexGuard<'a, BufferTable>,
     retired: u64,
+    mirror_epoch: u64,
 }
 
 impl BufferRegistryGuard<'_> {
+    /// Resolve a read-only binding `[offset, offset + len)` (UBO/VB/IB), returning
+    /// an active mid-render-pass staging mirror when one completely covers the
+    /// requested range, `NeedsMirrorFlush` on partial overlap, or the canonical
+    /// `VkBuffer` when no overlapping mirror exists.
+    #[must_use]
+    pub(crate) fn vk_buffer_marked_range_mirrorable(
+        &mut self,
+        handle: BufferHandle,
+        sub_id: u64,
+        offset: usize,
+        len: usize,
+    ) -> Option<ResolvedBufferRange> {
+        let buf = self.guard.get_mut(handle)?;
+        let mark_len = if len == 0 {
+            buf.size.saturating_sub(offset)
+        } else {
+            len.min(buf.size.saturating_sub(offset))
+        };
+        if mark_len > 0 {
+            match buf.lookup_mirror(self.mirror_epoch, offset, mark_len) {
+                MirrorLookup::NeedsFlush => return Some(ResolvedBufferRange::NeedsMirrorFlush),
+                MirrorLookup::Mirrored(stg_buf, stg_off) => {
+                    buf.mark_range_used(sub_id, self.retired, offset, mark_len);
+                    return Some(ResolvedBufferRange::Mirrored {
+                        buf: stg_buf,
+                        offset: stg_off,
+                        len: mark_len,
+                    });
+                }
+                MirrorLookup::Canonical => {}
+            }
+        }
+        buf.mark_range_used(sub_id, self.retired, offset, mark_len);
+        Some(ResolvedBufferRange::Canonical {
+            buf: buf.handle(),
+            buf_size: buf.size(),
+        })
+    }
+
+    /// Whether `handle` has any active mid-pass mirror overlapping `[offset, offset + len)`
+    /// (or the remainder of the buffer when `len == 0`).
+    #[must_use]
+    pub(crate) fn needs_mirror_flush_range(
+        &mut self,
+        handle: BufferHandle,
+        offset: usize,
+        len: usize,
+    ) -> bool {
+        let Some(buf) = self.guard.get_mut(handle) else {
+            return false;
+        };
+        let eff_len = if len == 0 {
+            buf.size.saturating_sub(offset)
+        } else {
+            len
+        };
+        buf.has_overlapping_mirror(self.mirror_epoch, offset, eff_len)
+    }
+
+    /// Whether `handle` has any active mid-pass mirror anywhere in the buffer.
+    #[must_use]
+    pub(crate) fn needs_mirror_flush_whole(&mut self, handle: BufferHandle) -> bool {
+        self.guard
+            .get_mut(handle)
+            .is_some_and(|buf| buf.has_active_mirrors(self.mirror_epoch))
+    }
+
     /// Look up `(vk::Buffer, size_bytes)` for `handle` and mark `[offset, offset + len)`
     /// (or `[offset, size_bytes)` when `len == 0`) as used by `sub_id`.
     #[must_use]
@@ -998,7 +1672,7 @@ impl BufferRegistryGuard<'_> {
         offset: usize,
         len: usize,
     ) -> Option<(vk::Buffer, usize)> {
-        let buf = self.guard.get_mut(&handle.as_raw())?;
+        let buf = self.guard.get_mut(handle)?;
         let mark_len = if len == 0 {
             buf.size.saturating_sub(offset)
         } else {
@@ -1011,8 +1685,38 @@ impl BufferRegistryGuard<'_> {
     /// Mark the entire buffer referenced by `handle` as used by `sub_id`.
     pub(crate) fn mark_whole_used(&mut self, handle: BufferHandle, sub_id: u64) {
         if handle != BufferHandle::NULL {
-            if let Some(buf) = self.guard.get_mut(&handle.as_raw()) {
+            if let Some(buf) = self.guard.get_mut(handle) {
                 buf.mark_used_whole(sub_id);
+            }
+        }
+    }
+
+    /// Record that submission `sub_id` may write to the entire `handle` on the GPU.
+    pub(crate) fn mark_gpu_written(&mut self, handle: BufferHandle, sub_id: u64) {
+        if handle != BufferHandle::NULL {
+            if let Some(buf) = self.guard.get_mut(handle) {
+                buf.mark_real_gpu_written(sub_id);
+            }
+        }
+    }
+
+    /// Record that submission `sub_id` may write to `[offset, offset + len)` of
+    /// `handle` on the GPU.
+    pub(crate) fn mark_gpu_written_range(
+        &mut self,
+        handle: BufferHandle,
+        sub_id: u64,
+        offset: usize,
+        len: usize,
+    ) {
+        if handle != BufferHandle::NULL {
+            if let Some(buf) = self.guard.get_mut(handle) {
+                let mark_len = if len == 0 {
+                    buf.size.saturating_sub(offset)
+                } else {
+                    len
+                };
+                buf.mark_real_gpu_written_range(sub_id, self.retired, offset, mark_len);
             }
         }
     }
@@ -1092,7 +1796,7 @@ mod tests {
         let handle = registry.create(&device, 4096).expect("create ring buffer");
 
         {
-            let mut guard = registry.lock_guard(0);
+            let mut guard = registry.lock_guard(0, 1);
             let first = guard.vk_buffer_marked_range(handle, 5, 0, 256).is_some();
             let second = guard.vk_buffer_marked_range(handle, 5, 256, 256).is_some();
             drop(guard);
@@ -1103,13 +1807,13 @@ mod tests {
         {
             let (len_after_merge, overlap_in_use, disjoint_in_use, retired_in_use, final_ranges) = {
                 let mut buffers = registry.buffers.lock().expect("buffers");
-                let buf = buffers.get_mut(&handle.as_raw()).expect("buffer");
+                let buf = buffers.get_mut(handle).expect("buffer");
                 // Adjacent [0,256) and [256,512) in sub 5 coalesce into one [0,512) range.
-                let len_after_merge = buf.used_ranges.len();
+                let len_after_merge = buf.used_ranges_cur.len();
                 let overlap_in_use = buf.is_range_in_use(4, 128, 64);
                 let disjoint_in_use = buf.is_range_in_use(4, 512, 256);
                 let retired_in_use = buf.is_range_in_use(5, 0, 256);
-                let final_ranges = buf.used_ranges.clone();
+                let final_ranges = (buf.used_ranges_cur.clone(), buf.used_ranges.clone());
                 drop(buffers);
                 (
                     len_after_merge,
@@ -1126,7 +1830,13 @@ mod tests {
                 "disjoint ring range must stay direct-writeable"
             );
             assert!(!retired_in_use, "retired submission prunes range");
-            assert_eq!(final_ranges, Vec::<(u64, usize, usize)>::new());
+            assert_eq!(
+                final_ranges,
+                (
+                    Vec::<(usize, usize)>::new(),
+                    Vec::<(u64, usize, usize)>::new()
+                )
+            );
         }
 
         registry.clear(&device);

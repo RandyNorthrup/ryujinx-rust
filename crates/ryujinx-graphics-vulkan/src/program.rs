@@ -7,6 +7,7 @@
 //! [`PipelineLayoutEntry`] derived from [`ShaderInfo::resource_layout`].
 //! Mirrors C# `Ryujinx.Graphics.Vulkan.ShaderCollection`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -116,6 +117,86 @@ pub(crate) fn deserialize_program_binary(blob: &[u8]) -> Vec<ShaderSource> {
     sources
 }
 
+/// Scan SPIR-V words to extract the declared `VkImageViewType` for every
+/// image/sampled-image descriptor `(set, binding)` so unbound slots bind a
+/// matching dummy view type (`1D`/`2D`/`3D`/`CUBE`/`CUBE_ARRAY`, etc.).
+fn extract_spirv_image_view_types(words: &[u32], out: &mut HashMap<(u32, u32), vk::ImageViewType>) {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return;
+    }
+    let mut type_view: HashMap<u32, vk::ImageViewType> = HashMap::new();
+    let mut var_type: Vec<(u32, u32)> = Vec::new();
+    let mut var_set: HashMap<u32, u32> = HashMap::new();
+    let mut var_binding: HashMap<u32, u32> = HashMap::new();
+
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            break;
+        }
+        let inst = &words[pos..pos + wc];
+        match op {
+            // OpTypeImage: [hdr, result_id, sampled_type, dim, depth, arrayed, ms, sampled, fmt]
+            25 if wc >= 6 => {
+                let id = inst[1];
+                let dim = inst[3];
+                let arrayed = inst[5] != 0;
+                let vt = match (dim, arrayed) {
+                    (0, false) => Some(vk::ImageViewType::TYPE_1D),
+                    (0, true) => Some(vk::ImageViewType::TYPE_1D_ARRAY),
+                    (1, false) => Some(vk::ImageViewType::TYPE_2D),
+                    (1, true) => Some(vk::ImageViewType::TYPE_2D_ARRAY),
+                    (2, _) => Some(vk::ImageViewType::TYPE_3D),
+                    (3, false) => Some(vk::ImageViewType::CUBE),
+                    (3, true) => Some(vk::ImageViewType::CUBE_ARRAY),
+                    _ => None,
+                };
+                if let Some(vt) = vt {
+                    type_view.insert(id, vt);
+                }
+            }
+            // OpTypeSampledImage / OpTypeArray / OpTypeRuntimeArray: [hdr, result_id, inner_id, ...]
+            27..=29 if wc >= 3 => {
+                if let Some(&vt) = type_view.get(&inst[2]) {
+                    type_view.insert(inst[1], vt);
+                }
+            }
+            // OpTypePointer: [hdr, result_id, storage_class, pointee_id]
+            32 if wc >= 4 => {
+                if let Some(&vt) = type_view.get(&inst[3]) {
+                    type_view.insert(inst[1], vt);
+                }
+            }
+            // OpVariable: [hdr, type_id, var_id, storage_class, ...]
+            59 if wc >= 4 => {
+                var_type.push((inst[2], inst[1]));
+            }
+            // OpDecorate: [hdr, target_id, decoration, literal...]
+            71 if wc >= 4 => {
+                if inst[2] == 34 {
+                    var_set.insert(inst[1], inst[3]);
+                } else if inst[2] == 33 {
+                    var_binding.insert(inst[1], inst[3]);
+                }
+            }
+            // OpFunction marks the end of type/global declarations in SPIR-V.
+            54 => break,
+            _ => {}
+        }
+        pos += wc;
+    }
+
+    for (var_id, ty_id) in var_type {
+        if let (Some(&vt), Some(&binding)) = (type_view.get(&ty_id), var_binding.get(&var_id)) {
+            let set = var_set.get(&var_id).copied().unwrap_or(0);
+            out.insert((set, binding), vt);
+        }
+    }
+}
+
 impl VulkanProgram {
     /// Create a program by compiling each shader's SPIR-V into a module (no
     /// explicit resource layout; pipeline derives set-0 layout from bindings).
@@ -141,6 +222,7 @@ impl VulkanProgram {
     ) -> Result<Self, VulkanError> {
         let mut modules = Vec::new();
         let mut spirv = Vec::new();
+        let mut image_view_types: HashMap<(u32, u32), vk::ImageViewType> = HashMap::new();
         for shader in shaders {
             let Some(bytes) = shader.binary_code.as_ref() else {
                 continue;
@@ -149,6 +231,7 @@ impl VulkanProgram {
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
+            extract_spirv_image_view_types(&words, &mut image_view_types);
             match device.create_shader_module(&words) {
                 Ok(module) => {
                     modules.push((shader.stage, module));
@@ -167,7 +250,19 @@ impl VulkanProgram {
             if info.resource_layout.sets.is_empty() {
                 None
             } else {
-                let key = PipelineLayoutKey::from_resource_layout(&info.resource_layout);
+                let mut key = PipelineLayoutKey::from_resource_layout(&info.resource_layout);
+                if !image_view_types.is_empty() {
+                    for (set_idx, specs) in key.sets.iter_mut().enumerate() {
+                        let Ok(set_u32) = u32::try_from(set_idx) else {
+                            continue;
+                        };
+                        for spec in specs {
+                            if let Some(&vt) = image_view_types.get(&(set_u32, spec.binding)) {
+                                spec.image_view_type_raw = vt.as_raw();
+                            }
+                        }
+                    }
+                }
                 Some(device.layout_cache().get_or_create(
                     device.device(),
                     key,

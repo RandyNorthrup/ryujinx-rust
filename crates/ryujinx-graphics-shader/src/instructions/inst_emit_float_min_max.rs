@@ -20,7 +20,7 @@ use crate::translation::emitter_context::EmitterContext;
 
 use super::inst_emit_alu_helper::set_fp_zn_flags;
 use super::inst_emit_helper::{
-    get_dest, get_predicate, get_src_cbuf, get_src_imm, get_src_reg, imm20_to_float,
+    get_predicate, get_src_cbuf, get_src_imm, get_src_reg, imm20_to_float, set_dest,
 };
 
 // =======================================================================
@@ -192,6 +192,6 @@ fn emit_fmnmx(
     let mx = context.fp_maximum(src_a, src_b, fp_type);
 
     let res = context.conditional_select(pred, mn, mx);
-    context.copy_to(get_dest(rd), res);
+    set_dest(context, res, rd, is_fp64);
     set_fp_zn_flags(context, res, write_cc, fp_type);
 }

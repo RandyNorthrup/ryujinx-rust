@@ -207,7 +207,8 @@ pub fn emit_vmovl(ctx: &mut ArmEmitterContext) {
         _ => panic!("expected SimdLong opcode"),
     };
 
-    let (qm, im) = get_quadword_and_subindex(vm, register_size);
+    let (qm, sub_d) = get_quadword_and_subindex(vm, register_size);
+    let im = sub_d << (3 - size as i32);
     let bytes = match register_size {
         RegisterSize::Int32 => 4,
         RegisterSize::Int64 | RegisterSize::Simd64 => 8,

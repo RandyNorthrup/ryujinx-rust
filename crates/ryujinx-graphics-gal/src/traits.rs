@@ -480,6 +480,28 @@ pub trait Pipeline: Send + Sync {
     ) -> bool;
     /// End host conditional rendering.
     fn end_host_conditional_rendering(&self);
+    /// Dynamic-dispatch entry point for host-accelerated conditional rendering
+    /// against a constant value (used by GPU engine code holding `dyn CounterEvent`).
+    fn try_host_conditional_rendering_dyn_value(
+        &self,
+        value: &dyn CounterEvent,
+        compare: u64,
+        is_equal: bool,
+    ) -> bool {
+        let _ = (value, compare, is_equal);
+        false
+    }
+    /// Dynamic-dispatch entry point for host-accelerated conditional rendering
+    /// comparing two counter events (used by GPU engine code holding `dyn CounterEvent`).
+    fn try_host_conditional_rendering_dyn_event(
+        &self,
+        value: &dyn CounterEvent,
+        compare: &dyn CounterEvent,
+        is_equal: bool,
+    ) -> bool {
+        let _ = (value, compare, is_equal);
+        false
+    }
 }
 
 /// GPU texture.
@@ -578,6 +600,11 @@ pub trait CounterEvent: Send + Sync {
     /// the value back to guest memory. Backends without real query support
     /// return `None`.
     fn poll_result(&self) -> Option<u64>;
+    /// Optional downcast hook for backends that implement hardware conditional
+    /// rendering (`VK_EXT_conditional_rendering`) from a type-erased `dyn CounterEvent`.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// Windowing / presentation surface.

@@ -56,35 +56,45 @@
   </tr>
 </table>
 
-### Real Hardware Vulkan Gameplay Renders
+### Real Hardware Vulkan Live 3D Gameplay Renders (`v0.2.1`)
+
+All screenshots below are captured directly inside the active live 3D in-game stress windows on **Intel Iris Xe (Vulkan 1.4.323, 1× Docked)** — **zero title-screen or menu captures**:
 
 <table>
   <tr>
-    <td width="33%" align="center">
-      <img src="assets/screenshots/game-mk8d.jpg" alt="Mario Kart 8 Deluxe" width="100%" /><br/>
-      <sub><strong>Mario Kart 8 Deluxe</strong> — 59.8 FPS / 16.9 ms P99 • 1.88s TTFF</sub>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-hades.jpg" alt="Hades — Live Tartarus Combat" width="100%" /><br/>
+      <sub><strong>Hades</strong> — 60.00 FPS Sw (0.10 ms jit) • <strong>121.54 FPS</strong> Unb (2.03× HW)</sub>
     </td>
-    <td width="33%" align="center">
-      <img src="assets/screenshots/game-wonder.jpg" alt="Super Mario Bros. Wonder" width="100%" /><br/>
-      <sub><strong>Super Mario Bros. Wonder</strong> — 59.2 FPS Switch • 112.2 FPS Unb • 2.26s TTFF</sub>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-metroid.jpg" alt="Metroid Prime Remastered — First-Person Visor Combat" width="100%" /><br/>
+      <sub><strong>Metroid Prime Remastered</strong> — 55.15 FPS Sw • <strong>83.63 FPS</strong> Unb (1.39× HW)</sub>
     </td>
-    <td width="33%" align="center">
-      <img src="assets/screenshots/game-metroid.jpg" alt="Metroid Prime Remastered" width="100%" /><br/>
-      <sub><strong>Metroid Prime Remastered</strong> — 0.72s TTFF • 60.0 FPS Sw / 231.8 FPS Unb</sub>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-odyssey.jpg" alt="Super Mario Odyssey — Cap Kingdom Live 3D" width="100%" /><br/>
+      <sub><strong>Super Mario Odyssey</strong> — 56.00 FPS Sw • <strong>71.53 FPS</strong> Unb (1.19× HW)</sub>
+    </td>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-wonder.jpg" alt="Super Mario Bros. Wonder — Flower Kingdom Live" width="100%" /><br/>
+      <sub><strong>Super Mario Bros. Wonder</strong> — 49.29 FPS Sw • <strong>70.12 FPS</strong> Unb (1.17× HW)</sub>
     </td>
   </tr>
   <tr>
-    <td width="33%" align="center">
-      <img src="assets/screenshots/game-hades.jpg" alt="Hades" width="100%" /><br/>
-      <sub><strong>Hades</strong> — 4.63s TTFF • 60.0 FPS Sw / 298.9 FPS Unb</sub>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-smash.jpg" alt="Super Smash Bros. Ultimate — Live Combat" width="100%" /><br/>
+      <sub><strong>Super Smash Bros. Ultimate</strong> — 48.51 FPS Sw • <strong>60.59 FPS</strong> Unb (1.01× HW)</sub>
     </td>
-    <td width="33%" align="center">
-      <img src="assets/screenshots/game-rdr.jpg" alt="Red Dead Redemption" width="100%" /><br/>
-      <sub><strong>Red Dead Redemption</strong> — 200.0 FPS Unb • 2.51s TTFF • 2.45 ms/f CPU</sub>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-mk8d.jpg" alt="Mario Kart 8 Deluxe — Live 12-Kart Stadium Race" width="100%" /><br/>
+      <sub><strong>Mario Kart 8 Deluxe</strong> — 52.30 FPS Sw • <strong>55.28 FPS</strong> Unb (AArch32)</sub>
     </td>
-    <td width="33%" align="center">
-      <img src="assets/screenshots/game-pokemon-za.jpg" alt="Pokémon Legends: Z-A" width="100%" /><br/>
-      <sub><strong>Pokémon Legends: Z-A</strong> — 5.77s TTFF • 30.0 FPS / 33.5 ms P99 • 106.3 FPS Unb</sub>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-witcher3.jpg" alt="The Witcher 3 Complete — Live Velen Mounted Combat" width="100%" /><br/>
+      <sub><strong>The Witcher 3 Complete</strong> — <strong>30.00 FPS</strong> Sw (1.25 ms jit) • <strong>36.69 FPS</strong> Unb (1.22× HW)</sub>
+    </td>
+    <td width="25%" align="center">
+      <img src="assets/screenshots/game-botw.jpg" alt="Zelda: Breath of the Wild — Live Shrine of Resurrection" width="100%" /><br/>
+      <sub><strong>Zelda: Breath of the Wild</strong> — 20.41 FPS Sw • <strong>22.62 FPS</strong> Unb (6.97 ms jit)</sub>
     </td>
   </tr>
 </table>
@@ -93,41 +103,51 @@
 
 ## Key Features
 
-- **CPU JIT (`armeilleure`)**: Full AArch64 + AArch32/Thumb decoders, SSA IR, two-tier Cranelift backend (compact Tier-0 for instant cold boot + optimizing Tier-1 background promotion), direct `CallConv::Tail` JIT-to-JIT chaining, lock-free `FastJitTable`, zero-cost default IEEE-754 FPCR sync, and ASLR-independent per-version **PPTC** disk caching (`RYUPPTC6`, merge-on-save & dirty skip).
-- **Maxwell GPU & Shader Compiler (`ryujinx-graphics-*`)**: Maxwell 3D/2D/Compute/DMA/I2M engines with lock-free 3D register batching, `O(log N)` zero-alloc interval lookups, and dual-scratch 16-byte GOB DMA streaming; **Vulkan** (`ash`, `VK_EXT_graphics_pipeline_library` parallel dual-stage fast-link, `VK_KHR_push_descriptor`, `EDS1`/`EDS2`, lock-free submission tracking, stack-allocated descriptor writes, persistently-mapped `StagingRing`, `gpu-allocator`, persistent `vulkan_pso.bin`) and **OpenGL 4.6** GAL backends, Host1x, NVDEC (FFmpeg H.264/VP8/VP9), hardware-accurate VIC, software ASTC/BCn decoders, and Maxwell-to-SPIR-V/GLSL compiler (**20,732 / 20,732 retail shaders, 100.00% pass**).
-- **Horizon OS & Kernel (`ryujinx-kernel`, `ryujinx-horizon`, `ryujinx-hle`)**: Preemptive 4-core scheduler with Horizon-exact `IDEAL_CORE_DONT_CARE` affinity masks, `KPageTable`/`KTimeManager`/SVCs, **115 registered HOS service ports** (up to Switch Firmware **23.6.0** & Keys **23.5.0+**), 7 HLE library applets, native `.nsp`, `.xci`, `.nsz`/`.ncz`, `.nro`, 2-level BucketTree BKTR/Sparse updates, DLC, Atmosphère ExeFS IPS / LayeredFS mods, and live `F2`-reloadable cheats/PCHTXT.
-- **Audio, Input & Networking**: `cpal` native audio + time-stretching + `libopus` (`hwopus`), `gilrs` P1–P8 gamepads + DSU/SDL3 motion + keyboard & mouse-panning (`F7`), OS CSPRNG (`rustls`/`ring`), `rustls` TLS 1.2/1.3, and LAN LDN multiplayer.
+- **CPU JIT (`armeilleure`)**: Full AArch64 + AArch32/Thumb decoders (including full ARM32/Thumb-2 VFP/NEON & `IT`-block exactness), SSA IR, two-tier Cranelift backend (compact Tier-0 for instant cold boot + optimizing Tier-1 background promotion), direct `CallConv::Tail` JIT-to-JIT chaining, lock-free `FastJitTable`, zero-cost default IEEE-754 FPCR sync, and ASLR-independent per-version **PPTC** disk caching (`RYUPPTC6`, merge-on-save & dirty skip).
+- **Maxwell GPU & Shader Compiler (`ryujinx-graphics-*`)**: Maxwell 3D/2D/Compute/DMA/I2M engines with lock-free 3D register batching, monomorphized `GPFifoProcessor`, `O(log N)` zero-alloc interval lookups, 4-entry MRU buffer cache & sub-range UBO ring cache, and dual-scratch 16-byte GOB DMA streaming; **Vulkan** (`ash`, `VK_EXT_graphics_pipeline_library` parallel dual-stage fast-link, `VK_EXT_conditional_rendering` zero-stall occlusion predicates, `VK_KHR_push_descriptor`, `EDS1`/`EDS2`, per-submission `ResolvedBindings` with per-bucket mirror generations, lock-free `validated_live_gen` & `dyn_state_gen` fast-skip, batched VB/IB binds, persistently-mapped `StagingRing`, `gpu-allocator`, persistent `vulkan_pso.bin`) and **OpenGL 4.6** GAL backends, Host1x, NVDEC (FFmpeg H.264/VP8/VP9), hardware-accurate VIC, software ASTC/BCn decoders, and Maxwell-to-SPIR-V/GLSL compiler (**20,732 / 20,732 retail shaders, 100.00% pass**).
+- **Horizon OS & Kernel (`ryujinx-kernel`, `ryujinx-horizon`, `ryujinx-hle`)**: Preemptive 4-core scheduler with Horizon-exact `IDEAL_CORE_DONT_CARE` affinity masks, handle-validated `KAddressArbiter` condvar/mutex arbitration, `KPageTable`/`KTimeManager`/SVCs, **115 registered HOS service ports** (up to Switch Firmware **23.6.0** & Keys **23.5.0+**), 7 HLE library applets, native `.nsp`, `.xci`, `.nsz`/`.ncz`, `.nro`, 2-level BucketTree BKTR/Sparse updates, DLC, Atmosphère ExeFS IPS / LayeredFS mods, and live `F2`-reloadable cheats/PCHTXT.
+- **Audio, Input & Networking**: `cpal` native audio + WSOLA time-stretching + `libopus` (`hwopus`), `gilrs` P1–P8 gamepads + DSU/SDL3 motion + keyboard & mouse-panning (`F7`), OS CSPRNG (`rustls`/`ring`), `rustls` TLS 1.2/1.3, and LAN LDN multiplayer.
 - **Desktop GUI & Controls (`iced` 0.14 + `winit`)**: Grid/List library with NACP cover art, 7-tab settings, per-title overrides, save ZIP backup & one-click external emulator migration (Ryujinx/Yuzu/Eden/Citron/Sudachi), Virtual Amiibo, all **20 locales (996 keys)**, and live Vulkan performance HUD (`F3`).
 
 ---
 
-## Certified Benchmarks (6-Emulator Head-to-Head)
+## Certified Benchmarks (`v0.2.1` — Strictly Live 3D In-Game Under Stress)
 
-Measured on identical hardware (**Windows 11 • Intel Core i9-12900HK • 31.8 GiB RAM • Intel Iris Xe Vulkan 1.4.323 • Firmware 23.6.0 / Keys 23.5.0 • 1× Docked**) using an explicit Vulkan present-timing layer (`VK_LAYER_RYU_bench`) across **8 flagship titles × 2 VSync modes (`Unbounded` + `Switch`) × 5 metrics (`Steady FPS`, `P99 ms`, `Warm TTFF`, `Peak RAM`, `CPU ms/f`) = 80 scored warm categories**:
+> **Zero Title-Screen Policy**: Every benchmark metric below is measured **strictly inside live 3D in-game gameplay under active scripted movement, combat, racing, and 360° camera stress** (`--bench-start-ms` / `--frametime-csv` / `tools/stress_scripts/`), excluding all boot, title screens, menus, loading screens, and intros. Every measurement window is backed by **3+ visually inspected in-window screenshots** confirming 100% live 3D gameplay with zero rendering artifacts.
 
-### Pairwise Head-to-Head Win Rate (SwitchEmu `v0.1.4` vs Each Competitor)
+**Test Hardware & Configuration**: Windows 11 · Intel Core i9-12900HK · 31.8 GiB RAM · **Intel Iris Xe Integrated GPU** (Vulkan 1.4.323, `GPL` + `EDS1` + `EDS2` + `VK_EXT_conditional_rendering`) · Firmware **23.6.0** / Keys **23.5.0** · **1× Docked (1080p)** · Warm PPTC & shader cache · Fat-LTO `v0.2.1` (`lto = "fat"`, `codegen-units = 1`) · **16 / 16 (100.0%)** clean exits (`rc = 0`, zero crashes, active HOS DSP audio).
 
-| Competitor Emulator | SwitchEmu Strict Wins | Win-or-Tie Rate (80 cats) | Peak RAM Advantage |
+### 8-Title Flagship Live 3D In-Game Certification (`v0.2.1`)
+
+| Flagship Title (Live 3D Stress Scene) | Switch HW Target | Switch VSync FPS (P50 / P99 / Jitter) | Unbounded FPS (P50 / P99 / 1% Low / Jitter) | vs Switch HW | Peak RAM |
+|---|---:|---:|---:|---:|---:|
+| **Hades** *(v1.0.38290, Tartarus live combat)* | 60 Hz | **60.00 FPS** (`16.67` / `16.98` / **`0.10 ms`**) | **121.54 FPS** (`7.40` / `18.04 ms` / `55.44` / `2.95 ms`) | **2.03×** | 4,843 MB |
+| **Metroid Prime Remastered** *(Frigate Orpheon 1st-person visor combat)* | 60 Hz | **55.15 FPS** (`16.67` / `24.14` / `39.29 ms`) | **83.63 FPS** (`11.10` / `19.98 ms` / `50.05` / **`3.15 ms`**) | **1.39×** | 4,886 MB |
+| **The Witcher 3: Wild Hunt Complete** *(Velen mounted combat + 360° camera)* | 30 Hz | **30.00 FPS** (`33.33` / `37.35` / **`1.25 ms`**) | **36.69 FPS** (`26.96` / `35.87 ms` / `27.88` / **`3.58 ms`**) | **1.22×** | 7,143 MB |
+| **Super Mario Odyssey** *(Cap Kingdom 3D exploration + jumps)* | 60 Hz | **56.00 FPS** (`16.68` / `25.68` / `15.32 ms`) | **71.53 FPS** (`12.70` / `25.35 ms` / `39.44` / `9.37 ms`) | **1.19×** | 5,430 MB |
+| **Super Mario Bros. Wonder** *(Flower Kingdom active platforming)* | 60 Hz | **49.29 FPS** (`16.68` / `33.42` / `6.95 ms`) | **70.12 FPS** (`13.96` / `21.45 ms` / `46.61` / **`2.64 ms`**) | **1.17×** | 3,917 MB |
+| **Super Smash Bros. Ultimate** *(v13.0.4 BKTR, Spirit Train / Living Room combat)* | 60 Hz | **48.51 FPS** (`16.67` / `125.86` / `27.10 ms`) | **60.59 FPS** (`11.72` / `118.72 ms` / `8.42` / `32.12 ms`) | **1.01×** | 4,545 MB |
+| **Mario Kart 8 Deluxe** *(v3.0.1 BKTR AArch32, 12-kart Stadium race)* | 60 Hz | **52.30 FPS** (`17.56` / `28.41` / **`5.03 ms`**) | **55.28 FPS** (`17.92` / `29.00 ms` / `34.49` / `7.56 ms`) | 0.92× *(iGPU)* | 4,365 MB |
+| **Zelda: Breath of the Wild** *(Shrine of Resurrection + 360° camera)* | 30 Hz | **20.41 FPS** (`50.00` / `60.63` / **`6.22 ms`**) | **22.62 FPS** (`43.77` / `58.50 ms` / `17.09` / `6.97 ms`) | 0.75× *(iGPU)* | 4,572 MB |
+
+### Live In-Game Head-to-Head vs Ryubing Canary 1.4.8 (Visually Verified In-Window)
+
+Measured sequentially on the identical i9-12900HK + Intel Iris Xe system (`1× Docked Vulkan`, warm cache, `Dummy` audio, `VK_LAYER_RYU_bench`, 3+ screenshots visually verified strictly inside each live gameplay window):
+
+| Title (Live Gameplay Scene) | SwitchEmu `v0.2.1` | Ryubing Canary 1.4.8 | Key Advantage |
 |---|---:|---:|---|
-| **Ryubing Canary 1.4.8** (.NET 10) | **76 / 80** (+3 ties) | **95.0% (98.8%)** | **1.3× – 3.5× less RAM** |
-| **Sudachi 2026-11-26 Qt6** | **68 / 80** (+2 ties) | **85.0% (87.5%)** | **1.6× – 3.7× less RAM** |
-| **Citron Stable x64** | **66 / 80** (+4 ties) | **82.5% (87.5%)** | **1.7× – 3.7× less RAM** |
-| **Eden v0.2.1 Clang-PGO** | **65 / 80** (+4 ties) | **81.2% (86.2%)** | **1.6× – 3.7× less RAM** |
-| **Yuzu EA-4176** | **65 / 80** (+3 ties) | **81.2% (85.0%)** | **1.6× – 3.6× less RAM** |
-| **Composite Best-of-All-5 (All 80)** | **58 / 80** (+6 ties) | **72.5% (80.0%)** | **16 / 16 (100.0%) Lowest RAM** |
-| **Composite Best-of-All-5 (Switch VSync, 40)** | **34 / 40** (+5 ties) | **85.0% (97.5%)** | **8 / 8 Lowest RAM & CPU/f** |
+| **Hades** *(Switch VSync, Tartarus)* | **60.00 FPS** • `16.98 ms` P99 • **`0.10 ms` jit** • **4,843 MB** | 60.00 FPS • `18.35 ms` P99 • `0.94 ms` jit • 6,865 MB | **9.4× lower jitter, -2.0 GB RAM** |
+| **Hades** *(Unbounded, Tartarus)* | **121.54 FPS** • **`7.40 ms` P50** • **5,003 MB** | 99.35 FPS • `9.78 ms` P50 • 7,074 MB | **+22.3% faster, -2.1 GB RAM** |
+| **Super Smash Bros. Ultimate** *(Unbounded, live combat)* | **60.59 FPS** • **`25.09 ms` P95** • **`8.42` 1% low** | 55.78 FPS • `47.09 ms` P95 • `7.19` 1% low | **+8.6% faster, 1.88× tighter P95** |
+| **Metroid Prime Remastered** *(Unbounded, 1st-person visor)* | **83.63 FPS** • **Spotless PBR Arm Cannon** • **4,954 MB** | 98.46 FPS • **Pitch-black Arm Cannon bug** • 6,917 MB | **Visual exactness + -2.0 GB RAM** |
+| **Super Mario Bros. Wonder** *(Unbounded, Flower Kingdom)* | **70.12 FPS** • **`2.64 ms` jit** • **3,917 MB** | 80.23 FPS • `2.70 ms` jit • 6,633 MB | **Lower jitter, -2.7 GB (1.69× less) RAM** |
+| **Mario Kart 8 Deluxe v3.0.1** *(Unbounded, 12-kart race)* | **55.28 FPS** • **Spotless 12-kart PBR** • **4,383 MB** | **CRASH** (`0xE0434352`: invalid mem `0x3000`, 2/2 runs) | **100% stable vs 2/2 crash** |
+| **Zelda: Breath of the Wild** *(Unbounded, Shrine stress)* | **22.62 FPS** • **`6.97 ms` jit** • **4,709 MB** | **CRASH** (`0xE0434352`: `RequestDeferredByUser` warm; cold 7,873 MB / `24.67 ms` jit) | **100% stable, -3.2 GB RAM, 3.5× less jitter** |
 
-### Highlights Across Verification Suites (`v0.2.0` Hardware-Exactness + Optimization Release)
+- **Retail Shader Corpus (20,732 shaders across 67 titles)**: **20,732 / 20,732 (100.00%, 0 failed)** for both **SPIR-V (Vulkan)** and **GLSL (OpenGL)**.
+- **Full Verified Library**: **84 / 84 (100.0%)** visually verified Switch titles (plus 15 newly staged titles queued for in-game stress expansion) with **0 open regressions**.
 
-- **`v0.2.0` LTO Unbounded Throughput (Surpassing Real Switch 30/60 FPS Hardware on Intel Iris Xe)**: *Super Mario Odyssey* **996.0 FPS** (`16.6×` Switch 60 Hz), *Zelda: BotW* **410.8 FPS** (`13.7×` Switch 30 Hz), *Mario Kart 8 Deluxe v3.0.1* **384.8 FPS** (`6.4×` Switch 60 Hz), *The Witcher 3: Wild Hunt Complete Edition* **273.9 FPS avg / 850+ FPS 3D menu** (`9.1×` Switch 30 Hz, spotless PBR lighting), *Metroid Prime Remastered* **268.7 FPS** (`4.5×` Switch 60 Hz, 784k draws/22 s, **2.63×** gain over `v0.1.4`), *Hades* **183.8 FPS** (`3.1×` Switch 60 Hz), *Splatoon 3 v10.1.0* **91.7 FPS** (`1.5×` Switch 60 Hz), *Pokémon Legends: Z-A v2.0.1* **75.7 FPS** (`2.5×` Switch 30 Hz, 5/5 cold-cache passes), *Zelda: TotK* **73.5 FPS** (`2.45×` Switch 30 Hz).
-- **Stability & Clean Exits**: **28 / 28 (100.0%)** clean `v0.2.0` LTO release runs + **24 / 24 (100.0%)** Phase 5 H2H runs (`rc=0`, zero crashes, zero hangs across Cold + Warm Switch + Warm Unbounded).
-- **Real Gameplay Pacing (Switch VSync)**: **39 / 40 (97.5%)** win-or-tie vs composite best-of-all-5 — locked **60.0 FPS** (*Super Mario Odyssey* `16.9 ms` P99, *Metroid Prime* `16.8 ms` P99, *Hades* `17.1 ms` P99, *MK8D* `59.8 fps / 16.9 ms` P99) & locked **30.0 FPS** (*Pokémon Legends: Z-A* `33.5 ms` P99 / `0.0 ms` jitter, *Red Dead Redemption* `33.7 ms` P99, *Zelda: BotW* `34.4 ms` P99 — best of all 6 emulators).
-- **Warm Time-to-First-Frame (TTFF)**: **16 / 16 (100.0%)** fastest boot across all 6 emulators (*Metroid Prime* **0.70 s**, *MK8D* **1.86 s**, *Super Mario Bros. Wonder* **2.26 s**, *Red Dead Redemption* **2.51 s**, *BotW* **3.54 s**, *Odyssey* **4.08 s**, *Hades* **4.63 s**, *Pokémon Legends: Z-A* **5.77 s**).
-- **Peak Memory**: **16 / 16 (100.0%)** lowest RAM across all 8 flagship titles and all 5 competitors (e.g., *Metroid Prime* **1,409 MB** vs 4,866–5,238 MB; *Super Mario Odyssey* **1,651 MB** vs 4,914–5,169 MB; *Pokémon Legends: Z-A* **2,404 MB** vs 3,111–6,271 MB).
-- **Retail Shader Corpus (20,732 shaders across 67 titles)**: **100.00% pass** for both SPIR-V and GLSL.
-- **Full Verified Library**: **84 / 84 (100.0%)** visually verified Switch titles (including *The Witcher 3: Wild Hunt Complete Edition*, *Splatoon 3 v10.1.0*, *Pokémon Legends: Z-A v2.0.1*, *Zelda: TotK*, *Monster Hunter Rise v16.0.2*, *Dragon Quest XI S v1.0.4*, *SMT V: Vengeance*, and *SSBU v917504*) with **0 open issues**.
-
-Full per-title tables and methodology are in the **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
+Full per-title methodology, frame-time breakdowns, and visual verification proofs are in the **[Compatibility & Benchmarks Wiki](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Compatibility-and-Benchmarks)**.
 
 ---
 

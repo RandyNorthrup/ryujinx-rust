@@ -381,10 +381,12 @@ impl ArmEmitterContext {
         }
     }
 
-    /// Reset per-block comparison state (called when switching blocks).
-    pub const fn reset_block_state(&mut self) {
+    /// Reset per-block comparison and IT-block state (called when switching blocks).
+    pub fn reset_block_state(&mut self) {
         self.opt_op_last_compare = None;
         self.opt_op_last_flag_set = None;
+        self.if_then_block_state.clear();
+        self.if_then_block_state_index = 0;
     }
 
     /// Try to fuse a preceding comparison with a condition check.

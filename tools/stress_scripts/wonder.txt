@@ -1,0 +1,33 @@
+# Super Mario Bros. Wonder — Flower Kingdom Live Interactive Platforming Stress Script
+# Title appears ~10-16s -> L+R -> Select User -> New Game / File -> Character -> Flower Kingdom live gameplay (~58s).
+# Clears the "Welcome to the Flower Kingdom!" dialog and alternates sprint right/left with continuous jumping & dashing!
+t11000+250:btn:L+R
+t13500+250:btn:L+R
+t16000+250:btn:L+R
+t19000+250:btn:L+R
+t22000+250:btn:A
+t24500+250:btn:A
+t27000+250:btn:A
+t29500+250:btn:A
+t32000+250:btn:A
+t34500+250:btn:A
+t37000+250:btn:A
+t39500+250:btn:A
+t42000+250:btn:A
+t45000+250:btn:A
+t48000+250:btn:A
+t51000+250:btn:A
+t54000+250:btn:A
+t57000+250:btn:A
+t60000+250:btn:A
+# Active live platforming stress window (62s..98s): weave right/left across fountain + note blocks + tree
+t62000+6000:stick:L:1.0,0.0
+t68000+5000:stick:L:-1.0,0.0
+t73000+6000:stick:L:1.0,0.0
+t79000+5000:stick:L:-1.0,0.0
+t84000+6000:stick:L:1.0,0.0
+t90000+6000:stick:L:-1.0,0.0
+every:t700:62300:180:btn:B
+every:t1050:62600:220:btn:Y
+every:t2200:63000:150:btn:R
+every:t3500:63400:180:btn:A

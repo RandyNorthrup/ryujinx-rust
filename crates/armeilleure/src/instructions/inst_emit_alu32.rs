@@ -655,8 +655,8 @@ pub fn emit_uxth_32(ctx: &mut ArmEmitterContext) {
 /// Panics if no current opcode is set or it is not a saturation type.
 pub fn emit_ssat_32(ctx: &mut ArmEmitterContext) {
     let (rn, rd, sat_imm, shift_type, imm5) = get_sat_fields(ctx);
-    let lo = -(1_i32 << sat_imm);
-    let hi = (1_i32 << sat_imm) - 1;
+    let lo = 1_i32.wrapping_shl(sat_imm).wrapping_neg();
+    let hi = 1_i32.wrapping_shl(sat_imm).wrapping_sub(1);
     emit_sat(ctx, rn, rd, shift_type, imm5, lo, hi);
 }
 
@@ -683,7 +683,7 @@ pub fn emit_usat_32(ctx: &mut ArmEmitterContext) {
     let hi = if sat_imm == 32 {
         !0_i32
     } else {
-        (1_i32 << sat_imm) - 1
+        1_i32.wrapping_shl(sat_imm).wrapping_sub(1)
     };
     emit_sat(ctx, rn, rd, shift_type, imm5, 0, hi);
 }

@@ -6,7 +6,7 @@
 //! Mirrors C# `MultiRegionHandle` and `IMultiRegionHandle`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use parking_lot::Mutex;
 
@@ -56,6 +56,9 @@ pub struct MultiRegionHandle {
     /// Mirrors C# `Dirty`; shared (`Arc`) with the child handles' parent
     /// write signal (C# `Parent?.SignalWrite()`).
     dirty: Arc<AtomicBool>,
+    /// Sequence number at which every sub-handle was already checked (`unchecked_handles == 0`),
+    /// enabling a 1-instruction lock-free early exit in `query_modified_seq`.
+    all_checked_seq: AtomicI32,
     seq: Mutex<SequenceState>,
 }
 
@@ -179,6 +182,7 @@ impl MultiRegionHandle {
             size,
             dirty_bitmap,
             dirty,
+            all_checked_seq: AtomicI32::new(i32::MIN),
             seq: Mutex::new(SequenceState {
                 sequence_number: 0,
                 sequence_bitmap: BitMap::new(handle_count),
@@ -216,6 +220,7 @@ impl MultiRegionHandle {
     /// them.
     pub fn force_dirty(&self, address: u64, size: u64) {
         self.dirty.store(true, Ordering::Release);
+        self.all_checked_seq.store(i32::MIN, Ordering::Release);
 
         let (start, last) = self.handle_range(address, size);
 
@@ -331,6 +336,9 @@ impl MultiRegionHandle {
         action: &dyn Fn(u64, u64),
         sequence_number: i32,
     ) {
+        if self.all_checked_seq.load(Ordering::Acquire) == sequence_number {
+            return;
+        }
         let (start, last) = self.handle_range(address, size);
 
         let mut rg_start = self.address + start as u64 * self.granularity;
@@ -351,10 +359,21 @@ impl MultiRegionHandle {
 
             if seq.sequence_bitmap.set(start) {
                 seq.unchecked_handles -= 1;
+                if seq.unchecked_handles == 0 {
+                    self.all_checked_seq
+                        .store(sequence_number, Ordering::Release);
+                }
 
+                let w = start >> 6;
+                let bit_mask = 1_i64 << (start & 63);
                 if handle.dirty_or_volatile() {
-                    handle.reprotect(false);
+                    let checked_word = &mut seq.dirty_checked_bitmap.masks_mut()[w];
+                    let consecutive_check = (*checked_word & bit_mask) == 0;
+                    handle.reprotect_with_check(false, consecutive_check);
+                    *checked_word &= !bit_mask;
                     action(rg_start, handle.real_size());
+                } else {
+                    seq.dirty_checked_bitmap.masks_mut()[w] |= bit_mask;
                 }
             }
 
@@ -362,6 +381,8 @@ impl MultiRegionHandle {
         }
 
         if seq.unchecked_handles == 0 {
+            self.all_checked_seq
+                .store(sequence_number, Ordering::Release);
             return;
         }
 
@@ -395,6 +416,10 @@ impl MultiRegionHandle {
                 seq.sequence_bitmap.masks_mut()[w] = (seq_word | unchecked) as i64;
             }
             seq.unchecked_handles -= unchecked.count_ones() as usize;
+            if seq.unchecked_handles == 0 {
+                self.all_checked_seq
+                    .store(sequence_number, Ordering::Release);
+            }
 
             #[allow(clippy::cast_sign_loss)]
             let dirty_word = self.dirty_bitmap.read_word(w) as u64;

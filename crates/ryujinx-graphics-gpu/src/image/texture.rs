@@ -1543,6 +1543,9 @@ impl<R: Renderer> Texture<R> {
                     src_layer: sl,
                     src_level: slvl,
                 });
+                drop(deps);
+                dst.has_deferred_copies.store(true, Ordering::Release);
+                bump_global_texture_dirty_gen();
             }
             return true;
         }
@@ -1691,21 +1694,32 @@ impl<R: Renderer> Texture<R> {
     }
 
     /// Flushes this texture back to guest memory if its tracking group records
-    /// GPU modifications (mirrors C# `Texture.FlushModified` before eviction or
-    /// incompatible overlap).
+    /// GPU modifications (mirrors C# `Texture.FlushModified(false)` before
+    /// eviction, overlap replacement, or DMA readback).
+    ///
+    /// Uses untracked guest-memory writes so flushing a sub-page texture does
+    /// not falsely mark unrelated sibling textures sharing the same 4 KiB OS
+    /// page as CPU-dirty.
+    pub fn flush_if_modified(&self) {
+        self.flush_if_modified_tracked(false);
+    }
+
+    /// Flushes this texture back to guest memory if its tracking group records
+    /// GPU modifications, optionally firing write-tracking notifications
+    /// (`tracked = true` mirrors C# `Texture.FlushModified(true)`).
     ///
     /// If guest memory was already overwritten by the CPU after the GPU
     /// modification (`check_modified(false)`), flushing stale GPU pixels would
     /// clobber the newer CPU data; in that case clear the GPU-modified flag
     /// without writing back so subsequent uses reload from guest memory.
-    pub fn flush_if_modified(&self) {
+    pub fn flush_if_modified_tracked(&self, tracked: bool) {
         let is_modified = self.with_group(TextureGroup::any_modified).unwrap_or(false);
         if is_modified {
             if self.check_modified(false) {
                 self.with_group(TextureGroup::clear_modified_all);
                 return;
             }
-            self.flush();
+            self.flush_tracked(tracked);
             self.with_group(|g| {
                 g.clear_modified_all();
                 g.reprotect_all();
@@ -1720,6 +1734,13 @@ impl<R: Renderer> Texture<R> {
     pub fn check_modified(&self, consume: bool) -> bool {
         self.with_group(|g| g.check_dirty_all(consume))
             .unwrap_or(false)
+    }
+
+    /// Whether this texture currently has pending deferred alias copies.
+    #[inline]
+    #[must_use]
+    pub fn has_deferred_copies(&self) -> bool {
+        self.has_deferred_copies.load(Ordering::Acquire)
     }
 
     /// Reload any dirty regions of this texture from guest memory or fulfill
@@ -2168,24 +2189,77 @@ impl<R: Renderer> Texture<R> {
             }
         };
         if !data.is_empty() {
-            self.convert_from_host_compatible_format(&mut output, &data, 0, false);
+            if self.info().target == Target::TextureBuffer {
+                let copy_len = output.len().min(data.len());
+                output[..copy_len].copy_from_slice(&data[..copy_len]);
+            } else {
+                self.convert_from_host_compatible_format(&mut output, &data, 0, false);
+            }
         }
         output
     }
 
-    /// Writes the texture's GPU-side data back to guest memory. Mirrors C#
-    /// `Texture.FlushTextureDataToGuest` — the host pixels are read, re-swizzled
-    /// into the guest layout, and written across the texture's guest range.
+    /// Writes the texture's GPU-side data back to guest memory without
+    /// triggering write-tracking notifications (mirrors C#
+    /// `Texture.FlushTextureDataToGuest(tracked: false)`).
     pub fn flush_texture_data_to_guest(&self) {
+        self.flush_texture_data_to_guest_tracked(false);
+    }
+
+    /// Writes the texture's GPU-side data back to guest memory. Mirrors C#
+    /// `Texture.FlushTextureDataToGuest(tracked)` — the host pixels are read,
+    /// re-swizzled into the guest layout, and written ONLY across the texture's
+    /// active subresource regions so inter-layer mip gaps in guest memory are
+    /// never clobbered.
+    ///
+    /// When `tracked` is `false` (eviction, DMA readback), writes use
+    /// `write_untracked_multi` so sub-page sibling textures sharing the same
+    /// 4 KiB page are not falsely marked CPU-dirty.
+    pub fn flush_texture_data_to_guest_tracked(&self, tracked: bool) {
         let output = self.get_texture_data_from_gpu();
-        self.physical_memory.write_multi(&self.range(), &output);
+        let range = self.range();
+        let regions = self.size_info.all_regions();
+        let write_slice = |sub_range: &MultiRange, bytes: &[u8]| {
+            if tracked {
+                self.physical_memory.write_multi(sub_range, bytes);
+            } else {
+                self.physical_memory.write_untracked_multi(sub_range, bytes);
+            }
+        };
+
+        if let [only] = regions.as_slice() {
+            if only.offset == 0 && usize::try_from(only.size).ok() == Some(output.len()) {
+                write_slice(&range, &output);
+                return;
+            }
+        }
+
+        for region in regions {
+            let Ok(start) = usize::try_from(region.offset) else {
+                continue;
+            };
+            let Ok(size) = usize::try_from(region.size) else {
+                continue;
+            };
+            let end = start.saturating_add(size).min(output.len());
+            if start < end {
+                let sub_range = range.slice(start as u64, (end - start) as u64);
+                write_slice(&sub_range, &output[start..end]);
+            }
+        }
+    }
+
+    /// Flushes the texture's data back to guest memory without write tracking
+    /// if the format permits it. Mirrors C# `Texture.Flush(false)`.
+    pub fn flush(&self) {
+        self.flush_tracked(false);
     }
 
     /// Flushes the texture's data back to guest memory if the format permits it.
-    /// Mirrors C# `Texture.Flush`: gated on
+    /// Mirrors C# `Texture.Flush(tracked)`: gated on
     /// [`can_texture_flush`](crate::image::texture_compatibility::can_texture_flush)
     /// (host-incompatible and multisample textures cannot be flushed).
-    pub fn flush(&self) {
+    pub fn flush_tracked(&self, tracked: bool) {
         let info = self.info();
         let enable_recompression = self.context.config().enable_texture_recompression;
         if crate::image::texture_compatibility::can_texture_flush(
@@ -2193,7 +2267,7 @@ impl<R: Renderer> Texture<R> {
             &self.context.capabilities(),
             enable_recompression,
         ) {
-            self.flush_texture_data_to_guest();
+            self.flush_texture_data_to_guest_tracked(tracked);
         }
     }
 
@@ -3106,6 +3180,101 @@ mod tests {
         assert_eq!(
             read_back, original,
             "flush did not restore the guest data round-trip"
+        );
+    }
+
+    /// Regression test for MK8D 8x8x8 3D color-grading LUT slices:
+    /// flushing a sub-page texture (`512B` at `0x1000`) via `flush_if_modified`
+    /// MUST use untracked writes so sibling textures packed on the same 4 KiB
+    /// page (`512B` at `0x1200`) are not falsely marked CPU-dirty and skipped
+    /// during eviction.
+    #[test]
+    fn sub_page_untracked_flush_does_not_dirty_sibling_texture() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        let size = 8 * 8 * 4; // 256 bytes, both fit on the same 4 KiB page 0x1000..0x2000
+        let make_rt = |addr: u64, fill: u8| {
+            let mut info = make_info(8, 8, Target::Texture2D);
+            info.is_linear = true;
+            info.stride = 8 * 4;
+            let tex = Texture::new(
+                ctx.clone(),
+                pm.clone(),
+                info,
+                SizeInfo::new_linear(size),
+                MultiRange::single(addr, size as u64),
+                TextureScaleMode::Undesired,
+            );
+            tex.create_default_host_texture();
+            tex.initialize_group(false, false);
+            // Upload GPU-rendered data directly to host texture and mark GPU-modified.
+            tex.with_host_texture(|h| h.expect("host texture").set_data(vec![fill; size as usize]));
+            tex.with_group(super::super::texture_group::TextureGroup::reprotect_all);
+            tex.signal_modified();
+            tex
+        };
+
+        let rt0 = make_rt(0x1000, 0xAA);
+        let rt1 = make_rt(0x1200, 0xBB);
+
+        // Evicting rt0 must flush rt0 without dirtying rt1 on the same 4 KiB page.
+        rt0.flush_if_modified();
+        assert!(
+            !rt1.check_modified(false),
+            "flushing rt0 falsely dirtied sibling rt1 on the same 4 KiB page"
+        );
+        rt1.flush_if_modified();
+
+        assert_eq!(
+            pm.get_span(0x1000, size as usize, false),
+            vec![0xAA; size as usize]
+        );
+        assert_eq!(
+            pm.get_span(0x1200, size as usize, false),
+            vec![0xBB; size as usize]
+        );
+    }
+
+    /// Regression test for interleaved-mip layered textures (such as cubemap
+    /// face arrays rendered one mip level at a time): flushing must write only
+    /// active subresource regions and preserve guest RAM in inter-layer gaps.
+    #[test]
+    fn region_flush_preserves_inter_layer_gaps() {
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10000));
+
+        // 2-layer 8x8 RGBA8 Texture2DArray (512B per layer) with explicit
+        // 4096B layer stride, leaving a 3584B inter-layer gap at [0x1200..0x2000).
+        let mut info = make_info(8, 8, Target::Texture2DArray);
+        info.depth_or_layers = 2;
+        info.gob_blocks_in_y = 1;
+        info.gob_blocks_in_z = 1;
+        let size_info = get_block_linear_texture_size(8, 8, 1, 1, 2, 1, 1, 4, 1, 1, 1, 4096);
+        let total = size_info.total_size as u64;
+        let range = MultiRange::single(0x1000, total);
+        let tex = Texture::new(
+            ctx,
+            pm.clone(),
+            info,
+            size_info,
+            range,
+            TextureScaleMode::Undesired,
+        );
+        tex.create_default_host_texture();
+
+        // Fill the inter-layer gap [0x1200..0x2000) with a sentinel pattern.
+        let sentinel = vec![0x5Au8; 3584];
+        pm.write_untracked(0x1200, &sentinel);
+
+        tex.flush();
+
+        assert_eq!(
+            pm.get_span(0x1200, 3584, false),
+            sentinel,
+            "flushing a padded layered texture clobbered inter-layer guest RAM"
         );
     }
 

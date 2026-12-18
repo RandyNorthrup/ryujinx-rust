@@ -234,8 +234,10 @@ fn report_counter<R: Renderer + 'static>(
 
     match report_type {
         // Payload -- write immediately, zero-extending 32-bit payload so bit 31
-        // does not sign-extend into the upper 32 bits.
+        // does not sign-extend into the upper 32 bits. Clear any prior hardware
+        // counter event at `gpu_va` (matching C# `SemaphoreUpdater.ReportCounter`).
         0 => {
+            memory_manager.counter_cache().add_or_update(gpu_va, None);
             let counter_data = CounterData {
                 counter: u64::from(semaphore_payload as u32),
                 timestamp: ticks,
@@ -268,8 +270,10 @@ fn report_counter<R: Renderer + 'static>(
             register_counter(memory_manager, gpu_va, evt, ticks);
         }
         // All other Maxwell report types (ZcullStats, shader invocations, etc.):
-        // write a 0 counter + live GPU timestamp so guest spin-waits never deadlock.
+        // clear any prior counter event and write a 0 counter + live GPU timestamp
+        // so guest spin-waits never deadlock.
         _ => {
+            memory_manager.counter_cache().add_or_update(gpu_va, None);
             let counter_data = CounterData {
                 counter: 0,
                 timestamp: ticks,

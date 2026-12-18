@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use ryujinx_graphics_gal::enums::BufferAccess;
 use ryujinx_graphics_gal::types::{BufferHandle, BufferRange};
 use ryujinx_memory::tracking::{MultiRegionHandle, RegionFlags, RegionHandle};
@@ -185,8 +185,8 @@ const GRANULAR_BUFFER_THRESHOLD: u64 = 4096;
 /// GPU-modified range tracking, and backing memory type management.
 pub struct Buffer {
     // -- Core state --
-    /// Host buffer handle.
-    handle: RwLock<BufferHandle>,
+    /// Host buffer handle (raw `u64` stored atomically to avoid lock overhead on every bind).
+    handle: AtomicU64,
     /// Start address in guest memory.
     address: u64,
     /// Size in bytes.
@@ -209,6 +209,8 @@ pub struct Buffer {
     use_granular: bool,
 
     // -- Modified ranges --
+    /// Fast atomic flag indicating whether `modified_ranges` has ever been created.
+    has_modified_ranges: AtomicBool,
     /// GPU-modified ranges. Lazily created on first modification.
     modified_ranges: RwLock<Option<BufferModifiedRangeList>>,
 
@@ -221,10 +223,15 @@ pub struct Buffer {
     buffer_inherited: AtomicBool,
     /// Reference count.
     reference_count: AtomicI32,
-    /// Start of known-dirty region.
-    dirty_start: RwLock<u64>,
+    /// Start of known-dirty region (`NO_DIRTY` when none; read lock-free on the hot path).
+    dirty_start: AtomicU64,
     /// End of known-dirty region.
-    dirty_end: RwLock<u64>,
+    dirty_end: AtomicU64,
+    /// Serializes multi-field updates to `(dirty_start, dirty_end)`.
+    dirty_lock: Mutex<()>,
+    /// Monotonic counter incremented on every [`Self::force_dirty`] call so
+    /// [`BufferManager`] per-slot caches detect inline UBO/precise dirties in O(1).
+    force_dirty_gen: AtomicU64,
 
     // -- External references --
     /// Renderer operations.
@@ -235,6 +242,8 @@ pub struct Buffer {
     context: Arc<dyn BufferContextOps>,
 
     // -- Virtual buffer dependencies --
+    /// Fast atomic flag indicating whether any virtual dependencies are registered.
+    has_virtual_deps: AtomicBool,
     /// Virtual (multi-range) buffers that depend on this physical buffer.
     virtual_dependencies: RwLock<Vec<Weak<dyn VirtualBufferDependency>>>,
     /// Weak self-handle used to register sync and tracking callbacks without leaking cycles.
@@ -350,7 +359,7 @@ impl Buffer {
             }
 
             Self {
-                handle: RwLock::new(handle),
+                handle: AtomicU64::new(handle.as_raw()),
                 address,
                 size: AtomicU64::new(size),
                 unmapped_sequence: AtomicI32::new(0),
@@ -359,16 +368,20 @@ impl Buffer {
                 memory_tracking_granular,
                 memory_tracking,
                 use_granular,
+                has_modified_ranges: AtomicBool::new(false),
                 modified_ranges: RwLock::new(None),
                 sequence_number: AtomicI32::new(context_clone.sequence_number().wrapping_sub(1)),
                 sync_action_registered: AtomicBool::new(false),
                 buffer_inherited: AtomicBool::new(false),
                 reference_count: AtomicI32::new(1),
-                dirty_start: RwLock::new(NO_DIRTY),
-                dirty_end: RwLock::new(NO_DIRTY),
+                dirty_start: AtomicU64::new(NO_DIRTY),
+                dirty_end: AtomicU64::new(NO_DIRTY),
+                dirty_lock: Mutex::new(()),
+                force_dirty_gen: AtomicU64::new(0),
                 renderer: renderer_clone,
                 physical_memory: phys_clone,
                 context: context_clone,
+                has_virtual_deps: AtomicBool::new(false),
                 virtual_dependencies: RwLock::new(Vec::new()),
                 self_weak: weak.clone(),
             }
@@ -380,8 +393,23 @@ impl Buffer {
     // -----------------------------------------------------------------------
 
     /// Host buffer handle.
+    #[inline]
     pub fn handle(&self) -> BufferHandle {
-        *self.handle.read()
+        BufferHandle::from_raw(self.handle.load(Ordering::Acquire))
+    }
+
+    /// Monotonic generation incremented on every [`Self::force_dirty`] call.
+    #[inline]
+    #[must_use]
+    pub fn force_dirty_gen(&self) -> u64 {
+        self.force_dirty_gen.load(Ordering::Acquire)
+    }
+
+    /// Whether any virtual (multi-range) buffers currently depend on this buffer.
+    #[inline]
+    #[must_use]
+    pub fn has_virtual_deps(&self) -> bool {
+        self.has_virtual_deps.load(Ordering::Acquire)
     }
 
     /// Start address in guest memory.
@@ -453,12 +481,16 @@ impl Buffer {
 
         if self.use_granular {
             if let Some(ref granular) = self.memory_tracking_granular {
-                let modified_ranges = self.modified_ranges.read();
                 let load_fn = |addr: u64, sz: u64| {
                     self.load_region(addr, sz);
                 };
                 let region_modified = |m_addr: u64, m_size: u64| {
-                    self.region_modified_inner(m_addr, m_size, &modified_ranges, &load_fn);
+                    if self.has_modified_ranges.load(Ordering::Acquire) {
+                        let modified_ranges = self.modified_ranges.read();
+                        self.region_modified_inner(m_addr, m_size, &modified_ranges, &load_fn);
+                    } else {
+                        self.region_modified_inner(m_addr, m_size, &None, &load_fn);
+                    }
                 };
                 granular.query_modified_seq(address, size, &region_modified, ctx_seq);
             }
@@ -469,15 +501,23 @@ impl Buffer {
                     if tracking.dirty_or_volatile() {
                         tracking.reprotect(false);
 
-                        let modified_ranges = self.modified_ranges.read();
                         let buf_size = self.size();
-
-                        if let Some(ref ranges) = *modified_ranges {
-                            let load_fn = |addr: u64, sz: u64| {
-                                self.load_region(addr, sz);
-                            };
-                            ranges.exclude_modified_regions(self.address, buf_size, &load_fn);
+                        let handled_by_ranges = if self.has_modified_ranges.load(Ordering::Acquire)
+                        {
+                            let modified_ranges = self.modified_ranges.read();
+                            if let Some(ref ranges) = *modified_ranges {
+                                let load_fn = |addr: u64, sz: u64| {
+                                    self.load_region(addr, sz);
+                                };
+                                ranges.exclude_modified_regions(self.address, buf_size, &load_fn);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
+                            false
+                        };
+                        if !handled_by_ranges {
                             self.backing_state.write().record_set();
                             let len = buf_size as usize;
                             let handle = self.handle();
@@ -490,29 +530,51 @@ impl Buffer {
                         }
 
                         self.sequence_number.store(ctx_seq, Ordering::Release);
-                        *self.dirty_start.write() = NO_DIRTY;
+                        if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
+                            let _guard = self.dirty_lock.lock();
+                            self.dirty_start.store(NO_DIRTY, Ordering::Release);
+                        }
                     }
                 }
             }
         }
 
-        // Handle dirty region.
-        let dirty_start = *self.dirty_start.read();
-        if dirty_start != NO_DIRTY {
-            let dirty_end = *self.dirty_end.read();
-            let end = address + size;
-
-            if end > dirty_start && address < dirty_end {
-                let modified_ranges = self.modified_ranges.read();
-                if let Some(ref ranges) = *modified_ranges {
-                    let load_fn = |addr: u64, sz: u64| {
-                        self.load_region(addr, sz);
-                    };
-                    ranges.exclude_modified_regions(dirty_start, dirty_end - dirty_start, &load_fn);
+        // Handle dirty region (single atomic load on the clean fast path).
+        if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
+            let maybe_range = {
+                let _guard = self.dirty_lock.lock();
+                let dirty_start = self.dirty_start.load(Ordering::Relaxed);
+                if dirty_start == NO_DIRTY {
+                    None
+                } else {
+                    let dirty_end = self.dirty_end.load(Ordering::Relaxed);
+                    let end = address + size;
+                    if end > dirty_start && address < dirty_end {
+                        self.dirty_start.store(NO_DIRTY, Ordering::Release);
+                        Some((dirty_start, dirty_end))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((dirty_start, dirty_end)) = maybe_range {
+                if self.has_modified_ranges.load(Ordering::Acquire) {
+                    let modified_ranges = self.modified_ranges.read();
+                    if let Some(ref ranges) = *modified_ranges {
+                        let load_fn = |addr: u64, sz: u64| {
+                            self.load_region(addr, sz);
+                        };
+                        ranges.exclude_modified_regions(
+                            dirty_start,
+                            dirty_end - dirty_start,
+                            &load_fn,
+                        );
+                    } else {
+                        self.load_region(dirty_start, dirty_end - dirty_start);
+                    }
                 } else {
                     self.load_region(dirty_start, dirty_end - dirty_start);
                 }
-                *self.dirty_start.write() = NO_DIRTY;
             }
         }
     }
@@ -558,7 +620,7 @@ impl Buffer {
 
     /// Ensure the modified range list is created.
     fn ensure_range_list(&self) {
-        if self.modified_ranges.read().is_some() {
+        if self.has_modified_ranges.load(Ordering::Acquire) {
             return;
         }
         let mut ranges = self.modified_ranges.write();
@@ -568,7 +630,7 @@ impl Buffer {
             let renderer = self.renderer.clone();
             let context = self.context.clone();
             let weak = self.self_weak.clone();
-            let fallback_handle = *self.handle.read();
+            let fallback_handle = self.handle();
 
             *ranges = Some(BufferModifiedRangeList::new(
                 Box::new(move |addr, size, _sync_number| {
@@ -579,6 +641,7 @@ impl Buffer {
                 }),
                 Box::new(move || context.sync_number()),
             ));
+            self.has_modified_ranges.store(true, Ordering::Release);
         }
     }
 
@@ -603,6 +666,9 @@ impl Buffer {
 
     /// Clear modified ranges in a region.
     pub fn clear_modified(&self, address: u64, size: u64) {
+        if !self.has_modified_ranges.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(ref ranges) = *self.modified_ranges.read() {
             ranges.clear(address, size);
         }
@@ -610,6 +676,9 @@ impl Buffer {
 
     /// Check if a region has been modified by the GPU.
     pub fn is_modified(&self, address: u64, size: u64) -> bool {
+        if !self.has_modified_ranges.load(Ordering::Acquire) {
+            return false;
+        }
         if let Some(ref ranges) = *self.modified_ranges.read() {
             ranges.has_range(address, size)
         } else {
@@ -658,17 +727,21 @@ impl Buffer {
 
     /// Clear the dirty range that overlaps with the given region.
     fn clear_dirty(&self, address: u64, size: u64) {
-        let dirty_start = *self.dirty_start.read();
+        if self.dirty_start.load(Ordering::Acquire) == NO_DIRTY {
+            return;
+        }
+        let _guard = self.dirty_lock.lock();
+        let dirty_start = self.dirty_start.load(Ordering::Relaxed);
         if dirty_start != NO_DIRTY {
-            let dirty_end = *self.dirty_end.read();
+            let dirty_end = self.dirty_end.load(Ordering::Relaxed);
             let end = address + size;
 
             if end > dirty_start && address < dirty_end {
                 if address <= dirty_start {
                     let new_start = if end < dirty_end { end } else { NO_DIRTY };
-                    *self.dirty_start.write() = new_start;
+                    self.dirty_start.store(new_start, Ordering::Release);
                 } else if end >= dirty_end {
-                    *self.dirty_end.write() = address;
+                    self.dirty_end.store(address, Ordering::Release);
                 }
             }
         }
@@ -676,28 +749,40 @@ impl Buffer {
 
     /// Force a region to be dirty. Avoids reprotection, nullifies sequence check.
     pub fn force_dirty(&self, m_address: u64, m_size: u64) {
-        if let Some(ref ranges) = *self.modified_ranges.read() {
-            ranges.clear(m_address, m_size);
+        self.force_dirty_gen.fetch_add(1, Ordering::Release);
+        if self.has_modified_ranges.load(Ordering::Acquire) {
+            if let Some(ref ranges) = *self.modified_ranges.read() {
+                ranges.clear(m_address, m_size);
+            }
         }
 
         let end = m_address + m_size;
-        let dirty_start = *self.dirty_start.read();
+        let need_tracking_dirty = {
+            let _guard = self.dirty_lock.lock();
+            let dirty_start = self.dirty_start.load(Ordering::Relaxed);
 
-        if dirty_start == NO_DIRTY {
-            *self.dirty_start.write() = m_address;
-            *self.dirty_end.write() = end;
-        } else {
-            let dirty_end = *self.dirty_end.read();
-
-            // If more than a page away, force tracking dirty instead.
-            if (m_address as i64 - dirty_end as i64) >= PAGE_SIZE as i64
-                || (dirty_start as i64 - end as i64) >= PAGE_SIZE as i64
-            {
-                self.force_tracking_dirty(m_address, m_size);
+            if dirty_start == NO_DIRTY {
+                self.dirty_end.store(end, Ordering::Relaxed);
+                self.dirty_start.store(m_address, Ordering::Release);
+                false
             } else {
-                *self.dirty_start.write() = dirty_start.min(m_address);
-                *self.dirty_end.write() = dirty_end.max(end);
+                let dirty_end = self.dirty_end.load(Ordering::Relaxed);
+
+                // If more than a page away, force tracking dirty instead.
+                if (m_address as i64 - dirty_end as i64) >= PAGE_SIZE as i64
+                    || (dirty_start as i64 - end as i64) >= PAGE_SIZE as i64
+                {
+                    true
+                } else {
+                    self.dirty_end.store(dirty_end.max(end), Ordering::Relaxed);
+                    self.dirty_start
+                        .store(dirty_start.min(m_address), Ordering::Release);
+                    false
+                }
             }
+        };
+        if need_tracking_dirty {
+            self.force_tracking_dirty(m_address, m_size);
         }
     }
 
@@ -882,9 +967,12 @@ impl Buffer {
         }
 
         // Inherit dirty region.
-        let from_dirty_start = *from.dirty_start.read();
-        if from_dirty_start != NO_DIRTY {
-            let from_dirty_end = *from.dirty_end.read();
+        let from_dirty = {
+            let _guard = from.dirty_lock.lock();
+            let s = from.dirty_start.load(Ordering::Relaxed);
+            (s != NO_DIRTY).then(|| (s, from.dirty_end.load(Ordering::Relaxed)))
+        };
+        if let Some((from_dirty_start, from_dirty_end)) = from_dirty {
             self.force_dirty(from_dirty_start, from_dirty_end - from_dirty_start);
         }
     }
@@ -920,7 +1008,7 @@ impl Buffer {
             );
         }
 
-        *self.handle.write() = new_handle;
+        self.handle.store(new_handle.as_raw(), Ordering::Release);
         self.context.notify_buffer_recreated();
     }
 
@@ -956,22 +1044,31 @@ impl Buffer {
     /// Add a virtual buffer dependency.
     pub fn add_virtual_dependency(&self, dep: Arc<dyn VirtualBufferDependency>) {
         self.virtual_dependencies.write().push(Arc::downgrade(&dep));
+        self.has_virtual_deps.store(true, Ordering::Release);
     }
 
     /// Remove a virtual buffer dependency by its ID.
     pub fn remove_virtual_dependency(&self, id: u64) {
         let mut deps = self.virtual_dependencies.write();
         deps.retain(|w| w.upgrade().is_some_and(|d| d.id() != id));
+        self.has_virtual_deps
+            .store(!deps.is_empty(), Ordering::Release);
     }
 
     /// Whether this buffer has any virtual dependencies.
     pub fn has_virtual_dependencies(&self) -> bool {
+        if !self.has_virtual_deps.load(Ordering::Acquire) {
+            return false;
+        }
         let deps = self.virtual_dependencies.read();
         deps.iter().any(|w| w.upgrade().is_some())
     }
 
     /// Get strong references to all live virtual dependencies.
     pub fn get_virtual_dependencies(&self) -> Vec<Arc<dyn VirtualBufferDependency>> {
+        if !self.has_virtual_deps.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         let deps = self.virtual_dependencies.read();
         deps.iter().filter_map(std::sync::Weak::upgrade).collect()
     }
@@ -999,8 +1096,11 @@ impl Buffer {
     ///
     /// Corresponds to C# `Buffer.CopyToDependantVirtualBuffers`.
     pub fn copy_to_dependant_virtual_buffers(&self, address: u64, size: u64) {
+        if !self.has_virtual_deps.load(Ordering::Acquire) || size == 0 {
+            return;
+        }
         let deps = self.get_virtual_dependencies();
-        if deps.is_empty() || size == 0 {
+        if deps.is_empty() {
             return;
         }
         let end = address.saturating_add(size);
@@ -1029,6 +1129,9 @@ impl Buffer {
     ///
     /// Corresponds to C# `Buffer.CopyFromDependantVirtualBuffers`.
     pub fn copy_from_dependant_virtual_buffers(&self) {
+        if !self.has_virtual_deps.load(Ordering::Acquire) {
+            return;
+        }
         let mut deps = self.get_virtual_dependencies();
         if deps.is_empty() {
             return;
@@ -1430,8 +1533,8 @@ mod tests {
     fn buffer_force_dirty() {
         let (buf, _renderer, _ctx) = make_test_buffer(0x1000, 0x1000);
         buf.force_dirty(0x1000, 0x100);
-        assert_eq!(*buf.dirty_start.read(), 0x1000);
-        assert_eq!(*buf.dirty_end.read(), 0x1100);
+        assert_eq!(buf.dirty_start.load(Ordering::Acquire), 0x1000);
+        assert_eq!(buf.dirty_end.load(Ordering::Acquire), 0x1100);
     }
 
     #[test]
@@ -1440,8 +1543,8 @@ mod tests {
         buf.force_dirty(0x1000, 0x100);
         buf.force_dirty(0x1100, 0x100);
         // Adjacent within page -- should merge.
-        assert_eq!(*buf.dirty_start.read(), 0x1000);
-        assert_eq!(*buf.dirty_end.read(), 0x1200);
+        assert_eq!(buf.dirty_start.load(Ordering::Acquire), 0x1000);
+        assert_eq!(buf.dirty_end.load(Ordering::Acquire), 0x1200);
     }
 
     #[test]

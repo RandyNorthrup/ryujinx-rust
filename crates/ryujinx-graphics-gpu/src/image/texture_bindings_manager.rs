@@ -144,10 +144,12 @@ struct CachedSingleTexture<R: Renderer + 'static> {
     texture: Arc<Texture<R>>,
     inv_seq: i32,
     inv_gen: u64,
+    dirty_gen: u64,
     tex_pool_addr: Option<u64>,
     tex_pool_seq: i32,
     samp_pool_addr: Option<u64>,
     samp_pool_seq: i32,
+    sampler_index: SamplerIndex,
     spec_ptr: usize,
     spec_matches: bool,
     scale_factor: f32,
@@ -419,16 +421,16 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         // pools drop their array bindings; the array-bindings cache is not
         // ported yet, so eviction has nothing to clear here.
         let texture_pool = self.texture_pool.map(|pool_address| {
-            texture_pool_cache.find_or_create(
-                Arc::clone(physical_memory),
+            texture_pool_cache.find_or_create_ref(
+                physical_memory,
                 pool_address,
                 self.texture_pool_maximum_id,
                 &mut |_| {},
             )
         });
         let sampler_pool = self.sampler_pool.map(|pool_address| {
-            sampler_pool_cache.find_or_create(
-                Arc::clone(physical_memory),
+            sampler_pool_cache.find_or_create_ref(
+                physical_memory,
                 pool_address,
                 self.sampler_pool_maximum_id,
                 &mut |_| {},
@@ -558,6 +560,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
         let mut pool_modified = false;
 
         if let Some(pool) = texture_pool.as_deref_mut() {
+            pool.sync_remaps(memory_manager, texture_cache);
             let texture_pool_sequence = pool.check_modified(texture_cache);
             if self.texture_pool_sequence != texture_pool_sequence {
                 pool_modified = true;
@@ -896,6 +899,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                             && cached.tex_pool_seq == self.texture_pool_sequence
                             && cached.samp_pool_addr == sampler_pool_address
                             && cached.samp_pool_seq == self.sampler_pool_sequence
+                            && cached.sampler_index == self.sampler_index
                             && cached.spec_ptr == spec_ptr
                         {
                             let still_valid = if cached.inv_gen == cur_inv_gen {
@@ -909,7 +913,12 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                 false
                             };
                             if still_valid {
-                                cached.texture.synchronize_memory();
+                                if cached.dirty_gen != cur_dirty_gen
+                                    || cached.texture.has_deferred_copies()
+                                {
+                                    cached.texture.synchronize_memory();
+                                    cached.dirty_gen = cur_dirty_gen;
+                                }
                                 spec_state_matches &= cached.spec_matches;
                                 if let Some(updater) = support_buffer_updater.as_deref_mut() {
                                     if scale_slot + 1 < RENDER_SCALE_MAX_COUNT {
@@ -1019,11 +1028,13 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         packed,
                         inv_seq: texture.invalidated_sequence(),
                         inv_gen: cur_inv_gen,
+                        dirty_gen: cur_dirty_gen,
                         texture: Arc::clone(&texture),
                         tex_pool_addr: texture_pool_address,
                         tex_pool_seq: self.texture_pool_sequence,
                         samp_pool_addr: sampler_pool_address,
                         samp_pool_seq: self.sampler_pool_sequence,
+                        sampler_index: self.sampler_index,
                         spec_ptr,
                         spec_matches: this_spec_matches,
                         scale_factor,
@@ -1150,11 +1161,19 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                             Arc::clone(&texture),
                                         ));
                                     } else {
-                                        texture.with_target_host_texture(info.target, |host| {
-                                            if let Some(host) = host {
-                                                entry.array.set_images(slot_idx, &[host]);
-                                            }
-                                        });
+                                        let fmt_override = (info.format_info.bytes_per_pixel != 0
+                                            && info.format_info.bytes_per_pixel
+                                                == texture.info().format_info.bytes_per_pixel)
+                                            .then_some(info.format_info.format);
+                                        texture.with_target_and_format_host_texture(
+                                            info.target,
+                                            fmt_override,
+                                            |host| {
+                                                if let Some(host) = host {
+                                                    entry.array.set_images(slot_idx, &[host]);
+                                                }
+                                            },
+                                        );
                                     }
                                 }
                             } else {
@@ -1196,11 +1215,20 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                                                 Arc::clone(&texture),
                                             ));
                                         } else if !slot_unchanged {
-                                            texture.with_target_host_texture(info.target, |host| {
-                                                if let Some(host) = host {
-                                                    entry.array.set_images(slot_idx, &[host]);
-                                                }
-                                            });
+                                            let fmt_override = (info.format_info.bytes_per_pixel
+                                                != 0
+                                                && info.format_info.bytes_per_pixel
+                                                    == texture.info().format_info.bytes_per_pixel)
+                                                .then_some(info.format_info.format);
+                                            texture.with_target_and_format_host_texture(
+                                                info.target,
+                                                fmt_override,
+                                                |host| {
+                                                    if let Some(host) = host {
+                                                        entry.array.set_images(slot_idx, &[host]);
+                                                    }
+                                                },
+                                            );
                                         }
                                     }
                                 }
@@ -1253,8 +1281,7 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                     texture.synchronize_memory();
 
                     let descriptor = pool.get_descriptor(texture_id);
-                    spec_state_matches &=
-                        spec_state.matches_texture(stage_index, index, &descriptor);
+                    spec_state_matches &= spec_state.matches_image(stage_index, index, &descriptor);
 
                     if info.flags.contains(TextureUsageFlags::IMAGE_STORE) {
                         texture.signal_modified();
@@ -1289,14 +1316,22 @@ impl<R: Renderer + 'static> TextureBindingsManager<R> {
                         continue;
                     }
 
-                    let did_bind = texture.with_target_host_texture(info.target, |host| {
-                        if let Some(host) = host {
-                            pipeline.set_image(stage, info.binding, host);
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                    let fmt_override = (info.format_info.bytes_per_pixel != 0
+                        && info.format_info.bytes_per_pixel
+                            == texture.info().format_info.bytes_per_pixel)
+                        .then_some(info.format_info.format);
+                    let did_bind = texture.with_target_and_format_host_texture(
+                        info.target,
+                        fmt_override,
+                        |host| {
+                            if let Some(host) = host {
+                                pipeline.set_image(stage, info.binding, host);
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    );
                     if did_bind {
                         bound += 1;
                     }

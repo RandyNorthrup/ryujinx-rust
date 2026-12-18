@@ -209,7 +209,11 @@ impl StagingChunk {
     fn new(device: &VulkanDevice, capacity: usize) -> Result<Self, VulkanError> {
         let (buffer, allocation) = device.create_host_buffer(
             capacity,
-            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER,
             gpu_allocator::MemoryLocation::CpuToGpu,
         )?;
         let mapped_ptr = allocation
@@ -284,6 +288,14 @@ pub struct CommandRecorder {
     bound_graphics_push0: (vk::PipelineLayout, u64, u64),
     /// Currently active dynamic graphics state inside `active_slot`.
     bound_graphics_dyn: Option<BoundDynamicGraphicsState>,
+    /// Fast-skip key `(dyn_state_gen, has_ds, topology, primitive_restart, extent)`
+    /// matching `bound_graphics_dyn` so unchanged dynamic state avoids rebuilding
+    /// and memcmp-ing the 720-byte `BoundDynamicGraphicsState` struct per draw.
+    bound_graphics_dyn_key: Option<(u64, bool, vk::PrimitiveTopology, bool, vk::Extent2D)>,
+    /// Last bound vertex buffers `(slot, vk::Buffer, offset)` in `active_slot`.
+    bound_vertex_buffers: Vec<(u32, vk::Buffer, u64)>,
+    /// Last bound index buffer `(vk::Buffer, offset, vk::IndexType)` in `active_slot`.
+    bound_index_buffer: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// Currently bound compute pipeline inside `active_slot` (reset on flush).
     bound_compute_pipeline: Option<vk::Pipeline>,
     /// Pipeline layout for currently tracked compute descriptor sets.
@@ -313,6 +325,23 @@ pub struct CommandRecorder {
     in_flight_staging: VecDeque<StagingChunk>,
     /// Retired staging chunks ready for immediate zero-cost reuse.
     free_staging: Vec<StagingChunk>,
+    /// True when one or more consecutive GPU buffer uploads (`vkCmdUpdateBuffer`
+    /// or staging `vkCmdCopyBuffer`) have been recorded and still need a single
+    /// coalesced `TRANSFER -> stages` post-barrier before subsequent GPU commands.
+    in_buffer_upload_batch: bool,
+    /// Pipeline stages to release when flushing the active buffer upload batch.
+    buffer_upload_stages: vk::PipelineStageFlags,
+    /// Buffers already written in the active upload batch (used to emit a
+    /// lightweight `TRANSFER -> TRANSFER` barrier if the same buffer is updated
+    /// twice consecutively before flushing).
+    pending_upload_bufs: Vec<vk::Buffer>,
+    /// Active hardware conditional rendering predicate `(buffer, byte_offset, inverted)`
+    /// applied to subsequent draws/clears until `end_host_conditional_rendering`.
+    pending_conditional_render: Option<(vk::Buffer, u64, bool)>,
+    /// Deferred staging-to-canonical `vkCmdCopyBuffer` entries `(src_staging, src_off, dst_buf, dst_off, len)`
+    /// accumulated while a render pass stayed open via mid-pass buffer mirroring,
+    /// drained automatically in [`Self::end_render_pass`].
+    deferred_mirror_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
 }
 
 impl CommandRecorder {
@@ -392,6 +421,9 @@ impl CommandRecorder {
             bound_graphics_sets: [vk::DescriptorSet::null(); 8],
             bound_graphics_push0: (vk::PipelineLayout::null(), 0, 0),
             bound_graphics_dyn: None,
+            bound_graphics_dyn_key: None,
+            bound_vertex_buffers: Vec::with_capacity(16),
+            bound_index_buffer: None,
             bound_compute_pipeline: None,
             bound_compute_layout: vk::PipelineLayout::null(),
             bound_compute_sets: [vk::DescriptorSet::null(); 8],
@@ -405,6 +437,11 @@ impl CommandRecorder {
             active_staging: None,
             in_flight_staging: VecDeque::new(),
             free_staging: Vec::new(),
+            in_buffer_upload_batch: false,
+            buffer_upload_stages: vk::PipelineStageFlags::empty(),
+            pending_upload_bufs: Vec::new(),
+            pending_conditional_render: None,
+            deferred_mirror_copies: Vec::new(),
         })
     }
 
@@ -433,10 +470,30 @@ impl CommandRecorder {
         self.active_slot.is_some() || !self.queued.is_empty()
     }
 
+    /// Whether a command buffer is currently open for recording.
+    #[must_use]
+    pub const fn has_active_slot(&self) -> bool {
+        self.active_slot.is_some()
+    }
+
     /// Currently active render pass metadata, if inside a render pass.
     #[must_use]
     pub const fn active_render_pass(&self) -> Option<ActiveRenderPass> {
         self.active_render_pass
+    }
+
+    /// Active hardware conditional rendering predicate `(buffer, offset, inverted)`.
+    #[must_use]
+    pub const fn pending_conditional_render(&self) -> Option<(vk::Buffer, u64, bool)> {
+        self.pending_conditional_render
+    }
+
+    /// Set or clear the active hardware conditional rendering predicate.
+    pub const fn set_pending_conditional_render(
+        &mut self,
+        predicate: Option<(vk::Buffer, u64, bool)>,
+    ) {
+        self.pending_conditional_render = predicate;
     }
 
     /// Currently bound graphics pipeline handle inside the active command buffer.
@@ -462,10 +519,13 @@ impl CommandRecorder {
 
     /// Clear tracked graphics descriptor sets and dynamic state while retaining
     /// the currently bound pipeline handle (used after masked-clear helper draws).
-    pub const fn clear_bound_graphics_state(&mut self) {
+    pub fn clear_bound_graphics_state(&mut self) {
         self.bound_graphics_layout = vk::PipelineLayout::null();
         self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
         self.bound_graphics_dyn = None;
+        self.bound_graphics_dyn_key = None;
+        self.bound_vertex_buffers.clear();
+        self.bound_index_buffer = None;
     }
 
     /// Currently active dynamic graphics state snapshot in the active command buffer.
@@ -474,9 +534,49 @@ impl CommandRecorder {
         self.bound_graphics_dyn.as_ref()
     }
 
-    /// Update the tracked dynamic graphics state snapshot.
-    pub const fn set_bound_graphics_dyn(&mut self, dyn_state: &BoundDynamicGraphicsState) {
+    /// Fast-skip key matching the currently active dynamic graphics state.
+    #[must_use]
+    pub const fn bound_graphics_dyn_key(
+        &self,
+    ) -> Option<(u64, bool, vk::PrimitiveTopology, bool, vk::Extent2D)> {
+        self.bound_graphics_dyn_key
+    }
+
+    /// Update the tracked dynamic graphics state snapshot and fast-skip key.
+    pub const fn set_bound_graphics_dyn(
+        &mut self,
+        dyn_state: &BoundDynamicGraphicsState,
+        key: (u64, bool, vk::PrimitiveTopology, bool, vk::Extent2D),
+    ) {
         self.bound_graphics_dyn = Some(*dyn_state);
+        self.bound_graphics_dyn_key = Some(key);
+    }
+
+    /// Returns `true` if `vbs` differs from the currently bound vertex buffers
+    /// in `active_slot`, updating the cached snapshot when different.
+    pub fn should_bind_vertex_buffers(&mut self, vbs: &[(u32, vk::Buffer, u64)]) -> bool {
+        if self.bound_vertex_buffers.as_slice() == vbs {
+            return false;
+        }
+        self.bound_vertex_buffers.clear();
+        self.bound_vertex_buffers.extend_from_slice(vbs);
+        true
+    }
+
+    /// Returns `true` if `(buf, offset, idx_ty)` differs from the currently bound
+    /// index buffer in `active_slot`, updating the cached snapshot when different.
+    pub fn should_bind_index_buffer(
+        &mut self,
+        buf: vk::Buffer,
+        offset: u64,
+        idx_ty: vk::IndexType,
+    ) -> bool {
+        let entry = Some((buf, offset, idx_ty));
+        if self.bound_index_buffer == entry {
+            return false;
+        }
+        self.bound_index_buffer = entry;
+        true
     }
 
     /// Currently bound compute pipeline handle inside the active command buffer.
@@ -691,13 +791,117 @@ impl CommandRecorder {
         Ok(())
     }
 
+    /// Flush the single coalesced `TRANSFER -> stages` post-barrier if one or
+    /// more batched GPU buffer uploads were recorded outside a render pass.
+    pub fn flush_buffer_upload_barrier(&mut self, device: &VulkanDevice) {
+        if !self.in_buffer_upload_batch {
+            return;
+        }
+        self.in_buffer_upload_batch = false;
+        self.pending_upload_bufs.clear();
+        let stages = self.buffer_upload_stages;
+        self.buffer_upload_stages = vk::PipelineStageFlags::empty();
+        if let Some(idx) = self.active_slot {
+            let cmd = self.slots[idx].cmd;
+            let mem_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            // SAFETY: `cmd` is recording outside any render pass (`in_buffer_upload_batch`
+            // is only entered after `end_render_pass` and flushed before `begin_render_pass`).
+            unsafe {
+                device.device().cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    stages,
+                    vk::DependencyFlags::empty(),
+                    &[mem_barrier],
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
+
+    /// Enter (or continue) a batched GPU buffer upload on the active command
+    /// buffer, coalescing consecutive pre/post pipeline barriers across multiple
+    /// `vkCmdUpdateBuffer` / staging `vkCmdCopyBuffer` writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if renting/resetting/beginning the command buffer fails.
+    pub fn begin_buffer_upload_in_batch(
+        &mut self,
+        device: &VulkanDevice,
+        dst: vk::Buffer,
+        stages: vk::PipelineStageFlags,
+    ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
+        self.end_render_pass(device);
+        let (idx, cmd) = self.ensure_recording_raw(device)?;
+        if self.in_buffer_upload_batch {
+            self.buffer_upload_stages |= stages;
+            if self.pending_upload_bufs.contains(&dst) {
+                let waw_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                // SAFETY: `cmd` is recording outside a render pass.
+                unsafe {
+                    device.device().cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[waw_barrier],
+                        &[],
+                        &[],
+                    );
+                }
+            } else {
+                self.pending_upload_bufs.push(dst);
+            }
+        } else {
+            let pre_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            // SAFETY: `cmd` is recording outside a render pass.
+            unsafe {
+                device.device().cmd_pipeline_barrier(
+                    cmd,
+                    stages,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[pre_barrier],
+                    &[],
+                    &[],
+                );
+            }
+            self.in_buffer_upload_batch = true;
+            self.buffer_upload_stages = stages;
+            self.pending_upload_bufs.clear();
+            self.pending_upload_bufs.push(dst);
+        }
+        Ok((idx, cmd))
+    }
+
     /// Ensure there is an active recording command buffer and return
-    /// `(slot_index, command_buffer)`.
+    /// `(slot_index, command_buffer)`, flushing any pending batched buffer
+    /// upload post-barrier first so all subsequent draws/transfers/computes
+    /// observe the uploaded data.
     ///
     /// # Errors
     ///
     /// Returns [`VulkanError`] if renting/resetting/beginning fails.
     pub fn ensure_recording(
+        &mut self,
+        device: &VulkanDevice,
+    ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
+        let pair = self.ensure_recording_raw(device)?;
+        self.flush_buffer_upload_barrier(device);
+        Ok(pair)
+    }
+
+    /// Internal command-buffer acquisition that does not flush an active buffer
+    /// upload batch.
+    fn ensure_recording_raw(
         &mut self,
         device: &VulkanDevice,
     ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
@@ -733,6 +937,9 @@ impl CommandRecorder {
         self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
         self.bound_graphics_push0 = (vk::PipelineLayout::null(), 0, 0);
         self.bound_graphics_dyn = None;
+        self.bound_graphics_dyn_key = None;
+        self.bound_vertex_buffers.clear();
+        self.bound_index_buffer = None;
         self.bound_compute_pipeline = None;
         self.bound_compute_layout = vk::PipelineLayout::null();
         self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
@@ -741,7 +948,8 @@ impl CommandRecorder {
     }
 
     /// End the currently open render pass (if any) without flushing the command
-    /// buffer.
+    /// buffer, automatically draining any deferred mid-pass buffer mirror copies
+    /// into their canonical `VkBuffer`s in one coalesced transfer batch.
     pub fn end_render_pass(&mut self, device: &VulkanDevice) {
         if self.active_render_pass.take().is_some() {
             self.bound_graphics_push0 = (vk::PipelineLayout::null(), 0, 0);
@@ -751,6 +959,76 @@ impl CommandRecorder {
                 unsafe { device.device().cmd_end_render_pass(cmd) };
             }
         }
+        if !self.deferred_mirror_copies.is_empty() {
+            let copies = std::mem::take(&mut self.deferred_mirror_copies);
+            let mut stages = vk::PipelineStageFlags::DRAW_INDIRECT
+                | vk::PipelineStageFlags::VERTEX_INPUT
+                | vk::PipelineStageFlags::VERTEX_SHADER
+                | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
+                | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
+                | vk::PipelineStageFlags::GEOMETRY_SHADER
+                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER;
+            if device.transform_feedback_supported() {
+                stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+            }
+            let dev = device.device();
+            for (src_buf, src_off, dst_buf, dst_off, len) in copies {
+                if let Ok((_, cmd)) = self.begin_buffer_upload_in_batch(device, dst_buf, stages) {
+                    let region = vk::BufferCopy::default()
+                        .src_offset(src_off)
+                        .dst_offset(dst_off)
+                        .size(len);
+                    // SAFETY: `cmd` is recording outside a render pass with batch
+                    // pre-barrier emitted; `src_buf` stays alive until this submission retires.
+                    unsafe { dev.cmd_copy_buffer(cmd, src_buf, dst_buf, &[region]) };
+                }
+            }
+            device.bump_mirror_epoch();
+        }
+    }
+
+    /// If a render pass is currently open and `data` fits within the mid-pass
+    /// mirror limit (64 KiB), copy `data` into a 256-byte-aligned staging slice
+    /// WITHOUT closing the render pass, queueing a deferred `vkCmdCopyBuffer`
+    /// back to `dst` at `dst_offset` when the render pass naturally ends.
+    ///
+    /// Returns `Some((sub_id, staging_buf, staging_off, mirror_epoch))` on success.
+    pub fn try_alloc_mirror_upload(
+        &mut self,
+        device: &VulkanDevice,
+        dst: vk::Buffer,
+        dst_offset: u64,
+        data: &[u8],
+    ) -> Option<(u64, vk::Buffer, u64, u64)> {
+        if self.active_render_pass.is_none()
+            || self.active_slot.is_none()
+            || data.is_empty()
+            || data.len() > 65_536
+        {
+            return None;
+        }
+        let (stg_buf, stg_off, dst_ptr) = self.alloc_staging(device, data.len(), 256).ok()??;
+        // SAFETY: `alloc_staging` guarantees `dst_ptr` is valid and non-aliasing for `data.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, data.len());
+        }
+        let new_len = data.len() as u64;
+        let new_end = dst_offset.saturating_add(new_len);
+        // Drop any earlier deferred copy completely overwritten by this newer write.
+        self.deferred_mirror_copies
+            .retain(|&(_, _, d, d_off, d_len)| {
+                !(d == dst && dst_offset <= d_off && new_end >= d_off.saturating_add(d_len))
+            });
+        self.deferred_mirror_copies
+            .push((stg_buf, stg_off, dst, dst_offset, new_len));
+        Some((
+            self.current_submission_id,
+            stg_buf,
+            stg_off,
+            device.mirror_epoch_fast(),
+        ))
     }
 
     /// Begin a render pass matching `target` if not already active; if a
@@ -1174,6 +1452,7 @@ impl CommandRecorder {
             return Ok(None);
         };
         self.end_render_pass(device);
+        self.flush_buffer_upload_barrier(device);
 
         let dev = device.device();
         let cmd = self.slots[idx].cmd;
@@ -1198,13 +1477,32 @@ impl CommandRecorder {
         unsafe { dev.end_command_buffer(cmd) }?;
 
         let cmds = [cmd];
+        let timeline_sem = device.timeline_semaphore();
+        let mut sig_sems_buf = [vk::Semaphore::null(); 4];
+        let mut sig_vals_buf = [0u64; 4];
+        let wait_vals_buf = [0u64; 4];
+        let use_timeline = timeline_sem != vk::Semaphore::null()
+            && signal_sems.len() < sig_sems_buf.len()
+            && wait_sems.len() <= wait_vals_buf.len();
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default();
         let mut submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
         if !wait_sems.is_empty() {
             submit_info = submit_info
                 .wait_semaphores(wait_sems)
                 .wait_dst_stage_mask(wait_stages);
         }
-        if !signal_sems.is_empty() {
+        if use_timeline {
+            let n_sig = signal_sems.len();
+            sig_sems_buf[..n_sig].copy_from_slice(signal_sems);
+            sig_sems_buf[n_sig] = timeline_sem;
+            sig_vals_buf[n_sig] = sub_id;
+            timeline_info = timeline_info
+                .wait_semaphore_values(&wait_vals_buf[..wait_sems.len()])
+                .signal_semaphore_values(&sig_vals_buf[..=n_sig]);
+            submit_info = submit_info
+                .signal_semaphores(&sig_sems_buf[..=n_sig])
+                .push_next(&mut timeline_info);
+        } else if !signal_sems.is_empty() {
             submit_info = submit_info.signal_semaphores(signal_sems);
         }
         let submit_t0 =
@@ -1231,6 +1529,9 @@ impl CommandRecorder {
         self.bound_graphics_sets = [vk::DescriptorSet::null(); 8];
         self.bound_graphics_push0 = (vk::PipelineLayout::null(), 0, 0);
         self.bound_graphics_dyn = None;
+        self.bound_graphics_dyn_key = None;
+        self.bound_vertex_buffers.clear();
+        self.bound_index_buffer = None;
         self.bound_compute_pipeline = None;
         self.bound_compute_layout = vk::PipelineLayout::null();
         self.bound_compute_sets = [vk::DescriptorSet::null(); 8];
@@ -1263,6 +1564,26 @@ impl CommandRecorder {
             self.reclaim(device, true)?;
         }
         Ok(())
+    }
+
+    /// Flush the active command buffer if it owns `sub_id`, then block until
+    /// `sub_id` has retired on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if flushing or waiting on a fence fails.
+    pub fn wait_or_flush_submission(
+        &mut self,
+        device: &VulkanDevice,
+        sub_id: u64,
+    ) -> Result<(), VulkanError> {
+        if sub_id == 0 || self.retired_submission_id >= sub_id {
+            return Ok(());
+        }
+        if self.active_slot.is_some() && sub_id >= self.current_submission_id {
+            let _ = self.flush(device)?;
+        }
+        self.wait_submission(device, sub_id)
     }
 
     /// Flush any active command buffer and wait until every submitted command
@@ -1304,6 +1625,23 @@ impl CommandRecorder {
         );
     }
 
+    /// Resolve guest sync `id` to a submitted GPU `sub_id` (flushing the active
+    /// command buffer if needed) so the caller can wait on the timeline semaphore
+    /// outside the `CommandRecorder` lock. Returns `None` if already retired.
+    pub fn prepare_wait_sync(&mut self, device: &VulkanDevice, id: u64) -> Option<u64> {
+        let target_sub = self.syncs.get(&id).copied()?;
+        if target_sub <= self.retired_submission_id
+            || target_sub <= device.retired_submission_id_fast()
+        {
+            self.prune_retired_syncs();
+            return None;
+        }
+        if self.active_slot.is_some() && target_sub >= self.current_submission_id {
+            let _ = self.flush(device);
+        }
+        (target_sub < self.current_submission_id).then_some(target_sub)
+    }
+
     /// Wait until all commands prior to guest sync `id` have completed on the GPU
     /// (`Renderer::wait_sync`).
     ///
@@ -1321,6 +1659,7 @@ impl CommandRecorder {
         if self.active_slot.is_some() && target_sub >= self.current_submission_id {
             let _ = self.flush(device);
         }
+        let _ = self.reclaim(device, false);
         while target_sub > self.retired_submission_id && !self.queued.is_empty() {
             if self.reclaim(device, true).is_err() {
                 break;

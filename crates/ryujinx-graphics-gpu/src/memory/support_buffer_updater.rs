@@ -95,8 +95,10 @@ impl SupportBufferUpdater {
 
     /// Sets the scale of all output render targets.
     pub fn set_render_target_scale(&mut self, scale: f32) {
-        self.data.render_scale[0].x = scale;
-        self.dirty_render_scale(0, 1);
+        if self.data.render_scale[0].x != scale {
+            self.data.render_scale[0].x = scale;
+            self.dirty_render_scale(0, 1);
+        }
     }
 
     /// Updates the render scale for a shader input texture or image.
@@ -140,16 +142,19 @@ impl SupportBufferUpdater {
     ) {
         let disable_transform_f = if disable_transform { 1.0f32 } else { 0.0f32 };
         if self.data.viewport_inverse.w != disable_transform_f || disable_transform {
-            self.data.viewport_inverse = Vector4 {
+            let new_inv = Vector4 {
                 x: scale * 2.0 / viewport_width,
                 y: scale * 2.0 / viewport_height,
                 z: 1.0,
                 w: disable_transform_f,
             };
-            self.updater.mark_dirty(
-                SupportBuffer::VIEWPORT_INVERSE_OFFSET as i32,
-                FIELD_SIZE as i32,
-            );
+            if self.data.viewport_inverse != new_inv {
+                self.data.viewport_inverse = new_inv;
+                self.updater.mark_dirty(
+                    SupportBuffer::VIEWPORT_INVERSE_OFFSET as i32,
+                    FIELD_SIZE as i32,
+                );
+            }
         }
     }
 

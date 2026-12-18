@@ -187,16 +187,8 @@ impl BackendRenderer for VulkanRenderer {
         divisor: f32,
         _host_reserved: bool,
     ) -> Self::CounterEvent {
-        // `host_reserved` requests that the result stay host-available for
-        // conditional rendering; the Vulkan counter result is computed
-        // synchronously and stored in the event, so it is always host-accessible
-        // -- there is nothing extra to reserve. The pipeline owns the counters
-        // (it brackets the draws), so the report is folded there. Every counter
-        // type produces a value (a real query result, or a faithful `0`).
-        let result = self
-            .pipeline
-            .report_counter(counter_type, f64::from(divisor));
-        VulkanCounterEvent::with_result(Some(result))
+        self.pipeline
+            .report_counter_async(counter_type, f64::from(divisor))
     }
 
     // -- Capabilities / info --
@@ -226,13 +218,15 @@ impl BackendRenderer for VulkanRenderer {
     fn create_sync(&self, id: u64, strict: bool) {
         self.device.recorder().create_sync(&self.device, id, strict);
     }
-    fn update_counters(&self) {}
+    fn update_counters(&self) {
+        self.pipeline.update_counters();
+    }
     fn pre_frame(&self) {}
     fn reset_counter(&self, counter_type: CounterType) {
         self.pipeline.reset_counter(counter_type);
     }
     fn wait_sync(&self, id: u64) {
-        self.device.recorder().wait_sync(&self.device, id);
+        self.device.wait_sync(id);
     }
     fn set_interrupt_action(&self, _action: Box<Self::InterruptAction>) {}
 

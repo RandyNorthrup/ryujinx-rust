@@ -193,7 +193,7 @@ pub fn emit_vcmp(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_vcmpe(ctx: &mut ArmEmitterContext) {
     // Host intrinsic emitted directly; the C# runtime CPU-feature / FastFP gate is unnecessary on this port's target host.
-    emit_vcmp_or_vcmpe(ctx, false);
+    emit_vcmp_or_vcmpe(ctx, true);
 }
 
 // =========================================================================

@@ -115,6 +115,9 @@ pub fn run() -> Result<()> {
             single_screenshot: None,
             input_script,
             report_json: args.report_json,
+            bench_start_ms: args.bench_start_ms,
+            bench_start_frame: args.bench_start_frame,
+            frametime_csv: args.frametime_csv,
             shot_seq_start: 0,
         };
 

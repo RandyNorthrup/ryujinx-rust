@@ -195,6 +195,10 @@ pub struct BufferCache {
     /// replaced/merged/recreated, so channel `BufferManager`s automatically
     /// rebind to live handles instead of keeping stale deleted handles.
     generation: u64,
+    /// 4-entry MRU cache of existing physical buffer `[start, end)` intervals
+    /// for O(1) `create_buffer_aligned` fast-path hits on hot UBO/VB ring buffers.
+    mru_ranges: [(u64, u64); 4],
+    mru_cursor: usize,
 }
 
 impl BufferCache {
@@ -216,7 +220,26 @@ impl BufferCache {
             prune_caches: false,
             buffers_modified_callback: None,
             generation: 0,
+            mru_ranges: [(0, 0); 4],
+            mru_cursor: 0,
         }
+    }
+
+    #[inline]
+    fn record_mru_range(&mut self, start: u64, end: u64) {
+        for &(s, e) in &self.mru_ranges {
+            if s == start && e == end {
+                return;
+            }
+        }
+        self.mru_ranges[self.mru_cursor] = (start, end);
+        self.mru_cursor = (self.mru_cursor + 1) & 3;
+    }
+
+    #[inline]
+    fn clear_mru_ranges(&mut self) {
+        self.mru_ranges = [(0, 0); 4];
+        self.mru_cursor = 0;
     }
 
     /// Current buffer-backing generation (bumped whenever an existing buffer is
@@ -550,7 +573,7 @@ impl BufferCache {
         if range.count() > 1 {
             return self
                 .get_multi_range_buffer(range, stage, write)
-                .map_or(BufferRange::EMPTY, |vbuf| vbuf.get_range(range));
+                .map_or(BufferRange::EMPTY, |vbuf| vbuf.get_range(range, write));
         }
         let sub = range.get_sub_range(0);
         if sub.address() == PTE_UNMAPPED {
@@ -572,7 +595,7 @@ impl BufferCache {
         if range.count() > 1 {
             return self
                 .get_multi_range_buffer(range, stage, write)
-                .map_or(BufferRange::EMPTY, |vbuf| vbuf.get_range(range));
+                .map_or(BufferRange::EMPTY, |vbuf| vbuf.get_range(range, write));
         }
         let sub = range.get_sub_range(0);
         if sub.address() == PTE_UNMAPPED {
@@ -646,8 +669,23 @@ impl BufferCache {
 
     /// Create aligned buffer, merging with overlaps.
     fn create_buffer_aligned(&mut self, address: u64, size: u64, stage: BufferStage) {
+        let end = address.saturating_add(size);
+        for &(s, e) in &self.mru_ranges {
+            if e != 0 && address >= s && end <= e {
+                return;
+            }
+        }
         // Fast path (99.9%+ of draws): existing buffer already covers [address, address + size).
-        if self.buffers.contains_range(address, size) {
+        if let Some((s, e)) = self
+            .buffers
+            .with_overlap(address, size, |br| {
+                let bs = br.address();
+                let be = br.end_address();
+                (bs <= address && end <= be).then_some((bs, be))
+            })
+            .flatten()
+        {
+            self.record_mru_range(s, e);
             return;
         }
         let overlaps = self.buffers.find_overlaps(address, size);
@@ -664,7 +702,10 @@ impl BufferCache {
                 false,
                 &[],
             );
+            let s = buf.address();
+            let e = buf.end_address();
             self.buffers.add(BufferRef(buf));
+            self.record_mru_range(s, e);
         } else {
             let end_address = address + size;
 
@@ -701,6 +742,7 @@ impl BufferCache {
                 let first_addr = overlaps[0].address();
                 let last_end = overlaps.last().unwrap().end_address();
                 self.buffers.remove_range(first_addr, last_end - first_addr);
+                self.clear_mru_ranges();
 
                 let new_size = end_address - address;
                 let new_buffer = self.create_buffer_merged(
@@ -710,7 +752,10 @@ impl BufferCache {
                     any_sparse_compatible,
                     &overlaps,
                 );
+                let s = new_buffer.address();
+                let e = new_buffer.end_address();
                 self.buffers.add(BufferRef(new_buffer));
+                self.record_mru_range(s, e);
             }
             // else: existing buffer fully contains the range, nothing to do.
         }
@@ -767,11 +812,15 @@ impl BufferCache {
                 let first_addr = overlaps[0].address();
                 let last_end = overlaps.last().unwrap().end_address();
                 self.buffers.remove_range(first_addr, last_end - first_addr);
+                self.clear_mru_ranges();
 
                 let new_size = end_address - address;
                 let new_buffer =
                     self.create_buffer_merged(address, new_size, stage, sparse_aligned, &overlaps);
+                let s = new_buffer.address();
+                let e = new_buffer.end_address();
                 self.buffers.add(BufferRef(new_buffer));
+                self.record_mru_range(s, e);
             }
         }
     }
@@ -824,6 +873,23 @@ impl BufferCache {
     // -----------------------------------------------------------------------
     // Buffer lookup
     // -----------------------------------------------------------------------
+
+    /// Current GPU memory-tracking sequence number.
+    #[inline]
+    #[must_use]
+    pub fn sequence_number(&self) -> i32 {
+        self.context.sequence_number()
+    }
+
+    /// Look up the owning [`Arc<Buffer>`] covering `[address, address + size)`
+    /// without synchronizing (used by [`super::buffer_manager::BufferManager`] per-slot caching).
+    #[inline]
+    #[must_use]
+    pub fn find_buffer_arc(&self, address: u64, size: u64) -> Option<Arc<Buffer>> {
+        self.buffers
+            .find_overlap(address, size.max(1))
+            .map(BufferRef::into_inner)
+    }
 
     /// Get the buffer containing a given physical address range.
     ///

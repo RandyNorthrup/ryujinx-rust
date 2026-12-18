@@ -57,6 +57,29 @@ impl<R: Renderer + 'static> SamplerPoolCache<R> {
         )
     }
 
+    /// Find or create a sampler pool for `address`, cloning `physical_memory`
+    /// only on cache miss (zero atomic refcount traffic on hits).
+    pub fn find_or_create_ref(
+        &mut self,
+        physical_memory: &Arc<PhysicalMemory>,
+        address: u64,
+        maximum_id: i32,
+        on_evict: &mut dyn FnMut(&SamplerPool<R>),
+    ) -> &mut SamplerPool<R> {
+        self.inner.find_or_create(
+            address,
+            |ctx| {
+                SamplerPool::new(
+                    Arc::clone(ctx),
+                    Arc::clone(physical_memory),
+                    address,
+                    maximum_id,
+                )
+            },
+            on_evict,
+        )
+    }
+
     /// Dispose all pools.
     pub fn dispose(&mut self) {
         self.inner.dispose();

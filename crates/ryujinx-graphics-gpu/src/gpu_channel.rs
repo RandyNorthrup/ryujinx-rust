@@ -77,6 +77,18 @@ impl GpuChannel {
             .process(base_gpu_va, command_buffer, ctx);
     }
 
+    /// Processes a command buffer with a statically dispatched [`ProcessorContext`].
+    pub fn process_command_buffer_typed<C: ProcessorContext + ?Sized>(
+        &self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        ctx: &C,
+    ) {
+        self.processor
+            .write()
+            .process_with(base_gpu_va, command_buffer, ctx);
+    }
+
     /// Creates pending syncs from `WaitForIdle`.
     pub fn create_pending_syncs(&self, ctx: &dyn ProcessorContext) {
         self.processor.write().create_pending_syncs(ctx);

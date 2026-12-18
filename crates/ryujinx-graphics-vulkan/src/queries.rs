@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
 
-//! Vulkan hardware counter query pools with batched multi-slot recording.
+//! Vulkan hardware counter query pools with ring-buffered asynchronous readback.
 //!
-//! Each supported `CounterType` owns a multi-slot `VkQueryPool` (64 slots).
-//! Instead of resetting and stalling after every single draw, consecutive draws
-//! record into successive slots inside the active batched command buffer, and
-//! `report()` (or pool wraparound) flushes the GPU once and folds all recorded
-//! slots via `vkGetQueryPoolResults`.
+//! Each supported `CounterType` owns a 16,384-slot `VkQueryPool` split into
+//! four 4,096-slot chunks. Draws record into successive pre-reset slots inside
+//! the active batched command buffer without ever stalling mid-frame, and
+//! `report_async()` captures the recorded slot range + submission ID into an
+//! `AsyncCounterSpan` that resolves lock-free once its GPU fence retires.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -18,9 +19,12 @@ use ryujinx_graphics_gal::CounterType;
 use crate::VulkanError;
 use crate::device::VulkanDevice;
 
-/// Number of query slots allocated per counter type so draws can batch without
-/// stalling on every draw.
-const QUERY_POOL_SLOTS: u32 = 4096;
+/// Number of chunks dividing each counter query pool for asynchronous ring reuse.
+const QUERY_NUM_CHUNKS: usize = 4;
+/// Number of query slots reset per chunk (`4096` draws per reset).
+const QUERY_CHUNK_SLOTS: u32 = 4096;
+/// Total query slots allocated per counter type (`16,384` slots = 4 chunks).
+const QUERY_POOL_SLOTS: u32 = QUERY_CHUNK_SLOTS * 4;
 
 /// The Vulkan query type and pipeline-statistic flags that record `counter_type`.
 #[must_use]
@@ -210,19 +214,19 @@ impl VulkanQueryPool {
         Ok(data[0])
     }
 
-    /// Reads and sums 64-bit results for slots `0..used_count`.
-    fn sum_results(&self, used_count: u32) -> Result<u64, VulkanError> {
-        if used_count == 0 {
+    /// Reads and sums 64-bit results for slots `first..first + count`.
+    pub(crate) fn sum_range(&self, first: u32, count: u32) -> Result<u64, VulkanError> {
+        if count == 0 {
             return Ok(0);
         }
         let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
         if self.query_type == vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT {
-            let mut data = vec![[0u64; 2]; used_count as usize];
-            // SAFETY: `0..used_count` is within the pool; each slot is 16 bytes.
+            let mut data = vec![[0u64; 2]; count as usize];
+            // SAFETY: `first..first + count` is within the pool; each slot is 16 bytes.
             unsafe {
                 self.device
                     .device()
-                    .get_query_pool_results(self.pool, 0, &mut data, flags)
+                    .get_query_pool_results(self.pool, first, &mut data, flags)
             }?;
             let idx = self.tf_result_index.min(1);
             return Ok(data
@@ -232,23 +236,23 @@ impl VulkanQueryPool {
         if self.query_type == vk::QueryType::PIPELINE_STATISTICS
             && self.pipeline_statistics.as_raw().count_ones() == 2
         {
-            let mut data = vec![[0u64; 2]; used_count as usize];
-            // SAFETY: `0..used_count` is within the pool; each slot is 16 bytes.
+            let mut data = vec![[0u64; 2]; count as usize];
+            // SAFETY: `first..first + count` is within the pool; each slot is 16 bytes.
             unsafe {
                 self.device
                     .device()
-                    .get_query_pool_results(self.pool, 0, &mut data, flags)
+                    .get_query_pool_results(self.pool, first, &mut data, flags)
             }?;
             return Ok(data.into_iter().fold(0u64, |acc, pair| {
                 acc.saturating_add(if pair[1] > 0 { pair[1] } else { pair[0] })
             }));
         }
-        let mut data = vec![0u64; used_count as usize];
-        // SAFETY: `0..used_count` is within the pool and submitted before waiting.
+        let mut data = vec![0u64; count as usize];
+        // SAFETY: `first..first + count` is within the pool and submitted before waiting.
         unsafe {
             self.device
                 .device()
-                .get_query_pool_results(self.pool, 0, &mut data, flags)
+                .get_query_pool_results(self.pool, first, &mut data, flags)
         }?;
         Ok(data.into_iter().fold(0u64, u64::saturating_add))
     }
@@ -265,7 +269,7 @@ impl Drop for VulkanQueryPool {
 }
 
 /// The counter query to bracket a single draw with.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct DrawQuery {
     /// The query pool to record into.
     pub pool: vk::QueryPool,
@@ -277,6 +281,44 @@ pub struct DrawQuery {
     pub indexed: bool,
 }
 
+/// Stack-allocated per-draw query resets `(pool, first_slot, count)` and active
+/// [`DrawQuery`] handles (zero heap allocations on the draw hot path).
+#[derive(Clone, Copy, Default)]
+pub struct BatchedDrawQueries {
+    resets: [(vk::QueryPool, u32, u32); 3],
+    reset_len: usize,
+    queries: [DrawQuery; 3],
+    query_len: usize,
+}
+
+impl BatchedDrawQueries {
+    /// Query pool chunk resets to record outside the active render pass.
+    #[must_use]
+    pub fn resets(&self) -> &[(vk::QueryPool, u32, u32)] {
+        &self.resets[..self.reset_len]
+    }
+
+    /// Queries to begin/end around the draw command.
+    #[must_use]
+    pub fn queries(&self) -> &[DrawQuery] {
+        &self.queries[..self.query_len]
+    }
+
+    const fn push_reset(&mut self, reset: (vk::QueryPool, u32, u32)) {
+        if self.reset_len < self.resets.len() {
+            self.resets[self.reset_len] = reset;
+            self.reset_len += 1;
+        }
+    }
+
+    const fn push_query(&mut self, query: DrawQuery) {
+        if self.query_len < self.queries.len() {
+            self.queries[self.query_len] = query;
+            self.query_len += 1;
+        }
+    }
+}
+
 /// Adds `count` scaled by `divisor` into `accumulated` (`ceil(count / divisor)`).
 fn accumulate(accumulated: u64, count: u64, divisor: f64) -> u64 {
     let count_f: f64 = num_traits::cast(count).unwrap_or(f64::INFINITY);
@@ -285,8 +327,190 @@ fn accumulate(accumulated: u64, count: u64, divisor: f64) -> u64 {
     accumulated.saturating_add(add)
 }
 
-/// Per-[`CounterType`] hardware-counter manager supporting batched draws across
-/// multi-slot query pools.
+/// Asynchronous GPU counter query span resolved lock-free once its owning
+/// submission fence retires.
+pub(crate) struct AsyncCounterSpan {
+    device: Option<Arc<VulkanDevice>>,
+    pool: Option<Arc<VulkanQueryPool>>,
+    segments: Vec<(u32, u32)>,
+    submission_id: u64,
+    prev: Option<Arc<Self>>,
+    divisor: f64,
+    resolved: AtomicBool,
+    value: AtomicU64,
+    resolve_lock: Mutex<()>,
+}
+
+impl AsyncCounterSpan {
+    /// Creates an already-resolved span carrying `value` with zero Vulkan work.
+    #[must_use]
+    pub(crate) fn resolved_immediate(value: u64) -> Arc<Self> {
+        Arc::new(Self {
+            device: None,
+            pool: None,
+            segments: Vec::new(),
+            submission_id: 0,
+            prev: None,
+            divisor: 1.0,
+            resolved: AtomicBool::new(true),
+            value: AtomicU64::new(value),
+            resolve_lock: Mutex::new(()),
+        })
+    }
+
+    /// Whether this span has already read and cached its final result.
+    #[must_use]
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.resolved.load(Ordering::Acquire)
+    }
+
+    /// Whether any segment in this span overlaps `[chunk_start, chunk_end)`.
+    #[must_use]
+    fn touches_range(&self, chunk_start: u32, chunk_end: u32) -> bool {
+        self.segments.iter().any(|&(start, count)| {
+            count > 0 && start < chunk_end && start.saturating_add(count) > chunk_start
+        })
+    }
+
+    /// Non-blockingly resolves this span if its submission fence has retired.
+    /// Returns `Some(total)` once ready, or `None` while still in flight on GPU.
+    #[must_use]
+    pub(crate) fn try_resolve(&self) -> Option<u64> {
+        if self.resolved.load(Ordering::Acquire) {
+            return Some(self.value.load(Ordering::Relaxed));
+        }
+        let prev_val = match &self.prev {
+            Some(prev) => prev.try_resolve()?,
+            None => 0,
+        };
+        if self.segments.is_empty() {
+            let _guard = self.resolve_lock.lock().expect("span resolve lock");
+            if !self.resolved.load(Ordering::Acquire) {
+                self.value.store(prev_val, Ordering::Relaxed);
+                self.resolved.store(true, Ordering::Release);
+            }
+            return Some(self.value.load(Ordering::Relaxed));
+        }
+        let device = self.device.as_ref()?;
+        let mut retired = device.retired_submission_id_fast();
+        if retired < self.submission_id {
+            retired = device.reclaim_nonblocking();
+        }
+        if retired < self.submission_id {
+            return None;
+        }
+        Some(self.finish_readback(prev_val))
+    }
+
+    /// Flushes/waits ONLY up to this span's submission ID if still in flight,
+    /// then reads and caches the final counter value.
+    #[must_use]
+    pub(crate) fn flush_and_resolve(&self) -> u64 {
+        if self.resolved.load(Ordering::Acquire) {
+            return self.value.load(Ordering::Relaxed);
+        }
+        let prev_val = self.prev.as_ref().map_or(0, |p| p.flush_and_resolve());
+        if !self.segments.is_empty() {
+            if let Some(device) = &self.device {
+                if device.retired_submission_id_fast() < self.submission_id {
+                    let _ = device.wait_or_flush_submission(self.submission_id);
+                }
+            }
+        }
+        self.finish_readback(prev_val)
+    }
+
+    fn finish_readback(&self, prev_val: u64) -> u64 {
+        let _guard = self.resolve_lock.lock().expect("span resolve lock");
+        if self.resolved.load(Ordering::Acquire) {
+            return self.value.load(Ordering::Relaxed);
+        }
+        let mut raw_sum = 0u64;
+        if let Some(pool) = &self.pool {
+            for &(first, count) in &self.segments {
+                if let Ok(sum) = pool.sum_range(first, count) {
+                    raw_sum = raw_sum.saturating_add(sum);
+                }
+            }
+        }
+        let total = accumulate(prev_val, raw_sum, self.divisor);
+        self.value.store(total, Ordering::Relaxed);
+        self.resolved.store(true, Ordering::Release);
+        total
+    }
+
+    /// Returns `Some((pool, slot))` when this span represents a single live
+    /// single-word hardware occlusion query (no non-zero `prev` chain) suitable
+    /// for direct GPU-side `vkCmdCopyQueryPoolResults` -> `VK_EXT_conditional_rendering`.
+    #[must_use]
+    pub(crate) fn single_occlusion_slot(&self) -> Option<(vk::QueryPool, u32)> {
+        if self.resolved.load(Ordering::Acquire) {
+            return None;
+        }
+        let prev_zero = self
+            .prev
+            .as_ref()
+            .is_none_or(|p| p.try_resolve() == Some(0));
+        if !prev_zero || self.segments.len() != 1 || self.segments[0].1 != 1 {
+            return None;
+        }
+        let pool = self.pool.as_ref()?;
+        if pool.query_type != vk::QueryType::OCCLUSION {
+            return None;
+        }
+        Some((pool.handle(), self.segments[0].0))
+    }
+
+    /// Returns `Some((pool, slot))` when `a` and `b` are adjacent spans in the
+    /// same occlusion query chain separated by exactly one query slot, so
+    /// `value(a) == value(b)` iff that single slot's sample count is `0`.
+    #[must_use]
+    pub(crate) fn diff_single_occlusion_slot(
+        a: &Arc<Self>,
+        b: &Arc<Self>,
+    ) -> Option<(vk::QueryPool, u32)> {
+        let delta = if b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)) {
+            b
+        } else if a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)) {
+            a
+        } else {
+            return None;
+        };
+        if delta.segments.len() != 1 || delta.segments[0].1 != 1 {
+            return None;
+        }
+        let pool = delta.pool.as_ref()?;
+        if pool.query_type != vk::QueryType::OCCLUSION {
+            return None;
+        }
+        Some((pool.handle(), delta.segments[0].0))
+    }
+
+    /// Returns `true` when `a` and `b` are guaranteed to evaluate to the exact
+    /// same counter value without stalling the GPU (same span or zero-segment
+    /// successor).
+    #[must_use]
+    pub(crate) fn is_same_value(a: &Arc<Self>, b: &Arc<Self>) -> bool {
+        Arc::ptr_eq(a, b)
+            || (b.segments.is_empty() && b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)))
+            || (a.segments.is_empty() && a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)))
+    }
+
+    /// Compact debug string describing this span's query shape (diagnostics only).
+    #[must_use]
+    pub(crate) fn debug_summary(&self) -> String {
+        let qtype = self.pool.as_ref().map(|p| p.query_type);
+        format!(
+            "qt={qtype:?} prev={} segs={:?} sub={}",
+            self.prev.is_some(),
+            self.segments,
+            self.submission_id
+        )
+    }
+}
+
+/// Per-[`CounterType`] hardware-counter manager supporting ring-buffered
+/// asynchronous batched draws with zero mid-frame GPU stalls.
 ///
 /// Counters start lazily disabled (matching C# `Counters.cs`): zero hardware
 /// query commands or GPU drain stalls are issued until a title actually calls
@@ -306,129 +530,211 @@ struct CountersInner {
 
 #[allow(clippy::struct_excessive_bools)]
 struct RegularCounter {
-    pool: Option<VulkanQueryPool>,
+    pool: Option<Arc<VulkanQueryPool>>,
     active: bool,
     precise: bool,
     indexed: bool,
-    /// Number of slots recorded since the last drain/reset (`0..=QUERY_POOL_SLOTS`).
-    used_slots: u32,
-    /// Whether the pool needs a `vkCmdResetQueryPool(0..QUERY_POOL_SLOTS)` outside
-    /// a render pass before the next slot is recorded.
-    needs_reset: bool,
-    span: u64,
-    accumulated: u64,
+    /// Next query slot to assign in `0..QUERY_POOL_SLOTS`.
+    write_cursor: u32,
+    /// Start slot of the current contiguous open span (`<= write_cursor`).
+    span_start: u32,
+    /// Submission ID of the most recent draw recorded into this counter.
+    last_draw_sub_id: u64,
+    /// Earlier wrapped segments belonging to the current unreported span.
+    open_segments: Vec<(u32, u32)>,
+    /// Whether each 4,096-slot chunk has already been reset for this pass.
+    chunk_ready: [bool; QUERY_NUM_CHUNKS],
+    /// Outstanding async spans referencing slots in this pool.
+    pending_spans: VecDeque<Arc<AsyncCounterSpan>>,
+    /// Most recently reported span in the current un-reset accumulation chain.
+    last_span: Option<Arc<AsyncCounterSpan>>,
+    /// Whether `reset()` cleared the accumulation chain before the next report.
     clear_pending: bool,
 }
 
 impl RegularCounter {
-    const fn is_full(&self) -> bool {
-        self.active && self.pool.is_some() && self.used_slots >= QUERY_POOL_SLOTS
-    }
-
-    fn pending_reset(&self) -> Option<(vk::QueryPool, u32)> {
-        if self.active && self.needs_reset {
-            self.pool.as_ref().map(|p| (p.handle(), p.count()))
+    /// Collect unresolved spans overlapping the chunk that `write_cursor` is
+    /// about to enter (if that chunk is not yet reset).
+    fn spans_blocking_next_chunk(&mut self) -> Vec<Arc<AsyncCounterSpan>> {
+        if !self.active || self.pool.is_none() {
+            return Vec::new();
+        }
+        let next_cursor = if self.write_cursor >= QUERY_POOL_SLOTS {
+            0
         } else {
-            None
+            self.write_cursor
+        };
+        let chunk = (next_cursor / QUERY_CHUNK_SLOTS) as usize;
+        if self.chunk_ready[chunk] {
+            return Vec::new();
+        }
+        let chunk_start = next_cursor - (next_cursor % QUERY_CHUNK_SLOTS);
+        let chunk_end = chunk_start + QUERY_CHUNK_SLOTS;
+        self.prune_resolved();
+        self.pending_spans
+            .iter()
+            .filter(|s| !s.is_resolved() && s.touches_range(chunk_start, chunk_end))
+            .cloned()
+            .collect()
+    }
+
+    fn prune_resolved(&mut self) {
+        while self.pending_spans.front().is_some_and(|s| s.is_resolved()) {
+            self.pending_spans.pop_front();
         }
     }
 
-    fn take_slot(&mut self) -> Option<DrawQuery> {
+    /// Non-blockingly resolve any front pending spans whose fences retired.
+    fn try_resolve_pending(&mut self) {
+        while let Some(front) = self.pending_spans.front() {
+            if front.try_resolve().is_some() {
+                self.pending_spans.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Reserve one query slot and an optional 4,096-slot chunk reset.
+    fn take_slot(&mut self, sub_id: u64) -> (Option<(vk::QueryPool, u32, u32)>, Option<DrawQuery>) {
         if !self.active {
-            return None;
+            return (None, None);
         }
-        let pool = self.pool.as_ref()?;
-        let slot = self.used_slots;
-        self.used_slots += 1;
-        self.needs_reset = false;
-        Some(DrawQuery {
-            pool: pool.handle(),
-            slot,
-            precise: self.precise,
-            indexed: self.indexed,
-        })
+        let Some(pool) = self.pool.as_ref() else {
+            return (None, None);
+        };
+        if self.write_cursor >= QUERY_POOL_SLOTS {
+            if self.span_start < QUERY_POOL_SLOTS {
+                self.open_segments
+                    .push((self.span_start, QUERY_POOL_SLOTS - self.span_start));
+            }
+            self.write_cursor = 0;
+            self.span_start = 0;
+        }
+        let slot = self.write_cursor;
+        let chunk = (slot / QUERY_CHUNK_SLOTS) as usize;
+        let reset = if self.chunk_ready[chunk] {
+            None
+        } else {
+            self.chunk_ready[chunk] = true;
+            let chunk_start = slot - (slot % QUERY_CHUNK_SLOTS);
+            Some((pool.handle(), chunk_start, QUERY_CHUNK_SLOTS))
+        };
+        self.write_cursor += 1;
+        if self.write_cursor % QUERY_CHUNK_SLOTS == 0 {
+            // Chunk is now full; next wrap back into this chunk must drain & reset it.
+            self.chunk_ready[chunk] = false;
+        }
+        self.last_draw_sub_id = sub_id;
+        (
+            reset,
+            Some(DrawQuery {
+                pool: pool.handle(),
+                slot,
+                precise: self.precise,
+                indexed: self.indexed,
+            }),
+        )
     }
 
-    fn fold_used_slots(&mut self) -> Result<(), VulkanError> {
-        if self.used_slots == 0 {
-            return Ok(());
+    /// Seal the current span into an [`AsyncCounterSpan`] without stalling GPU.
+    fn report_async(&mut self, device: &Arc<VulkanDevice>, divisor: f64) -> Arc<AsyncCounterSpan> {
+        let mut segments = std::mem::take(&mut self.open_segments);
+        if self.write_cursor > self.span_start {
+            segments.push((self.span_start, self.write_cursor - self.span_start));
         }
-        if let Some(pool) = &self.pool {
-            let sum = pool.sum_results(self.used_slots)?;
-            self.span = self.span.saturating_add(sum);
-        }
-        self.used_slots = 0;
-        self.needs_reset = true;
-        Ok(())
-    }
+        self.span_start = self.write_cursor;
 
-    fn report(&mut self, divisor: f64) -> u64 {
-        if self.clear_pending {
-            self.accumulated = 0;
+        let prev = if self.clear_pending {
             self.clear_pending = false;
+            self.last_span = None;
+            None
+        } else {
+            self.last_span.clone()
+        };
+
+        if segments.is_empty() {
+            let span = prev.unwrap_or_else(|| AsyncCounterSpan::resolved_immediate(0));
+            self.last_span = Some(Arc::clone(&span));
+            return span;
         }
-        let span = std::mem::take(&mut self.span);
-        self.accumulated = accumulate(self.accumulated, span, divisor);
-        self.accumulated
+
+        let span = Arc::new(AsyncCounterSpan {
+            device: Some(Arc::clone(device)),
+            pool: self.pool.clone(),
+            segments,
+            submission_id: self.last_draw_sub_id,
+            prev,
+            divisor,
+            resolved: AtomicBool::new(false),
+            value: AtomicU64::new(0),
+            resolve_lock: Mutex::new(()),
+        });
+        self.prune_resolved();
+        self.pending_spans.push_back(Arc::clone(&span));
+        self.last_span = Some(Arc::clone(&span));
+        span
     }
 
-    const fn reset(&mut self) {
-        self.span = 0;
-        self.used_slots = 0;
-        self.needs_reset = true;
+    fn reset(&mut self) {
+        self.open_segments.clear();
+        self.span_start = self.write_cursor;
         self.clear_pending = true;
+        self.last_span = None;
+        self.prune_resolved();
     }
 }
 
 impl VulkanCounters {
-    /// Creates the counter manager, allocating 64-slot query pools for each
-    /// device-supported counter type.
+    /// Creates the counter manager, allocating 16,384-slot ring query pools
+    /// for each device-supported counter type.
     ///
     /// # Errors
     ///
     /// Returns [`VulkanError`] if a query pool cannot be created.
     pub fn new(device: &Arc<VulkanDevice>) -> Result<Self, VulkanError> {
         let make_pool =
-            |counter_type: CounterType| -> Result<Option<VulkanQueryPool>, VulkanError> {
+            |counter_type: CounterType| -> Result<Option<Arc<VulkanQueryPool>>, VulkanError> {
                 if counter_type_supported(device, counter_type) {
                     let (query_type, stats) = query_type_for(counter_type);
-                    Ok(Some(VulkanQueryPool::new(
+                    Ok(Some(Arc::new(VulkanQueryPool::new(
                         Arc::clone(device),
                         query_type,
                         QUERY_POOL_SLOTS,
                         stats,
-                    )?))
+                    )?)))
                 } else {
                     Ok(None)
                 }
             };
-        let new_counter = |pool: Option<VulkanQueryPool>, precise: bool, indexed: bool| {
-            let has_pool = pool.is_some();
-            RegularCounter {
+        let new_counter =
+            |pool: Option<Arc<VulkanQueryPool>>, precise: bool, indexed: bool| RegularCounter {
                 pool,
                 active: false,
                 precise,
                 indexed,
-                used_slots: 0,
-                needs_reset: has_pool,
-                span: 0,
-                accumulated: 0,
+                write_cursor: 0,
+                span_start: 0,
+                last_draw_sub_id: 0,
+                open_segments: Vec::new(),
+                chunk_ready: [false; QUERY_NUM_CHUNKS],
+                pending_spans: VecDeque::new(),
+                last_span: None,
                 clear_pending: false,
-            }
-        };
+            };
         // Prefer `TRANSFORM_FEEDBACK_STREAM_EXT` index 1 (`primitives_generated`)
         // for `PrimitivesGenerated` when supported so both VS-only and GS draws
         // report exact hardware primitive counts; otherwise fall back to dual
         // `INPUT_ASSEMBLY_PRIMITIVES | GEOMETRY_SHADER_PRIMITIVES` pipeline stats.
         let (prims_pool, prims_indexed) = if device.transform_feedback_queries_supported() {
             (
-                Some(VulkanQueryPool::new_with_tf_index(
+                Some(Arc::new(VulkanQueryPool::new_with_tf_index(
                     Arc::clone(device),
                     vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT,
                     QUERY_POOL_SLOTS,
                     vk::QueryPipelineStatisticFlags::empty(),
                     1,
-                )?),
+                )?)),
                 true,
             )
         } else {
@@ -462,14 +768,13 @@ impl VulkanCounters {
     ///
     /// Panics if the counter lock is poisoned.
     #[must_use]
-    pub fn begin_batched_draw(
-        &self,
-        tf_active: bool,
-    ) -> (Vec<(vk::QueryPool, u32)>, Vec<DrawQuery>) {
+    pub fn begin_batched_draw(&self, tf_active: bool, sub_id: u64) -> BatchedDrawQueries {
         if !tf_active && !self.any_active.load(Ordering::Acquire) {
-            return (Vec::new(), Vec::new());
+            return BatchedDrawQueries::default();
         }
-        let needs_drain = {
+        // Check if entering an un-reset chunk requires resolving ancient spans
+        // overlapping that chunk (almost always already retired -> 0ms wait).
+        let blocking_spans = {
             let mut inner = self.inner.lock().expect("counter lock");
             if tf_active
                 && !inner.transform_feedback.active
@@ -478,44 +783,46 @@ impl VulkanCounters {
                 inner.transform_feedback.active = true;
                 self.any_active.store(true, Ordering::Release);
             }
-            inner.occlusion.is_full()
-                || inner.primitives.is_full()
-                || (tf_active && inner.transform_feedback.is_full())
+            let mut spans = inner.occlusion.spans_blocking_next_chunk();
+            spans.extend(inner.primitives.spans_blocking_next_chunk());
+            if tf_active {
+                spans.extend(inner.transform_feedback.spans_blocking_next_chunk());
+            }
+            spans
         };
-        if needs_drain {
-            let _ = self.device.flush_and_wait();
-            let mut inner = self.inner.lock().expect("counter lock");
-            let _ = inner.occlusion.fold_used_slots();
-            let _ = inner.primitives.fold_used_slots();
-            let _ = inner.transform_feedback.fold_used_slots();
+        for span in blocking_spans {
+            if span.try_resolve().is_none() {
+                let _ = span.flush_and_resolve();
+            }
         }
+
+        let mut out = BatchedDrawQueries::default();
         let mut inner = self.inner.lock().expect("counter lock");
-        let resets: Vec<(vk::QueryPool, u32)> = [
-            inner.occlusion.pending_reset(),
-            inner.primitives.pending_reset(),
-            if tf_active {
-                inner.transform_feedback.pending_reset()
-            } else {
-                None
-            },
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let queries: Vec<DrawQuery> = [
-            inner.occlusion.take_slot(),
-            inner.primitives.take_slot(),
-            if tf_active {
-                inner.transform_feedback.take_slot()
-            } else {
-                None
-            },
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let (r0, q0) = inner.occlusion.take_slot(sub_id);
+        if let Some(r) = r0 {
+            out.push_reset(r);
+        }
+        if let Some(q) = q0 {
+            out.push_query(q);
+        }
+        let (r1, q1) = inner.primitives.take_slot(sub_id);
+        if let Some(r) = r1 {
+            out.push_reset(r);
+        }
+        if let Some(q) = q1 {
+            out.push_query(q);
+        }
+        if tf_active {
+            let (r2, q2) = inner.transform_feedback.take_slot(sub_id);
+            if let Some(r) = r2 {
+                out.push_reset(r);
+            }
+            if let Some(q) = q2 {
+                out.push_query(q);
+            }
+        }
         drop(inner);
-        (resets, queries)
+        out
     }
 
     /// Roll back query slots reserved by [`Self::begin_batched_draw`] when the
@@ -524,18 +831,30 @@ impl VulkanCounters {
     /// # Panics
     ///
     /// Panics if the counter lock is poisoned.
-    pub fn cancel_batched_draw(&self, resets: &[(vk::QueryPool, u32)], queries: &[DrawQuery]) {
+    pub fn cancel_batched_draw(&self, batched: &BatchedDrawQueries) {
+        if batched.query_len == 0 && batched.reset_len == 0 {
+            return;
+        }
         let mut inner = self.inner.lock().expect("counter lock");
         let rollback = |counter: &mut RegularCounter| {
             let Some(pool) = counter.pool.as_ref() else {
                 return;
             };
             let handle = pool.handle();
-            if queries.iter().any(|q| q.pool == handle) {
-                counter.used_slots = counter.used_slots.saturating_sub(1);
+            if batched.queries().iter().any(|q| q.pool == handle) && counter.write_cursor > 0 {
+                let rolled_chunk = ((counter.write_cursor - 1) / QUERY_CHUNK_SLOTS) as usize;
+                if counter.write_cursor % QUERY_CHUNK_SLOTS == 0 {
+                    counter.chunk_ready[rolled_chunk] = true;
+                }
+                counter.write_cursor -= 1;
             }
-            if resets.iter().any(|&(p, _)| p == handle) {
-                counter.needs_reset = true;
+            for &(p, first, _) in batched.resets() {
+                if p == handle {
+                    let chunk = (first / QUERY_CHUNK_SLOTS) as usize;
+                    if chunk < QUERY_NUM_CHUNKS {
+                        counter.chunk_ready[chunk] = false;
+                    }
+                }
             }
         };
         rollback(&mut inner.occlusion);
@@ -543,44 +862,75 @@ impl VulkanCounters {
         rollback(&mut inner.transform_feedback);
     }
 
-    /// Flush all pending GPU work, fold any recorded query slots into the
-    /// current span, and return the divisor-scaled running total.
+    /// Update `last_draw_sub_id` when a command-buffer rollover between
+    /// `begin_batched_draw` and draw recording placed the draw in a newer
+    /// submission than originally snapshotted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the counter lock is poisoned.
+    pub fn note_actual_sub_id(&self, sub_id: u64) {
+        let mut inner = self.inner.lock().expect("counter lock");
+        if inner.occlusion.active {
+            inner.occlusion.last_draw_sub_id = inner.occlusion.last_draw_sub_id.max(sub_id);
+        }
+        if inner.primitives.active {
+            inner.primitives.last_draw_sub_id = inner.primitives.last_draw_sub_id.max(sub_id);
+        }
+        if inner.transform_feedback.active {
+            inner.transform_feedback.last_draw_sub_id =
+                inner.transform_feedback.last_draw_sub_id.max(sub_id);
+        }
+    }
+
+    /// Seal the current counter span for `counter_type` into an asynchronous
+    /// [`AsyncCounterSpan`] with zero mid-frame GPU stalls.
     ///
     /// # Panics
     ///
     /// Panics if the counter lock is poisoned.
     #[must_use]
-    pub fn report(&self, counter_type: CounterType, divisor: f64) -> u64 {
-        let has_used = {
-            let mut inner = self.inner.lock().expect("counter lock");
-            let target = match counter_type {
-                CounterType::SamplesPassed => &mut inner.occlusion,
-                CounterType::PrimitivesGenerated => &mut inner.primitives,
-                CounterType::TransformFeedbackPrimitivesWritten => &mut inner.transform_feedback,
-            };
-            if !target.active && target.pool.is_some() {
-                target.active = true;
-                self.any_active.store(true, Ordering::Release);
-            }
-            inner.occlusion.used_slots > 0
-                || inner.primitives.used_slots > 0
-                || inner.transform_feedback.used_slots > 0
-        };
-        if has_used {
-            let _ = self.device.flush_and_wait();
-            let mut inner = self.inner.lock().expect("counter lock");
-            let _ = inner.occlusion.fold_used_slots();
-            let _ = inner.primitives.fold_used_slots();
-            let _ = inner.transform_feedback.fold_used_slots();
-        }
+    #[allow(clippy::significant_drop_tightening)]
+    pub(crate) fn report_async(
+        &self,
+        counter_type: CounterType,
+        divisor: f64,
+    ) -> Arc<AsyncCounterSpan> {
         let mut inner = self.inner.lock().expect("counter lock");
-        match counter_type {
-            CounterType::SamplesPassed => inner.occlusion.report(divisor),
-            CounterType::PrimitivesGenerated => inner.primitives.report(divisor),
-            CounterType::TransformFeedbackPrimitivesWritten => {
-                inner.transform_feedback.report(divisor)
-            }
+        let target = match counter_type {
+            CounterType::SamplesPassed => &mut inner.occlusion,
+            CounterType::PrimitivesGenerated => &mut inner.primitives,
+            CounterType::TransformFeedbackPrimitivesWritten => &mut inner.transform_feedback,
+        };
+        if !target.active && target.pool.is_some() {
+            target.active = true;
+            self.any_active.store(true, Ordering::Release);
         }
+        target.report_async(&self.device, divisor)
+    }
+
+    /// Synchronously report and resolve `counter_type` (used by unit tests and
+    /// explicit synchronous callers).
+    #[must_use]
+    pub fn report(&self, counter_type: CounterType, divisor: f64) -> u64 {
+        self.report_async(counter_type, divisor).flush_and_resolve()
+    }
+
+    /// Non-blockingly poll signaled GPU fences and resolve any completed
+    /// pending counter spans so their results are ready for guest writeback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the counter lock is poisoned.
+    pub fn update_counters(&self) {
+        if !self.any_active.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.device.reclaim_nonblocking();
+        let mut inner = self.inner.lock().expect("counter lock");
+        inner.occlusion.try_resolve_pending();
+        inner.primitives.try_resolve_pending();
+        inner.transform_feedback.try_resolve_pending();
     }
 
     /// Discards the current span and zeroes the running total at the next report
@@ -590,9 +940,6 @@ impl VulkanCounters {
     ///
     /// Panics if the counter lock is poisoned.
     pub fn reset(&self, counter_type: CounterType) {
-        // Discarding a counter span does not need a synchronous CPU-GPU stall:
-        // resetting `used_slots = 0` and setting `needs_reset = true` schedules
-        // an asynchronous `vkCmdResetQueryPool` outside the next render pass.
         let mut inner = self.inner.lock().expect("counter lock");
         let target = match counter_type {
             CounterType::SamplesPassed => &mut inner.occlusion,

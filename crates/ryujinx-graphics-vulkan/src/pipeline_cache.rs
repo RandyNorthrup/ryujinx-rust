@@ -35,6 +35,10 @@ pub struct BindingSpec {
     pub count: u32,
     /// Raw `VkShaderStageFlags` bitmask.
     pub stage_flags_raw: u32,
+    /// Raw `VkImageViewType` declared in SPIR-V for image/sampler descriptors
+    /// (defaults to `TYPE_2D`), used to pick the matching dummy view type for
+    /// unbound slots (`VUID-vkCmdDraw-viewType-07752`).
+    pub image_view_type_raw: i32,
 }
 
 impl BindingSpec {
@@ -51,6 +55,7 @@ impl BindingSpec {
             descriptor_type_raw: ty.as_raw(),
             count,
             stage_flags_raw: stages.as_raw(),
+            image_view_type_raw: vk::ImageViewType::TYPE_2D.as_raw(),
         }
     }
 
@@ -64,6 +69,12 @@ impl BindingSpec {
     #[must_use]
     pub const fn stage_flags(self) -> vk::ShaderStageFlags {
         vk::ShaderStageFlags::from_raw(self.stage_flags_raw)
+    }
+
+    /// The `vk::ImageViewType` declared in SPIR-V for this image descriptor.
+    #[must_use]
+    pub const fn image_view_type(self) -> vk::ImageViewType {
+        vk::ImageViewType::from_raw(self.image_view_type_raw)
     }
 }
 

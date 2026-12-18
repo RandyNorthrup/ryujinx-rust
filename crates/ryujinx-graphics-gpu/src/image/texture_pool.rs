@@ -257,6 +257,13 @@ pub(crate) fn get_depth_stencil_mode(
     }
 }
 
+/// Whether a resolved physical `MultiRange` contains at least one sparse
+/// unmapped hole (`PTE_UNMAPPED`).
+fn range_is_partially_mapped(range: &ryujinx_memory::range::MultiRange) -> bool {
+    use ryujinx_memory::range::AddressRange as _;
+    (0..range.count()).any(|i| range.get_sub_range(i).address() == crate::memory::PTE_UNMAPPED)
+}
+
 /// Whether a swizzle component is the red or green channel.
 const fn is_rg(component: SwizzleComponent) -> bool {
     matches!(component, SwizzleComponent::Red | SwizzleComponent::Green)
@@ -275,6 +282,15 @@ pub struct TexturePool<R: Renderer> {
     /// Cross-thread slot invalidation queue populated when a cached texture's
     /// GPU virtual address is unmapped/remapped or overlapped by fresh CPU data.
     invalidator: Arc<TexturePoolInvalidator>,
+    /// Last observed `MemoryManager::remap_generation()`, used to refresh
+    /// sparse textures only when GPU page tables actually change.
+    last_remap_gen: u64,
+    /// Pool slot indices whose cached texture is partially mapped (contains
+    /// `PTE_UNMAPPED` sparse holes) and must be re-evaluated after GPU remaps.
+    partially_mapped_slots: Vec<usize>,
+    /// Pool slot indices whose syntactically valid descriptor pointed to an
+    /// unmapped sparse reservation; cleared from `invalid_map` on GPU remaps.
+    unmapped_sparse_slots: Vec<usize>,
     /// Linked-list timestamp for the pool cache (`IPool` equivalent).
     pub cache_timestamp: u64,
 }
@@ -293,6 +309,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
             pool: Pool::new(context, physical_memory, address, maximum_id),
             invalid_map: vec![0u64; words],
             invalidator: Arc::new(TexturePoolInvalidator::default()),
+            last_remap_gen: 0,
+            partially_mapped_slots: Vec::new(),
+            unmapped_sparse_slots: Vec::new(),
             cache_timestamp: 0,
         }
     }
@@ -428,8 +447,57 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
     }
 
+    /// Re-evaluate sparsely mapped / previously-unmapped pool slots whenever
+    /// the GPU page table has changed (e.g. `NVGPU_AS_IOCTL_REMAP` streaming
+    /// tiles into a sparse 3D irradiance volume).
+    pub fn sync_remaps(&mut self, memory_manager: &MemoryManager, cache: &mut TextureCache<R>) {
+        let remap_gen = memory_manager.remap_generation();
+        if remap_gen == self.last_remap_gen {
+            return;
+        }
+        self.last_remap_gen = remap_gen;
+
+        let mut any_changed = false;
+        for idx in self.unmapped_sparse_slots.drain(..) {
+            Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            any_changed = true;
+        }
+
+        let pool_addr = self.pool.address();
+        let slots = std::mem::take(&mut self.partially_mapped_slots);
+        let mut keep = Vec::with_capacity(slots.len());
+        for idx in slots {
+            let Some(tex) = self.pool.items().get(idx).and_then(Option::as_ref).cloned() else {
+                continue;
+            };
+            if tex.is_disposed() {
+                self.pool.items_mut()[idx] = None;
+                any_changed = true;
+                continue;
+            }
+            let new_range = memory_manager.get_physical_regions(tex.info().gpu_address, tex.size());
+            if new_range != tex.range() {
+                self.pool.items_mut()[idx] = None;
+                Self::clear_invalid_slot(&mut self.invalid_map, idx);
+                if tex.decrement_pool_reference(pool_addr, idx as i32) {
+                    cache.remove_texture_from_cache(&tex);
+                }
+                any_changed = true;
+            } else if range_is_partially_mapped(&new_range) {
+                keep.push(idx);
+            }
+        }
+        self.partially_mapped_slots = keep;
+
+        if any_changed {
+            self.pool.bump_modified_sequence();
+        }
+    }
+
     /// Resolve a non-cached slot from its already-read [`TextureDescriptor`],
-    /// recording empty/unmapped slots in `invalid_map`.
+    /// recording empty/unmapped slots in `invalid_map`. Supports sparse virtual
+    /// textures whose leading pages are unmapped by resolving via
+    /// [`MemoryManager::translate_first_mapped`] (matching C# `TextureCache.FindOrCreateTexture`).
     fn resolve_slot_from_descriptor(
         &mut self,
         idx: usize,
@@ -438,22 +506,59 @@ impl<R: Renderer + 'static> TexturePool<R> {
         cache: &mut TextureCache<R>,
     ) -> Option<Arc<Texture<R>>> {
         // A pool index may point at an uninitialized guest heap slot;
-        // validate the descriptor address before decoding format,
-        // dimensions, or layout fields (mirrors Ryubing 1.4.8 TexturePool.cs).
+        // reject null or out-of-range GPU VAs before decoding fields.
         let raw_gpu_va = descriptor.unpack_address();
-        if raw_gpu_va == 0 || !memory_manager.is_mapped(raw_gpu_va) {
+        if raw_gpu_va == 0 || raw_gpu_va >= (1u64 << 40) {
             self.set_invalid_slot(idx);
             return None;
         }
+        let head_mapped = memory_manager.is_mapped(raw_gpu_va);
+        if !head_mapped {
+            // Validate format before decoding/scanning an unmapped-head slot so
+            // garbage descriptors never spam format errors or scan bogus ranges.
+            let fmt = descriptor.unpack_format();
+            if fmt == 0
+                || format_table::try_get_texture_format(fmt, descriptor.unpack_srgb()).is_none()
+            {
+                self.set_invalid_slot(idx);
+                return None;
+            }
+        }
         let (info, layer_size) = get_info(&descriptor);
-        let address = memory_manager.translate(info.gpu_address);
-        if address == crate::memory::PTE_UNMAPPED {
+        if info.width < 1
+            || info.height < 1
+            || info.levels < 1
+            || (matches!(
+                info.target,
+                Target::Texture3D
+                    | Target::Texture2DArray
+                    | Target::Texture2DMultisampleArray
+                    | Target::CubemapArray
+            ) && info.depth_or_layers < 1)
+        {
             self.set_invalid_slot(idx);
             return None;
         }
         let size_info = info.calculate_size_info(layer_size);
+        if size_info.total_size <= 0 {
+            self.set_invalid_slot(idx);
+            return None;
+        }
+        let mut address = memory_manager.translate(info.gpu_address);
+        if address == crate::memory::PTE_UNMAPPED {
+            address = memory_manager
+                .translate_first_mapped(info.gpu_address, size_info.total_size as u64);
+        }
+        if address == crate::memory::PTE_UNMAPPED {
+            self.set_invalid_slot(idx);
+            if !self.unmapped_sparse_slots.contains(&idx) {
+                self.unmapped_sparse_slots.push(idx);
+            }
+            return None;
+        }
         let range =
             memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
+        let is_partially_mapped = range_is_partially_mapped(&range);
         // Pool-owned textures use `ForSampler` so the auto-delete cache does
         // not also take ownership (the pool keeps them alive via its own
         // reference count, mirroring C# `TexturePool.GetInternal`).
@@ -475,6 +580,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         );
         self.pool.items_mut()[idx] = Some(Arc::clone(&texture));
         self.pool.descriptor_cache_mut()[idx] = descriptor;
+        if is_partially_mapped && !self.partially_mapped_slots.contains(&idx) {
+            self.partially_mapped_slots.push(idx);
+        }
         Some(texture)
     }
 
@@ -493,6 +601,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
 
         self.sync_if_needed(cache);
+        self.sync_remaps(memory_manager, cache);
 
         let idx = id as usize;
         // Never return a previously disposed texture whose host allocation was
@@ -532,6 +641,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         }
 
         self.sync_if_needed(cache);
+        self.sync_remaps(memory_manager, cache);
 
         const CHUNK_SLOTS: usize = 1024; // 1024 * 32B = 32 KiB per bulk read
         const DESC_BYTES: usize = DESCRIPTOR_SIZE as usize;
@@ -820,6 +930,86 @@ mod tests {
         assert!(!pool.is_invalid_slot(130));
         // Unmodified first 4 KiB page (slot 0) remains cached as invalid.
         assert!(pool.is_invalid_slot(0));
+    }
+
+    #[test]
+    fn sparse_texture_with_unmapped_head_resolves_and_updates_on_remap() {
+        use crate::gpu_context::tests::make_test_gpu_context;
+        use crate::image::texture_cache::TextureCache;
+        use crate::memory::MemoryManager;
+        use crate::memory::physical_memory::tests::make_test_physical_memory;
+        use ryujinx_memory::range::AddressRange as _;
+        use std::sync::Arc;
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x80000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+
+        // Reserve a sparse 3D BC1 texture (64x64x16 -> 32 KiB = 8 pages) at GPU VA 0x2000_0000
+        // with page 0..3 UNMAPPED and only pages 4..8 mapped (mirroring Metroid Prime's
+        // sparse 3D irradiance volumes where the outer corner pages are unmapped).
+        let sparse_va: u64 = 0x2000_0000;
+        // Write a TIC descriptor at pool slot 5:
+        // word0: R8G8B8A8 format (raw format 0x08 -> valid format in format_table? Use 0x24 = BC1 or 0x08 = R8G8B8A8).
+        // Let's use raw format 0x08 (R8G8B8A8_UNORM: 4 BPP, 32x32x4 = 16 KiB = 4 pages, gob_y=1, gob_z=1).
+        let tex_desc: [u32; 8] = [
+            0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16), // format=0x08 (R8G8B8A8), UNORM components
+            sparse_va as u32,
+            ((sparse_va >> 32) as u32) & 0xFFFF,
+            0,              // block-linear, levels=1, gob_y=1, gob_z=1
+            31 | (2 << 23), // width-1=31 (32), target=2 (Texture3D)
+            31 | (3 << 16), // height-1=31 (32), depth-1=3 (4) -> 16 KiB
+            0,
+            0,
+        ];
+        let mut bytes = [0u8; 32];
+        for (i, w) in tex_desc.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        pm.write(0x1000 + 5 * 0x20, &bytes);
+
+        let mut pool = super::TexturePool::new(Arc::clone(&ctx), Arc::clone(&pm), 0x1000, 15);
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+
+        // Phase 1: completely unmapped -> returns None, tracked as unmapped sparse slot.
+        assert!(pool.get(5, &mm, &mut cache).is_none());
+
+        // Phase 2: map only the second half (offset +0x2000, leaving page 0 unmapped!).
+        mm.map(
+            0x20000,
+            sparse_va + 0x2000,
+            0x2000,
+            crate::memory::PteKind::Pitch,
+        );
+        let tex1 = pool
+            .get(5, &mm, &mut cache)
+            .expect("sparse texture with unmapped head must resolve via translate_first_mapped");
+        assert!(
+            tex1.range().count() >= 2,
+            "sparse range should preserve leading unmapped hole + mapped tail"
+        );
+        assert_eq!(
+            tex1.range().get_sub_range(0).address(),
+            crate::memory::PTE_UNMAPPED
+        );
+
+        // Phase 3: stream in the leading pages (0x0..0x2000) via Remap without touching the pool descriptor!
+        let seq_before = pool.check_modified(&mut cache);
+        mm.map(0x10000, sparse_va, 0x2000, crate::memory::PteKind::Pitch);
+        pool.sync_remaps(&mm, &mut cache);
+        assert!(
+            pool.check_modified(&mut cache) > seq_before,
+            "remapping a partially mapped sparse texture must bump pool modified sequence"
+        );
+        let tex2 = pool
+            .get(5, &mm, &mut cache)
+            .expect("remapped sparse texture must re-resolve with updated pages");
+        assert_ne!(
+            tex2.range().get_sub_range(0).address(),
+            crate::memory::PTE_UNMAPPED,
+            "newly mapped leading pages must be reflected in the refreshed texture range"
+        );
     }
 
     #[test]

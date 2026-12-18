@@ -55,7 +55,7 @@ use crate::config::{
 use crate::discord::DiscordRpcGuard;
 use crate::test_harness::{
     AudioMetrics, AudioMetricsSnapshot, HarnessOutcome, MetricsAudioDriver, TestHarnessConfig,
-    TestRunReport, spawn_monitor, write_report_json,
+    TestRunReport, compute_in_game_stats, spawn_monitor, write_frametime_csv, write_report_json,
 };
 
 /// Supported Switch ROM/homebrew file extensions.
@@ -320,6 +320,8 @@ pub struct RunReport {
     pub audio: AudioMetricsSnapshot,
     /// Automated harness outcome (screenshots + scripted input ticks).
     pub harness: HarnessOutcome,
+    /// Per-frame microsecond presentation timestamps across the session.
+    pub frame_timestamps_us: Vec<u64>,
 }
 
 /// A live booted emulation session ready to run on a background thread while
@@ -1003,6 +1005,7 @@ impl PreparedSession {
         let presented = gpu.presented_frames();
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         gpu.stop();
+        let frame_timestamps_us = gpu.frame_timestamps_us();
         RunReport {
             title_id,
             title_name,
@@ -1011,6 +1014,7 @@ impl PreparedSession {
             elapsed_ms,
             audio: audio_metrics.snapshot(),
             harness: harness_outcome,
+            frame_timestamps_us,
         }
     }
 
@@ -1042,6 +1046,9 @@ pub fn run_headless(
     let start = std::time::Instant::now();
     let deadline = opts.exec_cap_ms.map(|ms| start + Duration::from_millis(ms));
     let report_json_path = opts.harness.report_json.clone();
+    let bench_start_ms = opts.harness.bench_start_ms;
+    let bench_start_frame = opts.harness.bench_start_frame;
+    let frametime_csv_path = opts.harness.frametime_csv.clone();
     let user_channel = Arc::new(std::sync::Mutex::new(UserChannelPersistence::new()));
 
     let mut program_index = 0u8;
@@ -1049,6 +1056,8 @@ pub fn run_headless(
     let mut total_audio = AudioMetricsSnapshot::default();
     let mut total_screenshots = Vec::new();
     let mut total_input_ticks = 0u64;
+    let mut total_peak_ram_mb = 0u64;
+    let mut total_timestamps_us = Vec::new();
 
     let report = loop {
         let mut iter_opts = opts.clone();
@@ -1099,6 +1108,7 @@ pub fn run_headless(
                     } else {
                         let presented = gpu.presented_frames();
                         gpu.stop();
+                        let frame_timestamps_us = gpu.frame_timestamps_us();
                         RunReport {
                             title_id: last_title_id,
                             title_name: last_title_name.clone(),
@@ -1108,11 +1118,13 @@ pub fn run_headless(
                                 .unwrap_or(u64::MAX),
                             audio: audio_metrics.snapshot(),
                             harness: HarnessOutcome::default(),
+                            frame_timestamps_us,
                         }
                     }
                 } else {
                     let presented = gpu.presented_frames();
                     gpu.stop();
+                    let frame_timestamps_us = gpu.frame_timestamps_us();
                     RunReport {
                         title_id: last_title_id,
                         title_name: last_title_name.clone(),
@@ -1121,6 +1133,7 @@ pub fn run_headless(
                         elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
                         audio: audio_metrics.snapshot(),
                         harness: HarnessOutcome::default(),
+                        frame_timestamps_us,
                     }
                 }
             }
@@ -1144,6 +1157,8 @@ pub fn run_headless(
         total_screenshots.extend(iter_report.harness.screenshots);
         total_input_ticks =
             total_input_ticks.saturating_add(iter_report.harness.input_active_ticks);
+        total_peak_ram_mb = total_peak_ram_mb.max(iter_report.harness.peak_ram_mb);
+        total_timestamps_us.extend(iter_report.frame_timestamps_us);
 
         let next_program = user_channel
             .lock()
@@ -1168,9 +1183,15 @@ pub fn run_headless(
             harness: HarnessOutcome {
                 screenshots: total_screenshots,
                 input_active_ticks: total_input_ticks,
+                peak_ram_mb: total_peak_ram_mb,
             },
+            frame_timestamps_us: total_timestamps_us,
         };
     };
+
+    if let Some(ref csv_path) = frametime_csv_path {
+        write_frametime_csv(csv_path, &report.frame_timestamps_us)?;
+    }
 
     if let Some(ref json_path) = report_json_path {
         #[allow(clippy::cast_precision_loss)]
@@ -1179,6 +1200,16 @@ pub fn run_headless(
         } else {
             0.0
         };
+        let in_game_stats = if bench_start_ms.is_some() || bench_start_frame.is_some() {
+            compute_in_game_stats(
+                &report.frame_timestamps_us,
+                bench_start_ms,
+                bench_start_frame,
+                report.harness.peak_ram_mb,
+            )
+        } else {
+            None
+        };
         let json_report = TestRunReport {
             title_id: format!("{:016x}", report.title_id),
             title_name: report.title_name.clone(),
@@ -1186,6 +1217,7 @@ pub fn run_headless(
             presented_frames: report.presented_frames,
             elapsed_ms: report.elapsed_ms,
             avg_fps,
+            in_game_stats,
             audio: report.audio,
             screenshots: report.harness.screenshots.clone(),
             input_active_ticks: report.harness.input_active_ticks,

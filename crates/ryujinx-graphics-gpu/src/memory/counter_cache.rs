@@ -50,6 +50,9 @@ impl CounterCache {
         let mut items = self.items.lock();
         match binary_search(&items, gpu_va) {
             Ok(index) => {
+                if let Some(ref old_evt) = items[index].event {
+                    old_evt.set_invalid(true);
+                }
                 items[index] = entry;
             }
             Err(index) => {
@@ -346,5 +349,25 @@ mod tests {
         assert!(cache.find_event(0).is_none());
         // remove_range on empty should not panic
         cache.remove_range(0, 0x1000);
+    }
+
+    #[test]
+    fn add_or_update_invalidates_replaced_event() {
+        let cache = CounterCache::new();
+        let old_evt = MockCounterEvent::new();
+        let new_evt = MockCounterEvent::new();
+        cache.add_or_update(0x2000, Some(old_evt.clone()));
+        assert!(!old_evt.invalid());
+
+        // Replacing with a new event marks the superseded event invalid.
+        cache.add_or_update(0x2000, Some(new_evt.clone()));
+        assert!(old_evt.invalid());
+        assert!(!new_evt.invalid());
+
+        // Replacing with a non-event payload report also invalidates the prior event.
+        cache.add_or_update(0x2000, None);
+        assert!(new_evt.invalid());
+        assert!(cache.contains(0x2000));
+        assert!(cache.find_event(0x2000).is_none());
     }
 }

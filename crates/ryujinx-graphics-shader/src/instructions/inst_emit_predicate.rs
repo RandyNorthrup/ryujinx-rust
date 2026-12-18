@@ -82,65 +82,93 @@ pub fn psetp(context: &mut EmitterContext) {
 
 pub fn p2r_r(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstP2rR>() };
-    let src = get_src_reg(context, op.src_b() as i32, false);
-    emit_p2r(context, src, op.byte_sel(), op.dest() as i32, op.ccpr());
+    let src_a = get_src_reg(context, op.src_a() as i32, false);
+    let mask = get_src_reg(context, op.src_b() as i32, false);
+    emit_p2r(
+        context,
+        src_a,
+        op.dest() as i32,
+        mask,
+        op.byte_sel(),
+        op.ccpr(),
+    );
 }
 
 pub fn p2r_i(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstP2rI>() };
-    let src = get_src_imm(context, op.imm20() as i32, false);
-    emit_p2r(context, src, op.byte_sel(), op.dest() as i32, op.ccpr());
+    let src_a = get_src_reg(context, op.src_a() as i32, false);
+    let mask = get_src_imm(context, op.imm20() as i32, false);
+    emit_p2r(
+        context,
+        src_a,
+        op.dest() as i32,
+        mask,
+        op.byte_sel(),
+        op.ccpr(),
+    );
 }
 
 pub fn p2r_c(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstP2rC>() };
-    let src = get_src_cbuf(
+    let src_a = get_src_reg(context, op.src_a() as i32, false);
+    let mask = get_src_cbuf(
         context,
         op.cbuf_slot() as i32,
         op.cbuf_offset() as i32,
         false,
     );
-    emit_p2r(context, src, op.byte_sel(), op.dest() as i32, op.ccpr());
+    emit_p2r(
+        context,
+        src_a,
+        op.dest() as i32,
+        mask,
+        op.byte_sel(),
+        op.ccpr(),
+    );
 }
 
 // =======================================================================
 // Private helpers
 // =======================================================================
 
-fn emit_p2r(context: &mut EmitterContext, src: Operand, byte_sel: ByteSel, rd: i32, ccpr: bool) {
+fn emit_p2r(
+    context: &mut EmitterContext,
+    src_a: Operand,
+    rd: i32,
+    mask: Operand,
+    byte_sel: ByteSel,
+    ccpr: bool,
+) {
     let shift = (byte_sel as u32) * 8;
     let count = if ccpr {
         register_consts::FLAGS_COUNT
     } else {
         register_consts::PREDS_COUNT
     };
+    let mask = context.bitwise_and(mask, emitter_context::const_val(0xff));
 
-    let mut res = emitter_context::const_val(0);
+    let mut insert = emitter_context::const_val(0);
 
     for i in 0..count {
-        let bit_index = i + shift;
-        // Check if the mask bit is set
-        let mask_bit = context.bitwise_and(src, emitter_context::const_val(1 << bit_index));
-        let is_set = context.i_compare_not_equal(mask_bit, emitter_context::const_val(0));
-
-        // Read the predicate or flag register
-        let reg = if ccpr {
+        let condition = if ccpr {
             emitter_context::register(i as i32, RegisterType::Flag)
         } else {
             emitter_context::register(i as i32, RegisterType::Predicate)
         };
 
-        // If the predicate is true, set the corresponding bit
-        let bit_val = context.conditional_select(
-            reg,
-            emitter_context::const_val(1 << bit_index),
+        let bit = context.conditional_select(
+            condition,
+            emitter_context::const_val(1 << (i + shift)),
             emitter_context::const_val(0),
         );
-
-        // Where the mask bit is set, use the predicate value; otherwise keep 0
-        let selected = context.conditional_select(is_set, bit_val, emitter_context::const_val(0));
-        res = context.bitwise_or(res, selected);
+        insert = context.bitwise_or(insert, bit);
     }
+
+    let mask_shifted = context.shift_left(mask, emitter_context::const_val(shift as i32));
+    let inv_mask = context.bitwise_not(mask_shifted);
+    let masked = context.bitwise_and(src_a, inv_mask);
+    let inserted = context.bitwise_and(insert, mask_shifted);
+    let res = context.bitwise_or(masked, inserted);
 
     context.copy_to(get_dest(rd), res);
 }

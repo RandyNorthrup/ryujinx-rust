@@ -173,12 +173,23 @@ impl GPFifoProcessor {
         ctx.force_all_dirty();
     }
 
-    /// Processes a command buffer.
+    /// Processes a command buffer (dynamic-dispatch wrapper).
     pub fn process(
         &mut self,
         base_gpu_va: u64,
         command_buffer: &[i32],
         ctx: &dyn ProcessorContext,
+    ) {
+        self.process_with(base_gpu_va, command_buffer, ctx);
+    }
+
+    /// Processes a command buffer with a statically dispatched [`ProcessorContext`]
+    /// so hot-path register writes and batches inline directly without vtable calls.
+    pub fn process_with<C: ProcessorContext + ?Sized>(
+        &mut self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        ctx: &C,
     ) {
         let mut index = 0;
         while index < command_buffer.len() {
@@ -294,11 +305,11 @@ impl GPFifoProcessor {
     /// If the current method is `LoadInlineData` and non-incrementing on
     /// subchannel 0-2, bulk-copies the remaining method data at once.
     #[inline]
-    fn try_fast_i2m_buffer_update(
+    fn try_fast_i2m_buffer_update<C: ProcessorContext + ?Sized>(
         &mut self,
         command_buffer: &[i32],
         index: &mut usize,
-        ctx: &dyn ProcessorContext,
+        ctx: &C,
     ) -> bool {
         if self.dma_state.method == LOAD_INLINE_DATA_METHOD_OFFSET
             && self.dma_state.non_incrementing
@@ -324,12 +335,12 @@ impl GPFifoProcessor {
     /// If the compressed method targets `UniformBufferUpdateData` with
     /// `NonIncMethod`, copies all data words at once.
     #[inline]
-    fn try_fast_uniform_buffer_update(
+    fn try_fast_uniform_buffer_update<C: ProcessorContext + ?Sized>(
         &self,
         meth: &CompressedMethod,
         command_buffer: &[i32],
         offset: usize,
-        ctx: &dyn ProcessorContext,
+        ctx: &C,
     ) -> bool {
         let available_count = (command_buffer.len() - offset) as i32;
 
@@ -347,14 +358,15 @@ impl GPFifoProcessor {
     }
 
     /// Dispatches a single method write to the appropriate handler.
-    fn send(
+    #[inline]
+    fn send<C: ProcessorContext + ?Sized>(
         &mut self,
         gpu_va: u64,
         offset: i32,
         argument: i32,
         sub_channel: i32,
         is_last_call: bool,
-        ctx: &dyn ProcessorContext,
+        ctx: &C,
     ) {
         if offset < 0x60 {
             // FIFO class registers.
@@ -395,7 +407,11 @@ impl GPFifoProcessor {
     }
 
     /// Handles the action returned by a FIFO class register write.
-    fn handle_fifo_action(&mut self, action: FifoRegisterAction, ctx: &dyn ProcessorContext) {
+    fn handle_fifo_action<C: ProcessorContext + ?Sized>(
+        &mut self,
+        action: FifoRegisterAction,
+        ctx: &C,
+    ) {
         match action {
             FifoRegisterAction::Syncpointb(sp) => {
                 match sp {

@@ -1,0 +1,39 @@
+# The Witcher 3: Wild Hunt Complete Edition — Velen Live 3D Open-World Stress Script
+# Assumes real 4 MB Velen save exists (000000000000007f).
+# B skips intro videos -> Main Menu appears (~86s warm) with CONTINUE selected -> A clicks CONTINUE ->
+# B skips storybook recap once Velen loads -> LIVE 3D VELEN STRESS!
+t14000+250:btn:B
+t20000+250:btn:B
+t26000+250:btn:B
+t32000+250:btn:B
+t38000+250:btn:B
+t44000+250:btn:B
+t50000+250:btn:B
+t56000+250:btn:B
+t62000+250:btn:B
+t68000+250:btn:B
+t74000+250:btn:B
+t80000+250:btn:B
+# Main menu appears ~86-90s with CONTINUE highlighted -> press A!
+t90000+300:btn:A
+t93000+300:btn:A
+t96000+300:btn:A
+# Skip storybook recap once Velen finishes loading (~125-168s)
+t125000+300:btn:B
+t130000+300:btn:B
+t135000+300:btn:B
+t140000+300:btn:B
+t145000+300:btn:B
+t150000+300:btn:B
+t155000+300:btn:B
+t160000+300:btn:B
+t165000+300:btn:B
+# Live 3D Velen open-world stress window (168s..224s): sprint/gallop + 360 camera spin + sword attacks (Y) + Sign (ZR)
+t168000+10000:stick:L:0.0,1.0
+t178000+10000:stick:L:0.75,0.65
+t188000+10000:stick:L:-0.75,0.65
+t198000+10000:stick:L:0.0,1.0
+t208000+16000:stick:L:0.65,0.75
+t168000+56000:stick:R:0.65,0.0
+every:t1100:170000:200:btn:Y
+every:t2200:170500:200:btn:ZR

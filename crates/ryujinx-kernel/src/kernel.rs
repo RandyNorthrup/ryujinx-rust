@@ -390,6 +390,9 @@ pub struct KernelContext {
     /// (the result stays `TimedOut`). The CPU runtime reads it via
     /// [`take_condvar_result`](Self::take_condvar_result) once the thread wakes.
     condvar_timed_out: HashSet<ThreadId>,
+    /// Threads woken from `try_acquire_mutex` because the lock-word owner handle
+    /// was invalid; reported as `INVALID_HANDLE` via [`take_condvar_result`].
+    condvar_invalid_handle: HashSet<ThreadId>,
     /// Threads parked on an address arbiter (`svcWaitForAddress`) whose pending
     /// wait result is `TimedOut` -- the default per `KAddressArbiter`
     /// (`ObjSyncResult = TimedOut`). A `svcSignalToAddress` that wakes a thread
@@ -585,6 +588,7 @@ impl KernelContext {
             user_mutex_tags: HashMap::new(),
             condvar_mutex_address: HashMap::new(),
             condvar_timed_out: HashSet::new(),
+            condvar_invalid_handle: HashSet::new(),
             arbiter_timed_out: HashSet::new(),
             sync_waits: HashMap::new(),
             sleeping_threads: HashSet::new(),
@@ -4626,6 +4630,7 @@ impl KernelContext {
             return;
         };
         let tag = self.user_mutex_tags.get(&tid).copied().unwrap_or(0);
+        let process_id = self.threads.get(&tid).map(|t| t.owner_process_id);
         loop {
             let Some(mutex_value) = guest.atomic_load_u32(address) else {
                 // Invalid/unmapped address: match C# InvalidMemState resume.
@@ -4633,40 +4638,43 @@ impl KernelContext {
                 self.wake_threads(&[tid]);
                 return;
             };
-            let new_value = if mutex_value != 0 {
-                mutex_value | MUTEX_HAS_LISTENERS_MASK
+            let owner_tid = if mutex_value == 0 {
+                None
             } else {
+                let owner_handle = mutex_value & !MUTEX_HAS_LISTENERS_MASK;
+                let resolved = process_id.and_then(|pid| {
+                    self.resolve_thread(pid, i32::from_ne_bytes(owner_handle.to_ne_bytes()))
+                });
+                let Some(owner) = resolved else {
+                    // Invalid owner handle in mutex word: match C#
+                    // `KAddressArbiter.TryAcquireMutex` by resuming with
+                    // `InvalidHandle` without setting `HAS_LISTENERS`.
+                    self.condvar_timed_out.remove(&tid);
+                    self.condvar_invalid_handle.insert(tid);
+                    self.wake_threads(&[tid]);
+                    return;
+                };
+                Some(owner)
+            };
+            let new_value = if mutex_value == 0 {
                 tag
+            } else {
+                mutex_value | MUTEX_HAS_LISTENERS_MASK
             };
             match guest.atomic_compare_exchange_u32(address, mutex_value, new_value) {
                 Some(Ok(_)) => {
-                    if mutex_value == 0 {
-                        // Mutex was free: `tid` now owns it and resumes with `Success`.
-                        self.condvar_timed_out.remove(&tid);
-                        self.wake_threads(&[tid]);
-                    } else {
+                    if let Some(owner) = owner_tid {
                         // Mutex is held: `HAS_LISTENERS` is atomically set on the live
                         // owner tag; keep `tid` parked until `svcArbitrateUnlock`
                         // hands off ownership (or `TimeUp` cancels the wait).
-                        let owner_handle = mutex_value & !MUTEX_HAS_LISTENERS_MASK;
-                        let owner_tid = self
-                            .threads
-                            .get(&tid)
-                            .map(|t| t.owner_process_id)
-                            .and_then(|pid| {
-                                self.resolve_thread(
-                                    pid,
-                                    i32::from_ne_bytes(owner_handle.to_ne_bytes()),
-                                )
-                            });
                         let lock = self.mutex_locks.entry(address).or_default();
-                        if owner_tid.is_some() {
-                            lock.pi_owner = owner_tid;
-                        }
+                        lock.pi_owner = Some(owner);
                         lock.waiters.push_back(tid);
-                        if let Some(owner) = owner_tid {
-                            self.update_priority_inheritance(owner, current_tid);
-                        }
+                        self.update_priority_inheritance(owner, current_tid);
+                    } else {
+                        // Mutex was free: `tid` now owns it and resumes with `Success`.
+                        self.condvar_timed_out.remove(&tid);
+                        self.wake_threads(&[tid]);
                     }
                     return;
                 }
@@ -4776,7 +4784,14 @@ impl KernelContext {
     /// or the `TimedOut` error code if its timeout elapsed first. Mirrors returning
     /// `KThread.ObjSyncResult` from `WaitProcessWideKeyAtomic`.
     pub fn take_condvar_result(&mut self, tid: ThreadId) -> u32 {
-        if self.condvar_timed_out.remove(&tid) {
+        if self.condvar_invalid_handle.remove(&tid) {
+            self.condvar_timed_out.remove(&tid);
+            u32::from_ne_bytes(
+                ryujinx_horizon_common::kernel_result::INVALID_HANDLE
+                    .error_code()
+                    .to_ne_bytes(),
+            )
+        } else if self.condvar_timed_out.remove(&tid) {
             u32::from_ne_bytes(
                 ryujinx_horizon_common::kernel_result::TIMED_OUT
                     .error_code()
@@ -5090,27 +5105,29 @@ fn unpack_a32_svc_regs(number: u32, guest: &impl GuestContext) -> [u64; 8] {
             regs[2] = r(2);
             regs[3] = pair(3, 4);
         }
-        // ControlCodeMemory(handle, op, u64 address, u64 size, u64 perm):
-        // R0=handle, R1=op, (R2,R3)=address, (R4,R5)=size, (R6,R7)=perm.
+        // ControlCodeMemory(handle, op, u64 address, u64 size, u32 perm):
+        // R0=handle, R1=op, (R2,R3)=address, (R4,R5)=size, R6=perm.
         svc::CONTROL_CODE_MEMORY => {
             regs[0] = r(0);
             regs[1] = r(1);
             regs[2] = pair(2, 3);
             regs[3] = pair(4, 5);
-            regs[4] = pair(6, 7);
+            regs[4] = r(6);
         }
-        // SetProcessMemoryPermission(proc, u64 addr, u64 size, u32 perm).
+        // SetProcessMemoryPermission(proc, u64 addr, u64 size, u32 perm):
+        // RegisterAllocatorA32: proc=R0, addr=(R2,R3), size=(R1,R4), perm=R5.
         svc::SET_PROCESS_MEMORY_PERMISSION => {
             regs[0] = r(0);
-            regs[1] = pair(1, 2);
-            regs[2] = pair(3, 4);
+            regs[1] = pair(2, 3);
+            regs[2] = pair(1, 4);
             regs[3] = r(5);
         }
-        // MapProcessCodeMemory / UnmapProcessCodeMemory(proc, u64 dst, u64 src, u64 size).
+        // MapProcessCodeMemory / UnmapProcessCodeMemory(proc, u64 dst, u64 src, u64 size):
+        // RegisterAllocatorA32: proc=R0, dst=(R2,R3), src=(R1,R4), size=(R5,R6).
         svc::MAP_PROCESS_CODE_MEMORY | svc::UNMAP_PROCESS_CODE_MEMORY => {
             regs[0] = r(0);
-            regs[1] = pair(1, 2);
-            regs[2] = pair(3, 4);
+            regs[1] = pair(2, 3);
+            regs[2] = pair(1, 4);
             regs[3] = pair(5, 6);
         }
         _ => {}
@@ -5164,7 +5181,13 @@ fn pack_a32_svc_regs(number: u32, out: &[u64; 8], guest: &mut impl GuestContext)
             guest.write_register(2, 0);
             guest.write_register(3, 0);
         }
-        svc::EXIT_PROCESS | svc::EXIT_THREAD | svc::SLEEP_THREAD | svc::BREAK => {}
+        svc::SLEEP_THREAD => {
+            guest.write_register(0, 0);
+            guest.write_register(1, 0);
+            guest.write_register(2, 0);
+            guest.write_register(3, 0);
+        }
+        svc::EXIT_PROCESS | svc::EXIT_THREAD | svc::BREAK => {}
         _ => {
             guest.write_register(0, out[0] & 0xFFFF_FFFF);
             guest.write_register(1, 0);
@@ -5986,8 +6009,18 @@ mod tests {
 
         let mut guest = MockGuest::new();
         let (mutex, cond_var) = (0x1000u64, 0x1004u64);
-        let owner_tag = 0x2000_0001u32;
-        let waiter_tag = 0x2000_0002u32;
+        let owner_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, owner)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let waiter_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
 
         // The waiter parks on the condition variable, releasing the mutex.
         guest.memory[0..4].copy_from_slice(&waiter_tag.to_le_bytes());
@@ -7391,8 +7424,18 @@ mod tests {
 
         let mutex_addr = 0x1000u64;
         let condvar_addr = 0x1004u64;
-        let waiter_tag = 0x0008_0001u32;
-        let holder_tag = 0x0008_0002u32;
+        let waiter_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, waiter)
+                .unwrap()
+                .to_ne_bytes(),
+        );
+        let holder_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, holder)
+                .unwrap()
+                .to_ne_bytes(),
+        );
 
         // Waiter holds mutex and enters WaitProcessWideKeyAtomic (releases mutex -> 0).
         guest.write_memory(mutex_addr, &waiter_tag.to_le_bytes());

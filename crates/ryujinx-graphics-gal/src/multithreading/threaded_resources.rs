@@ -322,6 +322,10 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
         let inner = Arc::clone(self.inner());
         self.thread.invoke(move |_| inner.poll_result())
     }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 /// A render-thread-backed image-array proxy.

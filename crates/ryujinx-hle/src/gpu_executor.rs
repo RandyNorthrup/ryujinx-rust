@@ -88,6 +88,11 @@ pub trait GpuExecutorHandle: GpuChannelBackend + Send + Sync + std::fmt::Debug {
     fn syncpoints(&self) -> Arc<dyn GpuSyncpoints>;
     /// Number of frames presented through the host GPU window so far.
     fn presented_frames(&self) -> u64;
+    /// Microsecond presentation timestamps relative to GPU executor start
+    /// (populated once [`stop`](Self::stop) joins `GPU.MainThread`).
+    fn frame_timestamps_us(&self) -> Vec<u64> {
+        Vec::new()
+    }
     /// Stop the GPU thread and wait for it to exit.
     fn stop(&self);
 }
@@ -219,6 +224,7 @@ pub struct GpuExecutor<R: Renderer + 'static> {
     address_spaces: Mutex<HashMap<u64, Arc<MemoryManager>>>,
     next_id: AtomicU64,
     presented_frames: Arc<AtomicU64>,
+    frame_timestamps_us: Arc<Mutex<Vec<u64>>>,
     running: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -270,6 +276,7 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
 
         let device = Arc::new(GPFifoDevice::new());
         let presented_frames = Arc::new(AtomicU64::new(0));
+        let frame_timestamps_us = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
@@ -277,6 +284,7 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
             let context = Arc::clone(&context);
             let device = Arc::clone(&device);
             let presented_frames = Arc::clone(&presented_frames);
+            let frame_timestamps_us = Arc::clone(&frame_timestamps_us);
             let running = Arc::clone(&running);
             std::thread::Builder::new()
                 .name("GPU.MainThread".into())
@@ -286,9 +294,22 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                     static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let trace =
                         *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some());
+                    let bench_start_us: Option<u64> = std::env::var("RYUJINX_BENCH_START_MS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|ms| ms.saturating_mul(1000));
+                    let bench_start_frame: Option<u64> = std::env::var("RYUJINX_BENCH_START_FRAME")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok());
                     context.set_gpu_thread();
                     let _ = ready_tx.send(());
                     let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+                    let gpu_start = std::time::Instant::now();
+                    let mut local_timestamps_us: Vec<u64> = Vec::with_capacity(4096);
+                    let mut win_start_snap: Option<(
+                        u64,
+                        ryujinx_common::performance_counter::perf_prof::PerfSnapshot,
+                    )> = None;
                     let mut last_present_t = std::time::Instant::now();
                     let mut last_snap =
                         ryujinx_common::performance_counter::perf_prof::snapshot();
@@ -335,8 +356,21 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             }
                             if ok {
                                 let n = presented_frames.fetch_add(1, Ordering::AcqRel) + 1;
+                                let now = std::time::Instant::now();
+                                let elapsed_us = u64::try_from(
+                                    now.saturating_duration_since(gpu_start).as_micros(),
+                                )
+                                .unwrap_or(u64::MAX);
+                                local_timestamps_us.push(elapsed_us);
                                 if prof {
-                                    let now = std::time::Instant::now();
+                                    let win_ready = bench_start_frame.is_some_and(|sf| n >= sf)
+                                        || bench_start_us.is_some_and(|start| elapsed_us >= start);
+                                    if win_start_snap.is_none() && win_ready {
+                                        win_start_snap = Some((
+                                            n,
+                                            ryujinx_common::performance_counter::perf_prof::snapshot(),
+                                        ));
+                                    }
                                     let dt_ms =
                                         now.duration_since(last_present_t).as_secs_f64() * 1000.0;
                                     let snap =
@@ -364,8 +398,13 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             }
                         }
                     }
+                    *frame_timestamps_us.lock() = local_timestamps_us;
                     if prof {
-                        log_gpu_perf_summary(presented_frames.load(Ordering::Relaxed));
+                        let total_f = presented_frames.load(Ordering::Relaxed);
+                        log_gpu_perf_summary(total_f);
+                        if let Some((start_f, start_s)) = win_start_snap {
+                            log_gpu_perf_window(total_f.saturating_sub(start_f), &start_s);
+                        }
                     }
                 })
                 .expect("spawn GPU.MainThread")
@@ -382,6 +421,7 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
             address_spaces: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             presented_frames,
+            frame_timestamps_us,
             running,
             thread: Mutex::new(Some(thread)),
         })
@@ -437,6 +477,10 @@ impl<R: Renderer + 'static> GpuExecutorHandle for GpuExecutor<R> {
 
     fn presented_frames(&self) -> u64 {
         Self::presented_frames(self)
+    }
+
+    fn frame_timestamps_us(&self) -> Vec<u64> {
+        self.frame_timestamps_us.lock().clone()
     }
 
     fn stop(&self) {
@@ -750,6 +794,87 @@ fn log_gpu_perf_summary(presented: u64) {
         s.vk_buf_set_cnt,
         s.vk_buf_set_ns as f64 / 1e6,
         s.vk_buf_set_gpu_cnt,
+    );
+}
+
+/// Emit in-game-window-only GPU/Vulkan profiler deltas when both
+/// `RYUJINX_PERF_PROFILE=1` and `RYUJINX_BENCH_START_MS` are configured.
+#[allow(clippy::cast_precision_loss)]
+fn log_gpu_perf_window(
+    window_frames: u64,
+    start: &ryujinx_common::performance_counter::perf_prof::PerfSnapshot,
+) {
+    let frames = window_frames.max(1) as f64;
+    let s = ryujinx_common::performance_counter::perf_prof::snapshot();
+    let d_disp = s.gpu_dispatch_ns.saturating_sub(start.gpu_dispatch_ns);
+    let d_wait = s.gpu_wait_fifo_ns.saturating_sub(start.gpu_wait_fifo_ns);
+    let d_pres = s.gpu_present_ns.saturating_sub(start.gpu_present_ns);
+    let d_shdr_c = s
+        .shader_translate_cnt
+        .saturating_sub(start.shader_translate_cnt);
+    let d_shdr_ns = s
+        .shader_translate_ns
+        .saturating_sub(start.shader_translate_ns);
+    let d_prog = s
+        .shader_create_prog_ns
+        .saturating_sub(start.shader_create_prog_ns);
+    let d_pso_c = s
+        .vk_pso_compile_cnt
+        .saturating_sub(start.vk_pso_compile_cnt);
+    let d_pso_ns = s.vk_pso_compile_ns.saturating_sub(start.vk_pso_compile_ns);
+    let d_draws = s.vk_draw_calls.saturating_sub(start.vk_draw_calls);
+    let d_draw_ns = s.vk_draw_ns.saturating_sub(start.vk_draw_ns);
+    let d_rbuf = s.vk_resolve_buf_ns.saturating_sub(start.vk_resolve_buf_ns);
+    let d_desc = s.vk_bind_desc_ns.saturating_sub(start.vk_bind_desc_ns);
+    let d_alloc = s.vk_desc_allocs.saturating_sub(start.vk_desc_allocs);
+    let d_sub_c = s.vk_submit_cnt.saturating_sub(start.vk_submit_cnt);
+    let d_sub_ns = s.vk_submit_ns.saturating_sub(start.vk_submit_ns);
+    let d_fence_c = s.vk_wait_fence_cnt.saturating_sub(start.vk_wait_fence_cnt);
+    let d_fence_ns = s.vk_wait_fence_ns.saturating_sub(start.vk_wait_fence_ns);
+    eprintln!(
+        "[prof-gpu-win] frames={window_frames} | gpu_disp={:.1}ms({:.2}/f) gpu_wait={:.1}ms({:.2}/f) gpu_pres={:.1}ms({:.2}/f) | shdr={d_shdr_c}({:.1}ms) prog={:.1}ms pso={d_pso_c}({:.1}ms) | draws={d_draws}({:.1}/f, {:.1}ms, {:.2}/f) rbuf={:.1}ms desc={:.1}ms(alloc={d_alloc}) sub={d_sub_c}({:.1}ms) fence={d_fence_c}({:.1}ms)",
+        d_disp as f64 / 1e6,
+        d_disp as f64 / 1e6 / frames,
+        d_wait as f64 / 1e6,
+        d_wait as f64 / 1e6 / frames,
+        d_pres as f64 / 1e6,
+        d_pres as f64 / 1e6 / frames,
+        d_shdr_ns as f64 / 1e6,
+        d_prog as f64 / 1e6,
+        d_pso_ns as f64 / 1e6,
+        d_draws as f64 / frames,
+        d_draw_ns as f64 / 1e6,
+        d_draw_ns as f64 / 1e6 / frames,
+        d_rbuf as f64 / 1e6,
+        d_desc as f64 / 1e6,
+        d_sub_ns as f64 / 1e6,
+        d_fence_ns as f64 / 1e6,
+    );
+    eprintln!(
+        "[prof-gpu-fe-win] sub0={}({:.1}ms) macro={:.1}ms ubo={:.1}ms comp={:.1}ms i2m={:.1}ms 2d={:.1}ms dma={:.1}ms [2d={}({:.1}ms) 1d={}({:.1}ms) clr={}({:.1}ms)] | groups={:.1}ms ctex={:.1}ms cbuf={:.1}ms | vk_bset={}({:.1}ms, gpu={})",
+        s.gpu_sub0_cnt.saturating_sub(start.gpu_sub0_cnt),
+        s.gpu_sub0_ns.saturating_sub(start.gpu_sub0_ns) as f64 / 1e6,
+        s.gpu_macro_ns.saturating_sub(start.gpu_macro_ns) as f64 / 1e6,
+        s.gpu_ubo_ns.saturating_sub(start.gpu_ubo_ns) as f64 / 1e6,
+        s.gpu_sub1_ns.saturating_sub(start.gpu_sub1_ns) as f64 / 1e6,
+        s.gpu_sub2_ns.saturating_sub(start.gpu_sub2_ns) as f64 / 1e6,
+        s.gpu_sub3_ns.saturating_sub(start.gpu_sub3_ns) as f64 / 1e6,
+        s.gpu_sub4_ns.saturating_sub(start.gpu_sub4_ns) as f64 / 1e6,
+        s.dma_2d_cnt.saturating_sub(start.dma_2d_cnt),
+        s.dma_2d_ns.saturating_sub(start.dma_2d_ns) as f64 / 1e6,
+        s.dma_1d_copy_cnt.saturating_sub(start.dma_1d_copy_cnt),
+        s.dma_1d_copy_ns.saturating_sub(start.dma_1d_copy_ns) as f64 / 1e6,
+        s.dma_1d_clear_cnt.saturating_sub(start.dma_1d_clear_cnt),
+        s.dma_1d_clear_ns.saturating_sub(start.dma_1d_clear_ns) as f64 / 1e6,
+        s.gpu_state_groups_ns
+            .saturating_sub(start.gpu_state_groups_ns) as f64
+            / 1e6,
+        s.gpu_commit_tex_ns.saturating_sub(start.gpu_commit_tex_ns) as f64 / 1e6,
+        s.gpu_commit_buf_ns.saturating_sub(start.gpu_commit_buf_ns) as f64 / 1e6,
+        s.vk_buf_set_cnt.saturating_sub(start.vk_buf_set_cnt),
+        s.vk_buf_set_ns.saturating_sub(start.vk_buf_set_ns) as f64 / 1e6,
+        s.vk_buf_set_gpu_cnt
+            .saturating_sub(start.vk_buf_set_gpu_cnt),
     );
 }
 

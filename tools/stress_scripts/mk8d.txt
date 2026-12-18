@@ -1,0 +1,54 @@
+# Mario Kart 8 Deluxe (v3.0.1 BKTR, AArch32) — Mario Kart Stadium Live 12-Kart Race Stress Script
+# L+R Title -> Single Player -> Grand Prix -> Mario -> Kart -> Mushroom Cup -> LIVE 12-KART RACE!
+# No DOWN presses so Main Menu never drifts off Single Player regardless of Switch vs Unbounded boot cadence.
+t12000+250:btn:L+R
+t15000+250:btn:L+R
+t18000+250:btn:L+R
+t21000+250:btn:L+R
+t24000+250:btn:A
+t27000+250:btn:A
+t30000+250:btn:A
+t33000+250:btn:A
+t36000+250:btn:A
+t39000+250:btn:A
+t42000+250:btn:A
+t45000+250:btn:A
+t48000+250:btn:A
+t51000+250:btn:A
+t54000+250:btn:A
+t57000+250:btn:A
+t60000+250:btn:A
+t63000+250:btn:A
+t66000+250:btn:A
+t69000+250:btn:A
+# Live 12-kart race on Mario Kart Stadium (74s..160s): HOLD A (gas) + steering + drift (R) + items (L)
+t74000+86000:btn:A
+t76000+3000:stick:L:0.65,0.0
+t79000+3000:stick:L:-0.65,0.0
+t82000+3000:stick:L:0.75,0.0
+t85000+3000:stick:L:-0.75,0.0
+t88000+3000:stick:L:0.65,0.0
+t91000+3000:stick:L:-0.65,0.0
+t94000+3000:stick:L:0.75,0.0
+t97000+3000:stick:L:-0.75,0.0
+t100000+3000:stick:L:0.65,0.0
+t103000+3000:stick:L:-0.65,0.0
+t106000+3000:stick:L:0.70,0.0
+t109000+3000:stick:L:-0.70,0.0
+t112000+3000:stick:L:0.65,0.0
+t115000+3000:stick:L:-0.65,0.0
+t118000+3000:stick:L:0.75,0.0
+t121000+3000:stick:L:-0.75,0.0
+t124000+3000:stick:L:0.65,0.0
+t127000+3000:stick:L:-0.65,0.0
+t130000+3000:stick:L:0.70,0.0
+t133000+3000:stick:L:-0.70,0.0
+t136000+3000:stick:L:0.65,0.0
+t139000+3000:stick:L:-0.65,0.0
+t142000+3000:stick:L:0.70,0.0
+t145000+3000:stick:L:-0.70,0.0
+t148000+3000:stick:L:0.65,0.0
+t151000+3000:stick:L:-0.65,0.0
+t154000+6000:stick:L:0.65,0.0
+every:t3000:77000:1100:btn:R
+every:t2400:78000:200:btn:L

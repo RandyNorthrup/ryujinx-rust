@@ -56,6 +56,29 @@ impl<R: Renderer + 'static> TexturePoolCache<R> {
         )
     }
 
+    /// Find or create the texture pool based at `address`, cloning
+    /// `physical_memory` only on cache miss (zero atomic refcount traffic on hits).
+    pub fn find_or_create_ref(
+        &mut self,
+        physical_memory: &Arc<PhysicalMemory>,
+        address: u64,
+        maximum_id: i32,
+        on_evict: &mut dyn FnMut(&TexturePool<R>),
+    ) -> &mut TexturePool<R> {
+        self.inner.find_or_create(
+            address,
+            |ctx| {
+                TexturePool::new(
+                    Arc::clone(ctx),
+                    Arc::clone(physical_memory),
+                    address,
+                    maximum_id,
+                )
+            },
+            on_evict,
+        )
+    }
+
     /// Dispose all pools.
     pub fn dispose(&mut self) {
         self.inner.dispose();

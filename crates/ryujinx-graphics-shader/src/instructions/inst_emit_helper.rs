@@ -334,7 +334,7 @@ const fn f16_to_f32(bits: u16) -> f32 {
             e += 1;
         }
         let f = f & 0x3FF;
-        let exp32 = (127 - 15 - e) as u32;
+        let exp32 = (127 - 14 - e) as u32;
         return f32::from_bits((sign << 31) | (exp32 << 23) | (f << 13));
     }
     if exp == 31 {

@@ -96,23 +96,23 @@ fn get_simd_immediate_and_size(c_mode: u32, op: u32, imm: i64) -> (i64, u32) {
                 ((imm8 << 16) | 0xFFFF, 2)
             }
         }
-        7 => {
-            if op == 0 {
-                if (c_mode & 1) == 0 {
-                    // 8-bit
-                    (imm8, 0)
-                } else {
-                    // 64-bit: replicate each bit of imm8 to a full byte
-                    let mut result: i64 = 0;
-                    for i in 0..8 {
-                        if (imm8 >> i) & 1 != 0 {
-                            result |= 0xFF_i64 << (i * 8);
-                        }
+        7 => match op | ((c_mode & 1) << 1) {
+            0 => {
+                // cmode=1110, op=0: 8-bit immediate (`VMOV.I8`).
+                (imm8, 0)
+            }
+            1 => {
+                // cmode=1110, op=1: 64-bit immediate (`VMOV.I64`), replicate each bit to a byte.
+                let mut result: i64 = 0;
+                for i in 0..8 {
+                    if (imm8 >> i) & 1 != 0 {
+                        result |= 0xFF_i64 << (i * 8);
                     }
-                    (result, 3)
                 }
-            } else if (c_mode & 1) == 0 {
-                // 32-bit float from imm8
+                (result, 3)
+            }
+            2 => {
+                // cmode=1111, op=0: 32-bit float immediate (`VMOV.F32`).
                 let a = ((imm8 >> 7) & 1) as u32;
                 let b = ((imm8 >> 6) & 1) as u32;
                 let c_d_e_f_g_h = (imm8 & 0x3F) as u32;
@@ -121,11 +121,12 @@ fn get_simd_immediate_and_size(c_mode: u32, op: u32, imm: i64) -> (i64, u32) {
                     | (if b != 0 { 0x1F << 25 } else { 0 })
                     | (c_d_e_f_g_h << 19);
                 (i64::from(float_bits as i32), 2)
-            } else {
-                // Undefined for op=1, cmode[0]=1
+            }
+            _ => {
+                // Undefined for cmode=1111, op=1.
                 (0, 0)
             }
-        }
+        },
         _ => (0, 0),
     }
 }
@@ -438,7 +439,7 @@ impl OpCode32SimdData {
         is_thumb: bool,
     ) -> OpCode32Simd {
         let mut data = Self::decode(inst_name, address, op_code, is_thumb);
-        data.size = (op_code >> 18) & 1;
+        data.size = (op_code >> 18) & 3;
         data.f = ((op_code >> 8) & 1) != 0;
         if vector_arguments_invalid(data.q, &[data.vd as i32, data.vm as i32]) {
             return OpCode32Simd::Undefined(undefined_base(address, op_code, is_thumb));
@@ -1731,5 +1732,46 @@ impl OpCode32SimdRevData {
             q: simd.q,
             register_size: simd.register_size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vmov_imm_cmode15_op0_decodes_fp32_not_i64() {
+        // VMOV.F32 Q0, #1.0 -> cmode=1111 (15), op=0, imm8=0x70 (a=0, b=1, cdefgh=0x30)
+        // Expected IEEE-754 float bits: 0x3F80_0000 (1.0f), size=2 (32-bit).
+        let (imm, size) = get_simd_immediate_and_size(0x70, 15, 0);
+        assert_eq!(size, 2);
+        assert_eq!(imm as u32, 1.0_f32.to_bits());
+
+        // VMOV.F32 Q0, #-1.0 -> cmode=1111 (15), op=0, imm8=0xF0 (a=1, b=1, cdefgh=0x30)
+        // Expected IEEE-754 float bits: 0xBF80_0000 (-1.0f), size=2 (32-bit).
+        let (imm_neg, size_neg) = get_simd_immediate_and_size(0xF0, 15, 0);
+        assert_eq!(size_neg, 2);
+        assert_eq!(imm_neg as u32, (-1.0_f32).to_bits());
+
+        // VMOV.I64 Q0, #0xFF00_0000_0000_00FF -> cmode=1110 (14), op=1, imm8=0x81.
+        let (imm64, size64) = get_simd_immediate_and_size(0x81, 14, 1);
+        assert_eq!(size64, 3);
+        assert_eq!(imm64 as u64, 0xFF00_0000_0000_00FF);
+
+        // VMOV.I8 Q0, #0x5A -> cmode=1110 (14), op=0, imm8=0x5A.
+        let (imm8, size8) = get_simd_immediate_and_size(0x5A, 14, 0);
+        assert_eq!(size8, 0);
+        assert_eq!(imm8, 0x5A);
+    }
+
+    #[test]
+    fn vrecpe_u32_decodes_32bit_size() {
+        // VRECPE.U32 D0, D1: F=0 (bit 8 = 0), size=10 (bits [19:18] = 2).
+        let op = OpCode32SimdData::create_sqrte(InstName::Vrecpe, 0x1000, 0xF3BB_0401, false);
+        let OpCode32Simd::Simd(data) = op else {
+            panic!("expected Simd variant");
+        };
+        assert!(!data.f_flag);
+        assert_eq!(data.size, 2);
     }
 }

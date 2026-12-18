@@ -348,7 +348,7 @@ pub fn decode_a32_single_block(
     let mut it_block_size: u8 = 0;
     let mut last_in_it_block = false;
 
-    while op_codes.len() < max_instructions {
+    while op_codes.len() < max_instructions || it_block_size > 0 {
         if addr >= limit_address && it_block_size == 0 {
             break;
         }
@@ -374,7 +374,7 @@ pub fn decode_a32_single_block(
         }
 
         addr += inst.size_bytes();
-        let stop = inst.is_branch() || inst.is_exception();
+        let stop = inst.is_branch() || (inst.is_exception() && it_block_size == 0);
         op_codes.push((inst, emitter));
         if stop {
             break;
@@ -446,11 +446,23 @@ pub fn decode_a32_function(
         }
         // Only split cleanly when `target` lands on an exact decoded instruction
         // start outside an active IT-block interior.
-        let Some(split_idx) = prev_block
-            .op_codes
-            .iter()
-            .position(|(inst, _)| inst.address() == target)
-        else {
+        let mut split_idx = None;
+        let mut it_rem: u8 = 0;
+        for (idx, (inst, _)) in prev_block.op_codes.iter().enumerate() {
+            if inst.address() == target {
+                if it_rem == 0 {
+                    split_idx = Some(idx);
+                }
+                break;
+            }
+            let new_it = inst.it_block_size();
+            if new_it > 0 {
+                it_rem = new_it;
+            } else {
+                it_rem = it_rem.saturating_sub(1);
+            }
+        }
+        let Some(split_idx) = split_idx else {
             return false;
         };
         if split_idx == 0 {
@@ -836,5 +848,25 @@ mod tests {
                 "0x{word:08X} should decode as {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn thumb_it_block_is_not_truncated_by_max_instructions() {
+        let table = OpCodeTableArm32::new();
+        // 0x1000: ITTEE EQ (0xBF06, 4 predicated instructions)
+        // 0x1002..0x1008: 4x NOP (0xBF00)
+        // Setting max_instructions=2 must still decode through the end of the IT block (5 insts).
+        let words: [(u64, u32); 5] = [
+            (0x1000, 0xBF06),
+            (0x1002, 0xBF00),
+            (0x1004, 0xBF00),
+            (0x1006, 0xBF00),
+            (0x1008, 0xBF00),
+        ];
+        let block = decode_a32_single_block(&table, 0x1000, true, 2, u64::MAX, |a| {
+            words.iter().find(|&&(addr, _)| addr == a).map(|&(_, w)| w)
+        });
+        assert_eq!(block.op_codes.len(), 5);
+        assert!(block.last_in_it_block);
     }
 }

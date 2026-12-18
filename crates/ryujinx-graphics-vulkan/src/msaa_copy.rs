@@ -484,8 +484,10 @@ fn create_ephemeral_2d_view(
     aspect: vk::ImageAspectFlags,
     level: u32,
     layer: u32,
+    usage: vk::ImageUsageFlags,
 ) -> Result<vk::ImageView, VulkanError> {
-    let info = vk::ImageViewCreateInfo::default()
+    let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+    let mut info = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(format)
@@ -497,6 +499,9 @@ fn create_ephemeral_2d_view(
                 .base_array_layer(layer)
                 .layer_count(1),
         );
+    if !usage.is_empty() {
+        info = info.push_next(&mut usage_info);
+    }
     // SAFETY: `image` is live and compatible with `format`/`aspect`; view is deferred-dropped.
     unsafe { dev.create_image_view(&info, None) }.map_err(VulkanError::Vk)
 }
@@ -603,6 +608,7 @@ fn copy_color_ms_to_non_ms(
         vk::ImageAspectFlags::COLOR,
         src.level,
         src.layer,
+        vk::ImageUsageFlags::SAMPLED,
     )?;
     let dst_view = match create_ephemeral_2d_view(
         dev,
@@ -611,6 +617,7 @@ fn copy_color_ms_to_non_ms(
         vk::ImageAspectFlags::COLOR,
         dst.level,
         dst.layer,
+        vk::ImageUsageFlags::STORAGE,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -784,6 +791,7 @@ fn copy_color_non_ms_to_ms(
         vk::ImageAspectFlags::COLOR,
         src.level,
         src.layer,
+        vk::ImageUsageFlags::SAMPLED,
     )?;
     let dst_view = match create_ephemeral_2d_view(
         dev,
@@ -792,6 +800,7 @@ fn copy_color_non_ms_to_ms(
         vk::ImageAspectFlags::COLOR,
         dst.level,
         dst.layer,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -1035,6 +1044,7 @@ fn copy_depth_stencil_ms(
         dst.aspect,
         dst.level,
         dst.layer,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
     )?;
     let src_depth_view = if copy_depth {
         match create_ephemeral_2d_view(
@@ -1044,6 +1054,7 @@ fn copy_depth_stencil_ms(
             vk::ImageAspectFlags::DEPTH,
             src.level,
             src.layer,
+            vk::ImageUsageFlags::SAMPLED,
         ) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -1063,6 +1074,7 @@ fn copy_depth_stencil_ms(
             vk::ImageAspectFlags::STENCIL,
             src.level,
             src.layer,
+            vk::ImageUsageFlags::SAMPLED,
         ) {
             Ok(v) => Some(v),
             Err(e) => {

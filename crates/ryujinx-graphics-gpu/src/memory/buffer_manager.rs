@@ -8,6 +8,8 @@
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferManager`.
 
+use std::sync::Arc;
+
 use ryujinx_graphics_gal::enums::IndexType;
 use ryujinx_graphics_gal::types::{
     BufferAssignment, BufferRange, Capabilities, VertexBufferDescriptor,
@@ -19,6 +21,7 @@ use ryujinx_memory::range::{AddressRange, MemoryRange, MultiRange};
 
 use crate::constants;
 use crate::image::TextureBindingInfo;
+use crate::memory::buffer::Buffer;
 use crate::memory::buffer_cache::BufferCache;
 use crate::memory::{
     BufferBounds, BufferStage, BufferTextureArrayBinding, BufferTextureBinding, IndexBuffer,
@@ -27,6 +30,159 @@ use crate::memory::{
 use crate::shader::CachedShaderBindings;
 
 use ryujinx_common::utilities::bit_utils;
+
+// ---------------------------------------------------------------------------
+// Per-slot resolved buffer cache
+// ---------------------------------------------------------------------------
+
+/// Cached host [`BufferRange`] + owning [`Buffer`] for one single-subrange
+/// read-only binding slot (UBO, read-only SSBO, VB, or IB), avoiding repeated
+/// `RangeList` binary searches and `MultiRegionHandle` lock traffic across draws
+/// within the same sequence number when `Buffer::force_dirty_gen` is unchanged.
+#[derive(Default, Clone)]
+struct CachedSlot {
+    buf: Option<Arc<Buffer>>,
+    range: BufferRange,
+    last_addr: u64,
+    last_size: u64,
+    cache_gen: Option<u64>,
+    sync_seq: i32,
+    force_dirty_gen: u64,
+}
+
+impl CachedSlot {
+    #[inline]
+    fn invalidate(&mut self) {
+        self.cache_gen = None;
+        self.buf = None;
+        self.last_addr = u64::MAX;
+        self.last_size = 0;
+    }
+
+    /// Clear cached sub-range while keeping the underlying [`Arc<Buffer>`] warm
+    /// so subsequent bindings at different offsets inside the same ring buffer
+    /// resolve in O(1) without touching `BufferCache`.
+    #[inline]
+    const fn invalidate_range(&mut self) {
+        self.last_addr = u64::MAX;
+        self.last_size = 0;
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &mut self,
+        range: &MultiRange,
+        buffer_cache: &BufferCache,
+        stage: BufferStage,
+        is_write: bool,
+        aligned: bool,
+        cache_gen: u64,
+        cur_seq: i32,
+    ) -> BufferRange {
+        if range.count() == 1 && !is_write {
+            let sub = range.get_sub_range(0);
+            let addr = sub.address();
+            if addr == PTE_UNMAPPED {
+                return BufferRange::EMPTY;
+            }
+            let sz = sub.size();
+            if self.cache_gen == Some(cache_gen) {
+                if let Some(ref buf) = self.buf {
+                    if buf.fully_contains(addr, sz) {
+                        let fdg = buf.force_dirty_gen();
+                        if self.last_addr == addr
+                            && self.last_size == sz
+                            && self.sync_seq == cur_seq
+                            && self.force_dirty_gen == fdg
+                            && !buf.has_virtual_deps()
+                        {
+                            return self.range;
+                        }
+                        buf.copy_from_dependant_virtual_buffers();
+                        if sz != 0 {
+                            buf.synchronize_memory(addr, sz);
+                        }
+                        if self.last_addr != addr || self.last_size != sz {
+                            self.range = if aligned {
+                                buf.get_range_aligned(addr, sz, false)
+                            } else {
+                                buf.get_range(addr, sz, false)
+                            };
+                            self.last_addr = addr;
+                            self.last_size = sz;
+                        }
+                        self.sync_seq = cur_seq;
+                        self.force_dirty_gen = buf.force_dirty_gen();
+                        return self.range;
+                    }
+                }
+            }
+            let resolved = if aligned {
+                buffer_cache.get_buffer_range_aligned(addr, sz, stage, false)
+            } else {
+                buffer_cache.get_buffer_range(addr, sz, stage, false)
+            };
+            if let Some(buf) = buffer_cache.find_buffer_arc(addr, sz) {
+                self.force_dirty_gen = buf.force_dirty_gen();
+                self.buf = Some(buf);
+                self.range = resolved;
+                self.last_addr = addr;
+                self.last_size = sz;
+                self.cache_gen = Some(cache_gen);
+                self.sync_seq = cur_seq;
+            } else {
+                self.invalidate();
+            }
+            return resolved;
+        }
+        self.invalidate();
+        if aligned {
+            buffer_cache.get_buffer_range_aligned_from_multi(range, stage, is_write)
+        } else {
+            buffer_cache.get_buffer_range_from_multi(range, stage, is_write)
+        }
+    }
+
+    #[inline]
+    fn sync_only(
+        &mut self,
+        range: &MultiRange,
+        buffer_cache: &BufferCache,
+        cache_gen: u64,
+        cur_seq: i32,
+    ) {
+        if range.count() == 1 && self.cache_gen == Some(cache_gen) {
+            let sub = range.get_sub_range(0);
+            let addr = sub.address();
+            let sz = sub.size();
+            if addr == PTE_UNMAPPED {
+                return;
+            }
+            if let Some(ref buf) = self.buf {
+                if buf.fully_contains(addr, sz) {
+                    let fdg = buf.force_dirty_gen();
+                    if self.last_addr == addr
+                        && self.last_size == sz
+                        && self.sync_seq == cur_seq
+                        && self.force_dirty_gen == fdg
+                        && !buf.has_virtual_deps()
+                    {
+                        return;
+                    }
+                    if sz != 0 {
+                        buf.copy_from_dependant_virtual_buffers();
+                        buf.synchronize_memory(addr, sz);
+                    }
+                    self.sync_seq = cur_seq;
+                    self.force_dirty_gen = buf.force_dirty_gen();
+                    return;
+                }
+            }
+        }
+        buffer_cache.synchronize_buffer_range_from_multi(range);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // BuffersPerStage
@@ -38,6 +194,16 @@ struct BuffersPerStage {
     bindings: Vec<BufferDescriptor>,
     /// Buffer bounds for each slot.
     buffers: Vec<BufferBounds>,
+    /// Per-slot resolved host buffer cache.
+    cached: Vec<CachedSlot>,
+    /// Per-slot last bound `(gpu_va, size, remap_gen, cache_gen)` for fast-skip
+    /// of redundant `set_graphics_uniform_buffer` translations.
+    last_ubo_va: Vec<(u64, u64, u64, u64)>,
+    /// Per-slot last bound host `(binding, BufferRange)` sent to the pipeline so
+    /// `bind_buffers_multi` emits only genuinely changed UBO/SSBO assignments.
+    last_bound_host: Vec<(i32, BufferRange)>,
+    /// Bitmask of mapped (non-unmapped) slots for O(1) use-mask queries.
+    use_mask: u32,
     /// Whether each binding is unaligned.
     unaligned: Vec<bool>,
     /// Number of active bindings.
@@ -55,13 +221,42 @@ impl BuffersPerStage {
                 );
                 count
             ],
+            cached: vec![CachedSlot::default(); count],
+            last_ubo_va: vec![(u64::MAX, 0, u64::MAX, u64::MAX); count],
+            last_bound_host: vec![(-1, BufferRange::EMPTY); count],
+            use_mask: 0,
             unaligned: vec![false; count],
             count: 0,
         }
     }
 
-    fn set_bounds(&mut self, index: usize, range: MultiRange, flags: BufferUsageFlags) {
+    fn set_bounds(&mut self, index: usize, range: MultiRange, flags: BufferUsageFlags) -> bool {
+        let cur = &self.buffers[index];
+        if cur.range == range && cur.flags == flags {
+            return false;
+        }
+        let mapped = !range.is_unmapped();
         self.buffers[index] = BufferBounds::new(range, flags);
+        if index < 32 {
+            if mapped {
+                self.use_mask |= 1u32 << index;
+            } else {
+                self.use_mask &= !(1u32 << index);
+            }
+        }
+        self.cached[index].invalidate_range();
+        true
+    }
+
+    fn invalidate_cache(&mut self) {
+        for slot in &mut self.cached {
+            slot.invalidate();
+        }
+        self.last_bound_host.fill((-1, BufferRange::EMPTY));
+    }
+
+    fn clear_last_bound_host(&mut self) {
+        self.last_bound_host.fill((-1, BufferRange::EMPTY));
     }
 
     fn set_bindings(&mut self, descriptors: &[BufferDescriptor]) {
@@ -69,6 +264,7 @@ impl BuffersPerStage {
         if self.count != 0 {
             self.bindings[..self.count].copy_from_slice(descriptors);
         }
+        self.clear_last_bound_host();
     }
 }
 
@@ -115,7 +311,12 @@ pub struct BufferManager {
 
     // -- Bound state --
     index_buffer: IndexBuffer,
+    index_buffer_cached: CachedSlot,
+    last_bound_ib: Option<(BufferRange, IndexType)>,
     vertex_buffers: Vec<VertexBuffer>,
+    vertex_buffers_cached: Vec<CachedSlot>,
+    last_bound_vbs: [VertexBufferDescriptor; constants::TOTAL_VERTEX_BUFFERS],
+    last_bound_vbs_valid: bool,
     transform_feedback_buffers: Vec<BufferBounds>,
 
     buffer_textures: Vec<BufferTextureBinding<BufferStorageSetter>>,
@@ -162,6 +363,8 @@ impl BufferManager {
                 range: MultiRange::single(PTE_UNMAPPED, 0),
                 index_type: IndexType::UShort,
             },
+            index_buffer_cached: CachedSlot::default(),
+            last_bound_ib: None,
             vertex_buffers: (0..constants::TOTAL_VERTEX_BUFFERS)
                 .map(|_| VertexBuffer {
                     range: MultiRange::single(PTE_UNMAPPED, 0),
@@ -169,6 +372,13 @@ impl BufferManager {
                     divisor: 0,
                 })
                 .collect(),
+            vertex_buffers_cached: vec![CachedSlot::default(); constants::TOTAL_VERTEX_BUFFERS],
+            last_bound_vbs: [VertexBufferDescriptor {
+                buffer: BufferRange::EMPTY,
+                stride: 0,
+                divisor: 0,
+            }; constants::TOTAL_VERTEX_BUFFERS],
+            last_bound_vbs_valid: false,
             transform_feedback_buffers: vec![
                 BufferBounds::new(
                     MultiRange::single(PTE_UNMAPPED, 0),
@@ -223,12 +433,14 @@ impl BufferManager {
                 snapshot.gp_uniform_buffers[stage].buffers[index] =
                     self.gp_uniform_buffers[stage].buffers[index].clone();
             }
+            snapshot.gp_uniform_buffers[stage].use_mask = self.gp_uniform_buffers[stage].use_mask;
         }
 
         for index in 0..constants::TOTAL_CP_UNIFORM_BUFFERS {
             snapshot.cp_uniform_buffers.buffers[index] =
                 self.cp_uniform_buffers.buffers[index].clone();
         }
+        snapshot.cp_uniform_buffers.use_mask = self.cp_uniform_buffers.use_mask;
 
         snapshot
     }
@@ -253,7 +465,10 @@ impl BufferManager {
             BufferStage::IndexBuffer,
         );
 
-        self.index_buffer.range = range;
+        if self.index_buffer.range != range {
+            self.index_buffer.range = range;
+            self.index_buffer_cached.invalidate_range();
+        }
         self.index_buffer.index_type = index_type;
         self.index_buffer_dirty = true;
     }
@@ -266,6 +481,7 @@ impl BufferManager {
         index_type: IndexType,
     ) {
         pipeline.set_index_buffer(buffer, index_type);
+        self.last_bound_ib = None;
         self.index_buffer_dirty = true;
     }
 
@@ -292,12 +508,16 @@ impl BufferManager {
             BufferStage::VertexBuffer,
         );
 
-        self.vertex_buffers[index].range = range.clone();
+        let unmapped = range.is_unmapped();
+        if self.vertex_buffers[index].range != range {
+            self.vertex_buffers[index].range = range;
+            self.vertex_buffers_cached[index].invalidate_range();
+        }
         self.vertex_buffers[index].stride = stride;
         self.vertex_buffers[index].divisor = divisor;
         self.vertex_buffers_dirty = true;
 
-        if range.is_unmapped() {
+        if unmapped {
             self.vertex_buffers_enable_mask &= !(1u32 << index);
         } else {
             self.vertex_buffers_enable_mask |= 1u32 << index;
@@ -442,15 +662,24 @@ impl BufferManager {
         gpu_va: u64,
         size: u64,
     ) {
+        let remap_gen = memory_manager.remap_generation();
+        let cache_gen = buffer_cache.generation();
+        let key = (gpu_va, size, remap_gen, cache_gen);
+        if self.gp_uniform_buffers[stage].last_ubo_va[index] == key {
+            return;
+        }
         let range = buffer_cache.translate_and_create_buffer(
             memory_manager,
             gpu_va,
             size,
             BufferStage::from_graphics_stage_index(stage),
         );
+        self.gp_uniform_buffers[stage].last_ubo_va[index] =
+            (gpu_va, size, remap_gen, buffer_cache.generation());
 
-        self.gp_uniform_buffers[stage].set_bounds(index, range, BufferUsageFlags::empty());
-        self.gp_uniform_buffers_dirty = true;
+        if self.gp_uniform_buffers[stage].set_bounds(index, range, BufferUsageFlags::empty()) {
+            self.gp_uniform_buffers_dirty = true;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -505,27 +734,17 @@ impl BufferManager {
     // -----------------------------------------------------------------------
 
     /// Get compute uniform buffer use mask.
+    #[inline]
     #[must_use]
-    pub fn get_compute_uniform_buffer_use_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        for (i, buf) in self.cp_uniform_buffers.buffers.iter().enumerate() {
-            if !buf.is_unmapped() {
-                mask |= 1u32 << i;
-            }
-        }
-        mask
+    pub const fn get_compute_uniform_buffer_use_mask(&self) -> u32 {
+        self.cp_uniform_buffers.use_mask
     }
 
     /// Get graphics uniform buffer use mask for a stage.
+    #[inline]
     #[must_use]
     pub fn get_graphics_uniform_buffer_use_mask(&self, stage: usize) -> u32 {
-        let mut mask = 0u32;
-        for (i, buf) in self.gp_uniform_buffers[stage].buffers.iter().enumerate() {
-            if !buf.is_unmapped() {
-                mask |= 1u32 << i;
-            }
-        }
-        mask
+        self.gp_uniform_buffers[stage].use_mask
     }
 
     /// Get compute uniform buffer address at index.
@@ -631,32 +850,67 @@ impl BufferManager {
         if self.last_cache_generation != cache_gen {
             self.rebind = true;
             self.last_cache_generation = cache_gen;
+            self.index_buffer_cached.invalidate();
+            for slot in &mut self.vertex_buffers_cached {
+                slot.invalidate();
+            }
+            for stage in &mut self.gp_storage_buffers {
+                stage.invalidate_cache();
+            }
+            for stage in &mut self.gp_uniform_buffers {
+                stage.invalidate_cache();
+            }
         }
+        let rebind = self.rebind;
+        if rebind {
+            self.last_bound_ib = None;
+            self.last_bound_vbs_valid = false;
+            for stage in &mut self.gp_storage_buffers {
+                stage.clear_last_bound_host();
+            }
+            for stage in &mut self.gp_uniform_buffers {
+                stage.clear_last_bound_host();
+            }
+        }
+        let cur_seq = buffer_cache.sequence_number();
         let pipeline = renderer.pipeline();
         // -- Index buffer --
         if indexed {
-            if self.index_buffer_dirty || self.rebind {
+            if self.index_buffer_dirty || rebind {
                 self.index_buffer_dirty = false;
 
                 if !self.index_buffer.range.is_unmapped() {
-                    let buffer = buffer_cache.get_buffer_range_from_multi(
+                    let buffer = self.index_buffer_cached.resolve(
                         &self.index_buffer.range,
+                        buffer_cache,
                         BufferStage::IndexBuffer,
                         false,
+                        false,
+                        cache_gen,
+                        cur_seq,
                     );
-                    pipeline.set_index_buffer(buffer, self.index_buffer.index_type);
+                    let key = Some((buffer, self.index_buffer.index_type));
+                    if self.last_bound_ib != key {
+                        self.last_bound_ib = key;
+                        pipeline.set_index_buffer(buffer, self.index_buffer.index_type);
+                    }
                 }
             } else if !self.index_buffer.range.is_unmapped() {
-                buffer_cache.synchronize_buffer_range_from_multi(&self.index_buffer.range);
+                self.index_buffer_cached.sync_only(
+                    &self.index_buffer.range,
+                    buffer_cache,
+                    cache_gen,
+                    cur_seq,
+                );
             }
-        } else if self.rebind {
+        } else if rebind {
             self.index_buffer_dirty = true;
         }
 
         // -- Vertex buffers --
         let vb_mask = self.vertex_buffers_enable_mask;
 
-        if self.vertex_buffers_dirty || self.rebind {
+        if self.vertex_buffers_dirty || rebind {
             self.vertex_buffers_dirty = false;
 
             let mut vb_descs = [VertexBufferDescriptor {
@@ -675,10 +929,14 @@ impl BufferManager {
                     continue;
                 }
 
-                let buffer = buffer_cache.get_buffer_range_from_multi(
+                let buffer = self.vertex_buffers_cached[index].resolve(
                     &vb.range,
+                    buffer_cache,
                     BufferStage::VertexBuffer,
                     false,
+                    false,
+                    cache_gen,
+                    cur_seq,
                 );
 
                 vb_descs[index] = VertexBufferDescriptor {
@@ -688,7 +946,11 @@ impl BufferManager {
                 };
             }
 
-            pipeline.set_vertex_buffers(&vb_descs);
+            if !self.last_bound_vbs_valid || self.last_bound_vbs != vb_descs {
+                self.last_bound_vbs = vb_descs;
+                self.last_bound_vbs_valid = true;
+                pipeline.set_vertex_buffers(&vb_descs);
+            }
         } else {
             for index in 0..constants::TOTAL_VERTEX_BUFFERS {
                 if (vb_mask >> index) == 0 {
@@ -698,7 +960,12 @@ impl BufferManager {
                 if vb.range.is_unmapped() {
                     continue;
                 }
-                buffer_cache.synchronize_buffer_range_from_multi(&vb.range);
+                self.vertex_buffers_cached[index].sync_only(
+                    &vb.range,
+                    buffer_cache,
+                    cache_gen,
+                    cur_seq,
+                );
             }
         }
 
@@ -790,11 +1057,18 @@ impl BufferManager {
                 &mut self.ranges,
                 pipeline,
                 buffer_cache,
-                &self.gp_storage_buffers,
+                &mut self.gp_storage_buffers,
                 true,
+                cache_gen,
+                cur_seq,
             );
         } else {
-            self.update_buffers(buffer_cache, &self.gp_storage_buffers);
+            Self::update_buffers(
+                buffer_cache,
+                &mut self.gp_storage_buffers,
+                cache_gen,
+                cur_seq,
+            );
         }
 
         // -- Uniform buffers --
@@ -804,11 +1078,18 @@ impl BufferManager {
                 &mut self.ranges,
                 pipeline,
                 buffer_cache,
-                &self.gp_uniform_buffers,
+                &mut self.gp_uniform_buffers,
                 false,
+                cache_gen,
+                cur_seq,
             );
         } else {
-            self.update_buffers(buffer_cache, &self.gp_uniform_buffers);
+            Self::update_buffers(
+                buffer_cache,
+                &mut self.gp_uniform_buffers,
+                cache_gen,
+                cur_seq,
+            );
         }
 
         self.commit_buffer_texture_bindings(buffer_cache);
@@ -825,32 +1106,40 @@ impl BufferManager {
         ranges_buf: &mut [BufferAssignment],
         pipeline: &P,
         buffer_cache: &BufferCache,
-        bindings: &[BuffersPerStage],
+        bindings: &mut [BuffersPerStage],
         is_storage: bool,
+        cache_gen: u64,
+        cur_seq: i32,
     ) {
         let mut ranges_count = 0usize;
 
-        for (stage_idx, buffers) in bindings.iter().enumerate() {
+        for (stage_idx, buffers) in bindings.iter_mut().enumerate() {
             let stage = BufferStage::from_graphics_stage_index(stage_idx);
 
             for i in 0..buffers.count {
                 let binding_info = &buffers.bindings[i];
-                let bounds = &buffers.buffers[binding_info.slot as usize];
+                let slot_idx = binding_info.slot as usize;
+                let bounds = &buffers.buffers[slot_idx];
 
                 if !bounds.is_unmapped() {
                     let is_write = bounds.flags.contains(BufferUsageFlags::WRITE);
-                    let range = if is_storage {
-                        buffer_cache.get_buffer_range_aligned_from_multi(
-                            &bounds.range,
-                            stage,
-                            is_write,
-                        )
-                    } else {
-                        buffer_cache.get_buffer_range_from_multi(&bounds.range, stage, false)
-                    };
+                    let range = buffers.cached[slot_idx].resolve(
+                        &bounds.range,
+                        buffer_cache,
+                        stage,
+                        is_write,
+                        is_storage,
+                        cache_gen,
+                        cur_seq,
+                    );
 
-                    ranges_buf[ranges_count] = BufferAssignment::new(binding_info.binding, range);
-                    ranges_count += 1;
+                    let key = (binding_info.binding, range);
+                    if buffers.last_bound_host[i] != key {
+                        buffers.last_bound_host[i] = key;
+                        ranges_buf[ranges_count] =
+                            BufferAssignment::new(binding_info.binding, range);
+                        ranges_count += 1;
+                    }
                 }
             }
         }
@@ -915,15 +1204,20 @@ impl BufferManager {
     // Internal: update (sync only, no rebind)
     // -----------------------------------------------------------------------
 
-    fn update_buffers(&self, buffer_cache: &BufferCache, bindings: &[BuffersPerStage]) {
+    fn update_buffers(
+        buffer_cache: &BufferCache,
+        bindings: &mut [BuffersPerStage],
+        cache_gen: u64,
+        cur_seq: i32,
+    ) {
         for buffers in bindings {
             for i in 0..buffers.count {
-                let binding_info = &buffers.bindings[i];
-                let bounds = &buffers.buffers[binding_info.slot as usize];
+                let slot_idx = buffers.bindings[i].slot as usize;
+                let bounds = &buffers.buffers[slot_idx];
                 if bounds.is_unmapped() {
                     continue;
                 }
-                buffer_cache.synchronize_buffer_range_from_multi(&bounds.range);
+                buffers.cached[slot_idx].sync_only(&bounds.range, buffer_cache, cache_gen, cur_seq);
             }
         }
     }

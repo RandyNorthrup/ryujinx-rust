@@ -71,7 +71,7 @@ pub fn emit_vldm(ctx: &mut ArmEmitterContext) {
         _ => panic!("emit_vldm: expected SimdMemMult opcode"),
     };
 
-    let n = get_int_a32(ctx, op.rn as i32);
+    let n = super::inst_emit_helper::get_int_a32_aligned_pc(ctx, op.rn as i32);
     let n = ctx.ctx.copy(n);
 
     let off = ctx.ctx.const_i32(op.offset);
@@ -109,7 +109,7 @@ pub fn emit_vstm(ctx: &mut ArmEmitterContext) {
         _ => panic!("emit_vstm: expected SimdMemMult opcode"),
     };
 
-    let n = get_int_a32(ctx, op.rn as i32);
+    let n = super::inst_emit_helper::get_int_a32_aligned_pc(ctx, op.rn as i32);
     let n = ctx.ctx.copy(n);
 
     let off = ctx.ctx.const_i32(op.offset);
@@ -158,7 +158,7 @@ fn emit_v_store_or_load_n(ctx: &mut ArmEmitterContext, count: i32, load: bool) {
         OpCode32Simd::SimdMemSingle(op) => {
             let e_bytes = 1i32 << op.size;
 
-            let n = get_int_a32(ctx, op.rn as i32);
+            let n = super::inst_emit_helper::get_int_a32_aligned_pc(ctx, op.rn as i32);
             let n = ctx.ctx.copy(n);
 
             // NOTE: Check alignment (M2.8+).
@@ -228,7 +228,7 @@ fn emit_v_store_or_load_n(ctx: &mut ArmEmitterContext, count: i32, load: bool) {
             let e_bytes = 1i32 << op.size;
             let elems = 8i32 >> op.size;
 
-            let n = get_int_a32(ctx, op.rn as i32);
+            let n = super::inst_emit_helper::get_int_a32_aligned_pc(ctx, op.rn as i32);
             let n = ctx.ctx.copy(n);
 
             let mut offset = 0i32;
@@ -289,7 +289,7 @@ fn emit_v_load_or_store(ctx: &mut ArmEmitterContext, load: bool) {
         _ => panic!("emit_v_load_or_store: expected SimdMemImm opcode"),
     };
 
-    let n = get_int_a32(ctx, op.rn as i32);
+    let n = super::inst_emit_helper::get_int_a32_aligned_pc(ctx, op.rn as i32);
     let n = ctx.ctx.copy(n);
     let m = get_mem_m(ctx, false);
 

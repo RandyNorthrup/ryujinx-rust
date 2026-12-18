@@ -8,7 +8,7 @@
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Engine.Threed.ConditionalRendering`.
 
-use ryujinx_graphics_gal::CounterEvent;
+use ryujinx_graphics_gal::{CounterEvent, Pipeline};
 
 use crate::engine::conditional_render_enabled::ConditionalRenderEnabled;
 use crate::engine::threed::state_enums::Condition;
@@ -16,7 +16,32 @@ use crate::engine::types::GpuVa;
 use crate::memory::MemoryManager;
 
 /// Evaluates whether rendering should proceed based on a conditional
-/// rendering condition and the counter values at `address`.
+/// rendering condition and the counter values at `address`, using hardware
+/// conditional rendering on `pipeline` when an in-flight GPU counter query is
+/// pending (zero CPU stalls!).
+#[must_use]
+pub fn get_render_enable_with_pipeline<P: Pipeline>(
+    pipeline: &P,
+    memory_manager: &MemoryManager,
+    address: GpuVa,
+    condition: Condition,
+) -> ConditionalRenderEnabled {
+    match condition {
+        Condition::Always => ConditionalRenderEnabled::True,
+        Condition::Never => ConditionalRenderEnabled::False,
+        Condition::ResultNonZero => {
+            counter_non_zero(Some(pipeline), memory_manager, address.pack())
+        }
+        Condition::Equal => counter_compare(Some(pipeline), memory_manager, address.pack(), true),
+        Condition::NotEqual => {
+            counter_compare(Some(pipeline), memory_manager, address.pack(), false)
+        }
+    }
+}
+
+/// Evaluates whether rendering should proceed based on a conditional
+/// rendering condition and the counter values at `address` (CPU fallback path
+/// without a host pipeline).
 #[must_use]
 pub fn get_render_enable(
     memory_manager: &MemoryManager,
@@ -26,23 +51,55 @@ pub fn get_render_enable(
     match condition {
         Condition::Always => ConditionalRenderEnabled::True,
         Condition::Never => ConditionalRenderEnabled::False,
-        Condition::ResultNonZero => counter_non_zero(memory_manager, address.pack()),
-        Condition::Equal => counter_compare(memory_manager, address.pack(), true),
-        Condition::NotEqual => counter_compare(memory_manager, address.pack(), false),
+        Condition::ResultNonZero => counter_non_zero::<crate::null_renderer::NullPipeline>(
+            None,
+            memory_manager,
+            address.pack(),
+        ),
+        Condition::Equal => counter_compare::<crate::null_renderer::NullPipeline>(
+            None,
+            memory_manager,
+            address.pack(),
+            true,
+        ),
+        Condition::NotEqual => counter_compare::<crate::null_renderer::NullPipeline>(
+            None,
+            memory_manager,
+            address.pack(),
+            false,
+        ),
     }
 }
 
 /// Checks if the counter value at `gpu_va` is non-zero.
 ///
-/// When a pending GPU counter event exists in [`CounterCache`], flushes it and
-/// writes back the resolved counter first; otherwise reads guest memory directly
-/// so CPU-, compute-, or semaphore-written predicates are evaluated accurately
-/// instead of silently culling geometry.
-fn counter_non_zero(memory_manager: &MemoryManager, gpu_va: u64) -> ConditionalRenderEnabled {
+/// Fast path 1: if a pending GPU counter event has already retired (`poll_result`),
+/// evaluates immediately on CPU with zero GPU wait.
+/// Fast path 2: if still in flight on GPU, arms `VK_EXT_conditional_rendering`
+/// on `pipeline` (`ConditionalRenderEnabled::Host`) with zero CPU stall.
+/// Fallback: flushes the counter and reads guest memory directly.
+fn counter_non_zero<P: Pipeline>(
+    pipeline: Option<&P>,
+    memory_manager: &MemoryManager,
+    gpu_va: u64,
+) -> ConditionalRenderEnabled {
     if let Some(evt) = memory_manager.counter_cache().find_event(gpu_va) {
+        if let Some(val) = evt.poll_result() {
+            memory_manager.flush_counter_writebacks();
+            return if val != 0 {
+                ConditionalRenderEnabled::True
+            } else {
+                ConditionalRenderEnabled::False
+            };
+        }
+        if let Some(p) = pipeline {
+            if p.try_host_conditional_rendering_dyn_value(evt.as_ref(), 0, false) {
+                return ConditionalRenderEnabled::Host;
+            }
+        }
         evt.flush();
+        memory_manager.flush_counter_writebacks();
     }
-    memory_manager.flush_counter_writebacks();
     if !memory_manager.is_mapped(gpu_va) {
         return ConditionalRenderEnabled::False;
     }
@@ -55,7 +112,8 @@ fn counter_non_zero(memory_manager: &MemoryManager, gpu_va: u64) -> ConditionalR
 }
 
 /// Compares two counter values at `gpu_va` and `gpu_va + 16`.
-fn counter_compare(
+fn counter_compare<P: Pipeline>(
+    pipeline: Option<&P>,
     memory_manager: &MemoryManager,
     gpu_va: u64,
     is_equal: bool,
@@ -63,18 +121,72 @@ fn counter_compare(
     let evt = find_event(memory_manager, gpu_va);
     let evt2 = find_event(memory_manager, gpu_va + 16);
 
-    // Host conditional rendering (the three host-accelerated paths -- one
-    // event, the other, or both) is not yet wired; it needs the Pipeline trait
-    // to accept a `dyn CounterEvent`. Until then we take the correct CPU path:
-    // flush both queries, write the resolved results back to guest memory (the
-    // write-back sweep), then compare.
+    // Zero-stall fast path: both operands already known without flushing GPU.
+    match (&evt, &evt2) {
+        (Some(e1), Some(e2)) => {
+            if let (Some(x), Some(y)) = (e1.poll_result(), e2.poll_result()) {
+                memory_manager.flush_counter_writebacks();
+                return if if is_equal { x == y } else { x != y } {
+                    ConditionalRenderEnabled::True
+                } else {
+                    ConditionalRenderEnabled::False
+                };
+            }
+            if let Some(p) = pipeline {
+                if p.try_host_conditional_rendering_dyn_event(e1.as_ref(), e2.as_ref(), is_equal) {
+                    return ConditionalRenderEnabled::Host;
+                }
+            }
+        }
+        (Some(e1), None) => {
+            memory_manager.flush_counter_writebacks();
+            let y: u64 = unsafe { memory_manager.read_val(gpu_va + 16, true) };
+            if let Some(x) = e1.poll_result() {
+                return if if is_equal { x == y } else { x != y } {
+                    ConditionalRenderEnabled::True
+                } else {
+                    ConditionalRenderEnabled::False
+                };
+            }
+            if let Some(p) = pipeline {
+                if p.try_host_conditional_rendering_dyn_value(e1.as_ref(), y, is_equal) {
+                    return ConditionalRenderEnabled::Host;
+                }
+            }
+        }
+        (None, Some(e2)) => {
+            memory_manager.flush_counter_writebacks();
+            let x: u64 = unsafe { memory_manager.read_val(gpu_va, true) };
+            if let Some(y) = e2.poll_result() {
+                return if if is_equal { x == y } else { x != y } {
+                    ConditionalRenderEnabled::True
+                } else {
+                    ConditionalRenderEnabled::False
+                };
+            }
+            if let Some(p) = pipeline {
+                if p.try_host_conditional_rendering_dyn_value(e2.as_ref(), x, is_equal) {
+                    return ConditionalRenderEnabled::Host;
+                }
+            }
+        }
+        (None, None) => {
+            memory_manager.flush_counter_writebacks();
+        }
+    }
+
+    let mut flushed = false;
     if let Some(e) = &evt {
         e.flush();
+        flushed = true;
     }
     if let Some(e) = &evt2 {
         e.flush();
+        flushed = true;
     }
-    memory_manager.flush_counter_writebacks();
+    if flushed {
+        memory_manager.flush_counter_writebacks();
+    }
 
     let x: u64 = unsafe { memory_manager.read_val(gpu_va, true) };
     let y: u64 = unsafe { memory_manager.read_val(gpu_va + 16, true) };

@@ -1020,8 +1020,8 @@ pub fn emit_vmull_i(ctx: &mut ArmEmitterContext) {
                     );
                 } else {
                     // P64
-                    let n = get_vec_a32(ctx, d.simd_reg.vn as i32);
-                    let m = get_vec_a32(ctx, d.simd_reg.simd.vm as i32);
+                    let n = get_vec_a32(ctx, (d.simd_reg.vn >> 1) as i32);
+                    let m = get_vec_a32(ctx, (d.simd_reg.simd.vm >> 1) as i32);
 
                     let ne =
                         ctx.ctx
@@ -1038,7 +1038,7 @@ pub fn emit_vmull_i(ctx: &mut ArmEmitterContext) {
                         .const_i64(polynomial_mult64_128 as *const () as usize as i64);
                     let res = ctx.ctx.call(fn_addr, OperandType::V128, &[ne, me]);
 
-                    let qd = get_vec_a32(ctx, d.simd_reg.simd.vd as i32);
+                    let qd = get_vec_a32(ctx, (d.simd_reg.simd.vd >> 1) as i32);
                     ctx.ctx.copy_to(qd, res);
                 }
             } else {
@@ -1336,7 +1336,8 @@ pub fn emit_vrecpe(ctx: &mut ArmEmitterContext) {
                     i64::try_from(super::soft_float::unsigned_recip_estimate as *const () as usize)
                         .unwrap_or(0);
                 let fn_addr = ctx.ctx.const_i64(addr);
-                ctx.ctx.call(fn_addr, OperandType::I64, &[arg])
+                let res = ctx.ctx.call(fn_addr, OperandType::I64, &[arg]);
+                ctx.ctx.convert_i64_to_i32(res)
             },
             false,
         );
@@ -1377,14 +1378,23 @@ pub fn emit_vrhadd(ctx: &mut ArmEmitterContext) {
         ctx,
         |ctx, mut op1, mut op2| {
             if op.size == 2 {
-                op1 = ctx.ctx.zero_extend32(OperandType::I64, op1);
-                op2 = ctx.ctx.zero_extend32(OperandType::I64, op2);
+                if op.u_flag {
+                    op1 = ctx.ctx.zero_extend32(OperandType::I64, op1);
+                    op2 = ctx.ctx.zero_extend32(OperandType::I64, op2);
+                } else {
+                    op1 = ctx.ctx.sign_extend32(OperandType::I64, op1);
+                    op2 = ctx.ctx.sign_extend32(OperandType::I64, op2);
+                }
             }
 
             let one = ctx.ctx.const_typed(ctx.ctx.operand(op1).ty, 1);
             let sum = ctx.ctx.add(op1, op2);
             let sum = ctx.ctx.add(sum, one);
-            let res = ctx.ctx.shift_right_ui(sum, one);
+            let res = if op.u_flag {
+                ctx.ctx.shift_right_ui(sum, one)
+            } else {
+                ctx.ctx.shift_right_si(sum, one)
+            };
 
             if op.size == 2 {
                 ctx.ctx.convert_i64_to_i32(res)
@@ -1424,7 +1434,8 @@ pub fn emit_vrsqrte(ctx: &mut ArmEmitterContext) {
                     i64::try_from(super::soft_float::unsigned_rsqrt_estimate as *const () as usize)
                         .unwrap_or(0);
                 let fn_addr = ctx.ctx.const_i64(addr);
-                ctx.ctx.call(fn_addr, OperandType::I64, &[arg])
+                let res = ctx.ctx.call(fn_addr, OperandType::I64, &[arg]);
+                ctx.ctx.convert_i64_to_i32(res)
             },
             false,
         );

@@ -1,0 +1,22 @@
+# Hades (v1.0.38290) — Tartarus Live Combat Stress Script
+# Advances title -> Play -> Profile 1 -> loads straight into Tartarus chamber (~46s),
+# then continuously dashes, attacks, casts, and weaves diagonally through enemies & hazards.
+t14000+250:btn:A
+t16500+250:btn:A
+t19000+250:btn:A
+t21500+250:btn:A
+t24000+250:btn:A
+t26500+250:btn:A
+t29000+250:btn:A
+t31500+250:btn:A
+# Active Tartarus combat stress (48s..78s): diagonal movement + rapid dash/attack/special/cast
+t48000+5000:stick:L:0.85,0.55
+t53000+5000:stick:L:-0.85,0.55
+t58000+5000:stick:L:0.85,-0.55
+t63000+5000:stick:L:-0.85,-0.55
+t68000+5000:stick:L:0.75,0.75
+t73000+5000:stick:L:-0.75,-0.75
+every:t600:48300:150:btn:B
+every:t450:48500:150:btn:Y
+every:t1200:48800:150:btn:X
+every:t1800:49100:150:btn:A

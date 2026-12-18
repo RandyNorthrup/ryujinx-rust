@@ -130,7 +130,9 @@ pub fn run_pass(resource_manager: &ResourceManager, operation: &mut Operation) {
         inst if inst == FP32_MULTIPLY => eval_binary_f(operation, |x, y| x * y),
         inst if inst == FP32_NEGATE => eval_unary_f(operation, |x| -x),
         inst if inst == FP32_SUBTRACT => eval_binary_f(operation, |x, y| x - y),
-        Instruction::IS_NAN => eval_unary_fbool(operation, f32::is_nan),
+        inst if inst == (Instruction::IS_NAN | Instruction::FP32) => {
+            eval_unary_fbool(operation, f32::is_nan);
+        }
         _ => {}
     }
 }
@@ -159,7 +161,12 @@ fn get_bitfield_extract_value(operation: &Operation) -> i32 {
     let value = operation.sources[0].value;
     let lsb = operation.sources[1].value as u32;
     let length = operation.sources[2].value as u32;
-    (value >> lsb) & ((1i32.wrapping_shl(length)) - 1)
+    let mask = if length >= 32 {
+        !0i32
+    } else {
+        (1i32 << length) - 1
+    };
+    (value >> lsb) & mask
 }
 
 fn unpack_half2x16(operation: &mut Operation) {
@@ -189,7 +196,7 @@ const fn f16_to_f32(bits: u16) -> f32 {
             e += 1;
         }
         let f = f & 0x3FF;
-        let exp32 = (127 - 15 - e) as u32;
+        let exp32 = (127 - 14 - e) as u32;
         return f32::from_bits((sign << 31) | (exp32 << 23) | (f << 13));
     }
     if exp == 31 {

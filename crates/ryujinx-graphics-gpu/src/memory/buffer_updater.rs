@@ -12,6 +12,14 @@ use ryujinx_graphics_gal::{
 };
 use ryujinx_graphics_shader::constants::Vector4;
 
+/// Number of 256-byte-aligned ring slots used when [`BufferUpdater::commit`]
+/// owns a uniform-buffer binding (`binding >= 0`). Rotating across fresh slots
+/// guarantees every upload lands on a non-hazardous range and writes directly
+/// to persistently mapped host memory without breaking an open render pass.
+const RING_SLOTS: usize = 1024;
+/// Minimum Vulkan `minUniformBufferOffsetAlignment` across desktop/mobile GPUs.
+const RING_SLOT_ALIGN: usize = 256;
+
 /// Buffer updater with dirty-region tracking.
 ///
 /// Embed this in higher-level updater structs and call `mark_dirty` /
@@ -20,6 +28,8 @@ pub struct BufferUpdater {
     handle: BufferHandle,
     start_offset: i32,
     end_offset: i32,
+    slot_stride: usize,
+    slot_index: usize,
 }
 
 impl BufferUpdater {
@@ -30,6 +40,8 @@ impl BufferUpdater {
             handle: BufferHandle::NULL,
             start_offset: -1,
             end_offset: -1,
+            slot_stride: 0,
+            slot_index: 0,
         }
     }
 
@@ -60,28 +72,46 @@ impl BufferUpdater {
     /// Uploads the dirty region to the GPU.
     ///
     /// * `renderer` - The renderer to use for buffer operations.
-    /// * `data` - Complete buffer data. Only the dirty sub-range is uploaded.
-    /// * `binding` - If >= 0 and a new buffer is created, binds it as uniform
-    ///   buffer 0 on the pipeline.
+    /// * `data` - Complete buffer data. When `binding >= 0`, uploads the full
+    ///   struct into the next aligned slot of a ring buffer and rebinds
+    ///   `binding` so open render passes are never broken by mid-pass UBO
+    ///   updates. When `binding < 0`, only the dirty sub-range is uploaded.
+    /// * `binding` - If >= 0, binds the updated slot as uniform buffer `binding`
+    ///   on the pipeline.
     pub fn commit<R: Renderer>(&mut self, renderer: &R, data: &[u8], binding: i32) {
         if self.start_offset != -1 {
-            if self.handle == BufferHandle::NULL {
-                self.handle = renderer.create_buffer(data.len() as i32, BufferAccess::STREAM);
+            if binding >= 0 {
+                let stride = (data.len().max(1) + (RING_SLOT_ALIGN - 1)) & !(RING_SLOT_ALIGN - 1);
+                if self.handle == BufferHandle::NULL || self.slot_stride != stride {
+                    if self.handle != BufferHandle::NULL {
+                        renderer.delete_buffer(self.handle);
+                    }
+                    let total_size = stride * RING_SLOTS;
+                    self.handle = renderer.create_buffer(total_size as i32, BufferAccess::STREAM);
+                    self.slot_stride = stride;
+                    self.slot_index = 0;
+                } else {
+                    self.slot_index = (self.slot_index + 1) % RING_SLOTS;
+                }
+
+                let byte_offset = (self.slot_index * self.slot_stride) as i32;
+                renderer.set_buffer_data(self.handle, byte_offset, data);
+                let range = BufferRange::new(self.handle, byte_offset, data.len() as i32);
                 renderer
                     .pipeline()
-                    .clear_buffer(self.handle, 0, data.len() as i32, 0);
-
-                if binding >= 0 {
-                    let range = BufferRange::new(self.handle, 0, data.len() as i32);
+                    .set_uniform_buffers(&[BufferAssignment::new(binding, range)]);
+            } else {
+                if self.handle == BufferHandle::NULL {
+                    self.handle = renderer.create_buffer(data.len() as i32, BufferAccess::STREAM);
                     renderer
                         .pipeline()
-                        .set_uniform_buffers(&[BufferAssignment::new(0, range)]);
+                        .clear_buffer(self.handle, 0, data.len() as i32, 0);
                 }
-            }
 
-            let start = self.start_offset as usize;
-            let end = self.end_offset as usize;
-            renderer.set_buffer_data(self.handle, self.start_offset, &data[start..end]);
+                let start = self.start_offset as usize;
+                let end = self.end_offset as usize;
+                renderer.set_buffer_data(self.handle, self.start_offset, &data[start..end]);
+            }
 
             self.start_offset = -1;
             self.end_offset = -1;
@@ -93,6 +123,8 @@ impl BufferUpdater {
         if self.handle != BufferHandle::NULL {
             renderer.delete_buffer(self.handle);
             self.handle = BufferHandle::NULL;
+            self.slot_stride = 0;
+            self.slot_index = 0;
         }
     }
 }

@@ -617,7 +617,7 @@ fn extract_and_replace_offsets(
 
     let mut cur = idx;
 
-    if is_gather && has_offsets {
+    if is_gather && !is_shadow && has_offsets {
         let tex_sizes = insert_texture_base_size(
             block,
             &mut cur,

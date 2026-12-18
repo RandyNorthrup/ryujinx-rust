@@ -193,7 +193,11 @@ where
 /// _state.State.RenderEnableAddress, _state.State.RenderEnableCondition)`
 /// call, including the C# default arm (an unknown raw condition value logs a
 /// warning and renders).
-fn get_render_enable(state: &State, memory_manager: &MemoryManager) -> ConditionalRenderEnabled {
+fn get_render_enable<P: Pipeline>(
+    pipeline: &P,
+    state: &State,
+    memory_manager: &MemoryManager,
+) -> ConditionalRenderEnabled {
     let address = state.field::<GpuVa>(offset_of!(ThreedClassState, render_enable_address));
     let raw = state.field::<u32>(offset_of!(ThreedClassState, render_enable_condition));
 
@@ -209,7 +213,12 @@ fn get_render_enable(state: &State, memory_manager: &MemoryManager) -> Condition
         }
     };
 
-    conditional_rendering::get_render_enable(memory_manager, address, condition)
+    conditional_rendering::get_render_enable_with_pipeline(
+        pipeline,
+        memory_manager,
+        address,
+        condition,
+    )
 }
 
 /// Converts a raw `PrimitiveType` register value to a host topology, matching
@@ -514,7 +523,11 @@ where
         draw_first_vertex: i32,
         draw_vertex_count: i32,
     ) {
-        let render_enable = get_render_enable(engine.state, deps.memory_manager);
+        let render_enable = get_render_enable(
+            deps.context.renderer().pipeline(),
+            engine.state,
+            deps.memory_manager,
+        );
 
         if render_enable == ConditionalRenderEnabled::False || self.instanced_draw_pending {
             if render_enable == ConditionalRenderEnabled::False {
@@ -1034,7 +1047,11 @@ where
     ) {
         self.update_topology(engine, deps, topology);
 
-        let render_enable = get_render_enable(engine.state, deps.memory_manager);
+        let render_enable = get_render_enable(
+            deps.context.renderer().pipeline(),
+            engine.state,
+            deps.memory_manager,
+        );
 
         if render_enable == ConditionalRenderEnabled::False {
             engine.draw_state.draw_indexed = false;
@@ -1214,7 +1231,11 @@ where
     ) {
         self.update_topology(engine, deps, topology);
 
-        let render_enable = get_render_enable(engine.state, deps.memory_manager);
+        let render_enable = get_render_enable(
+            deps.context.renderer().pipeline(),
+            engine.state,
+            deps.memory_manager,
+        );
 
         if render_enable == ConditionalRenderEnabled::False {
             engine.draw_state.draw_indexed = false;
@@ -1290,6 +1311,12 @@ where
         if render_enable == ConditionalRenderEnabled::Host {
             pipeline.end_host_conditional_rendering();
         }
+    }
+
+    /// Whether an instanced draw is currently deferred awaiting flush.
+    #[must_use]
+    pub const fn has_deferred_draws(&self) -> bool {
+        self.instanced_draw_pending
     }
 
     /// Performs any deferred draws. Since each instance of an instanced draw
@@ -1374,7 +1401,11 @@ where
         argument: i32,
         layer_count: i32,
     ) {
-        let render_enable = get_render_enable(engine.state, deps.memory_manager);
+        let render_enable = get_render_enable(
+            deps.context.renderer().pipeline(),
+            engine.state,
+            deps.memory_manager,
+        );
 
         if render_enable == ConditionalRenderEnabled::False {
             return;

@@ -1249,9 +1249,10 @@ pub(crate) fn emit_vector_pairwise_ternary_long_op_i32(
             };
         }
 
-        let d1 = emit_vector_extract_32(ctx, op.qd, op.id + index, op.size + 1, signed);
+        let dst_idx = (op.id >> 1) + index;
+        let d1 = emit_vector_extract_32(ctx, op.qd, dst_idx, op.size + 1, signed);
         let val = emit(ctx, m1, m2, d1);
-        res = emit_vector_insert(ctx, res, val, (op.id + index) as u32, op.size + 1);
+        res = emit_vector_insert(ctx, res, val, dst_idx as u32, op.size + 1);
     }
 
     let d = get_vec_a32(ctx, op.qd);

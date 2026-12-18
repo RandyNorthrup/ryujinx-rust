@@ -516,4 +516,38 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         self.thread
             .run(|r| r.pipeline().end_host_conditional_rendering());
     }
+
+    fn try_host_conditional_rendering_dyn_value(
+        &self,
+        value: &dyn crate::traits::CounterEvent,
+        compare: u64,
+        is_equal: bool,
+    ) -> bool {
+        let Some(evt) = value
+            .as_any()
+            .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<R>>())
+        else {
+            return false;
+        };
+        self.try_host_conditional_rendering_value(evt, compare, is_equal)
+    }
+
+    fn try_host_conditional_rendering_dyn_event(
+        &self,
+        value: &dyn crate::traits::CounterEvent,
+        compare: &dyn crate::traits::CounterEvent,
+        is_equal: bool,
+    ) -> bool {
+        let (Some(v), Some(c)) = (
+            value
+                .as_any()
+                .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<R>>()),
+            compare
+                .as_any()
+                .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<R>>()),
+        ) else {
+            return false;
+        };
+        self.try_host_conditional_rendering_event(v, c, is_equal)
+    }
 }

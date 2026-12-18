@@ -1,0 +1,21 @@
+# The Legend of Zelda: Breath of the Wild — Shrine of Resurrection Live 3D Open-World Stress Script
+# Advances title -> Continue (covers both Switch 30Hz & Unbounded boot timing) ->
+# Link wakes up in Shrine of Resurrection, then continuously sprints, jumps, interacts, and spins the 3D camera 360 degrees.
+t14000+250:btn:A
+t17000+250:btn:A
+t20000+250:btn:A
+t23000+250:btn:A
+t26000+250:btn:A
+t29000+250:btn:A
+t32000+250:btn:A
+t35000+250:btn:A
+# Live 3D gameplay stress (covers both Unbounded ~88s+ and Switch ~105s+ windows)
+t85000+10000:stick:L:0.0,1.0
+t95000+10000:stick:L:0.75,0.65
+t105000+10000:stick:L:-0.75,0.65
+t115000+15000:stick:L:0.0,1.0
+t130000+15000:stick:L:0.65,0.75
+t145000+15000:stick:L:-0.65,0.75
+t85000+75000:stick:R:0.65,0.0
+every:t1100:86000:180:btn:X
+every:t1600:86500:180:btn:A

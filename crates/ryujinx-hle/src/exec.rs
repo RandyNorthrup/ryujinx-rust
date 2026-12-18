@@ -423,8 +423,13 @@ impl SysmoduleExecutor {
             .expect("main thread handle");
         kernel.start_thread(tid);
         let tag = u32::from_ne_bytes(thread_handle.to_ne_bytes());
-        // Seed the thread's mutex tag in its TLS (the kernel does this on hardware).
-        space.write_u32(tls_addr + TLS_THREAD_TAG_OFFSET, tag);
+        // Seed the thread's mutex tag in its TLS on 64-bit processes (some
+        // 64-bit nnSDK builds read `TPIDRRO_EL0 + 0x110`). On AArch32, `0x108..0x1FC`
+        // are zero-initialized `nn::os` user TLS slots (`0x110` is slot 2) and must
+        // remain zero on thread start.
+        if is_64bit {
+            space.write_u32(tls_addr + TLS_THREAD_TAG_OFFSET, tag);
+        }
 
         let ctx = seed_main_context(
             space.native_memory_base(),
@@ -725,7 +730,11 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
             zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
         }
         SVC_BREAK => {
-            let reason = mask_addr(env.ctx.get_x(0));
+            let reason = if env.is_64bit {
+                env.ctx.get_x(0)
+            } else {
+                (env.ctx.get_x(0) & 0xFFFF_FFFF) | ((env.ctx.get_x(1) & 0xFFFF_FFFF) << 32)
+            };
             trace_guest_break(
                 reason,
                 mask_addr(env.ctx.get_x(1)),
@@ -1215,23 +1224,35 @@ struct ThreadContextSnapshot {
 }
 
 impl ThreadContextSnapshot {
-    fn capture(ctx: &NativeContext, pc: u64) -> Self {
+    fn capture(ctx: &NativeContext, pc: u64, is_64bit: bool) -> Self {
         let mut x = [0u64; 32];
-        for (i, slot) in x.iter_mut().enumerate() {
-            *slot = ctx.get_x(i);
+        if is_64bit {
+            for (i, slot) in x.iter_mut().enumerate() {
+                *slot = ctx.get_x(i);
+            }
+        } else {
+            for (i, slot) in x.iter_mut().take(15).enumerate() {
+                *slot = ctx.get_x(i) & 0xFFFF_FFFF;
+            }
         }
         let mut v = [[0u8; 16]; 32];
-        for (i, slot) in v.iter_mut().enumerate() {
+        let v_count = if is_64bit { 32 } else { 16 };
+        for (i, slot) in v.iter_mut().take(v_count).enumerate() {
             *slot = ctx.get_v(i).to_bytes();
         }
         let pstate = (u32::from(ctx.get_pstate_flag(PState::NFlag)) << 31)
             | (u32::from(ctx.get_pstate_flag(PState::ZFlag)) << 30)
             | (u32::from(ctx.get_pstate_flag(PState::CFlag)) << 29)
             | (u32::from(ctx.get_pstate_flag(PState::VFlag)) << 28);
-        let tpidr = u64::from_ne_bytes(ctx.get_tpidr_el0().to_ne_bytes());
+        let raw_tpidr = u64::from_ne_bytes(ctx.get_tpidr_ro_el0().to_ne_bytes());
+        let tpidr = if is_64bit {
+            raw_tpidr
+        } else {
+            raw_tpidr & 0xFFFF_FFFF
+        };
         Self {
             x,
-            pc,
+            pc: if is_64bit { pc } else { pc & 0xFFFF_FFFF },
             pstate,
             v,
             fpcr: 0,
@@ -3512,7 +3533,8 @@ fn wait_until_selected_or_stop(
     shared: &ThreadedShared,
 ) -> bool {
     ctx.clear_exclusive_address();
-    *activity.snapshot.lock().expect("activity snapshot") = ThreadContextSnapshot::capture(ctx, pc);
+    *activity.snapshot.lock().expect("activity snapshot") =
+        ThreadContextSnapshot::capture(ctx, pc, shared.is_64bit);
     activity.is_paused.store(true, Ordering::Release);
     let acquired = acquire_selected_core_or_park(shared, tid, activity);
     activity.is_paused.store(false, Ordering::Release);
@@ -4261,8 +4283,13 @@ fn service_threaded_svc(
     // Snapshot live registers before entering kernel/blocking SVC so a concurrent
     // `svcSetThreadActivity` + `svcGetThreadContext3` (Unity GC) sees valid state.
     if let Some(ref act) = my_activity {
+        let return_pc = if shared.is_64bit {
+            ctx.get_x(30)
+        } else {
+            ctx.get_x(14) & 0xFFFF_FFFF
+        };
         *act.snapshot.lock().expect("activity snapshot") =
-            ThreadContextSnapshot::capture(ctx, ctx.get_x(30));
+            ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
         if !is_readonly_nonblocking_svc && !user_preemption_disabled {
             // Release exclusive virtual-core ownership before acquiring `kernel`
             // / blocking IPC or rescheduling, so lock ordering stays acyclic and
@@ -5402,11 +5429,13 @@ fn build_worker_start(
             .insert(tid, (tls, tag_handle));
         (entry, arg, stack, tag, tls)
     };
-    shared
-        .space
-        .lock()
-        .expect("space")
-        .write_u32(tls + TLS_THREAD_TAG_OFFSET, tag);
+    if shared.is_64bit {
+        shared
+            .space
+            .lock()
+            .expect("space")
+            .write_u32(tls + TLS_THREAD_TAG_OFFSET, tag);
+    }
     let (entry_pc, is_thumb, registers) = if shared.is_64bit {
         (
             entry,

@@ -599,6 +599,12 @@ where
         self.state_updater.force_shader_update();
     }
 
+    /// Whether any deferred instanced draw is pending.
+    #[must_use]
+    pub const fn has_deferred_draws(&self) -> bool {
+        self.draw_manager.has_deferred_draws()
+    }
+
     /// Performs any deferred draws. Mirrors C#
     /// `ThreedClass.PerformDeferredDraws`. The C# path never reaches the FIFO
     /// class (a deferred `DrawImpl` does not call `UpdateState`), so no
@@ -831,6 +837,12 @@ where
             i32::try_from(offset_reg).expect("uniform buffer offset register fits i32"),
             old_offset.wrapping_add(written),
         );
+    }
+
+    /// Whether inline uniform-buffer data is buffered awaiting flush.
+    #[must_use]
+    pub const fn has_pending_ubo_dirty(&self) -> bool {
+        self.cb_updater.has_pending_dirty()
     }
 
     /// Flushes any queued inline uniform-buffer data to memory.

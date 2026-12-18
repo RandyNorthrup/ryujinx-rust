@@ -221,6 +221,21 @@ pub struct CliArgs {
     #[arg(long)]
     pub report_json: Option<PathBuf>,
 
+    /// Start timestamp in milliseconds for strict in-game stress benchmark
+    /// telemetry (excludes boot, title screens, menus, and loading).
+    #[arg(long)]
+    pub bench_start_ms: Option<u64>,
+
+    /// Start frame index (1-indexed) for framerate-independent strict in-game
+    /// stress telemetry (works identically in Switch `VSync` and Unbounded modes).
+    #[arg(long)]
+    pub bench_start_frame: Option<u64>,
+
+    /// Optional CSV file path to write per-frame presentation timestamps
+    /// (`frame,elapsed_us,dt_ms`) on exit.
+    #[arg(long)]
+    pub frametime_csv: Option<PathBuf>,
+
     /// Directory containing unpacked Switch firmware NCAs (`registered`).
     #[arg(long)]
     pub firmware: Option<PathBuf>,

@@ -187,6 +187,12 @@ impl ConstantBufferUpdater {
         }
     }
 
+    /// Returns whether any inline UBO words are buffered awaiting flush.
+    #[must_use]
+    pub const fn has_pending_dirty(&self) -> bool {
+        self.ub_follow_up_address != 0
+    }
+
     /// Flushes any queued UBO updates to physical memory.
     pub fn flush_ubo_dirty(
         &mut self,

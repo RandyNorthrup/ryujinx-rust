@@ -26,33 +26,34 @@ use ryujinx_graphics_gal::{
 use crate::device::{VulkanDevice, VulkanError};
 use crate::effects::{AreaScalingEffect, FsrScalingEffect, FxaaEffect, SmaaEffect, SmaaQuality};
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
+use crate::queries::AsyncCounterSpan;
 use crate::swapchain::{VulkanSwapchain, compute_present_regions};
 use crate::{VulkanSampler, VulkanTexture};
 
-/// A performance-counter event carrying the value its `report_counter` produced.
-///
-/// The Vulkan counter pools resolve synchronously (each draw's query is read back
-/// the moment its submission completes), so the value is already final when the
-/// event is created -- [`flush`](CounterEvent::flush) has nothing to wait for and
-/// [`poll_result`](CounterEvent::poll_result) returns it immediately.
+/// A performance-counter event carrying an asynchronous GPU query span
+/// resolved lock-free once its submission retires.
 #[derive(Default)]
 pub struct VulkanCounterEvent {
     invalid: AtomicBool,
-    /// The counter value captured at report time (e.g. the occlusion sample
-    /// count for `SamplesPassed`), or `None` for a default-constructed event with
-    /// no associated report.
-    result: Option<u64>,
+    /// Asynchronous GPU query span polled non-blockingly via `poll_result()`
+    /// and waited on only when `flush()` is explicitly requested.
+    async_span: Option<Arc<AsyncCounterSpan>>,
 }
 
 impl VulkanCounterEvent {
-    /// Creates an event carrying `result` (the value `report_counter` produced,
-    /// or `None` for an event with no associated report).
+    /// Creates an asynchronous event backed by `span`.
     #[must_use]
-    pub(crate) const fn with_result(result: Option<u64>) -> Self {
+    pub(crate) const fn from_async(span: Arc<AsyncCounterSpan>) -> Self {
         Self {
             invalid: AtomicBool::new(false),
-            result,
+            async_span: Some(span),
         }
+    }
+
+    /// Returns the underlying [`AsyncCounterSpan`], if any.
+    #[must_use]
+    pub(crate) const fn async_span(&self) -> Option<&Arc<AsyncCounterSpan>> {
+        self.async_span.as_ref()
     }
 }
 
@@ -66,13 +67,21 @@ impl CounterEvent for VulkanCounterEvent {
     }
 
     fn reserve_for_host_access(&self) -> bool {
-        false
+        self.async_span.is_some()
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        if let Some(span) = &self.async_span {
+            let _ = span.flush_and_resolve();
+        }
+    }
 
     fn poll_result(&self) -> Option<u64> {
-        self.result
+        self.async_span.as_ref()?.try_resolve()
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 
@@ -93,8 +102,8 @@ pub(crate) struct ImageArraySlot {
     pub(crate) is_buffer: bool,
 }
 
-type ImageArrayState = (u64, usize, Arc<BTreeMap<usize, ImageArraySlot>>);
-type TextureArrayState = (u64, usize, Arc<BTreeMap<usize, TextureArraySlot>>);
+type ImageArrayState = (u64, usize, bool, Arc<BTreeMap<usize, ImageArraySlot>>);
+type TextureArrayState = (u64, usize, bool, Arc<BTreeMap<usize, TextureArraySlot>>);
 
 /// Bindable array of storage images or storage texel buffers (`IImageArray`).
 ///
@@ -121,7 +130,7 @@ impl VulkanImageArray {
         Self {
             id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new((1, len, Arc::new(BTreeMap::new()))),
+            slots: Mutex::new((1, len, is_buffer, Arc::new(BTreeMap::new()))),
         }
     }
 
@@ -147,10 +156,10 @@ impl VulkanImageArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(id, version, sparse_slots)` for descriptor updates and caching.
-    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<BTreeMap<usize, ImageArraySlot>>) {
+    /// O(1) shared snapshot `(id, version, has_buffers, sparse_slots)` for descriptor updates and caching.
+    pub(crate) fn snapshot_arc(&self) -> (u64, u64, bool, Arc<BTreeMap<usize, ImageArraySlot>>) {
         let guard = self.slots.lock().expect("image array lock");
-        (self.id, guard.0, Arc::clone(&guard.2))
+        (self.id, guard.0, guard.2, Arc::clone(&guard.3))
     }
 
     /// Materialize a dense snapshot of the current array slots (used for small
@@ -158,7 +167,7 @@ impl VulkanImageArray {
     pub(crate) fn snapshot(&self) -> Vec<ImageArraySlot> {
         let (len, sparse) = {
             let guard = self.slots.lock().expect("image array lock");
-            (guard.1, Arc::clone(&guard.2))
+            (guard.1, Arc::clone(&guard.3))
         };
         let mut out = vec![ImageArraySlot::default(); len];
         for (&idx, &slot) in sparse.as_ref() {
@@ -190,7 +199,7 @@ impl ImageArray for VulkanImageArray {
                     }
                 } else {
                     ImageArraySlot {
-                        image_view: tex.sampled_view(),
+                        image_view: tex.storage_view(),
                         buffer_view: vk::BufferView::null(),
                         buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
                         is_buffer: false,
@@ -206,7 +215,7 @@ impl ImageArray for VulkanImageArray {
                 let is_empty = slot.image_view == vk::ImageView::null()
                     && slot.buffer_view == vk::BufferView::null();
                 guard
-                    .2
+                    .3
                     .get(&idx)
                     .map_or(!is_empty, |prev| is_empty || prev != slot)
             });
@@ -216,7 +225,8 @@ impl ImageArray for VulkanImageArray {
         if grows {
             guard.1 = start + updates.len();
         }
-        let slots = Arc::make_mut(&mut guard.2);
+        let mut any_buf = guard.2;
+        let slots = Arc::make_mut(&mut guard.3);
         for (offset, slot) in updates.into_iter().enumerate() {
             let idx = start + offset;
             if slot.image_view == vk::ImageView::null()
@@ -224,9 +234,14 @@ impl ImageArray for VulkanImageArray {
             {
                 slots.remove(&idx);
             } else {
+                if slot.is_buffer && slot.buffer_handle != ryujinx_graphics_gal::BufferHandle::NULL
+                {
+                    any_buf = true;
+                }
                 slots.insert(idx, slot);
             }
         }
+        guard.2 = any_buf;
         guard.0 = guard.0.wrapping_add(1);
     }
 }
@@ -266,7 +281,7 @@ impl VulkanTextureArray {
         Self {
             id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new((1, len, Arc::new(BTreeMap::new()))),
+            slots: Mutex::new((1, len, is_buffer, Arc::new(BTreeMap::new()))),
         }
     }
 
@@ -292,10 +307,10 @@ impl VulkanTextureArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(id, version, sparse_slots)` for descriptor updates and caching.
-    pub(crate) fn snapshot_arc(&self) -> (u64, u64, Arc<BTreeMap<usize, TextureArraySlot>>) {
+    /// O(1) shared snapshot `(id, version, has_buffers, sparse_slots)` for descriptor updates and caching.
+    pub(crate) fn snapshot_arc(&self) -> (u64, u64, bool, Arc<BTreeMap<usize, TextureArraySlot>>) {
         let guard = self.slots.lock().expect("texture array lock");
-        (self.id, guard.0, Arc::clone(&guard.2))
+        (self.id, guard.0, guard.2, Arc::clone(&guard.3))
     }
 
     /// Materialize a dense snapshot of the current array slots (used for small
@@ -303,7 +318,7 @@ impl VulkanTextureArray {
     pub(crate) fn snapshot(&self) -> Vec<TextureArraySlot> {
         let (len, sparse) = {
             let guard = self.slots.lock().expect("texture array lock");
-            (guard.1, Arc::clone(&guard.2))
+            (guard.1, Arc::clone(&guard.3))
         };
         let mut out = vec![TextureArraySlot::default(); len];
         for (&idx, &slot) in sparse.as_ref() {
@@ -334,7 +349,7 @@ impl TextureArray for VulkanTextureArray {
             || samplers.iter().enumerate().any(|(offset, sampler)| {
                 let idx = start + offset;
                 let handle = sampler.handle();
-                guard.2.get(&idx).map_or_else(
+                guard.3.get(&idx).map_or_else(
                     || handle != vk::Sampler::null(),
                     |prev| prev.sampler != handle,
                 )
@@ -345,7 +360,7 @@ impl TextureArray for VulkanTextureArray {
         if grows {
             guard.1 = start + samplers.len();
         }
-        let slots = Arc::make_mut(&mut guard.2);
+        let slots = Arc::make_mut(&mut guard.3);
         for (offset, sampler) in samplers.iter().enumerate() {
             let idx = start + offset;
             let handle = sampler.handle();
@@ -394,7 +409,7 @@ impl TextureArray for VulkanTextureArray {
                 .enumerate()
                 .any(|(offset, &(iv, bv, bh, is_buf))| {
                     let idx = start + offset;
-                    guard.2.get(&idx).map_or_else(
+                    guard.3.get(&idx).map_or_else(
                         || iv != vk::ImageView::null() || bv != vk::BufferView::null(),
                         |prev| {
                             let next_empty = iv == vk::ImageView::null()
@@ -414,7 +429,8 @@ impl TextureArray for VulkanTextureArray {
         if grows {
             guard.1 = start + updates.len();
         }
-        let slots = Arc::make_mut(&mut guard.2);
+        let mut any_buf = guard.2;
+        let slots = Arc::make_mut(&mut guard.3);
         for (offset, (iv, bv, bh, is_buf)) in updates.into_iter().enumerate() {
             let idx = start + offset;
             let sampler = slots.get(&idx).map_or(vk::Sampler::null(), |s| s.sampler);
@@ -424,6 +440,9 @@ impl TextureArray for VulkanTextureArray {
             {
                 slots.remove(&idx);
             } else {
+                if is_buf && bh != ryujinx_graphics_gal::BufferHandle::NULL {
+                    any_buf = true;
+                }
                 slots.insert(
                     idx,
                     TextureArraySlot {
@@ -436,6 +455,7 @@ impl TextureArray for VulkanTextureArray {
                 );
             }
         }
+        guard.2 = any_buf;
         guard.0 = guard.0.wrapping_add(1);
         drop(guard);
     }
@@ -1301,7 +1321,10 @@ mod tests {
 
     #[test]
     fn counter_event_carries_its_reported_result() {
-        let counter = VulkanCounterEvent::with_result(Some(42));
+        let counter = VulkanCounterEvent::from_async(
+            crate::queries::AsyncCounterSpan::resolved_immediate(42),
+        );
+        assert!(counter.reserve_for_host_access());
         assert_eq!(
             counter.poll_result(),
             Some(42),
@@ -1310,7 +1333,8 @@ mod tests {
         counter.flush();
         assert_eq!(counter.poll_result(), Some(42));
 
-        let unproduced = VulkanCounterEvent::with_result(None);
+        let unproduced = VulkanCounterEvent::default();
+        assert!(!unproduced.reserve_for_host_access());
         assert_eq!(unproduced.poll_result(), None);
     }
 
@@ -1346,13 +1370,13 @@ mod tests {
         let big = VulkanTextureArray::new(524_288, false);
         assert_eq!(big.len(), 524_288);
         big.set_textures(500_000, &[&tex]);
-        let (_id, ver1, sparse) = big.snapshot_arc();
+        let (_id, ver1, _, sparse) = big.snapshot_arc();
         assert_eq!(sparse.len(), 1);
         assert_eq!(sparse[&500_000].image_view, tex.sampled_view());
 
         // Re-binding identical handles must be a no-op so descriptor set caches stay hot.
         big.set_textures(500_000, &[&tex]);
-        let (_id, ver2, _) = big.snapshot_arc();
+        let (_id, ver2, _, _) = big.snapshot_arc();
         assert_eq!(ver1, ver2, "identical set_textures must not bump version");
     }
 

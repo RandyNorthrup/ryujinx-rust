@@ -110,9 +110,9 @@ impl MultiRangeBuffer {
     }
 
     /// Get a sub-range of this buffer for binding.
-    pub fn get_range(&self, range: &MultiRange) -> BufferRange {
+    pub fn get_range(&self, range: &MultiRange, write: bool) -> BufferRange {
         let offset = self.range.find_offset(range);
-        BufferRange::new(self.handle, offset, range.total_size() as i32)
+        BufferRange::with_write(self.handle, offset, range.total_size() as i32, write)
     }
 
     /// Remove all physical buffer dependencies.
@@ -294,7 +294,7 @@ mod tests {
         let buf = MultiRangeBuffer::new(renderer, range);
 
         let sub = MultiRange::single(0x2000, 0x1000);
-        let br = buf.get_range(&sub);
+        let br = buf.get_range(&sub, false);
         assert_eq!(br.offset, 0x1000); // 0x2000 - 0x1000
         assert_eq!(br.size, 0x1000);
     }
