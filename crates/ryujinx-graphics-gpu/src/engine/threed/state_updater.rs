@@ -376,6 +376,7 @@ where
                 field_range!(rt_control, RtControl),
                 field_range!(rt_depth_stencil_size, Size3D),
                 field_range!(rt_depth_stencil_enable, u32),
+                field_range!(rt_layer, u32),
             ],
         ]);
 
@@ -413,14 +414,19 @@ where
     /// Forces all the guest state to be marked as dirty. The next call to
     /// [`update`](Self::update) will update all the host state. Mirrors C#
     /// `StateUpdater.SetAllDirty`.
-    pub const fn set_all_dirty(&mut self) {
+    pub fn set_all_dirty(&mut self) {
         self.update_tracker.set_all_dirty();
+        // Clearing `current_shader` ensures the next `update_shader_state`
+        // re-installs shader texture/buffer bindings after a channel switch or
+        // `TextureManager::rebind` / `BufferManager::rebind` cleared them.
+        self.current_shader = None;
     }
 
     /// Forces the shaders to be rebound on the next draw. Mirrors C#
     /// `StateUpdater.ForceShaderUpdate`.
     pub fn force_shader_update(&mut self) {
         self.update_tracker.force_dirty(SHADER_STATE_INDEX);
+        self.current_shader = None;
     }
 
     /// Forces a register group as dirty, by index. Mirrors C#
@@ -543,6 +549,16 @@ where
         let t_groups =
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         self.run_dirty_groups(u64::MAX, state, draw_state, spec, blend_manager, deps);
+        if self.update_tracker.is_dirty(RENDER_TARGET_STATE_INDEX) {
+            self.run_dirty_groups(
+                1u64 << RENDER_TARGET_STATE_INDEX,
+                state,
+                draw_state,
+                spec,
+                blend_manager,
+                deps,
+            );
+        }
         if let Some(t0) = t_groups {
             ryujinx_common::performance_counter::perf_prof::record_gpu_state_groups(
                 u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -559,13 +575,13 @@ where
                         constant_buffer_use_mask(buffer_manager, is_compute, stage)
                     };
                     shader.specialization_state.matches_graphics(
-                        &caps,
+                        caps,
                         spec.pool_state(),
                         spec.graphics_state(),
                         draw_state.vertex_as_compute.is_some(),
                         self.vs_uses_draw_parameters,
                         false,
-                        ShaderCache::<R>::may_convert_vtg_to_compute(&caps),
+                        ShaderCache::<R>::may_convert_vtg_to_compute(caps),
                         &cb_use_mask,
                     )
                 };
@@ -735,7 +751,7 @@ where
         deps.buffer_manager.commit_graphics_bindings(
             deps.context.renderer(),
             deps.buffer_cache,
-            &capabilities,
+            capabilities,
             draw_state.draw_indexed,
             deps.support_buffer_updater,
         );
@@ -833,7 +849,7 @@ where
                 deps.buffer_manager.set_graphics_storage_buffer(
                     deps.buffer_cache,
                     deps.memory_manager,
-                    &capabilities,
+                    capabilities,
                     stage,
                     usize::from(sb.slot),
                     sb_descriptor.pack_address(),
@@ -1551,8 +1567,9 @@ where
             );
 
             let address = vertex_buffer.address.pack();
+            let is_mapped = deps.memory_manager.is_mapped(address);
 
-            if deps.memory_manager.is_mapped(address) {
+            if is_mapped {
                 vb_enable_mask |= 1u32 << index;
             }
 
@@ -1589,7 +1606,7 @@ where
             );
 
             self.pipeline.vertex_buffers[index] = BufferPipelineDescriptor {
-                enable: deps.memory_manager.is_mapped(address),
+                enable: is_mapped,
                 stride,
                 divisor,
             };
@@ -2001,6 +2018,22 @@ where
         let single_color = update_flags.contains(RenderTargetUpdateFlags::SINGLE_COLOR);
         let discard = update_flags.contains(RenderTargetUpdateFlags::DISCARD_CLIP);
 
+        // Maxwell `SET_RENDER_TARGET_LAYER` (0x15cc): bits 0..16 hold the fixed
+        // target slice index and bit 16 selects control mode (0 = register
+        // selects layer, 1 = geometry/vertex shader `gl_Layer` selects layer).
+        // Only applies to draw calls (`use_control`), not explicit `Clear`
+        // commands which carry their own layer index in the method argument.
+        let rt_layer_reg = state.field::<u32>(offset_of!(ThreedClassState, rt_layer));
+        let fixed_layer = if use_control
+            && !self.vtg_writes_rt_layer
+            && !layered
+            && (rt_layer_reg & (1 << 16)) == 0
+        {
+            (rt_layer_reg & 0xFFFF) as i32
+        } else {
+            0
+        };
+
         let count = if use_control {
             rt_control.unpack_count() as usize
         } else {
@@ -2052,6 +2085,7 @@ where
                 deps.memory_manager,
                 &color_regs,
                 self.vtg_writes_rt_layer || layered,
+                fixed_layer,
                 discard,
                 samples_in_x,
                 samples_in_y,
@@ -2092,6 +2126,7 @@ where
                 state,
                 ds_size,
                 self.vtg_writes_rt_layer || layered,
+                fixed_layer,
                 discard,
                 samples_in_x,
                 samples_in_y,
@@ -2171,8 +2206,6 @@ where
 
         let capabilities = deps.context.capabilities();
 
-        self.vtg_writes_rt_layer = false;
-
         let base_address = state
             .field::<GpuVa>(offset_of!(ThreedClassState, shader_base_address))
             .pack();
@@ -2223,7 +2256,7 @@ where
             };
 
             deps.shader_cache.get_graphics_shader(
-                &capabilities,
+                capabilities,
                 spec.pool_state(),
                 spec.graphics_state(),
                 addresses,
@@ -2252,7 +2285,9 @@ where
             return;
         }
 
+        let old_vtg_writes_rt_layer = self.vtg_writes_rt_layer;
         self.current_shader = Some(Arc::clone(&gs));
+        self.vtg_writes_rt_layer = false;
 
         let old_vs_clip_distances_written = self.vs_clip_distances_written;
 
@@ -2301,6 +2336,10 @@ where
             if info.is_some_and(|info| info.uses_rt_layer) {
                 self.vtg_writes_rt_layer = true;
             }
+        }
+
+        if old_vtg_writes_rt_layer != self.vtg_writes_rt_layer {
+            self.update_tracker.force_dirty(RENDER_TARGET_STATE_INDEX);
         }
 
         let fs_uses_frag_coord = gs
@@ -2859,6 +2898,7 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
     memory_manager: &MemoryManager,
     color_regs: &RtColorRegisters,
     layered: bool,
+    fixed_layer: i32,
     discard: bool,
     samples_in_x: i32,
     samples_in_y: i32,
@@ -2899,8 +2939,36 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
         (color_regs.width_or_stride, 0)
     };
 
+    let layer_size = if is_linear {
+        0
+    } else {
+        color_regs.layer_size * 4
+    };
+
+    // When Maxwell's `SET_RENDER_TARGET_LAYER` register selects a fixed non-zero
+    // slice of a layered 2D/cubemap/MSAA render target, bind that slice directly
+    // at `base_address + fixed_layer * layer_size`.
+    let (gpu_address, depth_or_layers) = if !is_linear
+        && !color_regs.memory_layout.unpack_is_target_3d()
+        && !layered
+        && fixed_layer > 0
+        && color_regs.depth > 1
+        && fixed_layer < color_regs.depth
+        && layer_size > 0
+    {
+        (
+            color_regs
+                .address
+                .pack()
+                .wrapping_add((fixed_layer as u64) * (layer_size as u64)),
+            1,
+        )
+    } else {
+        (color_regs.address.pack(), color_regs.depth)
+    };
+
     let info = TextureInfo {
-        gpu_address: color_regs.address.pack(),
+        gpu_address,
         width: get_minimum_width_in_gob(
             width,
             size_hint_width,
@@ -2908,7 +2976,7 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
             is_linear,
         ),
         height: color_regs.height,
-        depth_or_layers: color_regs.depth,
+        depth_or_layers,
         levels: 1,
         samples_in_x,
         samples_in_y,
@@ -2920,12 +2988,6 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
         target,
         format_info,
         ..TextureInfo::default()
-    };
-
-    let layer_size = if is_linear {
-        0
-    } else {
-        color_regs.layer_size * 4
     };
 
     let mut flags = TextureSearchFlags::WITH_UPSCALE;
@@ -2956,6 +3018,7 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
     state: &State,
     size: Size3D,
     layered: bool,
+    fixed_layer: i32,
     discard: bool,
     samples_in_x: i32,
     samples_in_y: i32,
@@ -2974,7 +3037,8 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
     let gob_blocks_in_y = memory_layout.unpack_gob_blocks_in_y() as i32;
     let gob_blocks_in_z = memory_layout.unpack_gob_blocks_in_z() as i32;
 
-    let layered = layered && size.unpack_is_layered();
+    let ds_is_layered = size.unpack_is_layered();
+    let layered = layered && ds_is_layered;
 
     let target = if (samples_in_x | samples_in_y) != 1 {
         if i32::from(size.depth) > 1 && layered {
@@ -2989,9 +3053,27 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
     };
 
     let format_info = zeta_format_info(format_raw);
+    let layer_size = ds_layer_size * 4;
+
+    let (gpu_address, depth_or_layers) = if !layered
+        && ds_is_layered
+        && fixed_layer > 0
+        && i32::from(size.depth) > 1
+        && fixed_layer < i32::from(size.depth)
+        && layer_size > 0
+    {
+        (
+            address
+                .pack()
+                .wrapping_add((fixed_layer as u64) * (layer_size as u64)),
+            1,
+        )
+    } else {
+        (address.pack(), i32::from(size.depth))
+    };
 
     let info = TextureInfo {
-        gpu_address: address.pack(),
+        gpu_address,
         width: get_minimum_width_in_gob(
             size.width,
             size_hint_width,
@@ -2999,7 +3081,7 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
             false,
         ),
         height: size.height,
-        depth_or_layers: i32::from(size.depth),
+        depth_or_layers,
         levels: 1,
         samples_in_x,
         samples_in_y,
@@ -3023,7 +3105,6 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
     if cpu_va == crate::memory::PTE_UNMAPPED {
         return None;
     }
-    let layer_size = ds_layer_size * 4;
     let size_info = info.calculate_size_info(layer_size);
     let range = memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
 
@@ -4569,5 +4650,101 @@ mod tests {
         assert_eq!(get_depth_mode(&fx.state), DepthMode::ZeroToOne);
         wr(&mut fx.state, offset_of!(ThreedClassState, depth_mode), 0);
         assert_eq!(get_depth_mode(&fx.state), DepthMode::MinusOneToOne);
+    }
+
+    #[test]
+    fn rt_layer_register_selects_fixed_slice_for_draws_only() {
+        let mut fx = make_fx();
+        const RT0: usize = offset_of!(ThreedClassState, rt_color_state);
+        const RT_LAYER: usize = offset_of!(ThreedClassState, rt_layer);
+        const RT_CTRL: usize = offset_of!(ThreedClassState, rt_control);
+
+        // Map 6 slices of 0x10000 bytes starting at GPU VA 0x10_0000 -> PA 0x0.
+        let base_va: u64 = 0x10_0000;
+        let slice_bytes: u64 = 0x1_0000;
+        fx.mm.map(0x0, base_va, slice_bytes * 6, PteKind::Pitch);
+
+        wr(&mut fx.state, RT_CTRL, 1); // count = 1, perm[0] = 0
+        wr(
+            &mut fx.state,
+            RT0 + offset_of!(RtColorState, address) + 4,
+            base_va as u32,
+        );
+        wr(
+            &mut fx.state,
+            RT0 + offset_of!(RtColorState, width_or_stride),
+            16,
+        );
+        wr(&mut fx.state, RT0 + offset_of!(RtColorState, height), 16);
+        wr(&mut fx.state, RT0 + offset_of!(RtColorState, format), 0xD5); // R8G8B8A8Unorm
+        wr(&mut fx.state, RT0 + offset_of!(RtColorState, depth), 6);
+        wr(
+            &mut fx.state,
+            RT0 + offset_of!(RtColorState, layer_size),
+            (slice_bytes / 4) as u32,
+        );
+
+        // 1. rt_layer = 3 (control = 0 => register selects layer 3):
+        //    Normal draw (`UPDATE_ALL` with `USE_CONTROL`) must bind slice 3.
+        wr(&mut fx.state, RT_LAYER, 3);
+        fx.updater.set_dirty(i32::try_from(RT_LAYER).unwrap());
+        assert!(fx.updater.is_group_dirty(RENDER_TARGET_STATE_INDEX));
+        run_group(&mut fx, RENDER_TARGET_STATE_INDEX);
+        let bound = fx
+            .tm
+            .get_any_render_target()
+            .expect("slice 3 color RT bound");
+        assert_eq!(bound.info().gpu_address, base_va + 3 * slice_bytes);
+        assert_eq!(bound.info().depth_or_layers, 1);
+
+        // 2. rt_layer = (1 << 16) | 3 (control = 1 => shader selects layer):
+        //    Must NOT offset GPU VA.
+        wr(&mut fx.state, RT_LAYER, (1 << 16) | 3);
+        run_group(&mut fx, RENDER_TARGET_STATE_INDEX);
+        let bound_gs = fx
+            .tm
+            .get_any_render_target()
+            .expect("base slice color RT bound when control=1");
+        assert_eq!(bound_gs.info().gpu_address, base_va);
+
+        // 3. Explicit Clear path (`SINGLE_COLOR` without `USE_CONTROL`):
+        //    Must ignore rt_layer register even when control = 0 and layer = 3.
+        wr(&mut fx.state, RT_LAYER, 3);
+        {
+            let mut deps = deps!(fx);
+            fx.updater.update_render_target_state(
+                &fx.state,
+                &mut fx.spec,
+                &fx.blend,
+                &mut deps,
+                RenderTargetUpdateFlags::SINGLE_COLOR,
+                Some(0),
+            );
+        }
+        let bound_clear = fx.tm.get_any_render_target().expect("clear color RT bound");
+        assert_eq!(bound_clear.info().gpu_address, base_va);
+
+        // 4. Stale rt_layer = 3 on a non-layered (depth == 1) 2D RT:
+        //    Must NOT offset GPU VA.
+        wr(&mut fx.state, RT0 + offset_of!(RtColorState, depth), 1);
+        run_group(&mut fx, RENDER_TARGET_STATE_INDEX);
+        let bound_2d = fx
+            .tm
+            .get_any_render_target()
+            .expect("non-layered 2D color RT bound");
+        assert_eq!(bound_2d.info().gpu_address, base_va);
+    }
+
+    #[test]
+    fn set_all_dirty_and_force_shader_update_clear_current_shader() {
+        let mut fx = make_fx();
+        fx.updater.force_shader_update();
+        assert!(fx.updater.is_group_dirty(SHADER_STATE_INDEX));
+        assert!(fx.updater.current_shader.is_none());
+
+        fx.updater.set_all_dirty();
+        assert!(fx.updater.is_group_dirty(SHADER_STATE_INDEX));
+        assert!(fx.updater.is_group_dirty(RENDER_TARGET_STATE_INDEX));
+        assert!(fx.updater.current_shader.is_none());
     }
 }

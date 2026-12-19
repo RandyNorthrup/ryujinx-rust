@@ -149,6 +149,7 @@ mod tests {
     struct MinimalCtx {
         mm: MemoryManager,
         sync: SynchronizationManager,
+        caps: Capabilities,
         writes: Mutex<Vec<(i32, i32, i32)>>,
         flush_count: AtomicU32,
     }
@@ -160,6 +161,7 @@ mod tests {
             Self {
                 mm,
                 sync: SynchronizationManager::new(),
+                caps: Capabilities::default(),
                 writes: Mutex::new(Vec::new()),
                 flush_count: AtomicU32::new(0),
             }
@@ -173,8 +175,8 @@ mod tests {
         fn get_timestamp(&self) -> u64 {
             0
         }
-        fn capabilities(&self) -> Capabilities {
-            Capabilities::default()
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
         }
         fn enable_macro_hle(&self) -> bool {
             false

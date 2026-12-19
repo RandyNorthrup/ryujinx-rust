@@ -89,13 +89,18 @@ def slugify(name: str) -> str:
 def is_update_file(path: Path) -> bool:
     s = str(path).lower()
     name = path.name.lower()
+    parent_name = path.parent.name.lower()
     if path.suffix.lower() == ".xci":
         return False
     if path.stat().st_size < 512 * 1024:
         return False
     if re.search(r"0100[0-9a-f]{9}800(?![0-9a-f])", name):
         return True
-    if any(tok in name for tok in ("(update)", "update", "_v65536", "_v131072", "_v196608", "_v262144", "_v327680", "_v393216", "_v458752", "_v524288", "_v589824", "_v720896", "_v917504", "_v983040", "v262144", "v458752", "v131072", "v589824", "v720896", "v1.6.0", "upd ")):
+    if re.search(r"(?:^|[_\s\[(\-])v\d{5,}(?:$|[_\s\])\-.])", name):
+        return True
+    if any(tok in name for tok in ("(update)", "update", "v1.6.0", "upd ")):
+        return True
+    if any(tok in parent_name for tok in ("(update)", "_update_", " update ")):
         return True
     if "\\updates\\" in s and not is_dlc_file(path):
         return True
@@ -343,23 +348,43 @@ def run_game(
     peak_ram_mb = 0
     timed_out = False
     watchdog_sec = (cap_ms / 1000.0) + 45.0
+    update_skipped_mismatch = False
 
-    with out_log.open("wb") as fout, err_log.open("wb") as ferr:
-        proc = subprocess.Popen(cmd, stdout=fout, stderr=ferr)
-        while proc.poll() is None:
-            ram = get_peak_ram_mb(proc.pid)
-            if ram > peak_ram_mb:
-                peak_ram_mb = ram
-            if (time.monotonic() - t0) > watchdog_sec:
-                timed_out = True
-                proc.kill()
-                proc.wait(timeout=10)
-                break
-            time.sleep(0.4)
-        exit_code = proc.returncode
+    def _run_once(run_cmd: list[str]) -> tuple[int, int, bool, float]:
+        t_start = time.monotonic()
+        peak = 0
+        to = False
+        with out_log.open("wb") as fout, err_log.open("wb") as ferr:
+            proc = subprocess.Popen(run_cmd, stdout=fout, stderr=ferr)
+            while proc.poll() is None:
+                ram = get_peak_ram_mb(proc.pid)
+                if ram > peak:
+                    peak = ram
+                if (time.monotonic() - t_start) > watchdog_sec:
+                    to = True
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    break
+                time.sleep(0.4)
+            rc = proc.returncode
+        return rc, peak, to, round(time.monotonic() - t_start, 2)
 
-    elapsed_sec = round(time.monotonic() - t0, 2)
+    exit_code, peak_ram_mb, timed_out, elapsed_sec = _run_once(cmd)
     err_text = err_log.read_text(encoding="utf-8", errors="replace") if err_log.exists() else ""
+
+    if (
+        exit_code != 0
+        and "--update" in cmd
+        and "update title ID" in err_text
+        and "does not match base title ID" in err_text
+    ):
+        update_skipped_mismatch = True
+        idx = cmd.index("--update")
+        retry_cmd = cmd[:idx] + cmd[idx + 2 :]
+        report_path.unlink(missing_ok=True)
+        exit_code, peak_ram_mb, timed_out, elapsed_sec = _run_once(retry_cmd)
+        err_text = err_log.read_text(encoding="utf-8", errors="replace") if err_log.exists() else ""
+
     out_text = out_log.read_text(encoding="utf-8", errors="replace") if out_log.exists() else ""
 
     critical_hits = [ln.strip() for ln in err_text.splitlines() if CRITICAL_LOG_RE.search(ln)]
@@ -407,7 +432,8 @@ def run_game(
         "slug": bundle.slug,
         "name": bundle.display_name,
         "base": str(bundle.base),
-        "update": str(bundle.update) if bundle.update else None,
+        "update": str(bundle.update) if bundle.update and not update_skipped_mismatch else None,
+        "update_skipped_mismatch": update_skipped_mismatch,
         "dlc_count": len(bundle.dlcs) if include_dlcs else 0,
         "status": status,
         "exit_code": exit_code,

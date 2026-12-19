@@ -935,6 +935,8 @@ const fn is_texture_copy_complete(
         let align_width = (GOB_ALIGNMENT as i32) / bpp;
         tex.region_x == 0
             && tex.region_y == 0
+            && tex.region_z == 0
+            && tex.depth <= 1
             && tex.width == align_up(x_count as usize, align_width as usize) as i32
             && tex.height == y_count
     }
@@ -1619,6 +1621,33 @@ mod tests {
             &result,
             &[0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44],
             "the copy must use the 8-bit-masked VA (reserved upper bits ignored)"
+        );
+    }
+
+    #[test]
+    fn is_texture_copy_complete_rejects_multi_slice_and_nonzero_region_z() {
+        let mut tex = DmaTexture {
+            memory_layout: crate::engine::types::MemoryLayout { packed: 0 },
+            width: 64,
+            height: 64,
+            depth: 1,
+            region_z: 0,
+            region_x: 0,
+            region_y: 0,
+        };
+        assert!(is_texture_copy_complete(&tex, false, 4, 0, 64, 64));
+
+        tex.depth = 6;
+        assert!(
+            !is_texture_copy_complete(&tex, false, 4, 0, 64, 64),
+            "multi-slice textures (cubemaps/2D arrays) must not take the 2D complete-copy fast path"
+        );
+
+        tex.depth = 1;
+        tex.region_z = 2;
+        assert!(
+            !is_texture_copy_complete(&tex, false, 4, 0, 64, 64),
+            "non-zero region_z slice copies must not overwrite slice 0"
         );
     }
 }

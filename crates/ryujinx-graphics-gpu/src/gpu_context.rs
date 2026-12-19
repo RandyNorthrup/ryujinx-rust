@@ -11,8 +11,8 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 
 use parking_lot::{Mutex, RwLock};
@@ -108,7 +108,7 @@ pub struct GpuContext<R: Renderer> {
 
     // -- Host capabilities (lazily set) --
     /// Host hardware capabilities, populated by [`set_gpu_thread`](Self::set_gpu_thread).
-    capabilities: Mutex<Option<Capabilities>>,
+    capabilities: OnceLock<Capabilities>,
 
     // -- Dirty hacks --
     /// Enabled dirty hacks for the current title.
@@ -159,7 +159,7 @@ impl<R: Renderer> GpuContext<R> {
             modified_sequence: AtomicI64::new(0),
             config,
             gpu_thread: Mutex::new(None),
-            capabilities: Mutex::new(None),
+            capabilities: OnceLock::new(),
             dirty_hacks,
             buffer_migrations: Mutex::new(Vec::new()),
             buffer_generation: AtomicU64::new(0),
@@ -240,17 +240,16 @@ impl<R: Renderer> GpuContext<R> {
         &self.dirty_hacks
     }
 
-    /// Returns the host hardware capabilities.
+    /// Returns a reference to the host hardware capabilities.
     ///
     /// # Panics
     ///
     /// Panics if [`set_gpu_thread`](Self::set_gpu_thread) has not been called.
-    pub fn capabilities(&self) -> Capabilities {
+    #[inline]
+    pub fn capabilities(&self) -> &Capabilities {
         self.capabilities
-            .lock()
-            .as_ref()
+            .get()
             .expect("capabilities not yet initialized -- call set_gpu_thread first")
-            .clone()
     }
 
     // -----------------------------------------------------------------------
@@ -338,7 +337,7 @@ impl<R: Renderer> GpuContext<R> {
             return Arc::clone(existing);
         }
         let mut tc = TextureCache::new(Arc::clone(self), Arc::clone(physical_memory));
-        if self.capabilities.lock().is_some() {
+        if self.capabilities.get().is_some() {
             let cpu_bytes = ryujinx_common::system_interop::total_physical_memory_bytes();
             tc.initialize(cpu_bytes);
         }
@@ -652,7 +651,7 @@ impl<R: Renderer> GpuContext<R> {
     /// Sets the current thread as the GPU thread and populates host capabilities.
     pub fn set_gpu_thread(&self) {
         *self.gpu_thread.lock() = Some(thread::current().id());
-        *self.capabilities.lock() = Some(self.renderer.get_capabilities());
+        let _ = self.capabilities.set(self.renderer.get_capabilities());
     }
 
     /// Returns `true` if the current thread is the GPU thread.

@@ -487,7 +487,7 @@ where
         self.context.get_timestamp()
     }
 
-    fn capabilities(&self) -> Capabilities {
+    fn capabilities(&self) -> &Capabilities {
         self.context.capabilities()
     }
 
@@ -956,7 +956,7 @@ where
         self.channel.context.get_timestamp()
     }
 
-    fn capabilities(&self) -> Capabilities {
+    fn capabilities(&self) -> &Capabilities {
         self.channel.context.capabilities()
     }
 

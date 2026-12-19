@@ -281,6 +281,20 @@ struct PipelineState {
     /// Last `VulkanDevice::live_handles_gen()` at which all inline `textures`,
     /// `images`, `texel_buffers`, and `image_buffers` were verified live.
     validated_live_gen: u64,
+    /// Monotonic counter bumped when `uniform_buffers` changes.
+    ubo_gen: u64,
+    /// Monotonic counter bumped when `storage_buffers` changes.
+    ssbo_gen: u64,
+    /// Monotonic counter bumped when `vertex_buffers`, `vertex_attribs`, or `index_buffer` changes.
+    vb_ib_gen: u64,
+    /// Monotonic counter bumped when `texel_buffers`, `image_buffers`, or separate arrays change.
+    texel_gen: u64,
+    /// Monotonic counter bumped whenever `textures` or `texel_buffers` changes,
+    /// enabling Set 2 descriptor-key hash caching across draws.
+    textures_gen: u64,
+    /// Monotonic counter bumped whenever `images` or `image_buffers` changes,
+    /// enabling Set 3 descriptor-key hash caching across draws.
+    images_gen: u64,
 }
 
 impl Default for PipelineState {
@@ -324,6 +338,12 @@ impl Default for PipelineState {
             cached_pso: None,
             dyn_state_gen: 1,
             validated_live_gen: 0,
+            ubo_gen: 1,
+            ssbo_gen: 1,
+            vb_ib_gen: 1,
+            texel_gen: 1,
+            textures_gen: 1,
+            images_gen: 1,
         }
     }
 }
@@ -546,6 +566,7 @@ enum DrawKind {
 /// Resolved buffer handle + byte size for a binding (pre-fetched outside the
 /// recorder lock so `BufferRegistry` and `CommandRecorder` locks never nest).
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct ResolvedBindings {
     ubos: BindingMap<(vk::Buffer, u64, u64)>,
     ssbos: BindingMap<(vk::Buffer, u64, u64)>,
@@ -562,13 +583,16 @@ struct ResolvedBindings {
     /// Reusable vertex-binding / vertex-attribute keys populated on PSO misses.
     vb_bindings: Vec<VertexBindingKey>,
     attrib_keys: Vec<VertexAttribKey>,
-    /// Buffer ranges `(handle, offset, len)` that may be written on GPU
-    /// (writable SSBO/storage-texel/TF; `len == usize::MAX` marks the whole buffer).
-    gpu_written_ranges: Vec<(BufferHandle, usize, usize)>,
-    /// Every `(BufferHandle, offset, len)` referenced by this draw/dispatch
-    /// (`len == usize::MAX` marks the whole buffer) so submission ids can be
-    /// refreshed if a flush occurs between pre-resolution and command recording.
-    used_ranges: Vec<(BufferHandle, usize, usize)>,
+    /// Split per-group referenced/written buffer ranges so unchanged groups
+    /// (e.g. VBs/IB/SSBOs when only a UBO offset changes) survive intact across draws.
+    ubo_used: Vec<(BufferHandle, usize, usize)>,
+    ssbo_used: Vec<(BufferHandle, usize, usize)>,
+    ssbo_written: Vec<(BufferHandle, usize, usize)>,
+    texel_used: Vec<(BufferHandle, usize, usize)>,
+    texel_written: Vec<(BufferHandle, usize, usize)>,
+    vb_ib_used: Vec<(BufferHandle, usize, usize)>,
+    extra_used: Vec<(BufferHandle, usize, usize)>,
+    extra_written: Vec<(BufferHandle, usize, usize)>,
     /// Per-submission cache invalidation stamp (`sub_id`, `buf_resolve_gen`).
     cached_sub_id: u64,
     cached_buf_resolve_gen: u64,
@@ -580,6 +604,56 @@ struct ResolvedBindings {
     cached_vbs: Vec<Option<CachedVbEntry>>,
     /// Cached resolved index buffer (`(range, idx_ty, bucket_gen, buf, off, eff_len)`).
     cached_ib: Option<CachedIbEntry>,
+    /// Shared submission/mirror-epoch stamp for split-group fast-skip.
+    fast_sub_id: u64,
+    fast_buf_resolve_gen: u64,
+    fast_mirror_epoch: u64,
+    /// Per-group fast-skip validity & generation stamps.
+    ubo_valid: bool,
+    fast_ubo_gen: u64,
+    fast_ubo_mirror_gen: u64,
+    ssbo_valid: bool,
+    fast_ssbo_gen: u64,
+    fast_ssbo_mirror_gen: u64,
+    texel_valid: bool,
+    fast_texel_gen: u64,
+    fast_texel_mirror_gen: u64,
+    vb_ib_valid: bool,
+    fast_vb_ib_gen: u64,
+    fast_vb_ib_mirror_gen: u64,
+    fast_vb_ib_is_indexed: bool,
+    /// Monotonic counters bumped when `ubos` / `ssbos` are actually re-populated,
+    /// enabling Set 0 and Set 1 descriptor-key hash caching independently.
+    ubo_resolved_gen: u64,
+    ssbo_resolved_gen: u64,
+}
+
+impl ResolvedBindings {
+    const fn invalidate_groups(&mut self) {
+        self.ubo_valid = false;
+        self.ssbo_valid = false;
+        self.texel_valid = false;
+        self.vb_ib_valid = false;
+    }
+
+    fn mark_all_used(&self, buffers: &BufferRegistry, sub_id: u64, retired: u64) {
+        for ranges in [
+            &self.ubo_used,
+            &self.ssbo_used,
+            &self.texel_used,
+            &self.vb_ib_used,
+            &self.extra_used,
+        ] {
+            if !ranges.is_empty() {
+                buffers.mark_ranges_used(ranges, sub_id, retired);
+            }
+        }
+        for ranges in [&self.ssbo_written, &self.texel_written, &self.extra_written] {
+            if !ranges.is_empty() {
+                buffers.mark_gpu_written_ranges(ranges, sub_id, retired);
+            }
+        }
+    }
 }
 
 type CachedUboEntry = (BufferRange, u64, (vk::Buffer, u64, u64));
@@ -594,6 +668,11 @@ type IndexedQuadBuffer = (
     Option<(gpu_allocator::vulkan::Allocation, u64)>,
 );
 
+type DescSetKey = (vk::DescriptorSetLayout, u64, u64);
+type CachedSet01Key = (vk::DescriptorSetLayout, u64, DescSetKey);
+type CachedSet2Key = (vk::DescriptorSetLayout, u64, u64, DescSetKey);
+type CachedSet3Key = (vk::DescriptorSetLayout, u64, u64, u64, DescSetKey);
+
 /// Reusable descriptor-write backing buffers owned by [`DrawScratch`] to avoid
 /// per-draw heap allocations on inline/extra descriptor set misses.
 #[derive(Default)]
@@ -603,6 +682,10 @@ struct DescriptorWriteScratch {
     img_infos: Vec<vk::DescriptorImageInfo>,
     texel_views: Vec<vk::BufferView>,
     write_runs: Vec<WriteRun>,
+    last_set0: Option<CachedSet01Key>,
+    last_set1: Option<CachedSet01Key>,
+    last_set2: Option<CachedSet2Key>,
+    last_set3: Option<CachedSet3Key>,
 }
 
 /// Reusable per-draw / per-dispatch working buffers owned by [`VulkanPipeline`].
@@ -938,7 +1021,7 @@ struct QuadIndexRing {
 pub struct VulkanPipeline {
     device: Arc<VulkanDevice>,
     buffers: Arc<BufferRegistry>,
-    state: Mutex<PipelineState>,
+    state: parking_lot::Mutex<PipelineState>,
     /// Hardware counters: each rasterizing draw is bracketed with batched
     /// multi-slot counter queries and folded on report or pool wraparound.
     counters: VulkanCounters,
@@ -960,7 +1043,7 @@ pub struct VulkanPipeline {
     /// Next `u32` slot index in `cond_pred_buf` (`0..16_384`).
     cond_pred_cursor: std::sync::atomic::AtomicU32,
     /// Reusable draw/dispatch binding and descriptor-write scratch buffers.
-    scratch: Mutex<DrawScratch>,
+    scratch: parking_lot::Mutex<DrawScratch>,
 }
 
 impl Drop for VulkanPipeline {
@@ -1024,7 +1107,7 @@ impl VulkanPipeline {
         Self {
             device,
             buffers,
-            state: Mutex::new(PipelineState::default()),
+            state: parking_lot::Mutex::new(PipelineState::default()),
             counters,
             quad_ib: Mutex::new(None),
             indexed_quad_ring: Mutex::new(None),
@@ -1032,7 +1115,7 @@ impl VulkanPipeline {
             tf_counter_buf,
             cond_pred_buf,
             cond_pred_cursor: std::sync::atomic::AtomicU32::new(0),
-            scratch: Mutex::new(DrawScratch::default()),
+            scratch: parking_lot::Mutex::new(DrawScratch::default()),
         }
     }
 
@@ -1351,20 +1434,25 @@ impl VulkanPipeline {
         resolved: &mut ResolvedBindings,
     ) -> bool {
         use crate::buffer::ResolvedBufferRange;
-        let dummy_buf = self.device.dummy_buffer();
-        resolved.ubos.clear();
-        resolved.ssbos.clear();
-        resolved.vertex_buffers.clear();
-        resolved.tf_buffers.clear();
-        resolved.used_ranges.clear();
-        resolved.gpu_written_ranges.clear();
-        resolved.vb_bindings.clear();
-        resolved.attrib_keys.clear();
-        resolved.index_buffer = None;
-        resolved.indirect_buffer = None;
-        resolved.count_buffer = None;
-
+        let is_indexed = matches!(
+            kind,
+            DrawKind::Indexed { .. }
+                | DrawKind::IndexedIndirect { .. }
+                | DrawKind::IndexedIndirectCount { .. }
+        );
+        let is_simple_draw = matches!(kind, DrawKind::Direct { .. } | DrawKind::Indexed { .. });
         let buf_resolve_gen = self.device.buf_resolve_gen_fast();
+        let mirror_write_gen = self.device.mirror_write_gen_fast();
+
+        if resolved.fast_sub_id != sub_id
+            || resolved.fast_buf_resolve_gen != buf_resolve_gen
+            || resolved.fast_mirror_epoch != mirror_epoch
+        {
+            resolved.fast_sub_id = sub_id;
+            resolved.fast_buf_resolve_gen = buf_resolve_gen;
+            resolved.fast_mirror_epoch = mirror_epoch;
+            resolved.invalidate_groups();
+        }
         if resolved.cached_sub_id != sub_id || resolved.cached_buf_resolve_gen != buf_resolve_gen {
             resolved.cached_sub_id = sub_id;
             resolved.cached_buf_resolve_gen = buf_resolve_gen;
@@ -1374,316 +1462,395 @@ impl VulkanPipeline {
             resolved.cached_ib = None;
         }
 
-        let used_ranges = &mut resolved.used_ranges;
-        let gpu_written_ranges = &mut resolved.gpu_written_ranges;
-        let ubos = &mut resolved.ubos;
-        let ssbos = &mut resolved.ssbos;
-        let vb_handles = &mut resolved.vertex_buffers;
-        let cached_ubos = &mut resolved.cached_ubos;
-        let cached_ssbos = &mut resolved.cached_ssbos;
-        let cached_vbs = &mut resolved.cached_vbs;
-        let cached_ib = &mut resolved.cached_ib;
+        let need_ubos = !(resolved.ubo_valid
+            && resolved.fast_ubo_gen == state.ubo_gen
+            && (state.uniform_buffers.is_empty()
+                || resolved.fast_ubo_mirror_gen == mirror_write_gen));
+        let need_ssbos = !(resolved.ssbo_valid
+            && resolved.fast_ssbo_gen == state.ssbo_gen
+            && (state.storage_buffers.is_empty()
+                || resolved.fast_ssbo_mirror_gen == mirror_write_gen));
+        let no_texels = state.texel_buffers.is_empty()
+            && state.image_buffers.is_empty()
+            && state.separate_texture_arrays.is_empty()
+            && state.separate_image_arrays.is_empty();
+        let need_texels = !(resolved.texel_valid
+            && resolved.fast_texel_gen == state.texel_gen
+            && (no_texels || resolved.fast_texel_mirror_gen == mirror_write_gen));
+        let need_vb_ib = build_pso_keys
+            || !(resolved.vb_ib_valid
+                && resolved.fast_vb_ib_gen == state.vb_ib_gen
+                && resolved.fast_vb_ib_is_indexed == is_indexed
+                && resolved.fast_vb_ib_mirror_gen == mirror_write_gen);
+        let need_extra = !is_simple_draw || state.tf_active;
 
+        if !need_ubos && !need_ssbos && !need_texels && !need_vb_ib && !need_extra {
+            if !resolved.extra_used.is_empty()
+                || !resolved.extra_written.is_empty()
+                || !resolved.tf_buffers.is_empty()
+                || resolved.indirect_buffer.is_some()
+                || resolved.count_buffer.is_some()
+            {
+                resolved.extra_used.clear();
+                resolved.extra_written.clear();
+                resolved.tf_buffers.clear();
+                resolved.indirect_buffer = None;
+                resolved.count_buffer = None;
+            }
+            return true;
+        }
+
+        let dummy_buf = self.device.dummy_buffer();
         let mut buffers_guard: Option<crate::buffer::BufferRegistryGuard<'_>> = None;
 
-        // 1. Uniform & storage buffers.
-        for (binding, range) in state.uniform_buffers.iter() {
-            let off_usize = usize::try_from(range.offset).unwrap_or(0);
-            let bgen = self.device.mirror_bucket_gen_fast(range.handle);
-            if let Some(&(c_rng, c_bgen, (buf, off, len))) = cached_ubos.get(&binding) {
-                if c_rng == *range && c_bgen == bgen {
-                    used_ranges.push((
-                        range.handle,
-                        off_usize,
-                        usize::try_from(len).unwrap_or(usize::MAX),
-                    ));
-                    ubos.insert(binding, (buf, off, len));
-                    continue;
-                }
-            }
-            let req_usize = usize::try_from(range.size).unwrap_or(0);
-            let mark_len = if req_usize == 0 {
-                0
-            } else {
-                req_usize.min(usize::try_from(MAX_UBO_RANGE).unwrap_or(65_536))
-            };
-            let bg =
-                buffers_guard.get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-            match bg.vk_buffer_marked_range_mirrorable(range.handle, sub_id, off_usize, mark_len) {
-                Some(ResolvedBufferRange::NeedsMirrorFlush) => {
-                    resolved.cached_sub_id = 0;
-                    return false;
-                }
-                Some(ResolvedBufferRange::Mirrored { buf, offset, len }) => {
-                    let clamped_len = (len as u64).min(MAX_UBO_RANGE);
-                    if clamped_len > 0 {
-                        used_ranges.push((
+        // 1a. Uniform buffers.
+        if need_ubos {
+            resolved.ubo_valid = false;
+            resolved.ubo_resolved_gen = resolved.ubo_resolved_gen.wrapping_add(1);
+            resolved.ubos.clear();
+            resolved.ubo_used.clear();
+            let ubos = &mut resolved.ubos;
+            let ubo_used = &mut resolved.ubo_used;
+            let cached_ubos = &mut resolved.cached_ubos;
+            for (binding, range) in state.uniform_buffers.iter() {
+                let off_usize = usize::try_from(range.offset).unwrap_or(0);
+                let bgen = self.device.mirror_bucket_gen_fast(range.handle);
+                if let Some(&(c_rng, c_bgen, (buf, off, len))) = cached_ubos.get(&binding) {
+                    if c_rng == *range && c_bgen == bgen {
+                        ubo_used.push((
                             range.handle,
                             off_usize,
-                            usize::try_from(clamped_len).unwrap_or(usize::MAX),
+                            usize::try_from(len).unwrap_or(usize::MAX),
                         ));
-                        ubos.insert(binding, (buf, offset, clamped_len));
-                        cached_ubos.insert(binding, (*range, bgen, (buf, offset, clamped_len)));
+                        ubos.insert(binding, (buf, off, len));
+                        continue;
                     }
                 }
-                Some(ResolvedBufferRange::Canonical { buf, buf_size }) => {
+                let req_usize = usize::try_from(range.size).unwrap_or(0);
+                let mark_len = if req_usize == 0 {
+                    0
+                } else {
+                    req_usize.min(usize::try_from(MAX_UBO_RANGE).unwrap_or(65_536))
+                };
+                let bg = buffers_guard
+                    .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                match bg.vk_buffer_marked_range_mirrorable(
+                    range.handle,
+                    sub_id,
+                    off_usize,
+                    mark_len,
+                ) {
+                    Some(ResolvedBufferRange::NeedsMirrorFlush) => {
+                        resolved.cached_sub_id = 0;
+                        resolved.invalidate_groups();
+                        return false;
+                    }
+                    Some(ResolvedBufferRange::Mirrored { buf, offset, len }) => {
+                        let clamped_len = (len as u64).min(MAX_UBO_RANGE);
+                        if clamped_len > 0 {
+                            ubo_used.push((
+                                range.handle,
+                                off_usize,
+                                usize::try_from(clamped_len).unwrap_or(usize::MAX),
+                            ));
+                            ubos.insert(binding, (buf, offset, clamped_len));
+                            cached_ubos.insert(binding, (*range, bgen, (buf, offset, clamped_len)));
+                        }
+                    }
+                    Some(ResolvedBufferRange::Canonical { buf, buf_size }) => {
+                        let off = off_usize as u64;
+                        if off < buf_size as u64 {
+                            let avail = (buf_size as u64) - off;
+                            let req = u64::try_from(range.size).unwrap_or(0);
+                            let len =
+                                if req == 0 { avail } else { req.min(avail) }.min(MAX_UBO_RANGE);
+                            if len > 0 {
+                                ubo_used.push((
+                                    range.handle,
+                                    off_usize,
+                                    usize::try_from(len).unwrap_or(usize::MAX),
+                                ));
+                                ubos.insert(binding, (buf, off, len));
+                                cached_ubos.insert(binding, (*range, bgen, (buf, off, len)));
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            resolved.ubo_valid = true;
+            resolved.fast_ubo_gen = state.ubo_gen;
+            resolved.fast_ubo_mirror_gen = mirror_write_gen;
+        }
+
+        // 1b. Storage buffers.
+        if need_ssbos {
+            resolved.ssbo_valid = false;
+            resolved.ssbo_resolved_gen = resolved.ssbo_resolved_gen.wrapping_add(1);
+            resolved.ssbos.clear();
+            resolved.ssbo_used.clear();
+            resolved.ssbo_written.clear();
+            let ssbos = &mut resolved.ssbos;
+            let ssbo_used = &mut resolved.ssbo_used;
+            let ssbo_written = &mut resolved.ssbo_written;
+            let cached_ssbos = &mut resolved.cached_ssbos;
+            let max_ssbo_range = self.device.max_storage_buffer_range();
+            for (binding, range) in state.storage_buffers.iter() {
+                let off_usize = usize::try_from(range.offset).unwrap_or(0);
+                let bgen = self.device.mirror_bucket_gen_fast(range.handle);
+                if let Some(&(c_rng, c_bgen, (buf, off, len), mark_len)) =
+                    cached_ssbos.get(&binding)
+                {
+                    if c_rng == *range && c_bgen == bgen {
+                        ssbo_used.push((range.handle, off_usize, mark_len));
+                        if range.write {
+                            ssbo_written.push((range.handle, off_usize, mark_len));
+                        }
+                        ssbos.insert(binding, (buf, off, len));
+                        continue;
+                    }
+                }
+                let req_usize = usize::try_from(range.size).unwrap_or(0);
+                let bg = buffers_guard
+                    .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                if bg.needs_mirror_flush_range(range.handle, off_usize, 0) {
+                    resolved.cached_sub_id = 0;
+                    resolved.invalidate_groups();
+                    return false;
+                }
+                if let Some((buf, buf_size)) =
+                    bg.vk_buffer_marked_range(range.handle, sub_id, off_usize, req_usize)
+                {
                     let off = off_usize as u64;
                     if off < buf_size as u64 {
                         let avail = (buf_size as u64) - off;
-                        let req = u64::try_from(range.size).unwrap_or(0);
-                        let len = if req == 0 { avail } else { req.min(avail) }.min(MAX_UBO_RANGE);
+                        // Maxwell `LDG.E`/`STG.E` access raw 64-bit GPU VAs without bounds-checking
+                        // against `SbDescriptor.Size` in CB0, and translated Switch shaders never emit
+                        // `OpArrayLength`. Retail games (e.g. The Witcher 3's tiled light-culling
+                        // compute shaders) can populate a smaller single-element size (`0x400`) in CB0
+                        // while writing/reading the full multi-megabyte backing buffer. Expose the
+                        // full remaining backing `VkBuffer` range (capped at `maxStorageBufferRange`)
+                        // so `robustBufferAccess`/`robustBufferAccess2` and AMD SRD bounds checks
+                        // allow full in-buffer accesses while keeping out-of-buffer accesses safe.
+                        let len = avail.min(max_ssbo_range);
                         if len > 0 {
-                            used_ranges.push((
-                                range.handle,
-                                off_usize,
-                                usize::try_from(len).unwrap_or(usize::MAX),
-                            ));
-                            ubos.insert(binding, (buf, off, len));
-                            cached_ubos.insert(binding, (*range, bgen, (buf, off, len)));
+                            let mark_len = if req_usize == 0 {
+                                usize::try_from(len).unwrap_or(usize::MAX)
+                            } else {
+                                req_usize.min(usize::try_from(len).unwrap_or(usize::MAX))
+                            };
+                            ssbo_used.push((range.handle, off_usize, mark_len));
+                            if range.write {
+                                bg.mark_gpu_written_range(
+                                    range.handle,
+                                    sub_id,
+                                    off_usize,
+                                    mark_len,
+                                );
+                                ssbo_written.push((range.handle, off_usize, mark_len));
+                            }
+                            ssbos.insert(binding, (buf, off, len));
+                            cached_ssbos.insert(binding, (*range, bgen, (buf, off, len), mark_len));
                         }
                     }
                 }
-                None => {}
             }
-        }
-        let max_ssbo_range = self.device.max_storage_buffer_range();
-        for (binding, range) in state.storage_buffers.iter() {
-            let off_usize = usize::try_from(range.offset).unwrap_or(0);
-            let bgen = self.device.mirror_bucket_gen_fast(range.handle);
-            if let Some(&(c_rng, c_bgen, (buf, off, len), mark_len)) = cached_ssbos.get(&binding) {
-                if c_rng == *range && c_bgen == bgen {
-                    used_ranges.push((range.handle, off_usize, mark_len));
-                    if range.write {
-                        gpu_written_ranges.push((range.handle, off_usize, mark_len));
-                    }
-                    ssbos.insert(binding, (buf, off, len));
-                    continue;
-                }
-            }
-            let req_usize = usize::try_from(range.size).unwrap_or(0);
-            let bg =
-                buffers_guard.get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-            if bg.needs_mirror_flush_range(range.handle, off_usize, 0) {
-                resolved.cached_sub_id = 0;
-                return false;
-            }
-            if let Some((buf, buf_size)) =
-                bg.vk_buffer_marked_range(range.handle, sub_id, off_usize, req_usize)
-            {
-                let off = off_usize as u64;
-                if off < buf_size as u64 {
-                    let avail = (buf_size as u64) - off;
-                    // Maxwell `LDG.E`/`STG.E` access raw 64-bit GPU VAs without bounds-checking
-                    // against `SbDescriptor.Size` in CB0, and translated Switch shaders never emit
-                    // `OpArrayLength`. Retail games (e.g. The Witcher 3's tiled light-culling
-                    // compute shaders) can populate a smaller single-element size (`0x400`) in CB0
-                    // while writing/reading the full multi-megabyte backing buffer. Expose the
-                    // full remaining backing `VkBuffer` range (capped at `maxStorageBufferRange`)
-                    // so `robustBufferAccess`/`robustBufferAccess2` and AMD SRD bounds checks
-                    // allow full in-buffer accesses while keeping out-of-buffer accesses safe.
-                    let len = avail.min(max_ssbo_range);
-                    if len > 0 {
-                        let mark_len = if req_usize == 0 {
-                            usize::try_from(len).unwrap_or(usize::MAX)
-                        } else {
-                            req_usize.min(usize::try_from(len).unwrap_or(usize::MAX))
-                        };
-                        used_ranges.push((range.handle, off_usize, mark_len));
-                        if range.write {
-                            bg.mark_gpu_written_range(range.handle, sub_id, off_usize, mark_len);
-                            gpu_written_ranges.push((range.handle, off_usize, mark_len));
-                        }
-                        ssbos.insert(binding, (buf, off, len));
-                        cached_ssbos.insert(binding, (*range, bgen, (buf, off, len), mark_len));
-                    }
-                }
-            }
+            resolved.ssbo_valid = true;
+            resolved.fast_ssbo_gen = state.ssbo_gen;
+            resolved.fast_ssbo_mirror_gen = mirror_write_gen;
         }
 
-        // 1b. Texel-buffer & storage-texel-buffer backing stores (inline and
+        // 1c. Texel-buffer & storage-texel-buffer backing stores (inline and
         //     separate Set 4+ arrays). Marking them whole guarantees `set_data`
         //     never overwrites mapped buffer memory via CPU memcpy while active
         //     or in-flight draws still sample the `VkBufferView`.
-        for &(_, bh) in state.texel_buffers.values() {
-            if bh != BufferHandle::NULL {
-                let bg = buffers_guard
-                    .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                if bg.needs_mirror_flush_whole(bh) {
-                    resolved.cached_sub_id = 0;
-                    return false;
-                }
-                bg.mark_whole_used(bh, sub_id);
-                used_ranges.push((bh, 0, usize::MAX));
-            }
-        }
-        for &(_, bh) in state.image_buffers.values() {
-            if bh != BufferHandle::NULL {
-                let bg = buffers_guard
-                    .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                if bg.needs_mirror_flush_whole(bh) {
-                    resolved.cached_sub_id = 0;
-                    return false;
-                }
-                bg.mark_whole_used(bh, sub_id);
-                bg.mark_gpu_written(bh, sub_id);
-                used_ranges.push((bh, 0, usize::MAX));
-                gpu_written_ranges.push((bh, 0, usize::MAX));
-            }
-        }
-        for (_, _, has_bufs, slots) in state.separate_texture_arrays.values() {
-            if !*has_bufs {
-                continue;
-            }
-            for slot in slots.values() {
-                if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+        if need_texels {
+            resolved.texel_valid = false;
+            resolved.texel_used.clear();
+            resolved.texel_written.clear();
+            let texel_used = &mut resolved.texel_used;
+            let texel_written = &mut resolved.texel_written;
+            for &(_, bh) in state.texel_buffers.values() {
+                if bh != BufferHandle::NULL {
                     let bg = buffers_guard
                         .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    if bg.needs_mirror_flush_whole(slot.buffer_handle) {
+                    if bg.needs_mirror_flush_whole(bh) {
                         resolved.cached_sub_id = 0;
+                        resolved.invalidate_groups();
                         return false;
                     }
-                    bg.mark_whole_used(slot.buffer_handle, sub_id);
-                    used_ranges.push((slot.buffer_handle, 0, usize::MAX));
+                    bg.mark_whole_used(bh, sub_id);
+                    texel_used.push((bh, 0, usize::MAX));
                 }
             }
-        }
-        for (_, _, has_bufs, slots) in state.separate_image_arrays.values() {
-            if !*has_bufs {
-                continue;
-            }
-            for slot in slots.values() {
-                if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+            for &(_, bh) in state.image_buffers.values() {
+                if bh != BufferHandle::NULL {
                     let bg = buffers_guard
                         .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    if bg.needs_mirror_flush_whole(slot.buffer_handle) {
+                    if bg.needs_mirror_flush_whole(bh) {
                         resolved.cached_sub_id = 0;
+                        resolved.invalidate_groups();
                         return false;
                     }
-                    bg.mark_whole_used(slot.buffer_handle, sub_id);
-                    bg.mark_gpu_written(slot.buffer_handle, sub_id);
-                    used_ranges.push((slot.buffer_handle, 0, usize::MAX));
-                    gpu_written_ranges.push((slot.buffer_handle, 0, usize::MAX));
+                    bg.mark_whole_used(bh, sub_id);
+                    bg.mark_gpu_written(bh, sub_id);
+                    texel_used.push((bh, 0, usize::MAX));
+                    texel_written.push((bh, 0, usize::MAX));
                 }
             }
-        }
-
-        // 2. Vertex buffers & attributes (C# PipelineBase convention: binding 0
-        //    is reserved for the zeroed dummy buffer, guest VB `i` -> binding `i + 1`).
-        let vb_bindings = &mut resolved.vb_bindings;
-        let attrib_keys = &mut resolved.attrib_keys;
-        let mut valid_vb_mask: u64 = 0;
-
-        if !state.vertex_attribs.is_empty() {
-            if cached_vbs.len() < state.vertex_buffers.len() {
-                cached_vbs.resize(state.vertex_buffers.len(), None);
-            }
-            for (i, vb) in state.vertex_buffers.iter().enumerate() {
-                if vb.buffer.handle == BufferHandle::NULL {
+            for (_, _, has_bufs, slots) in state.separate_texture_arrays.values() {
+                if !*has_bufs {
                     continue;
                 }
-                let off_usize = usize::try_from(vb.buffer.offset).unwrap_or(0);
-                let bgen = self.device.mirror_bucket_gen_fast(vb.buffer.handle);
-                let resolved_vb = if let Some((c_rng, c_bgen, buf, off, eff_len)) = cached_vbs[i]
-                    && c_rng == vb.buffer
-                    && c_bgen == bgen
-                {
-                    used_ranges.push((vb.buffer.handle, off_usize, eff_len));
-                    Some((buf, off))
-                } else {
-                    let req_usize = usize::try_from(vb.buffer.size).unwrap_or(0);
-                    let bg = buffers_guard
-                        .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    match bg.vk_buffer_marked_range_mirrorable(
-                        vb.buffer.handle,
-                        sub_id,
-                        off_usize,
-                        req_usize,
-                    ) {
-                        Some(ResolvedBufferRange::NeedsMirrorFlush) => {
+                for slot in slots.values() {
+                    if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+                        let bg = buffers_guard
+                            .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                        if bg.needs_mirror_flush_whole(slot.buffer_handle) {
                             resolved.cached_sub_id = 0;
+                            resolved.invalidate_groups();
                             return false;
                         }
-                        Some(ResolvedBufferRange::Mirrored { buf, offset, len }) => {
-                            used_ranges.push((vb.buffer.handle, off_usize, len));
-                            cached_vbs[i] = Some((vb.buffer, bgen, buf, offset, len));
-                            Some((buf, offset))
-                        }
-                        Some(ResolvedBufferRange::Canonical { buf, buf_size }) => {
-                            let eff_len = if req_usize == 0 {
-                                buf_size.saturating_sub(off_usize)
-                            } else {
-                                req_usize
-                            };
-                            used_ranges.push((vb.buffer.handle, off_usize, eff_len));
-                            let off = off_usize as u64;
-                            let pair = if off < buf_size as u64 {
-                                (buf, off)
-                            } else {
-                                (dummy_buf, 0)
-                            };
-                            cached_vbs[i] = Some((vb.buffer, bgen, pair.0, pair.1, eff_len));
-                            Some(pair)
-                        }
-                        None => None,
-                    }
-                };
-                if let Some((bound_buf, bound_off)) = resolved_vb {
-                    let slot = u32::try_from(i + 1).unwrap_or(1);
-                    if build_pso_keys {
-                        let stride = u32::try_from(vb.stride).unwrap_or(0);
-                        let (rate, divisor) = if vb.divisor != 0 {
-                            (
-                                vk::VertexInputRate::INSTANCE,
-                                u32::try_from(vb.divisor).unwrap_or(1).max(1),
-                            )
-                        } else {
-                            (vk::VertexInputRate::VERTEX, 1)
-                        };
-                        vb_bindings.push(VertexBindingKey {
-                            binding: slot,
-                            stride,
-                            input_rate_raw: rate.as_raw(),
-                            divisor,
-                        });
-                    }
-                    vb_handles.push((slot, bound_buf, bound_off));
-                    if slot < 64 {
-                        valid_vb_mask |= 1u64 << slot;
+                        bg.mark_whole_used(slot.buffer_handle, sub_id);
+                        texel_used.push((slot.buffer_handle, 0, usize::MAX));
                     }
                 }
             }
-        }
-
-        let mut needs_zero_binding = false;
-        if build_pso_keys {
-            for (loc, a) in state.vertex_attribs.iter().enumerate() {
-                let vk_fmt = self.device.vertex_vk_format(a.format);
-                if vk_fmt == vk::Format::UNDEFINED {
+            for (_, _, has_bufs, slots) in state.separate_image_arrays.values() {
+                if !*has_bufs {
                     continue;
                 }
-                let location = u32::try_from(loc).unwrap_or(0);
-                if a.is_zero {
-                    needs_zero_binding = true;
-                    attrib_keys.push(VertexAttribKey {
-                        location,
-                        binding: 0,
-                        format_raw: vk_fmt.as_raw(),
-                        offset: 0,
-                    });
-                } else {
-                    let target_slot = u32::try_from(a.buffer_index)
-                        .ok()
-                        .and_then(|idx| idx.checked_add(1));
-                    if let Some(slot) =
-                        target_slot.filter(|&s| s < 64 && (valid_vb_mask & (1u64 << s)) != 0)
+                for slot in slots.values() {
+                    if slot.is_buffer && slot.buffer_handle != BufferHandle::NULL {
+                        let bg = buffers_guard
+                            .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                        if bg.needs_mirror_flush_whole(slot.buffer_handle) {
+                            resolved.cached_sub_id = 0;
+                            resolved.invalidate_groups();
+                            return false;
+                        }
+                        bg.mark_whole_used(slot.buffer_handle, sub_id);
+                        bg.mark_gpu_written(slot.buffer_handle, sub_id);
+                        texel_used.push((slot.buffer_handle, 0, usize::MAX));
+                        texel_written.push((slot.buffer_handle, 0, usize::MAX));
+                    }
+                }
+            }
+            resolved.texel_valid = true;
+            resolved.fast_texel_gen = state.texel_gen;
+            resolved.fast_texel_mirror_gen = mirror_write_gen;
+        }
+
+        // 2 & 3. Vertex buffers, attributes, and index buffer.
+        let mut uint8_expand: Option<(BufferHandle, u64, u64)> = None;
+        if need_vb_ib {
+            resolved.vb_ib_valid = false;
+            resolved.vertex_buffers.clear();
+            resolved.vb_bindings.clear();
+            resolved.attrib_keys.clear();
+            resolved.vb_ib_used.clear();
+            resolved.index_buffer = None;
+
+            let vb_handles = &mut resolved.vertex_buffers;
+            let vb_bindings = &mut resolved.vb_bindings;
+            let attrib_keys = &mut resolved.attrib_keys;
+            let vb_ib_used = &mut resolved.vb_ib_used;
+            let cached_vbs = &mut resolved.cached_vbs;
+            let cached_ib = &mut resolved.cached_ib;
+            let mut valid_vb_mask: u64 = 0;
+
+            if !state.vertex_attribs.is_empty() {
+                if cached_vbs.len() < state.vertex_buffers.len() {
+                    cached_vbs.resize(state.vertex_buffers.len(), None);
+                }
+                for (i, vb) in state.vertex_buffers.iter().enumerate() {
+                    if vb.buffer.handle == BufferHandle::NULL {
+                        continue;
+                    }
+                    let off_usize = usize::try_from(vb.buffer.offset).unwrap_or(0);
+                    let bgen = self.device.mirror_bucket_gen_fast(vb.buffer.handle);
+                    let resolved_vb = if let Some((c_rng, c_bgen, buf, off, eff_len)) =
+                        cached_vbs[i]
+                        && c_rng == vb.buffer
+                        && c_bgen == bgen
                     {
-                        attrib_keys.push(VertexAttribKey {
-                            location,
-                            binding: slot,
-                            format_raw: vk_fmt.as_raw(),
-                            offset: u32::try_from(a.offset).unwrap_or(0),
-                        });
+                        vb_ib_used.push((vb.buffer.handle, off_usize, eff_len));
+                        Some((buf, off))
                     } else {
+                        let req_usize = usize::try_from(vb.buffer.size).unwrap_or(0);
+                        let bg = buffers_guard
+                            .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                        match bg.vk_buffer_marked_range_mirrorable(
+                            vb.buffer.handle,
+                            sub_id,
+                            off_usize,
+                            req_usize,
+                        ) {
+                            Some(ResolvedBufferRange::NeedsMirrorFlush) => {
+                                resolved.cached_sub_id = 0;
+                                resolved.invalidate_groups();
+                                return false;
+                            }
+                            Some(ResolvedBufferRange::Mirrored { buf, offset, len }) => {
+                                vb_ib_used.push((vb.buffer.handle, off_usize, len));
+                                cached_vbs[i] = Some((vb.buffer, bgen, buf, offset, len));
+                                Some((buf, offset))
+                            }
+                            Some(ResolvedBufferRange::Canonical { buf, buf_size }) => {
+                                let eff_len = if req_usize == 0 {
+                                    buf_size.saturating_sub(off_usize)
+                                } else {
+                                    req_usize
+                                };
+                                vb_ib_used.push((vb.buffer.handle, off_usize, eff_len));
+                                let off = off_usize as u64;
+                                let pair = if off < buf_size as u64 {
+                                    (buf, off)
+                                } else {
+                                    (dummy_buf, 0)
+                                };
+                                cached_vbs[i] = Some((vb.buffer, bgen, pair.0, pair.1, eff_len));
+                                Some(pair)
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some((bound_buf, bound_off)) = resolved_vb {
+                        let slot = u32::try_from(i + 1).unwrap_or(1);
+                        if build_pso_keys {
+                            let stride = u32::try_from(vb.stride).unwrap_or(0);
+                            let (rate, divisor) = if vb.divisor != 0 {
+                                (
+                                    vk::VertexInputRate::INSTANCE,
+                                    u32::try_from(vb.divisor).unwrap_or(1).max(1),
+                                )
+                            } else {
+                                (vk::VertexInputRate::VERTEX, 1)
+                            };
+                            vb_bindings.push(VertexBindingKey {
+                                binding: slot,
+                                stride,
+                                input_rate_raw: rate.as_raw(),
+                                divisor,
+                            });
+                        }
+                        vb_handles.push((slot, bound_buf, bound_off));
+                        if slot < 64 {
+                            valid_vb_mask |= 1u64 << slot;
+                        }
+                    }
+                }
+            }
+
+            let mut needs_zero_binding = false;
+            if build_pso_keys {
+                for (loc, a) in state.vertex_attribs.iter().enumerate() {
+                    let vk_fmt = self.device.vertex_vk_format(a.format);
+                    if vk_fmt == vk::Format::UNDEFINED {
+                        continue;
+                    }
+                    let location = u32::try_from(loc).unwrap_or(0);
+                    if a.is_zero {
                         needs_zero_binding = true;
                         attrib_keys.push(VertexAttribKey {
                             location,
@@ -1691,201 +1858,236 @@ impl VulkanPipeline {
                             format_raw: vk_fmt.as_raw(),
                             offset: 0,
                         });
+                    } else {
+                        let target_slot = u32::try_from(a.buffer_index)
+                            .ok()
+                            .and_then(|idx| idx.checked_add(1));
+                        if let Some(slot) =
+                            target_slot.filter(|&s| s < 64 && (valid_vb_mask & (1u64 << s)) != 0)
+                        {
+                            attrib_keys.push(VertexAttribKey {
+                                location,
+                                binding: slot,
+                                format_raw: vk_fmt.as_raw(),
+                                offset: u32::try_from(a.offset).unwrap_or(0),
+                            });
+                        } else {
+                            needs_zero_binding = true;
+                            attrib_keys.push(VertexAttribKey {
+                                location,
+                                binding: 0,
+                                format_raw: vk_fmt.as_raw(),
+                                offset: 0,
+                            });
+                        }
+                    }
+                }
+            } else {
+                for a in &state.vertex_attribs {
+                    if a.is_zero {
+                        needs_zero_binding = true;
+                        break;
+                    }
+                    let target_slot = u32::try_from(a.buffer_index)
+                        .ok()
+                        .and_then(|idx| idx.checked_add(1));
+                    if target_slot.is_none_or(|s| s >= 64 || (valid_vb_mask & (1u64 << s)) == 0) {
+                        needs_zero_binding = true;
+                        break;
                     }
                 }
             }
-        } else {
-            for a in &state.vertex_attribs {
-                if a.is_zero {
-                    needs_zero_binding = true;
-                    break;
+
+            if needs_zero_binding {
+                if build_pso_keys {
+                    vb_bindings.insert(
+                        0,
+                        VertexBindingKey {
+                            binding: 0,
+                            stride: 0,
+                            input_rate_raw: vk::VertexInputRate::VERTEX.as_raw(),
+                            divisor: 1,
+                        },
+                    );
                 }
-                let target_slot = u32::try_from(a.buffer_index)
-                    .ok()
-                    .and_then(|idx| idx.checked_add(1));
-                if target_slot.is_none_or(|s| s >= 64 || (valid_vb_mask & (1u64 << s)) == 0) {
-                    needs_zero_binding = true;
-                    break;
+                vb_handles.insert(0, (0, dummy_buf, 0));
+            }
+
+            let mut index_buffer = None;
+            if is_indexed {
+                if let Some((range, idx_ty)) = state.index_buffer {
+                    let off_usize = usize::try_from(range.offset).unwrap_or(0);
+                    let req_usize = usize::try_from(range.size).unwrap_or(0);
+                    let vk_ty = index_type_to_vk(idx_ty);
+                    let needs_u8_cpu = vk_ty == vk::IndexType::UINT8_KHR
+                        && !self.device.index_type_uint8_supported();
+                    if needs_u8_cpu {
+                        let bg = buffers_guard
+                            .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                        if bg.needs_mirror_flush_range(range.handle, off_usize, req_usize) {
+                            resolved.cached_sub_id = 0;
+                            resolved.invalidate_groups();
+                            return false;
+                        }
+                        if let Some((_, buf_size)) =
+                            bg.vk_buffer_marked_range(range.handle, sub_id, off_usize, req_usize)
+                        {
+                            let eff_len = if req_usize == 0 {
+                                buf_size.saturating_sub(off_usize)
+                            } else {
+                                req_usize
+                            };
+                            vb_ib_used.push((range.handle, off_usize, eff_len));
+                            let off = off_usize as u64;
+                            if off < buf_size as u64 {
+                                let byte_len = u64::try_from(range.size)
+                                    .unwrap_or(0)
+                                    .min((buf_size as u64) - off);
+                                uint8_expand = Some((range.handle, off, byte_len));
+                            }
+                        }
+                    } else if let Some((c_rng, c_ty, c_bgen, buf, off, eff_len)) = *cached_ib
+                        && c_rng == range
+                        && c_ty == idx_ty
+                        && c_bgen == self.device.mirror_bucket_gen_fast(range.handle)
+                    {
+                        vb_ib_used.push((range.handle, off_usize, eff_len));
+                        index_buffer = Some((buf, off, vk_ty));
+                    } else {
+                        let bgen = self.device.mirror_bucket_gen_fast(range.handle);
+                        let bg = buffers_guard
+                            .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                        match bg.vk_buffer_marked_range_mirrorable(
+                            range.handle,
+                            sub_id,
+                            off_usize,
+                            req_usize,
+                        ) {
+                            Some(ResolvedBufferRange::NeedsMirrorFlush) => {
+                                resolved.cached_sub_id = 0;
+                                resolved.invalidate_groups();
+                                return false;
+                            }
+                            Some(ResolvedBufferRange::Mirrored { buf, offset, len }) => {
+                                vb_ib_used.push((range.handle, off_usize, len));
+                                index_buffer = Some((buf, offset, vk_ty));
+                                *cached_ib = Some((range, idx_ty, bgen, buf, offset, len));
+                            }
+                            Some(ResolvedBufferRange::Canonical { buf, buf_size }) => {
+                                let eff_len = if req_usize == 0 {
+                                    buf_size.saturating_sub(off_usize)
+                                } else {
+                                    req_usize
+                                };
+                                vb_ib_used.push((range.handle, off_usize, eff_len));
+                                let off = off_usize as u64;
+                                if off < buf_size as u64 {
+                                    index_buffer = Some((buf, off, vk_ty));
+                                    *cached_ib = Some((range, idx_ty, bgen, buf, off, eff_len));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
                 }
+            }
+            resolved.index_buffer = index_buffer;
+            if uint8_expand.is_none() {
+                resolved.vb_ib_valid = true;
+                resolved.fast_vb_ib_gen = state.vb_ib_gen;
+                resolved.fast_vb_ib_mirror_gen = mirror_write_gen;
+                resolved.fast_vb_ib_is_indexed = is_indexed;
             }
         }
 
-        if needs_zero_binding {
-            if build_pso_keys {
-                vb_bindings.insert(
-                    0,
-                    VertexBindingKey {
-                        binding: 0,
-                        stride: 0,
-                        input_rate_raw: vk::VertexInputRate::VERTEX.as_raw(),
-                        divisor: 1,
-                    },
-                );
-            }
-            vb_handles.insert(0, (0, dummy_buf, 0));
-        }
-
-        // 3. Index buffer (for indexed draw kinds).
-        let is_indexed = matches!(
-            kind,
-            DrawKind::Indexed { .. }
-                | DrawKind::IndexedIndirect { .. }
-                | DrawKind::IndexedIndirectCount { .. }
-        );
-        let mut uint8_expand: Option<(BufferHandle, u64, u64)> = None;
-        let mut index_buffer = None;
-        if is_indexed {
-            if let Some((range, idx_ty)) = state.index_buffer {
-                let off_usize = usize::try_from(range.offset).unwrap_or(0);
-                let req_usize = usize::try_from(range.size).unwrap_or(0);
-                let vk_ty = index_type_to_vk(idx_ty);
-                let needs_u8_cpu =
-                    vk_ty == vk::IndexType::UINT8_KHR && !self.device.index_type_uint8_supported();
-                if needs_u8_cpu {
+        // 4 & 5. Indirect, count, and transform-feedback buffers.
+        resolved.extra_used.clear();
+        resolved.extra_written.clear();
+        resolved.tf_buffers.clear();
+        if need_extra {
+            let extra_used = &mut resolved.extra_used;
+            let extra_written = &mut resolved.extra_written;
+            resolved.indirect_buffer = match kind {
+                DrawKind::Indirect { buffer }
+                | DrawKind::IndexedIndirect { buffer }
+                | DrawKind::IndirectCount { buffer, .. }
+                | DrawKind::IndexedIndirectCount { buffer, .. } => {
+                    let off_usize = usize::try_from(buffer.offset).unwrap_or(0);
+                    let req_usize = usize::try_from(buffer.size).unwrap_or(0);
                     let bg = buffers_guard
                         .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    if bg.needs_mirror_flush_range(range.handle, off_usize, req_usize) {
+                    if bg.needs_mirror_flush_range(buffer.handle, off_usize, req_usize) {
                         resolved.cached_sub_id = 0;
+                        resolved.invalidate_groups();
                         return false;
                     }
-                    if let Some((_, buf_size)) =
-                        bg.vk_buffer_marked_range(range.handle, sub_id, off_usize, req_usize)
+                    bg.vk_buffer_marked_range(buffer.handle, sub_id, off_usize, req_usize)
+                        .map(|(b, buf_size)| {
+                            let eff_len = if req_usize == 0 {
+                                buf_size.saturating_sub(off_usize)
+                            } else {
+                                req_usize
+                            };
+                            extra_used.push((buffer.handle, off_usize, eff_len));
+                            (b, off_usize as u64)
+                        })
+                }
+                DrawKind::Direct { .. } | DrawKind::Indexed { .. } => None,
+            };
+            resolved.count_buffer = match kind {
+                DrawKind::IndirectCount { count_buffer, .. }
+                | DrawKind::IndexedIndirectCount { count_buffer, .. } => {
+                    let off_usize = usize::try_from(count_buffer.offset).unwrap_or(0);
+                    let req_usize = usize::try_from(count_buffer.size).unwrap_or(0).max(4);
+                    let bg = buffers_guard
+                        .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                    if bg.needs_mirror_flush_range(count_buffer.handle, off_usize, req_usize) {
+                        resolved.cached_sub_id = 0;
+                        resolved.invalidate_groups();
+                        return false;
+                    }
+                    bg.vk_buffer_marked_range(count_buffer.handle, sub_id, off_usize, req_usize)
+                        .map(|(b, _)| {
+                            extra_used.push((count_buffer.handle, off_usize, req_usize));
+                            (b, off_usize as u64)
+                        })
+                }
+                _ => None,
+            };
+
+            if state.tf_active {
+                for r in &state.tf_buffers {
+                    let off_usize = usize::try_from(r.offset).unwrap_or(0);
+                    let req_usize = usize::try_from(r.size).unwrap_or(0);
+                    let bg = buffers_guard
+                        .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
+                    if bg.needs_mirror_flush_range(r.handle, off_usize, req_usize) {
+                        resolved.cached_sub_id = 0;
+                        resolved.invalidate_groups();
+                        return false;
+                    }
+                    if let Some((b, buf_size)) =
+                        bg.vk_buffer_marked_range(r.handle, sub_id, off_usize, req_usize)
                     {
                         let eff_len = if req_usize == 0 {
                             buf_size.saturating_sub(off_usize)
                         } else {
                             req_usize
                         };
-                        used_ranges.push((range.handle, off_usize, eff_len));
-                        let off = off_usize as u64;
-                        if off < buf_size as u64 {
-                            let byte_len = u64::try_from(range.size)
-                                .unwrap_or(0)
-                                .min((buf_size as u64) - off);
-                            uint8_expand = Some((range.handle, off, byte_len));
-                        }
-                    }
-                } else if let Some((c_rng, c_ty, c_bgen, buf, off, eff_len)) = *cached_ib
-                    && c_rng == range
-                    && c_ty == idx_ty
-                    && c_bgen == self.device.mirror_bucket_gen_fast(range.handle)
-                {
-                    used_ranges.push((range.handle, off_usize, eff_len));
-                    index_buffer = Some((buf, off, vk_ty));
-                } else {
-                    let bgen = self.device.mirror_bucket_gen_fast(range.handle);
-                    let bg = buffers_guard
-                        .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                    match bg.vk_buffer_marked_range_mirrorable(
-                        range.handle,
-                        sub_id,
-                        off_usize,
-                        req_usize,
-                    ) {
-                        Some(ResolvedBufferRange::NeedsMirrorFlush) => {
-                            resolved.cached_sub_id = 0;
-                            return false;
-                        }
-                        Some(ResolvedBufferRange::Mirrored { buf, offset, len }) => {
-                            used_ranges.push((range.handle, off_usize, len));
-                            index_buffer = Some((buf, offset, vk_ty));
-                            *cached_ib = Some((range, idx_ty, bgen, buf, offset, len));
-                        }
-                        Some(ResolvedBufferRange::Canonical { buf, buf_size }) => {
-                            let eff_len = if req_usize == 0 {
-                                buf_size.saturating_sub(off_usize)
-                            } else {
-                                req_usize
-                            };
-                            used_ranges.push((range.handle, off_usize, eff_len));
-                            let off = off_usize as u64;
-                            if off < buf_size as u64 {
-                                index_buffer = Some((buf, off, vk_ty));
-                                *cached_ib = Some((range, idx_ty, bgen, buf, off, eff_len));
-                            }
-                        }
-                        None => {}
+                        extra_used.push((r.handle, off_usize, eff_len));
+                        bg.mark_gpu_written_range(r.handle, sub_id, off_usize, eff_len);
+                        extra_written.push((r.handle, off_usize, eff_len));
+                        resolved.tf_buffers.push((
+                            b,
+                            off_usize as u64,
+                            u64::try_from(r.size).unwrap_or(0),
+                        ));
                     }
                 }
             }
-        }
-
-        // 4. Indirect & parameter count buffers.
-        resolved.indirect_buffer = match kind {
-            DrawKind::Indirect { buffer }
-            | DrawKind::IndexedIndirect { buffer }
-            | DrawKind::IndirectCount { buffer, .. }
-            | DrawKind::IndexedIndirectCount { buffer, .. } => {
-                let off_usize = usize::try_from(buffer.offset).unwrap_or(0);
-                let req_usize = usize::try_from(buffer.size).unwrap_or(0);
-                let bg = buffers_guard
-                    .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                if bg.needs_mirror_flush_range(buffer.handle, off_usize, req_usize) {
-                    resolved.cached_sub_id = 0;
-                    return false;
-                }
-                bg.vk_buffer_marked_range(buffer.handle, sub_id, off_usize, req_usize)
-                    .map(|(b, buf_size)| {
-                        let eff_len = if req_usize == 0 {
-                            buf_size.saturating_sub(off_usize)
-                        } else {
-                            req_usize
-                        };
-                        used_ranges.push((buffer.handle, off_usize, eff_len));
-                        (b, off_usize as u64)
-                    })
-            }
-            DrawKind::Direct { .. } | DrawKind::Indexed { .. } => None,
-        };
-        resolved.count_buffer = match kind {
-            DrawKind::IndirectCount { count_buffer, .. }
-            | DrawKind::IndexedIndirectCount { count_buffer, .. } => {
-                let off_usize = usize::try_from(count_buffer.offset).unwrap_or(0);
-                let req_usize = usize::try_from(count_buffer.size).unwrap_or(0).max(4);
-                let bg = buffers_guard
-                    .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                if bg.needs_mirror_flush_range(count_buffer.handle, off_usize, req_usize) {
-                    resolved.cached_sub_id = 0;
-                    return false;
-                }
-                bg.vk_buffer_marked_range(count_buffer.handle, sub_id, off_usize, req_usize)
-                    .map(|(b, _)| {
-                        used_ranges.push((count_buffer.handle, off_usize, req_usize));
-                        (b, off_usize as u64)
-                    })
-            }
-            _ => None,
-        };
-
-        // 5. Transform-feedback buffers.
-        if state.tf_active {
-            for r in &state.tf_buffers {
-                let off_usize = usize::try_from(r.offset).unwrap_or(0);
-                let req_usize = usize::try_from(r.size).unwrap_or(0);
-                let bg = buffers_guard
-                    .get_or_insert_with(|| self.buffers.lock_guard(retired, mirror_epoch));
-                if bg.needs_mirror_flush_range(r.handle, off_usize, req_usize) {
-                    resolved.cached_sub_id = 0;
-                    return false;
-                }
-                if let Some((b, buf_size)) =
-                    bg.vk_buffer_marked_range(r.handle, sub_id, off_usize, req_usize)
-                {
-                    let eff_len = if req_usize == 0 {
-                        buf_size.saturating_sub(off_usize)
-                    } else {
-                        req_usize
-                    };
-                    used_ranges.push((r.handle, off_usize, eff_len));
-                    bg.mark_gpu_written_range(r.handle, sub_id, off_usize, eff_len);
-                    gpu_written_ranges.push((r.handle, off_usize, eff_len));
-                    resolved.tf_buffers.push((
-                        b,
-                        off_usize as u64,
-                        u64::try_from(r.size).unwrap_or(0),
-                    ));
-                }
-            }
+        } else {
+            resolved.indirect_buffer = None;
+            resolved.count_buffer = None;
         }
 
         drop(buffers_guard);
@@ -1921,11 +2123,10 @@ impl VulkanPipeline {
                     crate::cb_pool::DeferredResource::Buffer(stg, Some(alloc)),
                     expanded.len() as u64,
                 );
-                index_buffer = Some((stg, 0, vk::IndexType::UINT16));
+                resolved.index_buffer = Some((stg, 0, vk::IndexType::UINT16));
             }
         }
 
-        resolved.index_buffer = index_buffer;
         true
     }
 
@@ -2305,6 +2506,7 @@ impl VulkanPipeline {
         let push_desc_loader = self.device.push_descriptor_loader();
 
         let cur_live_gen = self.device.live_handles_gen();
+        rec.sync_persistent_buf_delete_gen(self.device.buf_delete_gen_fast());
         for (set_idx, specs) in layout_entry.key.sets.iter().enumerate() {
             if specs.is_empty() {
                 continue;
@@ -2315,6 +2517,29 @@ impl VulkanPipeline {
             let skip_live_check = !is_extra_set && state.validated_live_gen == cur_live_gen;
             let use_push =
                 set_idx == 0 && layout_entry.set0_is_push_descriptor && push_desc_loader.is_some();
+            let update_after_bind = layout_entry
+                .set_update_after_bind
+                .get(set_idx)
+                .copied()
+                .unwrap_or(false);
+            let is_persistent_img_set = !is_extra_set
+                && !use_push
+                && !update_after_bind
+                && (set_idx == 2 || set_idx == 3)
+                && specs.iter().all(|s| {
+                    !matches!(
+                        s.descriptor_type(),
+                        vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER
+                    )
+                });
+            let is_persistent_ssbo_set = !is_extra_set
+                && !use_push
+                && !update_after_bind
+                && set_idx == 1
+                && specs
+                    .iter()
+                    .all(|s| s.descriptor_type() == vk::DescriptorType::STORAGE_BUFFER);
+            let is_persistent_eligible = is_persistent_img_set || is_persistent_ssbo_set;
             let sep_tex = if is_extra_set {
                 state
                     .separate_texture_arrays
@@ -2332,15 +2557,51 @@ impl VulkanPipeline {
                 None
             };
 
+            let set_layout = layout_entry.set_layouts[set_idx];
             let (extra_cache_key, inline_cache_key) = if is_extra_set {
                 (
                     Self::descriptor_set_cache_key(layout_entry, state, resolved, set_idx),
                     None,
                 )
             } else {
-                (
-                    None,
-                    Some(Self::inline_descriptor_set_key(
+                let fast_key = match set_idx {
+                    0 if specs
+                        .iter()
+                        .all(|s| s.descriptor_type() == vk::DescriptorType::UNIFORM_BUFFER) =>
+                    {
+                        desc.last_set0
+                            .filter(|&(l, rgen, _)| {
+                                l == set_layout && rgen == resolved.ubo_resolved_gen
+                            })
+                            .map(|(_, _, k)| k)
+                    }
+                    1 if is_persistent_ssbo_set => desc
+                        .last_set1
+                        .filter(|&(l, rgen, _)| {
+                            l == set_layout && rgen == resolved.ssbo_resolved_gen
+                        })
+                        .map(|(_, _, k)| k),
+                    2 if is_persistent_img_set => desc
+                        .last_set2
+                        .filter(|&(l, tgen, lgen, _)| {
+                            l == set_layout && tgen == state.textures_gen && lgen == cur_live_gen
+                        })
+                        .map(|(_, _, _, k)| k),
+                    3 if is_persistent_img_set => desc
+                        .last_set3
+                        .filter(|&(l, igen, tgen, lgen, _)| {
+                            l == set_layout
+                                && igen == state.images_gen
+                                && tgen == state.textures_gen
+                                && lgen == cur_live_gen
+                        })
+                        .map(|(_, _, _, _, k)| k),
+                    _ => None,
+                };
+                let key = if let Some(k) = fast_key {
+                    k
+                } else {
+                    let computed = Self::inline_descriptor_set_key(
                         layout_entry,
                         specs,
                         state,
@@ -2353,8 +2614,37 @@ impl VulkanPipeline {
                         dummy_view,
                         dummy_sampler,
                         dummy_bv,
-                    )),
-                )
+                    );
+                    match set_idx {
+                        0 if specs
+                            .iter()
+                            .all(|s| s.descriptor_type() == vk::DescriptorType::UNIFORM_BUFFER) =>
+                        {
+                            desc.last_set0 =
+                                Some((set_layout, resolved.ubo_resolved_gen, computed));
+                        }
+                        1 if is_persistent_ssbo_set => {
+                            desc.last_set1 =
+                                Some((set_layout, resolved.ssbo_resolved_gen, computed));
+                        }
+                        2 if is_persistent_img_set => {
+                            desc.last_set2 =
+                                Some((set_layout, state.textures_gen, cur_live_gen, computed));
+                        }
+                        3 if is_persistent_img_set => {
+                            desc.last_set3 = Some((
+                                set_layout,
+                                state.images_gen,
+                                state.textures_gen,
+                                cur_live_gen,
+                                computed,
+                            ));
+                        }
+                        _ => {}
+                    }
+                    computed
+                };
+                (None, Some(key))
             };
 
             let set = if use_push {
@@ -2371,7 +2661,15 @@ impl VulkanPipeline {
                 vk::DescriptorSet::null()
             } else {
                 let cached_hit = extra_cache_key.map_or_else(
-                    || inline_cache_key.and_then(|key| rec.get_cached_inline_set(key)),
+                    || {
+                        inline_cache_key.and_then(|key| {
+                            if is_persistent_eligible {
+                                rec.get_persistent_set(key)
+                            } else {
+                                rec.get_cached_inline_set(key)
+                            }
+                        })
+                    },
                     |key| rec.get_cached_extra_set(key),
                 );
 
@@ -2384,7 +2682,7 @@ impl VulkanPipeline {
                     ) {
                         let sets = [cached_set];
                         // SAFETY: `cmd` is recording; `cached_set` was allocated and
-                        // populated in this command buffer slot for this exact layout.
+                        // populated for this exact layout and remains live for this submission.
                         unsafe {
                             dev.cmd_bind_descriptor_sets(
                                 cmd,
@@ -2400,11 +2698,6 @@ impl VulkanPipeline {
                 }
 
                 let min_desc = specs.iter().map(|s| s.count.max(1)).max().unwrap_or(1);
-                let update_after_bind = layout_entry
-                    .set_update_after_bind
-                    .get(set_idx)
-                    .copied()
-                    .unwrap_or(false);
                 let required_counts = &mut desc.required_counts;
                 required_counts.clear();
                 for spec in specs {
@@ -2417,13 +2710,22 @@ impl VulkanPipeline {
                         required_counts.push((ty, cnt));
                     }
                 }
-                let allocated = rec.allocate_descriptor_set(
-                    &self.device,
-                    layout_entry.set_layouts[set_idx],
-                    min_desc,
-                    update_after_bind,
-                    required_counts,
-                )?;
+                let allocated = if is_persistent_eligible {
+                    rec.allocate_persistent_descriptor_set(
+                        &self.device,
+                        set_layout,
+                        min_desc,
+                        required_counts,
+                    )?
+                } else {
+                    rec.allocate_descriptor_set(
+                        &self.device,
+                        set_layout,
+                        min_desc,
+                        update_after_bind,
+                        required_counts,
+                    )?
+                };
                 if ryujinx_common::performance_counter::perf_prof::enabled() {
                     ryujinx_common::performance_counter::perf_prof::record_vk_desc_alloc();
                 }
@@ -3231,7 +3533,12 @@ impl VulkanPipeline {
                 if let Some(key) = extra_cache_key {
                     rec.insert_cached_extra_set(key, set);
                 } else if let Some(key) = inline_cache_key {
-                    rec.insert_cached_inline_set(key, set);
+                    if is_persistent_eligible {
+                        rec.record_persistent_refs(img_infos, texel_views, buf_infos);
+                        rec.insert_persistent_set(key, set);
+                    } else {
+                        rec.insert_cached_inline_set(key, set);
+                    }
                 }
                 if rec.should_bind_descriptor_set(
                     bind_point,
@@ -3264,7 +3571,7 @@ impl VulkanPipeline {
         let prof = ryujinx_common::performance_counter::perf_prof::enabled();
         let draw_t0 = prof.then(std::time::Instant::now);
         // 1. Borrow pipeline state directly without cloning its HashMaps/Vecs.
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
 
         if !state.modules.iter().any(|(s, _)| *s == ShaderStage::Vertex) {
             return;
@@ -3380,7 +3687,7 @@ impl VulkanPipeline {
             },
         );
 
-        let mut scratch = self.scratch.lock().expect("draw scratch");
+        let mut scratch = self.scratch.lock();
         let rbuf_t0 = prof.then(std::time::Instant::now);
         let mirror_epoch = self.device.mirror_epoch_fast();
         if !self.resolve_buffers_for_draw(
@@ -4231,13 +4538,7 @@ impl VulkanPipeline {
         drop(rec);
 
         if actual_sub_id != sub_id {
-            self.buffers
-                .mark_ranges_used(&resolved.used_ranges, actual_sub_id, actual_retired);
-            self.buffers.mark_gpu_written_ranges(
-                &resolved.gpu_written_ranges,
-                actual_sub_id,
-                actual_retired,
-            );
+            resolved.mark_all_used(&self.buffers, actual_sub_id, actual_retired);
             if direct_quad_ib.is_some() {
                 let quad_ib = *self.quad_ib.lock().expect("quad_ib lock");
                 if let Some((_, handle)) = quad_ib {
@@ -4480,6 +4781,17 @@ const fn stencil_face_to_vk(
     }
 }
 
+/// Fieldwise equality for `vk::StencilOpState` (does not derive `PartialEq` in `ash`).
+const fn stencil_op_eq(a: vk::StencilOpState, b: vk::StencilOpState) -> bool {
+    a.fail_op.as_raw() == b.fail_op.as_raw()
+        && a.pass_op.as_raw() == b.pass_op.as_raw()
+        && a.depth_fail_op.as_raw() == b.depth_fail_op.as_raw()
+        && a.compare_op.as_raw() == b.compare_op.as_raw()
+        && a.compare_mask == b.compare_mask
+        && a.write_mask == b.write_mask
+        && a.reference == b.reference
+}
+
 /// Map a GAL [`BlendDescriptor`] to [`BlendState`] (preserving write mask/logic op).
 const fn blend_descriptor_to_vk(blend: &BlendDescriptor) -> BlendState {
     BlendState {
@@ -4522,8 +4834,12 @@ impl Pipeline for VulkanPipeline {
     type TextureArray = VulkanTextureArray;
 
     fn set_program(&self, program: &Self::Program) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.program_id = program.id();
+        let mut state = self.state.lock();
+        let pid = program.id();
+        if pid != 0 && state.program_id == pid {
+            return;
+        }
+        state.program_id = pid;
         state.modules = program.modules().to_vec();
         state.layout_entry = program.layout_entry();
         state.cached_pso = None;
@@ -4534,7 +4850,7 @@ impl Pipeline for VulkanPipeline {
         colors: &[Option<&Self::Texture>],
         depth_stencil: Option<&Self::Texture>,
     ) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         state.cached_fb = None;
         state.cached_pso = None;
         state.colors.clear();
@@ -4601,7 +4917,7 @@ impl Pipeline for VulkanPipeline {
         let Ok(att_idx) = usize::try_from(index) else {
             return;
         };
-        let state = self.state.lock().expect("pipeline state");
+        let state = self.state.lock();
         let Some(att) = state.colors.get(att_idx).and_then(Option::as_ref) else {
             return;
         };
@@ -4843,7 +5159,7 @@ impl Pipeline for VulkanPipeline {
         stencil_value: i32,
         stencil_mask: i32,
     ) {
-        let state = self.state.lock().expect("pipeline state");
+        let state = self.state.lock();
         let Some(ds) = &state.depth_stencil_target else {
             return;
         };
@@ -5218,7 +5534,7 @@ impl Pipeline for VulkanPipeline {
         if gx == 0 || gy == 0 || gz == 0 {
             return;
         }
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         let Some(comp) = state
             .modules
             .iter()
@@ -5254,7 +5570,7 @@ impl Pipeline for VulkanPipeline {
         let sub_id = self.device.current_submission_id_fast();
         let retired = self.device.retired_submission_id_fast();
         let mirror_epoch = self.device.mirror_epoch_fast();
-        let mut scratch = self.scratch.lock().expect("draw scratch");
+        let mut scratch = self.scratch.lock();
         let _ = self.resolve_buffers_for_draw(
             &state,
             &DrawKind::Direct {
@@ -5350,24 +5666,21 @@ impl Pipeline for VulkanPipeline {
         drop(state);
 
         if actual_sub_id != sub_id {
-            self.buffers.mark_ranges_used(
-                &scratch.resolved.used_ranges,
-                actual_sub_id,
-                actual_retired,
-            );
-            self.buffers.mark_gpu_written_ranges(
-                &scratch.resolved.gpu_written_ranges,
-                actual_sub_id,
-                actual_retired,
-            );
+            scratch
+                .resolved
+                .mark_all_used(&self.buffers, actual_sub_id, actual_retired);
         }
         drop(scratch);
     }
 
     fn set_primitive_topology(&self, topology: PrimitiveTopology) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let vk_topo = topology_to_vk(topology);
+        let mut state = self.state.lock();
+        if state.raw_topology == Some(topology) && state.topology == Some(vk_topo) {
+            return;
+        }
         state.raw_topology = Some(topology);
-        state.topology = Some(topology_to_vk(topology));
+        state.topology = Some(vk_topo);
         state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
     }
 
@@ -5378,25 +5691,57 @@ impl Pipeline for VulkanPipeline {
         if idx >= MAX_COLOR_ATTACHMENTS {
             return;
         }
-        let mut state = self.state.lock().expect("pipeline state");
-        let write_mask = state.blends[idx].write_mask;
         let mapped = blend_descriptor_to_vk(&blend);
+        let mut state = self.state.lock();
+        let cur = &state.blends[idx];
+        let pso_changed = cur.enable != mapped.enable
+            || cur.src_color != mapped.src_color
+            || cur.dst_color != mapped.dst_color
+            || cur.color_op != mapped.color_op
+            || cur.src_alpha != mapped.src_alpha
+            || cur.dst_alpha != mapped.dst_alpha
+            || cur.alpha_op != mapped.alpha_op;
+        let const_changed = state.blend_constant[0].to_bits() != mapped.constant[0].to_bits()
+            || state.blend_constant[1].to_bits() != mapped.constant[1].to_bits()
+            || state.blend_constant[2].to_bits() != mapped.constant[2].to_bits()
+            || state.blend_constant[3].to_bits() != mapped.constant[3].to_bits();
+        if !pso_changed && !const_changed {
+            return;
+        }
+        let write_mask = state.blends[idx].write_mask;
         state.blend_constant = mapped.constant;
         state.blends[idx] = mapped;
         state.blends[idx].write_mask = write_mask;
-        state.cached_pso = None;
-        state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
+        if pso_changed {
+            state.cached_pso = None;
+        }
+        if const_changed {
+            state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
+        }
     }
 
     fn set_blend_state_advanced(&self, _blend: AdvancedBlendDescriptor) {}
 
     fn set_depth_bias(&self, enables: PolygonModeMask, factor: f32, units: f32, clamp: f32) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.rasterizer.depth_bias = (!enables.is_empty()).then_some(crate::device::DepthBias {
+        let new_bias = (!enables.is_empty()).then_some(crate::device::DepthBias {
             slope_factor: factor,
             constant_factor: units,
             clamp,
         });
+        let mut state = self.state.lock();
+        let same = match (state.rasterizer.depth_bias, new_bias) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.slope_factor.to_bits() == b.slope_factor.to_bits()
+                    && a.constant_factor.to_bits() == b.constant_factor.to_bits()
+                    && a.clamp.to_bits() == b.clamp.to_bits()
+            }
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        state.rasterizer.depth_bias = new_bias;
         if !self.device.extended_dynamic_state2_supported() {
             state.cached_pso = None;
         }
@@ -5404,22 +5749,36 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn set_depth_clamp(&self, clamp: bool) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.rasterizer.depth_clamp == clamp {
+            return;
+        }
         state.rasterizer.depth_clamp = clamp;
         state.cached_pso = None;
     }
 
     fn set_depth_mode(&self, mode: DepthMode) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.rasterizer.negative_one_to_one = matches!(mode, DepthMode::MinusOneToOne);
+        let neg = matches!(mode, DepthMode::MinusOneToOne);
+        let mut state = self.state.lock();
+        if state.rasterizer.negative_one_to_one == neg {
+            return;
+        }
+        state.rasterizer.negative_one_to_one = neg;
         state.cached_pso = None;
     }
 
     fn set_depth_test(&self, depth_test: DepthTestDescriptor) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let compare = compare_op_to_vk(depth_test.func);
+        let mut state = self.state.lock();
+        if state.depth_stencil.depth_test == depth_test.test_enable
+            && state.depth_stencil.depth_write == depth_test.write_enable
+            && state.depth_stencil.depth_compare == compare
+        {
+            return;
+        }
         state.depth_stencil.depth_test = depth_test.test_enable;
         state.depth_stencil.depth_write = depth_test.write_enable;
-        state.depth_stencil.depth_compare = compare_op_to_vk(depth_test.func);
+        state.depth_stencil.depth_compare = compare;
         if !self.device.extended_dynamic_state_supported() {
             state.cached_pso = None;
         }
@@ -5427,12 +5786,16 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn set_face_culling(&self, enable: bool, face: Face) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.rasterizer.cull_mode = if enable {
+        let cull = if enable {
             cull_mode_to_vk(face)
         } else {
             vk::CullModeFlags::NONE
         };
+        let mut state = self.state.lock();
+        if state.rasterizer.cull_mode == cull {
+            return;
+        }
+        state.rasterizer.cull_mode = cull;
         if !self.device.extended_dynamic_state_supported() {
             state.cached_pso = None;
         }
@@ -5440,8 +5803,12 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn set_front_face(&self, front_face: FrontFace) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.rasterizer.front_face = front_face_to_vk(front_face);
+        let ff = front_face_to_vk(front_face);
+        let mut state = self.state.lock();
+        if state.rasterizer.front_face == ff {
+            return;
+        }
+        state.rasterizer.front_face = ff;
         if !self.device.extended_dynamic_state_supported() {
             state.cached_pso = None;
         }
@@ -5451,28 +5818,44 @@ impl Pipeline for VulkanPipeline {
     fn set_alpha_test(&self, _enable: bool, _reference: f32, _op: CompareOp) {}
 
     fn set_line_parameters(&self, width: f32, _smooth: bool) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.rasterizer.line_width.to_bits() == width.to_bits() {
+            return;
+        }
         state.rasterizer.line_width = width;
         state.cached_pso = None;
     }
 
     fn set_logic_op_state(&self, enable: bool, op: LogicalOp) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let vk_op = logic_op_to_vk(op);
+        let mut state = self.state.lock();
+        if state.logic_op_enable == enable && state.logic_op == vk_op {
+            return;
+        }
         state.logic_op_enable = enable;
-        state.logic_op = logic_op_to_vk(op);
+        state.logic_op = vk_op;
         state.cached_pso = None;
     }
 
     fn set_multisample_state(&self, multisample: MultisampleDescriptor) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.alpha_to_coverage_enable == multisample.alpha_to_coverage_enable
+            && state.alpha_to_one_enable == multisample.alpha_to_one_enable
+        {
+            return;
+        }
         state.alpha_to_coverage_enable = multisample.alpha_to_coverage_enable;
         state.alpha_to_one_enable = multisample.alpha_to_one_enable;
         state.cached_pso = None;
     }
 
     fn set_patch_parameters(&self, vertices: i32, _outer_level: &[f32], _inner_level: &[f32]) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.patch_control_points = u32::try_from(vertices).unwrap_or(1).max(1);
+        let cp = u32::try_from(vertices).unwrap_or(1).max(1);
+        let mut state = self.state.lock();
+        if state.patch_control_points == cp {
+            return;
+        }
+        state.patch_control_points = cp;
         state.cached_pso = None;
     }
 
@@ -5486,41 +5869,58 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn set_polygon_mode(&self, front_mode: PolygonMode, _back_mode: PolygonMode) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.rasterizer.polygon_mode = polygon_mode_to_vk(front_mode);
+        let mode = polygon_mode_to_vk(front_mode);
+        let mut state = self.state.lock();
+        if state.rasterizer.polygon_mode == mode {
+            return;
+        }
+        state.rasterizer.polygon_mode = mode;
         state.cached_pso = None;
     }
 
     fn set_primitive_restart(&self, enable: bool, _index: i32) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.primitive_restart == enable {
+            return;
+        }
         state.primitive_restart = enable;
         state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
     }
 
     fn set_rasterizer_discard(&self, discard: bool) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.rasterizer.discard == discard {
+            return;
+        }
         state.rasterizer.discard = discard;
         state.cached_pso = None;
         state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
     }
 
     fn set_render_target_color_masks(&self, component_mask: &[u32]) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        let mut changed = false;
         for (i, &mask) in component_mask
             .iter()
             .take(MAX_COLOR_ATTACHMENTS)
             .enumerate()
         {
-            state.blends[i].write_mask = vk::ColorComponentFlags::from_raw(mask & 0xF);
+            let new_mask = vk::ColorComponentFlags::from_raw(mask & 0xF);
+            if state.blends[i].write_mask != new_mask {
+                state.blends[i].write_mask = new_mask;
+                changed = true;
+            }
         }
-        state.cached_pso = None;
+        if changed {
+            state.cached_pso = None;
+        }
     }
 
     fn set_scissors(&self, regions: &[Rectangle<i32>]) {
-        let mut state = self.state.lock().expect("pipeline state");
-        state.clear_scissor = regions.first().copied();
-        state.scissors.clear();
-        for r in regions.iter().take(16) {
+        let new_clear = regions.first().copied();
+        let mut buf = [vk::Rect2D::default(); 16];
+        let count = regions.len().min(16);
+        for (dst, r) in buf.iter_mut().zip(regions.iter().take(count)) {
             let x = r.x.max(0);
             let y = r.y.max(0);
             let width = if r.x < 0 {
@@ -5533,14 +5933,21 @@ impl Pipeline for VulkanPipeline {
             } else {
                 r.height.max(0)
             };
-            state.scissors.push(vk::Rect2D {
+            *dst = vk::Rect2D {
                 offset: vk::Offset2D { x, y },
                 extent: vk::Extent2D {
                     width: u32::try_from(width).unwrap_or(0),
                     height: u32::try_from(height).unwrap_or(0),
                 },
-            });
+            };
         }
+        let mut state = self.state.lock();
+        if state.clear_scissor == new_clear && state.scissors.as_slice() == &buf[..count] {
+            return;
+        }
+        state.clear_scissor = new_clear;
+        state.scissors.clear();
+        state.scissors.extend_from_slice(&buf[..count]);
         state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
     }
 
@@ -5563,7 +5970,13 @@ impl Pipeline for VulkanPipeline {
             stencil_test.back_func_mask,
             stencil_test.back_mask,
         );
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.depth_stencil.stencil_test == stencil_test.test_enable
+            && stencil_op_eq(state.depth_stencil.stencil_front, front)
+            && stencil_op_eq(state.depth_stencil.stencil_back, back)
+        {
+            return;
+        }
         state.depth_stencil.stencil_test = stencil_test.test_enable;
         state.depth_stencil.stencil_front = front;
         state.depth_stencil.stencil_back = back;
@@ -5576,14 +5989,21 @@ impl Pipeline for VulkanPipeline {
     fn set_user_clip_distance(&self, _index: i32, _enable_clip: bool) {}
 
     fn set_vertex_attribs(&self, vertex_attribs: &[VertexAttribDescriptor]) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.vertex_attribs.as_slice() == vertex_attribs {
+            return;
+        }
         state.vertex_attribs.clear();
         state.vertex_attribs.extend_from_slice(vertex_attribs);
         state.cached_pso = None;
+        state.vb_ib_gen = state.vb_ib_gen.wrapping_add(1);
     }
 
     fn set_vertex_buffers(&self, vertex_buffers: &[VertexBufferDescriptor]) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        if state.vertex_buffers.as_slice() == vertex_buffers {
+            return;
+        }
         let layout_changed = state.vertex_buffers.len() != vertex_buffers.len()
             || state
                 .vertex_buffers
@@ -5600,6 +6020,7 @@ impl Pipeline for VulkanPipeline {
         if layout_changed {
             state.cached_pso = None;
         }
+        state.vb_ib_gen = state.vb_ib_gen.wrapping_add(1);
     }
 
     fn set_viewports(&self, viewports: &[Viewport]) {
@@ -5623,28 +6044,63 @@ impl Pipeline for VulkanPipeline {
                 max_depth: v.depth_far.clamp(0.0, 1.0),
             };
         }
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        let same = state.viewports.len() == count
+            && state.viewports.iter().zip(&buf[..count]).all(|(a, b)| {
+                a.x.to_bits() == b.x.to_bits()
+                    && a.y.to_bits() == b.y.to_bits()
+                    && a.width.to_bits() == b.width.to_bits()
+                    && a.height.to_bits() == b.height.to_bits()
+                    && a.min_depth.to_bits() == b.min_depth.to_bits()
+                    && a.max_depth.to_bits() == b.max_depth.to_bits()
+            });
+        if same {
+            return;
+        }
         state.viewports.clear();
         state.viewports.extend_from_slice(&buf[..count]);
         state.dyn_state_gen = state.dyn_state_gen.wrapping_add(1);
     }
 
     fn set_index_buffer(&self, buffer: BufferRange, index_type: IndexType) {
-        self.state.lock().expect("pipeline state").index_buffer = Some((buffer, index_type));
+        let mut state = self.state.lock();
+        let next = Some((buffer, index_type));
+        if state.index_buffer == next {
+            return;
+        }
+        state.index_buffer = next;
+        state.vb_ib_gen = state.vb_ib_gen.wrapping_add(1);
     }
 
     fn set_image(&self, _stage: ShaderStage, binding: i32, texture: &Self::Texture) {
         let Ok(binding) = u32::try_from(binding) else {
             return;
         };
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         let (bv, bh) = texture.buffer_view_and_handle();
         if bv == vk::BufferView::null() {
-            state.image_buffers.remove(&binding);
-            state.images.insert(binding, texture.storage_view());
+            let sv = texture.storage_view();
+            let had_buf = state.image_buffers.get(&binding).is_some();
+            if !had_buf && state.images.get(&binding).copied() == Some(sv) {
+                return;
+            }
+            if had_buf {
+                state.image_buffers.remove(&binding);
+                state.texel_gen = state.texel_gen.wrapping_add(1);
+            }
+            state.images.insert(binding, sv);
+            state.images_gen = state.images_gen.wrapping_add(1);
         } else {
-            state.images.remove(&binding);
+            let had_img = state.images.get(&binding).is_some();
+            if !had_img && state.image_buffers.get(&binding).copied() == Some((bv, bh)) {
+                return;
+            }
+            if had_img {
+                state.images.remove(&binding);
+            }
             state.image_buffers.insert(binding, (bv, bh));
+            state.images_gen = state.images_gen.wrapping_add(1);
+            state.texel_gen = state.texel_gen.wrapping_add(1);
         }
     }
 
@@ -5652,7 +6108,7 @@ impl Pipeline for VulkanPipeline {
         let Ok(base) = u32::try_from(binding) else {
             return;
         };
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         state.validated_live_gen = 0;
         for (i, slot) in array.snapshot().into_iter().enumerate() {
             let b = base.saturating_add(u32::try_from(i).unwrap_or(0));
@@ -5670,17 +6126,19 @@ impl Pipeline for VulkanPipeline {
                 state.images.insert(b, slot.image_view);
             }
         }
+        state.images_gen = state.images_gen.wrapping_add(1);
+        state.texel_gen = state.texel_gen.wrapping_add(1);
     }
 
     fn set_image_array_separate(&self, _stage: ShaderStage, set: i32, array: &Self::ImageArray) {
         let Ok(set_idx) = u32::try_from(set) else {
             return;
         };
-        self.state
-            .lock()
-            .expect("pipeline state")
+        let mut state = self.state.lock();
+        state
             .separate_image_arrays
             .insert(set_idx, array.snapshot_arc());
+        state.texel_gen = state.texel_gen.wrapping_add(1);
     }
 
     fn set_texture_and_sampler(
@@ -5693,18 +6151,33 @@ impl Pipeline for VulkanPipeline {
         let Ok(binding) = u32::try_from(binding) else {
             return;
         };
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         let (bv, bh) = texture.buffer_view_and_handle();
         if bv == vk::BufferView::null() {
-            state.texel_buffers.remove(&binding);
             let sampler_handle =
                 sampler.map_or_else(|| self.device.dummy_sampler(), VulkanSampler::handle);
-            state
-                .textures
-                .insert(binding, (texture.sampled_view(), sampler_handle));
+            let pair = (texture.sampled_view(), sampler_handle);
+            let had_buf = state.texel_buffers.get(&binding).is_some();
+            if !had_buf && state.textures.get(&binding).copied() == Some(pair) {
+                return;
+            }
+            if had_buf {
+                state.texel_buffers.remove(&binding);
+                state.texel_gen = state.texel_gen.wrapping_add(1);
+            }
+            state.textures.insert(binding, pair);
+            state.textures_gen = state.textures_gen.wrapping_add(1);
         } else {
-            state.textures.remove(&binding);
+            let had_tex = state.textures.get(&binding).is_some();
+            if !had_tex && state.texel_buffers.get(&binding).copied() == Some((bv, bh)) {
+                return;
+            }
+            if had_tex {
+                state.textures.remove(&binding);
+            }
             state.texel_buffers.insert(binding, (bv, bh));
+            state.textures_gen = state.textures_gen.wrapping_add(1);
+            state.texel_gen = state.texel_gen.wrapping_add(1);
         }
     }
 
@@ -5712,16 +6185,27 @@ impl Pipeline for VulkanPipeline {
         let Ok(binding) = u32::try_from(binding) else {
             return;
         };
-        let mut state = self.state.lock().expect("pipeline state");
-        state.textures.remove(&binding);
-        state.texel_buffers.remove(&binding);
+        let mut state = self.state.lock();
+        let had_tex = state.textures.get(&binding).is_some();
+        let had_buf = state.texel_buffers.get(&binding).is_some();
+        if !had_tex && !had_buf {
+            return;
+        }
+        if had_tex {
+            state.textures.remove(&binding);
+        }
+        if had_buf {
+            state.texel_buffers.remove(&binding);
+            state.texel_gen = state.texel_gen.wrapping_add(1);
+        }
+        state.textures_gen = state.textures_gen.wrapping_add(1);
     }
 
     fn set_texture_array(&self, _stage: ShaderStage, binding: i32, array: &Self::TextureArray) {
         let Ok(base) = u32::try_from(binding) else {
             return;
         };
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         state.validated_live_gen = 0;
         for (i, slot) in array.snapshot().into_iter().enumerate() {
             let b = base.saturating_add(u32::try_from(i).unwrap_or(0));
@@ -5741,6 +6225,8 @@ impl Pipeline for VulkanPipeline {
                 state.textures.insert(b, (slot.image_view, slot.sampler));
             }
         }
+        state.textures_gen = state.textures_gen.wrapping_add(1);
+        state.texel_gen = state.texel_gen.wrapping_add(1);
     }
 
     fn set_texture_array_separate(
@@ -5752,43 +6238,59 @@ impl Pipeline for VulkanPipeline {
         let Ok(set_idx) = u32::try_from(set) else {
             return;
         };
-        self.state
-            .lock()
-            .expect("pipeline state")
+        let mut state = self.state.lock();
+        state
             .separate_texture_arrays
             .insert(set_idx, array.snapshot_arc());
+        state.texel_gen = state.texel_gen.wrapping_add(1);
     }
 
     fn set_storage_buffers(&self, buffers: &[BufferAssignment]) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        let mut changed = false;
         for a in buffers {
             let Ok(binding) = u32::try_from(a.binding) else {
                 continue;
             };
             if a.range.handle == BufferHandle::NULL {
-                state.storage_buffers.remove(&binding);
-            } else {
+                if state.storage_buffers.get(&binding).is_some() {
+                    state.storage_buffers.remove(&binding);
+                    changed = true;
+                }
+            } else if state.storage_buffers.get(&binding).copied() != Some(a.range) {
                 state.storage_buffers.insert(binding, a.range);
+                changed = true;
             }
+        }
+        if changed {
+            state.ssbo_gen = state.ssbo_gen.wrapping_add(1);
         }
     }
 
     fn set_uniform_buffers(&self, buffers: &[BufferAssignment]) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
+        let mut changed = false;
         for a in buffers {
             let Ok(binding) = u32::try_from(a.binding) else {
                 continue;
             };
             if a.range.handle == BufferHandle::NULL {
-                state.uniform_buffers.remove(&binding);
-            } else {
+                if state.uniform_buffers.get(&binding).is_some() {
+                    state.uniform_buffers.remove(&binding);
+                    changed = true;
+                }
+            } else if state.uniform_buffers.get(&binding).copied() != Some(a.range) {
                 state.uniform_buffers.insert(binding, a.range);
+                changed = true;
             }
+        }
+        if changed {
+            state.ubo_gen = state.ubo_gen.wrapping_add(1);
         }
     }
 
     fn set_transform_feedback_buffers(&self, buffers: &[BufferRange]) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         state.tf_buffers = buffers.to_vec();
         state.tf_has_counter_data = false;
     }
@@ -5894,7 +6396,7 @@ impl Pipeline for VulkanPipeline {
             return;
         }
         let rt_info = {
-            let state = self.state.lock().expect("pipeline state");
+            let state = self.state.lock();
             state.colors.first().and_then(Option::as_ref).map(|c| {
                 (
                     c.image,
@@ -5986,11 +6488,11 @@ impl Pipeline for VulkanPipeline {
     }
 
     fn begin_transform_feedback(&self, _topology: PrimitiveTopology) {
-        self.state.lock().expect("pipeline state").tf_active = true;
+        self.state.lock().tf_active = true;
     }
 
     fn end_transform_feedback(&self) {
-        let mut state = self.state.lock().expect("pipeline state");
+        let mut state = self.state.lock();
         state.tf_active = false;
         state.tf_has_counter_data = false;
     }
@@ -9034,9 +9536,9 @@ mod tests {
         // 3. `set_texture_and_sampler` accepts `None` sampler (binds dummy sampler)
         //    and `unbind_texture` removes the binding cleanly.
         pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &rt0, None);
-        assert!(pipeline.state.lock().unwrap().textures.contains_key(&0));
+        assert!(pipeline.state.lock().textures.contains_key(&0));
         pipeline.unbind_texture(ShaderStage::Fragment, 0);
-        assert!(!pipeline.state.lock().unwrap().textures.contains_key(&0));
+        assert!(!pipeline.state.lock().textures.contains_key(&0));
 
         // 4. `Target::TextureBuffer` `set_storage` creates and caches a live `VkBufferView`.
         let buf_info = TextureCreateInfo {
@@ -9067,21 +9569,13 @@ mod tests {
             pipeline
                 .state
                 .lock()
-                .unwrap()
                 .texel_buffers
                 .get(&2)
                 .map(|&(bv, _)| bv),
             Some(bv1)
         );
         pipeline.unbind_texture(ShaderStage::Vertex, 2);
-        assert!(
-            !pipeline
-                .state
-                .lock()
-                .unwrap()
-                .texel_buffers
-                .contains_key(&2)
-        );
+        assert!(!pipeline.state.lock().texel_buffers.contains_key(&2));
 
         drop(tex_buf);
         buffers.clear(&device);
@@ -9110,7 +9604,7 @@ mod tests {
             BufferRange::with_write(handle, 1024, 0x400, true),
         )]);
 
-        let state = pipeline.state.lock().expect("pipeline state");
+        let state = pipeline.state.lock();
         let mut resolved = super::ResolvedBindings::default();
         let _ = pipeline.resolve_buffers_for_draw(
             &state,

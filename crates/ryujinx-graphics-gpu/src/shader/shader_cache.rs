@@ -119,7 +119,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         let disk_cache_path = Self::get_disk_cache_path(&context);
         let host_storage = DiskCacheHostStorage::new(disk_cache_path.clone());
 
-        let capabilities = context.capabilities();
+        let capabilities = context.capabilities().clone();
         let cache_writer = if host_storage.cache_enabled() {
             // Create a separate storage instance for the writer.
             let writer_storage = DiskCacheHostStorage::new(disk_cache_path.clone());
@@ -206,7 +206,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     /// This should be called once during GPU initialization.
     pub fn initialize(&mut self, cancelled: Arc<AtomicBool>) {
         if self.disk_cache_host_storage.cache_enabled() {
-            let capabilities = Arc::new(self.context.capabilities());
+            let capabilities = Arc::new(self.context.capabilities().clone());
 
             let state_cb: Arc<StateChangeCallback> =
                 if let Some(ref cb) = self.state_change_callback {

@@ -533,6 +533,13 @@ pub struct VulkanDevice {
     /// a mid-render-pass mirror is recorded on that buffer so mirroring UBO ring
     /// buffer A never evicts unrelated cached VBs/IB/UBOs in `ResolvedBindings`.
     mirror_bucket_gen: [std::sync::atomic::AtomicU64; 64],
+    /// Global atomic counter bumped whenever any buffer records a mid-pass mirror,
+    /// enabling O(1) unchanged-binding fast-skip in `resolve_buffers_for_draw`.
+    mirror_write_gen_atomic: std::sync::atomic::AtomicU64,
+    /// Monotonic counter bumped only when a `VkBuffer` is actually deleted or
+    /// the registry is cleared (never on mid-pass mirror flushes), allowing
+    /// cross-frame persistent Set 1 (SSBO) descriptor sets to remain valid.
+    buf_delete_gen_atomic: std::sync::atomic::AtomicU64,
     /// Optional Vulkan 1.2 timeline semaphore signaled monotonically with each
     /// submitted command buffer's `sub_id`, enabling lock-free cross-thread
     /// `wait_sync` / `wait_submission` without stalling `GPU.MainThread` on
@@ -1390,6 +1397,8 @@ impl VulkanDevice {
             mirror_epoch_atomic: std::sync::atomic::AtomicU64::new(1),
             buf_resolve_gen_atomic: std::sync::atomic::AtomicU64::new(1),
             mirror_bucket_gen: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(1)),
+            mirror_write_gen_atomic: std::sync::atomic::AtomicU64::new(1),
+            buf_delete_gen_atomic: std::sync::atomic::AtomicU64::new(1),
             timeline_sem,
             live_handles: parking_lot::Mutex::new(initial_live),
             sampler_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -2633,12 +2642,37 @@ impl VulkanDevice {
         self.mirror_bucket_gen[bucket].load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Lock-free counter bumped whenever a `VkBuffer` is deleted or cleared.
+    #[inline]
+    #[must_use]
+    pub(crate) fn buf_delete_gen_fast(&self) -> u64 {
+        self.buf_delete_gen_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Bump the buffer-deletion generation (invalidating persistent buffer descriptor sets).
+    #[inline]
+    pub(crate) fn bump_buf_delete_gen(&self) {
+        self.buf_delete_gen_atomic
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Lock-free global mid-pass mirror write counter.
+    #[inline]
+    #[must_use]
+    pub(crate) fn mirror_write_gen_fast(&self) -> u64 {
+        self.mirror_write_gen_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Bump only the bucket mirror generation for `handle` when a mid-pass mirror
     /// is recorded, keeping unrelated handles warm in `ResolvedBindings`.
     #[inline]
     pub(crate) fn bump_mirror_bucket_gen(&self, handle: ryujinx_graphics_gal::BufferHandle) {
         let bucket = usize::try_from(handle.as_raw() & 63).unwrap_or(0);
         self.mirror_bucket_gen[bucket].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.mirror_write_gen_atomic
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// End any currently open render pass (flushing deferred mid-pass buffer
@@ -2929,38 +2963,33 @@ impl VulkanDevice {
     /// subsequent draw binds a retired or destroyed Vulkan handle.
     pub(crate) fn unregister_deferred_handle(&self, resource: &crate::cb_pool::DeferredResource) {
         use crate::cb_pool::DeferredResource;
-        match resource {
+        let removed = match resource {
             DeferredResource::ImageView(v) => {
-                self.live_handles.lock().image_views.remove(&v.as_raw());
-                self.live_handles_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.live_handles.lock().image_views.remove(&v.as_raw())
             }
             DeferredResource::BufferView(v) => {
-                self.live_handles.lock().buffer_views.remove(&v.as_raw());
-                self.live_handles_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.live_handles.lock().buffer_views.remove(&v.as_raw())
             }
-            DeferredResource::Sampler(s) => {
-                self.live_handles.lock().samplers.remove(&s.as_raw());
-                self.live_handles_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::Release);
-            }
-            _ => {}
+            DeferredResource::Sampler(s) => self.live_handles.lock().samplers.remove(&s.as_raw()),
+            _ => false,
+        };
+        if removed {
+            self.live_handles_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
     /// Defer destruction of `resource` until the current command buffer finishes.
     pub(crate) fn defer_drop(&self, resource: crate::cb_pool::DeferredResource, byte_weight: u64) {
-        self.unregister_deferred_handle(&resource);
         self.recorder.lock().defer_drop(self, resource, byte_weight);
     }
 
     /// Invalidate cached framebuffers referencing `view` and defer their cleanup.
     pub(crate) fn invalidate_view_framebuffers(&self, view: vk::ImageView) {
-        self.live_handles_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let retired = self.rp_cache.lock().invalidate_view(view);
         if !retired.is_empty() {
+            self.live_handles_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
             let mut rec = self.recorder.lock();
             for res in retired {
                 rec.defer_drop(self, res, 0);

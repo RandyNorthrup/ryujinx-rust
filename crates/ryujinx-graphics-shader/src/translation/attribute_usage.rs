@@ -176,7 +176,7 @@ impl AttributeUsage {
         let mut bit: i32 = -1;
 
         while mask != u32::MAX {
-            bit = mask.trailing_zeros() as i32;
+            bit = (!mask).trailing_zeros() as i32;
             if bit == 32 {
                 bit = -1;
                 break;
@@ -199,5 +199,31 @@ impl AttributeUsage {
     /// Marks all 16 output user attributes as used.
     pub fn set_all_output_user_attributes(&mut self) {
         self.used_output_attributes |= constants::ALL_ATTRIBUTES_MASK;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AttributeUsage;
+
+    #[test]
+    fn get_free_user_attribute_skips_used_slots_and_handles_empty_mask() {
+        let mut usage = AttributeUsage::new();
+        // When no attributes are used, slots 0, 1, 2... are all free.
+        assert_eq!(usage.get_free_user_attribute(false, 0), 0);
+        assert_eq!(usage.get_free_user_attribute(false, 5), 5);
+
+        // Mark slots 0 and 2 used: free slots are 1, 3, 4, ...
+        usage.set_input_user_attribute(0, 0);
+        usage.set_input_user_attribute(2, 0);
+        assert_eq!(usage.get_free_user_attribute(false, 0), 1);
+        assert_eq!(usage.get_free_user_attribute(false, 1), 3);
+        assert_eq!(usage.get_free_user_attribute(false, 2), 4);
+
+        // Output path uses `next_used_input_attributes` merged from next stage.
+        let mut prev = AttributeUsage::new();
+        prev.merge_from_next_stage(false, true, &mut usage);
+        assert_eq!(prev.get_free_user_attribute(true, 0), 1);
+        assert_eq!(prev.get_free_user_attribute(true, 1), 3);
     }
 }

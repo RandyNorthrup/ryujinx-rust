@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.2] - 2026-12-19
+
+**`99 / 99` Library Compatibility, Two-Pass GPU/Vulkan Draw-Loop Optimization & Atomic Linux + Windows Release** — expands our visually verified Switch library to **99 / 99 (100.0%, 0 open regressions)** across all 15 newly added titles (fixing *Minecraft v1.26.52*, *Portal v1.0.3*, *Resident Evil 5*, and *Monster Hunter Stories 2*), ships a two-pass GPU-thread & Vulkan optimization overhaul cutting steady-state descriptor allocations by **91%–95%** and lifting every single flagship live 3D benchmark by **`+6.0%` to `+31.7%`** (**7 / 8 flagships now surpassing real Nintendo Switch hardware on Intel Iris Xe**, including *Mario Kart 8 Deluxe* breaking `69.70 FPS`), and adds an atomic **Windows `x86_64` `.zip`** build alongside Linux `x86_64` `.tar.gz` in `.github/workflows/release.yml`.
+
+### Compatibility & Visual Exactness Fixes (15 New Titles -> `99 / 99` Verified)
+- **Minecraft (`v1.26.52`) — Full 6-Face Overworld Cubemap & 3D Character Rendering**:
+  - Implemented `AddOnContentManager` command `100` (`crates/ryujinx-horizon/src/services/aoc.rs`).
+  - Fixed inverted free-attribute bitmask in Maxwell shader attribute allocation (`crates/ryujinx-graphics-shader/src/translation/attribute_usage.rs`).
+  - Added multi-slice cubemap DMA fast-path guard (`crates/ryujinx-graphics-gpu/src/image/texture_cache.rs`, `engine/dma/dma_class.rs`), `Cubemap` view `depth = 6` (`image/texture.rs`), `StateUpdater::set_all_dirty` / `force_shader_update` (`engine/threed/state_updater.rs`), and Maxwell `NVB197_SET_RENDER_TARGET_LAYER` (`0x15cc`) (`engine/threed/threed_class_state.rs`, `state_updater.rs`).
+- **Portal (`+ v1.0.3`) — Managed Display Layer Lifecycle (`crates/ryujinx-horizon/src/services/display.rs`)**:
+  - Added `LayerState` (`ManagedClosed`, `ManagedOpened`, `Stray`) so `CloseLayer` transitions `ManagedOpened -> ManagedClosed` without destroying managed layers, fixing Source Engine's `OpenLayer -> CloseLayer -> OpenLayer` crash.
+- **Resident Evil 5 (`+ v196608`) & Monster Hunter Stories 2 (`crates/ryujinx-horizon/src/services/display.rs`)**:
+  - Implemented `ApplicationDisplayService::ListDisplays` (command `1000`) returning the 0x60-byte `nn::vi::DisplayInfo` `"Default"` 1920×1080 descriptor.
+- **Verified All 15 Newly Added Titles**: *Astral Chain*, *Bayonetta 2*, *Cuphead*, *Fast RMX*, *Final Fantasy XII: The Zodiac Age*, *Hyrule Warriors: Age of Calamity*, *The Legend of Zelda: Skyward Sword HD*, *Mario + Rabbids: Sparks of Hope*, *Minecraft (v1.26.52)*, *Monster Hunter Stories 2*, *NieR: Automata*, *No Man's Sky*, *Paper Mario: The Origami King*, *Portal (+ v1.0.3)*, and *Resident Evil 5 (+ v196608)*.
+
+### Performance — Two-Pass GPU-Thread, Vulkan & Memory Tracking Overhaul
+- **GPU Frontend & MME (`crates/ryujinx-graphics-gpu/`)**:
+  - Converted `GpuContext::capabilities` from `Mutex<Option<Capabilities>>` (locking + heap-cloning `vendor_name: String` on every macro start and 8× per draw) to lock-free `OnceLock<Capabilities>` returning `&Capabilities`.
+  - Extended `GPFifoProcessor::try_fast_uniform_buffer_update` to bulk-handle subchannel-0 `NonIncMethod`, `IncMethod`, and `OneInc` across the 16-word `0x8e4..0x8f4` UBO update window.
+  - Added `(gpu_va, size, remap_gen, cache_gen)` translation caches to `set_index_buffer`, `set_vertex_buffer`, and `set_graphics_storage_buffer`, deduplicated `is_mapped(address)` in `update_vertex_buffer_state`, and added local-register `execute_fast` loop in `MacroInterpreter`.
+- **Vulkan Cross-Frame Persistent Descriptor Sets & Split Buffer Resolution (`crates/ryujinx-graphics-vulkan/`)**:
+  - Upgraded `CommandRecorder::persistent_sets` (`FastDescKeyHasher`, cap `16_384`) to cache **Set 1 (all-`STORAGE_BUFFER`) + Set 2 + Set 3** across frames with exact per-handle reference tracking (`persistent_ref_{img_views,buf_views,samplers,buffers}`), eliminating spurious cache wipes from ephemeral `msaa_copy`/RT views (`unregister_deferred_handle` & `invalidate_view_framebuffers` now bump `live_handles_gen` only when a tracked handle is actually removed). Cuts steady-state descriptor allocations by **91%–95%** (`0–6` allocs/frame).
+  - Split `ResolvedBindings` into 4 independent cached groups (`ubos`, `ssbos`, `texels`, `vbs+ib`) + cached Set 0/1/2/3 descriptor-key hashes so per-draw UBO offset changes never re-resolve SSBOs, VBs, vertex attribs, or IB.
+  - Switched `VulkanPipeline` locks to `parking_lot::Mutex` and added bit-exact equality short-circuits across all hot pipeline setters.
+  - Added range-tracked `gpu_update_ranges` / `gpu_update_sub_for_range` and `has_overlapping_mirror` in `BufferRegistry::get_data` to prevent false whole-buffer CPU readback stalls.
+- **Lock-Free Page-Tracking Fast Path (`crates/ryujinx-memory/src/tracking/multi_region_handle.rs`)**:
+  - Added seqlock-validated `seq_num_atomic` + `checked_words: Box<[AtomicU64]>` in `MultiRegionHandle::query_modified_seq` to skip `self.seq.lock()` on already-checked 4 KiB pages.
+
+### Added — Atomic Cross-Platform Windows + Linux Release Pipeline
+- Rewrote `.github/workflows/release.yml` with parallel `build-linux` + `build-windows` (`vcpkg` `opus`/`zstd`/`pkgconf` + LGPL FFmpeg 8.1 shared DLLs + self-contained Windows smoke test + Sigstore build provenance) feeding atomic `publish-release` (`ryujinx-rust-linux-x86_64.tar.gz`, `ryujinx-rust-windows-x86_64.zip`, `ryujinx-rust.spdx.json`, and combined `SHA256SUMS.txt`).
+
+### Certified `v0.2.2` Fat-LTO Live 3D In-Game Under Stress Results (Intel i9-12900HK • Intel Iris Xe • 1× Docked • Muted)
+- **16 / 16 (100.0%)** clean exits (`rc = 0`), **2,939 / 2,939** local workspace unit tests passing, **20,732 / 20,732 (100.00%)** retail shaders (SPIR-V + GLSL), **7 / 8** flagship heavy 3D titles surpassing real Switch 30/60 Hz hardware on an integrated GPU:
+  - **Hades** *(Tartarus combat)*: **`59.84 FPS`** Sw (`16.81 ms` P99) / **`144.08 FPS`** Unb (**`+18.5%`** vs `v0.2.1`, **`2.40×`** HW, `63.28 FPS` 1% low; beats Ryubing Canary 1.4.8 by **`+45.0%`** & `-1.9 GB` RAM).
+  - **Metroid Prime Remastered** *(Frigate Orpheon 1st-person visor)*: **`59.86 FPS`** Sw (**`+8.6%`**, **`2.50 ms` jitter — `15.7×` tighter**) / **`91.76 FPS`** Unb (**`+9.7%`**, **`1.53×`** HW, `18.70 ms` P99, spotless PBR Arm Cannon).
+  - **Super Mario Odyssey** *(Cap Kingdom 3D)*: **`58.00 FPS`** Sw (`9.65 ms` jitter) / **`83.20 FPS`** Unb (**`+16.3%`**, **`1.39×`** HW, `52.67 FPS` 1% low, **`2.25 ms` jitter — `4.16×` tighter**).
+  - **The Witcher 3: Wild Hunt Complete** *(Velen mounted combat + 360° camera)*: **`28.81 FPS`** Sw (`33.33 ms` P50, `33.42 ms` P95) / **`40.21 FPS`** Unb (**`+9.6%`**, **`1.34×`** HW, `31.22 FPS` 1% low > 30 Hz HW).
+  - **Super Smash Bros. Ultimate** *(v13.0.4 BKTR live 3D combat)*: **`55.67 FPS`** Sw (**`+14.8%`**, `16.76 ms` P95) / **`79.80 FPS`** Unb (**`+31.7%`**, **`1.33×`** HW; beats Ryubing Canary 1.4.8 by **`+43.1%`** with `2.55×` tighter P95).
+  - **Super Mario Bros. Wonder** *(Flower Kingdom)*: **`55.33 FPS`** Sw (**`+12.3%`**, `4.63 ms` jitter) / **`74.29 FPS`** Unb (**`+6.0%`**, **`1.24×`** HW, **`2.08 ms` jitter**, `-2.7 GB` RAM vs Ryubing).
+  - **Mario Kart 8 Deluxe** *(v3.0.1 BKTR AArch32, 12-kart Stadium race)*: **`53.63 FPS`** Sw / **`69.70 FPS`** Unb (**`+26.1%`**, **`1.16×`** HW — newly surpasses Switch HW on Iris Xe, **`3.00 ms` jitter — `2.52×` tighter** vs Ryubing 2/2 crash).
+  - **The Legend of Zelda: Breath of the Wild** *(Shrine of Resurrection + 360° camera)*: **`26.31 FPS`** Sw (**`+28.9%`**, `35.59 ms` P50, `50.36 ms` P99) / **`25.64 FPS`** Unb (**`+13.4%`**, `38.48 ms` P50, `47.22 ms` P95, `4,671 MB` RAM).
+
+---
+
 ## [0.2.1] - 2026-12-18
 
 **Live 3D In-Game Under Stress Certification, Visual Exactness & Vulkan/GPU Hot-Path Release** — replaces all boot/title-screen metrics with strictly verified **live 3D in-game gameplay under active stress** certification across 8 flagship titles (`16 / 16` clean `rc = 0` runs, 3+ visually verified screenshots strictly inside every benchmark window), fixes remaining PBR/AArch32 visual bugs on *Metroid Prime Remastered* and *Mario Kart 8 Deluxe*, and cuts real in-game Vulkan/GPU/CPU draw-loop overhead by ~40% across OPT #7C–#7F.

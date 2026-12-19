@@ -56,6 +56,61 @@ pub mod command {
     pub const NOTIFY_UNMOUNT: u32 = 12;
     /// `CheckAddOnContentMountStatus(pid)`.
     pub const CHECK_MOUNT_STATUS: u32 = 50;
+    /// `CreateEcPurchasedEventManager() -> object<nn::ec::IPurchaseEventManager>` (7.0.0+).
+    pub const CREATE_EC_PURCHASED_EVENT_MANAGER: u32 = 100;
+    /// `CreatePermanentEcPurchasedEventManager() -> object<nn::ec::IPurchaseEventManager>` (9.0.0+).
+    pub const CREATE_PERMANENT_EC_PURCHASED_EVENT_MANAGER: u32 = 101;
+    /// `CreateContentsServiceManager() -> object<nn::ec::IContentsServiceManager>` (12.0.0+).
+    pub const CREATE_CONTENTS_SERVICE_MANAGER: u32 = 110;
+}
+
+/// `NsResult.NoPurchasedProductInfoAvailable`: `(400 << 9) | 164` (`0x320A4`).
+const NO_PURCHASED_PRODUCT_INFO_AVAILABLE: u32 = crate::services::result(164, 400);
+
+/// `nn::ec::IPurchaseEventManager` sub-interface vended by `aoc:u` cmds 100/101.
+/// Mirrors C# `Ryujinx.Horizon.Services.Ns.Aoc.Ipc.PurchaseEventManager`.
+struct PurchaseEventManager {
+    purchased_event: ServiceEvent,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl PurchaseEventManager {
+    fn new() -> Self {
+        Self {
+            purchased_event: ServiceEvent::new(),
+            pending_events: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for PurchaseEventManager {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // SetDefaultDeliveryTarget(pid, buffer<bytes, 5>)
+            0 => ServiceReply::ok(vec![]),
+            // GetPurchasedEventReadableHandle() -> handle<copy, event>
+            2 => {
+                self.pending_events.push(self.purchased_event.clone());
+                ServiceReply::ok(vec![])
+            }
+            // PopPurchasedProductInfo() -> nn::ec::detail::PurchasedProductInfo
+            3 => ServiceReply::err(NO_PURCHASED_PRODUCT_INFO_AVAILABLE),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// `nn::ec::IContentsServiceManager` sub-interface vended by `aoc:u` cmd 110.
+struct ContentsServiceManager;
+
+impl IpcService for ContentsServiceManager {
+    fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+        ServiceReply::err(UNKNOWN_COMMAND)
+    }
 }
 
 /// `aoc:u` (`IAddOnContentManager`): reports installed add-on content (DLC)
@@ -72,6 +127,7 @@ pub struct AddOnContentManager {
     /// The add-on-content-list-changed event, re-vended on each `GetAddOnContentListChangedEvent`.
     list_changed_event: ServiceEvent,
     pending_events: Vec<ServiceEvent>,
+    pending_objects: Vec<Box<dyn IpcService>>,
 }
 
 impl Default for AddOnContentManager {
@@ -92,6 +148,7 @@ impl AddOnContentManager {
             aoc_titles: Arc::new(Mutex::new(Vec::new())),
             list_changed_event: ServiceEvent::new(),
             pending_events: Vec::new(),
+            pending_objects: Vec::new(),
         }
     }
 
@@ -106,6 +163,7 @@ impl AddOnContentManager {
             aoc_titles,
             list_changed_event: ServiceEvent::new(),
             pending_events: Vec::new(),
+            pending_objects: Vec::new(),
         }
     }
 
@@ -223,8 +281,22 @@ impl IpcService for AddOnContentManager {
                     .to_le_bytes()
                     .to_vec(),
             ),
+            command::CREATE_EC_PURCHASED_EVENT_MANAGER
+            | command::CREATE_PERMANENT_EC_PURCHASED_EVENT_MANAGER => {
+                self.pending_objects
+                    .push(Box::new(PurchaseEventManager::new()));
+                ServiceReply::ok(vec![])
+            }
+            command::CREATE_CONTENTS_SERVICE_MANAGER => {
+                self.pending_objects.push(Box::new(ContentsServiceManager));
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending_objects)
     }
 
     fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
@@ -357,5 +429,34 @@ mod tests {
         // 0x7D0A4 -> module 0xA4 (164), desc 0x3E8 (1000) -> 2164-1000 form + 2000.
         let code = super::add_on_content_lost_error_code(0x7_D0A4);
         assert_eq!(code, (0xA4 | (1000u64 << 32)) + 2000);
+    }
+
+    /// `CreateEcPurchasedEventManager` (100/101) and `CreateContentsServiceManager` (110)
+    /// vend working sub-interfaces matching Horizon OS `nn::ec`.
+    #[test]
+    fn creates_ec_purchase_event_and_contents_managers() {
+        let mut aoc = AddOnContentManager::default();
+        for cmd in [
+            command::CREATE_EC_PURCHASED_EVENT_MANAGER,
+            command::CREATE_PERMANENT_EC_PURCHASED_EVENT_MANAGER,
+        ] {
+            let reply = call(&mut aoc, cmd, &[]);
+            assert_eq!(reply.result, 0);
+            let mut objs = aoc.take_pending_objects();
+            assert_eq!(objs.len(), 1);
+            let mgr = objs.pop().unwrap();
+            let mut mgr = mgr;
+            assert_eq!(call(mgr.as_mut(), 0, &[]).result, 0);
+            assert_eq!(call(mgr.as_mut(), 2, &[]).result, 0);
+            assert_eq!(mgr.take_pending_events().len(), 1);
+            assert_eq!(
+                call(mgr.as_mut(), 3, &[]).result,
+                super::NO_PURCHASED_PRODUCT_INFO_AVAILABLE
+            );
+        }
+
+        let reply = call(&mut aoc, command::CREATE_CONTENTS_SERVICE_MANAGER, &[]);
+        assert_eq!(reply.result, 0);
+        assert_eq!(aoc.take_pending_objects().len(), 1);
     }
 }

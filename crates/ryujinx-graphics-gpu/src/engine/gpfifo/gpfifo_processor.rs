@@ -26,8 +26,10 @@ const MACRO_INDEX_MASK: i32 = (MACROS_COUNT as i32) - 1;
 
 /// Method offset for inline-to-memory data loading.
 const LOAD_INLINE_DATA_METHOD_OFFSET: i32 = 0x6d;
-/// Method offset for uniform buffer update data (3D class).
+/// Method offset for uniform buffer update data (3D class, 16 alias words `0x8e4..0x8f4`).
 const UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET: i32 = 0x8e4;
+/// Exclusive end method offset for uniform buffer update data aliases.
+const UNIFORM_BUFFER_UPDATE_DATA_METHOD_END: i32 = 0x8f4;
 
 /// External operations needed by the FIFO command processor.
 ///
@@ -44,7 +46,7 @@ pub trait ProcessorContext {
     /// Get the current GPU timestamp (Maxwell ticks).
     fn get_timestamp(&self) -> u64;
     /// Get renderer capabilities.
-    fn capabilities(&self) -> Capabilities;
+    fn capabilities(&self) -> &Capabilities;
     /// Whether macro HLE is enabled.
     fn enable_macro_hle(&self) -> bool;
     /// Access synchronization manager.
@@ -332,8 +334,9 @@ impl GPFifoProcessor {
 
     /// Tries to perform a fast constant buffer data update.
     ///
-    /// If the compressed method targets `UniformBufferUpdateData` with
-    /// `NonIncMethod`, copies all data words at once.
+    /// Matches subchannel-0 `NonIncMethod`, `IncMethod`, and `OneInc` bursts
+    /// whose target words lie wholly within the 16-word `UniformBufferUpdateData`
+    /// alias window (`0x8e4..0x8f4`), copying all data words in one bulk call.
     #[inline]
     fn try_fast_uniform_buffer_update<C: ProcessorContext + ?Sized>(
         &self,
@@ -343,15 +346,26 @@ impl GPFifoProcessor {
         ctx: &C,
     ) -> bool {
         let available_count = (command_buffer.len() - offset) as i32;
+        let addr = meth.method_address();
+        let count = meth.method_count();
 
-        if meth.method_address() == UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET
-            && meth.method_count() < available_count
-            && meth.sec_op() == SecOp::NonIncMethod
+        if meth.method_subchannel() == 0
+            && count > 0
+            && count < available_count
+            && (UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET..UNIFORM_BUFFER_UPDATE_DATA_METHOD_END)
+                .contains(&addr)
         {
-            let count = meth.method_count() as usize;
-            let data = &command_buffer[offset + 1..offset + 1 + count];
-            ctx.constant_buffer_update(data);
-            return true;
+            let fast = match meth.sec_op() {
+                SecOp::NonIncMethod => true,
+                SecOp::IncMethod => addr + count <= UNIFORM_BUFFER_UPDATE_DATA_METHOD_END,
+                SecOp::OneInc => count == 1 || addr + 1 < UNIFORM_BUFFER_UPDATE_DATA_METHOD_END,
+                _ => false,
+            };
+            if fast {
+                let data = &command_buffer[offset + 1..offset + 1 + count as usize];
+                ctx.constant_buffer_update(data);
+                return true;
+            }
         }
 
         false
@@ -390,7 +404,7 @@ impl GPFifoProcessor {
             } else {
                 let result = self.fifo_class.mme_start(
                     macro_index,
-                    &ctx.capabilities(),
+                    ctx.capabilities(),
                     ctx.enable_macro_hle(),
                     argument,
                 );
@@ -530,6 +544,7 @@ mod tests {
     struct MockContext {
         mm: MemoryManager,
         sync: SynchronizationManager,
+        caps: Capabilities,
         engine_writes: Mutex<Vec<EngineWrite>>,
         inline_loads: Mutex<Vec<InlineDataLoad>>,
         ubo_updates: Mutex<Vec<Vec<i32>>>,
@@ -553,6 +568,7 @@ mod tests {
             Self {
                 mm,
                 sync: SynchronizationManager::new(),
+                caps: Capabilities::default(),
                 engine_writes: Mutex::new(Vec::new()),
                 inline_loads: Mutex::new(Vec::new()),
                 ubo_updates: Mutex::new(Vec::new()),
@@ -577,8 +593,8 @@ mod tests {
         fn get_timestamp(&self) -> u64 {
             0
         }
-        fn capabilities(&self) -> Capabilities {
-            Capabilities::default()
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
         }
         fn enable_macro_hle(&self) -> bool {
             false
@@ -896,6 +912,30 @@ mod tests {
         assert_eq!(updates[0], vec![0xA, 0xB, 0xC]);
 
         // Should NOT go through normal write path
+        let writes = ctx.engine_writes.lock();
+        assert_eq!(writes.len(), 0);
+    }
+
+    #[test]
+    fn fast_uniform_buffer_update_inc_method() {
+        let mut proc = GPFifoProcessor::new();
+        let ctx = MockContext::new();
+
+        // IncMethod across 0x8E4..0x8E8 (all within 0x8E4..0x8F4 alias window)
+        let commands = vec![
+            inc_method(0, UNIFORM_BUFFER_UPDATE_DATA_METHOD_OFFSET, 4),
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+        ];
+
+        proc.process(0, &commands, &ctx);
+
+        let updates = ctx.ubo_updates.lock();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0], vec![0x11, 0x22, 0x33, 0x44]);
+
         let writes = ctx.engine_writes.lock();
         assert_eq!(writes.len(), 0);
     }

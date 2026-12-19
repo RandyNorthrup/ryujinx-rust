@@ -549,11 +549,24 @@ pub const DEFAULT_LAYER_SLOTS: usize = 8;
 /// The names of the displays the console exposes.
 pub const DISPLAY_NAMES: [&str; 5] = ["Default", "External", "Edid", "Internal", "Null"];
 
+/// Lifecycle state of a compositor layer (mirrors C# `SurfaceFlinger.LayerState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerState {
+    /// Managed layer created via `am`/`IManagerDisplayService`, currently closed.
+    ManagedClosed,
+    /// Managed layer currently opened via `IApplicationDisplayService::OpenLayer`.
+    ManagedOpened,
+    /// Unmanaged stray layer created via `IApplicationDisplayService::CreateStrayLayer`.
+    Stray,
+}
+
 /// A layer: a composited surface backed by a buffer queue.
 #[derive(Debug)]
 pub struct Layer {
     /// The display this layer belongs to.
     pub display_id: u64,
+    /// Current managed/stray lifecycle state.
+    pub state: LayerState,
     /// The layer's frame buffer queue (producer = guest, consumer = compositor).
     pub queue: BufferQueue,
 }
@@ -807,6 +820,14 @@ impl DisplayManager {
     ///
     /// [`DisplayError::InvalidId`] if `display_id` is not open.
     pub fn open_layer(&mut self, display_id: u64) -> Result<u64, DisplayError> {
+        self.create_layer_with_state(display_id, LayerState::Stray)
+    }
+
+    fn create_layer_with_state(
+        &mut self,
+        display_id: u64,
+        state: LayerState,
+    ) -> Result<u64, DisplayError> {
         let display = self
             .displays
             .get_mut(&display_id)
@@ -818,13 +839,51 @@ impl DisplayManager {
             layer_id,
             Layer {
                 display_id,
+                state,
                 queue: BufferQueue::new(DEFAULT_LAYER_SLOTS),
             },
         );
         Ok(layer_id)
     }
 
-    /// Close a layer. Mirrors `CloseLayer` / `DestroyStrayLayer`.
+    /// Open a previously created managed layer (`ManagedClosed -> ManagedOpened`).
+    /// Mirrors C# `SurfaceFlinger.OpenLayer`.
+    ///
+    /// # Errors
+    ///
+    /// [`DisplayError::InvalidId`] if `layer_id` does not exist or is not in
+    /// [`LayerState::ManagedClosed`].
+    pub fn open_managed_layer(&mut self, layer_id: u64) -> Result<(), DisplayError> {
+        let layer = self
+            .layers
+            .get_mut(&layer_id)
+            .ok_or(DisplayError::InvalidId)?;
+        if layer.state != LayerState::ManagedClosed {
+            return Err(DisplayError::InvalidId);
+        }
+        layer.state = LayerState::ManagedOpened;
+        Ok(())
+    }
+
+    /// Close an open layer without destroying a managed layer (`ManagedOpened -> ManagedClosed`).
+    /// Mirrors C# `SurfaceFlinger.CloseLayer` so a guest can close and later re-open
+    /// its managed layer (as Source Engine / Portal does during display setup).
+    ///
+    /// # Errors
+    ///
+    /// [`DisplayError::InvalidId`] if `layer_id` does not exist.
+    pub fn close_managed_layer(&mut self, layer_id: u64) -> Result<(), DisplayError> {
+        let layer = self
+            .layers
+            .get_mut(&layer_id)
+            .ok_or(DisplayError::InvalidId)?;
+        if layer.state == LayerState::ManagedOpened {
+            layer.state = LayerState::ManagedClosed;
+        }
+        Ok(())
+    }
+
+    /// Destroy and remove a layer. Mirrors `DestroyManagedLayer` / `DestroyStrayLayer`.
     ///
     /// # Errors
     ///
@@ -878,7 +937,16 @@ impl DisplayManager {
     pub fn create_managed_layer(&mut self) -> u64 {
         let display_id = self.internal_display();
         // The internal display is guaranteed open, so this cannot fail.
-        self.open_layer(display_id).unwrap_or_default()
+        self.create_layer_with_state(display_id, LayerState::ManagedClosed)
+            .unwrap_or_default()
+    }
+
+    /// Create a stray display layer on the internal display, returning its id.
+    /// Mirrors `SurfaceFlinger.CreateLayer(LayerState.Stray)`.
+    pub fn create_stray_layer(&mut self) -> u64 {
+        let display_id = self.internal_display();
+        self.create_layer_with_state(display_id, LayerState::Stray)
+            .unwrap_or_default()
     }
 }
 
@@ -892,6 +960,8 @@ mod vi_command {
     pub const GET_MANAGER_DISPLAY_SERVICE: u32 = 102;
     /// `GetIndirectDisplayTransactionService() -> object<IHOSBinderDriver>`.
     pub const GET_INDIRECT_DISPLAY_TRANSACTION_SERVICE: u32 = 103;
+    /// `ListDisplays() -> (u64 count, buffer<nn::vi::DisplayInfo, 6>)`.
+    pub const LIST_DISPLAYS: u32 = 1000;
     /// `OpenDisplay(name) -> display_id`.
     pub const OPEN_DISPLAY: u32 = 1010;
     /// `OpenDefaultDisplay() -> display_id` (== `OpenDisplay("Default")`).
@@ -1102,6 +1172,35 @@ impl ApplicationDisplayService {
     }
 }
 
+/// Build the reply for `ApplicationDisplayService::ListDisplays` (cmd `1000`).
+///
+/// Reports the primary `"Default"` display as a 0x60-byte `nn::vi::DisplayInfo`
+/// struct, matching C# `ApplicationDisplayService.ListDisplays`.
+fn list_displays_reply(ctx: &ServiceContext) -> ServiceReply {
+    const DISPLAY_INFO_SIZE: usize = 0x60;
+    let max_entries = ctx
+        .request
+        .out_buffer(0)
+        .filter(|&(_, sz)| sz > 0)
+        .map_or(1, |(_, sz)| {
+            usize::try_from(sz / DISPLAY_INFO_SIZE as u64).unwrap_or(1)
+        });
+    if max_entries == 0 {
+        return ServiceReply::ok(0u64.to_le_bytes().to_vec());
+    }
+    let mut info = vec![0u8; DISPLAY_INFO_SIZE];
+    info[..7].copy_from_slice(b"Default");
+    info[0x40] = 1; // LayerLimitEnabled = true
+    info[0x48..0x50].copy_from_slice(&1u64.to_le_bytes()); // LayerLimitMax = 1
+    info[0x50..0x58].copy_from_slice(&DOCKED_RESOLUTION.0.to_le_bytes()); // Width = 1920
+    info[0x58..0x60].copy_from_slice(&DOCKED_RESOLUTION.1.to_le_bytes()); // Height = 1080
+    ServiceReply {
+        output: 1u64.to_le_bytes().to_vec(),
+        recv_data: info,
+        ..ServiceReply::ok(vec![])
+    }
+}
+
 impl IpcService for ApplicationDisplayService {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         // GetSystemDisplayService (101) / GetManagerDisplayService (102) vend a
@@ -1200,6 +1299,8 @@ impl IpcService for ApplicationDisplayService {
         };
         let mut displays = self.displays.lock();
         match ctx.command_id {
+            // ListDisplays() -> (u64 count, buffer<nn::vi::DisplayInfo, 6>).
+            vi_command::LIST_DISPLAYS => list_displays_reply(ctx),
             vi_command::OPEN_DISPLAY => {
                 // C# `OpenDisplay` reads at most the first 8 bytes of the
                 // `nn::vi::DisplayName` block, keeping only printable ASCII --
@@ -1235,12 +1336,23 @@ impl IpcService for ApplicationDisplayService {
             // so the guest's binder transactions drive the same queue am
             // created. An unknown id is InvalidValue.
             vi_command::OPEN_LAYER => match read_u64(0x40) {
-                Some(id) if displays.layer_queue_mut(id).is_some() => producer_reply(id),
+                Some(id) if displays.open_managed_layer(id).is_ok() => producer_reply(id),
                 _ => ServiceReply::err(rc::INVALID_VALUE),
             },
-            // CloseLayer(layer_id) / DestroyStrayLayer(layer_id): both close the
-            // layer by id (identical bodies, so merged).
-            vi_command::CLOSE_LAYER | vi_command::DESTROY_STRAY_LAYER => {
+            // CloseLayer(layer_id): closes a managed layer without destroying it
+            // (`ManagedOpened -> ManagedClosed`) so the guest can re-open it later
+            // (mirrors C# `SurfaceFlinger.CloseLayer`).
+            vi_command::CLOSE_LAYER => {
+                let Some(layer_id) = read_u64(0) else {
+                    return ServiceReply::err(rc::ILLEGAL_OPERATION);
+                };
+                displays.close_managed_layer(layer_id).map_or_else(
+                    |_| ServiceReply::err(rc::INVALID_VALUE),
+                    |()| ServiceReply::ok(vec![]),
+                )
+            }
+            // DestroyStrayLayer(layer_id): permanently removes a stray layer.
+            vi_command::DESTROY_STRAY_LAYER => {
                 let Some(layer_id) = read_u64(0) else {
                     return ServiceReply::err(rc::ILLEGAL_OPERATION);
                 };
@@ -1251,11 +1363,11 @@ impl IpcService for ApplicationDisplayService {
             }
             // CreateStrayLayer(u32 flags, u64 display_id) -> (u64 layer_id, u64
             // parcel_len, parcel). Like OpenLayer but with no caller-supplied layer
-            // id: mint a managed layer and return its id plus the producer parcel
+            // id: mint a stray layer and return its id plus the producer parcel
             // (C# `SurfaceFlinger.CreateLayer(LayerState.Stray)`). Games create their
             // main framebuffer layer this way.
             vi_command::CREATE_STRAY_LAYER => {
-                let layer_id = displays.create_managed_layer();
+                let layer_id = displays.create_stray_layer();
                 let parcel = producer_parcel(layer_id);
                 let len = u64::try_from(parcel.len()).unwrap_or(0);
                 let mut out = layer_id.to_le_bytes().to_vec();
@@ -1931,7 +2043,9 @@ mod tests {
             "guest clears vsync between frames"
         );
 
-        // CloseLayer(binder_id) then CloseDisplay(display_id).
+        // CloseLayer(binder_id) transitions ManagedOpened -> ManagedClosed
+        // without destroying the managed layer, then DestroyManagedLayer / close_layer
+        // removes it before CloseDisplay(display_id).
         assert_eq!(
             svc.dispatch(&ServiceContext {
                 command_id: 2021,
@@ -1941,6 +2055,8 @@ mod tests {
             .result,
             0,
         );
+        assert_eq!(svc.manager().lock().layer_count(), 1);
+        svc.manager().lock().close_layer(binder_id).unwrap();
         assert_eq!(svc.manager().lock().layer_count(), 0);
         assert_eq!(
             svc.dispatch(&ServiceContext {
@@ -2071,5 +2187,87 @@ mod tests {
         assert!(ctrl.paused());
         ctrl.set_paused(false);
         assert!(!ctrl.paused());
+    }
+
+    #[test]
+    fn list_displays_returns_default_display_info_struct() {
+        let mut svc = ApplicationDisplayService::new();
+        let req = HipcMessage::default();
+        let reply = svc.dispatch(&ServiceContext {
+            command_id: super::vi_command::LIST_DISPLAYS,
+            input: &[],
+            request: &req,
+        });
+        assert_eq!(reply.result, 0);
+        assert_eq!(
+            u64::from_le_bytes(reply.output[0..8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(reply.recv_data.len(), 0x60);
+        assert_eq!(&reply.recv_data[0..8], b"Default\0");
+        assert_eq!(reply.recv_data[0x40], 1);
+        assert_eq!(
+            u64::from_le_bytes(reply.recv_data[0x48..0x50].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply.recv_data[0x50..0x58].try_into().unwrap()),
+            1920
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply.recv_data[0x58..0x60].try_into().unwrap()),
+            1080
+        );
+    }
+
+    #[test]
+    fn managed_layer_can_be_closed_and_reopened_until_destroyed() {
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let layer_id = displays.lock().create_managed_layer();
+        let mut svc = ApplicationDisplayService::with_manager(Arc::clone(&displays));
+        let mut mgr = ManagerDisplayService::new(Arc::clone(&displays));
+        let req = HipcMessage::default();
+
+        let mut open_in = vec![0u8; 0x50];
+        open_in[..7].copy_from_slice(b"Default");
+        open_in[0x40..0x48].copy_from_slice(&layer_id.to_le_bytes());
+
+        // First OpenLayer succeeds.
+        let r1 = svc.dispatch(&ServiceContext {
+            command_id: super::vi_command::OPEN_LAYER,
+            input: &open_in,
+            request: &req,
+        });
+        assert_eq!(r1.result, 0);
+
+        // CloseLayer transitions ManagedOpened -> ManagedClosed without destroying the layer.
+        let r_close = svc.dispatch(&ServiceContext {
+            command_id: super::vi_command::CLOSE_LAYER,
+            input: &layer_id.to_le_bytes(),
+            request: &req,
+        });
+        assert_eq!(r_close.result, 0);
+
+        // Re-opening the same managed layer (e.g. Source Engine / Portal) succeeds.
+        let r2 = svc.dispatch(&ServiceContext {
+            command_id: super::vi_command::OPEN_LAYER,
+            input: &open_in,
+            request: &req,
+        });
+        assert_eq!(r2.result, 0);
+
+        // DestroyManagedLayer permanently removes it so a later OpenLayer fails.
+        let r_destroy = mgr.dispatch(&ServiceContext {
+            command_id: super::manager_command::DESTROY_MANAGED_LAYER,
+            input: &layer_id.to_le_bytes(),
+            request: &req,
+        });
+        assert_eq!(r_destroy.result, 0);
+        let r3 = svc.dispatch(&ServiceContext {
+            command_id: super::vi_command::OPEN_LAYER,
+            input: &open_in,
+            request: &req,
+        });
+        assert_ne!(r3.result, 0);
     }
 }

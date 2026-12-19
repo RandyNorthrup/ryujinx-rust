@@ -315,7 +315,7 @@ impl<R: Renderer> InlineToMemoryClass<R> {
                         let host_compatible =
                             !crate::image::texture_compatibility::is_format_host_incompatible(
                                 &target_info,
-                                &self.context.capabilities(),
+                                self.context.capabilities(),
                                 false,
                             );
                         if host_compatible

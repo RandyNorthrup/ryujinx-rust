@@ -320,7 +320,7 @@ impl<R: Renderer> TextureCache<R> {
                     &texture_range,
                     is_sampler,
                     size_info.layer_size,
-                    &caps,
+                    caps,
                     flags,
                 );
                 if compat >= TextureViewCompatibility::FormatAlias {
@@ -477,7 +477,7 @@ impl<R: Renderer> TextureCache<R> {
                         &overlap.range(),
                         true,
                         overlap.layer_size(),
-                        &caps,
+                        caps,
                         TextureSearchFlags::NONE,
                     )
                 })
@@ -703,7 +703,12 @@ impl<R: Renderer> TextureCache<R> {
                 let info = tex.info();
                 let format = info.format_info;
 
-                if info.depth_or_layers > 1 || info.levels > 1 || format.is_compressed() {
+                if info.get_slices() > 1 || info.levels > 1 || format.is_compressed() {
+                    return;
+                }
+                if ryujinx_memory::range::AddressRange::address(&tex.range().get_sub_range(0))
+                    != address
+                {
                     return;
                 }
 

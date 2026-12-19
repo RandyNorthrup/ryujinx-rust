@@ -6,7 +6,7 @@
 //! Mirrors C# `MultiRegionHandle` and `IMultiRegionHandle`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -59,6 +59,12 @@ pub struct MultiRegionHandle {
     /// Sequence number at which every sub-handle was already checked (`unchecked_handles == 0`),
     /// enabling a 1-instruction lock-free early exit in `query_modified_seq`.
     all_checked_seq: AtomicI32,
+    /// Sequence number matching `checked_words` (`i32::MIN` while clearing or
+    /// during `force_dirty`), enabling lock-free per-page deduplication in
+    /// `query_modified_seq` without acquiring `self.seq`.
+    seq_num_atomic: AtomicI32,
+    /// Lock-free mirror of `SequenceState::sequence_bitmap` (`1` bit per handle).
+    checked_words: Box<[AtomicU64]>,
     seq: Mutex<SequenceState>,
 }
 
@@ -175,6 +181,12 @@ impl MultiRegionHandle {
             i += 1;
         }
 
+        let word_count = handle_count.div_ceil(64).max(1);
+        let checked_words = (0..word_count)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
         Self {
             handles,
             address,
@@ -183,6 +195,8 @@ impl MultiRegionHandle {
             dirty_bitmap,
             dirty,
             all_checked_seq: AtomicI32::new(i32::MIN),
+            seq_num_atomic: AtomicI32::new(i32::MIN),
+            checked_words,
             seq: Mutex::new(SequenceState {
                 sequence_number: 0,
                 sequence_bitmap: BitMap::new(handle_count),
@@ -218,9 +232,11 @@ impl MultiRegionHandle {
     /// Mirrors C# `ForceDirty(ulong, ulong)`: forced handles also have their
     /// sequence-checked state cleared so the next sequenced query reports
     /// them.
+    #[allow(clippy::significant_drop_tightening)]
     pub fn force_dirty(&self, address: u64, size: u64) {
         self.dirty.store(true, Ordering::Release);
         self.all_checked_seq.store(i32::MIN, Ordering::Release);
+        self.seq_num_atomic.store(i32::MIN, Ordering::Release);
 
         let (start, last) = self.handle_range(address, size);
 
@@ -230,6 +246,7 @@ impl MultiRegionHandle {
                 if seq.sequence_bitmap.clear_bit(i) {
                     seq.unchecked_handles += 1;
                 }
+                self.checked_words[i >> 6].fetch_and(!(1u64 << (i & 63)), Ordering::Release);
             }
         }
 
@@ -341,23 +358,71 @@ impl MultiRegionHandle {
         }
         let (start, last) = self.handle_range(address, size);
 
+        // Lock-free per-page fast-path (seqlock-validated against concurrent
+        // `force_dirty` / sequence transitions): skips `self.seq.lock()` when
+        // every page in `start..=last` was already checked in `sequence_number`.
+        if sequence_number != i32::MIN
+            && self.seq_num_atomic.load(Ordering::Acquire) == sequence_number
+        {
+            let all_checked = if start == last {
+                let bit = 1u64 << (start & 63);
+                (self.checked_words[start >> 6].load(Ordering::Acquire) & bit) != 0
+            } else {
+                let start_word = start >> 6;
+                let end_word = last >> 6;
+                let mut ok = true;
+                for w in start_word..=end_word {
+                    let low = if w == start_word {
+                        u64::MAX << (start & 63)
+                    } else {
+                        u64::MAX
+                    };
+                    let high = if w == end_word {
+                        u64::MAX >> (63 - (last & 63))
+                    } else {
+                        u64::MAX
+                    };
+                    let mask = low & high;
+                    if (self.checked_words[w].load(Ordering::Acquire) & mask) != mask {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            };
+            if all_checked && self.seq_num_atomic.load(Ordering::Acquire) == sequence_number {
+                return;
+            }
+        }
+
         let mut rg_start = self.address + start as u64 * self.granularity;
 
         let mut seq = self.seq.lock();
 
         if sequence_number != seq.sequence_number {
             if seq.unchecked_handles != self.handles.len() {
+                self.seq_num_atomic.store(i32::MIN, Ordering::Release);
                 seq.sequence_bitmap.clear();
+                for word in &self.checked_words {
+                    word.store(0, Ordering::Release);
+                }
                 seq.unchecked_handles = self.handles.len();
             }
 
             seq.sequence_number = sequence_number;
+        }
+        if sequence_number != i32::MIN
+            && self.seq_num_atomic.load(Ordering::Relaxed) != sequence_number
+        {
+            self.seq_num_atomic
+                .store(sequence_number, Ordering::Release);
         }
 
         if start == last {
             let handle = &self.handles[start];
 
             if seq.sequence_bitmap.set(start) {
+                self.checked_words[start >> 6].fetch_or(1u64 << (start & 63), Ordering::Release);
                 seq.unchecked_handles -= 1;
                 if seq.unchecked_handles == 0 {
                     self.all_checked_seq
@@ -415,6 +480,7 @@ impl MultiRegionHandle {
             {
                 seq.sequence_bitmap.masks_mut()[w] = (seq_word | unchecked) as i64;
             }
+            self.checked_words[w].fetch_or(unchecked, Ordering::Release);
             seq.unchecked_handles -= unchecked.count_ones() as usize;
             if seq.unchecked_handles == 0 {
                 self.all_checked_seq

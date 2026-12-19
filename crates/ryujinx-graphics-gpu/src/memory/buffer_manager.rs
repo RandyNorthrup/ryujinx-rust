@@ -312,9 +312,11 @@ pub struct BufferManager {
     // -- Bound state --
     index_buffer: IndexBuffer,
     index_buffer_cached: CachedSlot,
+    last_ib_va: (u64, u64, u64, u64),
     last_bound_ib: Option<(BufferRange, IndexType)>,
     vertex_buffers: Vec<VertexBuffer>,
     vertex_buffers_cached: Vec<CachedSlot>,
+    last_vb_va: [(u64, u64, u64, u64); constants::TOTAL_VERTEX_BUFFERS],
     last_bound_vbs: [VertexBufferDescriptor; constants::TOTAL_VERTEX_BUFFERS],
     last_bound_vbs_valid: bool,
     transform_feedback_buffers: Vec<BufferBounds>,
@@ -364,6 +366,7 @@ impl BufferManager {
                 index_type: IndexType::UShort,
             },
             index_buffer_cached: CachedSlot::default(),
+            last_ib_va: (u64::MAX, 0, u64::MAX, u64::MAX),
             last_bound_ib: None,
             vertex_buffers: (0..constants::TOTAL_VERTEX_BUFFERS)
                 .map(|_| VertexBuffer {
@@ -373,6 +376,7 @@ impl BufferManager {
                 })
                 .collect(),
             vertex_buffers_cached: vec![CachedSlot::default(); constants::TOTAL_VERTEX_BUFFERS],
+            last_vb_va: [(u64::MAX, 0, u64::MAX, u64::MAX); constants::TOTAL_VERTEX_BUFFERS],
             last_bound_vbs: [VertexBufferDescriptor {
                 buffer: BufferRange::EMPTY,
                 stride: 0,
@@ -458,19 +462,33 @@ impl BufferManager {
         size: u64,
         index_type: IndexType,
     ) {
+        let remap_gen = memory_manager.remap_generation();
+        let cache_gen = buffer_cache.generation();
+        let key = (gpu_va, size, remap_gen, cache_gen);
+        if self.last_ib_va == key {
+            if self.index_buffer.index_type != index_type {
+                self.index_buffer.index_type = index_type;
+                self.index_buffer_dirty = true;
+            }
+            return;
+        }
         let range = buffer_cache.translate_and_create_buffer(
             memory_manager,
             gpu_va,
             size,
             BufferStage::IndexBuffer,
         );
+        self.last_ib_va = (gpu_va, size, remap_gen, buffer_cache.generation());
 
         if self.index_buffer.range != range {
             self.index_buffer.range = range;
             self.index_buffer_cached.invalidate_range();
+            self.index_buffer_dirty = true;
         }
-        self.index_buffer.index_type = index_type;
-        self.index_buffer_dirty = true;
+        if self.index_buffer.index_type != index_type {
+            self.index_buffer.index_type = index_type;
+            self.index_buffer_dirty = true;
+        }
     }
 
     /// Override the index buffer with a pre-built host range.
@@ -501,21 +519,42 @@ impl BufferManager {
         stride: i32,
         divisor: i32,
     ) {
+        let remap_gen = memory_manager.remap_generation();
+        let cache_gen = buffer_cache.generation();
+        let key = (gpu_va, size, remap_gen, cache_gen);
+        if self.last_vb_va[index] == key {
+            let vb = &mut self.vertex_buffers[index];
+            if vb.stride != stride || vb.divisor != divisor {
+                vb.stride = stride;
+                vb.divisor = divisor;
+                self.vertex_buffers_dirty = true;
+            }
+            return;
+        }
         let range = buffer_cache.translate_and_create_buffer(
             memory_manager,
             gpu_va,
             size,
             BufferStage::VertexBuffer,
         );
+        self.last_vb_va[index] = (gpu_va, size, remap_gen, buffer_cache.generation());
 
         let unmapped = range.is_unmapped();
-        if self.vertex_buffers[index].range != range {
-            self.vertex_buffers[index].range = range;
+        let vb = &mut self.vertex_buffers[index];
+        let mut changed = false;
+        if vb.range != range {
+            vb.range = range;
             self.vertex_buffers_cached[index].invalidate_range();
+            changed = true;
         }
-        self.vertex_buffers[index].stride = stride;
-        self.vertex_buffers[index].divisor = divisor;
-        self.vertex_buffers_dirty = true;
+        if vb.stride != stride || vb.divisor != divisor {
+            vb.stride = stride;
+            vb.divisor = divisor;
+            changed = true;
+        }
+        if changed {
+            self.vertex_buffers_dirty = true;
+        }
 
         if unmapped {
             self.vertex_buffers_enable_mask &= !(1u32 << index);
@@ -625,6 +664,20 @@ impl BufferManager {
         mut size: u64,
         flags: BufferUsageFlags,
     ) {
+        let raw_gpu_va = gpu_va;
+        let raw_size = size;
+        let remap_gen = memory_manager.remap_generation();
+        let cache_gen = buffer_cache.generation();
+        let key = (raw_gpu_va, raw_size, remap_gen, cache_gen);
+        if self.gp_storage_buffers[stage].last_ubo_va[index] == key {
+            let bounds = &mut self.gp_storage_buffers[stage].buffers[index];
+            if bounds.flags != flags {
+                bounds.flags = flags;
+                self.gp_storage_buffers_dirty = true;
+            }
+            return;
+        }
+
         let alignment = capabilities.storage_buffer_offset_alignment as u64;
         size += gpu_va & (alignment - 1);
 
@@ -644,12 +697,12 @@ impl BufferManager {
             size,
             BufferStage::from_graphics_stage_index(stage),
         );
+        self.gp_storage_buffers[stage].last_ubo_va[index] =
+            (raw_gpu_va, raw_size, remap_gen, buffer_cache.generation());
 
-        if self.gp_storage_buffers[stage].buffers[index].range != range {
+        if self.gp_storage_buffers[stage].set_bounds(index, range, flags) {
             self.gp_storage_buffers_dirty = true;
         }
-
-        self.gp_storage_buffers[stage].set_bounds(index, range, flags);
     }
 
     /// Set a graphics uniform buffer.

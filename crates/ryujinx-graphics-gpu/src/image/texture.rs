@@ -896,9 +896,12 @@ impl<R: Renderer> Texture<R> {
         {
             if let Some(host) = state.host_texture.as_ref() {
                 let caps = self.context.capabilities();
-                let mut create_info = get_create_info(&state.info, &caps, state.scale_factor);
+                let mut create_info = get_create_info(&state.info, caps, state.scale_factor);
                 create_info.target = target;
-                create_info.depth = if target == Target::CubemapArray { 6 } else { 1 };
+                create_info.depth = match target {
+                    Target::Cubemap | Target::CubemapArray => 6,
+                    _ => 1,
+                };
                 let view = ryujinx_graphics_gal::Texture::create_view(host, create_info, 0, 0);
                 state.array_view_texture = Some(view);
                 state.array_view_target = target;
@@ -958,11 +961,14 @@ impl<R: Renderer> Texture<R> {
             if !hit {
                 if let Some(host) = state.host_texture.as_ref() {
                     let caps = self.context.capabilities();
-                    let mut create_info = get_create_info(&state.info, &caps, state.scale_factor);
+                    let mut create_info = get_create_info(&state.info, caps, state.scale_factor);
                     create_info.format = override_fmt;
                     if state.target != target {
                         create_info.target = target;
-                        create_info.depth = if target == Target::CubemapArray { 6 } else { 1 };
+                        create_info.depth = match target {
+                            Target::Cubemap | Target::CubemapArray => 6,
+                            _ => 1,
+                        };
                     }
                     let view = ryujinx_graphics_gal::Texture::create_view(host, create_info, 0, 0);
                     old_view = state
@@ -1304,8 +1310,8 @@ impl<R: Renderer> Texture<R> {
                 == dst_info.format_info.format.is_depth_or_stencil();
         if needs_scale_blit {
             let caps = self.context.capabilities();
-            let src_ci = get_create_info(&src_info, &caps, src_scale);
-            let dst_ci = get_create_info(&dst_info, &caps, dst_scale);
+            let src_ci = get_create_info(&src_info, caps, src_scale);
+            let dst_ci = get_create_info(&dst_info, caps, dst_scale);
             let linear_filter = !src_info.format_info.format.is_depth_or_stencil();
             return self.with_host_texture(|src_host| {
                 let Some(src_host) = src_host else {
@@ -1871,8 +1877,8 @@ impl<R: Renderer> Texture<R> {
         }
         let info = state.info;
         let caps = self.context.capabilities();
-        let src_ci = get_create_info(&info, &caps, 1.0);
-        let dst_ci = get_create_info(&info, &caps, scale);
+        let src_ci = get_create_info(&info, caps, 1.0);
+        let dst_ci = get_create_info(&info, caps, scale);
         if state.set_host_texture.is_none() {
             state.set_host_texture = Some(self.context.renderer().create_texture(src_ci));
         }
@@ -1899,7 +1905,7 @@ impl<R: Renderer> Texture<R> {
     pub fn set_data_linear_slice(&self, linear_data: &[u8]) -> bool {
         let info = self.info();
         let caps = self.context.capabilities();
-        if needs_host_format_conversion(info.format_info.format, info.target, &caps) {
+        if needs_host_format_conversion(info.format_info.format, info.target, caps) {
             return self.set_data_linear(linear_data.to_vec());
         }
         let uploaded = self.upload_1x_host_data_slice(linear_data);
@@ -1925,8 +1931,8 @@ impl<R: Renderer> Texture<R> {
         }
         let info = state.info;
         let caps = self.context.capabilities();
-        let src_ci = get_create_info(&info, &caps, 1.0);
-        let dst_ci = get_create_info(&info, &caps, scale);
+        let src_ci = get_create_info(&info, caps, 1.0);
+        let dst_ci = get_create_info(&info, caps, scale);
         if state.set_host_texture.is_none() {
             state.set_host_texture = Some(self.context.renderer().create_texture(src_ci));
         }
@@ -1967,7 +1973,7 @@ impl<R: Renderer> Texture<R> {
                 levels: info.levels,
                 layers: info.get_layers(),
             },
-            &self.context.capabilities(),
+            self.context.capabilities(),
         );
         let uploaded = self.upload_1x_host_data(host_data);
         if uploaded {
@@ -2068,7 +2074,7 @@ impl<R: Renderer> Texture<R> {
                 levels,
                 layers,
             },
-            &self.context.capabilities(),
+            self.context.capabilities(),
         )
     }
 
@@ -2166,8 +2172,8 @@ impl<R: Renderer> Texture<R> {
                 let info = state.info;
                 let scale = state.scale_factor;
                 let caps = self.context.capabilities();
-                let src_ci = get_create_info(&info, &caps, scale);
-                let dst_ci = get_create_info(&info, &caps, 1.0);
+                let src_ci = get_create_info(&info, caps, scale);
+                let dst_ci = get_create_info(&info, caps, 1.0);
                 if state.flush_host_texture.is_none() {
                     state.flush_host_texture = Some(self.context.renderer().create_texture(dst_ci));
                 }
@@ -2264,7 +2270,7 @@ impl<R: Renderer> Texture<R> {
         let enable_recompression = self.context.config().enable_texture_recompression;
         if crate::image::texture_compatibility::can_texture_flush(
             &info,
-            &self.context.capabilities(),
+            self.context.capabilities(),
             enable_recompression,
         ) {
             self.flush_texture_data_to_guest_tracked(tracked);
@@ -2598,8 +2604,8 @@ impl<R: Renderer> Texture<R> {
             if scale_changed && state.host_texture.is_some() {
                 let info = state.info;
                 let caps = self.context.capabilities();
-                let old_ci = get_create_info(&info, &caps, old_scale);
-                let new_ci = get_create_info(&info, &caps, effective_scale);
+                let old_ci = get_create_info(&info, caps, old_scale);
+                let new_ci = get_create_info(&info, caps, effective_scale);
                 let new_host = self.context.renderer().create_texture(new_ci);
                 if (state.has_data || gpu_modified) && can_scale_blit_info(&info) {
                     if let Some(old_host) = state.host_texture.as_ref() {
@@ -2642,7 +2648,7 @@ impl<R: Renderer> Texture<R> {
         let caps = recreated_host.then(|| self.context.capabilities());
         for view in views_snapshot {
             let view_info = view.info();
-            let new_view_host = if let Some(caps_ref) = caps.as_ref() {
+            let new_view_host = if let Some(caps_ref) = caps {
                 let view_ci = get_create_info(&view_info, caps_ref, effective_scale);
                 self.with_host_texture(|host| {
                     host.map(|h| {
@@ -2705,7 +2711,7 @@ impl<R: Renderer> Texture<R> {
     pub fn make_create_info(&self) -> TextureCreateInfo {
         let state = self.state.read();
         let caps = self.context.capabilities();
-        get_create_info(&state.info, &caps, state.scale_factor)
+        get_create_info(&state.info, caps, state.scale_factor)
     }
 
     /// Create the backing host texture from this texture's create info, storing
@@ -2735,7 +2741,7 @@ impl<R: Renderer> Texture<R> {
             self.target(),
             self.range(),
             self.size(),
-            &self.context.capabilities(),
+            self.context.capabilities(),
             Vec::new(),
             Arc::clone(&self.group_dirty),
         );

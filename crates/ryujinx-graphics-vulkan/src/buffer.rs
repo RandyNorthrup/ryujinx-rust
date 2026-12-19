@@ -68,6 +68,12 @@ pub struct VulkanBuffer {
     /// Highest command-buffer submission id that queued a CPU-sourced GPU upload
     /// (`record_gpu_buffer_update`) into this buffer.
     gpu_update_submission: u64,
+    /// Whole-buffer fallback submission id when `gpu_update_ranges` overflows.
+    gpu_update_whole_submission: u64,
+    /// Range-tracked CPU-sourced GPU uploads `(sub_id, start, end)` so
+    /// `get_data` at an unrelated offset never stalls on an active `set_data`
+    /// upload elsewhere in a large buffer.
+    gpu_update_ranges: Vec<(u64, usize, usize)>,
     /// Monotonic generation bumped on every CPU or GPU write to this buffer
     /// (used to validate cached derived buffers like expanded quad index buffers).
     write_gen: u64,
@@ -244,6 +250,8 @@ impl VulkanBuffer {
             real_gpu_written_submission: 0,
             real_gpu_written_ranges: Vec::new(),
             gpu_update_submission: 0,
+            gpu_update_whole_submission: 0,
+            gpu_update_ranges: Vec::new(),
             write_gen: 1,
             is_quad_index_source: false,
             pending_overflow: false,
@@ -449,12 +457,57 @@ impl VulkanBuffer {
         }
     }
 
+    /// Highest unretired submission id (`> retired`) that queued a CPU-sourced
+    /// GPU upload overlapping `[offset, offset + size)`, or `0`.
+    fn gpu_update_sub_for_range(&mut self, retired: u64, offset: usize, size: usize) -> u64 {
+        let mut max_sub = if self.gpu_update_whole_submission > retired {
+            self.gpu_update_whole_submission
+        } else {
+            0
+        };
+        if self.gpu_update_ranges.is_empty() {
+            return max_sub;
+        }
+        let end = offset.saturating_add(size).min(self.size);
+        self.gpu_update_ranges.retain(|&(s, rs, re)| {
+            if s <= retired {
+                return false;
+            }
+            if offset < re && end > rs && s > max_sub {
+                max_sub = s;
+            }
+            true
+        });
+        max_sub
+    }
+
     /// Record that submission `sub_id` queued a CPU-sourced GPU upload
     /// (`vkCmdUpdateBuffer` / staging copy) of `data` at `offset`.
     fn mark_gpu_update(&mut self, sub_id: u64, retired: u64, offset: usize, data: &[u8]) {
         const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
         if sub_id > self.gpu_update_submission {
             self.gpu_update_submission = sub_id;
+        }
+        let end = offset.saturating_add(data.len()).min(self.size);
+        if offset < end {
+            if self.gpu_update_ranges.len() >= 64 {
+                self.gpu_update_ranges.retain(|&(s, _, _)| s > retired);
+                if self.gpu_update_ranges.len() >= 64 {
+                    if sub_id > self.gpu_update_whole_submission {
+                        self.gpu_update_whole_submission = sub_id;
+                    }
+                    for &(s, _, _) in &self.gpu_update_ranges {
+                        if s > self.gpu_update_whole_submission {
+                            self.gpu_update_whole_submission = s;
+                        }
+                    }
+                    self.gpu_update_ranges.clear();
+                } else {
+                    self.gpu_update_ranges.push((sub_id, offset, end));
+                }
+            } else {
+                self.gpu_update_ranges.push((sub_id, offset, end));
+            }
         }
         self.write_gen = self.write_gen.wrapping_add(1);
         if self.is_quad_index_source {
@@ -1116,13 +1169,9 @@ impl BufferRegistry {
             let (gpu_written_sub, has_mirrors) = {
                 let mut buffers = self.buffers.lock().expect("buffers");
                 buffers.get_mut(handle).map_or((0, false), |b| {
-                    let has_m = b.has_active_mirrors(cur_epoch);
+                    let has_m = b.has_overlapping_mirror(cur_epoch, offset, size);
                     let real_sub = b.real_gpu_written_sub_for_range(retired_fast, offset, size);
-                    let upd_sub = if b.gpu_update_submission > retired_fast {
-                        b.gpu_update_submission
-                    } else {
-                        0
-                    };
+                    let upd_sub = b.gpu_update_sub_for_range(retired_fast, offset, size);
                     (real_sub.max(upd_sub), has_m)
                 })
             };
@@ -1566,6 +1615,7 @@ impl BufferRegistry {
         let removed = self.buffers.lock().expect("buffers").remove(handle);
         if let Some(mut buffer) = removed {
             device.bump_buf_resolve_gen();
+            device.bump_buf_delete_gen();
             let weight = buffer.size as u64;
             device.defer_drop(
                 DeferredResource::Buffer(buffer.buffer, buffer.allocation.take()),
@@ -1576,6 +1626,8 @@ impl BufferRegistry {
 
     /// Free all remaining buffers (called when the renderer is dropped).
     pub fn clear(&self, device: &VulkanDevice) {
+        device.bump_buf_resolve_gen();
+        device.bump_buf_delete_gen();
         let _ = device.flush_and_wait();
         let mut buffers = self.buffers.lock().expect("buffers");
         for mut buffer in buffers.drain_all() {

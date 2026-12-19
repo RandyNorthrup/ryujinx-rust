@@ -1173,7 +1173,7 @@ where
 
             self.vtg_as_compute.draw_as_compute(
                 context.renderer(),
-                &capabilities,
+                capabilities,
                 state,
                 memory_manager,
                 deps.buffer_cache,

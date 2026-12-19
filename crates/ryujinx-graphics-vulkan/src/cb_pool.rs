@@ -13,9 +13,46 @@
 //! slot's fence signals, its command buffer and descriptor pools reset in place
 //! and any deferred resources attached to that slot are destroyed safely.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
-use ash::vk;
+/// Fast non-cryptographic hasher for pre-hashed descriptor-set cache keys
+/// `(vk::DescriptorSetLayout, u64, u64)` and raw Vulkan `u64` handles.
+#[derive(Default)]
+struct FastDescKeyHasher(u64);
+
+impl Hasher for FastDescKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 ^= self.0 >> 32;
+    }
+}
+
+type DescSetMap = HashMap<
+    (vk::DescriptorSetLayout, u64, u64),
+    vk::DescriptorSet,
+    BuildHasherDefault<FastDescKeyHasher>,
+>;
+type FastU64Set = HashSet<u64, BuildHasherDefault<FastDescKeyHasher>>;
+
+/// Maximum entries kept in the cross-frame persistent Set 1/2/3 descriptor cache
+/// before retiring pools cleanly behind the active submission.
+const PERSISTENT_MAX_SETS: usize = 16_384;
+
+use ash::vk::{self, Handle as _};
 use gpu_allocator::vulkan::Allocation;
 
 use crate::device::{VulkanDevice, VulkanError};
@@ -256,10 +293,10 @@ struct ReservedSlot {
     uab_reserved_descriptors: u64,
     /// Per-command-buffer cache of already-populated Set 4+ bindless array
     /// descriptor sets keyed by `(layout, array_id, array_version)`.
-    cached_extra_sets: HashMap<(vk::DescriptorSetLayout, u64, u64), vk::DescriptorSet>,
+    cached_extra_sets: DescSetMap,
     /// Per-command-buffer cache of already-populated Set 0..3 descriptor sets
     /// keyed by `(layout, content_hash_lo, content_hash_hi)`.
-    cached_inline_sets: HashMap<(vk::DescriptorSetLayout, u64, u64), vk::DescriptorSet>,
+    cached_inline_sets: DescSetMap,
     deferred: Vec<DeferredResource>,
     deferred_byte_weight: u64,
 }
@@ -342,6 +379,29 @@ pub struct CommandRecorder {
     /// accumulated while a render pass stayed open via mid-pass buffer mirroring,
     /// drained automatically in [`Self::end_render_pass`].
     deferred_mirror_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
+    /// Cross-frame persistent cache of immutable Set 1/2/3 (SSBO / image / sampler
+    /// / texel-buffer) descriptor sets, invalidated ONLY when a Vulkan handle
+    /// actually referenced inside `persistent_sets` is retired via `defer_drop`
+    /// (or on full buffer-registry clear / entry cap).
+    persistent_sets: DescSetMap,
+    /// Raw `VkImageView` handles referenced by live entries in `persistent_sets`.
+    persistent_ref_img_views: FastU64Set,
+    /// Raw `VkBufferView` handles referenced by live entries in `persistent_sets`.
+    persistent_ref_buf_views: FastU64Set,
+    /// Raw `VkSampler` handles referenced by live entries in `persistent_sets`.
+    persistent_ref_samplers: FastU64Set,
+    /// Raw `VkBuffer` handles referenced by live Set 1 entries in `persistent_sets`.
+    persistent_ref_buffers: FastU64Set,
+    /// `VulkanDevice::buf_delete_gen_fast()` matching `persistent_ref_buffers`
+    /// (catches whole-registry `BufferRegistry::clear` in tests/teardown).
+    persistent_buf_delete_gen: u64,
+    /// Standard (non-UAB) descriptor pools backing `persistent_sets`.
+    persistent_pools: Vec<vk::DescriptorPool>,
+    /// Active pool index inside `persistent_pools`.
+    persistent_active_pool: usize,
+    /// Retired persistent pools `(retire_after_sub_id, pool)` destroyed once their
+    /// last referencing submission retires on GPU.
+    persistent_retired_pools: Vec<(u64, vk::DescriptorPool)>,
 }
 
 impl CommandRecorder {
@@ -403,8 +463,8 @@ impl CommandRecorder {
                 uab_descriptor_pools: Vec::new(),
                 active_uab_pool: 0,
                 uab_reserved_descriptors: 0,
-                cached_extra_sets: HashMap::new(),
-                cached_inline_sets: HashMap::new(),
+                cached_extra_sets: DescSetMap::default(),
+                cached_inline_sets: DescSetMap::default(),
                 deferred: Vec::new(),
                 deferred_byte_weight: 0,
             });
@@ -442,6 +502,15 @@ impl CommandRecorder {
             pending_upload_bufs: Vec::new(),
             pending_conditional_render: None,
             deferred_mirror_copies: Vec::new(),
+            persistent_sets: DescSetMap::default(),
+            persistent_ref_img_views: FastU64Set::default(),
+            persistent_ref_buf_views: FastU64Set::default(),
+            persistent_ref_samplers: FastU64Set::default(),
+            persistent_ref_buffers: FastU64Set::default(),
+            persistent_buf_delete_gen: 0,
+            persistent_pools: Vec::new(),
+            persistent_active_pool: 0,
+            persistent_retired_pools: Vec::new(),
         })
     }
 
@@ -788,6 +857,17 @@ impl CommandRecorder {
             res.destroy(device);
         }
         self.prune_retired_syncs();
+        let retired_sub = self.retired_submission_id;
+        let mut i = 0;
+        while i < self.persistent_retired_pools.len() {
+            if self.persistent_retired_pools[i].0 <= retired_sub {
+                let (_, dp) = self.persistent_retired_pools.swap_remove(i);
+                // SAFETY: all submissions up to `retired_sub` have completed on GPU.
+                unsafe { dev.destroy_descriptor_pool(dp, None) };
+            } else {
+                i += 1;
+            }
+        }
         Ok(())
     }
 
@@ -1192,6 +1272,143 @@ impl CommandRecorder {
         }
     }
 
+    /// Catch whole-registry `BufferRegistry::clear` (which destroys buffers
+    /// outside `defer_drop`) when any persistent Set 1 buffer entries exist.
+    #[inline]
+    pub fn sync_persistent_buf_delete_gen(&mut self, buf_delete_gen: u64) {
+        if self.persistent_buf_delete_gen == buf_delete_gen {
+            return;
+        }
+        if !self.persistent_ref_buffers.is_empty() {
+            self.retire_persistent_descriptor_pools();
+        }
+        self.persistent_buf_delete_gen = buf_delete_gen;
+    }
+
+    /// Clear `persistent_sets` and move all live persistent pools onto the
+    /// fence-tracked retirement queue.
+    fn retire_persistent_descriptor_pools(&mut self) {
+        self.persistent_sets.clear();
+        self.persistent_ref_img_views.clear();
+        self.persistent_ref_buf_views.clear();
+        self.persistent_ref_samplers.clear();
+        self.persistent_ref_buffers.clear();
+        if !self.persistent_pools.is_empty() {
+            let retire_sub = if self.active_slot.is_some() {
+                self.current_submission_id
+            } else {
+                self.current_submission_id.saturating_sub(1)
+            };
+            for dp in self.persistent_pools.drain(..) {
+                self.persistent_retired_pools.push((retire_sub, dp));
+            }
+        }
+        self.persistent_active_pool = 0;
+    }
+
+    /// Record every Vulkan handle embedded into a newly cached persistent set so
+    /// `defer_drop` invalidates the persistent cache ONLY when a genuinely
+    /// referenced handle is retired (ephemeral blit/RT/uncached views stay free).
+    pub fn record_persistent_refs(
+        &mut self,
+        img_infos: &[vk::DescriptorImageInfo],
+        texel_views: &[vk::BufferView],
+        buf_infos: &[vk::DescriptorBufferInfo],
+    ) {
+        for info in img_infos {
+            if info.image_view != vk::ImageView::null() {
+                self.persistent_ref_img_views
+                    .insert(info.image_view.as_raw());
+            }
+            if info.sampler != vk::Sampler::null() {
+                self.persistent_ref_samplers.insert(info.sampler.as_raw());
+            }
+        }
+        for &bv in texel_views {
+            if bv != vk::BufferView::null() {
+                self.persistent_ref_buf_views.insert(bv.as_raw());
+            }
+        }
+        for info in buf_infos {
+            if info.buffer != vk::Buffer::null() {
+                self.persistent_ref_buffers.insert(info.buffer.as_raw());
+            }
+        }
+    }
+
+    /// Look up a cached cross-frame Set 1/2/3 descriptor set.
+    #[inline]
+    #[must_use]
+    pub fn get_persistent_set(
+        &self,
+        key: (vk::DescriptorSetLayout, u64, u64),
+    ) -> Option<vk::DescriptorSet> {
+        self.persistent_sets.get(&key).copied()
+    }
+
+    /// Insert a populated Set 1/2/3 descriptor set into the cross-frame cache.
+    #[inline]
+    pub fn insert_persistent_set(
+        &mut self,
+        key: (vk::DescriptorSetLayout, u64, u64),
+        set: vk::DescriptorSet,
+    ) {
+        self.persistent_sets.insert(key, set);
+    }
+
+    /// Allocate a descriptor set from the cross-frame persistent pool chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if pool creation or allocation fails.
+    pub fn allocate_persistent_descriptor_set(
+        &mut self,
+        device: &VulkanDevice,
+        layout: vk::DescriptorSetLayout,
+        min_descriptors: u32,
+        required_counts: &[(vk::DescriptorType, u32)],
+    ) -> Result<vk::DescriptorSet, VulkanError> {
+        if self.persistent_sets.len() >= PERSISTENT_MAX_SETS {
+            self.retire_persistent_descriptor_pools();
+        }
+        let dev = device.device();
+        let layouts = [layout];
+        while let Some(&dp) = self.persistent_pools.get(self.persistent_active_pool) {
+            let alloc_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dp)
+                .set_layouts(&layouts);
+            // SAFETY: `dp` belongs to this device and `layout` is live.
+            match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
+                Ok(sets) => return Ok(sets[0]),
+                Err(
+                    vk::Result::ERROR_OUT_OF_POOL_MEMORY
+                    | vk::Result::ERROR_FRAGMENTED_POOL
+                    | vk::Result::ERROR_FRAGMENTATION,
+                ) => {
+                    self.persistent_active_pool += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (dp, _) = create_descriptor_pool(dev, min_descriptors, false, required_counts, false)?;
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(dp)
+            .set_layouts(&layouts);
+        // SAFETY: `dp` belongs to this device and `layout` is live.
+        match unsafe { dev.allocate_descriptor_sets(&alloc_info) } {
+            Ok(sets) => {
+                self.persistent_active_pool = self.persistent_pools.len();
+                self.persistent_pools.push(dp);
+                Ok(sets[0])
+            }
+            Err(e) => {
+                // SAFETY: `dp` has zero allocated sets.
+                unsafe { dev.destroy_descriptor_pool(dp, None) };
+                Err(e.into())
+            }
+        }
+    }
+
     /// Allocate a descriptor set matching `layout` from the active slot's
     /// recycled per-slot descriptor pool chain. `min_descriptors` and
     /// `required_counts` guarantee any newly allocated pool can fit a large
@@ -1400,6 +1617,16 @@ impl CommandRecorder {
         byte_weight: u64,
     ) {
         device.unregister_deferred_handle(&resource);
+        let hits_persistent = match &resource {
+            DeferredResource::ImageView(v) => self.persistent_ref_img_views.contains(&v.as_raw()),
+            DeferredResource::BufferView(v) => self.persistent_ref_buf_views.contains(&v.as_raw()),
+            DeferredResource::Sampler(s) => self.persistent_ref_samplers.contains(&s.as_raw()),
+            DeferredResource::Buffer(b, _) => self.persistent_ref_buffers.contains(&b.as_raw()),
+            _ => false,
+        };
+        if hits_persistent {
+            self.retire_persistent_descriptor_pools();
+        }
         if self.destroyed {
             resource.destroy(device);
             return;
@@ -1768,6 +1995,15 @@ impl CommandRecorder {
             chunk.destroy(device);
         }
         let dev = device.device();
+        self.persistent_sets.clear();
+        for dp in self.persistent_pools.drain(..) {
+            // SAFETY: all GPU work completed via `flush_and_wait`.
+            unsafe { dev.destroy_descriptor_pool(dp, None) };
+        }
+        for (_, dp) in self.persistent_retired_pools.drain(..) {
+            // SAFETY: all GPU work completed via `flush_and_wait`.
+            unsafe { dev.destroy_descriptor_pool(dp, None) };
+        }
         for slot in &mut self.slots {
             let deferred = std::mem::take(&mut slot.deferred);
             for res in deferred {

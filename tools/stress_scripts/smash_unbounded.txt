@@ -9,13 +9,13 @@ t42000+250:btn:A
 t46000+250:btn:A
 t50000+250:btn:A
 t54000+250:btn:A
-# Fighter Select (~60s): brief 220ms UP nudge onto Kirby/DK portrait -> A -> PLUS
-t63500+220:stick:L:0.0,1.0
-t64600+300:btn:A
-t66000+300:btn:PLUS
-t67500+300:btn:PLUS
-t70000+300:btn:A
-t72000+300:btn:A
+# Fighter Select (~66-70s): brief 180ms UP nudge onto Kirby/DK portrait -> A -> PLUS
+t71000+180:stick:L:0.0,1.0
+t71800+300:btn:A
+t73200+300:btn:PLUS
+t74800+300:btn:PLUS
+t77000+300:btn:A
+t79000+300:btn:A
 # Live 3D Smash Battle stress window (95s..130s)
 t90000+4000:stick:L:1.0,0.0
 t94000+4000:stick:L:-1.0,0.0

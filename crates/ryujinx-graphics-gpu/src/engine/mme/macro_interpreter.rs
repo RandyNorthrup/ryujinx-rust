@@ -296,6 +296,199 @@ impl MacroInterpreter {
         state.read(reg.wrapping_mul(4))
     }
 
+    /// Executes a macro program with all hot MME registers kept in locals so
+    /// LLVM does not reload struct fields across every `&mut dyn IDeviceState` write.
+    #[inline]
+    fn execute_fast(&mut self, code: &[i32], state: &mut dyn IDeviceState, arg0: i32) {
+        let mut gprs = [0i32; 8];
+        gprs[1] = arg0;
+        let mut meth_addr = 0i32;
+        let mut meth_incr = 0i32;
+        let mut carry = false;
+        let mut ignore_exit_flag = false;
+        let mut op_code: i32;
+        let mut pipe_op = code[0];
+        let mut pc = 1usize;
+        let mut exiting = false;
+
+        #[inline]
+        const fn gpr(gprs: &[i32; 8], idx: usize) -> i32 {
+            if idx != 0 { gprs[idx] } else { 0 }
+        }
+
+        loop {
+            let base_addr = pc - 1;
+            op_code = pipe_op;
+            pipe_op = code[pc];
+            pc += 1;
+
+            let op = (op_code & 7) as u32;
+            if op < 7 {
+                let asg_op = ((op_code >> 4) & 7) as u32;
+                let a = gpr(&gprs, ((op_code >> 11) & 7) as usize);
+                let result = match op {
+                    // AluReg
+                    0 => {
+                        let reg_op = ((op_code >> 17) & 0x1f) as u32;
+                        let b = gpr(&gprs, ((op_code >> 14) & 7) as usize);
+                        let a_u64 = u64::from(a as u32);
+                        let b_u64 = u64::from(b as u32);
+                        match reg_op {
+                            0 => {
+                                let r = a_u64.wrapping_add(b_u64);
+                                carry = r > 0xffff_ffff;
+                                r as i32
+                            }
+                            1 => {
+                                let r = a_u64.wrapping_add(b_u64).wrapping_add(u64::from(carry));
+                                carry = r > 0xffff_ffff;
+                                r as i32
+                            }
+                            2 => {
+                                let r = a_u64.wrapping_sub(b_u64);
+                                carry = r < 0x1_0000_0000;
+                                r as i32
+                            }
+                            3 => {
+                                let r = a_u64.wrapping_sub(b_u64).wrapping_sub(u64::from(!carry));
+                                carry = r < 0x1_0000_0000;
+                                r as i32
+                            }
+                            8 => a ^ b,
+                            9 => a | b,
+                            10 => a & b,
+                            11 => a & !b,
+                            12 => !(a & b),
+                            _ => 0,
+                        }
+                    }
+                    // AddImmediate
+                    1 => a.wrapping_add(op_code >> 14),
+                    // BitfieldReplace / BitfieldExtractLslImm / BitfieldExtractLslReg
+                    2..=4 => {
+                        let bf_src_bit = (op_code >> 17) & 0x1f;
+                        let bf_size = (op_code >> 22) & 0x1f;
+                        let bf_dst_bit = (op_code >> 27) & 0x1f;
+                        let bf_mask = (1i32 << bf_size).wrapping_sub(1);
+                        let src = gpr(&gprs, ((op_code >> 14) & 7) as usize);
+                        match op {
+                            2 => {
+                                let s =
+                                    (src as u32).wrapping_shr(bf_src_bit as u32) as i32 & bf_mask;
+                                (a & !bf_mask.wrapping_shl(bf_dst_bit as u32))
+                                    | s.wrapping_shl(bf_dst_bit as u32)
+                            }
+                            3 => {
+                                let s = (src as u32).wrapping_shr(a as u32) as i32 & bf_mask;
+                                s.wrapping_shl(bf_dst_bit as u32)
+                            }
+                            _ => {
+                                let s =
+                                    (src as u32).wrapping_shr(bf_src_bit as u32) as i32 & bf_mask;
+                                s.wrapping_shl(a as u32)
+                            }
+                        }
+                    }
+                    // ReadImmediate
+                    5 => state.read(a.wrapping_add(op_code >> 14).wrapping_mul(4)),
+                    _ => 0,
+                };
+
+                let dst = ((op_code >> 8) & 7) as usize;
+                match asg_op {
+                    // IgnoreAndFetch
+                    0 => {
+                        gprs[dst] = self.fifo.pop_front().map_or(0, |w| w.word);
+                    }
+                    // Move
+                    1 => {
+                        gprs[dst] = result;
+                    }
+                    // MoveAndSetMaddr
+                    2 => {
+                        gprs[dst] = result;
+                        meth_addr = result & 0xfff;
+                        meth_incr = (result >> 12) & 0x3f;
+                    }
+                    // FetchAndSend
+                    3 => {
+                        gprs[dst] = self.fifo.pop_front().map_or(0, |w| w.word);
+                        state.write(meth_addr.wrapping_mul(4), result);
+                        meth_addr = meth_addr.wrapping_add(meth_incr);
+                    }
+                    // MoveAndSend
+                    4 => {
+                        gprs[dst] = result;
+                        state.write(meth_addr.wrapping_mul(4), result);
+                        meth_addr = meth_addr.wrapping_add(meth_incr);
+                    }
+                    // FetchAndSetMaddr
+                    5 => {
+                        gprs[dst] = self.fifo.pop_front().map_or(0, |w| w.word);
+                        meth_addr = result & 0xfff;
+                        meth_incr = (result >> 12) & 0x3f;
+                    }
+                    // MoveAndSetMaddrThenFetchAndSend
+                    6 => {
+                        gprs[dst] = result;
+                        meth_addr = result & 0xfff;
+                        meth_incr = (result >> 12) & 0x3f;
+                        let param = self.fifo.pop_front().map_or(0, |w| w.word);
+                        state.write(meth_addr.wrapping_mul(4), param);
+                        meth_addr = meth_addr.wrapping_add(meth_incr);
+                    }
+                    // MoveAndSetMaddrThenSendHigh
+                    7 => {
+                        gprs[dst] = result;
+                        meth_addr = result & 0xfff;
+                        meth_incr = (result >> 12) & 0x3f;
+                        state.write(meth_addr.wrapping_mul(4), (result >> 12) & 0x3f);
+                        meth_addr = meth_addr.wrapping_add(meth_incr);
+                    }
+                    _ => {}
+                }
+            } else {
+                // Branch.
+                let on_not_zero = ((op_code >> 4) & 1) != 0;
+                let gpr_a = gpr(&gprs, ((op_code >> 11) & 7) as usize);
+                let taken = if on_not_zero { gpr_a != 0 } else { gpr_a == 0 };
+
+                if taken {
+                    pc = (base_addr as i32 + (op_code >> 14)) as usize;
+                    if (op_code & 0x20) != 0 {
+                        op_code = pipe_op;
+                        pipe_op = code[pc];
+                        pc += 1;
+                    } else {
+                        ignore_exit_flag = true;
+                    }
+                    if exiting {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            let exit = (op_code & 0x80) != 0 && !ignore_exit_flag;
+            ignore_exit_flag = false;
+            if exiting {
+                break;
+            }
+            if exit {
+                exiting = true;
+            }
+        }
+
+        self.gprs = gprs;
+        self.meth_addr = meth_addr;
+        self.meth_incr = meth_incr;
+        self.carry = carry;
+        self.op_code = op_code;
+        self.pipe_op = pipe_op;
+        self.ignore_exit_flag = ignore_exit_flag;
+        self.pc = pc;
+    }
+
     /// Performs a GPU method call.
     fn send(state: &mut dyn IDeviceState, meth_addr: &mut i32, meth_incr: &mut i32, value: i32) {
         state.write(meth_addr.wrapping_mul(4), value);
@@ -309,17 +502,15 @@ impl IMacroEE for MacroInterpreter {
     }
 
     fn execute(&mut self, code: &[i32], state: &mut dyn IDeviceState, arg0: i32) {
-        self.reset();
-        self.gprs[1] = arg0;
-        self.pc = 0;
-
-        self.fetch_op_code(code);
-
         // Env-gated bring-up trace (cached once): the first steps plus a
         // periodic heartbeat, so a macro that never terminates shows its loop
         // shape (pc/opcode/gprs) instead of a silent hot thread.
         static METHOD_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *METHOD_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some()) {
+            self.reset();
+            self.gprs[1] = arg0;
+            self.pc = 0;
+            self.fetch_op_code(code);
             let mut steps = 0u64;
             loop {
                 if steps < 48 || steps % 1_000_000 == 0 {
@@ -337,10 +528,7 @@ impl IMacroEE for MacroInterpreter {
             return;
         }
 
-        while self.step(code, state) {}
-
-        // Due to delay slot, execute one more instruction before exit.
-        self.step(code, state);
+        self.execute_fast(code, state, arg0);
     }
 }
 

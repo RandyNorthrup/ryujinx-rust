@@ -372,8 +372,14 @@ pub struct ThreedClassState {
     pub reserved_15a8: [u32; 5],
     /// Depth bias units.
     pub depth_bias_units: f32,
-    /// Reserved (4 words).
-    pub reserved_15c0: [u32; 4],
+    /// Reserved (3 words: 0x15c0, 0x15c4, 0x15c8).
+    pub reserved_15c0: [u32; 3],
+    /// Render target layer selection (`NVB197_SET_RENDER_TARGET_LAYER`, 0x15cc).
+    ///
+    /// Bits `0..16` select the fixed render target slice index; bit `16` is the
+    /// control mode (`0` = register selects layer, `1` = shader `gl_Layer`
+    /// selects layer).
+    pub rt_layer: u32,
     /// Render target MSAA mode (`TextureMsaaMode`, placeholder u32).
     pub rt_msaa_mode: u32,
     /// Reserved (5 words).
@@ -726,6 +732,8 @@ mod tests {
     #[test]
     fn threed_class_state_size() {
         assert_eq!(mem::size_of::<ThreedClassState>(), 0x3800);
+        assert_eq!(mem::offset_of!(ThreedClassState, rt_layer), 0x15cc);
+        assert_eq!(mem::offset_of!(ThreedClassState, rt_msaa_mode), 0x15d0);
     }
 
     /// `ThreedClassState` contains Rust `enum` register fields with no valid

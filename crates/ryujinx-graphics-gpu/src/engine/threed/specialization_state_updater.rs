@@ -180,8 +180,7 @@ impl<R: Renderer + 'static> SpecializationStateUpdater<R> {
     pub fn set_attribute_types(&mut self, state: &[VertexAttribState]) {
         let mut changed = false;
         let capabilities = self.context.capabilities();
-        let may_convert_vtg_to_compute =
-            ShaderCache::<R>::may_convert_vtg_to_compute(&capabilities);
+        let may_convert_vtg_to_compute = ShaderCache::<R>::may_convert_vtg_to_compute(capabilities);
         let supports_scaled_formats =
             capabilities.supports_scaled_vertex_formats && !may_convert_vtg_to_compute;
 

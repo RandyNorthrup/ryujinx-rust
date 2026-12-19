@@ -13,7 +13,7 @@ jobs:
     name: Build Linux x86_64 Release & SBOM
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -44,7 +44,7 @@ jobs:
           tar -czf dist/ryujinx-rust-linux-x86_64.tar.gz \
             -C target/release ryujinx-rust ryujinx-shader-tools
           python3 - <<'PY'
-          import datetime, hashlib, json, tomllib
+          import datetime, json, tomllib
           from pathlib import Path
 
           lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
@@ -77,9 +77,9 @@ jobs:
           }
           Path("dist/ryujinx-rust.spdx.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
           PY
-          (cd dist && sha256sum ryujinx-rust-linux-x86_64.tar.gz ryujinx-rust.spdx.json > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
-      - name: Attest build provenance (Sigstore / GitHub Artifact Attestations)
+          (cd dist && sha256sum ryujinx-rust-linux-x86_64.tar.gz ryujinx-rust.spdx.json > SHA256SUMS-linux.txt)
+          cat dist/SHA256SUMS-linux.txt
+      - name: Attest Linux build provenance (Sigstore / GitHub Artifact Attestations)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "dist/ryujinx-rust-linux-x86_64.tar.gz"
@@ -88,12 +88,147 @@ jobs:
         with:
           subject-path: "dist/ryujinx-rust-linux-x86_64.tar.gz"
           sbom-path: "dist/ryujinx-rust.spdx.json"
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-linux
+          path: |
+            dist/ryujinx-rust-linux-x86_64.tar.gz
+            dist/ryujinx-rust.spdx.json
+            dist/SHA256SUMS-linux.txt
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows x86_64 Release
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install native Windows dependencies (vcpkg + FFmpeg 8.1 LGPL shared)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          & "$vcpkgRoot\vcpkg.exe" install opus:x64-windows zstd:x64-windows pkgconf:x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $ffmpegDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-8.1'
+          $ffmpegZip = Join-Path $env:RUNNER_TEMP 'ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip'
+          Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip' -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegDir -Force
+          $ffmpegRoot = (Get-ChildItem $ffmpegDir -Directory | Select-Object -First 1).FullName
+
+          $pkgConfig = Join-Path $vcpkgRoot 'installed\x64-windows\tools\pkgconf\pkgconf.exe'
+          $vcpkgPc = Join-Path $vcpkgRoot 'installed\x64-windows\lib\pkgconfig'
+          $ffmpegPc = Join-Path $ffmpegRoot 'lib\pkgconfig'
+          $vcpkgBin = Join-Path $vcpkgRoot 'installed\x64-windows\bin'
+          $ffmpegBin = Join-Path $ffmpegRoot 'bin'
+
+          "PKG_CONFIG=$pkgConfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_CONFIG_PATH=$vcpkgPc;$ffmpegPc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CMAKE_POLICY_VERSION_MINIMUM=3.5" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VCPKG_BIN_DIR=$vcpkgBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "FFMPEG_ROOT_DIR=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $vcpkgBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Install toolchain (from rust-toolchain.toml)
+        shell: pwsh
+        run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build deterministic Windows release binaries
+        shell: pwsh
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"
+          CARGO_PROFILE_RELEASE_LTO: "thin"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked -p ryujinx --bin ryujinx-rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p ryujinx-shader-tools --bin ryujinx-shader-tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package self-contained Windows ZIP & verify standalone launch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'win-stage'
+          New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
+
+          Copy-Item 'target\release\ryujinx-rust.exe', 'target\release\ryujinx-shader-tools.exe', 'LICENSE' -Destination $stage
+          Get-ChildItem (Join-Path $env:FFMPEG_ROOT_DIR 'bin') -Filter '*.dll' | Copy-Item -Destination $stage
+          $ffmpegLic = Join-Path $env:FFMPEG_ROOT_DIR 'LICENSE.txt'
+          if (Test-Path $ffmpegLic) {
+            Copy-Item $ffmpegLic -Destination (Join-Path $stage 'FFMPEG-LGPL-LICENSE.txt')
+          }
+          Get-ChildItem $env:VCPKG_BIN_DIR -Filter '*.dll' | Where-Object { $_.Name -notlike 'pkgconf*' } | Copy-Item -Destination $stage
+
+          # Smoke-test the staged binaries with vcpkg/FFmpeg stripped from PATH to guarantee zero missing DLLs.
+          $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notlike '*vcpkg*') -and ($_ -notlike '*ffmpeg*') }) -join ';'
+          $oldPath = $env:PATH
+          $env:PATH = $cleanPath
+          try {
+            & (Join-Path $stage 'ryujinx-rust.exe') --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $stage 'ryujinx-shader-tools.exe') --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:PATH = $oldPath
+          }
+
+          $zipPath = Join-Path (Resolve-Path 'dist').Path 'ryujinx-rust-windows-x86_64.zip'
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  ryujinx-rust-windows-x86_64.zip" | Set-Content -Path 'dist\SHA256SUMS-windows.txt' -Encoding ascii
+          Get-Content 'dist\SHA256SUMS-windows.txt'
+      - name: Attest Windows build provenance (Sigstore / GitHub Artifact Attestations)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: "dist/ryujinx-rust-windows-x86_64.zip"
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-windows
+          path: |
+            dist/ryujinx-rust-windows-x86_64.zip
+            dist/SHA256SUMS-windows.txt
+          retention-days: 7
+
+  publish-release:
+    name: Publish Atomic Multi-Platform GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-linux
+          path: dist
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-windows
+          path: dist
+      - name: Combine and verify SHA256SUMS.txt
+        run: |
+          cd dist
+          cat SHA256SUMS-linux.txt SHA256SUMS-windows.txt | tr -d '\r' | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |
             dist/ryujinx-rust-linux-x86_64.tar.gz
+            dist/ryujinx-rust-windows-x86_64.zip
             dist/ryujinx-rust.spdx.json
             dist/SHA256SUMS.txt
