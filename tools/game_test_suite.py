@@ -344,7 +344,6 @@ def run_game(
             cmd.extend(["--dlc", str(d)])
     cmd.append(str(bundle.base))
 
-    t0 = time.monotonic()
     peak_ram_mb = 0
     timed_out = False
     watchdog_sec = (cap_ms / 1000.0) + 45.0
