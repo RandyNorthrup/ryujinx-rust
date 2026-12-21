@@ -80,7 +80,7 @@ jobs:
           (cd dist && sha256sum ryujinx-rust-linux-x86_64.tar.gz ryujinx-rust.spdx.json > SHA256SUMS-linux.txt)
           cat dist/SHA256SUMS-linux.txt
       - name: Attest Linux build provenance (Sigstore / GitHub Artifact Attestations)
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/ryujinx-rust-linux-x86_64.tar.gz"
       - name: Attest SPDX SBOM
@@ -187,7 +187,7 @@ jobs:
           "$hash  ryujinx-rust-windows-x86_64.zip" | Set-Content -Path 'dist\SHA256SUMS-windows.txt' -Encoding ascii
           Get-Content 'dist\SHA256SUMS-windows.txt'
       - name: Attest Windows build provenance (Sigstore / GitHub Artifact Attestations)
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/ryujinx-rust-windows-x86_64.zip"
       - name: Upload Windows release artifacts
