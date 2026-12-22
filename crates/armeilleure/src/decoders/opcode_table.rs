@@ -4064,19 +4064,37 @@ fn register_a64_simd(list: &mut Vec<InstInfo>) {
         OpCodeSimdReg::create,
     );
     set(
-        "0x001111xxxxxxxx0011x0xxxxxxxxxx",
+        "0x00111101xxxxxx0011x0xxxxxxxxxx",
         list,
         InstName::Sqdmlal_Ve,
         OpCodeSimdRegElem::create,
     );
     set(
-        "0x001111xxxxxxxx0111x0xxxxxxxxxx",
+        "0x00111110xxxxxx0011x0xxxxxxxxxx",
+        list,
+        InstName::Sqdmlal_Ve,
+        OpCodeSimdRegElem::create,
+    );
+    set(
+        "0x00111101xxxxxx0111x0xxxxxxxxxx",
         list,
         InstName::Sqdmlsl_Ve,
         OpCodeSimdRegElem::create,
     );
     set(
-        "0x001111xxxxxxxx1011x0xxxxxxxxxx",
+        "0x00111110xxxxxx0111x0xxxxxxxxxx",
+        list,
+        InstName::Sqdmlsl_Ve,
+        OpCodeSimdRegElem::create,
+    );
+    set(
+        "0x00111101xxxxxx1011x0xxxxxxxxxx",
+        list,
+        InstName::Sqdmull_Ve,
+        OpCodeSimdRegElem::create,
+    );
+    set(
+        "0x00111110xxxxxx1011x0xxxxxxxxxx",
         list,
         InstName::Sqdmull_Ve,
         OpCodeSimdRegElem::create,

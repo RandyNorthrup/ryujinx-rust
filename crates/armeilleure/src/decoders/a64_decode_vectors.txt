@@ -648,7 +648,7 @@
 0f40d000 Sqrdmulh_Ve
 0f559a4b Und
 0f61dc69 Und
-0f6a72c2 Und
+0f6a72c2 Sqdmlsl_Ve
 0f6ac955 Sqdmulh_Ve
 0f6ad955 Sqrdmulh_Ve
 0f801000 Fmla_Ve
@@ -2052,7 +2052,7 @@
 381cc34d Str
 38200800 Str
 383b4a73 Str
-383d43fc Und
+383d43fc Ldsmax
 383d5ab1 Str
 38400000 Ldr
 38457561 Ldr
@@ -2077,7 +2077,7 @@
 38ddeef0 Ldrs
 38e1ddd7 Und
 38e22d9b Und
-38e801f8 Und
+38e801f8 Ldadd
 38ea357b Und
 38eaaaaa Ldrs
 38ee9222 Und
@@ -2654,7 +2654,7 @@
 4e71b809 Addv_V
 4e71b955 Addv_V
 4e7b0663 Shadd_V
-4e7db123 Und
+4e7db123 Sqdmlsl_V
 4e7f1fff Bic_V
 4e7fb7ff Sqdmulh_V
 4e7fc7ff Fmaxnm_V
@@ -2801,7 +2801,7 @@
 4f83f18e Und
 4f85cb27 Sqdmulh_Ve
 4f877429 Und
-4f9339d9 Und
+4f9339d9 Sqdmlal_Ve
 4fbf19d0 Fmla_Ve
 4fbfcbff Sqdmulh_Ve
 4fbfdbff Sqrdmulh_Ve
@@ -4128,12 +4128,12 @@
 780aaaaa Str
 780b45b6 Str
 781f62ca Str
-78238130 Und
+78238130 Swp
 7829682f Str
 782aaaaa Str
 782f1d22 Und
 7833be8e Und
-783e11d9 Und
+783e11d9 Ldclr
 784aaaaa Ldr
 7852bc6e Ldr
 78534930 Ldr
@@ -4150,7 +4150,7 @@
 78e6cdcc Und
 78e8d506 Und
 78efd9d4 Ldrs
-78f031cf Und
+78f031cf Ldset
 78fdd641 Und
 78fffbff Ldrs
 7909864c Str
@@ -5942,7 +5942,7 @@ b855f779 Ldr
 b858275f Ldr
 b85b2a95 Ldr
 b85b6752 Ldr
-b86381b6 Und
+b86381b6 Swp
 b86ca23c Und
 b86f0b37 Ldr
 b875dba6 Ldr
@@ -7567,7 +7567,7 @@ f80c5755 Str
 f80fecf0 Str
 f81ba7f7 Str
 f81fffff Str
-f82a7e17 Und
+f82a7e17 Ldr
 f83968d2 Str
 f83ffbff Str
 f85fffff Ldr
@@ -7582,11 +7582,11 @@ f8980249 Prfm
 f89fe504 Und
 f89ff3ff Prfm
 f8a00800 Prfm
-f8a4736e Und
+f8a4736e Ldumin
 f8aaaaaa Prfm
-f8ae117f Und
-f8aea691 Und
-f8bc54fd Und
+f8ae117f Ldclr
+f8aea691 Ldr
+f8bc54fd Ldr
 f8bffbff Prfm
 f8e24419 Und
 f8e7e02e Und
