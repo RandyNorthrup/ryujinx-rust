@@ -8,7 +8,7 @@
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.Buffer`.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
@@ -60,6 +60,11 @@ pub trait BufferRendererOps: Send + Sync {
     fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]);
     /// Download data from a host buffer.
     fn get_buffer_data(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8>;
+    /// Download data from a host buffer whose target GPU writes have already
+    /// been synchronized via [`Self::wait_sync`].
+    fn get_buffer_data_synced(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
+        self.get_buffer_data(buffer, offset, size)
+    }
     /// Copy between host buffers.
     fn copy_buffer(
         &self,
@@ -157,10 +162,36 @@ impl crate::synchronization::SyncActionHandler for BufferSyncAction {
                 collected.into_inner()
             };
             for (addr, sz) in spans {
+                if (addr & !0xFFF) == 0x19_8652_7000 {
+                    static SA: AtomicU64 = AtomicU64::new(0);
+                    let n = SA.fetch_add(1, Ordering::Relaxed);
+                    if n < 20 {
+                        eprintln!(
+                            "[hist-syncact] #{n} granular buf=({:#x}..{:#x}) span=({addr:#x},+{sz:#x}) sync={} seq={}",
+                            buf.address,
+                            buf.end_address(),
+                            buf.context.sync_number(),
+                            buf.context.sequence_number(),
+                        );
+                    }
+                }
                 buf.register_external_flush_range(addr, sz);
                 buf.synchronize_memory(addr, sz);
             }
         } else {
+            if buf.overlaps_with(0x19_8652_7000, 0x19_8652_8000) {
+                static SA2: AtomicU64 = AtomicU64::new(0);
+                let n = SA2.fetch_add(1, Ordering::Relaxed);
+                if n < 20 {
+                    eprintln!(
+                        "[hist-syncact] #{n} simple buf=({:#x}..{:#x}) sync={} seq={}",
+                        buf.address,
+                        buf.end_address(),
+                        buf.context.sync_number(),
+                        buf.context.sequence_number(),
+                    );
+                }
+            }
             buf.register_external_flush_range(buf.address, buf.size());
             buf.synchronize_memory(buf.address, buf.size());
         }
@@ -174,6 +205,65 @@ impl crate::synchronization::SyncActionHandler for BufferSyncAction {
 
 /// Size threshold above which granular (multi-region) tracking is used.
 const GRANULAR_BUFFER_THRESHOLD: u64 = 4096;
+
+/// Bit flags recording which graphics binding kinds have bound a [`Buffer`],
+/// allowing `force_dirty` on UBO-only buffers to skip IB/VB/SSBO sync sweeps.
+pub const BOUND_KIND_IB: u8 = 1 << 0;
+/// Vertex buffer binding kind bit.
+pub const BOUND_KIND_VB: u8 = 1 << 1;
+/// Storage buffer binding kind bit.
+pub const BOUND_KIND_SSBO: u8 = 1 << 2;
+/// Uniform buffer binding kind bit.
+pub const BOUND_KIND_UBO: u8 = 1 << 3;
+/// Transform feedback binding kind bit.
+pub const BOUND_KIND_TF: u8 = 1 << 4;
+
+/// Process-wide generation bumped whenever any [`Buffer`] receives a
+/// `force_dirty` or virtual-dependency update, allowing [`super::BufferManager`]
+/// to skip unchanged per-draw sync loops in `O(1)` when `sequence_number` is
+/// also unchanged.
+static GLOBAL_FORCE_DIRTY_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Current global `Buffer::force_dirty` generation counter.
+#[inline]
+#[must_use]
+pub fn global_force_dirty_gen() -> u64 {
+    GLOBAL_FORCE_DIRTY_GEN.load(Ordering::Acquire)
+}
+static GLOBAL_FDG_IB: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_FDG_VB: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_FDG_SSBO: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_FDG_UBO: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_FDG_TF: AtomicU64 = AtomicU64::new(1);
+static LAST_UBO_DIRTY_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// Snapshot of the global buffer force-dirty generation counter.
+#[inline]
+#[must_use]
+pub fn global_buffer_force_dirty_gen() -> u64 {
+    GLOBAL_FORCE_DIRTY_GEN.load(Ordering::Acquire)
+}
+
+/// Snapshot of the per-kind global force-dirty generations `(ib, vb, ssbo, ubo, tf)`.
+#[inline]
+#[must_use]
+pub fn global_buffer_fdg_by_kind() -> (u64, u64, u64, u64, u64) {
+    (
+        GLOBAL_FDG_IB.load(Ordering::Acquire),
+        GLOBAL_FDG_VB.load(Ordering::Acquire),
+        GLOBAL_FDG_SSBO.load(Ordering::Acquire),
+        GLOBAL_FDG_UBO.load(Ordering::Acquire),
+        GLOBAL_FDG_TF.load(Ordering::Acquire),
+    )
+}
+
+/// Raw pointer identity of the most recent UBO-bound [`Buffer`] dirtied by
+/// [`Buffer::force_dirty`], used when `delta_ubo_fdg == 1` to sync only matching slots.
+#[inline]
+#[must_use]
+pub fn last_ubo_force_dirty_ptr() -> usize {
+    LAST_UBO_DIRTY_PTR.load(Ordering::Acquire)
+}
 
 // ---------------------------------------------------------------------------
 // Buffer
@@ -199,6 +289,9 @@ pub struct Buffer {
     // -- Backing state --
     /// Usage tracking for backing type decisions.
     backing_state: RwLock<BufferBackingState>,
+    /// Cached immutable `BufferBackingState::can_swap` flag (false on Vulkan /
+    /// unified memory) so hot uploads avoid `RwLock::write()` completely.
+    can_swap_backing: bool,
 
     // -- Memory tracking --
     /// Granular tracking (for buffers > 4KB).
@@ -232,6 +325,11 @@ pub struct Buffer {
     /// Monotonic counter incremented on every [`Self::force_dirty`] call so
     /// [`BufferManager`] per-slot caches detect inline UBO/precise dirties in O(1).
     force_dirty_gen: AtomicU64,
+    /// Monotonic counter incremented only when [`Self::force_tracking_dirty`]
+    /// marks page-table tracking dirty (not for single-span inline dirties).
+    granular_fdg: AtomicU64,
+    /// Bitmask of `BOUND_KIND_*` flags indicating which binding slots hold this buffer.
+    bound_kinds: AtomicU8,
 
     // -- External references --
     /// Renderer operations.
@@ -305,6 +403,11 @@ impl Buffer {
         }
 
         let access = backing_state.switch_access(sparse_compatible);
+        let can_swap_backing = !matches!(
+            system_memory_type,
+            ryujinx_graphics_gal::SystemMemoryType::BackendManaged
+                | ryujinx_graphics_gal::SystemMemoryType::UnifiedMemory
+        );
         let handle = renderer.create_buffer(size as i32, access);
 
         let use_granular = size > GRANULAR_BUFFER_THRESHOLD;
@@ -365,6 +468,7 @@ impl Buffer {
                 unmapped_sequence: AtomicI32::new(0),
                 sparse_compatible,
                 backing_state: RwLock::new(backing_state),
+                can_swap_backing,
                 memory_tracking_granular,
                 memory_tracking,
                 use_granular,
@@ -378,6 +482,8 @@ impl Buffer {
                 dirty_end: AtomicU64::new(NO_DIRTY),
                 dirty_lock: Mutex::new(()),
                 force_dirty_gen: AtomicU64::new(0),
+                granular_fdg: AtomicU64::new(0),
+                bound_kinds: AtomicU8::new(0),
                 renderer: renderer_clone,
                 physical_memory: phys_clone,
                 context: context_clone,
@@ -403,6 +509,21 @@ impl Buffer {
     #[must_use]
     pub fn force_dirty_gen(&self) -> u64 {
         self.force_dirty_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonic generation incremented only when granular/page tracking is forced dirty.
+    #[inline]
+    #[must_use]
+    pub fn granular_fdg(&self) -> u64 {
+        self.granular_fdg.load(Ordering::Acquire)
+    }
+
+    /// Record that this buffer is bound in `kind` (`BOUND_KIND_*`).
+    #[inline]
+    pub fn mark_bound_kind(&self, kind: u8) {
+        if (self.bound_kinds.load(Ordering::Relaxed) & kind) == 0 {
+            self.bound_kinds.fetch_or(kind, Ordering::Release);
+        }
     }
 
     /// Whether any virtual (multi-range) buffers currently depend on this buffer.
@@ -518,7 +639,9 @@ impl Buffer {
                             false
                         };
                         if !handled_by_ranges {
-                            self.backing_state.write().record_set();
+                            if self.can_swap_backing {
+                                self.backing_state.write().record_set();
+                            }
                             let len = buf_size as usize;
                             let handle = self.handle();
                             with_sync_bytes(&self.physical_memory, self.address, len, |bytes| {
@@ -539,6 +662,13 @@ impl Buffer {
             }
         }
 
+        self.sync_inline_dirty_only(address, size);
+    }
+
+    /// Flush only the coalesced inline `dirty_start..dirty_end` span overlapping
+    /// `[address, address + size)` without scanning granular page tracking.
+    #[inline]
+    pub fn sync_inline_dirty_only(&self, address: u64, size: u64) {
         // Handle dirty region (single atomic load on the clean fast path).
         if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
             let maybe_range = {
@@ -581,7 +711,9 @@ impl Buffer {
 
     /// Load a region from guest memory into the host buffer.
     fn load_region(&self, m_address: u64, m_size: u64) {
-        self.backing_state.write().record_set();
+        if self.can_swap_backing {
+            self.backing_state.write().record_set();
+        }
         let offset = (m_address - self.address) as i32;
         let len = m_size as usize;
         let handle = self.handle();
@@ -636,7 +768,7 @@ impl Buffer {
                 Box::new(move |addr, size, _sync_number| {
                     let handle = weak.upgrade().map_or(fallback_handle, |b| b.handle());
                     let offset = (addr - address) as i32;
-                    let data = renderer.get_buffer_data(handle, offset, size as i32);
+                    let data = renderer.get_buffer_data_synced(handle, offset, size as i32);
                     phys.write_untracked(addr, &data);
                 }),
                 Box::new(move || context.sync_number()),
@@ -725,6 +857,13 @@ impl Buffer {
     // Dirty tracking
     // -----------------------------------------------------------------------
 
+    /// Whether this buffer currently has a pending CPU-dirty region awaiting upload.
+    #[inline]
+    #[must_use]
+    pub fn has_dirty(&self) -> bool {
+        self.dirty_start.load(Ordering::Acquire) != NO_DIRTY
+    }
+
     /// Clear the dirty range that overlaps with the given region.
     fn clear_dirty(&self, address: u64, size: u64) {
         if self.dirty_start.load(Ordering::Acquire) == NO_DIRTY {
@@ -750,6 +889,24 @@ impl Buffer {
     /// Force a region to be dirty. Avoids reprotection, nullifies sequence check.
     pub fn force_dirty(&self, m_address: u64, m_size: u64) {
         self.force_dirty_gen.fetch_add(1, Ordering::Release);
+        GLOBAL_FORCE_DIRTY_GEN.fetch_add(1, Ordering::Release);
+        let kinds = self.bound_kinds.load(Ordering::Acquire);
+        if (kinds & BOUND_KIND_IB) != 0 {
+            GLOBAL_FDG_IB.fetch_add(1, Ordering::Release);
+        }
+        if (kinds & BOUND_KIND_VB) != 0 {
+            GLOBAL_FDG_VB.fetch_add(1, Ordering::Release);
+        }
+        if (kinds & BOUND_KIND_SSBO) != 0 {
+            GLOBAL_FDG_SSBO.fetch_add(1, Ordering::Release);
+        }
+        if (kinds & BOUND_KIND_TF) != 0 {
+            GLOBAL_FDG_TF.fetch_add(1, Ordering::Release);
+        }
+        if (kinds & BOUND_KIND_UBO) != 0 || kinds == 0 {
+            LAST_UBO_DIRTY_PTR.store(std::ptr::from_ref(self) as usize, Ordering::Release);
+            GLOBAL_FDG_UBO.fetch_add(1, Ordering::Release);
+        }
         if self.has_modified_ranges.load(Ordering::Acquire) {
             if let Some(ref ranges) = *self.modified_ranges.read() {
                 ranges.clear(m_address, m_size);
@@ -788,6 +945,7 @@ impl Buffer {
 
     /// Force memory tracking to mark region as dirty.
     fn force_tracking_dirty(&self, m_address: u64, m_size: u64) {
+        self.granular_fdg.fetch_add(1, Ordering::Release);
         if self.use_granular {
             if let Some(ref granular) = self.memory_tracking_granular {
                 granular.force_dirty(m_address, m_size);
@@ -832,7 +990,7 @@ impl Buffer {
         let phys = self.physical_memory.clone();
         Box::new(move |addr, size, _sync| {
             let offset = (addr - address) as i32;
-            let data = renderer.get_buffer_data(handle, offset, size as i32);
+            let data = renderer.get_buffer_data_synced(handle, offset, size as i32);
             phys.write_untracked(addr, &data);
         })
     }
@@ -852,6 +1010,20 @@ impl Buffer {
             let aligned_size = ((address + size + page_mask) & !page_mask) - aligned_addr;
 
             let current_sync = self.context.sync_number();
+            if aligned_addr <= 0x19_8652_7000 && aligned_addr + aligned_size > 0x19_8652_7000 {
+                static EF: AtomicU64 = AtomicU64::new(0);
+                let n = EF.fetch_add(1, Ordering::Relaxed);
+                if n < 20 {
+                    let spans = std::cell::RefCell::new(Vec::new());
+                    ranges.get_ranges(aligned_addr, aligned_size, &|a, s| {
+                        spans.borrow_mut().push((a, s));
+                    });
+                    eprintln!(
+                        "[hist-eflush] #{n} req=({address:#x},+{size:#x}) cur_sync={current_sync} spans={:#x?}",
+                        spans.into_inner()
+                    );
+                }
+            }
             let renderer = &self.renderer;
             ranges.wait_for_and_flush_ranges(aligned_addr, aligned_size, current_sync, &|sync| {
                 renderer.wait_sync(sync);
@@ -914,7 +1086,7 @@ impl Buffer {
     // -----------------------------------------------------------------------
 
     /// Inherit modified and dirty ranges from another buffer (during merge).
-    pub fn inherit_modified_ranges(&self, from: &Self) {
+    pub fn inherit_modified_ranges(&self, from: &Arc<Self>) {
         from.buffer_inherited.store(true, Ordering::Release);
 
         let from_ranges = from.modified_ranges.read();
@@ -930,16 +1102,12 @@ impl Buffer {
                 if let Some(ref self_list) = *self_ranges {
                     let old_flush = from.get_snapshot_flush_action();
 
-                    // SAFETY: The from buffer's data stays alive because:
-                    // 1. increment_ref is called during migration span creation
-                    // 2. The corresponding decrement happens in dispose_data
-                    // 3. The buffer's Arc keeps the memory valid
-                    // We store the pointer as usize to pass through Send+Sync.
-                    let rc_addr = &raw const from.reference_count as usize;
-                    let increment_ref: Box<dyn Fn() + Send + Sync> = Box::new(move || {
-                        // SAFETY: pointer valid as long as Buffer memory is alive.
-                        let rc = unsafe { &*(rc_addr as *const AtomicI32) };
-                        rc.fetch_add(1, Ordering::AcqRel);
+                    // Hold a strong `Arc<Buffer>` + extra refcount until the
+                    // migration completes, then release it safely on dispose.
+                    from.increment_reference_count();
+                    let from_arc = Arc::clone(from);
+                    let dispose_action: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+                        from_arc.decrement_reference_count();
                     });
 
                     let context = self.context.clone();
@@ -957,7 +1125,7 @@ impl Buffer {
                         from.address,
                         from.size(),
                         old_flush,
-                        increment_ref,
+                        dispose_action,
                         &register_range,
                         &register_migration,
                         self.context.sync_number(),
@@ -993,22 +1161,29 @@ impl Buffer {
         self.renderer
             .copy_buffer(old_handle, new_handle, 0, 0, self.size() as i32);
 
+        let mut migrated = false;
         if let Some(ref ranges) = *self.modified_ranges.read() {
-            let dispose = self.get_snapshot_dispose_action();
-            let flush = self.get_snapshot_flush_action();
-            let context = self.context.clone();
+            if ranges.has_ranges() {
+                let dispose = self.get_snapshot_dispose_action();
+                let flush = self.get_snapshot_flush_action();
+                let context = self.context.clone();
 
-            ranges.self_migration(
-                dispose,
-                flush,
-                self.address,
-                self.size(),
-                &|migration| context.register_buffer_migration(migration),
-                self.context.sync_number(),
-            );
+                ranges.self_migration(
+                    dispose,
+                    flush,
+                    self.address,
+                    self.size(),
+                    &|migration| context.register_buffer_migration(migration),
+                    self.context.sync_number(),
+                );
+                migrated = true;
+            }
         }
 
         self.handle.store(new_handle.as_raw(), Ordering::Release);
+        if !migrated {
+            self.renderer.delete_buffer(old_handle);
+        }
         self.context.notify_buffer_recreated();
     }
 

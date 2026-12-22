@@ -371,7 +371,6 @@ impl VsyncCompositor {
         let stop_thread = Arc::clone(&stop);
         let control_thread = Arc::clone(&control);
         let displays_thread = Arc::clone(&displays);
-        let vsync = displays.lock().vsync_event();
         displays.lock().set_compositor_active(true);
 
         let handle = thread::Builder::new()
@@ -440,7 +439,7 @@ impl VsyncCompositor {
                             }
                             let _ =
                                 Self::defer_boot_jit_burst(boot_frames, &stop_thread, &sleep_timer);
-                            vsync.signal();
+                            displays_thread.lock().signal_all_vsync();
                             if (!force_unbounded && swap_interval > 0)
                                 || (force_unbounded && boot_frames < 20)
                             {
@@ -468,7 +467,7 @@ impl VsyncCompositor {
                         }
                         let now = std::time::Instant::now();
                         if now >= next_vsync_wall {
-                            vsync.signal();
+                            displays_thread.lock().signal_all_vsync();
                             next_vsync_wall = now + Duration::from_nanos(wall_interval_ns);
                         }
                         let wait = next_vsync_wall
@@ -504,7 +503,7 @@ impl VsyncCompositor {
                             std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
                     }
 
-                    vsync.signal();
+                    displays_thread.lock().signal_all_vsync();
                     Self::wait_next_vsync(
                         &stop_thread,
                         &mut next_vsync_wall,
@@ -610,6 +609,9 @@ pub struct DisplayManager {
     /// `Horizon.VsyncEvent` that `SurfaceFlinger` signals). The guest clears it
     /// after each wait, so a periodic signal paces its frame loop at ~60 Hz.
     vsync_event: ServiceEvent,
+    /// Additional vsync listeners registered by Switch 2 `GsvDisplaySession`
+    /// (`Display::261`), pulsed in lockstep with `vsync_event`.
+    vsync_listeners: Vec<ServiceEvent>,
     /// Shared buffer-free event handed out by `IHOSBinderDriver::GetNativeHandle`
     /// and signaled whenever `SurfaceFlinger` releases a buffer slot back to
     /// the producer (mirrors C# `BufferQueueCore.WaitBufferFreeEvent`).
@@ -708,6 +710,19 @@ impl DisplayManager {
     #[must_use]
     pub fn vsync_event(&self) -> ServiceEvent {
         self.vsync_event.clone()
+    }
+
+    /// Register an auxiliary vsync event listener pulsed on every compositor `VSync` tick.
+    pub fn register_vsync_listener(&mut self, event: ServiceEvent) {
+        self.vsync_listeners.push(event);
+    }
+
+    /// Signal the primary vsync event and all registered auxiliary vsync listeners.
+    pub fn signal_all_vsync(&self) {
+        self.vsync_event.signal();
+        for ev in &self.vsync_listeners {
+            ev.signal();
+        }
     }
 
     /// A clone of the shared `SurfaceFlinger` buffer-free event handed out by

@@ -137,6 +137,12 @@ pub struct GpuContext<R: Renderer> {
     // -- Presentation window --
     /// Lock-free display presentation queue (C# `GpuContext.Window`).
     window: PresentationWindow,
+    /// Whether an Ampere (`Switch 2` / `T239`) engine class has been bound on this context.
+    is_ampere: AtomicBool,
+    /// Monotonic counter incremented whenever GPU compute or BDA-write work is
+    /// dispatched, allowing `MMEv2` DMA reads to synchronize with GPU memory ONCE
+    /// per GPU-write batch instead of stalling on every read.
+    gpu_write_epoch: AtomicU64,
 }
 
 impl<R: Renderer> GpuContext<R> {
@@ -167,6 +173,8 @@ impl<R: Renderer> GpuContext<R> {
             texture_caches: Mutex::new(HashMap::new()),
             process_caches: Mutex::new(HashMap::new()),
             window: PresentationWindow::new(),
+            is_ampere: AtomicBool::new(false),
+            gpu_write_epoch: AtomicU64::new(0),
         }
     }
 
@@ -178,6 +186,29 @@ impl<R: Renderer> GpuContext<R> {
     #[must_use]
     pub const fn window(&self) -> &PresentationWindow {
         &self.window
+    }
+
+    /// Marks whether this GPU context is running Switch 2 Ampere (`GA10B`/`T239`) classes.
+    pub fn set_ampere_mode(&self, enabled: bool) {
+        self.is_ampere.store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether this GPU context is running Switch 2 Ampere (`GA10B`/`T239`) classes.
+    #[must_use]
+    pub fn is_ampere(&self) -> bool {
+        self.is_ampere.load(Ordering::Acquire)
+    }
+
+    /// Increments the GPU-write epoch (called on compute dispatches and BDA/SSBO
+    /// writes) so `MMEv2` DMA reads know when GPU memory may have changed.
+    pub fn bump_gpu_write_epoch(&self) -> u64 {
+        self.gpu_write_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Current GPU-write epoch.
+    #[must_use]
+    pub fn gpu_write_epoch(&self) -> u64 {
+        self.gpu_write_epoch.load(Ordering::Acquire)
     }
 
     /// Returns a reference to the host renderer.
@@ -366,9 +397,10 @@ impl<R: Renderer> GpuContext<R> {
     {
         self.advance_sequence();
 
-        let Some(pt) = self.window.dequeue_frame() else {
+        let Some(mut pt) = self.window.dequeue_frame() else {
             return false;
         };
+        pt.info.ampere_gob = self.is_ampere();
 
         (pt.acquire_callback)(&*pt.user_obj);
 
@@ -394,13 +426,18 @@ impl<R: Renderer> GpuContext<R> {
             } else {
                 0
             };
-            let texture = texture_cache.lock().find_or_create_texture(
-                addr,
-                pt.info,
-                TextureSearchFlags::WITH_UPSCALE,
-                Some(pt.range.clone()),
-                0,
-            );
+            let texture = {
+                let mut tc = texture_cache.lock();
+                tc.find_present_texture(addr, &pt.info).or_else(|| {
+                    tc.find_or_create_texture(
+                        addr,
+                        pt.info,
+                        TextureSearchFlags::WITH_UPSCALE,
+                        Some(pt.range.clone()),
+                        0,
+                    )
+                })
+            };
             if trace {
                 let after_count = texture_cache.lock().indexed_count();
                 eprintln!(
@@ -449,6 +486,12 @@ impl<R: Renderer> GpuContext<R> {
                     }
                 }
 
+                if crate::frame_dump::is_active() {
+                    let pid = crate::frame_dump::next_pass_id();
+                    eprintln!("[frame-dump] PASS #{pid} PRESENT");
+                    crate::frame_dump::dump_texture(pid, "PRESENT", &texture, true);
+                }
+
                 if let Some(host_tex) = texture.host_texture_guard() {
                     self.renderer
                         .window()
@@ -465,6 +508,9 @@ impl<R: Renderer> GpuContext<R> {
         }
 
         (pt.release_callback)(&*pt.user_obj);
+        if presented {
+            crate::frame_dump::on_present();
+        }
         presented
     }
 
@@ -590,9 +636,9 @@ impl<R: Renderer> GpuContext<R> {
         }
 
         let pending = self.pending_sync.load(Ordering::Acquire);
-        let has_syncpoint_actions = !self.syncpoint_actions.lock().is_empty();
+        let has_syncpoint_actions = syncpoint && !self.syncpoint_actions.lock().is_empty();
 
-        if force || pending || (syncpoint && has_syncpoint_actions) {
+        if force || pending || has_syncpoint_actions {
             // Run pre-actions on sync_actions.
             {
                 let mut actions = self.sync_actions.lock();

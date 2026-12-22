@@ -17,6 +17,12 @@ use crate::ir::{
 
 /// Total number of GPRs + predicates for the flat register key space.
 const GPRS_AND_PREDS_COUNT: i32 = register_consts::GPRS_COUNT + register_consts::PREDS_COUNT;
+/// Total number of GPRs + predicates + flags.
+const GPRS_PREDS_FLAGS_COUNT: i32 = GPRS_AND_PREDS_COUNT + register_consts::FLAGS_COUNT;
+/// Total number of GPRs + predicates + flags + uniform GPRs.
+const UP_BASE_COUNT: i32 = GPRS_PREDS_FLAGS_COUNT + register_consts::UNIFORM_GPRS_COUNT;
+/// Flat key base for dynamically-sized shadow registers (`RegisterType::Shadow`).
+const SHADOW_BASE_COUNT: i32 = UP_BASE_COUNT + register_consts::UNIFORM_PREDS_COUNT;
 
 /// Per-block definition map for the global SSA rename.
 struct DefMap {
@@ -26,8 +32,8 @@ struct DefMap {
 
 #[allow(clippy::cast_sign_loss)]
 impl DefMap {
-    fn new() -> Self {
-        let mask_count = ((register_consts::TOTAL_COUNT + 63) / 64) as usize;
+    fn new(total_keys: usize) -> Self {
+        let mask_count = total_keys.div_ceil(64);
         Self {
             map: HashMap::new(),
             phi_masks: vec![0u64; mask_count],
@@ -77,10 +83,10 @@ struct LocalDefMap {
 
 #[allow(clippy::cast_sign_loss)]
 impl LocalDefMap {
-    fn new() -> Self {
+    fn new(total_keys: usize) -> Self {
         Self {
-            map: vec![None; register_consts::TOTAL_COUNT as usize],
-            uses: vec![0; register_consts::TOTAL_COUNT as usize],
+            map: vec![None; total_keys],
+            uses: vec![0; total_keys],
             use_count: 0,
         }
     }
@@ -129,8 +135,9 @@ struct Definition {
 /// from `OperandHelper.Local()`; ids must never collide across the two.
 pub fn rename(blocks: &mut [BasicBlock]) {
     let block_count = blocks.len();
-    let mut global_defs: Vec<DefMap> = (0..block_count).map(|_| DefMap::new()).collect();
-    let mut local_defs = LocalDefMap::new();
+    let total_keys = compute_total_register_keys(blocks);
+    let mut global_defs: Vec<DefMap> = (0..block_count).map(|_| DefMap::new(total_keys)).collect();
+    let mut local_defs = LocalDefMap::new(total_keys);
     let mut phi_queue: VecDeque<usize> = VecDeque::new();
 
     // Pass 1: rename within blocks, place phi markers.
@@ -330,12 +337,37 @@ fn add_phi_to_block(block: &mut BasicBlock, phi: PhiNode) {
     block.operations.insert(insert_pos, IrNode::Phi(phi));
 }
 
+/// Computes the flat key space size needed for all fixed registers plus the
+/// highest `RegisterType::Shadow` index referenced anywhere in `blocks`.
+#[allow(clippy::cast_sign_loss)]
+fn compute_total_register_keys(blocks: &[BasicBlock]) -> usize {
+    let mut max_shadow_count: i32 = 0;
+    for block in blocks {
+        for node in &block.operations {
+            if let Some(op) = node.as_operation() {
+                for &operand in op.sources.iter().chain(op.dests.iter()) {
+                    if operand.op_type == OperandType::Register {
+                        let reg = operand.register();
+                        if reg.reg_type == RegisterType::Shadow {
+                            max_shadow_count = max_shadow_count.max(reg.index + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (SHADOW_BASE_COUNT + max_shadow_count) as usize
+}
+
 /// Maps a register to a flat index in the key space.
 const fn get_key_from_register(reg: Register) -> i32 {
     match reg.reg_type {
         RegisterType::Gpr => reg.index,
         RegisterType::Predicate => register_consts::GPRS_COUNT + reg.index,
         RegisterType::Flag => GPRS_AND_PREDS_COUNT + reg.index,
+        RegisterType::Uniform => GPRS_PREDS_FLAGS_COUNT + reg.index,
+        RegisterType::UniformPredicate => UP_BASE_COUNT + reg.index,
+        RegisterType::Shadow => SHADOW_BASE_COUNT + reg.index,
     }
 }
 
@@ -345,7 +377,13 @@ const fn get_register_from_key(key: i32) -> Register {
         Register::new(key, RegisterType::Gpr)
     } else if key < GPRS_AND_PREDS_COUNT {
         Register::new(key - register_consts::GPRS_COUNT, RegisterType::Predicate)
-    } else {
+    } else if key < GPRS_PREDS_FLAGS_COUNT {
         Register::new(key - GPRS_AND_PREDS_COUNT, RegisterType::Flag)
+    } else if key < UP_BASE_COUNT {
+        Register::new(key - GPRS_PREDS_FLAGS_COUNT, RegisterType::Uniform)
+    } else if key < SHADOW_BASE_COUNT {
+        Register::new(key - UP_BASE_COUNT, RegisterType::UniformPredicate)
+    } else {
+        Register::new(key - SHADOW_BASE_COUNT, RegisterType::Shadow)
     }
 }

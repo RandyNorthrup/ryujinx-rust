@@ -12,6 +12,8 @@ mod macro_interpreter;
 pub mod macro_jit_context;
 /// GPU macro program wrapper.
 pub mod macro_program;
+/// Turing/Ampere MMEv2 (96-bit VLIW) interpreter.
+pub mod mme2_interpreter;
 mod mme_shadow_scratch;
 
 pub use fifo_word::FifoWord;
@@ -21,6 +23,7 @@ pub use macro_interpreter::MacroInterpreter;
 pub use macro_jit_context::MacroJitContext;
 pub use macro_program::{Macro, MacroStartResult};
 pub use mme_shadow_scratch::MmeShadowScratch;
+pub use mme2_interpreter::{Mme2SharedState, Mme2Target, execute_mme2};
 
 /// GPU Macro Arithmetic and Logic unit operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

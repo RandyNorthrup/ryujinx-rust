@@ -33,6 +33,12 @@ pub enum RegisterType {
     Gpr = 1,
     /// Predicate register.
     Predicate = 2,
+    /// Uniform general-purpose register (Ampere SM75+/SM86 UR0..UR62, URZ=63).
+    Uniform = 3,
+    /// Uniform predicate register (Ampere SM75+/SM86 UP0..UP6, UPT=7).
+    UniformPredicate = 4,
+    /// Temporary shadow register used for Ampere scoreboard write-barrier deferral.
+    Shadow = 5,
 }
 
 /// A hardware register reference.
@@ -52,12 +58,21 @@ pub mod register_consts {
     pub const PREDS_COUNT: i32 = 7;
     /// Number of flag registers.
     pub const FLAGS_COUNT: i32 = 4;
+    /// Number of uniform general-purpose registers (Ampere UR0..UR62).
+    pub const UNIFORM_GPRS_COUNT: i32 = 63;
+    /// Number of uniform predicate registers (Ampere UP0..UP6).
+    pub const UNIFORM_PREDS_COUNT: i32 = 7;
     /// Total register count.
-    pub const TOTAL_COUNT: i32 = GPRS_COUNT + PREDS_COUNT + FLAGS_COUNT;
+    pub const TOTAL_COUNT: i32 =
+        GPRS_COUNT + PREDS_COUNT + FLAGS_COUNT + UNIFORM_GPRS_COUNT + UNIFORM_PREDS_COUNT;
     /// Index of the zero register (RZ).
     pub const REGISTER_ZERO_INDEX: i32 = GPRS_COUNT;
     /// Index of the always-true predicate (PT).
     pub const PREDICATE_TRUE_INDEX: i32 = PREDS_COUNT;
+    /// Index of the uniform zero register (URZ).
+    pub const UNIFORM_ZERO_INDEX: i32 = UNIFORM_GPRS_COUNT;
+    /// Index of the always-true uniform predicate (UPT).
+    pub const UNIFORM_PREDICATE_TRUE_INDEX: i32 = UNIFORM_PREDS_COUNT;
 }
 
 impl Register {
@@ -79,6 +94,20 @@ impl Register {
     pub const fn is_pt(self) -> bool {
         matches!(self.reg_type, RegisterType::Predicate)
             && self.index == register_consts::PREDICATE_TRUE_INDEX
+    }
+
+    /// Returns `true` if this is the uniform zero register (URZ).
+    #[must_use]
+    pub const fn is_urz(self) -> bool {
+        matches!(self.reg_type, RegisterType::Uniform)
+            && self.index == register_consts::UNIFORM_ZERO_INDEX
+    }
+
+    /// Returns `true` if this is the always-true uniform predicate (UPT).
+    #[must_use]
+    pub const fn is_upt(self) -> bool {
+        matches!(self.reg_type, RegisterType::UniformPredicate)
+            && self.index == register_consts::UNIFORM_PREDICATE_TRUE_INDEX
     }
 }
 
@@ -199,7 +228,10 @@ impl Operand {
             reg_type: match (self.value >> 24) as u8 {
                 0 => RegisterType::Flag,
                 1 => RegisterType::Gpr,
-                _ => RegisterType::Predicate,
+                2 => RegisterType::Predicate,
+                3 => RegisterType::Uniform,
+                4 => RegisterType::UniformPredicate,
+                _ => RegisterType::Shadow,
             },
         }
     }
@@ -247,12 +279,12 @@ impl Operand {
     }
 
     /// Creates an operand from a [`Register`], folding well-known
-    /// registers to constants: RZ -> `Const(0)`, PT -> `Const(TRUE)`.
+    /// registers to constants: RZ/URZ -> `Const(0)`, PT/UPT -> `Const(TRUE)`.
     #[must_use]
     pub const fn from_reg_or_const(reg: Register) -> Self {
-        if reg.is_rz() {
+        if reg.is_rz() || reg.is_urz() {
             Self::constant(0)
-        } else if reg.is_pt() {
+        } else if reg.is_pt() || reg.is_upt() {
             Self::constant(ir_consts::TRUE)
         } else {
             Self::from_register(reg)

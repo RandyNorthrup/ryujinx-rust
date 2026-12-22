@@ -62,11 +62,14 @@ pub(crate) fn bump_global_texture_invalidate_gen() {
 
 use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
 use ryujinx_graphics_gal::Texture as _;
-use ryujinx_graphics_gal::{Capabilities, Extents2D, Format, Renderer, Target, TextureCreateInfo};
+use ryujinx_graphics_gal::{
+    BufferAccess, BufferHandle, BufferRange, Capabilities, Extents2D, Format, Renderer, Target,
+    TextureCreateInfo,
+};
 use ryujinx_graphics_texture::decoders::{astc, bc6, bc7, bcn, etc2};
 use ryujinx_graphics_texture::layout_converter::{
-    convert_block_linear_to_linear_multilevel, convert_linear_strided_to_linear,
-    convert_linear_to_block_linear_multilevel, convert_linear_to_linear_strided,
+    convert_block_linear_to_linear_multilevel_with_order, convert_linear_strided_to_linear,
+    convert_linear_to_block_linear_multilevel_with_order, convert_linear_to_linear_strided,
 };
 use ryujinx_graphics_texture::pixel_converter::{
     convert_a1b5g5r5_to_r8g8b8a8, convert_b5g5r5a1_to_r8g8b8a8, convert_b5g6r5_to_r8g8b8a8,
@@ -86,6 +89,8 @@ use crate::image::{
     TextureViewCompatibility,
 };
 use crate::memory::{PTE_UNMAPPED, PhysicalMemory};
+use crate::synchronization::HostSyncFlags;
+use crate::synchronization::SyncActionHandler;
 
 // -- Constants --
 
@@ -135,6 +140,39 @@ struct HostFormatConversion {
 /// format sets are disjoint, so each branch's early return is equivalent).
 /// Returns `true` if `convert_host_incompatible_format` must transform `format`
 /// on the CPU before handing bytes to the host backend.
+#[inline]
+pub(crate) fn needs_host_tile_conversion(
+    format: Format,
+    target: Target,
+    caps: &Capabilities,
+) -> bool {
+    needs_host_format_conversion(format, target, caps)
+}
+
+pub(crate) fn convert_host_tile_if_needed(
+    linear: Vec<u8>,
+    info: &TextureInfo,
+    width: i32,
+    height: i32,
+    caps: &Capabilities,
+) -> Vec<u8> {
+    convert_host_incompatible_format(
+        linear,
+        &HostFormatConversion {
+            format: info.format_info.format,
+            target: info.target,
+            block_width: i32::from(info.format_info.block_width),
+            block_height: i32::from(info.format_info.block_height),
+            width,
+            height,
+            slice_depth: 1,
+            levels: 1,
+            layers: 1,
+        },
+        caps,
+    )
+}
+
 #[inline]
 fn needs_host_format_conversion(format: Format, target: Target, caps: &Capabilities) -> bool {
     if !caps.supports_astc_compression && format.is_astc() {
@@ -463,6 +501,69 @@ impl<R: Renderer> Default for CopyDependencyState<R> {
     }
 }
 
+/// GPU-to-CPU linear texture readback state.
+struct TextureReadbackState {
+    /// Cached host-visible staging buffer populated on the GPU thread at sync time.
+    flush_buffer: BufferHandle,
+    /// Byte size of `flush_buffer`.
+    flush_buffer_size: u64,
+    /// Whether a [`TextureLinearReadbackSyncAction`] is currently queued with `GpuContext`.
+    sync_action_registered: bool,
+    /// Host sync number at which `flush_buffer` contains the latest GPU write.
+    flushed_sync: u64,
+}
+
+impl Default for TextureReadbackState {
+    fn default() -> Self {
+        Self {
+            flush_buffer: BufferHandle::NULL,
+            flush_buffer_size: 0,
+            sync_action_registered: false,
+            flushed_sync: 0,
+        }
+    }
+}
+
+/// [`SyncActionHandler`] that copies a GPU-modified linear texture into its
+/// host-visible staging buffer before a host sync and arms CPU read-fault
+/// flushing on its memory tracking handles immediately after.
+struct TextureLinearReadbackSyncAction<R: Renderer + 'static>(Weak<Texture<R>>);
+
+impl<R: Renderer + 'static> SyncActionHandler for TextureLinearReadbackSyncAction<R> {
+    fn sync_pre_action(&mut self, _syncpoint: bool) -> bool {
+        let Some(tex) = self.0.upgrade() else {
+            return true;
+        };
+        if tex.is_disposed() {
+            return true;
+        }
+        tex.copy_linear_to_flush_buffer();
+        // Retain for `sync_action` after `renderer.create_sync(...)`.
+        false
+    }
+
+    fn sync_action(&mut self, _syncpoint: bool) -> bool {
+        let Some(tex) = self.0.upgrade() else {
+            return true;
+        };
+        let sync_num = tex.context.sync_number().wrapping_sub(1);
+        let has_buf = {
+            let mut rb = tex.readback.lock();
+            rb.sync_action_registered = false;
+            if rb.flush_buffer != BufferHandle::NULL && rb.flush_buffer_size > 0 {
+                rb.flushed_sync = sync_num;
+                true
+            } else {
+                false
+            }
+        };
+        if has_buf && !tex.is_disposed() {
+            tex.arm_linear_readback_action();
+        }
+        true
+    }
+}
+
 /// A cached GPU texture.
 ///
 /// Shared ownership via `Arc<Texture<R>>`. Call [`Texture::new`] or
@@ -526,9 +627,23 @@ pub struct Texture<R: Renderer> {
     /// Bidirectional copy links and pending deferred copies with overlapping
     /// storage textures.
     copy_deps: Mutex<CopyDependencyState<R>>,
+    /// GPU-to-CPU linear texture readback staging state.
+    readback: Mutex<TextureReadbackState>,
     /// This texture's node in the `AutoDeleteCache` LRU list, if currently
     /// cached there (used for O(1) lift/removal).
     cache_node: RwLock<Option<NodeId>>,
+    /// Sparse virtual texture tile tracking state (`Some` only for native
+    /// `SPARSE_BINDING | SPARSE_RESIDENCY` multi-GiB virtual textures).
+    sparse_vt: Option<Mutex<super::sparse_virtual_texture::SparseVirtualTextureState>>,
+}
+
+impl<R: Renderer> Drop for Texture<R> {
+    fn drop(&mut self) {
+        let fb = self.readback.get_mut().flush_buffer;
+        if fb != BufferHandle::NULL {
+            self.context.renderer().delete_buffer(fb);
+        }
+    }
 }
 
 // SAFETY: The raw pointer in view_storage always points to a live Arc<Texture>
@@ -649,10 +764,88 @@ impl<R: Renderer> Texture<R> {
             group: RwLock::new(None),
             active_bind_count: AtomicI32::new(0),
             copy_deps: Mutex::new(CopyDependencyState::default()),
+            readback: Mutex::new(TextureReadbackState::default()),
             cache_node: RwLock::new(None),
+            sparse_vt: None,
         });
 
         // Self-referential: storage points to self.
+        *tex.self_weak.write() = Arc::downgrade(&tex);
+        *tex.view_storage.write() = Arc::as_ptr(&tex);
+
+        tex
+    }
+
+    /// Creates a native sparse virtual texture backed by on-demand 64 KiB
+    /// Vulkan sparse pages (`SPARSE_BINDING | SPARSE_RESIDENCY`), avoiding
+    /// multi-GiB upfront host RAM/VRAM allocation.
+    pub fn new_sparse(
+        context: Arc<GpuContext<R>>,
+        physical_memory: Arc<PhysicalMemory>,
+        info: TextureInfo,
+        size_info: SizeInfo,
+    ) -> Arc<Self> {
+        let depth = info.get_depth();
+        let layers = info.get_layers();
+        let can_force_aniso = can_texture_force_anisotropy(&info);
+        let sparse_state = super::sparse_virtual_texture::SparseVirtualTextureState::new(
+            info,
+            &size_info,
+            Arc::clone(&physical_memory),
+        );
+
+        let tex = Arc::new(Self {
+            context,
+            physical_memory,
+            size_info,
+            range: RwLock::new(MultiRange::new(Vec::new())),
+            first_layer: 0,
+            first_level: 0,
+            is_view_texture: false,
+            state: RwLock::new(TextureState {
+                info,
+                host_texture: None,
+                target: info.target,
+                width: info.width,
+                height: info.height,
+                depth,
+                layers,
+                can_force_anisotropy: can_force_aniso,
+                scale_factor: 1.0,
+                scale_mode: TextureScaleMode::Blacklisted,
+                has_data: true,
+                dirty: false,
+                update_count: 0,
+                current_data: None,
+                modified_stale: false,
+                scaled_set_score: 0,
+                array_view_texture: None,
+                array_view_target: Target::Texture2D,
+                format_view_texture: None,
+                flush_host_texture: None,
+                set_host_texture: None,
+                changed_mapping: false,
+                always_flush_on_overlap: false,
+                invalidated_sequence: 0,
+            }),
+            reference_count: AtomicI32::new(0),
+            disposed: AtomicBool::new(false),
+            group_dirty: Arc::new(AtomicBool::new(false)),
+            has_deferred_copies: AtomicBool::new(false),
+            self_weak: RwLock::new(Weak::new()),
+            view_storage: RwLock::new(std::ptr::null()),
+            parent_storage: RwLock::new(None),
+            views: RwLock::new(Vec::new()),
+            pool_owners: RwLock::new(Vec::new()),
+            had_pool_owner: RwLock::new(false),
+            group: RwLock::new(None),
+            active_bind_count: AtomicI32::new(0),
+            copy_deps: Mutex::new(CopyDependencyState::default()),
+            readback: Mutex::new(TextureReadbackState::default()),
+            cache_node: RwLock::new(None),
+            sparse_vt: Some(Mutex::new(sparse_state)),
+        });
+
         *tex.self_weak.write() = Arc::downgrade(&tex);
         *tex.view_storage.write() = Arc::as_ptr(&tex);
 
@@ -723,7 +916,9 @@ impl<R: Renderer> Texture<R> {
             group: RwLock::new(None),
             active_bind_count: AtomicI32::new(0),
             copy_deps: Mutex::new(CopyDependencyState::default()),
+            readback: Mutex::new(TextureReadbackState::default()),
             cache_node: RwLock::new(None),
+            sparse_vt: None,
         });
 
         *tex.self_weak.write() = Arc::downgrade(&tex);
@@ -799,9 +994,59 @@ impl<R: Renderer> Texture<R> {
         self.size_info.layer_size
     }
 
-    /// Total texture size in bytes.
+    /// Total texture size in bytes (exact 64-bit size for multi-GiB sparse textures).
     pub const fn size(&self) -> u64 {
-        self.size_info.total_size as u64
+        self.size_info.total_size_u64
+    }
+
+    /// Whether this texture is managed as a native sparse virtual texture.
+    #[inline]
+    #[must_use]
+    pub const fn is_sparse_virtual(&self) -> bool {
+        self.sparse_vt.is_some()
+    }
+
+    /// Synchronize any newly mapped, remapped, DMA-written, GPU-alias-modified,
+    /// or CPU-written sparse tiles into the backing Vulkan sparse image in place.
+    pub fn sync_sparse(
+        &self,
+        memory_manager: &crate::memory::MemoryManager,
+        gpu_mod_pas: &[(u64, u64)],
+        flush_pa_range: &mut impl FnMut(u64, u64),
+    ) {
+        let Some(ref sparse_mtx) = self.sparse_vt else {
+            return;
+        };
+        let uploads = {
+            let mut sparse = sparse_mtx.lock();
+            sparse.sync(
+                memory_manager,
+                self.context.capabilities(),
+                gpu_mod_pas,
+                flush_pa_range,
+            )
+        };
+        if !uploads.is_empty() {
+            let state = self.state.read();
+            if let Some(ref host) = state.host_texture {
+                host.upload_sparse_regions(uploads);
+            }
+        }
+    }
+
+    /// Record a DMA write over `[gpu_va, gpu_va + size)` if it overlaps this
+    /// sparse virtual texture's GPU VA span.
+    pub fn mark_sparse_va_dirty(&self, gpu_va: u64, size: u64) {
+        if let Some(ref sparse_mtx) = self.sparse_vt {
+            sparse_mtx.lock().mark_dma_va_dirty(gpu_va, size);
+        }
+    }
+
+    /// Return `(gpu_va, pa)` pairs for mapped contiguous 64 KiB pages of a sparse texture.
+    pub fn sparse_mapped_pas(&self) -> Vec<(u64, u64)> {
+        self.sparse_vt
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.lock().mapped_page_pas())
     }
 
     /// Whether this is a view (has a different storage texture).
@@ -1140,6 +1385,9 @@ impl<R: Renderer> Texture<R> {
             }
             self.disposed.store(true, Ordering::Release);
             bump_global_texture_invalidate_gen();
+            if let Some(ref sparse_mtx) = self.sparse_vt {
+                sparse_mtx.lock().clear_all_handles();
+            }
             self.release_host_textures();
             *self.group.write() = None;
             {
@@ -2043,7 +2291,7 @@ impl<R: Renderer> Texture<R> {
                 data,
             )
         } else {
-            convert_block_linear_to_linear_multilevel(
+            convert_block_linear_to_linear_multilevel_with_order(
                 width,
                 height,
                 depth,
@@ -2058,6 +2306,7 @@ impl<R: Renderer> Texture<R> {
                 info.gob_blocks_in_tile_x,
                 &self.size_info,
                 data,
+                info.ampere_gob,
             )
         };
 
@@ -2131,7 +2380,7 @@ impl<R: Renderer> Texture<R> {
             let levels = if single { 1 } else { info.levels - level };
             let slice_depth = if single { 1 } else { depth };
 
-            convert_linear_to_block_linear_multilevel(
+            convert_linear_to_block_linear_multilevel_with_order(
                 output,
                 width,
                 height,
@@ -2147,6 +2396,7 @@ impl<R: Renderer> Texture<R> {
                 info.gob_blocks_in_tile_x,
                 &self.size_info,
                 data,
+                info.ampere_gob,
             );
         }
     }
@@ -2158,7 +2408,20 @@ impl<R: Renderer> Texture<R> {
     /// allocated, the zero-filled guest buffer is returned unchanged.
     #[must_use]
     pub fn get_texture_data_from_gpu(&self) -> Vec<u8> {
-        let mut output = vec![0u8; self.range().total_size() as usize];
+        let info = self.info();
+        let range = self.range();
+        let preserve_gob_padding = !info.is_linear
+            && info.target != Target::TextureBuffer
+            && (info
+                .width
+                .saturating_mul(i32::from(info.format_info.bytes_per_pixel)))
+                % 64
+                != 0;
+        let mut output = if preserve_gob_padding {
+            self.physical_memory.get_span_multi(&range, false)
+        } else {
+            vec![0u8; range.total_size() as usize]
+        };
         let data = {
             let mut state = self.state.write();
             if state.host_texture.is_none() {
@@ -2279,7 +2542,10 @@ impl<R: Renderer> Texture<R> {
 
     /// Signal that the GPU modified this texture's region. Mirrors C#
     /// `Texture.SignalModified`. No-op if no group is attached.
-    pub fn signal_modified(&self) {
+    pub fn signal_modified(&self)
+    where
+        R: 'static,
+    {
         let info = self.info();
         let slices = info.get_slices();
         let levels = info.levels;
@@ -2287,11 +2553,20 @@ impl<R: Renderer> Texture<R> {
             g.signal_modified_range(self.first_layer, self.first_level, slices, levels);
         });
         self.notify_copy_dependents(self.first_layer, self.first_level, slices, levels);
+        if let Some(storage) = self.storage_texture_from_ref() {
+            storage.schedule_linear_readback(false);
+        }
+        if !self.is_sparse_virtual() {
+            super::sparse_virtual_texture::notify_gpu_modified_range(&self.range());
+        }
     }
 
     /// Signal that this texture is being bound (or unbound) as a GPU write
     /// target. Mirrors C# `Texture.SignalModifying`. No-op if no group.
-    pub fn signal_modifying(&self, bound: bool) {
+    pub fn signal_modifying(&self, bound: bool)
+    where
+        R: 'static,
+    {
         let info = self.info();
         let slices = info.get_slices();
         let levels = info.levels;
@@ -2314,6 +2589,174 @@ impl<R: Renderer> Texture<R> {
             g.signal_modifying_range(self.first_layer, self.first_level, slices, levels, bound);
         });
         self.notify_copy_dependents(self.first_layer, self.first_level, slices, levels);
+        if let Some(storage) = self.storage_texture_from_ref() {
+            storage.schedule_linear_readback(!bound);
+        }
+        if !bound && !self.is_sparse_virtual() {
+            super::sparse_virtual_texture::notify_gpu_modified_range(&self.range());
+        }
+    }
+
+    /// Returns true if this root storage texture is a linear color render target
+    /// eligible for asynchronous host-visible staging readback on CPU reads.
+    fn supports_linear_readback(&self) -> bool {
+        if self.is_view_texture || self.is_disposed() {
+            return false;
+        }
+        let state = self.state.read();
+        let info = state.info;
+        state.host_texture.is_some()
+            && info.is_linear
+            && info.target != Target::TextureBuffer
+            && !info.format_info.is_compressed()
+            && !info.format_info.format.is_depth_or_stencil()
+            && info.samples_in_x == 1
+            && info.samples_in_y == 1
+            && info.width > 0
+            && info.height > 0
+    }
+
+    /// Queue a GPU-to-CPU linear readback sync action, optionally forcing a host
+    /// sync immediately (used when unbinding a linear render target).
+    fn schedule_linear_readback(&self, force_sync: bool)
+    where
+        R: 'static,
+    {
+        if !self.supports_linear_readback() {
+            return;
+        }
+        let need_register = {
+            let mut rb = self.readback.lock();
+            if rb.sync_action_registered {
+                false
+            } else {
+                rb.sync_action_registered = true;
+                true
+            }
+        };
+        if need_register {
+            let weak = self.self_weak.read().clone();
+            self.context
+                .register_sync_action(Box::new(TextureLinearReadbackSyncAction(weak)), false);
+        }
+        if force_sync {
+            self.context
+                .create_host_sync_if_needed(HostSyncFlags::FORCE);
+        }
+    }
+
+    /// GPU-thread step: copy linear texture pixels into our host-visible staging
+    /// buffer so CPU read faults can read them lock-free after `wait_sync`.
+    fn copy_linear_to_flush_buffer(&self) {
+        if !self.supports_linear_readback() {
+            return;
+        }
+        let (info, scale) = {
+            let state = self.state.read();
+            (state.info, state.scale_factor)
+        };
+        let row_bytes =
+            (info.width as u64).saturating_mul(u64::from(info.format_info.bytes_per_pixel.max(1)));
+        let stride_u = u64::try_from(info.stride).unwrap_or(0).max(row_bytes);
+        let needed = stride_u
+            .saturating_mul(info.height as u64)
+            .max(self.range().total_size())
+            .max(4);
+        if needed > 64 * 1024 * 1024 || needed > i32::MAX as u64 {
+            return;
+        }
+        let fb = {
+            let mut rb = self.readback.lock();
+            if rb.flush_buffer == BufferHandle::NULL || rb.flush_buffer_size < needed {
+                let old = rb.flush_buffer;
+                let new_fb = self
+                    .context
+                    .renderer()
+                    .create_buffer(needed as i32, BufferAccess::STREAM);
+                if new_fb == BufferHandle::NULL {
+                    return;
+                }
+                rb.flush_buffer = new_fb;
+                rb.flush_buffer_size = needed;
+                if old != BufferHandle::NULL {
+                    self.context.renderer().delete_buffer(old);
+                }
+            }
+            rb.flush_buffer
+        };
+        let buf_range = BufferRange::new(fb, 0, needed as i32);
+        if (scale - 1.0).abs() <= f32::EPSILON {
+            let state = self.state.read();
+            if let Some(host) = state.host_texture.as_ref() {
+                host.copy_to_buffer(buf_range, 0, 0, info.stride);
+            }
+        } else {
+            let mut state = self.state.write();
+            let caps = self.context.capabilities();
+            let src_ci = get_create_info(&info, caps, scale);
+            let dst_ci = get_create_info(&info, caps, 1.0);
+            if state.flush_host_texture.is_none() {
+                state.flush_host_texture = Some(self.context.renderer().create_texture(dst_ci));
+            }
+            let TextureState {
+                host_texture,
+                flush_host_texture,
+                ..
+            } = &*state;
+            if let (Some(host), Some(flush_tex)) =
+                (host_texture.as_ref(), flush_host_texture.as_ref())
+            {
+                if can_scale_blit_info(&info) {
+                    blit_host_texture_scaled(host, &src_ci, flush_tex, &dst_ci, &info);
+                }
+                flush_tex.copy_to_buffer(buf_range, 0, 0, info.stride);
+            }
+        }
+    }
+
+    /// Arm CPU read-fault callbacks on every memory tracking handle of this
+    /// texture's group so guest CPU reads flush the staging buffer into RAM.
+    fn arm_linear_readback_action(&self)
+    where
+        R: 'static,
+    {
+        let weak = self.self_weak.read().clone();
+        let cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |_addr, _sz| {
+            if let Some(tex) = weak.upgrade() {
+                tex.external_flush_linear();
+            }
+        });
+        let _ = self.with_group(|g| g.register_read_action_all(&cb));
+    }
+
+    /// CPU-thread read-fault handler: wait for the GPU staging copy sync and
+    /// write the linear texture bytes into guest physical memory untracked.
+    fn external_flush_linear(&self) {
+        if self.is_disposed() {
+            return;
+        }
+        let (fb, fb_size, sync) = {
+            let rb = self.readback.lock();
+            (rb.flush_buffer, rb.flush_buffer_size, rb.flushed_sync)
+        };
+        if fb == BufferHandle::NULL || fb_size == 0 {
+            return;
+        }
+        self.context.renderer().wait_sync(sync);
+        let data = self
+            .context
+            .renderer()
+            .get_buffer_data_synced(fb, 0, fb_size as i32);
+        if data.is_empty() {
+            return;
+        }
+        let range = self.range();
+        let write_len = data.len().min(range.total_size() as usize);
+        if write_len > 0 {
+            let sub = range.slice(0, write_len as u64);
+            self.physical_memory
+                .write_untracked_multi(&sub, &data[..write_len]);
+        }
     }
 
     /// This texture's node in the `AutoDeleteCache` LRU list, if cached.
@@ -2727,6 +3170,13 @@ impl<R: Renderer> Texture<R> {
         self.state.write().host_texture = Some(host);
     }
 
+    /// Create the backing sparse virtual host texture (`SPARSE_BINDING | SPARSE_RESIDENCY`).
+    pub fn create_sparse_host_texture(&self) {
+        let create_info = self.make_create_info();
+        let host = self.context.renderer().create_texture_sparse(create_info);
+        self.state.write().host_texture = Some(host);
+    }
+
     /// Create and attach this texture's [`TextureGroup`], generating its memory
     /// tracking handles from the size info. Mirrors C# `Texture.InitializeGroup`.
     ///
@@ -2873,6 +3323,7 @@ mod tests {
             gob_blocks_in_y: 1,
             gob_blocks_in_z: 1,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
             target,
             format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
             depth_stencil_mode: DepthStencilMode::Depth,

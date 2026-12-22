@@ -32,4 +32,10 @@ pub enum HelperFunctionName {
     TexelFetchScale,
     /// Texture size un-scale helper.
     TextureSizeUnscale,
+    /// Warp-cooperative half-precision MMA (`HMMA`).
+    Hmma,
+    /// Warp-cooperative integer MMA (`IMMA`).
+    Imma,
+    /// Warp-cooperative 8x8 half-matrix transpose (`MOVM`).
+    Movm,
 }

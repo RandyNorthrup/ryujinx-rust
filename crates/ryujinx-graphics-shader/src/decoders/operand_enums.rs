@@ -301,6 +301,8 @@ pub enum SReg {
     CircularQueueEntryIndex = 97,
     CircularQueueEntryAddressLow = 98,
     CircularQueueEntryAddressHigh = 99,
+    /// Ampere variable-rate shading pixel footprint (`X` in bits 8..15, `Y` in bits 16..23; `0x10100` = 1x1).
+    VariableRate = 132,
     /// Catch-all for an instruction-field encoding this enum does not yet
     /// model, preserving the raw value so the gap is visible (not silently
     /// defaulted) and can be diagnosed/closed.

@@ -71,6 +71,15 @@ impl VirtualRegionList {
         self.regions.len()
     }
 
+    /// Fast O(log N) existence check for any virtual region overlapping `[address, address + size)`.
+    fn has_overlap(&self, address: u64, size: u64) -> bool {
+        let end = address.saturating_add(size);
+        let start = self.regions.partition_point(|r| r.end_address() <= address);
+        self.regions
+            .get(start)
+            .is_some_and(|r| r.address() < end && address < r.end_address())
+    }
+
     /// Find all regions overlapping `[address, address + size)`.
     ///
     /// Mirrors C# `FindOverlapsAsArray` (the result is an owned snapshot so
@@ -330,6 +339,22 @@ impl MemoryTracking {
     ///
     /// Mirrors C# `MemoryTracking.Map`.
     pub fn map(&self, va: u64, size: u64) {
+        // Fast path: fresh guest heap/alias commits rarely overlap any
+        // GPU-tracked virtual region. Checking the sorted region lists under
+        // their shared read lock avoids stalling `shared.kernel.lock()` behind
+        // `tracking_lock` while the GPU thread is flushing or uploading.
+        // Linearizable with `RegionHandle::new_impl`, which re-checks
+        // `is_range_mapped` after publishing its regions.
+        if !self.inner.virtual_regions.read().has_overlap(va, size)
+            && !self
+                .inner
+                .guest_virtual_regions
+                .read()
+                .has_overlap(va, size)
+        {
+            return;
+        }
+
         // A mapping may mean we need to re-evaluate each VirtualRegion's
         // affected area. Find all handles that overlap with the range, we
         // need to recalculate their physical regions.
@@ -363,6 +388,16 @@ impl MemoryTracking {
     ///
     /// Mirrors C# `MemoryTracking.Unmap`.
     pub fn unmap(&self, va: u64, size: u64) {
+        if !self.inner.virtual_regions.read().has_overlap(va, size)
+            && !self
+                .inner
+                .guest_virtual_regions
+                .read()
+                .has_overlap(va, size)
+        {
+            return;
+        }
+
         // An unmapping may mean we need to re-evaluate each VirtualRegion's
         // affected area. Find all handles that overlap with the range, we
         // need to notify them that the region was unmapped.
@@ -497,7 +532,7 @@ impl MemoryTracking {
     ) -> bool {
         // Look up the virtual region using the region list.
         // Signal up the chain to relevant handles.
-        let _lock = self.inner.tracking_lock.lock();
+        let lock = self.inner.tracking_lock.lock();
 
         let regions_lock = if guest {
             &self.inner.guest_virtual_regions
@@ -532,12 +567,64 @@ impl MemoryTracking {
             size
         };
 
-        for region in overlaps {
-            if precise {
-                region.signal_precise(address, actual_size, write, exempt_id, &self.inner);
-            } else {
-                region.signal(address, actual_size, write, exempt_id, &self.inner);
+        let needs_unlocked = overlaps
+            .iter()
+            .any(|r| r.any_pending_or_inflight_pre_action(exempt_id));
+
+        if !needs_unlocked {
+            for region in overlaps {
+                if precise {
+                    region.signal_precise(address, actual_size, write, exempt_id, &self.inner);
+                } else {
+                    region.signal(address, actual_size, write, exempt_id, &self.inner);
+                }
             }
+            return true;
+        }
+
+        // Release `tracking_lock` while any blocking `pre_action` (e.g. GPU
+        // buffer `external_flush` -> `wait_sync`) executes so `GPU.MainThread`
+        // never stalls on global tracking operations during guest readbacks
+        // (mirrors C# `Monitor.Exit(_tracking.TrackingLock)` in `RegionHandle.Signal`).
+        let mut pending_actions = Vec::new();
+        let mut handles_to_dirty = Vec::new();
+        let mut regions_to_update = Vec::with_capacity(overlaps.len());
+
+        for region in overlaps {
+            let mut all_precise = true;
+            for handle in region.handles_snapshot() {
+                if exempt_id.is_some_and(|id| handle.id() == id) {
+                    continue;
+                }
+                if precise && handle.try_signal_precise_only(address, actual_size, write) {
+                    continue;
+                }
+                all_precise = false;
+                if let Some(work) = handle.prepare_unlocked_pre_action(address, actual_size, guest)
+                {
+                    pending_actions.push(work);
+                }
+                if write {
+                    handles_to_dirty.push(handle);
+                }
+            }
+            if !precise || !all_precise {
+                regions_to_update.push(region);
+            }
+        }
+
+        drop(lock);
+
+        for work in pending_actions {
+            work.run();
+        }
+
+        let _relock = self.inner.tracking_lock.lock();
+        for handle in handles_to_dirty {
+            handle.complete_write_signal(true);
+        }
+        for region in regions_to_update {
+            region.update_protection(&self.inner);
         }
 
         true
@@ -611,6 +698,16 @@ mod tests {
                 .iter()
                 .rev()
                 .find(|(a, _, _, guest)| *a == address && !guest)
+                .map(|(_, _, perm, _)| *perm)
+        }
+
+        /// Last recorded reprotect for the guest region at `address`.
+        fn last_guest_protection_at(&self, address: u64) -> Option<MemoryPermission> {
+            self.reprotects
+                .lock()
+                .iter()
+                .rev()
+                .find(|(a, _, _, guest)| *a == address && *guest)
                 .map(|(_, _, perm, _)| *perm)
         }
     }
@@ -956,5 +1053,108 @@ mod tests {
             handle.dirty(),
             "widened guest region catches unaligned access"
         );
+    }
+
+    #[test]
+    fn pre_action_releases_tracking_lock_and_serializes_same_handle() {
+        use std::sync::Barrier;
+
+        let (tracking, _mock) = make_tracking();
+        let tracking = Arc::new(tracking);
+        let h1 = tracking.begin_tracking(0x1000, 0x1000, 0, RegionFlags::NONE);
+        let h2 = tracking.begin_tracking(0x2000, 0x1000, 1, RegionFlags::NONE);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let flushed = Arc::new(AtomicBool::new(false));
+
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let f1 = Arc::clone(&flushed);
+        h1.register_action(Box::new(move |_a, _s| {
+            e1.wait();
+            r1.wait();
+            f1.store(true, Ordering::Release);
+        }));
+
+        let t_tr = Arc::clone(&tracking);
+        let th_a = std::thread::spawn(move || {
+            assert!(t_tr.virtual_memory_event(0x1000, 4, false, false, None, false));
+        });
+
+        // Wait until Thread A is inside `pre_action` (outside `tracking_lock`).
+        entered.wait();
+
+        // Thread B (`GPU.MainThread` equivalent) can acquire `tracking_lock`
+        // and reprotect an unrelated handle without deadlocking on Thread A!
+        h2.reprotect(false);
+        assert!(!h2.dirty());
+
+        // Thread C faulting on Thread A's handle must wait until `pre_action`
+        // finishes flushing before returning.
+        let t_tr_c = Arc::clone(&tracking);
+        let f_c = Arc::clone(&flushed);
+        let th_c = std::thread::spawn(move || {
+            assert!(t_tr_c.virtual_memory_event(0x1000, 4, false, false, None, false));
+            assert!(
+                f_c.load(Ordering::Acquire),
+                "concurrent waiter must observe completed pre_action flush"
+            );
+        });
+
+        // Give Thread C time to enter the in-flight waiter path, then release Thread A.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        release.wait();
+
+        th_a.join().expect("thread A");
+        th_c.join().expect("thread C");
+        assert!(flushed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn guest_fault_on_subpage_sibling_flushes_full_handle_pre_action() {
+        let (tracking, mock) = make_tracking();
+        // Two sub-page allocations sharing OS page 0x1000..0x2000.
+        let _sibling = tracking.begin_tracking(0x1060, 0x140, 0, RegionFlags::NONE);
+        let readback = tracking.begin_tracking(0x1800, 0x80, 1, RegionFlags::NONE);
+        readback.reprotect(false);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = Arc::clone(&calls);
+        readback.register_action(Box::new(move |addr, sz| c.lock().push((addr, sz))));
+
+        // A guest hardware page fault on the sibling at 0x1060 (1 byte) will
+        // lift OS PAGE_NOACCESS on the entire 0x1000..0x2000 page, so the
+        // readback handle's pre-action must fire over its full [0x1800, 0x1880)
+        // range rather than being silently dropped.
+        assert!(tracking.virtual_memory_event(0x1060, 1, true, false, None, true));
+        assert_eq!(*calls.lock(), vec![(0x1800, 0x80)]);
+        assert!(!readback.has_pre_action());
+        assert_eq!(
+            mock.last_guest_protection_at(0x1000),
+            Some(MemoryPermission::READ_WRITE)
+        );
+    }
+
+    #[test]
+    fn host_non_overlapping_access_preserves_sibling_pre_action() {
+        let (tracking, _mock) = make_tracking();
+        let readback = tracking.begin_tracking(0x1800, 0x80, 1, RegionFlags::NONE);
+        readback.reprotect(false);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = Arc::clone(&calls);
+        readback.register_action(Box::new(move |addr, sz| c.lock().push((addr, sz))));
+
+        // Software host write to an unrelated offset on the same 4 KiB page
+        // must not consume `readback`'s pre-action.
+        assert!(tracking.virtual_memory_event(0x1060, 4, true, false, None, false));
+        assert!(calls.lock().is_empty());
+        assert!(readback.has_pre_action());
+
+        // Subsequent read hitting `readback` fires the still-armed action.
+        assert!(tracking.virtual_memory_event(0x1800, 16, false, false, None, false));
+        assert_eq!(*calls.lock(), vec![(0x1800, 16)]);
+        assert!(!readback.has_pre_action());
     }
 }

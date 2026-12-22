@@ -67,7 +67,7 @@ pub struct ResourceManager {
     stage: ShaderStage,
     stage_prefix: String,
 
-    cb_slot_to_binding: [SetBindingPair; 18],
+    cb_slot_to_binding: [SetBindingPair; 32],
     sb_slot_to_binding: [SetBindingPair; 16],
     sb_slot_written: u32,
 
@@ -95,6 +95,10 @@ pub struct ResourceManager {
     pub local_geometry_output_vertex_count_memory_id: i32,
     /// Local geometry output index count memory id.
     pub local_geometry_output_index_count_memory_id: i32,
+    /// Local memory id for Ampere TTU (Tree Traversal Unit) ray-query state.
+    ttu_state_memory_id: i32,
+    /// Whether this stage lowered any global memory op via BDA 2-level page table.
+    pub uses_global_bda: bool,
 
     /// Shader properties (buffers, textures, images, memories).
     pub properties: ShaderProperties,
@@ -116,7 +120,7 @@ impl ResourceManager {
             gpu_accessor,
             stage,
             stage_prefix,
-            cb_slot_to_binding: [SetBindingPair::new(-1, -1); 18],
+            cb_slot_to_binding: [SetBindingPair::new(-1, -1); 32],
             sb_slot_to_binding: [SetBindingPair::new(-1, -1); 16],
             sb_slot_written: 0,
             sb_slots: HashMap::new(),
@@ -132,6 +136,8 @@ impl ResourceManager {
             local_vertex_index_instance_rate_memory_id: 0,
             local_geometry_output_vertex_count_memory_id: 0,
             local_geometry_output_index_count_memory_id: 0,
+            ttu_state_memory_id: -1,
+            uses_global_bda: false,
             properties: ShaderProperties::new(),
             reservations,
         };
@@ -239,16 +245,81 @@ impl ResourceManager {
         ))
     }
 
+    /// Lazily allocates a 48-word private memory array for Ampere TTU state.
+    pub fn get_ttu_state_memory_id(&mut self) -> i32 {
+        if self.ttu_state_memory_id < 0 {
+            self.ttu_state_memory_id = self.add_memory_definition(
+                "ttu_state",
+                AggregateType::ARRAY.union(AggregateType::U32),
+                48,
+            );
+        }
+        self.ttu_state_memory_id
+    }
+
+    /// Allocates a scalar `U32` private (local) memory slot (used by Ampere mesh
+    /// prologue/epilogue loops without touching guest GPRs or SSA phis).
+    pub fn add_private_u32(&mut self, name: &str) -> i32 {
+        self.add_memory_definition(name, AggregateType::U32, 1)
+    }
+
+    /// Registers the reserved `CB 1` (`VertexInfoBuffer`) and `SB 0/1/2` (`u32[]`)
+    /// descriptors used by Ampere Task/Mesh compute emulation.
+    pub fn setup_ampere_mesh_buffers(&mut self) {
+        use crate::constants::VertexInfoBuffer;
+
+        let Some(ref res) = self.reservations else {
+            return;
+        };
+        let cb1_binding = res.vertex_info_constant_buffer_binding;
+        let sb0_binding = res.vertex_output_storage_buffer_binding;
+        let sb1_binding = res.geometry_vertex_output_storage_buffer_binding;
+        let sb2_binding = res.geometry_index_output_storage_buffer_binding;
+
+        self.properties
+            .add_or_update_constant_buffer(BufferDefinition::new(
+                BufferLayout::Std140,
+                0,
+                cb1_binding,
+                "mesh_info".to_owned(),
+                VertexInfoBuffer::get_structure_type(),
+            ));
+
+        let u32_array_struct = StructureType::new(vec![StructureField::new(
+            AggregateType::ARRAY.union(AggregateType::U32),
+            "data".to_owned(),
+            0,
+        )]);
+
+        for (binding, name) in [
+            (sb0_binding, "mesh_vertex_out"),
+            (sb1_binding, "mesh_indirect_and_work"),
+            (sb2_binding, "task_indirect_and_payload"),
+        ] {
+            self.properties
+                .add_or_update_storage_buffer(BufferDefinition::new(
+                    BufferLayout::Std430,
+                    1,
+                    binding,
+                    name.to_owned(),
+                    u32_array_struct.clone(),
+                ));
+        }
+    }
+
     /// Gets (or lazily creates) the constant buffer binding for a slot.
     pub fn get_constant_buffer_binding(&mut self, slot: i32) -> i32 {
-        let set_and_binding = self.cb_slot_to_binding[slot as usize];
+        let clamped_slot = slot.clamp(0, (self.cb_slot_to_binding.len() - 1) as i32);
+        let set_and_binding = self.cb_slot_to_binding[clamped_slot as usize];
         if set_and_binding.binding >= 0 {
             return set_and_binding.binding;
         }
 
-        let set_and_binding = self.gpu_accessor.create_constant_buffer_binding(slot);
-        self.cb_slot_to_binding[slot as usize] = set_and_binding;
-        let name = format!("{}_c{slot}", self.stage_prefix);
+        let set_and_binding = self
+            .gpu_accessor
+            .create_constant_buffer_binding(clamped_slot);
+        self.cb_slot_to_binding[clamped_slot as usize] = set_and_binding;
+        let name = format!("{}_c{clamped_slot}", self.stage_prefix);
         self.add_new_constant_buffer(set_and_binding.set_index, set_and_binding.binding, &name);
 
         set_and_binding.binding
@@ -638,9 +709,9 @@ impl ResourceManager {
         find_descriptor_index(&self.get_image_descriptors(true), binding)
     }
 
-    /// Checks whether a binding corresponds to an array of textures/images.
+    /// Checks whether a `(set, binding)` corresponds to an array of textures/images.
     #[must_use]
-    pub fn is_array_of_textures_or_images(&self, binding: i32, is_image: bool) -> bool {
+    pub fn is_array_of_textures_or_images(&self, set: i32, binding: i32, is_image: bool) -> bool {
         let dict = if is_image {
             &self.used_images
         } else {
@@ -648,7 +719,7 @@ impl ResourceManager {
         };
 
         for (&info, &meta) in dict {
-            if meta.binding == binding {
+            if meta.set == set && meta.binding == binding {
                 return info.array_length != 1;
             }
         }

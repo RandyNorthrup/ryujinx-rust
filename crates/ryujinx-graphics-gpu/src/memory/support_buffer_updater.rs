@@ -7,12 +7,18 @@
 //! updates for render scales, viewport data, BGRA flags, alpha test settings,
 //! and transform feedback offsets.
 
+use crate::engine::types::SbDescriptor;
+use crate::memory::bda_page_table::BdaPageTable;
+use crate::memory::buffer_cache::BufferCache;
 use crate::memory::buffer_updater::{BufferUpdater, get_element_mut};
-use ryujinx_graphics_gal::Renderer;
+use crate::memory::memory_manager::MemoryManager;
+use ryujinx_graphics_gal::enums::BufferAccess;
+use ryujinx_graphics_gal::{BufferHandle, Renderer};
 use ryujinx_graphics_shader::constants::{
     FIELD_SIZE, RENDER_SCALE_MAX_COUNT, SupportBuffer, Vector4,
 };
 use std::mem;
+use std::sync::Arc;
 
 /// Size of one `i32` in bytes.
 const SIZEOF_INT: i32 = mem::size_of::<i32>() as i32;
@@ -24,6 +30,25 @@ const SIZEOF_INT: i32 = mem::size_of::<i32>() as i32;
 pub struct SupportBufferUpdater {
     updater: BufferUpdater,
     data: SupportBuffer,
+    bda_page_table: BdaPageTable,
+    /// Streaming ring uploader for the Ampere (`NVC797`) hardware root table
+    /// (`c[24..31]`, 8 x 256-byte push-constant blocks).
+    root_table_updater: BufferUpdater,
+    /// CPU mirror of the 8 Ampere hardware root tables (`2048` bytes).
+    root_table_data: [u8; crate::constants::AMPERE_ROOT_TABLE_BYTES],
+    /// Selected Ampere root table index (`0..8`) from `NVC797_SET_ROOT_TABLE_SELECTOR`.
+    root_table_index: usize,
+    /// Current byte offset (`0..256`) within `root_table_index`, auto-incremented by
+    /// `NVC797_LOAD_ROOT_TABLE`.
+    root_table_offset: usize,
+    /// Whether this channel has activated the Ampere root table (`is_ampere` or root-table writes).
+    root_table_active: bool,
+    /// Reusable device-local scratch buffer backing compute shared memory when a
+    /// shader requests more than the host's `maxComputeSharedMemorySize` (e.g. 48 KiB
+    /// Switch 2 DLSS / MKW kernels on 32 KiB Intel Iris Xe).
+    shared_mem_scratch_handle: BufferHandle,
+    shared_mem_scratch_bda: u64,
+    shared_mem_scratch_size: u64,
 }
 
 impl SupportBufferUpdater {
@@ -48,7 +73,18 @@ impl SupportBufferUpdater {
                 render_scale: [default_scale; RENDER_SCALE_MAX_COUNT],
                 tfe_offset: Vector4::default(),
                 tfe_vertex_count: Vector4::default(),
+                bda_page_table_addr: Vector4::default(),
+                shared_mem_scratch_addr: Vector4::default(),
             },
+            bda_page_table: BdaPageTable::new(),
+            root_table_updater: BufferUpdater::new(),
+            root_table_data: [0u8; crate::constants::AMPERE_ROOT_TABLE_BYTES],
+            root_table_index: 0,
+            root_table_offset: 0,
+            root_table_active: false,
+            shared_mem_scratch_handle: BufferHandle::NULL,
+            shared_mem_scratch_bda: 0,
+            shared_mem_scratch_size: 0,
         };
         me.dirty_render_scale(0, RENDER_SCALE_MAX_COUNT as i32);
         me
@@ -197,6 +233,107 @@ impl SupportBufferUpdater {
         }
     }
 
+    /// Sets the 64-bit host `VkDeviceAddress` of the BDA 2-level page-table L1 directory.
+    pub const fn set_bda_page_table_address(&mut self, addr: u64) {
+        let lo = addr as u32;
+        let hi = (addr >> 32) as u32;
+        if self.data.bda_page_table_addr.x != lo || self.data.bda_page_table_addr.y != hi {
+            self.data.bda_page_table_addr.x = lo;
+            self.data.bda_page_table_addr.y = hi;
+            self.updater.mark_dirty(
+                SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET as i32,
+                FIELD_SIZE as i32,
+            );
+        }
+    }
+
+    /// Sets the per-RT 2-bit float blend zero-weight NaN guard mask (`SET_BLEND_FLOAT_OPTION`)
+    /// packed into `bda_page_table_addr.z`.
+    pub const fn set_blend_zero_mask(&mut self, mask: u32) {
+        if self.data.bda_page_table_addr.z != mask {
+            self.data.bda_page_table_addr.z = mask;
+            self.updater.mark_dirty(
+                SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET as i32,
+                FIELD_SIZE as i32,
+            );
+        }
+    }
+
+    /// Marks the Ampere hardware root table (`c[24..31]`) active so its initial
+    /// zeroed 2048-byte UBO is uploaded and bound on the next `commit`.
+    pub const fn ensure_root_table_initialized(&mut self) {
+        if !self.root_table_active {
+            self.root_table_active = true;
+            self.root_table_updater
+                .mark_dirty(0, crate::constants::AMPERE_ROOT_TABLE_BYTES as i32);
+        }
+    }
+
+    /// Handles `NVC797_SET_ROOT_TABLE_SELECTOR` (`0x0504`): selects root table
+    /// `bits[2:0]` (`0..8` -> `c[24..31]`) and byte offset `bits[15:8]` (`0..256`).
+    pub const fn set_root_table_selector(&mut self, argument: u32) {
+        self.ensure_root_table_initialized();
+        self.root_table_index = (argument & 0x7) as usize;
+        self.root_table_offset = ((argument >> 8) & 0xFC) as usize;
+    }
+
+    /// Handles `NVC797_LOAD_ROOT_TABLE` (`0x0508`): writes one 32-bit push-constant
+    /// word to the selected Ampere root table and advances the byte offset by 4.
+    pub fn load_root_table_word(&mut self, word: u32) {
+        self.ensure_root_table_initialized();
+        if self.root_table_offset + 4 <= crate::constants::AMPERE_ROOT_TABLE_STRIDE {
+            let base = self.root_table_index * crate::constants::AMPERE_ROOT_TABLE_STRIDE
+                + self.root_table_offset;
+            let bytes = word.to_le_bytes();
+            if self.root_table_data[base..base + 4] != bytes {
+                self.root_table_data[base..base + 4].copy_from_slice(&bytes);
+                self.root_table_updater.mark_dirty(base as i32, 4);
+            }
+            self.root_table_offset += 4;
+        }
+    }
+
+    /// Returns a snapshot of the 2048-byte Ampere hardware root table (`c[24..31]`)
+    /// when active, or `None` when unused (zero allocation on Switch 1 titles).
+    #[must_use]
+    pub fn root_table_snapshot(
+        &self,
+    ) -> Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>> {
+        self.root_table_active
+            .then(|| Arc::new(self.root_table_data))
+    }
+
+    /// Reads one 32-bit word from the CPU mirror of the Ampere hardware root table
+    /// (`c[24..31]`) at 32-bit word offset `word_offset` (`0..512`).
+    #[must_use]
+    pub fn read_root_table_word(&self, word_offset: i32) -> i32 {
+        let Ok(word_idx) = usize::try_from(word_offset) else {
+            return 0;
+        };
+        let byte_off = word_idx.saturating_mul(4);
+        if byte_off + 4 > self.root_table_data.len() {
+            return 0;
+        }
+        i32::from_le_bytes([
+            self.root_table_data[byte_off],
+            self.root_table_data[byte_off + 1],
+            self.root_table_data[byte_off + 2],
+            self.root_table_data[byte_off + 3],
+        ])
+    }
+
+    /// Reads a storage-buffer descriptor from the CPU mirror of the Ampere hardware
+    /// root table (`c[24..31]`) starting at 32-bit word offset `word_offset`.
+    #[must_use]
+    pub fn read_root_table_sb_descriptor(&self, word_offset: i32) -> SbDescriptor {
+        SbDescriptor {
+            address_low: self.read_root_table_word(word_offset) as u32,
+            address_high: self.read_root_table_word(word_offset + 1) as u32,
+            size: self.read_root_table_word(word_offset + 2),
+            padding: self.read_root_table_word(word_offset + 3),
+        }
+    }
+
     /// Submits all pending buffer updates to the GPU.
     pub fn commit<R: Renderer>(&mut self, renderer: &R) {
         let bytes = unsafe {
@@ -207,10 +344,107 @@ impl SupportBufferUpdater {
         };
         self.updater
             .commit(renderer, bytes, SupportBuffer::BINDING as i32);
+        if self.root_table_active {
+            let root_binding = crate::constants::ampere_root_table_binding(
+                renderer
+                    .get_capabilities()
+                    .maximum_uniform_buffers_per_stage,
+            );
+            self.root_table_updater
+                .commit(renderer, &self.root_table_data, root_binding);
+        }
+    }
+
+    /// Synchronizes the GPU-resident 2-level Host-BDA page table for shaders that
+    /// dereference raw 64-bit guest pointers via `PhysicalStorageBuffer64`.
+    pub fn sync_bda_page_table<R: Renderer>(
+        &mut self,
+        renderer: &R,
+        buffer_cache: &mut BufferCache,
+        texture_cache: &crate::image::texture_cache::TextureCache<R>,
+        memory_manager: &MemoryManager,
+        cur_seq: i32,
+    ) {
+        let l1_bda = self.bda_page_table.sync(
+            renderer,
+            buffer_cache,
+            memory_manager,
+            cur_seq,
+            texture_cache.large_block_linear_generation(),
+            || texture_cache.collect_large_block_linear_pa_ranges(),
+        );
+        self.set_bda_page_table_address(l1_bda);
+    }
+
+    /// Ensures the compute shared-memory overflow scratch buffer has at least
+    /// `next_power_of_two(total_wgs) * stride_bytes` bytes (capped at 256 MiB)
+    /// and updates `SupportBuffer.shared_mem_scratch_addr` with `(lo, hi, slot_mask, 0)`.
+    pub fn ensure_shared_mem_scratch<R: Renderer>(
+        &mut self,
+        renderer: &R,
+        total_wgs: u64,
+        stride_bytes: u64,
+    ) {
+        const MAX_SCRATCH_BYTES: u64 = 256 * 1024 * 1024;
+        const GRANULARITY: u64 = 4 * 1024 * 1024;
+
+        let stride = stride_bytes.max(16);
+        let max_cap_slots = (MAX_SCRATCH_BYTES / stride).max(1);
+        let max_cap_pow2 = 1u64 << max_cap_slots.ilog2();
+        let wanted_pow2 = total_wgs.max(1).next_power_of_two().min(max_cap_pow2);
+        let needed_bytes = (wanted_pow2 * stride).min(MAX_SCRATCH_BYTES);
+
+        if self.shared_mem_scratch_handle == BufferHandle::NULL
+            || self.shared_mem_scratch_size < needed_bytes
+        {
+            if self.shared_mem_scratch_handle != BufferHandle::NULL {
+                renderer.delete_buffer(self.shared_mem_scratch_handle);
+                self.shared_mem_scratch_handle = BufferHandle::NULL;
+                self.shared_mem_scratch_bda = 0;
+                self.shared_mem_scratch_size = 0;
+            }
+            let alloc_bytes =
+                ((needed_bytes + GRANULARITY - 1) & !(GRANULARITY - 1)).min(MAX_SCRATCH_BYTES);
+            let handle = renderer.create_buffer(alloc_bytes as i32, BufferAccess::DEFAULT);
+            let bda = renderer.get_buffer_device_address(handle);
+            if bda != 0 {
+                self.shared_mem_scratch_handle = handle;
+                self.shared_mem_scratch_bda = bda;
+                self.shared_mem_scratch_size = alloc_bytes;
+            } else {
+                renderer.delete_buffer(handle);
+            }
+        }
+
+        let avail_slots = (self.shared_mem_scratch_size / stride).max(1);
+        let avail_pow2 = 1u64 << avail_slots.ilog2();
+        let slot_mask = (avail_pow2 - 1) as u32;
+        let lo = self.shared_mem_scratch_bda as u32;
+        let hi = (self.shared_mem_scratch_bda >> 32) as u32;
+        if self.data.shared_mem_scratch_addr.x != lo
+            || self.data.shared_mem_scratch_addr.y != hi
+            || self.data.shared_mem_scratch_addr.z != slot_mask
+        {
+            self.data.shared_mem_scratch_addr.x = lo;
+            self.data.shared_mem_scratch_addr.y = hi;
+            self.data.shared_mem_scratch_addr.z = slot_mask;
+            self.updater.mark_dirty(
+                SupportBuffer::SHARED_MEM_SCRATCH_ADDR_OFFSET as i32,
+                FIELD_SIZE as i32,
+            );
+        }
     }
 
     /// Destroys the backing buffer.
     pub fn dispose<R: Renderer>(&mut self, renderer: &R) {
+        if self.shared_mem_scratch_handle != BufferHandle::NULL {
+            renderer.delete_buffer(self.shared_mem_scratch_handle);
+            self.shared_mem_scratch_handle = BufferHandle::NULL;
+            self.shared_mem_scratch_bda = 0;
+            self.shared_mem_scratch_size = 0;
+        }
+        self.bda_page_table.dispose(renderer);
+        self.root_table_updater.dispose(renderer);
         self.updater.dispose(renderer);
     }
 }
@@ -324,12 +558,20 @@ mod tests {
     }
 
     #[test]
+    fn set_blend_zero_mask() {
+        let mut u = SupportBufferUpdater::new();
+        u.set_blend_zero_mask(0x0000_0005);
+        assert_eq!(u.data.bda_page_table_addr.z, 0x0000_0005);
+    }
+
+    #[test]
     fn struct_size_expected() {
         // fragment_alpha_test(16) + fragment_is_bgra(8*16=128) + viewport_inverse(16)
         // + viewport_size(16) + fragment_render_scale_count(16)
         // + render_scale(73*16=1168) + tfe_offset(16) + tfe_vertex_count(16)
-        // = 16 + 128 + 16 + 16 + 16 + 1168 + 16 + 16 = 1392
-        assert_eq!(mem::size_of::<SupportBuffer>(), 1392);
+        // + bda_page_table_addr(16) + shared_mem_scratch_addr(16)
+        // = 16 + 128 + 16 + 16 + 16 + 1168 + 16 + 16 + 16 + 16 = 1424
+        assert_eq!(mem::size_of::<SupportBuffer>(), 1424);
     }
 
     #[test]
@@ -353,6 +595,10 @@ mod tests {
         assert_eq!(
             SupportBuffer::TFE_VERTEX_COUNT_OFFSET,
             16 + 128 + 16 + 16 + 16 + 73 * 16 + 16
+        );
+        assert_eq!(
+            SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET,
+            16 + 128 + 16 + 16 + 16 + 73 * 16 + 16 + 16
         );
     }
 }

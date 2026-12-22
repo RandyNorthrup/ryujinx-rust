@@ -274,6 +274,7 @@ mod tests {
             gob_blocks_in_y: 1,
             gob_blocks_in_z: 1,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
             target: Target::Texture2D,
             format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
             depth_stencil_mode: DepthStencilMode::Depth,

@@ -117,6 +117,38 @@ impl VulkanRenderer {
     pub fn memory_budget_supported(&self) -> bool {
         self.device.memory_budget_supported()
     }
+
+    /// Direct thread-safe backend hooks for
+    /// [`ryujinx_graphics_gal::multithreading::ThreadedRenderer`] so timeline
+    /// semaphore `wait_sync`, `get_current_sync`, and background pipeline
+    /// compilation execute off the render thread without blocking recording.
+    #[must_use]
+    pub fn direct_threading_hooks(
+        &self,
+    ) -> ryujinx_graphics_gal::multithreading::DirectBackendHooks {
+        let dev_wait = Arc::clone(&self.device);
+        let dev_cur = Arc::clone(&self.device);
+        let dev_bg = Arc::clone(&self.device);
+        let bufs_read = Arc::clone(&self.buffers);
+        ryujinx_graphics_gal::multithreading::DirectBackendHooks {
+            wait_sync: Arc::new(move |id| {
+                dev_wait.wait_sync(id);
+            }),
+            get_current_sync: Arc::new(move || dev_cur.recorder().current_sync()),
+            background_action: Arc::new(move |action, always_bg| {
+                if always_bg || dev_bg.async_pipeline_compile() {
+                    dev_bg.spawn_background(action);
+                } else {
+                    action();
+                }
+            }),
+            get_buffer_data_synced: Arc::new(move |handle, offset, size| {
+                let offset = usize::try_from(offset).unwrap_or(0);
+                let size = usize::try_from(size).unwrap_or(0);
+                bufs_read.get_data_synced(handle, offset, size)
+            }),
+        }
+    }
 }
 
 impl BackendRenderer for VulkanRenderer {
@@ -170,6 +202,12 @@ impl BackendRenderer for VulkanRenderer {
     fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture {
         let texture = VulkanTexture::from_create_info(Arc::clone(&self.device), &info)
             .expect("create texture");
+        texture.with_buffer_registry(Arc::clone(&self.buffers))
+    }
+
+    fn create_texture_sparse(&self, info: TextureCreateInfo) -> Self::Texture {
+        let texture = VulkanTexture::from_create_info_sparse(Arc::clone(&self.device), &info)
+            .expect("create sparse texture");
         texture.with_buffer_registry(Arc::clone(&self.buffers))
     }
 
@@ -240,10 +278,11 @@ impl BackendRenderer for VulkanRenderer {
 
     // -- Buffers (functional: host-visible, mapped) --
 
-    fn create_buffer(&self, size: i32, _access: BufferAccess) -> BufferHandle {
+    fn create_buffer(&self, size: i32, access: BufferAccess) -> BufferHandle {
         let size = usize::try_from(size).unwrap_or(0);
+        let sparse_compatible = access.contains(BufferAccess::SPARSE_COMPATIBLE);
         self.buffers
-            .create(&self.device, size)
+            .create_with_access(&self.device, size, sparse_compatible)
             .expect("create buffer")
     }
 
@@ -269,19 +308,34 @@ impl BackendRenderer for VulkanRenderer {
         self.buffers.get_data(buffer, offset, size)
     }
 
+    fn get_buffer_data_synced(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
+        let offset = usize::try_from(offset).unwrap_or(0);
+        let size = usize::try_from(size).unwrap_or(0);
+        self.buffers.get_data_synced(buffer, offset, size)
+    }
+
     fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
         let offset = usize::try_from(offset).unwrap_or(0);
         self.buffers.set_data(buffer, offset, data);
     }
 
-    // Sparse buffers (aliasing physical ranges via `vkQueueBindSparse`) are an
-    // optional optimization. `get_capabilities` reports `supports_sparse_buffer =
-    // false`, so the gpu crate uses the non-sparse `MultiRangeBuffer` fallback
-    // (with modified-range tracking) and never calls this. Enabling real sparse
-    // binding + flipping the capability is a future optimization -- the fallback
-    // is already correct.
-    fn create_buffer_sparse(&self, _storage_buffers: &[BufferRange]) -> BufferHandle {
-        unimplemented!("Vulkan sparse buffers not enabled (supports_sparse_buffer is false)")
+    fn get_buffer_device_address(&self, buffer: BufferHandle) -> u64 {
+        self.buffers.get_device_address(buffer)
+    }
+
+    fn create_buffer_from_host_memory(&self, host_ptr: usize, size: i32) -> BufferHandle {
+        let len = usize::try_from(size).unwrap_or(0);
+        if len == 0 || host_ptr == 0 {
+            return BufferHandle::NULL;
+        }
+        self.buffers
+            .create_from_host_memory(&self.device, host_ptr, len)
+    }
+
+    fn create_buffer_sparse(&self, storage_buffers: &[BufferRange]) -> BufferHandle {
+        self.buffers
+            .create_sparse(&self.device, storage_buffers)
+            .expect("create sparse buffer")
     }
     fn load_program_binary(
         &self,

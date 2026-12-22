@@ -158,6 +158,34 @@ impl TranslatorContext {
         &mut self.program
     }
 
+    /// Re-parses the 80-byte Shader Program Header at `self.address`.
+    #[must_use]
+    pub fn read_header(&self) -> crate::translation::shader_header::ShaderHeader {
+        crate::translation::shader_header::ShaderHeader::new(
+            self.gpu_accessor.as_ref(),
+            self.address,
+        )
+    }
+
+    /// Returns `true` if any decoded Ampere instruction accesses guest shared
+    /// memory directly via `LDS`/`STS`/`ATOMS` (as opposed to `ISBERD`/`ISBEWR`).
+    #[must_use]
+    pub fn uses_ampere_lds_sts(&self) -> bool {
+        for func in self.program.functions() {
+            if let Some(ref blocks) = func.blocks {
+                for blk in blocks {
+                    for op in &blk.op_codes {
+                        let opc = (op.raw_op_code & 0xfff) as u16;
+                        if matches!(opc, 0x984 | 0x388 | 0x988 | 0x38c | 0x38d | 0xf8c) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Whether transform feedback is emulated (host lacks native TFB).
     #[must_use]
     fn is_transform_feedback_emulated(&self) -> bool {
@@ -324,6 +352,246 @@ impl TranslatorContext {
         )
     }
 
+    /// Translates an Ampere Task or Mesh shader into a compute [`ShaderProgram`].
+    ///
+    /// Preserves the original graphics stage in `ShaderProgramInfo::stage`
+    /// (`Vertex` for Task / Mesh-only, `TessellationEvaluation` for Mesh-with-Task)
+    /// so bindings map to the matching graphics descriptor slots, while emitting
+    /// a Compute SPIR-V module using the `VtgAsCompute` reserved buffer layout.
+    pub fn translate_ampere_mesh(
+        &mut self,
+        cfg: &crate::translation::mesh_emulation::AmpereMeshStageKind,
+        layout: &crate::translation::mesh_emulation::AmpereStageMemoryLayout,
+        record: Option<&crate::translation::mesh_emulation::MeshRecordLayout>,
+    ) -> ShaderProgram {
+        let reservations = ResourceReservations::new(false, true);
+        let mut resource_manager = ResourceManager::new(
+            self.definitions.stage,
+            Arc::clone(&self.gpu_accessor),
+            Some(reservations),
+        );
+        resource_manager.setup_ampere_mesh_buffers();
+
+        let uses_local = self
+            .program
+            .used_features
+            .contains(FeatureFlags::LOCAL_MEMORY);
+        resource_manager.set_current_local_memory(self.local_memory_size, uses_local);
+        resource_manager.set_current_shared_memory(layout.total_smem_bytes, true);
+        let loop_var_id = resource_manager.add_private_u32("mesh_loop_idx");
+
+        let compute_defs = ShaderDefinitions::compute(
+            ShaderStage::Compute,
+            cfg.thread_count().max(1) as i32,
+            1,
+            1,
+        );
+
+        let attr_usage = self.program.attribute_usage.clone();
+        let params = translator::EmitShaderParams {
+            definitions: &compute_defs,
+            attribute_usage: &attr_usage,
+            gpu_accessor: Arc::clone(&self.gpu_accessor),
+            stage: ShaderStage::Compute,
+            options: &self.options,
+            clip_distances_written: 0,
+        };
+        let (functions, mut resource_manager) = translator::emit_ampere_mesh_shader(
+            &params,
+            resource_manager,
+            &mut self.program,
+            cfg,
+            layout,
+            record,
+            loop_var_id,
+        );
+
+        // Run SSA, optimizer, and compute transform passes (including
+        // SharedStoreSmallIntCas for ISBEWR.MAP.U8 byte writes).
+        let mut used_features = self.program.used_features | FeatureFlags::SHARED_MEMORY;
+        let func_count = functions.len();
+        let mut cfgs: Vec<ControlFlowGraph> = Vec::with_capacity(func_count);
+        let mut frus: Vec<Option<register_usage::FunctionRegisterUsage>> =
+            Vec::with_capacity(func_count);
+
+        for (i, fc) in functions.into_iter().enumerate() {
+            let mut cfg_graph = ControlFlowGraph::create(fc.code);
+            let fru = if i != 0 {
+                Some(register_usage::run_pass(&mut cfg_graph))
+            } else {
+                None
+            };
+            cfgs.push(cfg_graph);
+            frus.push(fru);
+        }
+
+        let fru_vec: Vec<register_usage::FunctionRegisterUsage> = frus
+            .iter()
+            .map(|f| {
+                f.clone().unwrap_or(register_usage::FunctionRegisterUsage {
+                    in_arguments: vec![],
+                    out_arguments: vec![],
+                })
+            })
+            .collect();
+
+        let mut placeholder_funcs: Vec<IrFunction> = Vec::with_capacity(func_count);
+        for _ in 0..func_count {
+            placeholder_funcs.push(IrFunction::new(vec![], String::new(), false, 0, 0));
+        }
+        let mut hfm = HelperFunctionManager::new(placeholder_funcs, ShaderStage::Compute);
+
+        for i in 0..func_count {
+            let cfg_graph = &mut cfgs[i];
+            let mut in_args = 0;
+            let mut out_args = 0;
+            if i != 0 {
+                if let Some(ref fru) = frus[i] {
+                    in_args = fru.in_arguments.len() as i32;
+                    out_args = fru.out_arguments.len() as i32;
+                }
+            }
+
+            if !cfg_graph.blocks.is_empty() {
+                register_usage::fixup_calls(&mut cfg_graph.blocks, &fru_vec);
+                dominance::find_dominators(cfg_graph);
+                dominance::find_dominance_frontiers(&mut cfg_graph.blocks);
+                ssa::rename(&mut cfg_graph.blocks);
+
+                let mut ctx = TransformContext {
+                    hfm: &mut hfm,
+                    blocks: &mut cfg_graph.blocks,
+                    definitions: &compute_defs,
+                    resource_manager: &mut resource_manager,
+                    gpu_accessor: self.gpu_accessor.as_ref(),
+                    target_api: self.options.target_api,
+                    target_language: self.options.target_language,
+                    stage: ShaderStage::Compute,
+                    used_features: &mut used_features,
+                    is_ampere: self.options.flags.contains(TranslationFlags::AMPERE),
+                };
+
+                optimizer::run_pass(&mut ctx);
+                transform_passes::run_pass(&mut ctx);
+            }
+
+            hfm.function_list_mut()[i] = IrFunction::new(
+                std::mem::take(&mut cfg_graph.blocks),
+                format!("fun{i}"),
+                false,
+                in_args,
+                out_args,
+            );
+        }
+
+        let mut funcs = hfm.into_function_list();
+
+        self.generate(
+            &mut funcs,
+            &self.program.attribute_usage,
+            &compute_defs,
+            &self.definitions,
+            &mut resource_manager,
+            used_features,
+            0,
+        )
+    }
+
+    /// Generates the passthrough Vertex Shader paired with an emulated Ampere
+    /// Mesh shader, unpacking flat records from `SB 0` into Vulkan VS outputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mesh-record layout produces an invalid SPIR-V or
+    /// GLSL shader program.
+    #[must_use]
+    pub fn generate_mesh_passthrough_vs(
+        &self,
+        record: &crate::translation::mesh_emulation::MeshRecordLayout,
+    ) -> ShaderProgram {
+        use crate::structured_ir::definitions::{
+            BufferDefinition, BufferLayout, StructureField, StructureType,
+        };
+        use crate::translation::aggregate_type::AggregateType;
+        use crate::translation::emitter_context::EmitterContext;
+        use crate::translation::mesh_emulation::emit_mesh_passthrough_vs_ir;
+        use crate::translation::shader_header::MeshOutputComp;
+        use crate::translation::target::TargetApi;
+
+        let reservations = ResourceReservations::new(false, true);
+        let sb0_binding = reservations.vertex_output_storage_buffer_binding;
+
+        let mut attribute_usage = AttributeUsage::new();
+        for field in &record.fields {
+            if let MeshOutputComp::UserDefined { location, .. } = field.comp {
+                attribute_usage.set_output_user_attribute(u32::from(location));
+            }
+        }
+
+        let mut resource_manager =
+            ResourceManager::new(ShaderStage::Vertex, Arc::clone(&self.gpu_accessor), None);
+        let sb0_struct = StructureType::new(vec![StructureField::new(
+            AggregateType::ARRAY | AggregateType::U32,
+            "data".to_owned(),
+            0,
+        )]);
+        resource_manager
+            .properties
+            .add_or_update_storage_buffer(BufferDefinition::new(
+                BufferLayout::Std430,
+                1,
+                sb0_binding,
+                "mesh_vertex_in".to_owned(),
+                sb0_struct,
+            ));
+
+        let mut definitions = ShaderDefinitions::graphics(
+            ShaderStage::Vertex,
+            self.gpu_accessor.query_graphics_state(),
+            false,
+            1,
+            crate::enums::OutputTopology::PointList,
+            0,
+        );
+        definitions.last_in_vertex_pipeline = true;
+
+        let mut ctx = EmitterContext::new();
+        ctx.definitions = definitions.clone();
+        ctx.options = self.options;
+        ctx.attribute_usage = attribute_usage.clone();
+        ctx.set_gpu_accessor(Arc::clone(&self.gpu_accessor));
+        ctx.set_resource_manager(resource_manager);
+
+        emit_mesh_passthrough_vs_ir(
+            &mut ctx,
+            record,
+            sb0_binding,
+            self.options.target_api == TargetApi::OpenGl,
+            definitions.point_size(),
+        );
+
+        let mut resource_manager = ctx
+            .take_resource_manager()
+            .expect("ResourceManager missing");
+        let cfg = ControlFlowGraph::create(ctx.get_operations());
+        let mut funcs = vec![IrFunction::new(cfg.blocks, "main".to_owned(), false, 0, 0)];
+
+        let mut used_features = FeatureFlags::NONE;
+        if record.uses_rt_layer {
+            used_features |= FeatureFlags::RT_LAYER;
+        }
+
+        self.generate(
+            &mut funcs,
+            &attribute_usage,
+            &definitions,
+            &definitions,
+            &mut resource_manager,
+            used_features,
+            record.clip_distances_written,
+        )
+    }
+
     // -- Internal translate pipeline --------------------------------------
 
     fn translate_inner(
@@ -408,6 +676,7 @@ impl TranslatorContext {
                     target_language: self.options.target_language,
                     stage: self.definitions.stage,
                     used_features: &mut used_features,
+                    is_ampere: self.options.flags.contains(TranslationFlags::AMPERE),
                 };
 
                 optimizer::run_pass(&mut ctx);
@@ -482,6 +751,7 @@ impl TranslatorContext {
             uses_rt_layer: used_features.contains(FeatureFlags::RT_LAYER),
             clip_distances_written,
             fragment_output_map: original_definitions.omap_targets,
+            uses_global_bda: resource_manager.uses_global_bda,
         };
 
         let host_caps = HostCapabilities {
@@ -499,12 +769,20 @@ impl TranslatorContext {
             supports_shader_barrier_divergence: self
                 .gpu_accessor
                 .query_host_supports_shader_barrier_divergence(),
+            supports_shader_float16: self.gpu_accessor.query_host_supports_shader_float16(),
+            supports_buffer_device_address: self
+                .gpu_accessor
+                .query_host_supports_buffer_device_address(),
             supports_shader_float64: self.gpu_accessor.query_host_supports_shader_float64(),
             supports_shader_non_uniform_indexing: self
                 .gpu_accessor
                 .query_host_supports_shader_non_uniform_indexing(),
             supports_texture_shadow_lod: self.gpu_accessor.query_host_supports_texture_shadow_lod(),
             supports_viewport_mask: self.gpu_accessor.query_host_supports_viewport_mask(),
+            subgroup_size: self.gpu_accessor.query_host_subgroup_size(),
+            maximum_compute_shared_memory_size: self
+                .gpu_accessor
+                .query_host_maximum_compute_shared_memory_size(),
         };
 
         let parameters = CodeGenParameters {

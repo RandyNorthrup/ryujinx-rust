@@ -15,7 +15,9 @@
 #![deny(unsafe_code)]
 
 mod app;
+mod big_picture;
 mod cli;
+mod compat_report;
 mod config;
 mod discord;
 mod emulator;

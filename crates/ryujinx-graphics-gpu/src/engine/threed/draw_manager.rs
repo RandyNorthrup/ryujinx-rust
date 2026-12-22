@@ -23,7 +23,7 @@
 use ryujinx_graphics_gal::enums::IndexType;
 use ryujinx_graphics_gal::types::{BufferRange, ColorF, Extents2DF, Rectangle};
 use ryujinx_graphics_gal::{Pipeline, PrimitiveTopology, Renderer};
-use ryujinx_memory::range::MultiRange;
+use ryujinx_memory::range::{AddressRange, MultiRange};
 
 use core::mem::offset_of;
 
@@ -35,7 +35,7 @@ use crate::memory::{BufferStage, MemoryManager};
 use crate::synchronization::HostSyncFlags;
 
 use super::blender::advanced_blend_manager::AdvancedBlendManager;
-use super::compute_draw::{ForcedDirtyState, VtgAsCompute};
+use super::compute_draw::{AmpereMeshDraw, ForcedDirtyState, VtgAsCompute};
 use super::conditional_rendering;
 use super::constant_buffer_updater::ConstantBufferUpdater;
 use super::draw_state::DrawState;
@@ -372,6 +372,8 @@ pub struct DrawManager<R: Renderer + 'static> {
     /// Vertex/tessellation/geometry-as-compute draw fallback
     /// (C# `_vtgAsCompute`).
     vtg_as_compute: VtgAsCompute<R>,
+    /// Ampere (`NVC797`) Task + Mesh compute-emulated draw executor.
+    ampere_mesh_draw: AmpereMeshDraw,
     /// Whether the host primitive topology has been set (C# `_topologySet`).
     topology_set: bool,
 
@@ -417,6 +419,7 @@ where
     pub fn new() -> Self {
         Self {
             vtg_as_compute: VtgAsCompute::new(),
+            ampere_mesh_draw: AmpereMeshDraw::new(),
             topology_set: false,
             instanced_draw_pending: false,
             instanced_indexed: false,
@@ -530,6 +533,18 @@ where
         );
 
         if render_enable == ConditionalRenderEnabled::False || self.instanced_draw_pending {
+            if render_enable == ConditionalRenderEnabled::False && crate::frame_dump::is_active() {
+                let cond = engine
+                    .state
+                    .field::<u32>(offset_of!(ThreedClassState, render_enable_condition));
+                let addr = engine
+                    .state
+                    .field::<GpuVa>(offset_of!(ThreedClassState, render_enable_address))
+                    .pack();
+                eprintln!(
+                    "[frame-dump] SKIP-COND draw_end cond={cond} addr={addr:#x} idx_cnt={index_count} vtx_cnt={draw_vertex_count}"
+                );
+            }
             if render_enable == ConditionalRenderEnabled::False {
                 self.perform_deferred_draws(engine, deps);
             }
@@ -704,6 +719,33 @@ where
             primitive_type_topology(primitive_type_raw)
         };
 
+        if std::env::var_os("RYUJINX_GTS_TRACE").is_some()
+            && (engine.state.field::<u32>(
+                offset_of!(ThreedClassState, shader_state)
+                    + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
+            ) & 1)
+                != 0
+        {
+            static DCNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if DCNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                let ov_raw = engine
+                    .state
+                    .field::<u32>(offset_of!(ThreedClassState, primitive_type_override));
+                let sh_ctrl3 = engine.state.field::<u32>(
+                    offset_of!(ThreedClassState, shader_state)
+                        + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
+                );
+                let sh_ctrl2 = engine.state.field::<u32>(
+                    offset_of!(ThreedClassState, shader_state)
+                        + 2 * core::mem::size_of::<super::state_structs::ShaderState>(),
+                );
+                let mesh_ctrl = engine.state.field::<u32>(0x114c);
+                let mesh_a = engine.state.field::<u32>(0x1150);
+                eprintln!(
+                    "[tess-draw] draw_begin raw={primitive_type_raw:#x} ov_en={override_enable} ov_raw={ov_raw:#x} topo={topology:?} ctrl2={sh_ctrl2:#x} ctrl3={sh_ctrl3:#x} mesh_ctrl={mesh_ctrl:#x} mesh_a={mesh_a:#x}"
+                );
+            }
+        }
         self.update_topology(engine, deps, topology);
     }
 
@@ -1045,6 +1087,28 @@ where
         first_instance: i32,
         indexed: bool,
     ) {
+        if std::env::var_os("RYUJINX_GTS_TRACE").is_some()
+            && (engine.state.field::<u32>(
+                offset_of!(ThreedClassState, shader_state)
+                    + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
+            ) & 1)
+                != 0
+        {
+            static DCNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if DCNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                let sh_ctrl3 = engine.state.field::<u32>(
+                    offset_of!(ThreedClassState, shader_state)
+                        + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
+                );
+                let sh_ctrl2 = engine.state.field::<u32>(
+                    offset_of!(ThreedClassState, shader_state)
+                        + 2 * core::mem::size_of::<super::state_structs::ShaderState>(),
+                );
+                eprintln!(
+                    "[tess-draw] draw(MME) topo={topology:?} count={count} indexed={indexed} ctrl2={sh_ctrl2:#x} ctrl3={sh_ctrl3:#x}"
+                );
+            }
+        }
         self.update_topology(engine, deps, topology);
 
         let render_enable = get_render_enable(
@@ -1054,6 +1118,18 @@ where
         );
 
         if render_enable == ConditionalRenderEnabled::False {
+            if crate::frame_dump::is_active() {
+                let cond = engine
+                    .state
+                    .field::<u32>(offset_of!(ThreedClassState, render_enable_condition));
+                let addr = engine
+                    .state
+                    .field::<GpuVa>(offset_of!(ThreedClassState, render_enable_address))
+                    .pack();
+                eprintln!(
+                    "[frame-dump] SKIP-COND draw cond={cond} addr={addr:#x} cnt={count} inst={instance_count}"
+                );
+            }
             engine.draw_state.draw_indexed = false;
             return;
         }
@@ -1137,7 +1213,39 @@ where
                 .set_instanced_draw_vertex_count(context, count);
         }
 
-        if engine.draw_state.vertex_as_compute.is_some() {
+        if let Some(ref ampere_mesh) = engine.draw_state.ampere_mesh {
+            let passthrough = engine
+                .draw_state
+                .vertex_passthrough
+                .as_ref()
+                .expect("vertex_passthrough is set together with ampere_mesh");
+            let rasterize_enable = engine
+                .state
+                .field::<u32>(offset_of!(ThreedClassState, rasterize_enable))
+                != 0;
+            self.ampere_mesh_draw.draw(
+                context.renderer(),
+                ampere_mesh,
+                passthrough.as_ref(),
+                first_vertex,
+                count,
+                rasterize_enable,
+            );
+            let (v_va, f_va) = engine.state_updater.last_shader_vas();
+            let ps = engine.state_updater.pipeline_state();
+            deps.texture_manager.frame_dump_record_draw_state(
+                v_va,
+                f_va,
+                true,
+                ps.color_write_mask[0],
+                ps.depth_test.test_enable,
+                ps.depth_test.write_enable,
+                ps.depth_test.func,
+                ps.blend_descriptors[0].enable,
+            );
+            deps.buffer_manager.rebind();
+            self.force_state_dirty();
+        } else if engine.draw_state.vertex_as_compute.is_some() {
             let capabilities = context.capabilities();
             let memory_manager = deps.memory_manager;
 
@@ -1195,19 +1303,521 @@ where
                 // set it here again if we are going to do a regular draw.
                 self.force_state_dirty();
             }
-        } else if indexed {
-            context.renderer().pipeline().draw_indexed(
-                count,
-                instance_count,
-                first_index,
-                first_vertex,
-                first_instance,
-            );
         } else {
-            context
-                .renderer()
-                .pipeline()
-                .draw(count, instance_count, first_vertex, first_instance);
+            static DRAW_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static DRAW_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static BIG_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if *DRAW_TRACE.get_or_init(|| std::env::var_os("RYUJINX_DRAW_TRACE").is_some()) {
+                let n = DRAW_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let is_big =
+                    count != 6 && BIG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4;
+                if n < 15 || is_big || (n % 500) < 18 {
+                    let rt0_addr = engine
+                        .state
+                        .field::<crate::engine::types::GpuVa>(offset_of!(
+                            ThreedClassState,
+                            rt_color_state
+                        ))
+                        .pack();
+                    let rt0_cpu = deps.memory_manager.translate(rt0_addr);
+                    let rt0_w = engine
+                        .state
+                        .field::<u32>(offset_of!(ThreedClassState, rt_color_state) + 8);
+                    let rt0_h = engine
+                        .state
+                        .field::<u32>(offset_of!(ThreedClassState, rt_color_state) + 12);
+                    let rt0_fmt = engine
+                        .state
+                        .field::<u32>(offset_of!(ThreedClassState, rt_color_state) + 16);
+                    let tbi = deps.texture_manager.graphics().texture_buffer_index() as usize;
+                    let tcb_va = deps
+                        .buffer_manager
+                        .get_graphics_uniform_buffer_address(4, tbi);
+                    let mut h8 = 0u32;
+                    let mut h1c = 0u32;
+                    if tcb_va != 0 && deps.memory_manager.is_mapped(tcb_va) {
+                        let mut b = [0u8; 128];
+                        deps.memory_manager.read_bytes_into(tcb_va, &mut b, false);
+                        h8 = u32::from_le_bytes([b[32], b[33], b[34], b[35]]);
+                        h1c = u32::from_le_bytes([b[112], b[113], b[114], b[115]]);
+                    }
+                    let vs_cb3 = deps
+                        .buffer_manager
+                        .get_graphics_uniform_buffer_address(0, 3);
+                    let mut cb3_f = [0.0f32; 4];
+                    if vs_cb3 != 0 && deps.memory_manager.is_mapped(vs_cb3) {
+                        let mut b = [0u8; 64];
+                        deps.memory_manager.read_bytes_into(vs_cb3, &mut b, false);
+                        for i in 0..4 {
+                            cb3_f[i] = f32::from_le_bytes([
+                                b[32 + i * 4],
+                                b[33 + i * 4],
+                                b[34 + i * 4],
+                                b[35 + i * 4],
+                            ]);
+                        }
+                    }
+                    let ps = engine.state_updater.pipeline_state();
+                    let kind = if indexed { "IDX" } else { "ARR" };
+                    eprintln!(
+                        "[draw-trace] #{n} {kind} cnt={count} inst={instance_count} fi={first_index} fv={first_vertex} rt0=(gpu={rt0_addr:#x}->cpu={rt0_cpu:#x},{rt0_w}x{rt0_h},fmt={rt0_fmt:#x}) cull=({},{:?},{:?}) mask={:#x} tbi={tbi} h8={h8:#x} h1c={h1c:#x} cb3[8..12]={cb3_f:?}",
+                        ps.cull_enable, ps.cull_mode, ps.front_face, ps.color_write_mask[0],
+                    );
+                    if matches!(n, 0 | 10 | 11 | 12 | 400 | 401) || is_big {
+                        let y_ctl = engine
+                            .state
+                            .field::<u32>(offset_of!(ThreedClassState, y_control));
+                        let vp_en = engine
+                            .state
+                            .field::<u32>(offset_of!(ThreedClassState, viewport_transform_enable));
+                        let vp0 = engine
+                            .state
+                            .field::<super::state_structs::ViewportTransform>(offset_of!(
+                                ThreedClassState,
+                                viewport_transform
+                            ));
+                        let sc0 = engine
+                            .state
+                            .field::<ScissorState>(offset_of!(ThreedClassState, scissor_state));
+                        let ssc = engine.state.field::<ScreenScissorState>(offset_of!(
+                            ThreedClassState,
+                            screen_scissor_state
+                        ));
+                        eprintln!(
+                            "  [detail #{n}] topo={:?} rast_disc={} depth=({},{},{:?}) blend0=({},{:?},{:?}) y_ctl={y_ctl:#x} vp_en={vp_en} vp0=({},{},{}|{},{},{}) sc0=({},{},{},{},{}) ssc=({},{},{},{})",
+                            ps.topology,
+                            ps.rasterizer_discard,
+                            ps.depth_test.test_enable,
+                            ps.depth_test.write_enable,
+                            ps.depth_test.func,
+                            ps.blend_descriptors[0].enable,
+                            ps.blend_descriptors[0].color_src_factor,
+                            ps.blend_descriptors[0].color_dst_factor,
+                            vp0.scale_x,
+                            vp0.scale_y,
+                            vp0.scale_z,
+                            vp0.translate_x,
+                            vp0.translate_y,
+                            vp0.translate_z,
+                            bool::from(sc0.enable),
+                            sc0.x1,
+                            sc0.y1,
+                            sc0.x2,
+                            sc0.y2,
+                            ssc.x,
+                            ssc.y,
+                            ssc.width,
+                            ssc.height,
+                        );
+                        let ib_va = engine
+                            .state
+                            .field::<crate::engine::types::GpuVa>(offset_of!(
+                                ThreedClassState,
+                                index_buffer_state
+                            ))
+                            .pack();
+                        let ib_ty = engine.state.field::<u32>(
+                            offset_of!(ThreedClassState, index_buffer_state)
+                                + offset_of!(
+                                    super::state_gal_structs::IndexBufferState,
+                                    index_type
+                                ),
+                        );
+                        let mut ib_bytes = [0u8; 32];
+                        if ib_va != 0 && deps.memory_manager.is_mapped(ib_va) {
+                            deps.memory_manager
+                                .read_bytes_into(ib_va, &mut ib_bytes, false);
+                        }
+                        eprintln!(
+                            "  [ib #{n}] va={ib_va:#x} ty={ib_ty} bytes={:02x?}",
+                            &ib_bytes[..16]
+                        );
+                        for vi in 0..3usize {
+                            let vb = engine
+                                .state
+                                .field::<super::state_structs::VertexBufferState>(
+                                    offset_of!(ThreedClassState, vertex_buffer_state)
+                                        + vi * core::mem::size_of::<
+                                            super::state_structs::VertexBufferState,
+                                        >(),
+                                );
+                            if vb.unpack_enable() {
+                                let vba = vb.address.pack();
+                                let vbsz = engine
+                                    .state
+                                    .field::<crate::engine::types::GpuVa>(
+                                        offset_of!(ThreedClassState, vertex_buffer_size) + vi * 8,
+                                    )
+                                    .pack();
+                                let mut vbb = [0u8; 64];
+                                if vba != 0 && deps.memory_manager.is_mapped(vba) {
+                                    deps.memory_manager.read_bytes_into(vba, &mut vbb, false);
+                                }
+                                let vf: [f32; 16] = core::array::from_fn(|k| {
+                                    f32::from_le_bytes([
+                                        vbb[k * 4],
+                                        vbb[k * 4 + 1],
+                                        vbb[k * 4 + 2],
+                                        vbb[k * 4 + 3],
+                                    ])
+                                });
+                                eprintln!(
+                                    "  [vb{vi} #{n}] va={vba:#x} stride={} sz={vbsz:#x} f={vf:?}",
+                                    vb.unpack_stride()
+                                );
+                            }
+                        }
+                        for ai in 0..4usize {
+                            let a = ps.vertex_attribs[ai];
+                            if !a.is_zero {
+                                eprintln!(
+                                    "  [attr{ai} #{n}] buf={} off={} fmt={:?}",
+                                    a.buffer_index, a.offset, a.format
+                                );
+                            }
+                        }
+                        for (label, stg, slot) in [
+                            ("vs_c0", 0usize, 0usize),
+                            ("vs_c3", 0, 3),
+                            ("vs_c4", 0, 4),
+                            ("fs_c7", 4, 7),
+                        ] {
+                            let mask = deps
+                                .buffer_manager
+                                .get_graphics_uniform_buffer_use_mask(stg);
+                            let phys = deps
+                                .buffer_manager
+                                .get_graphics_uniform_buffer_address(stg, slot);
+                            let sz = deps
+                                .buffer_manager
+                                .get_graphics_uniform_buffer_size(stg, slot);
+                            if (mask & (1 << slot)) != 0
+                                && phys != crate::memory::PTE_UNMAPPED
+                                && sz > 0
+                            {
+                                let mut cb = [0u8; 96];
+                                let rlen = (sz as usize).min(96);
+                                deps.memory_manager.physical().read(phys, &mut cb[..rlen]);
+                                let cf: [f32; 24] = core::array::from_fn(|k| {
+                                    f32::from_le_bytes([
+                                        cb[k * 4],
+                                        cb[k * 4 + 1],
+                                        cb[k * 4 + 2],
+                                        cb[k * 4 + 3],
+                                    ])
+                                });
+                                eprintln!(
+                                    "  [{label} #{n}] phys={phys:#x} sz={sz:#x} f={:?}",
+                                    &cf[..(rlen / 4).min(24)]
+                                );
+                            }
+                        }
+                        let tpool =
+                            engine
+                                .state
+                                .field::<super::state_structs::PoolState>(offset_of!(
+                                    ThreedClassState,
+                                    texture_pool_state
+                                ));
+                        let tic_id = h8 & 0x000f_ffff;
+                        let tic_va = tpool.address.pack().wrapping_add(u64::from(tic_id) * 32);
+                        if tpool.address.pack() != 0 && deps.memory_manager.is_mapped(tic_va) {
+                            let mut tb = [0u8; 32];
+                            deps.memory_manager.read_bytes_into(tic_va, &mut tb, false);
+                            let tw: [u32; 8] = core::array::from_fn(|k| {
+                                u32::from_le_bytes([
+                                    tb[k * 4],
+                                    tb[k * 4 + 1],
+                                    tb[k * 4 + 2],
+                                    tb[k * 4 + 3],
+                                ])
+                            });
+                            let tex_va = u64::from(tw[1]) | (u64::from(tw[2] & 0xffff) << 32);
+                            let tex_cpu = deps.memory_manager.translate(tex_va);
+                            eprintln!(
+                                "  [tic #{n}] pool={:#x} id={tic_id:#x} words={tw:#x?} tex_va={tex_va:#x}->cpu={tex_cpu:#x}",
+                                tpool.address.pack()
+                            );
+                        }
+                    }
+                }
+            }
+            if indexed {
+                context.renderer().pipeline().draw_indexed(
+                    count,
+                    instance_count,
+                    first_index,
+                    first_vertex,
+                    first_instance,
+                );
+            } else {
+                context.renderer().pipeline().draw(
+                    count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                );
+            }
+            let (v_va, f_va) = engine.state_updater.last_shader_vas();
+            let ps = engine.state_updater.pipeline_state();
+            if crate::frame_dump::is_active() && std::env::var_os("RYUJINX_SKY_DIAG").is_some() {
+                let pass = crate::frame_dump::current_pass();
+                let is_hdr =
+                    ps.attachment_formats[0] == ryujinx_graphics_gal::Format::R11G11B10Float;
+                let is_gbuf =
+                    ps.attachment_formats[0] == ryujinx_graphics_gal::Format::R8G8B8A8Srgb;
+                if is_gbuf && (70..=82).contains(&pass) {
+                    static GBUF_SEEN: std::sync::OnceLock<
+                        std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
+                    > = std::sync::OnceLock::new();
+                    let set = GBUF_SEEN.get_or_init(Default::default);
+                    if set.lock().unwrap().insert((v_va, f_va)) {
+                        eprintln!(
+                            "[gbuf-sh] pass={pass} V:{v_va:#x} F:{f_va:#x} idx={indexed} cnt={count} inst={instance_count} depth=({},{},{:?}) clamp={} cull=({},{:?},{:?}) st=({},{:?},ref={}) blend0={}",
+                            ps.depth_test.test_enable,
+                            ps.depth_test.write_enable,
+                            ps.depth_test.func,
+                            ps.depth_clamp_enable,
+                            ps.cull_enable,
+                            ps.cull_mode,
+                            ps.front_face,
+                            ps.stencil_test.test_enable,
+                            ps.stencil_test.front_func,
+                            ps.stencil_test.front_func_ref,
+                            ps.blend_descriptors[0].enable,
+                        );
+                    }
+                }
+                if pass >= 115
+                    || (is_hdr && (78..=145).contains(&pass))
+                    || (is_gbuf
+                        && (70..=82).contains(&pass)
+                        && (!ps.depth_test.write_enable
+                            || ps.depth_clamp_enable
+                            || ps.cull_mode == ryujinx_graphics_gal::enums::Face::Front
+                            || (ps.stencil_test.front_func_ref != 1
+                                && ps.stencil_test.front_func_ref != 65)))
+                {
+                    static DRAW_DIAG_CNT: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if pass >= 115
+                        || DRAW_DIAG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 160
+                    {
+                        crate::shader::ShaderCache::<R>::add_dump_glsl_va(v_va);
+                        crate::shader::ShaderCache::<R>::add_dump_glsl_va(f_va);
+                        eprintln!(
+                            "[draw-diag] pass={pass} V:{v_va:#x} F:{f_va:#x} idx={indexed} cnt={count} inst={instance_count} topo={:?} cwm0={:#x} att0={:?} ds={:?} dmode={:?} depth=({},{},{:?}) clamp={} cull=({},{:?},{:?}) st=({},{:?},ref={},fmask={:#x},wmask={:#x}) blend0=({},{:?},{:?},{:?})",
+                            ps.topology,
+                            ps.color_write_mask[0],
+                            ps.attachment_formats[0],
+                            ps.depth_stencil_format,
+                            ps.depth_mode,
+                            ps.depth_test.test_enable,
+                            ps.depth_test.write_enable,
+                            ps.depth_test.func,
+                            ps.depth_clamp_enable,
+                            ps.cull_enable,
+                            ps.cull_mode,
+                            ps.front_face,
+                            ps.stencil_test.test_enable,
+                            ps.stencil_test.front_func,
+                            ps.stencil_test.front_func_ref,
+                            ps.stencil_test.front_func_mask,
+                            ps.stencil_test.front_mask,
+                            ps.blend_descriptors[0].enable,
+                            ps.blend_descriptors[0].color_op,
+                            ps.blend_descriptors[0].color_src_factor,
+                            ps.blend_descriptors[0].color_dst_factor,
+                        );
+                        if pass >= 115 && (12..=120).contains(&count) && !indexed {
+                            for vi in 0..3usize {
+                                let vb = engine
+                                    .state
+                                    .field::<super::state_structs::VertexBufferState>(
+                                        offset_of!(ThreedClassState, vertex_buffer_state)
+                                            + vi * core::mem::size_of::<
+                                                super::state_structs::VertexBufferState,
+                                            >(),
+                                    );
+                                if vb.unpack_enable() {
+                                    let stride = vb.unpack_stride() as u64;
+                                    let vba = vb
+                                        .address
+                                        .pack()
+                                        .wrapping_add((first_vertex.max(0) as u64) * stride);
+                                    let phys = deps.memory_manager.translate(vba);
+                                    if phys != crate::memory::PTE_UNMAPPED {
+                                        let rlen = ((count.min(6) as usize)
+                                            * (stride as usize).max(4))
+                                        .min(96);
+                                        let mut gb = vec![0u8; rlen];
+                                        deps.memory_manager.physical().read(phys, &mut gb);
+                                        let (hbr, _) =
+                                            deps.buffer_cache.get_buffer_range_with_arc_sync(
+                                                phys,
+                                                rlen as u64,
+                                                0,
+                                                BufferStage::None,
+                                                false,
+                                                false,
+                                            );
+                                        let hb = context.renderer().get_buffer_data(
+                                            hbr.handle,
+                                            hbr.offset,
+                                            rlen as i32,
+                                        );
+                                        let same = hb == gb;
+                                        let gf: Vec<f32> = gb
+                                            .chunks_exact(4)
+                                            .take(12)
+                                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                            .collect();
+                                        let hf: Vec<f32> = hb
+                                            .chunks_exact(4)
+                                            .take(12)
+                                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                            .collect();
+                                        eprintln!(
+                                            "  [hud-vb{vi}] va={vba:#x} phys={phys:#x} fv={first_vertex} stride={stride} same={same} g={gf:?}{}",
+                                            if same {
+                                                String::new()
+                                            } else {
+                                                format!(" H={hf:?}")
+                                            }
+                                        );
+                                    }
+                                }
+                            }
+                            for (lbl, stg, slot) in
+                                [("vs_c3", 0usize, 3usize), ("fs_c3", 4usize, 3usize)]
+                            {
+                                let phys = deps
+                                    .buffer_manager
+                                    .get_graphics_uniform_buffer_address(stg, slot);
+                                let sz = deps
+                                    .buffer_manager
+                                    .get_graphics_uniform_buffer_size(stg, slot);
+                                if phys != crate::memory::PTE_UNMAPPED && sz >= 256 {
+                                    let rlen = (sz as usize).min(288);
+                                    let mut gb = vec![0u8; rlen];
+                                    deps.memory_manager.physical().read(phys, &mut gb);
+                                    let (hbr, _) =
+                                        deps.buffer_cache.get_buffer_range_with_arc_sync(
+                                            phys,
+                                            rlen as u64,
+                                            0,
+                                            BufferStage::None,
+                                            false,
+                                            false,
+                                        );
+                                    let hb = context.renderer().get_buffer_data(
+                                        hbr.handle,
+                                        hbr.offset,
+                                        rlen as i32,
+                                    );
+                                    let same = hb == gb;
+                                    let g12: Vec<f32> = gb[192..224]
+                                        .chunks_exact(4)
+                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .collect();
+                                    let h12: Vec<f32> = hb[192..224]
+                                        .chunks_exact(4)
+                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .collect();
+                                    let g0: Vec<f32> = gb[0..16]
+                                        .chunks_exact(4)
+                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .collect();
+                                    eprintln!(
+                                        "  [hud-{lbl}] phys={phys:#x} sz={sz:#x} same={same} g0={g0:?} g12_13={g12:?}{}",
+                                        if same {
+                                            String::new()
+                                        } else {
+                                            format!(" H12_13={h12:?}")
+                                        }
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            deps.texture_manager.frame_dump_record_draw_state(
+                v_va,
+                f_va,
+                false,
+                ps.color_write_mask[0],
+                ps.depth_test.test_enable,
+                ps.depth_test.write_enable,
+                ps.depth_test.func,
+                ps.blend_descriptors[0].enable,
+            );
+            if crate::frame_dump::is_active() {
+                let is_1080p = deps.texture_manager.frame_dump_1080p_draw(
+                    v_va,
+                    f_va,
+                    count,
+                    indexed,
+                    &ps.blend_descriptors[0],
+                    ps.color_write_mask[0],
+                );
+                if is_1080p && count <= 24 {
+                    for slot in 0..4usize {
+                        let phys = deps
+                            .buffer_manager
+                            .get_graphics_uniform_buffer_address(4, slot);
+                        let sz = deps
+                            .buffer_manager
+                            .get_graphics_uniform_buffer_size(4, slot);
+                        if phys != crate::memory::PTE_UNMAPPED && sz > 0 {
+                            let rlen = (sz as usize).min(128);
+                            let mut gb = vec![0u8; rlen];
+                            deps.memory_manager.physical().read(phys, &mut gb);
+                            let gf: Vec<f32> = gb
+                                .chunks_exact(4)
+                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                            let gu: Vec<u32> = gb
+                                .chunks_exact(4)
+                                .take(16)
+                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                            eprintln!(
+                                "  [fd-1080p-fs-cb{slot}] phys={phys:#x} sz={sz:#x} f={gf:.3?} u={gu:#x?}"
+                            );
+                        }
+                    }
+                    let vb_state = engine
+                        .state
+                        .field::<super::state_structs::VertexBufferState>(offset_of!(
+                            ThreedClassState,
+                            vertex_buffer_state
+                        ));
+                    let vba = vb_state.address.pack();
+                    let stride = vb_state.unpack_stride().max(0) as u64;
+                    if vba != 0 && stride > 0 {
+                        let phys = deps.memory_manager.translate(
+                            vba.wrapping_add((first_vertex.max(0) as u64).saturating_mul(stride)),
+                        );
+                        if phys != crate::memory::PTE_UNMAPPED {
+                            let rlen = ((stride as usize) * 4).min(256);
+                            let mut gb = vec![0u8; rlen];
+                            deps.memory_manager.physical().read(phys, &mut gb);
+                            let gf: Vec<f32> = gb
+                                .chunks_exact(4)
+                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                            let gu: Vec<u32> = gb
+                                .chunks_exact(4)
+                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                            eprintln!(
+                                "  [fd-1080p-vb0] va={vba:#x} fv={first_vertex} fi={first_index} stride={stride} f={gf:.3?} u={gu:#x?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1229,6 +1839,28 @@ where
         index_count: i32,
         draw_type: IndirectDrawType,
     ) {
+        if std::env::var_os("RYUJINX_GTS_TRACE").is_some()
+            && (engine.state.field::<u32>(
+                offset_of!(ThreedClassState, shader_state)
+                    + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
+            ) & 1)
+                != 0
+        {
+            static DCNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if DCNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                let sh_ctrl3 = engine.state.field::<u32>(
+                    offset_of!(ThreedClassState, shader_state)
+                        + 3 * core::mem::size_of::<super::state_structs::ShaderState>(),
+                );
+                let sh_ctrl2 = engine.state.field::<u32>(
+                    offset_of!(ThreedClassState, shader_state)
+                        + 2 * core::mem::size_of::<super::state_structs::ShaderState>(),
+                );
+                eprintln!(
+                    "[tess-draw] draw_indirect topo={topology:?} idx_cnt={index_count} dt={draw_type:?} ctrl2={sh_ctrl2:#x} ctrl3={sh_ctrl3:#x}"
+                );
+            }
+        }
         self.update_topology(engine, deps, topology);
 
         let render_enable = get_render_enable(
@@ -1238,6 +1870,18 @@ where
         );
 
         if render_enable == ConditionalRenderEnabled::False {
+            if crate::frame_dump::is_active() {
+                let cond = engine
+                    .state
+                    .field::<u32>(offset_of!(ThreedClassState, render_enable_condition));
+                let addr = engine
+                    .state
+                    .field::<GpuVa>(offset_of!(ThreedClassState, render_enable_address))
+                    .pack();
+                eprintln!(
+                    "[frame-dump] SKIP-COND draw_indirect cond={cond} addr={addr:#x} max={max_draw_count} dt={draw_type:?}"
+                );
+            }
             engine.draw_state.draw_indexed = false;
             return;
         }
@@ -1258,6 +1902,94 @@ where
         engine.spec.set_has_constant_buffer_draw_parameters(true);
 
         engine.update_state(deps);
+
+        // Ampere Task+Mesh indirect draw: buffer holds `{ u32 count, u32 first }`.
+        if let Some(ref ampere_mesh) = engine.draw_state.ampere_mesh {
+            let passthrough = engine
+                .draw_state
+                .vertex_passthrough
+                .as_ref()
+                .expect("vertex_passthrough is set together with ampere_mesh");
+            let rasterize_enable = engine
+                .state
+                .field::<u32>(offset_of!(ThreedClassState, rasterize_enable))
+                != 0;
+            let draw_count = if has_count {
+                let mut cnt_bytes = [0u8; 4];
+                if parameter_buffer_range.count() > 0 {
+                    let sub = parameter_buffer_range.get_sub_range(0);
+                    if sub.address() != crate::memory::PTE_UNMAPPED && sub.size() >= 4 {
+                        deps.buffer_cache.flush_range(sub.address(), 4);
+                        deps.memory_manager
+                            .physical()
+                            .read(sub.address(), &mut cnt_bytes);
+                    }
+                }
+                i32::try_from(u32::from_le_bytes(cnt_bytes))
+                    .unwrap_or(0)
+                    .min(max_draw_count)
+            } else {
+                1
+            };
+            if crate::frame_dump::is_active() {
+                let (v_va, f_va) = engine.state_updater.last_shader_vas();
+                eprintln!(
+                    "[frame-dump] IND-MESH has_count={has_count} draw_cnt={draw_count} max={max_draw_count} stride={stride} M:{v_va:#x}/F:{f_va:#x}"
+                );
+            }
+            let step = if stride > 0 {
+                u64::from(stride as u32)
+            } else {
+                8
+            };
+            if indirect_buffer_range.count() > 0 {
+                let sub = indirect_buffer_range.get_sub_range(0);
+                if sub.address() != crate::memory::PTE_UNMAPPED {
+                    let total_ind = u64::from(draw_count.max(0) as u32)
+                        .saturating_mul(step)
+                        .min(sub.size());
+                    if total_ind > 0 {
+                        deps.buffer_cache.flush_range(sub.address(), total_ind);
+                    }
+                    for d in 0..draw_count.max(0) {
+                        let off = u64::from(d as u32) * step;
+                        if off + 8 > sub.size() {
+                            break;
+                        }
+                        let mut cmd = [0u8; 8];
+                        deps.memory_manager
+                            .physical()
+                            .read(sub.address().wrapping_add(off), &mut cmd);
+                        let task_count =
+                            u32::from_le_bytes([cmd[0], cmd[1], cmd[2], cmd[3]]) as i32;
+                        let first_task =
+                            u32::from_le_bytes([cmd[4], cmd[5], cmd[6], cmd[7]]) as i32;
+                        self.ampere_mesh_draw.draw(
+                            deps.context.renderer(),
+                            ampere_mesh,
+                            passthrough.as_ref(),
+                            first_task,
+                            task_count,
+                            rasterize_enable,
+                        );
+                        let (v_va, f_va) = engine.state_updater.last_shader_vas();
+                        deps.texture_manager
+                            .frame_dump_record_draw(v_va, f_va, true);
+                    }
+                }
+            }
+            deps.buffer_manager.rebind();
+            self.force_state_dirty();
+            engine.draw_state.draw_indexed = false;
+            engine.draw_state.draw_indirect = false;
+            if render_enable == ConditionalRenderEnabled::Host {
+                deps.context
+                    .renderer()
+                    .pipeline()
+                    .end_host_conditional_rendering();
+            }
+            return;
+        }
 
         // C# reaches the buffer cache through
         // `_channel.MemoryManager.Physical.BufferCache`.
@@ -1299,11 +2031,43 @@ where
             );
 
             if indexed {
+                static IND_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                static IND_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if *IND_TRACE.get_or_init(|| std::env::var_os("RYUJINX_DRAW_TRACE").is_some())
+                    && IND_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+                {
+                    eprintln!("[draw-ind-trace] IDX max={max_draw_count} stride={stride}");
+                }
                 pipeline.draw_indexed_indirect(indirect_buffer);
             } else {
+                static IND_TRACE2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                static IND_CNT2: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if *IND_TRACE2.get_or_init(|| std::env::var_os("RYUJINX_DRAW_TRACE").is_some())
+                    && IND_CNT2.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+                {
+                    eprintln!("[draw-ind-trace] ARR max={max_draw_count} stride={stride}");
+                }
                 pipeline.draw_indirect(indirect_buffer);
             }
         }
+        let (v_va, f_va) = engine.state_updater.last_shader_vas();
+        if crate::frame_dump::is_active() {
+            eprintln!(
+                "[frame-dump] IND-GFX indexed={indexed} has_count={has_count} max={max_draw_count} stride={stride} V:{v_va:#x}/F:{f_va:#x}"
+            );
+        }
+        let ps = engine.state_updater.pipeline_state();
+        deps.texture_manager.frame_dump_record_draw_state(
+            v_va,
+            f_va,
+            false,
+            ps.color_write_mask[0],
+            ps.depth_test.test_enable,
+            ps.depth_test.write_enable,
+            ps.depth_test.func,
+            ps.blend_descriptors[0].enable,
+        );
 
         engine.draw_state.draw_indexed = false;
         engine.draw_state.draw_indirect = false;
@@ -1408,7 +2172,22 @@ where
         );
 
         if render_enable == ConditionalRenderEnabled::False {
+            if crate::frame_dump::is_active() {
+                eprintln!("[frame-dump] SKIP-COND clear arg={argument:#x}");
+            }
             return;
+        }
+        if crate::frame_dump::is_active() {
+            let rt0_addr = engine
+                .state
+                .field::<crate::engine::types::GpuVa>(offset_of!(ThreedClassState, rt_color_state))
+                .pack();
+            eprintln!(
+                "[frame-dump] CLEAR arg={argument:#x} mask={:#x} depth={} stencil={} rt0={rt0_addr:#x}",
+                (argument >> 2) & 0xf,
+                (argument & 1) != 0,
+                (argument & 2) != 0
+            );
         }
 
         let clear_depth = (argument & 1) != 0;
@@ -1500,6 +2279,25 @@ where
                 .state
                 .field::<[f32; 4]>(offset_of!(ThreedClassState, clear_colors));
 
+            static CLR_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static CLR_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if *CLR_TRACE.get_or_init(|| std::env::var_os("RYUJINX_DRAW_TRACE").is_some()) {
+                let n = CLR_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 25 {
+                    let rt0_addr = engine
+                        .state
+                        .field::<crate::engine::types::GpuVa>(offset_of!(
+                            ThreedClassState,
+                            rt_color_state
+                        ))
+                        .pack();
+                    let rt0_cpu = deps.memory_manager.translate(rt0_addr);
+                    eprintln!(
+                        "[clear-trace] #{n} rt[{index}] gpu={rt0_addr:#x}->cpu={rt0_cpu:#x} mask={component_mask:#x} rgba={clear_color:?}"
+                    );
+                }
+            }
+
             let color = ColorF::new(
                 clear_color[0],
                 clear_color[1],
@@ -1572,6 +2370,7 @@ where
     /// Mirrors C# `DrawManager.Dispose` (which disposes `_vtgAsCompute`).
     pub fn dispose(&mut self, renderer: &R) {
         self.vtg_as_compute.dispose(renderer);
+        self.ampere_mesh_draw.dispose(renderer);
     }
 }
 

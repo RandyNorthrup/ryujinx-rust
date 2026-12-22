@@ -126,11 +126,33 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
                 }
             }
             AstNodeData::Operation {
+                inst,
                 sources,
                 sources_count,
                 ..
+            } => {
+                // Never propagate expressions or differently-typed locals into
+                // CALL arguments: SPIR-V requires Function-storage S32 locals
+                // for every OpFunctionCall parameter, and out-arguments must
+                // stay addressable l-values in both SPIR-V and GLSL.
+                if inst == Instruction::CALL {
+                    continue;
+                }
+                let mut new_sources = sources;
+                let limit = sources_count.min(new_sources.len());
+                for s in &mut new_sources[..limit] {
+                    if *s == prop_var {
+                        *s = source;
+                        replaced = true;
+                    }
+                }
+                if replaced {
+                    if let AstNodeData::Operation { sources: srcs, .. } = arena.get_mut(use_node) {
+                        *srcs = new_sources;
+                    }
+                }
             }
-            | AstNodeData::TextureOperation {
+            AstNodeData::TextureOperation {
                 sources,
                 sources_count,
                 ..
@@ -144,12 +166,10 @@ fn propagate_expression(arena: &mut AstArena, prop_var: NodeId, source: NodeId) 
                     }
                 }
                 if replaced {
-                    match arena.get_mut(use_node) {
-                        AstNodeData::Operation { sources: srcs, .. }
-                        | AstNodeData::TextureOperation { sources: srcs, .. } => {
-                            *srcs = new_sources;
-                        }
-                        _ => {}
+                    if let AstNodeData::TextureOperation { sources: srcs, .. } =
+                        arena.get_mut(use_node)
+                    {
+                        *srcs = new_sources;
                     }
                 }
             }

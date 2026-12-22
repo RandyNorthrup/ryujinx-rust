@@ -55,9 +55,25 @@ pub enum AppletId {
 
 impl AppletId {
     /// Maps a raw applet identifier to an [`AppletId`], or `None` if unknown.
+    ///
+    /// Also maps Switch 2 (`Ounce`) library applet IDs (`0x0102_0011` /
+    /// `0x0101_0011` for keyboard and `0x0100_00XX` for `0x0A..=0x1A`) to
+    /// their equivalent [`AppletId`] values.
     #[must_use]
     pub const fn from_u32(value: u32) -> Option<Self> {
-        let id = match value {
+        let normalized = if value == 0x0102_0011 || value == 0x0101_0011 {
+            0x11
+        } else if (value & 0xFFFF_FF00) == 0x0100_0000 {
+            let low = value & 0xFF;
+            if low >= 0x0A && low <= 0x1A {
+                low
+            } else {
+                value
+            }
+        } else {
+            value
+        };
+        let id = match normalized {
             0x01 => Self::Application,
             0x02 => Self::OverlayDisplay,
             0x03 => Self::QLaunch,

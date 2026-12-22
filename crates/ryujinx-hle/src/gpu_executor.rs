@@ -127,17 +127,23 @@ pub fn start_with_prepared_vulkan(
             let eds1 = renderer.extended_dynamic_state_supported();
             let eds2 = renderer.extended_dynamic_state2_supported();
             let vram_budget = renderer.memory_budget_supported();
+            let backend_threading = !std::env::var("RYUJINX_BACKEND_THREADING")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0");
             let win = renderer.window_arc();
             eprintln!(
-                "[gpu] backend: Vulkan (GPL={gpl}, EDS1={eds1}, EDS2={eds2}, VRAM_budget={vram_budget}, async_pipelines={}, skip_draw={}, vram_mode={:?})",
+                "[gpu] backend: Vulkan (GPL={gpl}, EDS1={eds1}, EDS2={eds2}, VRAM_budget={vram_budget}, threading={backend_threading}, async_pipelines={}, skip_draw={}, vram_mode={:?})",
                 config.enable_async_shader_compile,
                 config.skip_draw_while_compiling,
                 config.vram_usage_mode,
             );
-            (
-                GpuExecutor::start_with_config(renderer, view, config),
-                Some(win),
-            )
+            let exec: Arc<dyn GpuExecutorHandle> = if backend_threading {
+                let hooks = renderer.direct_threading_hooks();
+                let threaded = ThreadedRenderer::from_existing_with_hooks(renderer, Some(hooks));
+                GpuExecutor::start_with_config(threaded, view, config)
+            } else {
+                GpuExecutor::start_with_config(renderer, view, config)
+            };
+            (exec, Some(win))
         }
         Err(err) => {
             eprintln!("[gpu] Vulkan unavailable ({err:?}); backend: NullRenderer");
@@ -261,6 +267,7 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
     ///
     /// Panics if the GPU thread cannot be spawned.
     #[must_use]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     pub fn start_with_config(
         renderer: R,
         view: GuestMemoryView,
@@ -304,6 +311,42 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                     context.set_gpu_thread();
                     let _ = ready_tx.send(());
                     let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+                    let gpu_stage = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                    let gpu_iter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    if prof {
+                        let wd_running = Arc::clone(&running);
+                        let wd_stage = Arc::clone(&gpu_stage);
+                        let wd_iter = Arc::clone(&gpu_iter);
+                        let wd_frames = Arc::clone(&presented_frames);
+                        let _ = std::thread::Builder::new()
+                            .name("gpu-prof-wd".to_owned())
+                            .spawn(move || {
+                                let mut last_it = 0u64;
+                                let mut last_f = 0u64;
+                                let mut stalled_s = 0u32;
+                                while wd_running.load(Ordering::Acquire) {
+                                    std::thread::sleep(std::time::Duration::from_secs(2));
+                                    if !wd_running.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let it = wd_iter.load(Ordering::Relaxed);
+                                    let f = wd_frames.load(Ordering::Relaxed);
+                                    if it == last_it || f == last_f {
+                                        stalled_s += 2;
+                                        if stalled_s >= 6 {
+                                            eprintln!(
+                                                "[prof-gpu-wd] stalled {stalled_s}s stage={} iter={it} frames={f}",
+                                                wd_stage.load(Ordering::Relaxed)
+                                            );
+                                        }
+                                    } else {
+                                        stalled_s = 0;
+                                    }
+                                    last_it = it;
+                                    last_f = f;
+                                }
+                            });
+                    }
                     let gpu_start = std::time::Instant::now();
                     let mut local_timestamps_us: Vec<u64> = Vec::with_capacity(4096);
                     let mut win_start_snap: Option<(
@@ -318,6 +361,10 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                     let mut last_jit_ns =
                         ryujinx_common::performance_counter::PerformanceCounter::jit_compile_total_ns();
                     while running.load(Ordering::Acquire) {
+                        if prof {
+                            gpu_iter.fetch_add(1, Ordering::Relaxed);
+                            gpu_stage.store(1, Ordering::Relaxed);
+                        }
                         let t_wait = prof.then(std::time::Instant::now);
                         let got_cmds = device.wait_for_commands();
                         if let Some(t0) = t_wait {
@@ -326,8 +373,15 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             );
                         }
                         if got_cmds {
+                            if prof {
+                                gpu_stage.store(2, Ordering::Relaxed);
+                            }
                             let t_disp = prof.then(std::time::Instant::now);
                             device.dispatch_calls(&|| context.run_deferred_actions());
+                            if prof {
+                                gpu_stage.store(3, Ordering::Relaxed);
+                            }
+                            context.renderer().flush_commands();
                             if let Some(t0) = t_disp {
                                 ryujinx_common::performance_counter::perf_prof::record_gpu_dispatch(
                                     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -340,12 +394,18 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                                 eprintln!("[gpu-trace] dispatched; syncpoints[0..4]={values:?}");
                             }
                         } else {
+                            if prof {
+                                gpu_stage.store(5, Ordering::Relaxed);
+                            }
                             // Clear any interrupt raised to wake for display present
                             // when no FIFO command buffers were queued.
                             device.clear_interrupt();
                             context.run_deferred_actions();
                         }
 
+                        if prof {
+                            gpu_stage.store(4, Ordering::Relaxed);
+                        }
                         while context.window().consume_frame_available() {
                             let t_pres = prof.then(std::time::Instant::now);
                             let ok = context.present(Box::new(|| {}));
@@ -405,6 +465,21 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                         if let Some((start_f, start_s)) = win_start_snap {
                             log_gpu_perf_window(total_f.saturating_sub(start_f), &start_s);
                         }
+                        let (commits, sync_all, ib_ns, vb_ns, ssbo_ns, ubo_ns, sup_ns) =
+                            ryujinx_graphics_gpu::memory::buffer_manager::cbuf_sub_prof();
+                        let (u_fast, u_sync, u_miss, u_multi, u_gal_ns) =
+                            ryujinx_graphics_gpu::memory::buffer_manager::cbuf_ubo_detail_prof();
+                        let (rep_cnt, rep_ns) = crate::gpu_memory::guest_reprotect_prof();
+                        eprintln!(
+                            "[prof-cbuf-sub] commits={commits} sync_all={sync_all} ib={:.1}ms vb={:.1}ms ssbo={:.1}ms ubo={:.1}ms sup={:.1}ms | ubo_det[fast={u_fast} sync={u_sync} miss={u_miss} multi={u_multi} gal={:.1}ms] | guest_reprotect={rep_cnt}({:.1}ms)",
+                            ib_ns as f64 / 1e6,
+                            vb_ns as f64 / 1e6,
+                            ssbo_ns as f64 / 1e6,
+                            ubo_ns as f64 / 1e6,
+                            sup_ns as f64 / 1e6,
+                            u_gal_ns as f64 / 1e6,
+                            rep_ns as f64 / 1e6,
+                        );
                     }
                 })
                 .expect("spawn GPU.MainThread")
@@ -702,6 +777,14 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         self.host1x
             .submit_guest_buffer_with_context(cpu_va, words_count, context_id);
     }
+
+    fn write_tracked_memory(&self, cpu_va: u64, data: &[u8]) -> bool {
+        if let Some(pm) = self.context.physical_memory(GUEST_PID) {
+            pm.write(cpu_va, data);
+            return true;
+        }
+        false
+    }
 }
 
 /// Emit per-frame spike diagnostics when `RYUJINX_PERF_PROFILE=1` is set.
@@ -795,11 +878,44 @@ fn log_gpu_perf_summary(presented: u64) {
         s.vk_buf_set_ns as f64 / 1e6,
         s.vk_buf_set_gpu_cnt,
     );
+    eprintln!(
+        "[prof-vk-gpu] gpu_busy={:.1}ms({:.2}/f) | rp_beg={}({:.1}/f) fclr={} rpe[rt={} buf={} cond={} comp={} bat={} mir={} qry={} tup={} bcp={} fls={} oth={}] | bar[all={} tex={} buf={}] clr[c={} ds={}] comp={} xfer={} | wait[ring={:.1} uab={:.1} sub={:.1} flsh={:.1} sync={:.1} buf={:.1} qry={:.1}]ms",
+        s.vk_gpu_busy_ns as f64 / 1e6,
+        s.vk_gpu_busy_ns as f64 / 1e6 / frames,
+        s.vk_rp_begins,
+        s.vk_rp_begins as f64 / frames,
+        s.vk_rp_fast_clears,
+        s.vk_rpe_rt,
+        s.vk_rpe_buf,
+        s.vk_rpe_cond,
+        s.vk_rpe_comp,
+        s.vk_rpe_batched,
+        s.vk_rpe_mirror,
+        s.vk_rpe_query,
+        s.vk_rpe_tex_up,
+        s.vk_rpe_buf_cp,
+        s.vk_rpe_flush,
+        s.vk_rpe_other,
+        s.vk_barriers_all,
+        s.vk_barriers_tex,
+        s.vk_barriers_buf,
+        s.vk_clears_color,
+        s.vk_clears_ds,
+        s.vk_computes,
+        s.vk_img_transfers,
+        s.vk_wait_ring_ns as f64 / 1e6,
+        s.vk_wait_uab_ns as f64 / 1e6,
+        s.vk_wait_sub_ns as f64 / 1e6,
+        s.vk_wait_flush_ns as f64 / 1e6,
+        s.vk_wait_sync_ns as f64 / 1e6,
+        s.vk_wait_buf_ns as f64 / 1e6,
+        s.vk_wait_qry_ns as f64 / 1e6,
+    );
 }
 
 /// Emit in-game-window-only GPU/Vulkan profiler deltas when both
 /// `RYUJINX_PERF_PROFILE=1` and `RYUJINX_BENCH_START_MS` are configured.
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::similar_names)]
 fn log_gpu_perf_window(
     window_frames: u64,
     start: &ryujinx_common::performance_counter::perf_prof::PerfSnapshot,
@@ -875,6 +991,49 @@ fn log_gpu_perf_window(
         s.vk_buf_set_ns.saturating_sub(start.vk_buf_set_ns) as f64 / 1e6,
         s.vk_buf_set_gpu_cnt
             .saturating_sub(start.vk_buf_set_gpu_cnt),
+    );
+    let d_gpu_busy = s.vk_gpu_busy_ns.saturating_sub(start.vk_gpu_busy_ns);
+    let d_rp_b = s.vk_rp_begins.saturating_sub(start.vk_rp_begins);
+    let d_rp_e = s.vk_rp_ends.saturating_sub(start.vk_rp_ends);
+    let d_ba = s.vk_barriers_all.saturating_sub(start.vk_barriers_all);
+    let d_bt = s.vk_barriers_tex.saturating_sub(start.vk_barriers_tex);
+    let d_bb = s.vk_barriers_buf.saturating_sub(start.vk_barriers_buf);
+    let d_cc = s.vk_clears_color.saturating_sub(start.vk_clears_color);
+    let d_cds = s.vk_clears_ds.saturating_sub(start.vk_clears_ds);
+    let d_comp = s.vk_computes.saturating_sub(start.vk_computes);
+    let d_xfer = s.vk_img_transfers.saturating_sub(start.vk_img_transfers);
+    let d_wr = s.vk_wait_ring_ns.saturating_sub(start.vk_wait_ring_ns);
+    let d_wu = s.vk_wait_uab_ns.saturating_sub(start.vk_wait_uab_ns);
+    let d_ws = s.vk_wait_sub_ns.saturating_sub(start.vk_wait_sub_ns);
+    let d_wf = s.vk_wait_flush_ns.saturating_sub(start.vk_wait_flush_ns);
+    let d_wy = s.vk_wait_sync_ns.saturating_sub(start.vk_wait_sync_ns);
+    let d_wb = s.vk_wait_buf_ns.saturating_sub(start.vk_wait_buf_ns);
+    let d_wq = s.vk_wait_qry_ns.saturating_sub(start.vk_wait_qry_ns);
+    let d_rt = s.vk_rpe_rt.saturating_sub(start.vk_rpe_rt);
+    let d_rb = s.vk_rpe_buf.saturating_sub(start.vk_rpe_buf);
+    let d_rc = s.vk_rpe_cond.saturating_sub(start.vk_rpe_cond);
+    let d_rp = s.vk_rpe_comp.saturating_sub(start.vk_rpe_comp);
+    let d_ra = s.vk_rpe_batched.saturating_sub(start.vk_rpe_batched);
+    let d_rm = s.vk_rpe_mirror.saturating_sub(start.vk_rpe_mirror);
+    let d_rq = s.vk_rpe_query.saturating_sub(start.vk_rpe_query);
+    let d_rtu = s.vk_rpe_tex_up.saturating_sub(start.vk_rpe_tex_up);
+    let d_rbc = s.vk_rpe_buf_cp.saturating_sub(start.vk_rpe_buf_cp);
+    let d_rfl = s.vk_rpe_flush.saturating_sub(start.vk_rpe_flush);
+    let d_ro = s.vk_rpe_other.saturating_sub(start.vk_rpe_other);
+    let d_fclr = s.vk_rp_fast_clears.saturating_sub(start.vk_rp_fast_clears);
+    let _ = d_rp_e;
+    eprintln!(
+        "[prof-vk-gpu-win] gpu_busy={:.1}ms({:.2}/f) | rp_beg={d_rp_b}({:.1}/f) fclr={d_fclr} rpe[rt={d_rt} buf={d_rb} cond={d_rc} comp={d_rp} bat={d_ra} mir={d_rm} qry={d_rq} tup={d_rtu} bcp={d_rbc} fls={d_rfl} oth={d_ro}] | bar[all={d_ba} tex={d_bt} buf={d_bb}] clr[c={d_cc} ds={d_cds}] comp={d_comp} xfer={d_xfer} | wait[ring={:.1} uab={:.1} sub={:.1} flsh={:.1} sync={:.1} buf={:.1} qry={:.1}]ms",
+        d_gpu_busy as f64 / 1e6,
+        d_gpu_busy as f64 / 1e6 / frames,
+        d_rp_b as f64 / frames,
+        d_wr as f64 / 1e6,
+        d_wu as f64 / 1e6,
+        d_ws as f64 / 1e6,
+        d_wf as f64 / 1e6,
+        d_wy as f64 / 1e6,
+        d_wb as f64 / 1e6,
+        d_wq as f64 / 1e6,
     );
 }
 

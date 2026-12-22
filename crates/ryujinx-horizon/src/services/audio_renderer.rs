@@ -42,7 +42,6 @@ mod rc {
     const MODULE: u32 = 153; // Audio.
     pub const OPERATION_FAILED: u32 = result(MODULE, 2);
     pub const INVALID_UPDATE_INFO: u32 = result(MODULE, 41);
-    pub const NOT_IMPLEMENTED: u32 = result(MODULE, 513);
 }
 
 /// Size in bytes of a `DeviceName` entry.
@@ -367,6 +366,7 @@ impl VirtualDeviceEntry {
 pub struct AudioDevice {
     devices: [VirtualDeviceEntry; 5],
     is_usb_device_supported: bool,
+    auto_tune_enabled: bool,
     /// System / input / output device-change events handed to the guest.
     audio_event: ServiceEvent,
     audio_input_event: ServiceEvent,
@@ -416,6 +416,7 @@ impl AudioDevice {
                 },
             ],
             is_usb_device_supported: info.is_audio_usb_device_output_supported(),
+            auto_tune_enabled: false,
             audio_event: ServiceEvent::new(),
             audio_input_event: ServiceEvent::new(),
             audio_output_event: ServiceEvent::new(),
@@ -519,20 +520,29 @@ impl IpcService for AudioDevice {
                 let channels = u32::try_from(OUTPUT_CHANNEL_COUNT).unwrap_or(2);
                 ServiceReply::ok(channels.to_le_bytes().to_vec())
             }
-            // QueryAudioDeviceInputEvent (3.0.0+).
-            11 => {
+            // QueryAudioDeviceInputEvent (3.0.0+) / AcquireAudioInputDeviceNotification (17.0.0+).
+            11 | 15 => {
                 self.pending_events.push(self.audio_input_event.clone());
                 ServiceReply::ok(vec![])
             }
-            // QueryAudioDeviceOutputEvent (3.0.0+).
-            12 => {
+            // QueryAudioDeviceOutputEvent (3.0.0+) / AcquireAudioOutputDeviceNotification (17.0.0+).
+            12 | 17 => {
                 self.pending_events.push(self.audio_output_event.clone());
                 ServiceReply::ok(vec![])
             }
             // ListAudioOutputDeviceName (13.0.0+).
             14 => self.list_devices(ctx, true),
-            // 17.0.0+ / 18.0.0+ notification & auto-tune commands (unimplemented upstream).
-            15..=20 => ServiceReply::err(rc::NOT_IMPLEMENTED),
+            // ReleaseAudioInputDeviceNotification / ReleaseAudioOutputDeviceNotification (17.0.0+).
+            16 | 18 => ServiceReply::ok(vec![]),
+            // SetAudioDeviceOutputVolumeAutoTuneEnabled (18.0.0+).
+            19 => {
+                if let Some(&b) = ctx.input.first() {
+                    self.auto_tune_enabled = b != 0;
+                }
+                ServiceReply::ok(vec![])
+            }
+            // IsAudioDeviceOutputVolumeAutoTuneEnabled (18.0.0+).
+            20 => ServiceReply::ok(vec![u8::from(self.auto_tune_enabled)]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -544,7 +554,7 @@ impl IpcService for AudioDevice {
 
 /// Shared table of live `AudioRenderer` sessions for the host tick hook to
 /// signal their `QuerySystemEvent` handles every audio frame (~5 ms).
-type RendererEventTable = Arc<Mutex<Vec<(Arc<AtomicBool>, ServiceEvent)>>>;
+pub type RendererEventTable = Arc<Mutex<Vec<(Arc<AtomicBool>, ServiceEvent)>>>;
 
 /// The `audren:u` service: `IAudioRendererManager`. Mirrors C#
 /// `IAudioRendererManager`.
@@ -567,6 +577,28 @@ impl AudioRendererManager {
             active_renderers: Arc::new(Mutex::new(Vec::new())),
             pending: Vec::new(),
         }
+    }
+
+    /// Creates a manager sharing an existing [`RendererEventTable`] so sessions
+    /// opened via Switch 2 `aud:u` share the exact same host 5 ms pacing hook.
+    #[must_use]
+    pub fn with_shared_renderers(
+        driver: Arc<dyn HardwareDeviceDriver>,
+        memory: Arc<dyn AudioMemoryManager>,
+        active_renderers: RendererEventTable,
+    ) -> Self {
+        Self {
+            driver,
+            memory,
+            active_renderers,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Clones the shared live-renderer table for [`AudioUserService`] (`aud:u`).
+    #[must_use]
+    pub fn shared_renderers(&self) -> RendererEventTable {
+        Arc::clone(&self.active_renderers)
     }
 
     /// Returns a host-side per-tick callback (for [`crate::sf::server::ServerManager::register_tick_hook`])
@@ -644,6 +676,74 @@ impl IpcService for AudioRendererManager {
             0 | 3 => self.open_audio_renderer(ctx),
             1 => Self::get_work_buffer_size(ctx),
             2 | 4 => self.get_audio_device_service(ctx),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Switch 2 (`Ounce`) unified user audio entrypoint (`aud:u`).
+///
+/// Vends the per-subsystem audio managers on plain CMIF commands:
+/// - `0`: `IAudioInManager` (`audin:u`)
+/// - `1`: `IAudioOutManager` (`audout:u`)
+/// - `2`: `IAudioRendererManager` (`audren:u`)
+pub struct AudioUserService {
+    driver: Arc<dyn HardwareDeviceDriver>,
+    memory: Arc<dyn AudioMemoryManager>,
+    active_renderers: RendererEventTable,
+    pending: Vec<Box<dyn IpcService>>,
+}
+
+impl AudioUserService {
+    /// Creates `aud:u` sharing the host audio driver, guest memory accessor,
+    /// and live audio-renderer event table with `audren:u`.
+    #[must_use]
+    pub fn new(
+        driver: Arc<dyn HardwareDeviceDriver>,
+        memory: Arc<dyn AudioMemoryManager>,
+        active_renderers: RendererEventTable,
+    ) -> Self {
+        Self {
+            driver,
+            memory,
+            active_renderers,
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl IpcService for AudioUserService {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 => {
+                self.pending
+                    .push(Box::new(crate::services::audio_in::AudioInManager::new(
+                        Arc::clone(&self.driver),
+                        Arc::clone(&self.memory),
+                    )));
+                ServiceReply::ok(vec![])
+            }
+            1 => {
+                self.pending
+                    .push(Box::new(crate::services::audio_out::AudioOutManager::new(
+                        Arc::clone(&self.driver),
+                        Arc::clone(&self.memory),
+                    )));
+                ServiceReply::ok(vec![])
+            }
+            2 => {
+                self.pending
+                    .push(Box::new(AudioRendererManager::with_shared_renderers(
+                        Arc::clone(&self.driver),
+                        Arc::clone(&self.memory),
+                        Arc::clone(&self.active_renderers),
+                    )));
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

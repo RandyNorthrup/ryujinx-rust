@@ -302,6 +302,8 @@ impl InputTrigger {
 /// One scheduled scripted input event.
 #[derive(Debug, Clone)]
 pub struct InputEvent {
+    /// Target 0-indexed player controller (`0` = Player 1 / Handheld, `1` = Player 2, ...).
+    pub player: u8,
     /// When the action is active.
     pub trigger: InputTrigger,
     /// Action to apply while active.
@@ -402,18 +404,31 @@ impl InputScript {
         Ok(parsed)
     }
 
-    /// Evaluates active inputs at `(frame, elapsed_ms)`.
+    /// Evaluates active inputs at `(frame, elapsed_ms)` for Player 1.
     /// Returns `(gamepad_snapshot, touches, active_count)`.
+    #[cfg(test)]
     #[must_use]
     pub fn evaluate(
         &self,
         frame: u64,
         elapsed_ms: u64,
     ) -> (GamepadStateSnapshot, Vec<TouchPoint>, u64) {
+        let (snaps, touches, active) = self.evaluate_players(frame, elapsed_ms);
+        (snaps[0].unwrap_or_default(), touches, active)
+    }
+
+    /// Evaluates active inputs at `(frame, elapsed_ms)` across all 8 players.
+    /// Returns `(per_player_snapshots, touches, active_count)`.
+    #[must_use]
+    pub fn evaluate_players(
+        &self,
+        frame: u64,
+        elapsed_ms: u64,
+    ) -> ([Option<GamepadStateSnapshot>; 8], Vec<TouchPoint>, u64) {
         if frame < self.min_frame {
-            return (GamepadStateSnapshot::default(), Vec::new(), 0);
+            return ([None; 8], Vec::new(), 0);
         }
-        let mut snap = GamepadStateSnapshot::default();
+        let mut snaps: [Option<GamepadStateSnapshot>; 8] = [None; 8];
         let mut touches = Vec::new();
         let mut active = 0u64;
 
@@ -422,13 +437,16 @@ impl InputScript {
                 continue;
             }
             active += 1;
+            let p_idx = usize::from(ev.player.min(7));
             match &ev.action {
                 InputAction::Buttons(btns) => {
+                    let snap = snaps[p_idx].get_or_insert_with(GamepadStateSnapshot::default);
                     for &btn in btns {
                         snap.set_pressed(btn, true);
                     }
                 }
                 InputAction::Stick { stick, x, y } => {
+                    let snap = snaps[p_idx].get_or_insert_with(GamepadStateSnapshot::default);
                     snap.set_stick(*stick, *x, *y);
                 }
                 InputAction::Touch { x, y } => {
@@ -445,7 +463,7 @@ impl InputScript {
                 }
             }
         }
-        (snap, touches, active)
+        (snaps, touches, active)
     }
 }
 
@@ -488,9 +506,11 @@ fn parse_event_clause(clause: &str) -> Result<InputEvent> {
         } else {
             anyhow::bail!("repeat period must start with 'f' or 't' in '{clause}'");
         };
+        let (player, action) = parse_player_and_action(action_tok)?;
         return Ok(InputEvent {
+            player,
             trigger,
-            action: parse_action(action_tok)?,
+            action,
         });
     }
 
@@ -518,10 +538,26 @@ fn parse_event_clause(clause: &str) -> Result<InputEvent> {
         anyhow::bail!("trigger must start with 'f', 't', or 'every:' in '{clause}'");
     };
 
+    let (player, action) = parse_player_and_action(action_tok)?;
     Ok(InputEvent {
+        player,
         trigger,
-        action: parse_action(action_tok)?,
+        action,
     })
+}
+
+fn parse_player_and_action(tok: &str) -> Result<(u8, InputAction)> {
+    if let Some((prefix, rest)) = tok.split_once(':') {
+        let lower = prefix.to_ascii_lowercase();
+        if let Some(num) = lower.strip_prefix('p') {
+            if let Ok(p) = num.parse::<u8>() {
+                if (1..=8).contains(&p) {
+                    return Ok((p - 1, parse_action(rest)?));
+                }
+            }
+        }
+    }
+    Ok((0, parse_action(tok)?))
 }
 
 fn parse_action(tok: &str) -> Result<InputAction> {
@@ -919,6 +955,7 @@ fn analyze_capture(
 
 /// Spawns the background harness monitor thread driving scripted inputs and
 /// scheduled screenshot captures until `done` is signalled.
+#[allow(clippy::too_many_lines)]
 pub fn spawn_monitor(
     cfg: TestHarnessConfig,
     gpu: Arc<dyn GpuExecutorHandle>,
@@ -970,12 +1007,17 @@ pub fn spawn_monitor(
             // 1. Apply scripted inputs while running.
             if !is_done {
                 if let Some(ref script) = cfg.input_script {
-                    let (snap, touches, active) = script.evaluate(frame, elapsed_ms);
+                    let (snaps, touches, active) = script.evaluate_players(frame, elapsed_ms);
                     if active > 0 {
                         outcome.input_active_ticks += 1;
                         {
                             let mut hid = hid_state.lock();
-                            hid.scripted_gamepad = Some(snap);
+                            hid.scripted_gamepad = snaps[0];
+                            for (i, &snap) in snaps.iter().enumerate() {
+                                if i < hid.scripted_gamepads.len() {
+                                    hid.scripted_gamepads[i] = snap;
+                                }
+                            }
                             hid.touches = touches;
                         }
                         script_was_active = true;
@@ -983,6 +1025,7 @@ pub fn spawn_monitor(
                         {
                             let mut hid = hid_state.lock();
                             hid.scripted_gamepad = None;
+                            hid.scripted_gamepads.fill(None);
                             hid.touches.clear();
                         }
                         script_was_active = false;

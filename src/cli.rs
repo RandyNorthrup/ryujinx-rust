@@ -97,7 +97,7 @@ pub enum CliVSyncMode {
 )]
 #[allow(clippy::struct_excessive_bools)]
 pub struct CliArgs {
-    /// Optional path to a Switch game/homebrew file (.nsp, .xci, .nsz, .nro, .nso).
+    /// Optional path to a Switch / Switch 2 game/homebrew file (.nsp, .xci, .nsz, .nup, .nro, .nso).
     /// When omitted, launches the desktop GUI.
     pub rom: Option<PathBuf>,
 
@@ -275,6 +275,14 @@ pub struct CliArgs {
     /// Install `prod.keys` (file or directory) into the data dir, then exit.
     #[arg(long)]
     pub install_keys: Option<PathBuf>,
+
+    /// Verify a Switch or Switch 2 ROM package's header, TOC hash, metadata, and SHA-256, then exit.
+    #[arg(long)]
+    pub verify_rom: Option<PathBuf>,
+
+    /// Launch directly into the controller-first Switch 2-inspired Big Picture UI.
+    #[arg(long)]
+    pub big_picture: bool,
 }
 
 #[cfg(test)]
@@ -345,5 +353,17 @@ mod tests {
         assert!(args.texture_recompression);
         assert!(args.no_audio_stretch);
         assert_eq!(args.gdb_port, Some(5555));
+    }
+
+    #[test]
+    fn parses_verify_rom_and_big_picture_flags() {
+        let verify = CliArgs::try_parse_from(["ryujinx", "--verify-rom", "/games/nssr.nup"])
+            .expect("parse verify-rom");
+        assert_eq!(verify.verify_rom.unwrap().to_str(), Some("/games/nssr.nup"));
+        assert!(!verify.big_picture);
+
+        let bp = CliArgs::try_parse_from(["ryujinx", "--big-picture"]).expect("parse big-picture");
+        assert!(bp.big_picture);
+        assert!(bp.rom.is_none());
     }
 }

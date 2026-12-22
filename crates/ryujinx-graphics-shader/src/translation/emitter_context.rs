@@ -96,10 +96,10 @@ pub fn register(index: i32, reg_type: RegisterType) -> Operand {
 /// Creates a register operand from a `Register` value.
 #[must_use]
 pub fn register_from(reg: Register) -> Operand {
-    if reg.is_rz() {
+    if reg.is_rz() || reg.is_urz() {
         return const_val(0);
     }
-    if reg.is_pt() {
+    if reg.is_pt() || reg.is_upt() {
         return const_val(IR_TRUE);
     }
     Operand::from_register(reg)
@@ -148,6 +148,10 @@ pub struct EmitterContext {
     resource_manager: Option<ResourceManager>,
     /// Whether vertex stages execute as compute.
     pub vertex_as_compute: bool,
+    /// Optional epilogue label for Ampere Task/Mesh shaders emulated as compute:
+    /// every `EXIT` in main branches here instead of returning early so all
+    /// workgroup threads converge before emitting output primitives/tasks.
+    pub ampere_mesh_epilogue: Option<Operand>,
     /// Whether this is a non-main function.
     pub is_non_main: bool,
     /// Layer output attribute (set during fixed-func attribute remapping).
@@ -184,6 +188,7 @@ impl EmitterContext {
             gpu_accessor: None,
             resource_manager: None,
             vertex_as_compute: false,
+            ampere_mesh_epilogue: None,
             is_non_main: false,
             layer_output_attribute: 0,
             curr_block: None,
@@ -203,6 +208,12 @@ impl EmitterContext {
     /// indices in branch emission resolve against these).
     pub fn set_function_blocks(&mut self, blocks: Vec<Block>) {
         self.func_blocks = blocks;
+    }
+
+    /// Returns the blocks of the function currently being emitted.
+    #[must_use]
+    pub fn function_blocks(&self) -> &[Block] {
+        &self.func_blocks
     }
 
     /// Sets the decoded call-target table (entry address -> function type +
@@ -279,6 +290,16 @@ impl EmitterContext {
     #[must_use]
     pub fn operations_count(&self) -> usize {
         self.operations.len()
+    }
+
+    /// Returns a mutable slice of emitted operations in `range`.
+    pub fn operations_slice_mut(&mut self, range: std::ops::Range<usize>) -> &mut [IrNode] {
+        &mut self.operations[range]
+    }
+
+    /// Inserts an operation at `index`.
+    pub fn insert_operation(&mut self, index: usize, op: Operation) {
+        self.operations.insert(index, IrNode::Op(op));
     }
 
     /// Decodes the current raw opcode into the requested decoder struct.
@@ -510,6 +531,16 @@ impl EmitterContext {
     /// Device-scope memory barrier.
     pub fn memory_barrier(&mut self) -> Option<Operand> {
         self.add(Instruction::MEMORY_BARRIER, None, &[])
+    }
+
+    /// Subgroup execution and shared-memory barrier (for warp-collective
+    /// shared-memory reads such as Ampere `LDSM`).
+    ///
+    /// Lowers to a subgroup-scoped `OpControlBarrier(Subgroup, Workgroup,
+    /// WorkgroupMemory | AcquireRelease)` so it remains safe and is never
+    /// stripped on hosts without workgroup-divergent barrier support (Intel).
+    pub fn subgroup_barrier(&mut self) {
+        self.add(Instruction::SUBGROUP_BARRIER, None, &[]);
     }
 
     // -- Bitwise ------------------------------------------------------------
@@ -1163,6 +1194,23 @@ impl EmitterContext {
         d
     }
 
+    /// FP hyperbolic tangent (`tanh(a)`), lowered via clamped `exp2` so all
+    /// SPIR-V / GLSL backends support it natively without new IR opcodes.
+    pub fn fp_hyperbolic_tangent(&mut self, a: Operand) -> Operand {
+        // tanh(x) = (exp2(2*log2(e)*x) - 1) / (exp2(2*log2(e)*x) + 1), clamped at |x| <= 9.0.
+        let lo_clamped = self.fp_maximum(a, const_f(-9.0), Instruction::FP32);
+        let clamped = self.fp_minimum(lo_clamped, const_f(9.0), Instruction::FP32);
+        let scaled = self.fp_multiply(
+            clamped,
+            const_f(2.0 * core::f32::consts::LOG2_E),
+            Instruction::FP32,
+        );
+        let e2x = self.fp_exponent_b2(scaled);
+        let num = self.fp_subtract(e2x, const_f(1.0), Instruction::FP32);
+        let den = self.fp_add(e2x, const_f(1.0), Instruction::FP32);
+        self.fp_divide(num, den, Instruction::FP32)
+    }
+
     /// FP subtract.
     pub fn fp_subtract(&mut self, a: Operand, b: Operand, fp_type: Instruction) -> Operand {
         let d = local();
@@ -1264,6 +1312,24 @@ impl EmitterContext {
     pub fn load_2(&mut self, sk: StorageKind, e0: Operand, e1: Operand) -> Operand {
         let d = local();
         self.add_with_storage(Instruction::LOAD, sk, Some(d), &[e0, e1]);
+        d
+    }
+
+    /// Architecturally read-only global constant-cache load (Ampere `cx[UR]`).
+    ///
+    /// Sets `index = 1` on the `GlobalMemory` load so `GlobalToStorage` tags
+    /// the BDA fallback helper as `BdaGlobalConstLoad32` for workgroup
+    /// uniformity analysis.
+    pub fn load_global_const(&mut self, lo: Operand, hi: Operand) -> Operand {
+        let d = local();
+        let mut op = Operation::with_storage(
+            Instruction::LOAD,
+            StorageKind::GlobalMemory,
+            Some(d),
+            vec![lo, hi],
+        );
+        op.index = 1;
+        self.add_operation(op);
         d
     }
 
@@ -1411,6 +1477,17 @@ impl EmitterContext {
     /// Warp shuffle xor with validity flag.
     pub fn shuffle_xor_valid(&mut self, a: Operand, b: Operand, c: Operand) -> (Operand, Operand) {
         self.add_dual(Instruction::SHUFFLE_XOR, local(), local(), &[a, b, c])
+    }
+
+    /// Subgroup quad broadcast from constant quad lane `0..=3`.
+    pub fn shuffle_quad_broadcast(&mut self, a: Operand, quad_lane: Operand) -> Operand {
+        let d = local();
+        self.add(
+            Instruction::SHUFFLE_QUAD_BROADCAST,
+            Some(d),
+            &[a, quad_lane],
+        );
+        d
     }
 
     /// Vote all.
@@ -1853,14 +1930,75 @@ impl EmitterContext {
             let frag_color_io = const_val(IoVariable::FragmentOutputColor as i32);
             let mut reg_index_base = 0;
 
+            // NVIDIA `SET_BLEND_FLOAT_OPTION` (`ZERO_TIMES_ANYTHING_IS_ZERO`):
+            // On Ampere/Switch 2, NVN2 enables 0x670 = 1 at startup so a float
+            // blend term with weight 0 evaluates to 0 even when the fragment
+            // shader outputs NaN/Inf RGB alongside alpha = 0 (SRC_ALPHA) or
+            // alpha = 1 (ONE_MINUS_SRC_ALPHA). Load the per-RT 2-bit guard
+            // mask from `support_buffer.bda_page_table_addr.z` once.
+            let is_ampere = self
+                .options
+                .flags
+                .contains(crate::translation::target::TranslationFlags::AMPERE);
+            let blend_zero_mask = if is_ampere
+                && (0..8).any(|rt| {
+                    let m = (omap_targets >> (rt * 4)) & 0xf;
+                    (m & 0x7) != 0 && (m & 0x8) != 0
+                }) {
+                Some(self.load_binding_2(
+                    StorageKind::ConstantBuffer,
+                    SUPPORT_BUFFER_BINDING as i32,
+                    const_val(support_buffer_field::BDA_PAGE_TABLE_ADDR),
+                    const_val(2),
+                ))
+            } else {
+                None
+            };
+
             for rt_index in 0..8 {
+                let rt_mask = (omap_targets >> (rt_index * 4)) & 0xf;
+                let zero_weight = blend_zero_mask.and_then(|bz_mask| {
+                    if (rt_mask & 0x7) != 0 && (rt_mask & 0x8) != 0 {
+                        let alpha_reg = register(reg_index_base + 3, RegisterType::Gpr);
+                        let shifted = if rt_index == 0 {
+                            bz_mask
+                        } else {
+                            self.shift_right_u32(bz_mask, const_val(rt_index * 2))
+                        };
+                        let g0_bit = self.bitwise_and(shifted, const_val(1));
+                        let g0_en = self.i_compare_not_equal(g0_bit, const_val(0));
+                        let a_is_0 =
+                            self.fp_compare_equal(alpha_reg, const_f(0.0), Instruction::FP32);
+                        let hit0 = self.bitwise_and(g0_en, a_is_0);
+
+                        let g1_bit = self.bitwise_and(shifted, const_val(2));
+                        let g1_en = self.i_compare_not_equal(g1_bit, const_val(0));
+                        let a_is_1 =
+                            self.fp_compare_equal(alpha_reg, const_f(1.0), Instruction::FP32);
+                        let hit1 = self.bitwise_and(g1_en, a_is_1);
+
+                        Some(self.bitwise_or(hit0, hit1))
+                    } else {
+                        None
+                    }
+                });
+
                 for component in 0..4 {
                     let component_enabled = (omap_targets & (1 << (rt_index * 4 + component))) != 0;
                     if !component_enabled {
                         continue;
                     }
 
-                    let src = register(reg_index_base + component, RegisterType::Gpr);
+                    let mut src = register(reg_index_base + component, RegisterType::Gpr);
+                    if component < 3 {
+                        if let Some(zw) = zero_weight {
+                            let exp_mask = const_val(0x7f80_0000u32 as i32);
+                            let exp_bits = self.bitwise_and(src, exp_mask);
+                            let is_non_finite = self.i_compare_equal(exp_bits, exp_mask);
+                            let sanitize = self.bitwise_and(zw, is_non_finite);
+                            src = self.conditional_select(sanitize, const_f(0.0), src);
+                        }
+                    }
 
                     // Perform B <-> R swap if needed for BGRA formats (when host lacks BGRA).
                     if !supports_bgra && (component == 0 || component == 2) {

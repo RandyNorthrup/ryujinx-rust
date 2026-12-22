@@ -40,11 +40,31 @@ use crate::shader::disk_cache::{
 };
 use crate::shader::hash_table::DataAccessor;
 use crate::shader::{
-    CachedShaderProgram, CachedShaderStage, ComputeShaderCacheHashTable, GpuAccessor,
-    GpuAccessorState, GpuChannelComputeState, GpuChannelGraphicsState, GpuChannelPoolState,
-    ShaderAddresses, ShaderAsCompute, ShaderCacheHashTable, ShaderCacheState, ShaderCodeAccessor,
-    ShaderDumper, ShaderInfoBuilder, ShaderSpecializationState, TransformFeedbackDescriptor,
+    AmpereMeshProgram, CachedShaderProgram, CachedShaderStage, ComputeShaderCacheHashTable,
+    GpuAccessor, GpuAccessorState, GpuChannelComputeState, GpuChannelGraphicsState,
+    GpuChannelPoolState, ShaderAddresses, ShaderAsCompute, ShaderCacheHashTable, ShaderCacheState,
+    ShaderCodeAccessor, ShaderDumper, ShaderInfoBuilder, ShaderSpecializationState,
+    TransformFeedbackDescriptor,
 };
+
+/// Cache key for compute-emulated Ampere (`NVC797`) Task + Mesh shader programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AmpereMeshKey {
+    /// Optional Task (Mesh Init) shader GPU VA (`0` if mesh-only).
+    pub task_va: u64,
+    /// Mesh shader GPU VA.
+    pub mesh_va: u64,
+    /// Optional per-primitive GS SPH GPU VA (`0` if none).
+    pub gs_sph_va: u64,
+    /// Optional Fragment shader GPU VA (`0` if rasterizer discard / depth-only).
+    pub frag_va: u64,
+    /// `NVC597_SET_MESH_SHADER_A` (`0x1150`).
+    pub mesh_shader_a: u32,
+    /// `NVC597_SET_MESH_SHADER_B` (`0x1154`).
+    pub mesh_shader_b: u32,
+    /// `NVC597_SET_MESH_INIT_SHADER` (`0x1158`).
+    pub mesh_init_shader: u32,
+}
 
 /// Default translation flags (skip AST expression propagation; SPIR-V backend
 /// drivers optimize SSA natively and dead opcode `format!` was removed).
@@ -92,6 +112,8 @@ pub struct ShaderCache<R: Renderer> {
     cp_programs: HashMap<u64, Arc<CachedShaderProgram>>,
     /// Graphics shader programs keyed by shader addresses.
     gp_programs: HashMap<ShaderAddresses, Arc<CachedShaderProgram>>,
+    /// Ampere Task+Mesh shader programs keyed by stage VAs and mesh config registers.
+    mesh_programs: HashMap<AmpereMeshKey, Vec<Arc<CachedShaderProgram>>>,
     /// Queue of programs awaiting disk cache save.
     programs_to_save_queue: VecDeque<ProgramToSave>,
     /// In-memory compute shader cache hash table.
@@ -139,6 +161,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             dumper,
             cp_programs: HashMap::new(),
             gp_programs: HashMap::new(),
+            mesh_programs: HashMap::new(),
             programs_to_save_queue: VecDeque::new(),
             compute_shader_cache: Arc::new(Mutex::new(ComputeShaderCacheHashTable::new())),
             graphics_shader_cache: Arc::new(Mutex::new(ShaderCacheHashTable::new())),
@@ -217,6 +240,14 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
             // Create a separate storage instance for the loader.
             let loader_storage = DiskCacheHostStorage::new(self.disk_cache_path.clone());
+            let is_ampere = self.context.is_ampere()
+                || self
+                    .context
+                    .config()
+                    .title_id
+                    .as_deref()
+                    .and_then(|tid| u64::from_str_radix(tid, 16).ok())
+                    .is_some_and(|tid| tid >= 0x0400_0000_0000_0000);
 
             let mut loader = ParallelDiskCacheLoader::new(
                 capabilities,
@@ -226,6 +257,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 loader_storage,
                 state_cb,
                 cancelled,
+                is_ampere,
             );
 
             loader.load_shaders();
@@ -255,6 +287,189 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     /// Gets a compute shader from the cache.
     ///
     /// Automatically translates, compiles and adds the shader if not present.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_dump_glsl_va(va: u64) {
+        if va != 0 {
+            Self::extra_dump_vas().lock().insert(va);
+        }
+    }
+
+    fn extra_dump_vas() -> &'static Mutex<std::collections::HashSet<u64>> {
+        static EXTRA: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> =
+            std::sync::OnceLock::new();
+        EXTRA.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    }
+
+    fn should_dump_va(vas: &[u64], va: u64) -> bool {
+        va != 0
+            && (vas.contains(&va)
+                || Self::extra_dump_vas().lock().contains(&va)
+                || (crate::frame_dump::is_active() && vas.contains(&1)))
+    }
+
+    fn dump_glsl_targets() -> Option<(String, Vec<u64>)> {
+        static CFG: std::sync::OnceLock<Option<(String, Vec<u64>)>> = std::sync::OnceLock::new();
+        CFG.get_or_init(|| {
+            let dir = std::env::var("RYUJINX_DUMP_GLSL_DIR").ok()?;
+            let vas: Vec<u64> = std::env::var("RYUJINX_DUMP_GLSL_VAS")
+                .ok()?
+                .split(',')
+                .filter_map(|s| {
+                    let s = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+                    u64::from_str_radix(s, 16).ok()
+                })
+                .collect();
+            if vas.is_empty() {
+                None
+            } else {
+                let _ = std::fs::create_dir_all(&dir);
+                Some((dir, vas))
+            }
+        })
+        .clone()
+    }
+
+    fn maybe_dump_glsl_compute(
+        pool_state: &GpuChannelPoolState,
+        compute_state: &GpuChannelComputeState,
+        gpu_va: u64,
+        sampler_pool_maximum_id: i32,
+        capabilities: &Capabilities,
+        buffer_manager: &BufferManager,
+        memory_manager: &Arc<MemoryManager>,
+        is_ampere: bool,
+    ) {
+        let Some((dir, vas)) = Self::dump_glsl_targets() else {
+            return;
+        };
+        if !Self::should_dump_va(&vas, gpu_va) {
+            return;
+        }
+        static DUMPED: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> =
+            std::sync::OnceLock::new();
+        if !DUMPED
+            .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .insert(gpu_va)
+        {
+            return;
+        }
+        let bm = Arc::new(buffer_manager.clone_uniform_binding_state());
+        let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_compute(
+            compute_state,
+        )));
+        let gpu_accessor_state = GpuAccessorState::new(
+            sampler_pool_maximum_id,
+            *pool_state,
+            *compute_state,
+            GpuChannelGraphicsState::default(),
+            Some(Arc::clone(&spec_state_arc)),
+            None,
+        );
+        gpu_accessor_state
+            .resource_counts
+            .initialize_reserved_counts(capabilities.supports_transform_feedback, false, false);
+        let mut gl_caps = capabilities.clone();
+        gl_caps.api = TargetApi::OpenGl;
+        let gpu_accessor = GpuAccessor::new_compute(
+            gl_caps,
+            Arc::clone(&bm),
+            Arc::clone(memory_manager),
+            gpu_accessor_state,
+        );
+        let mut tc = Self::decode_compute_shader(
+            Box::new(gpu_accessor),
+            TargetApi::OpenGl,
+            gpu_va,
+            is_ampere,
+        );
+        let program = tc.translate(false);
+        if let Some(code) = program.code.as_deref() {
+            let path = format!("{dir}/cs_{gpu_va:010x}.glsl");
+            let _ = std::fs::write(&path, code);
+            eprintln!("[dump-glsl] wrote {path} ({} bytes)", code.len());
+        }
+    }
+
+    fn maybe_dump_glsl_graphics(
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        addresses: ShaderAddresses,
+        sampler_pool_maximum_id: i32,
+        buffer_manager: &BufferManager,
+        memory_manager: &Arc<MemoryManager>,
+        is_ampere: bool,
+        ampere_root_table: &Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>>,
+    ) {
+        let Some((dir, vas)) = Self::dump_glsl_targets() else {
+            return;
+        };
+        let addrs = addresses.as_array();
+        if !addrs.iter().any(|va| Self::should_dump_va(&vas, *va)) {
+            return;
+        }
+        static DUMPED: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> =
+            std::sync::OnceLock::new();
+        let bm = Arc::new(buffer_manager.clone_uniform_binding_state());
+        let mut gl_caps = capabilities.clone();
+        gl_caps.api = TargetApi::OpenGl;
+        let base_flags = if is_ampere {
+            DEFAULT_FLAGS | TranslationFlags::AMPERE
+        } else {
+            DEFAULT_FLAGS
+        };
+        for stage_index in 0..SHADER_STAGES {
+            let va = addrs[stage_index + 1];
+            if !Self::should_dump_va(&vas, va) {
+                continue;
+            }
+            if !DUMPED
+                .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .insert(va)
+            {
+                continue;
+            }
+            let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_graphics(
+                graphics_state,
+                None,
+                None,
+            )));
+            let mut state = GpuAccessorState::new(
+                sampler_pool_maximum_id,
+                *pool_state,
+                GpuChannelComputeState::default(),
+                *graphics_state,
+                Some(spec_state_arc),
+                None,
+            );
+            state.ampere_root_table = ampere_root_table.clone();
+            state.resource_counts.initialize_reserved_counts(
+                capabilities.supports_transform_feedback,
+                false,
+                false,
+            );
+            let acc = GpuAccessor::new_graphics(
+                gl_caps.clone(),
+                Arc::clone(&bm),
+                Arc::clone(memory_manager),
+                state,
+                stage_index as i32,
+                addresses.geometry != 0,
+            );
+            let mut tc =
+                Self::decode_graphics_shader(Box::new(acc), TargetApi::OpenGl, base_flags, va);
+            let prog = tc.translate(false);
+            if let Some(code) = prog.code.as_deref() {
+                let path = format!("{dir}/gfx_s{stage_index}_{va:010x}.glsl");
+                let _ = std::fs::write(&path, code);
+                eprintln!("[dump-glsl] wrote {path} ({} bytes)", code.len());
+            }
+        }
+    }
+
+    /// Retrieves or compiles a compute shader for the given GPU address.
     pub fn get_compute_shader(
         &mut self,
         code_accessor: &ShaderCodeAccessor<'_>,
@@ -266,7 +481,18 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         buffer_manager: &BufferManager,
         memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+        is_ampere: bool,
     ) -> Arc<CachedShaderProgram> {
+        Self::maybe_dump_glsl_compute(
+            pool_state,
+            compute_state,
+            gpu_va,
+            sampler_pool_maximum_id,
+            capabilities,
+            buffer_manager,
+            memory_manager,
+            is_ampere,
+        );
         // Fast path: check direct lookup.
         if let Some(existing) = self.cp_programs.get(&gpu_va) {
             if Self::is_compute_shader_equal(
@@ -320,7 +546,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             gpu_accessor_state,
         );
 
-        let mut tc = Self::decode_compute_shader(Box::new(gpu_accessor), capabilities.api, gpu_va);
+        let mut tc = Self::decode_compute_shader(
+            Box::new(gpu_accessor),
+            capabilities.api,
+            gpu_va,
+            is_ampere,
+        );
 
         let program = tc.translate(false);
         let cb1_addr = buffer_manager.get_compute_uniform_buffer_address(1);
@@ -391,7 +622,20 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         buffer_manager: &BufferManager,
         memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+        is_ampere: bool,
+        ampere_root_table: Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>>,
     ) -> Arc<CachedShaderProgram> {
+        Self::maybe_dump_glsl_graphics(
+            capabilities,
+            pool_state,
+            graphics_state,
+            addresses,
+            sampler_pool_maximum_id,
+            buffer_manager,
+            memory_manager,
+            is_ampere,
+            &ampere_root_table,
+        );
         let may_convert = Self::may_convert_vtg_to_compute(capabilities);
 
         // Fast path: direct lookup.
@@ -450,7 +694,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             transform_feedback_descriptors.clone(),
         )));
         // Shared across every stage of this graphics program (C# reference semantics).
-        let shared_accessor_state = GpuAccessorState::new(
+        let mut shared_accessor_state = GpuAccessorState::new(
             sampler_pool_maximum_id,
             *pool_state,
             GpuChannelComputeState::default(),
@@ -458,6 +702,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             Some(Arc::clone(&spec_state_arc)),
             transform_feedback_descriptors,
         );
+        shared_accessor_state.ampere_root_table = ampere_root_table;
 
         let api = capabilities.api;
         let addresses_array = addresses.as_array();
@@ -467,6 +712,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         let mut translator_contexts: Vec<Option<TranslatorContext>> =
             (0..=SHADER_STAGES).map(|_| None).collect();
         let mut next_stage_ref: Option<usize> = None;
+
+        let base_flags = if is_ampere {
+            DEFAULT_FLAGS | TranslationFlags::AMPERE
+        } else {
+            DEFAULT_FLAGS
+        };
 
         // Decode stages in reverse order to chain next_stage.
         for stage_index in (0..SHADER_STAGES).rev() {
@@ -484,12 +735,8 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                     has_geometry,
                 );
 
-                let mut current_stage = Self::decode_graphics_shader(
-                    Box::new(gpu_accessor),
-                    api,
-                    DEFAULT_FLAGS,
-                    gpu_va,
-                );
+                let mut current_stage =
+                    Self::decode_graphics_shader(Box::new(gpu_accessor), api, base_flags, gpu_va);
 
                 if let Some(next_idx) = next_stage_ref {
                     if let Some(ref next) = translator_contexts[next_idx] {
@@ -509,7 +756,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                     let vertex_a_ctx = Self::decode_graphics_shader(
                         Box::new(va_gpu_accessor),
                         api,
-                        DEFAULT_FLAGS | TranslationFlags::VERTEX_A,
+                        base_flags | TranslationFlags::VERTEX_A,
                         addresses.vertex_a,
                     );
                     translator_contexts[0] = Some(vertex_a_ctx);
@@ -741,6 +988,376 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     }
 
     // -----------------------------------------------------------------------
+    // Ampere Task + Mesh shader lookup
+    // -----------------------------------------------------------------------
+
+    /// Gets (or compiles) a compute-emulated Ampere (`NVC797`) Task + Mesh
+    /// shader pipeline paired with its passthrough VS + Fragment graphics program.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn get_ampere_mesh_shader(
+        &mut self,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        key: AmpereMeshKey,
+        sampler_pool_maximum_id: i32,
+        pipeline: Option<ProgramPipelineState>,
+        buffer_manager: &BufferManager,
+        memory_manager: &Arc<MemoryManager>,
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+        ampere_root_table: Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>>,
+    ) -> Arc<CachedShaderProgram> {
+        use ryujinx_graphics_gal::PrimitiveTopology;
+        use ryujinx_graphics_shader::translation::mesh_emulation::{
+            AmpereMeshStageKind, MeshRecordLayout, compute_stage_memory_layout,
+        };
+        use ryujinx_graphics_shader::translation::resource_reservations::ResourceReservations;
+        use ryujinx_graphics_shader::translation::shader_header::ShaderHeader;
+
+        // Mesh/Task shaders never consume vertex attribute formats; normalize
+        // `attribute_types` so intervening VS draws do not thrash specialization.
+        let mut mesh_graphics_state = *graphics_state;
+        mesh_graphics_state.attribute_types = Default::default();
+
+        if let Some(variants) = self.mesh_programs.get(&key) {
+            for existing in variants {
+                if Self::is_graphics_shader_equal(
+                    capabilities,
+                    pool_state,
+                    &mesh_graphics_state,
+                    existing,
+                    false,
+                    cb_use_mask_provider,
+                ) {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+
+        let buffer_manager = Arc::new(buffer_manager.clone_uniform_binding_state());
+        let api = capabilities.api;
+        let base_flags = DEFAULT_FLAGS | TranslationFlags::AMPERE;
+        let has_task = key.task_va != 0;
+
+        // Decode NVC597/NVC797 mesh configuration registers.
+        let (out_topology, indices_per_prim) = match key.mesh_shader_a & 0xf {
+            0 => (PrimitiveTopology::Points, 1u32),
+            1 => (PrimitiveTopology::Lines, 2u32),
+            _ => (PrimitiveTopology::Triangles, 3u32),
+        };
+        let max_vertices = ((key.mesh_shader_a >> 4) & 0x1ff).max(1);
+        let max_primitives = ((key.mesh_shader_a >> 13) & 0x3ff).max(1);
+        let mesh_smem_bytes = ((key.mesh_shader_b >> 8) & 0x1ff) * 128;
+        let mesh_threads = match (key.mesh_shader_b >> 20) & 0x3f {
+            0 => 32,
+            n => n.clamp(1, 64),
+        };
+        let task_threads = match key.mesh_init_shader & 0x3f {
+            0 => 32,
+            n => n.clamp(1, 64),
+        };
+        let task_local_bytes = ((key.mesh_init_shader >> 12) & 0x1ff) * 128;
+        let task_payload_bytes = ((key.mesh_init_shader >> 22) & 0x1ff) * 128;
+
+        let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_graphics(
+            &mesh_graphics_state,
+            pipeline,
+            None,
+        )));
+        let mut shared_accessor_state = GpuAccessorState::new(
+            sampler_pool_maximum_id,
+            *pool_state,
+            GpuChannelComputeState::default(),
+            mesh_graphics_state,
+            Some(Arc::clone(&spec_state_arc)),
+            None,
+        );
+        shared_accessor_state.ampere_root_table = ampere_root_table;
+        // Reserve CB 1 + SB 0/1/2 + BufferTextures matching VtgAsCompute layout.
+        shared_accessor_state
+            .resource_counts
+            .initialize_reserved_counts(capabilities.supports_transform_feedback, false, true);
+
+        // Probe Mesh SPH (and optional GS SPH for per-primitive attributes).
+        let probe_acc = GpuAccessor::new_graphics(
+            capabilities.clone(),
+            Arc::clone(&buffer_manager),
+            Arc::clone(memory_manager),
+            shared_accessor_state.clone(),
+            if has_task { 2 } else { 0 },
+            false,
+        );
+        let mesh_hdr = ShaderHeader::new(&probe_acc, key.mesh_va);
+        let vertex_comps = mesh_hdr.collect_vtg_output_components();
+        let prim_comps = if key.gs_sph_va != 0 {
+            ShaderHeader::new(&probe_acc, key.gs_sph_va).collect_vtg_output_components()
+        } else {
+            Vec::new()
+        };
+        drop(probe_acc);
+
+        let record = MeshRecordLayout::build(
+            &vertex_comps,
+            &prim_comps,
+            capabilities.supports_layer_vertex_tessellation,
+            capabilities.supports_viewport_index_vertex_tessellation,
+        );
+
+        let mut shaders: Vec<Option<CachedShaderStage>> =
+            (0..=SHADER_STAGES).map(|_| None).collect();
+
+        // 1. Optional Task shader (binding group 0 = Vertex).
+        let mut task_as_compute: Option<ShaderAsCompute> = None;
+        let mut task_smem_total = 0i32;
+        let mut payload_stride_words = 32u32;
+        if has_task {
+            let task_cfg = AmpereMeshStageKind::Task {
+                thread_count: task_threads,
+                payload_bytes: task_payload_bytes,
+                local_buffer_bytes: task_local_bytes,
+            };
+            let mut task_layout = compute_stage_memory_layout(&task_cfg, false);
+            let task_acc = GpuAccessor::new_graphics(
+                capabilities.clone(),
+                Arc::clone(&buffer_manager),
+                Arc::clone(memory_manager),
+                shared_accessor_state.clone(),
+                0,
+                false,
+            )
+            .with_ampere_stage_memory(task_layout.offsets);
+            let mut task_ctx =
+                Self::decode_graphics_shader(Box::new(task_acc), api, base_flags, key.task_va);
+            if task_ctx.uses_ampere_lds_sts() {
+                task_layout = compute_stage_memory_layout(&task_cfg, true);
+                let task_acc2 = GpuAccessor::new_graphics(
+                    capabilities.clone(),
+                    Arc::clone(&buffer_manager),
+                    Arc::clone(memory_manager),
+                    shared_accessor_state.clone(),
+                    0,
+                    false,
+                )
+                .with_ampere_stage_memory(task_layout.offsets);
+                task_ctx =
+                    Self::decode_graphics_shader(Box::new(task_acc2), api, base_flags, key.task_va);
+            }
+            task_ctx.definitions_mut().stage = ShaderStage::Vertex;
+            let task_prog = task_ctx.translate_ampere_mesh(&task_cfg, &task_layout, None);
+            task_smem_total = task_layout.total_smem_bytes;
+            payload_stride_words = task_layout.payload_words.max(32);
+
+            let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(0, 1);
+            let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, task_ctx.cb1_data_size());
+            let code =
+                Self::read_shader_code(memory_manager, None, task_ctx.address(), task_ctx.size());
+            shaders[1] = Some(CachedShaderStage::new(
+                Some(task_prog.info.clone()),
+                code,
+                Some(cb1_data),
+            ));
+
+            let task_src = ShaderSource {
+                code: task_prog.code.clone(),
+                binary_code: task_prog.binary_code.clone(),
+                stage: ShaderStage::Compute,
+                language: task_prog.language,
+            };
+            let task_info = ShaderInfoBuilder::build_for_vertex_as_compute(
+                capabilities.clone(),
+                &task_prog.info,
+                false,
+                false,
+            );
+            let task_host = Arc::new(
+                self.context
+                    .renderer()
+                    .create_program(&[task_src], task_info),
+            ) as Arc<dyn Program>;
+            task_as_compute = Some(ShaderAsCompute::new(
+                task_host,
+                task_prog.info,
+                ResourceReservations::new(false, true),
+            ));
+        }
+
+        // 2. Mesh shader (binding group 2 = TessEval if Task present, else 0 = Vertex).
+        let mesh_stage_idx: usize = if has_task { 2 } else { 0 };
+        let mesh_stage_enum = if has_task {
+            ShaderStage::TessellationEvaluation
+        } else {
+            ShaderStage::Vertex
+        };
+        let mesh_cfg = AmpereMeshStageKind::Mesh {
+            has_task_shader: has_task,
+            thread_count: mesh_threads,
+            max_vertices,
+            max_primitives,
+            indices_per_prim,
+            payload_bytes: task_payload_bytes,
+            mesh_smem_bytes,
+            vertex_comps: vertex_comps.clone(),
+            prim_comps: prim_comps.clone(),
+        };
+        let mut mesh_layout = compute_stage_memory_layout(&mesh_cfg, false);
+        let mesh_acc = GpuAccessor::new_graphics(
+            capabilities.clone(),
+            Arc::clone(&buffer_manager),
+            Arc::clone(memory_manager),
+            shared_accessor_state.clone(),
+            mesh_stage_idx as i32,
+            false,
+        )
+        .with_ampere_stage_memory(mesh_layout.offsets);
+        let mut mesh_ctx =
+            Self::decode_graphics_shader(Box::new(mesh_acc), api, base_flags, key.mesh_va);
+        if mesh_ctx.uses_ampere_lds_sts() {
+            mesh_layout = compute_stage_memory_layout(&mesh_cfg, true);
+            let mesh_acc2 = GpuAccessor::new_graphics(
+                capabilities.clone(),
+                Arc::clone(&buffer_manager),
+                Arc::clone(memory_manager),
+                shared_accessor_state.clone(),
+                mesh_stage_idx as i32,
+                false,
+            )
+            .with_ampere_stage_memory(mesh_layout.offsets);
+            mesh_ctx =
+                Self::decode_graphics_shader(Box::new(mesh_acc2), api, base_flags, key.mesh_va);
+        }
+        mesh_ctx.definitions_mut().stage = mesh_stage_enum;
+        let mesh_prog = mesh_ctx.translate_ampere_mesh(&mesh_cfg, &mesh_layout, Some(&record));
+
+        let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(mesh_stage_idx, 1);
+        let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, mesh_ctx.cb1_data_size());
+        let code =
+            Self::read_shader_code(memory_manager, None, mesh_ctx.address(), mesh_ctx.size());
+        shaders[mesh_stage_idx + 1] = Some(CachedShaderStage::new(
+            Some(mesh_prog.info.clone()),
+            code,
+            Some(cb1_data),
+        ));
+
+        let mesh_src = ShaderSource {
+            code: mesh_prog.code.clone(),
+            binary_code: mesh_prog.binary_code.clone(),
+            stage: ShaderStage::Compute,
+            language: mesh_prog.language,
+        };
+        let mesh_info = ShaderInfoBuilder::build_for_vertex_as_compute(
+            capabilities.clone(),
+            &mesh_prog.info,
+            false,
+            false,
+        );
+        let mesh_host = Arc::new(
+            self.context
+                .renderer()
+                .create_program(&[mesh_src], mesh_info),
+        ) as Arc<dyn Program>;
+        let mesh_as_compute = ShaderAsCompute::new(
+            mesh_host,
+            mesh_prog.info,
+            ResourceReservations::new(false, true),
+        );
+
+        // 3. Passthrough VS + optional Fragment shader (graphics program).
+        let passthrough_vs = mesh_ctx.generate_mesh_passthrough_vs(&record);
+        drop(mesh_ctx);
+
+        let mut shader_sources: Vec<ShaderSource> = Vec::with_capacity(2);
+        let mut info_builder = ShaderInfoBuilder::new(capabilities.clone(), false, true);
+        shader_sources.push(Self::create_shader_source(&passthrough_vs));
+        info_builder.add_stage_info(&passthrough_vs.info, false);
+
+        if key.frag_va != 0 {
+            let fs_acc = GpuAccessor::new_graphics(
+                capabilities.clone(),
+                Arc::clone(&buffer_manager),
+                Arc::clone(memory_manager),
+                shared_accessor_state.clone(),
+                4,
+                false,
+            );
+            let mut fs_ctx =
+                Self::decode_graphics_shader(Box::new(fs_acc), api, base_flags, key.frag_va);
+            let fs_prog = fs_ctx.translate(false);
+            let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(4, 1);
+            let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, fs_ctx.cb1_data_size());
+            let code =
+                Self::read_shader_code(memory_manager, None, fs_ctx.address(), fs_ctx.size());
+            shaders[5] = Some(CachedShaderStage::new(
+                Some(fs_prog.info.clone()),
+                code,
+                Some(cb1_data),
+            ));
+            shader_sources.push(Self::create_shader_source(&fs_prog));
+            info_builder.add_stage_info(&fs_prog.info, false);
+        }
+
+        drop(shared_accessor_state);
+        let spec_state = Arc::try_unwrap(spec_state_arc)
+            .expect("mesh spec state still shared")
+            .into_inner();
+
+        let host_program = Arc::new(
+            self.context
+                .renderer()
+                .create_program(&shader_sources, info_builder.build(pipeline, false)),
+        ) as Arc<dyn Program>;
+
+        if std::env::var_os("RYUJINX_GTS_TRACE").is_some() {
+            let cbm = [
+                cb_use_mask_provider(false, 0),
+                cb_use_mask_provider(false, 1),
+                cb_use_mask_provider(false, 2),
+                cb_use_mask_provider(false, 3),
+                cb_use_mask_provider(false, 4),
+            ];
+            eprintln!(
+                "[ampere-mesh] task={:#x} mesh={:#x} gs_sph={:#x} fs={:#x} regs=({:#x},{:#x},{:#x}) topo={out_topology:?} max_v={max_vertices} max_p={max_primitives} thr=({task_threads},{mesh_threads}) comps=({},{}) rec_w={} smem=({},{}) cbm={cbm:#x?}",
+                key.task_va,
+                key.mesh_va,
+                key.gs_sph_va,
+                key.frag_va,
+                key.mesh_shader_a,
+                key.mesh_shader_b,
+                key.mesh_init_shader,
+                vertex_comps.len(),
+                prim_comps.len(),
+                record.record_words,
+                task_smem_total,
+                mesh_layout.total_smem_bytes,
+            );
+        }
+
+        let ampere_mesh = AmpereMeshProgram {
+            task_as_compute,
+            mesh_as_compute,
+            out_topology,
+            max_vertices,
+            max_primitives,
+            indices_per_prim,
+            record_words: record.record_words,
+            payload_stride_words,
+            clip_distances_written: record.clip_distances_written,
+            uses_rt_layer: record.uses_rt_layer,
+        };
+
+        let cached = Arc::new(CachedShaderProgram::with_ampere_mesh(
+            host_program,
+            ampere_mesh,
+            spec_state,
+            shaders,
+        ));
+        self.mesh_programs
+            .entry(key)
+            .or_default()
+            .push(Arc::clone(&cached));
+        cached
+    }
+
+    // -----------------------------------------------------------------------
     // Static helpers: shader conversion checks
     // -----------------------------------------------------------------------
 
@@ -821,9 +1438,14 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         gpu_accessor: Box<dyn GpuAccessorTrait>,
         api: TargetApi,
         gpu_va: u64,
+        is_ampere: bool,
     ) -> TranslatorContext {
-        let options =
-            Self::create_translation_options(api, DEFAULT_FLAGS | TranslationFlags::COMPUTE);
+        let flags = if is_ampere {
+            DEFAULT_FLAGS | TranslationFlags::COMPUTE | TranslationFlags::AMPERE
+        } else {
+            DEFAULT_FLAGS | TranslationFlags::COMPUTE
+        };
+        let options = Self::create_translation_options(api, flags);
         translator::create_context(gpu_va, gpu_accessor, options)
     }
 

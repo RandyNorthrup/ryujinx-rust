@@ -589,6 +589,9 @@ pub struct HidState {
     /// Optional scripted gamepad state injected by automated test harnesses
     /// (merged into Player 1 / Handheld alongside keyboard/host gamepad input).
     pub scripted_gamepad: Option<GamepadStateSnapshot>,
+    /// Optional per-player scripted gamepad states (`0..MAX_CONTROLLERS`) for
+    /// multi-player automated test scripts (e.g. Player 2 `p2:btn:A`).
+    pub scripted_gamepads: [Option<GamepadStateSnapshot>; MAX_CONTROLLERS],
     /// Live host keyboard state (written by windowing frontend / tests).
     pub keyboard: KeyboardStateSnapshot,
     /// Live host mouse state (written by windowing frontend / tests).
@@ -657,6 +660,7 @@ impl HidState {
             mouse_panning_sensitivity: 1.0,
             mouse_panning_stick: (0.0, 0.0),
             scripted_gamepad: None,
+            scripted_gamepads: [None; MAX_CONTROLLERS],
             keyboard: KeyboardStateSnapshot::default(),
             mouse: MouseStateSnapshot::default(),
             touches: Vec::new(),
@@ -776,7 +780,18 @@ impl HidState {
 
         for player in 0..MAX_CONTROLLERS {
             if !self.npads.is_configured(player) {
-                continue;
+                if self
+                    .scripted_gamepads
+                    .get(player)
+                    .is_some_and(Option::is_some)
+                {
+                    self.npads.configure(
+                        player,
+                        crate::services::hid::controller_type::PRO_CONTROLLER,
+                    );
+                } else {
+                    continue;
+                }
             }
             let mut snap =
                 self.player_gamepad(player)
@@ -863,6 +878,21 @@ impl HidState {
                     if srx != 0.0 || sry != 0.0 {
                         snap.set_stick(StickInputId::Right, srx, sry);
                     }
+                }
+            }
+            if let Some(Some(scripted)) = self.scripted_gamepads.get(player) {
+                for &btn in &GamepadButtonInputId::ALL {
+                    if scripted.is_pressed(btn) {
+                        snap.set_pressed(btn, true);
+                    }
+                }
+                let (slx, sly) = scripted.stick(StickInputId::Left);
+                if slx != 0.0 || sly != 0.0 {
+                    snap.set_stick(StickInputId::Left, slx, sly);
+                }
+                let (srx, sry) = scripted.stick(StickInputId::Right);
+                if srx != 0.0 || sry != 0.0 {
+                    snap.set_stick(StickInputId::Right, srx, sry);
                 }
             }
 
@@ -1099,11 +1129,34 @@ impl IpcService for HidServer {
             // Activate{DebugPad/TouchScreen/Mouse/DebugMouse/Keyboard},
             // DeactivateNpad (104), DisconnectNpad (107, a C# log-only stub),
             // MergeSingleJoyAsDualJoy(125), Start/StopLrAssignmentMode(126/127),
-            // SwapNpadAssignment(130) and SetNpadUseAnalogStickUseCenterClamp(134):
+            // SwapNpadAssignment(130), SetNpadUseAnalogStickUseCenterClamp(134),
+            // and Switch 2 [20.0.0+] Npad/Joy-Con 2 mode setters (136..=138):
             // C# reads the args and acks Success with no observable HLE state.
             // (The six-axis/vibration/console/palma/comms families are handled by
             // the range-delegating arms below, each in its own helper.)
-            1 | 11 | 21 | 26 | 31 | 104 | 107 | 125..=127 | 130 | 134 => ServiceReply::ok(vec![]),
+            1
+            | 11
+            | 21
+            | 26
+            | 31
+            | 104
+            | 107
+            | 125..=127
+            | 130
+            | 134
+            | 136..=138
+            // Switch 2 (`Ounce`, HOS 20.0.0+/21.0.0+) HID extensions:
+            //   3000..=3015 extended pad/keyboard mapping
+            //   3110..=3113 Jcms (Joy-Con 2 optical mouse sensor)
+            //   3130..=3143 Nmouse (Switch 2 pointer/mouse subsystem)
+            //   3150        SetMouseLibraryVersion
+            | 3000..=3015
+            | 3110..=3113
+            | 3130..=3132
+            | 3134..=3143
+            | 3150 => ServiceReply::ok(vec![]),
+            // Switch 2 [20.0.0+] IHidServer::139 getter -> u64 (0 default).
+            139 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
             // SetSupportedNpadIdType(aruid; npadId array in the pointer buffer).
             102 => self.set_supported_npad_id_type(ctx),
             // ActivateNpad(aruid) / ActivateNpadWithRevision(revision, aruid):
@@ -1203,11 +1256,20 @@ impl IpcService for HidServer {
             // The deferred command families, each faithfully ported in its own helper
             // (each range delegates to keep this dispatch small).
             60..=92 => self.six_axis(ctx),
-            200..=211 => self.vibration(ctx),
-            300..=310 => self.console_six_axis(ctx),
+            200..=220 => self.vibration(ctx),
+            300..=310 | 320..=324 => self.console_six_axis(ctx),
             400..=406 => self.usb_device(ctx),
             500..=525 => self.palma(ctx),
             1000..=1004 => self.comms(ctx),
+            // 3133 GetNmousePointerRanges -> (f32 min_x, f32 min_y, f32 max_x, f32 max_y).
+            3133 => {
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+                out.extend_from_slice(&1920.0f32.to_le_bytes());
+                out.extend_from_slice(&1080.0f32.to_le_bytes());
+                ServiceReply::ok(out)
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -1435,8 +1497,10 @@ impl HidServer {
                 drop(state);
                 ServiceReply::ok(vec![])
             }
-            // SendVibrationGcErmCommand(207) + Begin/End PermitVibrationSession(209/210).
-            207 | 209 | 210 => ServiceReply::ok(vec![]),
+            // SendVibrationGcErmCommand(207), Begin/End PermitVibrationSession(209/210),
+            // SendVibrationValueInBool(212) [11.0+], SendVibrationValueInMode(213) [17.0+],
+            // SendVibrationValuesInMode(214) [17.0+].
+            207 | 209 | 210 | 212..=214 => ServiceReply::ok(vec![]),
             // GetActualVibrationValue(202) -> VibrationValue (4 f32).
             202 => {
                 let player_id = u32::from(ctx.input.get(1).copied().unwrap_or(0));
@@ -1466,18 +1530,20 @@ impl HidServer {
             // GetActualVibrationGcErmCommand(208) -> VibrationGcErmCommand (i64): C#'s
             // `_vibrationGcErmCommand` is a readonly long, never assigned (0).
             208 => ServiceReply::ok(0u64.to_le_bytes().to_vec()),
-            // IsVibrationDeviceMounted(211) -> bool: C# always writes true.
-            211 => ServiceReply::ok(vec![1]),
+            // IsVibrationDeviceMounted(211) / IsOunceVibrationDeviceMounted(220) [S2] -> bool true.
+            211 | 220 => ServiceReply::ok(vec![1]),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
 
-    /// Console / seven-six-axis sensor commands (`IHidServer` 300-310).
+    /// Console / seven-six-axis sensor & HOS 21.0+ Npad IMU commands (`IHidServer` 300-310, 320-324).
     fn console_six_axis(&self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
             // Console/seven-six-axis lifecycle (Activate/Start/Stop/Initialize/Finalize/
-            // ResetTimestamp): C# logs and returns Success with no output.
-            300..=307 | 310 => ServiceReply::ok(vec![]),
+            // ResetTimestamp) and HOS 21.0+/23.0+ Npad IMU commands (320 EnableNpadImu,
+            // 321 DisableNpadImu, 322 SetNpadImuSupportedFeatures, 323 EnableNpadImuHandle,
+            // 324 DisableNpadImuHandle): return Success with no output.
+            300..=307 | 310 | 320..=324 => ServiceReply::ok(vec![]),
             // SetSevenSixAxisSensorFusionStrength(308): Strength (f32 bits)@0.
             308 => {
                 self.state.lock().seven_six_axis_sensor_fusion_strength =

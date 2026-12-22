@@ -21,7 +21,7 @@ use std::sync::{Arc, Weak};
 use ryujinx_common::utilities::bit_utils::{align_down_i32, align_up_i32};
 use ryujinx_graphics_gal::Renderer;
 use ryujinx_graphics_gal::Target;
-use ryujinx_memory::range::{MultiRange, MultiRangeItem, MultiRangeList};
+use ryujinx_memory::range::{AddressRange, MultiRange, MultiRangeItem, MultiRangeList};
 
 use crate::constants::{GOB_ALIGNMENT, STRIDE_ALIGNMENT};
 use crate::engine::twod::TwodTexture;
@@ -98,6 +98,18 @@ pub struct TextureCache<R: Renderer> {
     partially_mapped_textures: Vec<Weak<Texture<R>>>,
     /// The automatic-deletion (LRU) cache governing texture lifetime.
     cache: AutoDeleteCache<R>,
+    /// Monotonic counter bumped when a large (`>= 1 MiB`) block-linear texture
+    /// enters or leaves the range index (used by `BdaPageTable` to avoid pinning
+    /// gigabytes of swizzled texture DRAM as zero-copy BDA host slabs).
+    large_bl_gen: u64,
+    /// Live native sparse virtual textures (`SPARSE_BINDING | SPARSE_RESIDENCY`),
+    /// synced in place via [`Self::sync_sparse_textures`] on page-table remaps,
+    /// DMA writes, or tracked CPU writes.
+    sparse_textures: Vec<Weak<Texture<R>>>,
+    /// Last `MemoryManager::remap_generation()` observed by `sync_sparse_textures`.
+    last_sparse_remap_gen: u64,
+    /// Last `global_sparse_dirty_gen()` observed by `sync_sparse_textures`.
+    last_sparse_dirty_gen: u64,
 }
 
 impl<R: Renderer> TextureCache<R> {
@@ -110,6 +122,222 @@ impl<R: Renderer> TextureCache<R> {
             textures: MultiRangeList::new(),
             partially_mapped_textures: Vec::new(),
             cache: AutoDeleteCache::new(),
+            large_bl_gen: 0,
+            sparse_textures: Vec::new(),
+            last_sparse_remap_gen: u64::MAX,
+            last_sparse_dirty_gen: u64::MAX,
+        }
+    }
+
+    /// Find an existing live sparse virtual texture matching `info` or create
+    /// a new Vulkan `SPARSE_BINDING | SPARSE_RESIDENCY` texture and perform its
+    /// initial mapped-tile synchronization.
+    pub fn find_or_create_sparse_texture(
+        &mut self,
+        info: TextureInfo,
+        size_info: ryujinx_graphics_texture::size_info::SizeInfo,
+        memory_manager: &crate::memory::MemoryManager,
+    ) -> Arc<Texture<R>> {
+        let mut found: Option<Arc<Texture<R>>> = None;
+        self.sparse_textures.retain(|w| {
+            let Some(tex) = w.upgrade() else {
+                return false;
+            };
+            if tex.is_disposed() {
+                return false;
+            }
+            if found.is_none() && tex.info() == info {
+                found = Some(tex);
+            }
+            true
+        });
+        if let Some(tex) = found {
+            let mut flushed_tex: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            let textures = &self.textures;
+            let mut flush_pa = |pa: u64, size: u64| {
+                textures.for_each_overlap_range(pa, size, |cand| {
+                    if !cand.texture.is_disposed()
+                        && cand.texture.is_gpu_modified()
+                        && flushed_tex.insert(Arc::as_ptr(&cand.texture) as usize)
+                    {
+                        cand.texture.flush_if_modified();
+                    }
+                });
+            };
+            tex.sync_sparse(memory_manager, &[], &mut flush_pa);
+            return tex;
+        }
+        let tex = Texture::new_sparse(
+            Arc::clone(&self.context),
+            Arc::clone(&self.physical_memory),
+            info,
+            size_info,
+        );
+        tex.create_sparse_host_texture();
+        {
+            let mut flushed_tex: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            let textures = &self.textures;
+            let mut flush_pa = |pa: u64, size: u64| {
+                textures.for_each_overlap_range(pa, size, |cand| {
+                    if !cand.texture.is_disposed()
+                        && cand.texture.is_gpu_modified()
+                        && flushed_tex.insert(Arc::as_ptr(&cand.texture) as usize)
+                    {
+                        cand.texture.flush_if_modified();
+                    }
+                });
+            };
+            tex.sync_sparse(memory_manager, &[], &mut flush_pa);
+        }
+        self.sparse_textures.push(Arc::downgrade(&tex));
+        self.last_sparse_remap_gen = memory_manager.remap_generation();
+        self.last_sparse_dirty_gen = super::sparse_virtual_texture::global_sparse_dirty_gen();
+        tex
+    }
+
+    /// Incrementally synchronize all live sparse virtual textures whenever GPU
+    /// page tables (`NVGPU_AS_IOCTL_REMAP`), DMA writes, GPU-alias writes, or
+    /// tracked CPU writes have occurred. Fast-paths in ~1-2 ns when idle.
+    pub fn sync_sparse_textures(
+        &mut self,
+        memory_manager: &crate::memory::MemoryManager,
+        buffer_cache: Option<&crate::memory::BufferCache>,
+    ) {
+        if self.sparse_textures.is_empty() {
+            return;
+        }
+        static SPARSE_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PROBE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let diag = *SPARSE_DIAG.get_or_init(|| std::env::var_os("RYUJINX_SPARSE_DIAG").is_some());
+        if diag {
+            let tick = PROBE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tick > 0 && tick % 25_000 == 0 {
+                self.diag_probe_sparse_overlaps(tick, buffer_cache);
+            }
+        }
+        let remap_gen = memory_manager.remap_generation();
+        let dirty_gen = super::sparse_virtual_texture::global_sparse_dirty_gen();
+        if remap_gen == self.last_sparse_remap_gen && dirty_gen == self.last_sparse_dirty_gen {
+            return;
+        }
+        self.last_sparse_remap_gen = remap_gen;
+        self.last_sparse_dirty_gen = dirty_gen;
+
+        let gpu_mod_pas = super::sparse_virtual_texture::drain_pending_gpu_mod_pas();
+        let mut flushed_tex: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let textures = &self.textures;
+        let mut flush_pa = |pa: u64, size: u64| {
+            textures.for_each_overlap_range(pa, size, |cand| {
+                if !cand.texture.is_disposed()
+                    && cand.texture.is_gpu_modified()
+                    && flushed_tex.insert(Arc::as_ptr(&cand.texture) as usize)
+                {
+                    cand.texture.flush_if_modified();
+                }
+            });
+            if let Some(bc) = buffer_cache {
+                if bc.is_range_modified(pa, size) {
+                    bc.flush_range(pa, size);
+                }
+            }
+        };
+
+        self.sparse_textures.retain(|w| {
+            let Some(tex) = w.upgrade() else {
+                return false;
+            };
+            if tex.is_disposed() {
+                return false;
+            }
+            tex.sync_sparse(memory_manager, &gpu_mod_pas, &mut flush_pa);
+            true
+        });
+    }
+
+    fn diag_probe_sparse_overlaps(
+        &self,
+        tick: u64,
+        buffer_cache: Option<&crate::memory::BufferCache>,
+    ) {
+        for w in &self.sparse_textures {
+            let Some(stex) = w.upgrade() else {
+                continue;
+            };
+            if stex.is_disposed() {
+                continue;
+            }
+            let sinfo = stex.info();
+            let pas = stex.sparse_mapped_pas();
+            if pas.is_empty() {
+                continue;
+            }
+            let mut tex_hits = 0usize;
+            let mut tex_mod_hits = 0usize;
+            let mut buf_mod_hits = 0usize;
+            let mut sample_tex_msg = String::new();
+            let mut sample_buf_msg = String::new();
+            for &(va, pa) in &pas {
+                let mut hit_here = false;
+                self.textures.for_each_overlap_range(pa, 65_536, |cand| {
+                    if cand.texture.is_disposed() {
+                        return;
+                    }
+                    hit_here = true;
+                    let gmod = cand.texture.is_gpu_modified();
+                    if gmod {
+                        tex_mod_hits += 1;
+                    }
+                    if sample_tex_msg.is_empty() || (gmod && !sample_tex_msg.contains("gmod=true")) {
+                        let ci = cand.texture.info();
+                        sample_tex_msg = format!(
+                            "va={:#x}->{:#x} {}x{}x{} {:?} lin={} gmod={gmod} sparse_va={va:#x} pa={pa:#x}",
+                            ci.gpu_address,
+                            cand.range.base_address(),
+                            ci.width,
+                            ci.height,
+                            ci.depth_or_layers,
+                            ci.format_info.format,
+                            ci.is_linear,
+                        );
+                    }
+                });
+                if hit_here {
+                    tex_hits += 1;
+                }
+                if let Some(bc) = buffer_cache {
+                    if bc.is_range_modified(pa, 65_536) {
+                        buf_mod_hits += 1;
+                        if sample_buf_msg.is_empty() {
+                            sample_buf_msg = format!("sparse_va={va:#x} pa={pa:#x}");
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[sparse-ov] tick={tick} va={:#x} {}x{}x{} {:?} mapped={} tex_ov={tex_hits}(gmod={tex_mod_hits}) buf_mod={buf_mod_hits} ex_tex=[{sample_tex_msg}] ex_buf=[{sample_buf_msg}]",
+                sinfo.gpu_address,
+                sinfo.width,
+                sinfo.height,
+                sinfo.depth_or_layers,
+                sinfo.format_info.format,
+                pas.len(),
+            );
+        }
+    }
+
+    /// Notify live sparse virtual textures of a DMA write over `[gpu_va, gpu_va + size)`.
+    pub fn invalidate_sparse_va_range(&self, gpu_va: u64, size: u64) {
+        if self.sparse_textures.is_empty() || size == 0 {
+            return;
+        }
+        for w in &self.sparse_textures {
+            if let Some(tex) = w.upgrade() {
+                if !tex.is_disposed() {
+                    tex.mark_sparse_va_dirty(gpu_va, size);
+                }
+            }
         }
     }
 
@@ -179,10 +407,66 @@ impl<R: Renderer> TextureCache<R> {
     /// Index a texture by its current guest range (used by the find/create
     /// path when a new texture is registered).
     pub fn add_to_index(&mut self, texture: &Arc<Texture<R>>) {
+        let range = texture.range();
+        if !texture.info().is_linear && Self::range_byte_size(&range) >= 1024 * 1024 {
+            self.large_bl_gen = self.large_bl_gen.wrapping_add(1);
+        }
         self.textures.add(CachedTexture {
             texture: Arc::clone(texture),
-            range: texture.range(),
+            range,
         });
+    }
+
+    #[inline]
+    fn range_byte_size(range: &MultiRange) -> u64 {
+        let mut total = 0u64;
+        for i in 0..range.count() {
+            total = total.saturating_add(range.get_sub_range(i).size());
+        }
+        total
+    }
+
+    /// Generation counter for large (`>= 1 MiB`) cached block-linear textures.
+    #[must_use]
+    pub const fn large_block_linear_generation(&self) -> u64 {
+        self.large_bl_gen
+    }
+
+    /// Returns sorted, merged `[start_pa, end_pa)` physical intervals covered
+    /// by live large (`>= 1 MiB`) block-linear textures in this cache.
+    #[must_use]
+    pub fn collect_large_block_linear_pa_ranges(&self) -> Vec<(u64, u64)> {
+        let mut intervals: Vec<(u64, u64)> = Vec::new();
+        self.textures
+            .for_each_overlap_range(0, u64::MAX, |candidate| {
+                let tex = &candidate.texture;
+                if tex.is_disposed() || tex.info().is_linear {
+                    return;
+                }
+                if Self::range_byte_size(&candidate.range) < 1024 * 1024 {
+                    return;
+                }
+                for i in 0..candidate.range.count() {
+                    let sub = candidate.range.get_sub_range(i);
+                    let addr = sub.address();
+                    let size = sub.size();
+                    if addr != crate::memory::PTE_UNMAPPED && size != 0 {
+                        intervals.push((addr, addr.saturating_add(size)));
+                    }
+                }
+            });
+        intervals.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (s, e) in intervals {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
     }
 
     /// All cached textures whose range overlaps `range`.
@@ -263,6 +547,67 @@ impl<R: Renderer> TextureCache<R> {
             });
 
         best
+    }
+
+    /// Find an already-cached presentation texture at exact `address` matching
+    /// `(width, height, is_linear, format)` regardless of minor `gob_blocks_in_y`
+    /// or tail-padding differences between display-service descriptors and the
+    /// 3D engine's render-target registers (e.g. Switch 2 `GSV` swapchains).
+    ///
+    /// Returns the most recently GPU-modified match (lifted and synchronized)
+    /// without creating duplicate conflicting host images or evicting the active
+    /// render target.
+    pub fn find_present_texture(
+        &mut self,
+        address: u64,
+        info: &TextureInfo,
+    ) -> Option<Arc<Texture<R>>> {
+        let mut best: Option<Arc<Texture<R>>> = None;
+        let mut best_key: (bool, bool, i64) = (false, false, i64::MIN);
+
+        self.textures
+            .for_each_overlap_range(address, 1, |candidate| {
+                let overlap = &candidate.texture;
+                if overlap.is_disposed() {
+                    return;
+                }
+                if overlap.range().base_address() != address {
+                    return;
+                }
+                let oinfo = overlap.info();
+                if oinfo.width != info.width
+                    || oinfo.height != info.height
+                    || oinfo.is_linear != info.is_linear
+                    || oinfo.target != Target::Texture2D
+                    || oinfo.depth_or_layers != 1
+                    || oinfo.levels != 1
+                    || oinfo.format_info.bytes_per_pixel != info.format_info.bytes_per_pixel
+                {
+                    return;
+                }
+                if super::texture_compatibility::format_matches(&oinfo, info, false, false)
+                    == TextureMatchQuality::NoMatch
+                {
+                    return;
+                }
+                let gpu_mod = overlap.is_gpu_modified();
+                let gob_exact = oinfo.gob_blocks_in_y == info.gob_blocks_in_y;
+                let seq = overlap
+                    .with_group(TextureGroup::modified_sequence)
+                    .unwrap_or(0);
+                let key = (gpu_mod, gob_exact, seq);
+                if best.is_none() || key > best_key {
+                    best_key = key;
+                    best = Some(Arc::clone(overlap));
+                }
+            });
+
+        if let Some(existing) = best {
+            existing.synchronize_memory();
+            self.lift(&existing);
+            return Some(existing);
+        }
+        None
     }
 
     /// Find a matching cached texture for `info` at `address`, or create one
@@ -772,6 +1117,7 @@ impl<R: Renderer> TextureCache<R> {
             gob_blocks_in_y,
             gob_blocks_in_z,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: self.context.is_ampere(),
             target: Target::Texture2D,
             format_info,
             ..TextureInfo::default()
@@ -785,6 +1131,12 @@ impl<R: Renderer> TextureCache<R> {
             Some(range),
             0,
         )
+    }
+
+    /// Whether the parent GPU context is running Switch 2 Ampere (`GA10B`) classes.
+    #[must_use]
+    pub fn is_ampere(&self) -> bool {
+        self.context.is_ampere()
     }
 
     /// Find or create a texture for a 2D-engine copy (blit) operation.
@@ -832,6 +1184,7 @@ impl<R: Renderer> TextureCache<R> {
             gob_blocks_in_y,
             gob_blocks_in_z,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: self.context.is_ampere(),
             target: Target::Texture2D,
             format_info: params.format_info,
             ..TextureInfo::default()
@@ -864,11 +1217,25 @@ impl<R: Renderer> TextureCache<R> {
     /// Remove a texture from the range index (not from the deletion cache).
     /// Mirrors C# `TextureCache.RemoveTextureFromCache`.
     pub fn remove_texture_from_cache(&mut self, texture: &Arc<Texture<R>>) -> bool {
+        if texture.is_sparse_virtual() {
+            let before = self.sparse_textures.len();
+            self.sparse_textures.retain(|w| {
+                w.upgrade()
+                    .is_some_and(|t| !t.is_disposed() && !Arc::ptr_eq(&t, texture))
+            });
+            return self.sparse_textures.len() != before;
+        }
+        let range = texture.range();
+        let is_large_bl = !texture.info().is_linear && Self::range_byte_size(&range) >= 1024 * 1024;
         let key = CachedTexture {
             texture: Arc::clone(texture),
-            range: texture.range(),
+            range,
         };
-        self.textures.remove(&key)
+        let removed = self.textures.remove(&key);
+        if removed && is_large_bl {
+            self.large_bl_gen = self.large_bl_gen.wrapping_add(1);
+        }
+        removed
     }
 }
 
@@ -1013,6 +1380,7 @@ mod tests {
             gob_blocks_in_y: 1,
             gob_blocks_in_z: 1,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
             target,
             format_info,
             depth_stencil_mode: DepthStencilMode::Depth,
@@ -1665,12 +2033,9 @@ mod tests {
         // Map GPU VA 0x10_0000 -> PA 0x2000 (initial texture backing).
         mm.map(0x2000, 0x10_0000, 0x2000, PteKind::Pitch);
 
-        // Write a valid linear 4x4 RGBA8 descriptor into pool slot 0 at PA 0x0000.
-        // word0: format 0 (default RGBA8), swizzles 0; word1: addr low = 0x10_0000;
-        // word2: addr high = 0 | TextureDescriptorType::Linear (0 << 29? check: Linear=0 or 1).
-        // Use simple block-linear 4x4 texture (word2 = 0, word3 = 0, word4 = 3 | (1 << 23), word5 = 3).
+        // Write a valid block-linear 4x4 R8G8B8A8_UNORM descriptor into pool slot 0 at PA 0x0000.
         let desc = TextureDescriptor {
-            word0: 0,
+            word0: 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
             word1: 0x10_0000,
             word2: 0,
             word3: 0,

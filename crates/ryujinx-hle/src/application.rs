@@ -14,8 +14,9 @@
 //! memory-maps the multi-GB file), and only the small `ExeFS` is decrypted here;
 //! the large `RomFS` stays on disk for an on-demand data storage.
 
-use std::io::BufWriter;
-use std::path::Path;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ryujinx_horizon::boot::ApplicationControl;
@@ -27,7 +28,10 @@ use ryujinx_libhac::nacp::Nacp;
 use ryujinx_libhac::nca::{EncryptionType, FsType, Nca, NcaError};
 use ryujinx_libhac::nro::Nro;
 use ryujinx_libhac::nso::Nso;
-use ryujinx_libhac::package::{Ncz, NczCompression, Nsp, Nsz, Xci};
+use ryujinx_libhac::package::{
+    NUP_MAGIC, Ncz, NczCompression, Nsp, Nsz, Nup, NupCodec, VirtualRomFsLayout, Xci,
+    copy_nup_extent_to_writer, read_nup_extent,
+};
 use ryujinx_libhac::romfs::RomFs;
 use ryujinx_libhac::ticket::Ticket;
 
@@ -46,6 +50,9 @@ pub enum AppLoadError {
     /// The outer NSZ / NCZ container could not be parsed or decompressed.
     #[error("NSZ/NCZ failed: {0}")]
     Nsz(String),
+    /// The outer NUP (`NUP\x01`) container could not be parsed or read.
+    #[error("NUP parse failed: {0}")]
+    Nup(String),
     /// An NRO or NSO standalone executable failed to parse.
     #[error("executable parse failed: {0}")]
     Executable(String),
@@ -123,6 +130,8 @@ pub struct ApplicationImage {
     pub bktr_romfs: Option<BktrRomFsLocation>,
     /// Where an inline uncompressed `RomFS` slice lives (e.g. NRO `ASET`).
     pub slice_romfs: Option<(usize, usize)>,
+    /// Virtual `RomFS` layout synthesized for a Switch / Switch 2 `.nup` container.
+    pub nup_romfs: Option<NupRomFsLocation>,
     /// The application's parsed `control.nacp` (from its Control NCA or NRO `ASET`).
     pub control: Option<Nacp>,
     /// Optional JPEG title icon bytes (from Control NCA or NRO `ASET`).
@@ -575,6 +584,470 @@ impl DataStorage for SliceRomFsStorage {
     }
 }
 
+/// Synthesized virtual `RomFS` location inside a Switch / Switch 2 `.nup` container.
+#[derive(Debug, Clone)]
+pub struct NupRomFsLocation {
+    layout: Arc<VirtualRomFsLayout>,
+}
+
+impl NupRomFsLocation {
+    /// Total virtual `RomFS` size in bytes.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.layout.total_size
+    }
+
+    /// Number of non-empty virtual file extents mapped into this `RomFS`.
+    #[must_use]
+    pub fn file_count(&self) -> usize {
+        self.layout.extents.len()
+    }
+}
+
+/// Default uncompressed size above which a compressed `.nup` `RomFS` extent is
+/// streamed once into an ephemeral memory-mapped temp file instead of being
+/// materialized in host RAM (128 MiB). Prevents multi-GB Switch 2 archives
+/// (e.g. 6.7 GiB UE5 `.ucas` files) from exhausting host RAM or re-decompressing
+/// on every read when larger than the RAM LRU budget.
+const NUP_DISK_CACHE_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Process-unique counter for ephemeral disk-backed `.nup` cache files.
+static NEXT_NUP_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// An ephemeral, OS-page-cached temp file holding a decompressed
+/// multi-hundred-MB or multi-GB `.nup` extent, served via lock-free positioned
+/// reads (`seek_read` / `read_at`) with zero `unsafe` code.
+struct DiskCachedExtent {
+    /// Stored inside `Option` so `Drop` closes the file handle *before*
+    /// attempting to delete `path` (required on Windows).
+    file: Option<std::fs::File>,
+    len: u64,
+    path: PathBuf,
+}
+
+impl DiskCachedExtent {
+    fn create_from_extent(
+        whole: &[u8],
+        extent_offset: u64,
+        extent_size: u64,
+        uncompressed_size: u64,
+        codec: NupCodec,
+    ) -> Option<Self> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_FLAG_DELETE_ON_CLOSE`: Windows automatically deletes the
+            // temp file once the handle closes, even if the process terminates
+            // abruptly.
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
+
+        let pid = std::process::id();
+        let mut opened: Option<(std::fs::File, PathBuf)> = None;
+        for _ in 0..16 {
+            let id = NEXT_NUP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("switchemu_nup_{pid}_{id}.bin"));
+            match opts.open(&path) {
+                Ok(file) => {
+                    opened = Some((file, path));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+        }
+        let (mut file, path) = opened?;
+        #[cfg(unix)]
+        {
+            // Unlink immediately on Unix so the kernel reclaims the inode
+            // automatically even if the process is killed with SIGKILL.
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // Pre-allocate to reduce filesystem fragmentation for multi-GB archives.
+        let _ = file.set_len(uncompressed_size);
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let write_ok = {
+            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, &file);
+            copy_nup_extent_to_writer(
+                whole,
+                extent_offset,
+                extent_size,
+                uncompressed_size,
+                codec,
+                &mut writer,
+            )
+            .is_ok()
+                && writer.flush().is_ok()
+        };
+        if !write_ok {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(Self {
+            file: Some(file),
+            len: uncompressed_size,
+            path,
+        })
+    }
+
+    fn read_at(&self, mut offset: u64, mut dst: &mut [u8]) -> bool {
+        #[cfg(unix)]
+        use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileExt;
+
+        let Some(ref file) = self.file else {
+            return false;
+        };
+        let end = offset.saturating_add(u64::try_from(dst.len()).unwrap_or(u64::MAX));
+        if end > self.len {
+            return false;
+        }
+
+        while !dst.is_empty() {
+            #[cfg(windows)]
+            let res = file.seek_read(dst, offset);
+            #[cfg(unix)]
+            let res = file.read_at(dst, offset);
+            #[cfg(not(any(windows, unix)))]
+            let res: std::io::Result<usize> = Err(std::io::Error::other("unsupported"));
+
+            match res {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => {
+                    offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    dst = &mut dst[n..];
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Drop for DiskCachedExtent {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Backing storage for a decompressed `.nup` `RomFS` extent.
+enum CachedNupExtent {
+    /// Small/medium extent stored in the bounded RAM LRU cache.
+    Ram(Vec<u8>),
+    /// Large extent streamed once into an ephemeral OS-cached temp file.
+    Disk(DiskCachedExtent),
+}
+
+impl CachedNupExtent {
+    fn ram_len(&self) -> usize {
+        match self {
+            Self::Ram(v) => v.len(),
+            Self::Disk(_) => 0,
+        }
+    }
+
+    fn read_at(&self, rel: u64, dst: &mut [u8]) -> bool {
+        match self {
+            Self::Ram(v) => {
+                let Ok(start) = usize::try_from(rel) else {
+                    return false;
+                };
+                let Some(end) = start.checked_add(dst.len()) else {
+                    return false;
+                };
+                let Some(src) = v.get(start..end) else {
+                    return false;
+                };
+                dst.copy_from_slice(src);
+                true
+            }
+            Self::Disk(d) => d.read_at(rel, dst),
+        }
+    }
+}
+
+/// Hybrid RAM LRU + ephemeral disk-mapped cache for compressed `.nup` `RomFS`
+/// extents (`NupCodec::Zstd` / `NupCodec::Lz4Block`). Small/medium files stay
+/// in a bounded RAM LRU cache, while large archives (`> disk_threshold`) stream
+/// once into an auto-deleted memory-mapped temp file so multi-GB files never
+/// exhaust host RAM or re-decompress per read.
+struct NupExtentCache {
+    ram_entries: std::collections::HashMap<usize, Arc<CachedNupExtent>>,
+    disk_entries: std::collections::HashMap<usize, Arc<CachedNupExtent>>,
+    inflight:
+        std::collections::HashMap<usize, Arc<parking_lot::Mutex<Option<Arc<CachedNupExtent>>>>>,
+    order: std::collections::VecDeque<usize>,
+    total_ram_bytes: usize,
+    max_ram_bytes: usize,
+    disk_threshold: u64,
+}
+
+impl NupExtentCache {
+    fn new(max_ram_bytes: usize, disk_threshold: u64) -> Self {
+        Self {
+            ram_entries: std::collections::HashMap::new(),
+            disk_entries: std::collections::HashMap::new(),
+            inflight: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_ram_bytes: 0,
+            max_ram_bytes,
+            disk_threshold,
+        }
+    }
+
+    fn get(&mut self, idx: usize) -> Option<Arc<CachedNupExtent>> {
+        if let Some(hit) = self.disk_entries.get(&idx) {
+            return Some(Arc::clone(hit));
+        }
+        let hit = self.ram_entries.get(&idx).map(Arc::clone)?;
+        if let Some(pos) = self.order.iter().position(|&k| k == idx) {
+            self.order.remove(pos);
+            self.order.push_back(idx);
+        }
+        Some(hit)
+    }
+
+    fn acquire_inflight(
+        &mut self,
+        idx: usize,
+    ) -> Arc<parking_lot::Mutex<Option<Arc<CachedNupExtent>>>> {
+        Arc::clone(
+            self.inflight
+                .entry(idx)
+                .or_insert_with(|| Arc::new(parking_lot::Mutex::new(None))),
+        )
+    }
+
+    fn insert(&mut self, idx: usize, data: Arc<CachedNupExtent>) {
+        self.inflight.remove(&idx);
+        match data.as_ref() {
+            CachedNupExtent::Disk(_) => {
+                self.disk_entries.insert(idx, data);
+            }
+            CachedNupExtent::Ram(v) => {
+                let len = v.len();
+                if len > self.max_ram_bytes {
+                    return;
+                }
+                if self.ram_entries.contains_key(&idx) {
+                    if let Some(pos) = self.order.iter().position(|&k| k == idx) {
+                        self.order.remove(pos);
+                        self.order.push_back(idx);
+                    }
+                    return;
+                }
+                while self.total_ram_bytes.saturating_add(len) > self.max_ram_bytes {
+                    let Some(evict) = self.order.pop_front() else {
+                        break;
+                    };
+                    if let Some(old) = self.ram_entries.remove(&evict) {
+                        self.total_ram_bytes = self.total_ram_bytes.saturating_sub(old.ram_len());
+                    }
+                }
+                self.total_ram_bytes = self.total_ram_bytes.saturating_add(len);
+                self.ram_entries.insert(idx, data);
+                self.order.push_back(idx);
+            }
+        }
+    }
+
+    fn cancel_inflight(&mut self, idx: usize) {
+        self.inflight.remove(&idx);
+    }
+}
+
+/// On-demand virtual `RomFS` storage over a memory-mapped `.nup` container.
+///
+/// Serves the synthesized `RomFS` header/hash/metadata tables directly from
+/// RAM, raw uncompressed file extents zero-copy from the mapped `.nup` bytes,
+/// small/medium Zstd/LZ4 extents through a bounded RAM LRU cache, and large
+/// compressed archives (`> 128 MiB`) through ephemeral memory-mapped temp files.
+pub struct NupRomFsStorage {
+    location: NupRomFsLocation,
+    package: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    cache: parking_lot::Mutex<NupExtentCache>,
+}
+
+impl NupRomFsStorage {
+    /// Build on-demand virtual `RomFS` storage for a `.nup` package.
+    #[must_use]
+    pub fn new(location: NupRomFsLocation, package: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
+        let total_ram =
+            usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
+                .unwrap_or(16 * 1024 * 1024 * 1024);
+        let max_bytes = (total_ram / 8).clamp(512 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+        Self::with_cache_limits(location, package, max_bytes, NUP_DISK_CACHE_THRESHOLD_BYTES)
+    }
+
+    /// Build on-demand virtual `RomFS` storage with explicit RAM LRU budget and
+    /// disk-backed streaming threshold (primarily for deterministic testing).
+    #[must_use]
+    pub fn with_cache_limits(
+        location: NupRomFsLocation,
+        package: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        max_ram_bytes: usize,
+        disk_threshold: u64,
+    ) -> Self {
+        Self {
+            location,
+            package,
+            cache: parking_lot::Mutex::new(NupExtentCache::new(max_ram_bytes, disk_threshold)),
+        }
+    }
+}
+
+impl DataStorage for NupRomFsStorage {
+    fn size(&self) -> u64 {
+        self.location.layout.total_size
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
+        let layout = &self.location.layout;
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if offset.saturating_add(len) > layout.total_size {
+            return false;
+        }
+        let whole: &[u8] = (*self.package).as_ref();
+        let mut cur = offset;
+        let mut dst_pos = 0usize;
+
+        // 1. Synthesized RomFS header + hash/metadata tables in RAM.
+        if cur < layout.data_offset {
+            let hdr_end = layout.data_offset.min(offset + len);
+            let take = usize::try_from(hdr_end - cur).unwrap_or(0);
+            let src_start = usize::try_from(cur).unwrap_or(0);
+            let Some(src) = layout.header_and_tables.get(src_start..src_start + take) else {
+                return false;
+            };
+            buf[dst_pos..dst_pos + take].copy_from_slice(src);
+            cur = hdr_end;
+            dst_pos += take;
+        }
+
+        // 2. Virtual file data region backed by `.nup` extents.
+        let extents = &layout.extents;
+        while dst_pos < buf.len() {
+            let rem = buf.len() - dst_pos;
+            let idx = extents.partition_point(|e| e.virt_offset <= cur);
+            if idx > 0 {
+                let ext_idx = idx - 1;
+                let ext = &extents[ext_idx];
+                let ext_end = ext.virt_offset.saturating_add(ext.size);
+                if cur < ext_end {
+                    let take = usize::try_from((ext_end - cur).min(rem as u64)).unwrap_or(0);
+                    let rel = usize::try_from(cur - ext.virt_offset).unwrap_or(0);
+                    match ext.codec {
+                        NupCodec::Raw => {
+                            let Ok(base_off) = usize::try_from(ext.extent_offset) else {
+                                return false;
+                            };
+                            let Some(src) = whole.get(base_off + rel..base_off + rel + take) else {
+                                return false;
+                            };
+                            buf[dst_pos..dst_pos + take].copy_from_slice(src);
+                        }
+                        NupCodec::Zstd | NupCodec::Lz4Block => {
+                            let (hit_or_slot, disk_threshold) = {
+                                let mut cache = self.cache.lock();
+                                let thresh = cache.disk_threshold;
+                                let res = cache
+                                    .get(ext_idx)
+                                    .map_or_else(|| Err(cache.acquire_inflight(ext_idx)), Ok);
+                                drop(cache);
+                                (res, thresh)
+                            };
+                            let plain = match hit_or_slot {
+                                Ok(hit) => hit,
+                                Err(slot) => {
+                                    let mut slot_guard = slot.lock();
+                                    if let Some(hit) = slot_guard.as_ref() {
+                                        Arc::clone(hit)
+                                    } else {
+                                        let cached = if ext.size > disk_threshold {
+                                            if let Some(mapped) =
+                                                DiskCachedExtent::create_from_extent(
+                                                    whole,
+                                                    ext.extent_offset,
+                                                    ext.extent_size,
+                                                    ext.size,
+                                                    ext.codec,
+                                                )
+                                            {
+                                                CachedNupExtent::Disk(mapped)
+                                            } else {
+                                                let Ok(dec) = read_nup_extent(
+                                                    whole,
+                                                    ext.extent_offset,
+                                                    ext.extent_size,
+                                                    ext.size,
+                                                    ext.codec,
+                                                ) else {
+                                                    self.cache.lock().cancel_inflight(ext_idx);
+                                                    return false;
+                                                };
+                                                CachedNupExtent::Ram(dec)
+                                            }
+                                        } else {
+                                            let Ok(dec) = read_nup_extent(
+                                                whole,
+                                                ext.extent_offset,
+                                                ext.extent_size,
+                                                ext.size,
+                                                ext.codec,
+                                            ) else {
+                                                self.cache.lock().cancel_inflight(ext_idx);
+                                                return false;
+                                            };
+                                            CachedNupExtent::Ram(dec)
+                                        };
+                                        let arc = Arc::new(cached);
+                                        *slot_guard = Some(Arc::clone(&arc));
+                                        drop(slot_guard);
+                                        self.cache.lock().insert(ext_idx, Arc::clone(&arc));
+                                        arc
+                                    }
+                                }
+                            };
+                            if !plain
+                                .read_at(cur - ext.virt_offset, &mut buf[dst_pos..dst_pos + take])
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    cur = cur.saturating_add(take as u64);
+                    dst_pos += take;
+                    continue;
+                }
+            }
+
+            // Alignment padding gap between files (or trailing padding).
+            let next_start = extents
+                .get(idx)
+                .map_or(layout.total_size, |e| e.virt_offset);
+            let gap = usize::try_from(next_start.saturating_sub(cur).min(rem as u64)).unwrap_or(0);
+            if gap == 0 {
+                return false;
+            }
+            buf[dst_pos..dst_pos + gap].fill(0);
+            cur = cur.saturating_add(gap as u64);
+            dst_pos += gap;
+        }
+
+        true
+    }
+}
+
 /// Load an application from an NSP package's bytes (typically a memory-mapped
 /// file), laying out its program `ExeFS` at guest base `base`.
 ///
@@ -684,6 +1157,7 @@ pub fn load_application_from_nsp_at_index(
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs: None,
+        nup_romfs: None,
         control,
         icon_jpeg,
     })
@@ -782,6 +1256,7 @@ pub fn load_application_from_xci_at_index(
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs: None,
+        nup_romfs: None,
         control,
         icon_jpeg,
     })
@@ -870,6 +1345,7 @@ pub fn load_application_from_nsz_at_index(
             ncz_romfs: None,
             bktr_romfs: None,
             slice_romfs: None,
+            nup_romfs: None,
             control,
             icon_jpeg,
         });
@@ -918,6 +1394,7 @@ pub fn load_application_from_nsz_at_index(
         ncz_romfs,
         bktr_romfs: None,
         slice_romfs: None,
+        nup_romfs: None,
         control,
         icon_jpeg,
     })
@@ -951,6 +1428,7 @@ pub fn load_application_from_nro(
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs,
+        nup_romfs: None,
         control,
         icon_jpeg,
     })
@@ -975,8 +1453,76 @@ pub fn load_application_from_nso(
         ncz_romfs: None,
         bktr_romfs: None,
         slice_romfs: None,
+        nup_romfs: None,
         control: None,
         icon_jpeg: None,
+    })
+}
+
+/// Load an application from a Switch / Switch 2 `.nup` (`NUP\x01`) unencrypted
+/// multi-package container, merging any bundled base + update `ExeFS`, `RomFS`,
+/// and TLV metadata (`control.nacp`, icon, `main.npdm`).
+///
+/// # Errors
+///
+/// Returns [`AppLoadError::Nup`] or [`AppLoadError::Loader`] if the container
+/// TOC, `ExeFS` `NSO`s, or virtual `RomFS` layout are malformed.
+pub fn load_application_from_nup(
+    nup_data: &[u8],
+    base: u64,
+) -> Result<ApplicationImage, AppLoadError> {
+    let nup = Nup::read(nup_data).map_err(|e| AppLoadError::Nup(e.to_string()))?;
+    let meta = nup.merged_metadata(nup_data);
+    let mut exefs_entries = nup
+        .read_merged_exefs_entries(nup_data)
+        .map_err(|e| AppLoadError::Nup(e.to_string()))?;
+    if !exefs_entries.iter().any(|(name, _)| name == "main.npdm") {
+        if let Some(npdm_bytes) = meta.npdm.clone() {
+            exefs_entries.push(("main.npdm".to_owned(), npdm_bytes));
+        }
+    }
+    let mut program = ProgramImage::from_exefs_entries(&exefs_entries, base, &[])?;
+    let title_id = nup
+        .application_title_id()
+        .filter(|&id| id != 0)
+        .unwrap_or(program.title_id);
+    if program.title_id == 0 {
+        program.title_id = title_id;
+    }
+    let nup_romfs = nup
+        .build_merged_virtual_romfs_layout()
+        .map_err(|e| AppLoadError::Nup(e.to_string()))?
+        .map(|layout| NupRomFsLocation {
+            layout: Arc::new(layout),
+        });
+    let control = meta
+        .nacp
+        .as_deref()
+        .filter(|b| Nacp::looks_plaintext(b))
+        .and_then(|b| Nacp::from_bytes(b).ok())
+        .or_else(|| {
+            (meta.title_name.is_some()
+                || meta.publisher.is_some()
+                || meta.display_version.is_some())
+            .then(|| {
+                Nacp::from_metadata(
+                    meta.title_name.as_deref(),
+                    meta.publisher.as_deref(),
+                    meta.display_version.as_deref(),
+                )
+            })
+        });
+    Ok(ApplicationImage {
+        program,
+        title_id,
+        romfs: None,
+        romfs_from_update: false,
+        ncz_romfs: None,
+        bktr_romfs: None,
+        slice_romfs: None,
+        nup_romfs,
+        control,
+        icon_jpeg: meta.icon,
     })
 }
 
@@ -1269,6 +1815,7 @@ pub fn load_application_with_update_at_index(
         ncz_romfs,
         bktr_romfs,
         slice_romfs: None,
+        nup_romfs: None,
         control: upd_control.or(base_app.control),
         icon_jpeg: upd_icon.or(base_app.icon_jpeg),
     })
@@ -1292,7 +1839,54 @@ pub fn scan_package_metadata(
         .unwrap_or("Unknown")
         .to_owned();
 
-    match ext.as_str() {
+    let ext_str = if data.get(0..4) == Some(NUP_MAGIC.as_slice()) {
+        "nup"
+    } else {
+        ext.as_str()
+    };
+
+    match ext_str {
+        "nup" => {
+            let nup = Nup::read(data).ok()?;
+            let meta = nup.merged_metadata(data);
+            let title_id = nup.application_title_id().unwrap_or(0);
+            let nacp = meta.nacp.as_deref().and_then(|b| Nacp::from_bytes(b).ok());
+            let name = meta
+                .title_name
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    nacp.as_ref()
+                        .and_then(Nacp::first_named_title)
+                        .map(|t| t.name.clone())
+                })
+                .unwrap_or(fallback_name);
+            let publisher = meta
+                .publisher
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    nacp.as_ref()
+                        .and_then(Nacp::first_named_title)
+                        .map(|t| t.publisher.clone())
+                })
+                .unwrap_or_default();
+            let display_version = meta
+                .display_version
+                .filter(|s| !s.is_empty())
+                .or_else(|| nacp.as_ref().map(|n| n.display_version().to_owned()))
+                .unwrap_or_default();
+            Some(TitleMetadata {
+                title_id,
+                name,
+                publisher,
+                display_version,
+                format: if title_id >= 0x0400_0000_0000_0000 {
+                    "NUP (S2)"
+                } else {
+                    "NUP"
+                },
+                icon_jpeg: meta.icon,
+            })
+        }
         "nro" => {
             let nro = Nro::read(data).ok()?;
             let assets = nro.assets(data);
@@ -2002,5 +2596,292 @@ mod tests {
                 update_title_id: 0x0100_0010_19f6_e800,
             }
         ));
+    }
+
+    #[test]
+    #[ignore = "manual: audits real Switch 2 .nup packages in $RYUJINX_TEST_S2ROMS"]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn verifies_real_switch2_nup_packages_and_audits_isa() {
+        use ryujinx_horizon::services::fs_proxy::DataStorage as _;
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::PathBuf;
+
+        fn collect_nups(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_nups(&p, out);
+                    } else if p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("nup"))
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+
+        let s2_dir = PathBuf::from(std::env::var("RYUJINX_TEST_S2ROMS").unwrap_or_else(|_| {
+            r"D:\Emulation\Handheld Emulation\Nintendo Switch Emulation\S2Roms".to_string()
+        }));
+        if !s2_dir.exists() {
+            eprintln!("S2Roms directory missing: {}", s2_dir.display());
+            return;
+        }
+
+        let mut nups = Vec::new();
+        collect_nups(&s2_dir, &mut nups);
+        nups.sort();
+        assert!(!nups.is_empty(), "expected at least one .nup in S2Roms");
+
+        let table = armeilleure::decoders::OpCodeTable::new_a64();
+
+        for path in &nups {
+            eprintln!("\n============================================================");
+            eprintln!("[NUP] {}", path.display());
+            let map = test_mmap(path);
+            let nup = ryujinx_libhac::package::Nup::read(&map).expect("parse NUP header/TOC");
+            assert!(nup.verify_toc_hash(&map), "TOC SHA-256 mismatch");
+            let meta = nup.merged_metadata(&map);
+            let tid = nup.application_title_id().unwrap_or(0);
+            let exefs = nup.read_merged_exefs_entries(&map).expect("merged exefs");
+            let total_romfs = nup.files().len();
+            eprintln!(
+                "  tid={tid:016x} packages={} toc_entries={total_romfs} exefs_files={:?} nacp={} npdm={} icon={}",
+                nup.packages().len(),
+                exefs
+                    .iter()
+                    .map(|(n, b)| (n.as_str(), b.len()))
+                    .collect::<Vec<_>>(),
+                meta.nacp.is_some(),
+                meta.npdm.is_some(),
+                meta.icon.is_some(),
+            );
+            if let Some(nacp_bytes) = &meta.nacp {
+                if let Ok(nacp) = ryujinx_libhac::nacp::Nacp::from_bytes(nacp_bytes) {
+                    let name = nacp.first_named_title().map(|t| t.name.clone());
+                    eprintln!("  NACP title={name:?} version={:?}", nacp.display_version());
+                }
+            }
+            if let Some(npdm_bytes) = &meta.npdm {
+                if let Ok(npdm) = ryujinx_libhac::npdm::Npdm::read(npdm_bytes) {
+                    eprintln!(
+                        "  NPDM title={:?} 64bit={} as_type={} sys_res={:#x} stack={:#x} prio={} core={}",
+                        npdm.title_name,
+                        npdm.is_64bit,
+                        npdm.address_space_type,
+                        npdm.system_resource_size,
+                        npdm.main_thread_stack_size,
+                        npdm.main_thread_priority,
+                        npdm.main_thread_core
+                    );
+                }
+            }
+
+            // Decompress & SHA-256 verify EVERY NSO module, and audit AArch64 opcodes + dynamic symbols.
+            let mut total_insts: u64 = 0;
+            let mut unknown_groups: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
+            let mut nvn_syms: BTreeSet<String> = BTreeSet::new();
+            let mut service_hints: BTreeSet<String> = BTreeSet::new();
+
+            for (name, raw) in &exefs {
+                if raw.len() >= 4 && &raw[..4] == b"NSO0" {
+                    let nso = ryujinx_libhac::nso::Nso::read(raw)
+                        .unwrap_or_else(|e| panic!("NSO::read failed on {name}: {e:?}"));
+                    let hash_ok = nso.verify_hashes();
+                    eprintln!(
+                        "  NSO {name:10} flags={:#04x} text={}B rodata={}B data={}B bss={}B hash_ok={hash_ok}",
+                        nso.flags,
+                        nso.text.data.len(),
+                        nso.rodata.data.len(),
+                        nso.data.data.len(),
+                        nso.bss_size
+                    );
+                    assert!(hash_ok, "SHA-256 hash check failed for {name}");
+
+                    for chunk in nso.text.data.chunks_exact(4) {
+                        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        total_insts += 1;
+                        let op = table.decode(0, word);
+                        if matches!(op, armeilleure::decoders::OpCode::Undefined(_)) {
+                            // Group by top 11 bits (`[31:21]`) + low bit pattern fingerprint.
+                            let key = (word >> 21) & 0x7FF;
+                            let entry = unknown_groups.entry(key).or_insert((0, word));
+                            entry.0 += 1;
+                        }
+                    }
+
+                    // Extract printable ASCII strings from `.rodata` to inspect imported symbols & services.
+                    for run in nso.rodata.data.split(|&b| !(0x20..=0x7E).contains(&b)) {
+                        if run.len() < 4 || run.len() > 96 {
+                            continue;
+                        }
+                        if let Ok(s) = std::str::from_utf8(run) {
+                            if s.starts_with("nvn")
+                                || s.starts_with("_ZN2nv")
+                                || s.starts_with("_ZN2nn2gs")
+                                || s.starts_with("_ZN2nn2vi")
+                                || s.starts_with("_ZN2nn3hid")
+                                || s.starts_with("_ZN2nn5audio")
+                                || s.starts_with("_ZN2nn6camera")
+                                || s.starts_with("_ZN2nn10streamplay")
+                                || s.starts_with("_ZN2nn5codec")
+                                || s.starts_with("_ZN2nn5album")
+                            {
+                                nvn_syms.insert(s.to_string());
+                            }
+                            if matches!(
+                                s,
+                                "aud:u"
+                                    | "auddmg:u"
+                                    | "audsmx:u"
+                                    | "banana"
+                                    | "chat:u"
+                                    | "ectx:aw"
+                                    | "imf"
+                                    | "mnpp:app"
+                                    | "stpl:u"
+                                    | "nvdrv"
+                                    | "nvdrv:a"
+                                    | "nvdrv:s"
+                                    | "nvdrv:t"
+                                    | "nvgem:c"
+                                    | "nvgem:cd"
+                                    | "nvmemp"
+                                    | "vi:u"
+                                    | "vi:s"
+                                    | "vi:m"
+                                    | "hid"
+                                    | "hid:sys"
+                                    | "audren:u"
+                                    | "audout:u"
+                                    | "audin:u"
+                                    | "cam:u"
+                                    | "nmouse"
+                            ) {
+                                service_hints.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut unk_sorted: Vec<(u64, u32, u32)> = unknown_groups
+                .into_iter()
+                .map(|(k, (cnt, sample))| (cnt, k, sample))
+                .collect();
+            unk_sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let total_unk: u64 = unk_sorted.iter().map(|x| x.0).sum();
+            eprintln!(
+                "  ISA audit: total_insts={total_insts} unknown={total_unk} ({:.3}%) unique_top11={}",
+                (total_unk as f64 / total_insts.max(1) as f64) * 100.0,
+                unk_sorted.len()
+            );
+            for (cnt, key, sample) in unk_sorted.iter().take(25) {
+                eprintln!("    top11={key:#05x} ({key:011b}) count={cnt:8} sample={sample:#010x}");
+            }
+            eprintln!(
+                "  Service string hits ({}): {:?}",
+                service_hints.len(),
+                service_hints
+            );
+            eprintln!(
+                "  NVN/SDK symbol hits ({}) sample: {:?}",
+                nvn_syms.len(),
+                nvn_syms.iter().take(40).collect::<Vec<_>>()
+            );
+
+            // Full application load + virtual RomFS mount verification.
+            let app = super::load_application_from_nup(&map, 0).expect("load_application_from_nup");
+            assert_eq!(app.title_id, tid);
+            let loc = app.nup_romfs.expect("NUP has virtual RomFS");
+            let storage = super::NupRomFsStorage::new(loc, map);
+            let mut hdr = [0u8; 8];
+            assert!(storage.read(0, &mut hdr));
+            assert_eq!(
+                u64::from_le_bytes(hdr),
+                0x50,
+                "Virtual RomFS header size 0x50"
+            );
+            eprintln!(
+                "  Virtual RomFS mounted OK: total_size={} MiB, entries={total_romfs}",
+                storage.size() / (1024 * 1024),
+            );
+        }
+    }
+
+    #[test]
+    fn nup_disk_mapped_extent_streams_zstd_and_cleans_up_on_drop() {
+        use super::{CachedNupExtent, NupRomFsLocation, NupRomFsStorage};
+        use ryujinx_horizon::services::fs_proxy::DataStorage;
+        use ryujinx_libhac::package::{NupCodec, VirtualRomFsExtent, VirtualRomFsLayout};
+        use std::sync::Arc;
+
+        // Build a valid RFC 8878 single-segment Zstd frame with one raw last
+        // block carrying 4096 deterministic bytes (tests the full Zstd stream
+        // decoder -> disk temp file -> seek_read/read_at -> Drop cleanup).
+        let plain: Vec<u8> = (0..4096u32)
+            .map(|i| ((i.wrapping_mul(37)) & 0xFF) as u8)
+            .collect();
+        let mut zstd_frame = Vec::with_capacity(4 + 1 + 2 + 3 + plain.len());
+        zstd_frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // Zstd magic
+        zstd_frame.push(0x60); // FHD: FCS_Field_Size=1 (2 bytes, +256), Single_Segment=1
+        zstd_frame.extend_from_slice(&u16::try_from(plain.len() - 256).unwrap().to_le_bytes());
+        let block_hdr: u32 = ((u32::try_from(plain.len()).unwrap()) << 3) | 1; // Last_Block=1, Raw=0
+        zstd_frame.extend_from_slice(&block_hdr.to_le_bytes()[..3]);
+        zstd_frame.extend_from_slice(&plain);
+
+        let extent = VirtualRomFsExtent {
+            virt_offset: 0x50,
+            size: u64::try_from(plain.len()).unwrap(),
+            extent_offset: 0,
+            extent_size: u64::try_from(zstd_frame.len()).unwrap(),
+            codec: NupCodec::Zstd,
+        };
+        let layout = VirtualRomFsLayout {
+            header_and_tables: vec![0xAA; 0x50],
+            data_offset: 0x50,
+            total_size: 0x50 + u64::try_from(plain.len()).unwrap(),
+            extents: vec![extent],
+        };
+        // Set `disk_threshold = 1024` so the 4096-byte Zstd extent takes the
+        // ephemeral disk-backed path rather than the RAM LRU.
+        let storage = NupRomFsStorage::with_cache_limits(
+            NupRomFsLocation {
+                layout: Arc::new(layout),
+            },
+            Arc::new(zstd_frame),
+            2048,
+            1024,
+        );
+
+        let mut slice1 = [0u8; 512];
+        assert!(storage.read(0x50 + 100, &mut slice1));
+        assert_eq!(&slice1[..], &plain[100..612]);
+
+        let mut slice2 = [0u8; 768];
+        assert!(storage.read(0x50 + 3000, &mut slice2));
+        assert_eq!(&slice2[..], &plain[3000..3768]);
+
+        // Verify the extent landed in `disk_entries` (not RAM) and capture its path.
+        let temp_path = {
+            let cache = storage.cache.lock();
+            assert_eq!(cache.ram_entries.len(), 0);
+            assert_eq!(cache.disk_entries.len(), 1);
+            match cache.disk_entries.get(&0).unwrap().as_ref() {
+                CachedNupExtent::Disk(d) => d.path.clone(),
+                CachedNupExtent::Ram(_) => panic!("expected disk-backed extent"),
+            }
+        };
+
+        // Dropping storage must close and remove the temp file cleanly on Windows & Unix.
+        drop(storage);
+        assert!(
+            !temp_path.exists(),
+            "ephemeral disk-backed NUP cache file {} was not cleaned up on drop",
+            temp_path.display()
+        );
     }
 }

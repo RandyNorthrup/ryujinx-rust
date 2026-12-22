@@ -68,6 +68,7 @@ fn read_segment(
     comp_off: usize,
     hash_off: usize,
     compressed: bool,
+    use_zbic: bool,
 ) -> Result<NsoSegment, NsoError> {
     let file_off = read_u32(data, seg_off).ok_or(NsoError::Truncated)? as usize;
     let memory_offset = read_u32(data, seg_off + 0x04).ok_or(NsoError::Truncated)?;
@@ -80,8 +81,12 @@ fn read_segment(
     let raw = data.get(file_off..end).ok_or(NsoError::Truncated)?;
 
     let decompressed = if compressed {
-        let out = lz4_flex::block::decompress(raw, decompressed_size)
-            .map_err(|_| NsoError::Decompress)?;
+        let out = if use_zbic || crate::zbic::is_zbic(raw) {
+            crate::zbic::decompress_zbic(raw, decompressed_size)
+                .map_err(|_| NsoError::Decompress)?
+        } else {
+            lz4_flex::block::decompress(raw, decompressed_size).map_err(|_| NsoError::Decompress)?
+        };
         if out.len() != decompressed_size {
             return Err(NsoError::Decompress);
         }
@@ -105,6 +110,9 @@ fn read_segment(
 impl Nso {
     /// Parses an NSO from the start of `data`, decompressing its segments.
     ///
+    /// Supports both Switch 1 LZ4-block segments and Switch 2 / HOS 22.0.0+
+    /// `ZBIC`-compressed segments (`flags & 0x80`).
+    ///
     /// # Errors
     ///
     /// Returns an [`NsoError`] if the magic is wrong, the data is truncated, or
@@ -117,10 +125,11 @@ impl Nso {
             return Err(NsoError::BadMagic);
         }
         let flags = read_u32(data, 0x0C).ok_or(NsoError::Truncated)?;
+        let use_zbic = flags & 0x80 != 0;
 
-        let text = read_segment(data, 0x10, 0x60, 0xA0, flags & 0x1 != 0)?;
-        let rodata = read_segment(data, 0x20, 0x64, 0xC0, flags & 0x2 != 0)?;
-        let segdata = read_segment(data, 0x30, 0x68, 0xE0, flags & 0x4 != 0)?;
+        let text = read_segment(data, 0x10, 0x60, 0xA0, flags & 0x1 != 0, use_zbic)?;
+        let rodata = read_segment(data, 0x20, 0x64, 0xC0, flags & 0x2 != 0, use_zbic)?;
+        let segdata = read_segment(data, 0x30, 0x68, 0xE0, flags & 0x4 != 0, use_zbic)?;
 
         let bss_size = read_u32(data, 0x3C).ok_or(NsoError::Truncated)?;
         let module_id = data

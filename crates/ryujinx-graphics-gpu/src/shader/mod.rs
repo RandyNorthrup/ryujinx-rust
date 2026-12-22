@@ -31,7 +31,7 @@ mod shader_specialization_state;
 mod transform_feedback_descriptor;
 
 pub use cached_shader_bindings::CachedShaderBindings;
-pub use cached_shader_program::CachedShaderProgram;
+pub use cached_shader_program::{AmpereMeshProgram, CachedShaderProgram};
 pub use cached_shader_stage::CachedShaderStage;
 pub use compute_shader_cache_hash_table::ComputeShaderCacheHashTable;
 pub use gpu_accessor::GpuAccessor;
@@ -43,7 +43,7 @@ pub use gpu_channel_pool_state::GpuChannelPoolState;
 pub use resource_counts::ResourceCounts;
 pub use shader_addresses::ShaderAddresses;
 pub use shader_as_compute::ShaderAsCompute;
-pub use shader_cache::ShaderCache;
+pub use shader_cache::{AmpereMeshKey, ShaderCache};
 pub use shader_cache_hash_table::{CachedGraphicsGuestCode, ShaderCacheHashTable};
 pub use shader_cache_state::ShaderCacheState;
 pub use shader_code_accessor::ShaderCodeAccessor;

@@ -95,7 +95,11 @@ pub fn vote(context: &mut EmitterContext) {
     }
 }
 
-fn emit_vote(context: &mut EmitterContext, vote_mode: VoteMode, pred: Operand) -> Operand {
+pub(crate) fn emit_vote(
+    context: &mut EmitterContext,
+    vote_mode: VoteMode,
+    pred: Operand,
+) -> Operand {
     let subgroup_size = context.gpu_accessor().query_host_subgroup_size();
 
     if subgroup_size <= 32 {
@@ -133,7 +137,7 @@ fn emit_vote(context: &mut EmitterContext, vote_mode: VoteMode, pred: Operand) -
     }
 }
 
-fn emit_ballot(context: &mut EmitterContext, pred: Operand) -> Operand {
+pub(crate) fn emit_ballot(context: &mut EmitterContext, pred: Operand) -> Operand {
     let subgroup_size = context.gpu_accessor().query_host_subgroup_size();
 
     if subgroup_size <= 32 {

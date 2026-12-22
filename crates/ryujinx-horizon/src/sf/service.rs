@@ -145,8 +145,16 @@ pub struct ServiceReply {
     /// Optional non-zero sleep duration (in nanoseconds) to apply to the calling
     /// guest thread in the kernel scheduler after writing the reply, releasing its
     /// virtual core without holding global IPC/kernel locks (used by blocking
-    /// services such as `bsd:u` `Poll` / `Select`).
+    /// services such as `bsd:u` `Poll` / `Select`, and as a safety timeout cap
+    /// when combined with [`defer_wait_event`](Self::defer_wait_event)).
     pub defer_sleep_ns: u64,
+    /// Optional event to park the calling guest thread on off-core in the kernel
+    /// scheduler after writing the reply (waking immediately when the event
+    /// signals, or when [`defer_sleep_ns`](Self::defer_sleep_ns) expires). Used
+    /// by blocking GPU fence waits (Switch 2 `GsvSyncptSession` failing-fence
+    /// fallback) so a guest thread waits out shader compilation without holding
+    /// global IPC/kernel locks or exhausting `nvnSyncWait` timeouts.
+    pub defer_wait_event: Option<super::event::ServiceEvent>,
 }
 
 impl ServiceReply {
@@ -236,6 +244,23 @@ pub trait IpcService: Send {
         None
     }
 
+    /// Standalone sub-sessions created during the most recent
+    /// [`dispatch`](Self::dispatch) that must be returned as **moved** session
+    /// handles (`move_handles`) even when the parent service runs inside a
+    /// CMIF domain. Default is none.
+    fn take_pending_sessions(&mut self) -> Vec<Box<dyn IpcService>> {
+        Vec::new()
+    }
+
+    /// Standalone sub-sessions created during the most recent
+    /// [`dispatch`](Self::dispatch) that must be returned as **copied** session
+    /// handles (`copy_handles`) even when the parent service runs inside a CMIF
+    /// domain (e.g. Switch 2 `ISelfController::GetGraphicsSupervisor`, which
+    /// returns `OutCopyHandle` to the TIPC `GsvUserSession`). Default is none.
+    fn take_pending_copy_sessions(&mut self) -> Vec<Box<dyn IpcService>> {
+        Vec::new()
+    }
+
     /// Waitable events created during the most recent [`dispatch`](Self::dispatch)
     /// (e.g. `GetAppletStateChangedEvent`), to be registered by the
     /// [`ServerManager`] which assigns each a real handle and appends it to the
@@ -243,6 +268,13 @@ pub trait IpcService: Send {
     ///
     /// [`ServerManager`]: super::server::ServerManager
     fn take_pending_events(&mut self) -> Vec<super::event::ServiceEvent> {
+        Vec::new()
+    }
+
+    /// Waitable events created during the most recent [`dispatch`](Self::dispatch)
+    /// that must be transferred as **move** handles (e.g. Switch 2 `GSV` TIPC
+    /// commands returning owned readable events). Default is none.
+    fn take_pending_move_events(&mut self) -> Vec<super::event::ServiceEvent> {
         Vec::new()
     }
 
@@ -312,9 +344,15 @@ pub fn dispatch_request(
     Ok((request.kind, reply))
 }
 
+/// HIPC message type at which **TIPC** (Tiny IPC) requests begin.
+const TIPC_COMMAND_BASE: u16 = 16;
+
 /// Like [`dispatch_request`], but for an already-parsed request, passing the
 /// caller's resolved `in_objects` and request-scoped guest `memory` to
 /// [`IpcService::dispatch_with_memory`].
+///
+/// Supports both CMIF (`request.kind < 16`, leading `SFCI` header) and TIPC
+/// (`request.kind >= 16`, command id `request.kind - 16` with raw input).
 ///
 /// Used by the [`ServerManager`] which parses the request once to resolve the
 /// input-object handles before dispatching.
@@ -323,18 +361,30 @@ pub fn dispatch_request(
 ///
 /// # Errors
 ///
-/// Returns [`DispatchError`] if the CMIF in-header is missing or malformed.
+/// Returns [`DispatchError`] if a CMIF request's in-header is missing or malformed.
 pub fn dispatch_parsed(
     service: &mut dyn IpcService,
     request: &HipcMessage,
     in_objects: &[&dyn IpcService],
     memory: Option<&dyn RequestMemory>,
 ) -> Result<(u16, ServiceReply), DispatchError> {
-    let header = CmifInHeader::parse(&request.raw_data)?;
+    let is_tipc = request.kind >= TIPC_COMMAND_BASE;
+    let (command_id, input) = if is_tipc {
+        (
+            u32::from(request.kind - TIPC_COMMAND_BASE),
+            request.raw_data.as_slice(),
+        )
+    } else {
+        let header = CmifInHeader::parse(&request.raw_data)?;
+        (
+            header.command_id,
+            &request.raw_data[cmif::CMIF_HEADER_SIZE..],
+        )
+    };
     let reply = {
         let ctx = ServiceContext {
-            command_id: header.command_id,
-            input: &request.raw_data[cmif::CMIF_HEADER_SIZE..],
+            command_id,
+            input,
             request,
         };
         service.dispatch_with_memory(&ctx, in_objects, memory)
@@ -342,11 +392,36 @@ pub fn dispatch_parsed(
     if reply.result == crate::services::UNKNOWN_COMMAND {
         tracing::warn!(
             service = service.service_type_name(),
-            command_id = header.command_id,
+            protocol = if is_tipc { "tipc" } else { "cmif" },
+            command_id,
+            input_len = input.len(),
+            send_bufs = request.send_buffers.len(),
+            recv_bufs = request.recv_buffers.len(),
+            copy_handles = request.copy_handles.len(),
+            move_handles = request.move_handles.len(),
             "unimplemented IPC command"
         );
     }
     Ok((request.kind, reply))
+}
+
+/// Encode a [`ServiceReply`] into a **TIPC** HIPC reply packet (`kind = 0`,
+/// raw data = `result` followed immediately by `output`, with any copy/move
+/// handles in the special header).
+#[must_use]
+pub fn encode_tipc_reply(reply: &ServiceReply) -> Vec<u8> {
+    let mut raw_data = Vec::with_capacity(4 + reply.output.len());
+    raw_data.extend_from_slice(&reply.result.to_le_bytes());
+    raw_data.extend_from_slice(&reply.output);
+    HipcMessage {
+        kind: 0,
+        raw_data,
+        copy_handles: reply.copy_handles.clone(),
+        move_handles: reply.move_handles.clone(),
+        send_pid: None,
+        ..HipcMessage::default()
+    }
+    .encode()
 }
 
 /// Encode a [`ServiceReply`] into a HIPC reply packet of the given `kind`.

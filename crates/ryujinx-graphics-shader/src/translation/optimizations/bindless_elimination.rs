@@ -958,6 +958,12 @@ fn is_bindless_handle_expr_allowed(
         {
             return true;
         }
+        // `global_to_storage` lowers `LDG` to helper calls (`BdaGlobalLoad*` or
+        // multi-target `LoadStorageBuffer*`); allow dynamic bindless handles
+        // loaded through those calls to resolve against the texture/sampler pool.
+        if op.inst == Instruction::CALL {
+            return true;
+        }
         if op.inst == Instruction::COPY && op.sources_count() == 1 {
             return is_bindless_handle_expr_allowed(
                 *op.source(0),

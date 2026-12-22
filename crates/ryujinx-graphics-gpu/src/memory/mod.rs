@@ -3,6 +3,8 @@
 
 //! GPU memory management -- buffers, virtual memory, caching.
 
+/// GPU-resident 2-level Host-BDA page table for `PhysicalStorageBuffer64`.
+pub mod bda_page_table;
 /// GPU buffer -- core type for vertex/index/uniform/storage data.
 pub mod buffer;
 mod buffer_backing_state;

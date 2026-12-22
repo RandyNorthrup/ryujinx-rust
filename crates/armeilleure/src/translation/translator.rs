@@ -1694,4 +1694,51 @@ mod tests {
             assert_eq!(next_pc, 0x9000);
         }
     }
+
+    #[test]
+    fn fabs_and_fneg_vector_fp32_fp64_fp16() {
+        // Verify FP32 (4S), FP64 (2D), and FEAT_FP16 (4H/8H) vector FABS and FNEG
+        // never confuse bit 21 (which is 1 for ALL three) with bits[20:19]==11 (FP16).
+        // Input lanes deliberately set bit 15 / bit 47 so applying an FP16 mask to
+        // FP32/FP64 corrupts the mantissa and fails immediately.
+        const CODE: [u32; 7] = [
+            0x4EA0_F801, // FABS V1.4S, V0.4S
+            0x6EA0_F802, // FNEG V2.4S, V0.4S
+            0x4EE0_F803, // FABS V3.2D, V0.2D
+            0x6EE0_F804, // FNEG V4.2D, V0.2D
+            0x4EF8_F805, // FABS V5.8H, V0.8H
+            0x6EF8_F806, // FNEG V6.8H, V0.8H
+            0xD65F_03C0, // RET
+        ];
+        let translator = Translator::new();
+        let func = translator
+            .translate_function(0x5000, true, reader(0x5000, &CODE))
+            .expect("translate FABS/FNEG vector test");
+
+        let ctx = NativeContext::new();
+        // V0 = [0xBF80_8000 (-1.00390625f), 0x3F80_8000 (+1.00390625f),
+        //       0x8000_0000 (-0.0f),        0x3F80_0000 (+1.0f)]
+        let lo = (0x3F80_8000u64 << 32) | 0xBF80_8000u64;
+        let hi = (0x3F80_0000u64 << 32) | 0x8000_0000u64;
+        let v0 = u128::from(lo) | (u128::from(hi) << 64);
+        ctx.set_v(0, v0);
+        ctx.set_x(30, 0x9000);
+
+        // SAFETY: `ctx` is live and `func` was compiled with the matching ABI.
+        let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+        assert_eq!(next_pc, 0x9000);
+
+        // FABS.4S clears bit 31 only (preserves bit 15).
+        assert_eq!(ctx.get_v(1), v0 & 0x7FFF_FFFF_7FFF_FFFF_7FFF_FFFF_7FFF_FFFF);
+        // FNEG.4S flips bit 31 only (preserves bit 15).
+        assert_eq!(ctx.get_v(2), v0 ^ 0x8000_0000_8000_0000_8000_0000_8000_0000);
+        // FABS.2D clears bit 63 only.
+        assert_eq!(ctx.get_v(3), v0 & 0x7FFF_FFFF_FFFF_FFFF_7FFF_FFFF_FFFF_FFFF);
+        // FNEG.2D flips bit 63 only.
+        assert_eq!(ctx.get_v(4), v0 ^ 0x8000_0000_0000_0000_8000_0000_0000_0000);
+        // FABS.8H clears bit 15 of every 16-bit lane.
+        assert_eq!(ctx.get_v(5), v0 & 0x7FFF_7FFF_7FFF_7FFF_7FFF_7FFF_7FFF_7FFF);
+        // FNEG.8H flips bit 15 of every 16-bit lane.
+        assert_eq!(ctx.get_v(6), v0 ^ 0x8000_8000_8000_8000_8000_8000_8000_8000);
+    }
 }

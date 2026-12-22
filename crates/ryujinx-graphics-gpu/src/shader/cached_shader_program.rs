@@ -5,11 +5,36 @@
 
 use std::sync::Arc;
 
-use ryujinx_graphics_gal::Program;
+use ryujinx_graphics_gal::{PrimitiveTopology, Program};
 
 use crate::shader::{
     CachedShaderBindings, CachedShaderStage, ShaderAsCompute, ShaderSpecializationState,
 };
+
+/// Compiled Ampere (`NVC797`) Task + Mesh compute-emulated pipeline metadata.
+#[derive(Clone)]
+pub struct AmpereMeshProgram {
+    /// Optional Task (Mesh Init) compute shader.
+    pub task_as_compute: Option<ShaderAsCompute>,
+    /// Mesh compute shader.
+    pub mesh_as_compute: ShaderAsCompute,
+    /// Rasterization primitive topology emitted to the passthrough VS.
+    pub out_topology: PrimitiveTopology,
+    /// Maximum vertices per Mesh workgroup.
+    pub max_vertices: u32,
+    /// Maximum primitives per Mesh workgroup.
+    pub max_primitives: u32,
+    /// Vertices per output primitive (`1`, `2`, or `3`).
+    pub indices_per_prim: u32,
+    /// Flat `u32` words per emitted corner vertex in `SB 0`.
+    pub record_words: u32,
+    /// Task -> Mesh payload stride in `u32` words in `SB 2`.
+    pub payload_stride_words: u32,
+    /// Clip distances written by the Mesh shader (`0..8`).
+    pub clip_distances_written: u8,
+    /// Whether the Mesh shader outputs `gl_Layer`.
+    pub uses_rt_layer: bool,
+}
 
 /// A compiled shader program with its specialization state and cached bindings.
 ///
@@ -22,12 +47,16 @@ pub struct CachedShaderProgram {
     pub vertex_as_compute: Option<ShaderAsCompute>,
     /// Optional geometry shader converted to compute.
     pub geometry_as_compute: Option<ShaderAsCompute>,
+    /// Optional Ampere Task+Mesh compute-emulated pipeline.
+    pub ampere_mesh: Option<AmpereMeshProgram>,
     /// GPU state used to create this version of the shader.
     pub specialization_state: ShaderSpecializationState,
     /// Compiled shader for each shader stage.
     pub shaders: Vec<Option<CachedShaderStage>>,
     /// Cached shader bindings, ready for placing into the bindings manager.
     pub bindings: CachedShaderBindings,
+    /// Whether any stage in this program uses BDA 2-level page-table global memory ops.
+    pub uses_global_bda: bool,
 }
 
 impl CachedShaderProgram {
@@ -42,14 +71,22 @@ impl CachedShaderProgram {
         let mut spec_state = specialization_state;
         spec_state.prepare(&shaders);
         let bindings = CachedShaderBindings::new(is_compute, &shaders);
+        let uses_global_bda = shaders.iter().any(|stage| {
+            stage
+                .as_ref()
+                .and_then(|s| s.info.as_ref())
+                .is_some_and(|i| i.uses_global_bda)
+        });
 
         Self {
             host_program,
             vertex_as_compute: None,
             geometry_as_compute: None,
+            ampere_mesh: None,
             specialization_state: spec_state,
             shaders,
             bindings,
+            uses_global_bda,
         }
     }
 
@@ -65,6 +102,25 @@ impl CachedShaderProgram {
         let mut program = Self::new(host_program, specialization_state, shaders);
         program.vertex_as_compute = vertex_as_compute;
         program.geometry_as_compute = geometry_as_compute;
+        program
+    }
+
+    /// Creates a new cached shader program backed by an Ampere Task/Mesh compute pipeline.
+    #[must_use]
+    pub fn with_ampere_mesh(
+        host_program: Arc<dyn Program>,
+        ampere_mesh: AmpereMeshProgram,
+        specialization_state: ShaderSpecializationState,
+        shaders: Vec<Option<CachedShaderStage>>,
+    ) -> Self {
+        let mut program = Self::new(host_program, specialization_state, shaders);
+        let mesh_bda = ampere_mesh.mesh_as_compute.info.uses_global_bda
+            || ampere_mesh
+                .task_as_compute
+                .as_ref()
+                .is_some_and(|t| t.info.uses_global_bda);
+        program.uses_global_bda |= mesh_bda;
+        program.ampere_mesh = Some(ampere_mesh);
         program
     }
 }

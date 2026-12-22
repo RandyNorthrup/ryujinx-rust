@@ -537,6 +537,10 @@ impl ShaderSpecializationState {
     ) -> bool {
         if compute_state.has_unaligned_storage_buffer
             != self.compute_state.has_unaligned_storage_buffer
+            || compute_state.shared_memory_size != self.compute_state.shared_memory_size
+            || compute_state.local_size_x != self.compute_state.local_size_x
+            || compute_state.local_size_y != self.compute_state.local_size_y
+            || compute_state.local_size_z != self.compute_state.local_size_z
         {
             return false;
         }

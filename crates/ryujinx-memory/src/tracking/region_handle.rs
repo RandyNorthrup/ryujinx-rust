@@ -15,9 +15,9 @@
 //! C# `RegionHandle.Dispose`, unlinking the state from all regions.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use super::MemoryTrackingInner;
 use super::concurrent_bitmap::ConcurrentBitmap;
@@ -46,6 +46,41 @@ pub type SharedRegionSignal = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// Shared (clonable) form of a precise region signal callback.
 type SharedPreciseRegionSignal = Arc<dyn Fn(u64, u64, bool) -> bool + Send + Sync>;
+
+/// A `pre_action` work item prepared under `tracking_lock` and executed (or
+/// awaited, when another thread already popped the action) outside
+/// `tracking_lock` so blocking GPU readbacks never stall `GPU.MainThread`.
+pub struct UnlockedPreAction {
+    handle: Arc<RegionHandleState>,
+    action: Option<(SharedRegionSignal, u64, u64)>,
+}
+
+impl UnlockedPreAction {
+    /// Execute the popped `pre_action` (with panic-safe in-flight completion)
+    /// or wait until the thread running it finishes.
+    pub fn run(self) {
+        if let Some((action, addr, sz)) = self.action {
+            struct FlightGuard(Arc<RegionHandleState>);
+            impl Drop for FlightGuard {
+                fn drop(&mut self) {
+                    let mut count = self.0.pre_action_done.0.lock();
+                    *count = count.saturating_sub(1);
+                    self.0.pre_action_in_flight.fetch_sub(1, Ordering::AcqRel);
+                    if *count == 0 {
+                        self.0.pre_action_done.1.notify_all();
+                    }
+                }
+            }
+            let _guard = FlightGuard(Arc::clone(&self.handle));
+            action(addr, sz);
+        } else {
+            let mut count = self.handle.pre_action_done.0.lock();
+            while *count > 0 {
+                self.handle.pre_action_done.1.wait(&mut count);
+            }
+        }
+    }
+}
 
 /// The dirty flag location: a bit inside a (possibly shared) bitmap.
 ///
@@ -95,6 +130,12 @@ pub struct RegionHandleState {
     /// `required_permission` never touches the `pre_action` mutex (which may
     /// be held by `register_action` while it recomputes protection).
     has_pre_action: AtomicBool,
+    /// Number of threads currently executing a popped `pre_action` outside
+    /// `tracking_lock`. Keeps `required_permission()` at `NONE` until every
+    /// in-flight flush completes and lets concurrent faulting threads wait
+    /// without holding the global `tracking_lock`.
+    pre_action_in_flight: AtomicU32,
+    pre_action_done: (Mutex<u32>, Condvar),
     precise_action: Mutex<Option<SharedPreciseRegionSignal>>,
 
     /// Actions fired when the dirty flag transitions to set.
@@ -152,7 +193,9 @@ impl RegionHandleState {
             return MemoryPermission::READ_WRITE;
         }
 
-        if self.has_pre_action.load(Ordering::Acquire) {
+        if self.has_pre_action.load(Ordering::Acquire)
+            || self.pre_action_in_flight.load(Ordering::Acquire) != 0
+        {
             return MemoryPermission::NONE;
         }
 
@@ -173,6 +216,110 @@ impl RegionHandleState {
         }
         drop(guard);
         action
+    }
+
+    /// Whether this handle either has a pending `pre_action` or another thread
+    /// is currently running one unlocked.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_or_inflight_pre_action(&self) -> bool {
+        self.has_pre_action.load(Ordering::Acquire)
+            || self.pre_action_in_flight.load(Ordering::Acquire) != 0
+    }
+
+    /// Runs `precise_action` if present (under `tracking_lock`), returning
+    /// `true` if the precise action handled the access and regular signaling
+    /// should be skipped.
+    pub fn try_signal_precise_only(&self, address: u64, size: u64, write: bool) -> bool {
+        if !self.unmapped.load(Ordering::Acquire) {
+            let action = self.precise_action.lock().clone();
+            if let Some(action) = action {
+                if action(address, size, write) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Pops any pending `pre_action` (marking it in-flight under
+    /// `tracking_lock`) or detects an in-flight `pre_action` started by another
+    /// thread, returning a work item to execute/wait on after releasing
+    /// `tracking_lock`.
+    ///
+    /// When `full_region` is `true` (a hardware page-fault event where the OS
+    /// is about to lift `MemoryPermission::NONE` on the entire enclosing
+    /// `VirtualRegion`), any armed `pre_action` on this handle must fire across
+    /// `[real_address, real_end_address)` even if the faulting byte fell on a
+    /// sibling sub-page allocation in the same OS page — otherwise lifting page
+    /// protection would leave the handle's GPU data unflushed forever.
+    ///
+    /// When `full_region` is `false` (software host tracking event), a
+    /// non-overlapping access on the same page leaves `pre_action` armed so
+    /// subsequent reads of this handle still trigger the flush.
+    pub fn prepare_unlocked_pre_action(
+        self: &Arc<Self>,
+        address: u64,
+        size: u64,
+        full_region: bool,
+    ) -> Option<UnlockedPreAction> {
+        if self.unmapped.load(Ordering::Acquire) {
+            self.take_pre_action();
+            return None;
+        }
+
+        let (flush_addr, flush_size) = if full_region {
+            (self.real_address, self.real_size)
+        } else {
+            let max_address = address.max(self.real_address);
+            let min_end_address = address.saturating_add(size).min(self.real_end_address());
+            if min_end_address <= max_address {
+                return None;
+            }
+            (max_address, min_end_address - max_address)
+        };
+
+        if flush_size > 0 {
+            if let Some(action) = self.take_pre_action() {
+                let mut count = self.pre_action_done.0.lock();
+                *count += 1;
+                self.pre_action_in_flight.fetch_add(1, Ordering::Release);
+                drop(count);
+                return Some(UnlockedPreAction {
+                    handle: Arc::clone(self),
+                    action: Some((action, flush_addr, flush_size)),
+                });
+            }
+        }
+
+        if self.pre_action_in_flight.load(Ordering::Acquire) != 0 {
+            return Some(UnlockedPreAction {
+                handle: Arc::clone(self),
+                action: None,
+            });
+        }
+
+        None
+    }
+
+    /// Applies the write-dirtying half of [`Self::signal`] after any unlocked
+    /// `pre_action` has finished.
+    pub fn complete_write_signal(&self, write: bool) {
+        if self.unmapped.load(Ordering::Acquire) || !write {
+            return;
+        }
+        let old_dirty = self.dirty();
+        self.set_dirty(true);
+        if !old_dirty {
+            let callbacks = self.on_dirty.lock().clone();
+            for callback in &callbacks {
+                callback();
+            }
+        }
+        let parent = self.parent_signal.lock().clone();
+        if let Some(parent) = parent {
+            parent();
+        }
     }
 
     /// Signal that a memory action occurred within this handle's virtual
@@ -198,11 +345,12 @@ impl RegionHandleState {
             return;
         }
 
-        if let Some(action) = self.take_pre_action() {
-            // Limit the range to within this handle.
-            let max_address = address.max(self.real_address);
-            let min_end_address = (address + size).min(self.real_end_address());
-            if min_end_address > max_address {
+        // Limit the range to within this handle before consuming `pre_action`
+        // so non-overlapping accesses on the same OS page never discard it.
+        let max_address = address.max(self.real_address);
+        let min_end_address = address.saturating_add(size).min(self.real_end_address());
+        if min_end_address > max_address {
+            if let Some(action) = self.take_pre_action() {
                 action(max_address, min_end_address - max_address);
             }
         }
@@ -455,6 +603,8 @@ impl RegionHandle {
             is_volatile: AtomicBool::new(false),
             pre_action: Mutex::new(None),
             has_pre_action: AtomicBool::new(false),
+            pre_action_in_flight: AtomicU32::new(0),
+            pre_action_done: (Mutex::new(0), Condvar::new()),
             precise_action: Mutex::new(None),
             on_dirty: Mutex::new(Vec::new()),
             parent_signal: Mutex::new(None),
@@ -483,6 +633,19 @@ impl RegionHandle {
             region.add_handle(Arc::clone(&state));
         }
         *state.regions.lock() = all_regions;
+
+        // Re-check mapping state after publishing to `virtual_regions` so a
+        // concurrent lock-free `MemoryTracking::map`/`unmap` fast-path cannot
+        // slip past this handle unnoticed.
+        let mapped_now = tracking
+            .memory_manager
+            .is_range_mapped(real_address, real_size);
+        if mapped_now != mapped {
+            state.unmapped.store(!mapped_now, Ordering::Relaxed);
+            if mapped_now {
+                state.set_dirty(true);
+            }
+        }
 
         Self { state }
     }
@@ -571,6 +734,22 @@ impl RegionHandle {
     pub fn dirty_or_volatile(&self) -> bool {
         self.state.check_count.fetch_add(1, Ordering::Relaxed);
         self.state.is_volatile.load(Ordering::Relaxed) || self.state.dirty()
+    }
+
+    /// Whether this handle has been promoted to volatile mode.
+    #[inline]
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        self.state.is_volatile.load(Ordering::Relaxed)
+    }
+
+    /// Record a clean sequenced check without writing once `check_count` has
+    /// already reached `CHECK_COUNT_FOR_INFREQUENT`.
+    #[inline]
+    pub fn note_clean_check(&self) {
+        if self.state.check_count.load(Ordering::Relaxed) < CHECK_COUNT_FOR_INFREQUENT {
+            self.state.check_count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Set the parent write-notification callback.

@@ -32,4 +32,6 @@ pub struct TransformContext<'a> {
     pub stage: ShaderStage,
     /// Accumulated feature flags (mutable reference).
     pub used_features: &'a mut FeatureFlags,
+    /// Whether this shader was decoded from Ampere SM86/SM87 ISA (Switch 2).
+    pub is_ampere: bool,
 }

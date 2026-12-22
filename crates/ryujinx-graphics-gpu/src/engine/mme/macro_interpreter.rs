@@ -306,10 +306,11 @@ impl MacroInterpreter {
         let mut meth_incr = 0i32;
         let mut carry = false;
         let mut ignore_exit_flag = false;
-        let mut op_code: i32;
+        let mut op_code: i32 = 0;
         let mut pipe_op = code[0];
         let mut pc = 1usize;
         let mut exiting = false;
+        let mut steps = 0u32;
 
         #[inline]
         const fn gpr(gprs: &[i32; 8], idx: usize) -> i32 {
@@ -317,6 +318,10 @@ impl MacroInterpreter {
         }
 
         loop {
+            steps += 1;
+            if steps > 1_000_000 || pc >= code.len() {
+                break;
+            }
             let base_addr = pc - 1;
             op_code = pipe_op;
             pipe_op = code[pc];
@@ -455,6 +460,9 @@ impl MacroInterpreter {
 
                 if taken {
                     pc = (base_addr as i32 + (op_code >> 14)) as usize;
+                    if pc >= code.len() {
+                        break;
+                    }
                     if (op_code & 0x20) != 0 {
                         op_code = pipe_op;
                         pipe_op = code[pc];

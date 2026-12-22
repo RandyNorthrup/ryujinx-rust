@@ -28,6 +28,8 @@ pub enum ArbitrationType {
     DecrementAndWaitIfLessThan = 1,
     /// Block if `*address == value`.
     WaitIfEqual = 2,
+    /// Block if 64-bit `*address == value` (Horizon OS 19.0.0+).
+    WaitIfEqual64 = 3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,7 +105,9 @@ impl KAddressArbiter {
             ArbitrationType::DecrementAndWaitIfLessThan => {
                 (current_value < value, current_value < value)
             }
-            ArbitrationType::WaitIfEqual => (current_value == value, false),
+            ArbitrationType::WaitIfEqual | ArbitrationType::WaitIfEqual64 => {
+                (current_value == value, false)
+            }
         };
         if !condition {
             return Err(kernel_result::INVALID_STATE);

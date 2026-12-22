@@ -30,7 +30,8 @@ pub use address_space::{
     AddressSpaceConfig, AddressSpaceLayout, AddressSpaceType, PROGRAM_ADDRESS_SPACE_END,
     PROGRAM_CODE_BASE, create_user_address_space, program_address_space_layout,
     program_address_space_layout_32, program_address_space_layout_64_deprecated,
-    program_address_space_layout_64_deprecated_with_dram, program_address_space_layout_with_dram,
+    program_address_space_layout_64_deprecated_with_dram, program_address_space_layout_switch2,
+    program_address_space_layout_with_dram,
 };
 pub use attribute::MemoryAttribute;
 pub use block::KMemoryBlock;

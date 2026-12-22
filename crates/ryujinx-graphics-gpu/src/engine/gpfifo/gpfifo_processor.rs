@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use ryujinx_graphics_gal::Capabilities;
 
-use crate::engine::gpfifo::gpfifo_class::{FifoRegisterAction, GPFifoClass, SyncpointbAction};
+use crate::engine::gpfifo::gpfifo_class::{
+    FifoRegisterAction, GPFifoClass, SemaphoreAcquireMode, SyncpointbAction,
+};
 use crate::engine::gpfifo::{CompressedMethod, SecOp};
 use crate::engine::mme::MacroStartResult;
 use crate::memory::MemoryManager;
@@ -110,6 +112,8 @@ pub trait ProcessorContext {
     fn perform_deferred_draws(&self);
     /// Set shadow RAM control mode.
     fn set_shadow_ram_control(&self, control: i32);
+    /// Notify engines that this channel bound a Turing/Ampere (`0xC5xx`/`0xC7xx`) class.
+    fn set_ampere_mode(&self, _enabled: bool) {}
     /// Force all engine state dirty (channel switch).
     fn force_all_dirty(&self);
     /// Execute a macro on the engine associated with the given subchannel.
@@ -193,6 +197,46 @@ impl GPFifoProcessor {
         command_buffer: &[i32],
         ctx: &C,
     ) {
+        let _ = self.process_inner(
+            base_gpu_va,
+            command_buffer,
+            ctx,
+            SemaphoreAcquireMode::BlockingWait,
+            false,
+        );
+    }
+
+    /// Processes a command buffer cooperatively, returning `Some(resume_index)`
+    /// if the channel blocked on an unsatisfied cross-channel GPU semaphore
+    /// acquire and should yield to other channels before retrying at `resume_index`.
+    ///
+    /// When `force_first_sem` is `true`, the first unsatisfied semaphore acquire
+    /// is stepped past (deadlock timeout fallback) while subsequent ones remain
+    /// yieldable.
+    pub fn process_yieldable<C: ProcessorContext + ?Sized>(
+        &mut self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        ctx: &C,
+        force_first_sem: bool,
+    ) -> Option<usize> {
+        self.process_inner(
+            base_gpu_va,
+            command_buffer,
+            ctx,
+            SemaphoreAcquireMode::Yield,
+            force_first_sem,
+        )
+    }
+
+    fn process_inner<C: ProcessorContext + ?Sized>(
+        &mut self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        ctx: &C,
+        default_sem_mode: SemaphoreAcquireMode,
+        mut force_first_sem: bool,
+    ) -> Option<usize> {
         let mut index = 0;
         while index < command_buffer.len() {
             let command = command_buffer[index];
@@ -245,14 +289,24 @@ impl GPFifoProcessor {
                 }
 
                 let is_last = self.dma_state.method_count <= 1;
-                self.send(
+                let sem_mode = if force_first_sem {
+                    SemaphoreAcquireMode::ForceStep
+                } else {
+                    default_sem_mode
+                };
+                if self.send(
                     gpu_va,
                     self.dma_state.method,
                     command,
                     self.dma_state.sub_channel,
                     is_last,
+                    sem_mode,
+                    &mut force_first_sem,
                     ctx,
-                );
+                ) {
+                    ctx.flush_ubo_dirty();
+                    return Some(index);
+                }
 
                 if !self.dma_state.non_incrementing {
                     self.dma_state.method += 1;
@@ -283,14 +337,24 @@ impl GPFifoProcessor {
                         self.dma_state.non_incrementing = meth.sec_op() == SecOp::NonIncMethod;
                     }
                     SecOp::ImmdDataMethod => {
-                        self.send(
+                        let sem_mode = if force_first_sem {
+                            SemaphoreAcquireMode::ForceStep
+                        } else {
+                            default_sem_mode
+                        };
+                        if self.send(
                             gpu_va,
                             meth.method_address(),
                             meth.immd_data(),
                             meth.method_subchannel(),
                             true,
+                            sem_mode,
+                            &mut force_first_sem,
                             ctx,
-                        );
+                        ) {
+                            ctx.flush_ubo_dirty();
+                            return Some(index);
+                        }
                     }
                     _ => {}
                 }
@@ -300,6 +364,7 @@ impl GPFifoProcessor {
         }
 
         ctx.flush_ubo_dirty();
+        None
     }
 
     /// Tries to perform a fast Inline-to-Memory data update.
@@ -372,7 +437,11 @@ impl GPFifoProcessor {
     }
 
     /// Dispatches a single method write to the appropriate handler.
+    ///
+    /// Returns `true` if a FIFO semaphore acquire blocked and the caller
+    /// should yield without advancing past this command word.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn send<C: ProcessorContext + ?Sized>(
         &mut self,
         gpu_va: u64,
@@ -380,16 +449,47 @@ impl GPFifoProcessor {
         argument: i32,
         sub_channel: i32,
         is_last_call: bool,
+        sem_mode: SemaphoreAcquireMode,
+        force_first_sem: &mut bool,
         ctx: &C,
-    ) {
-        if offset < 0x60 {
-            // FIFO class registers.
-            let action = self.fifo_class.write(
+    ) -> bool {
+        static PB_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PB_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_PB_TRACE").is_some())
+            && !(0x60..0xe00).contains(&offset)
+        {
+            eprintln!(
+                "[gpu-meth] sub={sub_channel} off={offset:#x} (byte={:#x}) arg={:#010x} last={is_last_call}",
                 offset * 4,
+                argument as u32
+            );
+        }
+        if (0x56..=0x5a).contains(&offset) {
+            // Ampere 3D/Compute `SET_REPORT_SEMAPHORE_*` / `REPORT_SEMAPHORE_EXECUTE`
+            // (`0x0158..=0x0168`) belongs to the bound engine subchannel rather than
+            // the GPFIFO class (`GpFifoClassState` ends at `0x0124`).
+            ctx.write_subchannel(sub_channel, offset * 4, argument, &mut self.fifo_class);
+        } else if offset < 0x60 {
+            // FIFO class registers.
+            let byte_offset = offset * 4;
+            if self
+                .fifo_class
+                .is_memory_semaphore_release(byte_offset, argument)
+            {
+                ctx.create_host_sync_if_needed(HostSyncFlags::NONE);
+            }
+            let action = self.fifo_class.write_with_sem_mode(
+                byte_offset,
                 argument,
                 Some(ctx.memory_manager()),
                 ctx.get_timestamp(),
+                sem_mode,
             );
+            if action == FifoRegisterAction::SemaphoreBlocked {
+                return true;
+            }
+            if matches!(action, FifoRegisterAction::Semaphored) && *force_first_sem {
+                *force_first_sem = false;
+            }
             self.handle_fifo_action(action, ctx);
         } else if offset < 0xe00 {
             // Engine subchannel register write.
@@ -418,6 +518,7 @@ impl GPFifoProcessor {
                 ctx.perform_deferred_draws();
             }
         }
+        false
     }
 
     /// Handles the action returned by a FIFO class register write.
@@ -453,7 +554,12 @@ impl GPFifoProcessor {
             FifoRegisterAction::SetMmeShadowRamControl(control) => {
                 ctx.set_shadow_ram_control(control);
             }
-            FifoRegisterAction::Semaphored | FifoRegisterAction::None => {}
+            FifoRegisterAction::SetAmpereMode(enabled) => {
+                ctx.set_ampere_mode(enabled);
+            }
+            FifoRegisterAction::Semaphored
+            | FifoRegisterAction::SemaphoreBlocked
+            | FifoRegisterAction::None => {}
         }
     }
 }

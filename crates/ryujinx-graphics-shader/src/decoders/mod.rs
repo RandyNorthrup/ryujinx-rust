@@ -11,9 +11,11 @@ pub mod inst_decoders;
 #[allow(missing_docs)]
 pub mod operand_enums;
 
+pub mod ampere_op;
 pub mod block;
 pub mod decoded_program;
 pub mod decoder;
+pub mod decoder_ampere;
 pub mod inst_name;
 pub mod inst_op;
 pub mod inst_props;

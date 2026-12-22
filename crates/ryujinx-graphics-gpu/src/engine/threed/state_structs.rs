@@ -486,8 +486,11 @@ pub struct ShaderState {
     pub max_registers: i32,
     /// Shader stage type.
     pub shader_type: ShaderType,
+    /// Ampere 64-bit shader program GPU virtual address (`0x2014`/`0x2018`:
+    /// `NVC797_SET_PIPELINE_PROGRAM_ADDRESS_A/B`).
+    pub program_address: GpuVa,
     /// Padding to 64 bytes.
-    _pad: [u32; 11],
+    _pad: [u32; 9],
 }
 
 impl ShaderState {

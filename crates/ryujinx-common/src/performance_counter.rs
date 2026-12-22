@@ -13,8 +13,15 @@ use std::time::Instant;
 /// Lazily initialized epoch for relative timestamps.
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// Switch ARM generic timer frequency (`CNTFRQ_EL0` = 19.2 MHz).
-const SWITCH_CNTFRQ_HZ: u128 = 19_200_000;
+/// Switch 1 ARM generic timer frequency (`CNTFRQ_EL0` = 19.2 MHz).
+pub const SWITCH_CNTFRQ_HZ: u64 = 19_200_000;
+
+/// Switch 2 (`Ounce` / Tegra T239) ARM generic timer frequency (`CNTFRQ_EL0` = 31.25 MHz),
+/// matching `nn::os::GetSystemTickFrequency()`.
+pub const SWITCH2_CNTFRQ_HZ: u64 = 31_250_000;
+
+/// Active ARM generic timer frequency (`CNTFRQ_EL0`) for the running title.
+static SYSTEM_TICK_FREQ_HZ: AtomicU64 = AtomicU64::new(SWITCH_CNTFRQ_HZ);
 
 /// Sentinel stored in [`JIT_PAUSE_START_NS`] when no foreground JIT compile is active.
 const NOT_PAUSED: u64 = u64::MAX;
@@ -261,13 +268,41 @@ impl PerformanceCounter {
         SPEED_MULT_X1000.load(Ordering::Acquire)
     }
 
-    /// Unified monotonic 19.2 MHz Switch system counter shared by both
-    /// `MRS CNTPCT_EL0`/`CNTVCT_EL0` and `svcGetSystemTick`.
+    /// Configures the active ARM generic timer frequency (`CNTFRQ_EL0`):
+    /// [`SWITCH_CNTFRQ_HZ`] (`19.2 MHz`) for Switch 1 titles or
+    /// [`SWITCH2_CNTFRQ_HZ`] (`31.25 MHz`) for Switch 2 titles.
+    pub fn set_system_tick_frequency(freq_hz: u64) {
+        let clamped = if freq_hz == 0 {
+            SWITCH_CNTFRQ_HZ
+        } else {
+            freq_hz
+        };
+        SYSTEM_TICK_FREQ_HZ.store(clamped, Ordering::Release);
+    }
+
+    /// Returns the active ARM generic timer frequency (`CNTFRQ_EL0`) in Hz.
+    #[must_use]
+    pub fn system_tick_frequency() -> u64 {
+        SYSTEM_TICK_FREQ_HZ.load(Ordering::Acquire)
+    }
+
+    /// Converts guest-virtual nanoseconds to system counter ticks at `freq_hz`.
+    #[must_use]
+    pub fn ticks_from_nanoseconds(ns: u64, freq_hz: u64) -> u64 {
+        u64::try_from(
+            u128::from(ns).saturating_mul(u128::from(freq_hz)) / u128::from(Self::NANOS_PER_SECOND),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Unified monotonic Switch system counter (`19.2 MHz` on Switch 1, `31.25 MHz`
+    /// on Switch 2) shared by `MRS CNTPCT_EL0`/`CNTVCT_EL0` and `svcGetSystemTick`.
     #[must_use]
     pub fn guest_system_tick() -> u64 {
-        let ns = u128::from(Self::guest_elapsed_nanoseconds());
-        u64::try_from(ns.saturating_mul(SWITCH_CNTFRQ_HZ) / u128::from(Self::NANOS_PER_SECOND))
-            .unwrap_or(u64::MAX)
+        Self::ticks_from_nanoseconds(
+            Self::guest_elapsed_nanoseconds(),
+            Self::system_tick_frequency(),
+        )
     }
 
     /// Mark the calling thread as executing foreground Tier-0 JIT compilation.
@@ -432,6 +467,64 @@ pub mod perf_prof {
         pub gpu_sub0_cnt: u64,
         /// Total time spent in `ChannelProcessorContext::write_subchannel(0, ...)` (ns).
         pub gpu_sub0_ns: u64,
+        /// Vulkan hardware GPU execution time from `VK_QUERY_TYPE_TIMESTAMP` (ns).
+        pub vk_gpu_busy_ns: u64,
+        /// Number of `vkCmdBeginRenderPass` calls recorded.
+        pub vk_rp_begins: u64,
+        /// Number of `vkCmdEndRenderPass` calls recorded.
+        pub vk_rp_ends: u64,
+        /// Number of `Pipeline::barrier` / `command_buffer_barrier` calls.
+        pub vk_barriers_all: u64,
+        /// Number of `Pipeline::texture_barrier` / `texture_barrier_tiled` calls.
+        pub vk_barriers_tex: u64,
+        /// Number of buffer upload batch pre/post barriers.
+        pub vk_barriers_buf: u64,
+        /// Number of color target clears.
+        pub vk_clears_color: u64,
+        /// Number of depth-stencil target clears.
+        pub vk_clears_ds: u64,
+        /// Number of compute `vkCmdDispatch` calls.
+        pub vk_computes: u64,
+        /// Number of image copies/blits/resolves (`record_batched` transfer ops).
+        pub vk_img_transfers: u64,
+        /// Blocking `vkWaitForFences` breakdown by caller (ns): ring full, UAB cap, `wait_submission`, `flush_and_wait`, `wait_sync`.
+        pub vk_wait_ring_ns: u64,
+        /// Blocking `vkWaitForFences` in UAB descriptor headroom/reclaim (ns).
+        pub vk_wait_uab_ns: u64,
+        /// Blocking `vkWaitForFences` in `wait_submission` (ns).
+        pub vk_wait_sub_ns: u64,
+        /// Blocking `vkWaitForFences` in `flush_and_wait` (ns).
+        pub vk_wait_flush_ns: u64,
+        /// Blocking `vkWaitForFences` in `wait_sync` (ns).
+        pub vk_wait_sync_ns: u64,
+        /// Blocking `wait_timeline_value` in `BufferRegistry::get_data` / `read_quad` (ns).
+        pub vk_wait_buf_ns: u64,
+        /// Blocking `wait_timeline_value` in `AsyncCounterSpan::flush_and_resolve` (ns).
+        pub vk_wait_qry_ns: u64,
+        /// `end_render_pass` reason breakdown: `rt_change`, `buf_upload`, `cond_render`, compute, batched, flush.
+        pub vk_rpe_rt: u64,
+        /// `end_render_pass` caused by buffer upload batch.
+        pub vk_rpe_buf: u64,
+        /// `end_render_pass` caused by conditional rendering query copy.
+        pub vk_rpe_cond: u64,
+        /// `end_render_pass` caused by compute dispatch.
+        pub vk_rpe_comp: u64,
+        /// `end_render_pass` caused by `record_batched` (copies/blits/resolves).
+        pub vk_rpe_batched: u64,
+        /// `end_render_pass` caused by `NeedsMirrorFlush` in `execute_draw`.
+        pub vk_rpe_mirror: u64,
+        /// `end_render_pass` caused by query pool reset in `execute_draw`.
+        pub vk_rpe_query: u64,
+        /// `end_render_pass` caused by texture upload in `VulkanDevice`.
+        pub vk_rpe_tex_up: u64,
+        /// `end_render_pass` caused by buffer read/fill/copy.
+        pub vk_rpe_buf_cp: u64,
+        /// `end_render_pass` caused by command buffer flush / present / one-time submit.
+        pub vk_rpe_flush: u64,
+        /// `end_render_pass` caused by miscellaneous operations.
+        pub vk_rpe_other: u64,
+        /// Count of clears coalesced/executed via `LOAD_OP_CLEAR`.
+        pub vk_rp_fast_clears: u64,
     }
 
     static SHADER_TRANSLATE_NS: AtomicU64 = AtomicU64::new(0);
@@ -475,6 +568,35 @@ pub mod perf_prof {
     static VK_BUF_SET_GPU_CNT: AtomicU64 = AtomicU64::new(0);
     static GPU_SUB0_CNT: AtomicU64 = AtomicU64::new(0);
     static GPU_SUB0_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_GPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_RP_BEGINS: AtomicU64 = AtomicU64::new(0);
+    static VK_RP_ENDS: AtomicU64 = AtomicU64::new(0);
+    static VK_BARRIERS_ALL: AtomicU64 = AtomicU64::new(0);
+    static VK_BARRIERS_TEX: AtomicU64 = AtomicU64::new(0);
+    static VK_BARRIERS_BUF: AtomicU64 = AtomicU64::new(0);
+    static VK_CLEARS_COLOR: AtomicU64 = AtomicU64::new(0);
+    static VK_CLEARS_DS: AtomicU64 = AtomicU64::new(0);
+    static VK_COMPUTES: AtomicU64 = AtomicU64::new(0);
+    static VK_IMG_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_RING_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_UAB_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_SUB_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_FLUSH_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_BUF_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_WAIT_QRY_NS: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_RT: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_BUF: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_COND: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_COMP: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_BATCHED: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_MIRROR: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_QUERY: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_TEX_UP: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_BUF_CP: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_FLUSH: AtomicU64 = AtomicU64::new(0);
+    static VK_RPE_OTHER: AtomicU64 = AtomicU64::new(0);
+    static VK_RP_FAST_CLEARS: AtomicU64 = AtomicU64::new(0);
 
     /// Returns `true` when `RYUJINX_PERF_PROFILE` is set in the environment.
     #[inline]
@@ -666,6 +788,106 @@ pub mod perf_prof {
         GPU_SUB0_NS.fetch_add(ns, Ordering::Relaxed);
     }
 
+    /// Record Vulkan GPU hardware execution duration from timestamp queries (`ns`).
+    #[inline]
+    pub fn record_vk_gpu_busy(ns: u64) {
+        VK_GPU_BUSY_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Record a `vkCmdBeginRenderPass` call.
+    #[inline]
+    pub fn record_vk_rp_begin() {
+        VK_RP_BEGINS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a `vkCmdEndRenderPass` call.
+    #[inline]
+    pub fn record_vk_rp_end() {
+        VK_RP_ENDS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a global `Pipeline::barrier` call.
+    #[inline]
+    pub fn record_vk_barrier_all() {
+        VK_BARRIERS_ALL.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a `Pipeline::texture_barrier` / `texture_barrier_tiled` call.
+    #[inline]
+    pub fn record_vk_barrier_tex() {
+        VK_BARRIERS_TEX.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a buffer upload batch barrier.
+    #[inline]
+    pub fn record_vk_barrier_buf() {
+        VK_BARRIERS_BUF.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a color render-target clear.
+    #[inline]
+    pub fn record_vk_clear_color() {
+        VK_CLEARS_COLOR.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a depth-stencil render-target clear.
+    #[inline]
+    pub fn record_vk_clear_ds() {
+        VK_CLEARS_DS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a Vulkan compute dispatch.
+    #[inline]
+    pub fn record_vk_compute() {
+        VK_COMPUTES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a Vulkan image copy/blit/resolve transfer.
+    #[inline]
+    pub fn record_vk_img_transfer() {
+        VK_IMG_TRANSFERS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a blocking wait duration tagged by caller
+    /// (`0=ring, 1=uab, 2=sub, 3=flush, 4=sync, 5=buf, 6=qry`).
+    #[inline]
+    pub fn record_vk_wait_reason(reason: u8, ns: u64) {
+        match reason {
+            0 => VK_WAIT_RING_NS.fetch_add(ns, Ordering::Relaxed),
+            1 => VK_WAIT_UAB_NS.fetch_add(ns, Ordering::Relaxed),
+            2 => VK_WAIT_SUB_NS.fetch_add(ns, Ordering::Relaxed),
+            3 => VK_WAIT_FLUSH_NS.fetch_add(ns, Ordering::Relaxed),
+            4 => VK_WAIT_SYNC_NS.fetch_add(ns, Ordering::Relaxed),
+            5 => VK_WAIT_BUF_NS.fetch_add(ns, Ordering::Relaxed),
+            _ => VK_WAIT_QRY_NS.fetch_add(ns, Ordering::Relaxed),
+        };
+    }
+
+    /// Record a `LOAD_OP_CLEAR` fast-clear render pass begin.
+    #[inline]
+    pub fn record_vk_rp_fast_clear() {
+        VK_RP_FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an `end_render_pass` reason
+    /// (`0=rt, 1=buf, 2=cond, 3=comp, 4=batched, 5=mirror, 6=query, 7=tex_up, 8=buf_cp, 9=flush, 10=other`).
+    #[inline]
+    pub fn record_vk_rpe_reason(reason: u8) {
+        match reason {
+            0 => VK_RPE_RT.fetch_add(1, Ordering::Relaxed),
+            1 => VK_RPE_BUF.fetch_add(1, Ordering::Relaxed),
+            2 => VK_RPE_COND.fetch_add(1, Ordering::Relaxed),
+            3 => VK_RPE_COMP.fetch_add(1, Ordering::Relaxed),
+            4 => VK_RPE_BATCHED.fetch_add(1, Ordering::Relaxed),
+            5 => VK_RPE_MIRROR.fetch_add(1, Ordering::Relaxed),
+            6 => VK_RPE_QUERY.fetch_add(1, Ordering::Relaxed),
+            7 => VK_RPE_TEX_UP.fetch_add(1, Ordering::Relaxed),
+            8 => VK_RPE_BUF_CP.fetch_add(1, Ordering::Relaxed),
+            9 => VK_RPE_FLUSH.fetch_add(1, Ordering::Relaxed),
+            _ => VK_RPE_OTHER.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
     /// Capture a point-in-time snapshot of all profiler counters.
     #[must_use]
     pub fn snapshot() -> PerfSnapshot {
@@ -711,6 +933,35 @@ pub mod perf_prof {
             vk_buf_set_gpu_cnt: VK_BUF_SET_GPU_CNT.load(Ordering::Relaxed),
             gpu_sub0_cnt: GPU_SUB0_CNT.load(Ordering::Relaxed),
             gpu_sub0_ns: GPU_SUB0_NS.load(Ordering::Relaxed),
+            vk_gpu_busy_ns: VK_GPU_BUSY_NS.load(Ordering::Relaxed),
+            vk_rp_begins: VK_RP_BEGINS.load(Ordering::Relaxed),
+            vk_rp_ends: VK_RP_ENDS.load(Ordering::Relaxed),
+            vk_barriers_all: VK_BARRIERS_ALL.load(Ordering::Relaxed),
+            vk_barriers_tex: VK_BARRIERS_TEX.load(Ordering::Relaxed),
+            vk_barriers_buf: VK_BARRIERS_BUF.load(Ordering::Relaxed),
+            vk_clears_color: VK_CLEARS_COLOR.load(Ordering::Relaxed),
+            vk_clears_ds: VK_CLEARS_DS.load(Ordering::Relaxed),
+            vk_computes: VK_COMPUTES.load(Ordering::Relaxed),
+            vk_img_transfers: VK_IMG_TRANSFERS.load(Ordering::Relaxed),
+            vk_wait_ring_ns: VK_WAIT_RING_NS.load(Ordering::Relaxed),
+            vk_wait_uab_ns: VK_WAIT_UAB_NS.load(Ordering::Relaxed),
+            vk_wait_sub_ns: VK_WAIT_SUB_NS.load(Ordering::Relaxed),
+            vk_wait_flush_ns: VK_WAIT_FLUSH_NS.load(Ordering::Relaxed),
+            vk_wait_sync_ns: VK_WAIT_SYNC_NS.load(Ordering::Relaxed),
+            vk_wait_buf_ns: VK_WAIT_BUF_NS.load(Ordering::Relaxed),
+            vk_wait_qry_ns: VK_WAIT_QRY_NS.load(Ordering::Relaxed),
+            vk_rpe_rt: VK_RPE_RT.load(Ordering::Relaxed),
+            vk_rpe_buf: VK_RPE_BUF.load(Ordering::Relaxed),
+            vk_rpe_cond: VK_RPE_COND.load(Ordering::Relaxed),
+            vk_rpe_comp: VK_RPE_COMP.load(Ordering::Relaxed),
+            vk_rpe_batched: VK_RPE_BATCHED.load(Ordering::Relaxed),
+            vk_rpe_mirror: VK_RPE_MIRROR.load(Ordering::Relaxed),
+            vk_rpe_query: VK_RPE_QUERY.load(Ordering::Relaxed),
+            vk_rpe_tex_up: VK_RPE_TEX_UP.load(Ordering::Relaxed),
+            vk_rpe_buf_cp: VK_RPE_BUF_CP.load(Ordering::Relaxed),
+            vk_rpe_flush: VK_RPE_FLUSH.load(Ordering::Relaxed),
+            vk_rpe_other: VK_RPE_OTHER.load(Ordering::Relaxed),
+            vk_rp_fast_clears: VK_RP_FAST_CLEARS.load(Ordering::Relaxed),
         }
     }
 }

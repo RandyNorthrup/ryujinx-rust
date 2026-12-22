@@ -518,6 +518,22 @@ impl Module {
             .load(result_type, None, pointer, memory_access, [])
     }
 
+    /// `OpLoad` with `Aligned` memory operand (required for `PhysicalStorageBuffer`).
+    pub fn load_aligned(
+        &mut self,
+        result_type: Word,
+        pointer: Word,
+        alignment: u32,
+    ) -> Result<Word, dr::Error> {
+        self.builder.load(
+            result_type,
+            None,
+            pointer,
+            Some(spirv::MemoryAccess::ALIGNED),
+            [Operand::LiteralBit32(alignment)],
+        )
+    }
+
     /// `OpStore`
     pub fn store(
         &mut self,
@@ -526,6 +542,31 @@ impl Module {
         memory_access: Option<spirv::MemoryAccess>,
     ) -> Result<(), dr::Error> {
         self.builder.store(pointer, object, memory_access, [])
+    }
+
+    /// `OpStore` with `Aligned` memory operand (required for `PhysicalStorageBuffer`).
+    pub fn store_aligned(
+        &mut self,
+        pointer: Word,
+        object: Word,
+        alignment: u32,
+    ) -> Result<(), dr::Error> {
+        self.builder.store(
+            pointer,
+            object,
+            Some(spirv::MemoryAccess::ALIGNED),
+            [Operand::LiteralBit32(alignment)],
+        )
+    }
+
+    /// `OpConvertUToPtr` (converts a 64-bit integer address into a `PhysicalStorageBuffer` pointer).
+    pub fn convert_u_to_ptr(
+        &mut self,
+        result_type: Word,
+        integer_value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .convert_u_to_ptr(result_type, None, integer_value)
     }
 
     /// `OpAccessChain`
@@ -886,6 +927,17 @@ impl Module {
     /// `OpBitcast`
     pub fn bitcast(&mut self, result_type: Word, operand: Word) -> Result<Word, dr::Error> {
         self.builder.bitcast(result_type, None, operand)
+    }
+
+    /// `OpCopyObject` with an explicit pre-allocated result ID (for SSA loop back-edge phis).
+    pub fn copy_object_with_id(
+        &mut self,
+        result_type: Word,
+        result_id: Word,
+        operand: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .copy_object(result_type, Some(result_id), operand)
     }
 
     // -- Conversion operations ---------------------------------------------
@@ -1582,6 +1634,30 @@ impl Module {
     }
 
     // -- Group operations --------------------------------------------------
+
+    /// `OpGroupNonUniformBroadcast`
+    pub fn group_non_uniform_broadcast(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        value: Word,
+        id: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_broadcast(result_type, None, execution, value, id)
+    }
+
+    /// `OpGroupNonUniformQuadBroadcast`
+    pub fn group_non_uniform_quad_broadcast(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        value: Word,
+        index: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_quad_broadcast(result_type, None, execution, value, index)
+    }
 
     /// `OpGroupNonUniformShuffle`
     pub fn group_non_uniform_shuffle(

@@ -130,8 +130,12 @@ pub struct ThreedClassState {
     pub rasterize_enable: Boolean32,
     /// Transform feedback buffer state (4 entries).
     pub tf_buffer_state: [TfBufferState; 4],
-    /// Reserved (192 words).
-    pub reserved_400: [u32; 192],
+    /// Reserved (128 words, `0x400..0x600`).
+    pub reserved_400: [u32; 128],
+    /// Ampere vertex buffer byte sizes (`NVC797_SET_VERTEX_STREAM_SIZE_A/B`, `0x600..0x680`, 16 entries).
+    pub vertex_buffer_size: [GpuVa; 16],
+    /// Reserved (32 words, `0x680..0x700`).
+    pub reserved_680: [u32; 32],
     /// Transform feedback state (4 entries).
     pub tf_state: [TfState; 4],
     /// Reserved (1 word).
@@ -244,8 +248,18 @@ pub struct ThreedClassState {
     pub reserved_10b0: [u32; 18],
     /// Clear flags.
     pub clear_flags: u32,
-    /// Reserved (25 words).
-    pub reserved_10fc: [u32; 25],
+    /// Reserved (20 words: `0x10fc..0x114c`).
+    pub reserved_10fc: [u32; 20],
+    /// Ampere mesh control (`NVC797_SET_MESH_CONTROL`, `0x114c`, bit 0 = enable).
+    pub mesh_control: u32,
+    /// Ampere mesh shader A (`NVC797_SET_MESH_SHADER_A`, `0x1150`: `topology/max_vertex/max_primitive`).
+    pub mesh_shader_a: u32,
+    /// Ampere mesh shader B (`NVC797_SET_MESH_SHADER_B`, `0x1154`: `shared_mem_lines/thread_count`).
+    pub mesh_shader_b: u32,
+    /// Ampere mesh init (task) shader (`NVC797_SET_MESH_INIT_SHADER`, `0x1158`).
+    pub mesh_init_shader: u32,
+    /// Reserved (1 word: `0x115c`).
+    pub reserved_115c: u32,
     /// Vertex attribute state (32 entries).
     pub vertex_attrib_state: [VertexAttribState; 32],
     /// Reserved (13 words).
@@ -454,8 +468,11 @@ pub struct ThreedClassState {
     pub reserved_194c: [u32; 9],
     /// Primitive type override.
     pub primitive_type_override: PrimitiveTypeOverride,
-    /// Reserved (20 words).
-    pub reserved_1974: [u32; 20],
+    /// Reserved (19 words: `0x1974..0x19c0`).
+    pub reserved_1974: [u32; 19],
+    /// NVIDIA float blend option (`NVC797_SET_BLEND_FLOAT_OPTION`, `0x19c0`,
+    /// bit 0 = `ZERO_TIMES_ANYTHING_IS_ZERO`).
+    pub blend_float_option: u32,
     /// Logic op state.
     pub logic_op_state: LogicalOpState,
     /// Reserved (1 word).
@@ -732,8 +749,17 @@ mod tests {
     #[test]
     fn threed_class_state_size() {
         assert_eq!(mem::size_of::<ThreedClassState>(), 0x3800);
+        assert_eq!(mem::offset_of!(ThreedClassState, vertex_buffer_size), 0x600);
+        assert_eq!(mem::offset_of!(ThreedClassState, mesh_control), 0x114c);
+        assert_eq!(mem::offset_of!(ThreedClassState, mesh_shader_a), 0x1150);
+        assert_eq!(mem::offset_of!(ThreedClassState, mesh_shader_b), 0x1154);
+        assert_eq!(mem::offset_of!(ThreedClassState, mesh_init_shader), 0x1158);
         assert_eq!(mem::offset_of!(ThreedClassState, rt_layer), 0x15cc);
         assert_eq!(mem::offset_of!(ThreedClassState, rt_msaa_mode), 0x15d0);
+        assert_eq!(
+            mem::offset_of!(ThreedClassState, blend_float_option),
+            0x19c0
+        );
     }
 
     /// `ThreedClassState` contains Rust `enum` register fields with no valid

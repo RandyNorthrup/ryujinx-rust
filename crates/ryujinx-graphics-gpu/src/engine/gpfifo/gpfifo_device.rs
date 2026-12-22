@@ -9,6 +9,7 @@
 //! by GPU channels.  The main GPU thread calls `GPFifoDevice::dispatch_calls`
 //! in a loop to drain the queue and process commands.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -50,20 +51,36 @@ struct CommandBuffer {
 }
 
 impl CommandBuffer {
+    /// Reads command words directly into `out` from GPU memory without
+    /// intermediate byte-buffer allocations.
+    fn read_words_into(
+        mm: &MemoryManager,
+        address: u64,
+        count: u32,
+        flush: bool,
+        out: &mut Vec<i32>,
+    ) {
+        let word_count = count as usize;
+        out.resize(word_count, 0);
+        if word_count == 0 {
+            return;
+        }
+        // SAFETY: `out` has `word_count` initialized `i32`s (`word_count * 4` bytes).
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), word_count * 4)
+        };
+        mm.read_bytes_into(address, bytes, flush);
+        #[cfg(target_endian = "big")]
+        for w in out.iter_mut() {
+            *w = i32::from_le(*w);
+        }
+    }
+
     /// Reads command words from GPU memory.
     fn get_words(mm: &MemoryManager, address: u64, count: u32, flush: bool) -> Vec<i32> {
-        let byte_count = count as usize * 4;
-        let bytes = if flush {
-            mm.get_span(address, byte_count, true)
-        } else {
-            mm.get_span(address, byte_count, false)
-        };
-
-        // Reinterpret bytes as little-endian i32s.
-        bytes
-            .chunks_exact(4)
-            .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect()
+        let mut out = Vec::with_capacity(count as usize);
+        Self::read_words_into(mm, address, count, flush, &mut out);
+        out
     }
 
     /// Eagerly fetches command words into host memory.
@@ -74,16 +91,6 @@ impl CommandBuffer {
             self.entry_count,
             true,
         ));
-    }
-
-    /// Returns the command words, moving pre-fetched words without cloning or
-    /// reading lazily from GPU memory.
-    fn into_words(self, mm: &MemoryManager, flush: bool) -> Vec<i32> {
-        if let Some(words) = self.words {
-            words
-        } else {
-            Self::get_words(mm, self.entry_address, self.entry_count, flush)
-        }
     }
 }
 
@@ -107,6 +114,35 @@ pub trait FifoProcessor: Send + Sync {
     /// `base_gpu_va` is the GPU virtual address of the first word.
     /// `command_buffer` contains the command words to execute.
     fn process(&self, base_gpu_va: u64, command_buffer: &[i32]);
+
+    /// Processes a command buffer cooperatively, returning `Some(resume_index)`
+    /// if the channel blocked on an unsatisfied cross-channel GPU semaphore acquire.
+    fn process_yieldable(
+        &self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        _force_first_sem: bool,
+    ) -> Option<usize> {
+        self.process(base_gpu_va, command_buffer);
+        None
+    }
+}
+
+/// Per-channel queue state for a channel paused on an unsatisfied GPU semaphore.
+struct BlockedChannel {
+    /// Channel processor identity (`Arc::as_ptr` thin address).
+    key: usize,
+    /// Timestamp when this channel first blocked on its current semaphore.
+    blocked_since: Instant,
+    /// FIFO command buffers for this channel; `pending[0]` holds the remaining
+    /// unconsumed words starting at the blocked semaphore command.
+    pending: VecDeque<CommandBuffer>,
+}
+
+/// Outcome of running a single [`CommandBuffer`] in [`GPFifoDevice::run_cb`].
+enum RunCbOutcome {
+    Completed,
+    Yielded { tail: CommandBuffer, advanced: bool },
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +167,16 @@ pub struct GPFifoDevice {
     interrupt: AtomicBool,
     /// Number of command buffer flushes to skip.
     flush_skips: AtomicI32,
+    /// Channels currently yielded on cross-channel GPU semaphore acquires.
+    blocked_channels: Mutex<Vec<BlockedChannel>>,
+    /// Lock-free mirror of `!blocked_channels.is_empty()` for `wait_for_commands`.
+    has_blocked: AtomicBool,
+    /// Unexecuted ready command buffers preserved across an early `interrupt()`
+    /// exit from [`dispatch_calls`](Self::dispatch_calls) so no FIFO entries are
+    /// ever dropped or reordered when a frame-ready callback interrupts mid-batch.
+    pending_ready: Mutex<VecDeque<CommandBuffer>>,
+    /// Lock-free mirror of `!pending_ready.is_empty()` for `wait_for_commands`.
+    has_ready: AtomicBool,
 }
 
 // SAFETY: The raw pointer in `prev_channel_processor` is only used for
@@ -149,6 +195,10 @@ impl GPFifoDevice {
             signal: Arc::new((Mutex::new(false), Condvar::new())),
             interrupt: AtomicBool::new(false),
             flush_skips: AtomicI32::new(0),
+            blocked_channels: Mutex::new(Vec::new()),
+            has_blocked: AtomicBool::new(false),
+            pending_ready: Mutex::new(VecDeque::new()),
+            has_ready: AtomicBool::new(false),
         }
     }
 
@@ -235,11 +285,17 @@ impl GPFifoDevice {
     ///
     /// Loops over spurious condvar wakeups until signaled or `deadline` passes.
     pub fn wait_for_commands_timeout(&self, timeout: Duration) -> bool {
-        if !self.command_buffer_queue.is_empty() {
+        if !self.command_buffer_queue.is_empty() || self.has_ready.load(Ordering::Acquire) {
             return true;
         }
 
-        let deadline = Instant::now() + timeout;
+        let has_blocked = self.has_blocked.load(Ordering::Acquire);
+        let effective_timeout = if has_blocked {
+            timeout.min(Duration::from_millis(1))
+        } else {
+            timeout
+        };
+        let deadline = Instant::now() + effective_timeout;
         let (lock, cvar) = &*self.signal;
         let mut signaled = lock.lock();
         while !*signaled {
@@ -251,6 +307,139 @@ impl GPFifoDevice {
         drop(signaled);
 
         !self.command_buffer_queue.is_empty()
+            || self.has_ready.load(Ordering::Acquire)
+            || has_blocked
+    }
+
+    /// Executes one [`CommandBuffer`] cooperatively, returning `Yielded` with
+    /// the unconsumed tail if it hit an unsatisfied GPU semaphore acquire.
+    fn run_cb(
+        &self,
+        entry: CommandBuffer,
+        force_first_sem: bool,
+        scratch_words: &mut Vec<i32>,
+    ) -> RunCbOutcome {
+        let flush_command_buffer = if entry.words.is_none() {
+            let skips = self.flush_skips.load(Ordering::Acquire);
+            if skips != 0 {
+                self.flush_skips.fetch_sub(1, Ordering::AcqRel);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let processor = Arc::clone(&entry.processor);
+        let entry_address = entry.entry_address;
+        let entry_count = entry.entry_count;
+        let prefetched = entry.words;
+
+        // Detect channel switch and force all state dirty.
+        {
+            let entry_ptr: *const dyn FifoProcessor = &*processor;
+            let mut prev = self.prev_channel_processor.lock();
+            let switched = prev.is_none_or(|p| !std::ptr::eq(p, entry_ptr));
+            if switched {
+                *prev = Some(entry_ptr);
+                processor.force_all_dirty();
+            }
+        }
+
+        static PB_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pb_trace = *PB_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_PB_TRACE").is_some());
+
+        let resume = if let Some(ref words) = prefetched {
+            if pb_trace {
+                let head: Vec<String> = words
+                    .iter()
+                    .take(32)
+                    .map(|w| format!("{:#010x}", *w as u32))
+                    .collect();
+                eprintln!(
+                    "[gpu-pb] addr={entry_address:#x} words={} (prefetch) head=[{}]",
+                    words.len(),
+                    head.join(", ")
+                );
+            }
+            let r = processor.process_yieldable(entry_address, words, force_first_sem);
+            if pb_trace {
+                eprintln!("[gpu-pb] done addr={entry_address:#x} yield={r:?}");
+            }
+            r
+        } else {
+            CommandBuffer::read_words_into(
+                processor.memory_manager(),
+                entry_address,
+                entry_count,
+                flush_command_buffer,
+                scratch_words,
+            );
+            if std::env::var_os("RYUJINX_VDEC_TRACE").is_some()
+                && entry_address >= 0x1a95_0000_00
+                && matches!(entry_count, 3 | 5 | 11 | 15 | 27)
+            {
+                static BE7_PB_CNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let n = BE7_PB_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 32 {
+                    let ws: Vec<String> = scratch_words
+                        .iter()
+                        .take(32)
+                        .map(|w| format!("{:#010x}", *w as u32))
+                        .collect();
+                    eprintln!(
+                        "[be7-pb] #{n} va={entry_address:#x}(cpu={:#x}) words={} w=[{}]",
+                        processor.memory_manager().translate(entry_address),
+                        scratch_words.len(),
+                        ws.join(",")
+                    );
+                }
+            }
+            if pb_trace {
+                let head: Vec<String> = scratch_words
+                    .iter()
+                    .take(32)
+                    .map(|w| format!("{:#010x}", *w as u32))
+                    .collect();
+                eprintln!(
+                    "[gpu-pb] addr={entry_address:#x} words={} (lazy) head=[{}]",
+                    scratch_words.len(),
+                    head.join(", ")
+                );
+            }
+            let r = processor.process_yieldable(entry_address, scratch_words, force_first_sem);
+            if pb_trace {
+                eprintln!("[gpu-pb] done addr={entry_address:#x} yield={r:?}");
+            }
+            r
+        };
+
+        if let Some(resume_idx) = resume {
+            let remaining: Vec<i32> = if let Some(words) = prefetched {
+                if resume_idx == 0 {
+                    words
+                } else {
+                    words[resume_idx..].to_vec()
+                }
+            } else {
+                scratch_words[resume_idx..].to_vec()
+            };
+            let rem_count = remaining.len() as u32;
+            RunCbOutcome::Yielded {
+                tail: CommandBuffer {
+                    processor,
+                    cb_type: CommandBufferType::Prefetch,
+                    words: Some(remaining),
+                    entry_address: entry_address.wrapping_add((resume_idx as u64) * 4),
+                    entry_count: rem_count,
+                },
+                advanced: resume_idx > 0,
+            }
+        } else {
+            RunCbOutcome::Completed
+        }
     }
 
     /// Dispatches all queued command buffers.
@@ -260,38 +449,116 @@ impl GPFifoDevice {
     pub fn dispatch_calls(&self, run_deferred: &dyn Fn()) {
         run_deferred();
 
+        let mut blocked = std::mem::take(&mut *self.blocked_channels.lock());
+        let mut ready = std::mem::take(&mut *self.pending_ready.lock());
+        self.has_ready.store(false, Ordering::Release);
+        let mut scratch_words: Vec<i32> = Vec::new();
+
         while self.ib_enable && !self.interrupt.load(Ordering::Acquire) {
-            let Some(entry) = self.command_buffer_queue.pop() else {
-                break;
-            };
-
-            let flush_command_buffer;
-            let skips = self.flush_skips.load(Ordering::Acquire);
-            if skips != 0 {
-                self.flush_skips.fetch_sub(1, Ordering::AcqRel);
-                flush_command_buffer = false;
-            } else {
-                flush_command_buffer = true;
-            }
-
-            let processor = Arc::clone(&entry.processor);
-            let entry_address = entry.entry_address;
-            let words = entry.into_words(processor.memory_manager(), flush_command_buffer);
-
-            // Detect channel switch and force all state dirty.
-            {
-                let entry_ptr: *const dyn FifoProcessor = &*processor;
-                let mut prev = self.prev_channel_processor.lock();
-                let switched = prev.is_none_or(|p| !std::ptr::eq(p, entry_ptr));
-                if switched {
-                    *prev = Some(entry_ptr);
-                    processor.force_all_dirty();
+            while let Some(cb) = self.command_buffer_queue.pop() {
+                let key = Arc::as_ptr(&cb.processor).cast::<()>() as usize;
+                if let Some(bc) = blocked.iter_mut().find(|b| b.key == key) {
+                    bc.pending.push_back(cb);
+                } else {
+                    ready.push_back(cb);
                 }
             }
 
-            processor.process(entry_address, &words);
+            let mut made_progress = false;
+
+            while self.ib_enable && !self.interrupt.load(Ordering::Acquire) {
+                let Some(cb) = ready.pop_front() else {
+                    break;
+                };
+                let key = Arc::as_ptr(&cb.processor).cast::<()>() as usize;
+                if let Some(bc) = blocked.iter_mut().find(|b| b.key == key) {
+                    bc.pending.push_back(cb);
+                    continue;
+                }
+                match self.run_cb(cb, false, &mut scratch_words) {
+                    RunCbOutcome::Completed => {
+                        made_progress = true;
+                    }
+                    RunCbOutcome::Yielded { tail, advanced } => {
+                        if advanced {
+                            made_progress = true;
+                        }
+                        let mut pending = VecDeque::new();
+                        pending.push_back(tail);
+                        blocked.push(BlockedChannel {
+                            key,
+                            blocked_since: Instant::now(),
+                            pending,
+                        });
+                    }
+                }
+            }
+
+            // Drain any new entries submitted while `ready` was executing before
+            // retrying blocked channels (e.g. producer channel just arrived).
+            if self.ib_enable && !self.interrupt.load(Ordering::Acquire) {
+                let mut new_ready = false;
+                while let Some(cb) = self.command_buffer_queue.pop() {
+                    let key = Arc::as_ptr(&cb.processor).cast::<()>() as usize;
+                    if let Some(bc) = blocked.iter_mut().find(|b| b.key == key) {
+                        bc.pending.push_back(cb);
+                    } else {
+                        ready.push_back(cb);
+                        new_ready = true;
+                    }
+                }
+                if new_ready {
+                    continue;
+                }
+            }
+
+            // Retry blocked channels whenever another channel progressed, or
+            // force progress past a deadlocked semaphore after 50 ms.
+            if !blocked.is_empty() && self.ib_enable && !self.interrupt.load(Ordering::Acquire) {
+                let now = Instant::now();
+                let mut idx = 0;
+                while idx < blocked.len()
+                    && self.ib_enable
+                    && !self.interrupt.load(Ordering::Acquire)
+                {
+                    let force_step = !made_progress
+                        && self.command_buffer_queue.is_empty()
+                        && now.saturating_duration_since(blocked[idx].blocked_since)
+                            >= Duration::from_millis(50);
+                    let Some(front) = blocked[idx].pending.pop_front() else {
+                        blocked.remove(idx);
+                        continue;
+                    };
+                    match self.run_cb(front, force_step, &mut scratch_words) {
+                        RunCbOutcome::Completed => {
+                            made_progress = true;
+                            let bc = blocked.remove(idx);
+                            for rest in bc.pending {
+                                ready.push_back(rest);
+                            }
+                        }
+                        RunCbOutcome::Yielded { tail, advanced } => {
+                            blocked[idx].pending.push_front(tail);
+                            if advanced {
+                                blocked[idx].blocked_since = Instant::now();
+                                made_progress = true;
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+
+            if !made_progress && ready.is_empty() && self.command_buffer_queue.is_empty() {
+                break;
+            }
         }
 
+        self.has_ready.store(!ready.is_empty(), Ordering::Release);
+        *self.pending_ready.lock() = ready;
+        self.has_blocked
+            .store(!blocked.is_empty(), Ordering::Release);
+        *self.blocked_channels.lock() = blocked;
         self.interrupt.store(false, Ordering::Release);
     }
 

@@ -6,6 +6,7 @@
 //! Each `inst_emit_*` module translates a category of decoded GPU instructions
 //! into the shader IR via [`EmitterContext`](crate::translation::emitter_context::EmitterContext).
 
+pub mod ampere;
 pub mod attribute_map;
 pub mod inst_emit;
 pub mod inst_emit_alu_helper;

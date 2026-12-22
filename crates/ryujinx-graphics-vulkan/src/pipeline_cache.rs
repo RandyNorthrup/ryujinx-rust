@@ -152,6 +152,11 @@ pub struct PipelineLayoutEntry {
     /// Whether each set layout was created with `UPDATE_AFTER_BIND_POOL` (so
     /// descriptor sets for that set must come from an `UPDATE_AFTER_BIND` pool).
     pub set_update_after_bind: Vec<bool>,
+    /// Whether each set layout uses `VARIABLE_DESCRIPTOR_COUNT` on its single
+    /// large bindless array binding (so allocation chains
+    /// `VkDescriptorSetVariableDescriptorCountAllocateInfo` with the active
+    /// high-water slot count rather than reserving the full upper bound).
+    pub set_variable_count: Vec<bool>,
     /// Whether set 0 was created with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`
     /// so `vkCmdPushDescriptorSetKHR` replaces per-draw pool allocations.
     pub set0_is_push_descriptor: bool,
@@ -162,7 +167,7 @@ pub struct PipelineLayoutEntry {
 /// Cache of `VkDescriptorSetLayout` and `VkPipelineLayout` objects.
 #[derive(Default)]
 pub struct PipelineLayoutCache {
-    set_layouts: HashMap<(bool, Vec<BindingSpec>), vk::DescriptorSetLayout>,
+    set_layouts: HashMap<(bool, bool, Vec<BindingSpec>), vk::DescriptorSetLayout>,
     pipeline_layouts: HashMap<PipelineLayoutKey, Arc<PipelineLayoutEntry>>,
 }
 
@@ -216,6 +221,7 @@ impl PipelineLayoutCache {
         key: PipelineLayoutKey,
         update_after_bind_supported: bool,
         partially_bound_supported: bool,
+        variable_count_supported: bool,
         max_push_descriptors: u32,
     ) -> Result<Arc<PipelineLayoutEntry>, VulkanError> {
         if let Some(entry) = self.pipeline_layouts.get(&key) {
@@ -224,12 +230,27 @@ impl PipelineLayoutCache {
 
         let mut set_layouts = Vec::with_capacity(key.sets.len());
         let mut set_update_after_bind = Vec::with_capacity(key.sets.len());
+        let mut set_variable_count = Vec::with_capacity(key.sets.len());
         let mut set0_is_push_descriptor = false;
         for (set_idx, bindings) in key.sets.iter().enumerate() {
             let has_array = bindings.iter().any(|b| b.count > 1);
             let use_uab = update_after_bind_supported
                 && has_array
                 && bindings_exceed_non_uab_limits(bindings);
+            let use_var = set_idx >= 4
+                && use_uab
+                && variable_count_supported
+                && bindings.len() == 1
+                && bindings[0].count > 8192
+                && matches!(
+                    bindings[0].descriptor_type(),
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                        | vk::DescriptorType::SAMPLED_IMAGE
+                        | vk::DescriptorType::SAMPLER
+                        | vk::DescriptorType::STORAGE_IMAGE
+                        | vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                        | vk::DescriptorType::STORAGE_TEXEL_BUFFER
+                );
             let total_descs: u32 = bindings
                 .iter()
                 .map(|b| b.count.max(1))
@@ -244,7 +265,8 @@ impl PipelineLayoutCache {
                 set0_is_push_descriptor = true;
             }
             set_update_after_bind.push(use_uab);
-            let cache_key = (use_push, bindings.clone());
+            set_variable_count.push(use_var);
+            let cache_key = (use_push, use_var, bindings.clone());
             let dsl = if let Some(&existing) = self.set_layouts.get(&cache_key) {
                 existing
             } else {
@@ -259,7 +281,7 @@ impl PipelineLayoutCache {
                     })
                     .collect();
                 let need_binding_flags =
-                    !use_push && (use_uab || (has_array && partially_bound_supported));
+                    !use_push && (use_uab || use_var || (has_array && partially_bound_supported));
                 let binding_flags: Vec<vk::DescriptorBindingFlags> = if need_binding_flags {
                     bindings
                         .iter()
@@ -282,6 +304,9 @@ impl PipelineLayoutCache {
                                 };
                                 if partially_bound_supported {
                                     f |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+                                }
+                                if use_var {
+                                    f |= vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT;
                                 }
                                 f
                             } else {
@@ -322,6 +347,7 @@ impl PipelineLayoutCache {
             key: key.clone(),
             set_layouts,
             set_update_after_bind,
+            set_variable_count,
             set0_is_push_descriptor,
             pipeline_layout,
         });
@@ -663,6 +689,10 @@ struct GplFragOutputKey {
 /// `VK_EXT_graphics_pipeline_library` fast-link + async LTO pipeline libraries.
 pub struct PipelineCacheStore {
     graphics: HashMap<GraphicsPipelineKey, vk::Pipeline>,
+    /// Graphics pipeline keys that failed compilation on the host driver, cached
+    /// so subsequent draws skip immediately instead of triggering repeated
+    /// driver compilation stalls.
+    failed_graphics: HashSet<GraphicsPipelineKey>,
     compute: HashMap<ComputePipelineKey, vk::Pipeline>,
     gpl_vertex_input: HashMap<GplVertexInputKey, vk::Pipeline>,
     gpl_pre_rast: HashMap<GplPreRastKey, vk::Pipeline>,
@@ -696,6 +726,7 @@ impl Default for PipelineCacheStore {
     fn default() -> Self {
         Self {
             graphics: HashMap::new(),
+            failed_graphics: HashSet::new(),
             compute: HashMap::new(),
             gpl_vertex_input: HashMap::new(),
             gpl_pre_rast: HashMap::new(),
@@ -785,6 +816,9 @@ impl PipelineCacheStore {
         if let Some(&pipe) = self.graphics.get(&key) {
             return Ok(Some(pipe));
         }
+        if self.failed_graphics.contains(&key) {
+            return Ok(None);
+        }
 
         let prof_t0 =
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
@@ -815,8 +849,11 @@ impl PipelineCacheStore {
         }
 
         let res = self
-            .create_graphics_monolithic(device, key, inputs, eds1, eds2)
+            .create_graphics_monolithic(device, key.clone(), inputs, eds1, eds2)
             .map(Some);
+        if res.is_err() {
+            self.failed_graphics.insert(key);
+        }
         if let Some(t0) = prof_t0 {
             ryujinx_common::performance_counter::perf_prof::record_vk_pso_compile(
                 u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -876,6 +913,24 @@ impl PipelineCacheStore {
         eds1: bool,
         eds2: bool,
     ) -> Result<vk::Pipeline, VulkanError> {
+        let topology = vk::PrimitiveTopology::from_raw(key.topology_raw);
+        let is_patch_list = topology == vk::PrimitiveTopology::PATCH_LIST;
+        let has_tcs = inputs
+            .stages
+            .iter()
+            .any(|&(s, _)| s == ShaderStage::TessellationControl);
+        let has_eval_stage = inputs
+            .stages
+            .iter()
+            .any(|&(s, _)| s == ShaderStage::TessellationEvaluation);
+        if has_eval_stage && (!is_patch_list || !has_tcs) {
+            tracing::warn!(
+                "stripping inactive/incomplete tessellation stages in monolithic PSO (program_id={}, topology={topology:?}, has_tcs={has_tcs}, pcp={})",
+                key.program_id,
+                key.patch_control_points,
+            );
+        }
+        let allow_tess = is_patch_list && has_tcs;
         let stages: Vec<vk::PipelineShaderStageCreateInfo> = inputs
             .stages
             .iter()
@@ -888,6 +943,17 @@ impl PipelineCacheStore {
                 // when `rasterizerDiscardEnable == VK_TRUE`, fragment shader
                 // state is absent so `pStages` must not include FRAGMENT.
                 if key.rasterizer_discard && flag == vk::ShaderStageFlags::FRAGMENT {
+                    return None;
+                }
+                // NVIDIA Maxwell/Ampere bypasses tessellation stages on non-patch
+                // topologies, and Vulkan requires both TCS+TES with PATCH_LIST.
+                if !allow_tess
+                    && matches!(
+                        flag,
+                        vk::ShaderStageFlags::TESSELLATION_CONTROL
+                            | vk::ShaderStageFlags::TESSELLATION_EVALUATION
+                    )
+                {
                     return None;
                 }
                 Some(
@@ -1079,7 +1145,14 @@ impl PipelineCacheStore {
             .layout(key.pipeline_layout)
             .render_pass(inputs.render_pass)
             .subpass(0);
-        if topology == vk::PrimitiveTopology::PATCH_LIST {
+        let has_tess = allow_tess
+            && inputs.stages.iter().any(|&(s, _)| {
+                matches!(
+                    s,
+                    ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation
+                )
+            });
+        if topology == vk::PrimitiveTopology::PATCH_LIST || has_tess {
             gp_info = gp_info.tessellation_state(&tess_state);
         }
 
@@ -1103,6 +1176,9 @@ impl PipelineCacheStore {
                 key.vertex_attribs.len(),
             )
         })?[0];
+        if pipeline == vk::Pipeline::null() {
+            return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+        }
 
         self.graphics.insert(key, pipeline);
         device.record_pipeline_compiled();
@@ -1259,6 +1335,13 @@ impl PipelineCacheStore {
             // SAFETY: valid GPL vertex-input library create info.
             let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
                 .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+            if lib == vk::Pipeline::null() {
+                tracing::warn!(
+                    "GPL vertex-input library returned VK_NULL_HANDLE (program_id={}); falling back to monolithic",
+                    key.program_id
+                );
+                return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+            }
             self.gpl_vertex_input.insert(vi_key, lib);
             lib
         };
@@ -1297,6 +1380,22 @@ impl PipelineCacheStore {
         let mut pre_lib_opt = self.gpl_pre_rast.get(&pre_key).copied();
         let mut fs_lib_opt = self.gpl_frag_shader.get(&fs_key).copied();
 
+        let has_tcs = inputs
+            .stages
+            .iter()
+            .any(|&(s, _)| s == ShaderStage::TessellationControl);
+        let has_eval_stage = inputs
+            .stages
+            .iter()
+            .any(|&(s, _)| s == ShaderStage::TessellationEvaluation);
+        if has_eval_stage && (!is_patch_list || !has_tcs) {
+            tracing::warn!(
+                "stripping inactive/incomplete tessellation stages in GPL PSO (program_id={}, topology={topology:?}, has_tcs={has_tcs}, pcp={})",
+                key.program_id,
+                key.patch_control_points,
+            );
+        }
+        let allow_tess = is_patch_list && has_tcs;
         // Fast dual-stage parallel compile: when BOTH shader libraries miss in
         // synchronous mode, compile pre-rasterization on the dedicated normal-priority
         // sync worker (private `lto_cache`) while compiling fragment simultaneously
@@ -1309,6 +1408,15 @@ impl PipelineCacheStore {
                     let flag = shader_stage_to_vk(stage);
                     if flag == vk::ShaderStageFlags::COMPUTE
                         || flag == vk::ShaderStageFlags::FRAGMENT
+                    {
+                        return None;
+                    }
+                    if !allow_tess
+                        && matches!(
+                            flag,
+                            vk::ShaderStageFlags::TESSELLATION_CONTROL
+                                | vk::ShaderStageFlags::TESSELLATION_EVALUATION
+                        )
                     {
                         return None;
                     }
@@ -1385,6 +1493,15 @@ impl PipelineCacheStore {
                         let flag = shader_stage_to_vk(stage);
                         if flag == vk::ShaderStageFlags::COMPUTE
                             || flag == vk::ShaderStageFlags::FRAGMENT
+                        {
+                            return None;
+                        }
+                        if !allow_tess
+                            && matches!(
+                                flag,
+                                vk::ShaderStageFlags::TESSELLATION_CONTROL
+                                    | vk::ShaderStageFlags::TESSELLATION_EVALUATION
+                            )
                         {
                             return None;
                         }
@@ -1577,9 +1694,32 @@ impl PipelineCacheStore {
             // SAFETY: valid GPL fragment-output library create info referencing live render pass.
             let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
                 .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+            if lib == vk::Pipeline::null() {
+                tracing::warn!(
+                    "GPL fragment-output library returned VK_NULL_HANDLE (program_id={}); falling back to monolithic",
+                    key.program_id
+                );
+                return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+            }
             self.gpl_frag_output.insert(frag_out_key, lib);
             lib
         };
+
+        if vi_lib == vk::Pipeline::null()
+            || pre_lib == vk::Pipeline::null()
+            || fs_lib == vk::Pipeline::null()
+            || frag_out_lib == vk::Pipeline::null()
+        {
+            tracing::warn!(
+                "GPL fast-link aborted due to null library handle (program_id={}, vi={}, pre={}, fs={}, fo={})",
+                key.program_id,
+                vi_lib != vk::Pipeline::null(),
+                pre_lib != vk::Pipeline::null(),
+                fs_lib != vk::Pipeline::null(),
+                frag_out_lib != vk::Pipeline::null(),
+            );
+            return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+        }
 
         // 5. Instant fast-link combining the 4 cached GPL libraries into a live pipeline.
         let libs = [vi_lib, pre_lib, fs_lib, frag_out_lib];
@@ -1590,6 +1730,13 @@ impl PipelineCacheStore {
         // SAFETY: all 4 libraries and `pipeline_layout` are live.
         let fast_pipe = unsafe { dev.create_graphics_pipelines(cache, &[fast_gp], None) }
             .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+        if fast_pipe == vk::Pipeline::null() {
+            tracing::warn!(
+                "GPL fast-link returned VK_NULL_HANDLE (program_id={}); falling back to monolithic",
+                key.program_id
+            );
+            return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+        }
         device.record_gpl_fast_link();
         device.record_pipeline_compiled();
 
@@ -1639,6 +1786,10 @@ impl PipelineCacheStore {
             )
         })?[0];
 
+        if pipeline == vk::Pipeline::null() {
+            return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+        }
+
         self.compute.insert(key, pipeline);
         device.record_pipeline_compiled();
         Ok(pipeline)
@@ -1649,6 +1800,7 @@ impl PipelineCacheStore {
     pub fn evict_program(&mut self, program_id: u64) -> Vec<DeferredResource> {
         let _write = self.lto_guard.write();
         self.evicted_programs.lock().insert(program_id);
+        self.failed_graphics.retain(|k| k.program_id != program_id);
         let mut retired = std::mem::take(&mut self.retired_replaced);
         {
             let mut ready = self.ready_lto.lock();
@@ -1865,7 +2017,7 @@ pub(crate) const fn make_graphics_pipeline_key(
     GraphicsPipelineKey {
         program_id,
         pipeline_layout,
-        render_pass_key,
+        render_pass_key: render_pass_key.compatible_key(),
         topology_raw: topology.as_raw(),
         primitive_restart,
         patch_control_points,
@@ -1974,12 +2126,26 @@ fn build_gpl_pre_rast_library(
         .render_pass(render_pass)
         .subpass(0)
         .push_next(&mut gpl_info);
-    if pre_key.is_patch_list {
+    let has_tess = pre_stages.iter().any(|&(f, _)| {
+        f == vk::ShaderStageFlags::TESSELLATION_CONTROL
+            || f == vk::ShaderStageFlags::TESSELLATION_EVALUATION
+    });
+    if pre_key.is_patch_list || has_tess {
         pipe_info = pipe_info.tessellation_state(&tess_state);
     }
     // SAFETY: valid GPL pre-rasterization library create info referencing live handles.
     let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+    if lib == vk::Pipeline::null() {
+        tracing::warn!(
+            "GPL pre-rast library returned VK_NULL_HANDLE (program_id={}, stages={:?}, patch_list={}, pcp={}); falling back to monolithic",
+            pre_key.program_id,
+            pre_stages.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            pre_key.is_patch_list,
+            pre_key.patch_control_points,
+        );
+        return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+    }
     Ok(lib)
 }
 
@@ -2048,6 +2214,13 @@ fn build_gpl_frag_shader_library(
     // SAFETY: valid GPL fragment-shader library create info referencing live handles.
     let lib = unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
         .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+    if lib == vk::Pipeline::null() {
+        tracing::warn!(
+            "GPL fragment-shader library returned VK_NULL_HANDLE (program_id={}); falling back to monolithic",
+            fs_key.program_id,
+        );
+        return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
+    }
     Ok(lib)
 }
 
@@ -2080,6 +2253,7 @@ mod tests {
                 PipelineLayoutKey { sets: vec![vec![]] },
                 false,
                 false,
+                false,
                 0,
             )
             .unwrap();
@@ -2090,6 +2264,8 @@ mod tests {
             color_count: 1,
             depth_stencil_format: vk::Format::UNDEFINED,
             samples: vk::SampleCountFlags::TYPE_1,
+            clear_mask: 0,
+            general_subpass_mask: 0,
         };
         let rp = device
             .rp_cache()
@@ -2213,6 +2389,7 @@ mod tests {
                 PipelineLayoutKey { sets: vec![vec![]] },
                 false,
                 false,
+                false,
                 0,
             )
             .expect("empty layout");
@@ -2223,6 +2400,8 @@ mod tests {
             color_formats,
             depth_stencil_format: vk::Format::D32_SFLOAT,
             samples: vk::SampleCountFlags::TYPE_1,
+            clear_mask: 0,
+            general_subpass_mask: 0,
         };
         let rp = device
             .rp_cache()

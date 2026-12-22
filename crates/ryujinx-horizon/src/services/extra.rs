@@ -747,6 +747,7 @@ impl IpcService for RoInterface {
         self.dispatch_ro(ctx, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn dispatch_with_memory(
         &mut self,
         ctx: &ServiceContext,
@@ -939,6 +940,7 @@ impl IpcService for NfpInterface {
         self.dispatch_with_memory(ctx, &[], None)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn dispatch_with_memory(
         &mut self,
         ctx: &ServiceContext,
@@ -946,8 +948,8 @@ impl IpcService for NfpInterface {
         memory: Option<&dyn RequestMemory>,
     ) -> ServiceReply {
         match ctx.command_id {
-            // Initialize(0)
-            0 => {
+            // Initialize(0) / Switch 2 InitializeWithExtendedApplicationArea(300)
+            0 | 300 => {
                 self.initialized = true;
                 self.device_state = 0;
                 ServiceReply::ok(vec![])
@@ -1009,8 +1011,8 @@ impl IpcService for NfpInterface {
                 }
                 ServiceReply::ok(vec![])
             }
-            // GetApplicationArea(8) -> (u32 size, buf)
-            8 => {
+            // GetApplicationArea(8) / GetExtendedApplicationArea(302) -> (u32 size, buf)
+            8 | 302 => {
                 if let Some(tag) = self.bridge.lock().active_tag() {
                     self.app_area.clone_from(&tag.app_area);
                 }
@@ -1020,7 +1022,8 @@ impl IpcService for NfpInterface {
                 reply
             }
             // SetApplicationArea(9) / CreateApplicationArea(12) / RecreateApplicationArea(24)
-            9 | 12 | 24 => {
+            // / SetExtendedApplicationArea(303)
+            9 | 12 | 24 | 303 => {
                 let raw = ctx.request.send_data.first().cloned().unwrap_or_else(|| {
                     memory.map_or_else(Vec::new, |mem| {
                         ctx.request.send_buffers.first().map_or_else(Vec::new, |d| {
@@ -1121,6 +1124,13 @@ impl IpcService for NfpInterface {
             21 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
             // GetApplicationAreaSize(22) -> u32 (0xD8 = 216 bytes)
             22 => ServiceReply::ok(0xD8u32.to_le_bytes().to_vec()),
+            // GetExtendedApplicationAreaInfo(301) [20.0.0+/S2] -> (u32 size, u32 flags)
+            301 => {
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&0xD8u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                ServiceReply::ok(out)
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -1499,8 +1509,9 @@ pub struct BcatService {
 impl IpcService for BcatService {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            // RequestSyncDeliveryCache(10100) -> object<IDeliveryCacheProgressService>
-            10100 => {
+            // RequestSyncDeliveryCache(10100) /
+            // RequestSyncDeliveryCacheWithDirectoryName(10101) -> object<IDeliveryCacheProgressService>
+            10100 | 10101 => {
                 self.pending
                     .push(Box::new(BcatDeliveryCacheProgressService::new()));
                 ServiceReply::ok(vec![])

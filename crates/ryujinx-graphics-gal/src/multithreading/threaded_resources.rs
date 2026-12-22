@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
 
-//! `Send + Sync` resource proxies over the [`RenderThread`].
+//! `Send + Sync` resource proxies over the batched `BatchStream` /
+//! [`RenderThread`].
 //!
 //! Each wrapper holds the backend resource (`R::Texture`, `R::Program`, ... --
 //! already `Send + Sync` per the GAL trait bounds) inside an [`Arc`] plus a
-//! handle to the [`RenderThread`], and implements the corresponding GAL trait by
-//! shipping every operation to the render thread (so the backend's thread-affine
-//! GPU calls always run on the thread that owns its context). Mirrors the
-//! `Threaded*` resource classes in C# `Ryujinx.Graphics.GAL.Multithreading`.
+//! handle to the render thread (or shared batched stream), and implements the
+//! corresponding GAL trait by shipping every operation to the render thread in
+//! strict submission order. Mirrors the `Threaded*` resource classes in C#
+//! `Ryujinx.Graphics.GAL.Multithreading`.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use super::batch_stream::{AsyncCounterSlot, BatchStream, RenderCmd};
 use super::render_thread::RenderThread;
 use crate::traits::{
     BackendRenderer, CounterEvent, ImageArray, Program, Sampler, Texture, TextureArray,
@@ -19,10 +22,60 @@ use crate::traits::{
 use crate::types::{Extents2D, Rectangle};
 use crate::{BufferRange, ProgramLinkStatus, TextureCreateInfo};
 
+/// Routing target for a resource proxy: either the renderer's shared
+/// [`BatchStream`] (strictly ordered with pipeline commands, zero per-op
+/// allocations) or a standalone [`RenderThread`] (used by direct unit tests).
+enum DispatchTarget<R: BackendRenderer + 'static> {
+    Stream(Arc<BatchStream<R>>),
+    Thread(Arc<RenderThread<R>>),
+}
+
+impl<R: BackendRenderer + 'static> Clone for DispatchTarget<R> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Stream(s) => Self::Stream(Arc::clone(s)),
+            Self::Thread(t) => Self::Thread(Arc::clone(t)),
+        }
+    }
+}
+
+impl<R: BackendRenderer + 'static> DispatchTarget<R> {
+    #[inline]
+    fn direct_reads_safe(&self) -> bool {
+        match self {
+            Self::Stream(s) => s.direct_reads_safe(),
+            Self::Thread(_) => false,
+        }
+    }
+
+    #[inline]
+    fn run<F>(&self, command: F)
+    where
+        F: FnOnce(&mut R) + Send + 'static,
+    {
+        match self {
+            Self::Stream(s) => s.run(command),
+            Self::Thread(t) => t.run(command),
+        }
+    }
+
+    #[inline]
+    fn invoke<T, F>(&self, command: F) -> T
+    where
+        F: FnOnce(&mut R) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        match self {
+            Self::Stream(s) => s.invoke(command),
+            Self::Thread(t) => t.invoke(command),
+        }
+    }
+}
+
 /// A render-thread-backed texture proxy.
 pub struct ThreadedTexture<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::Texture>>,
-    thread: Arc<RenderThread<R>>,
+    target: DispatchTarget<R>,
     width: i32,
     height: i32,
 }
@@ -38,7 +91,23 @@ impl<R: BackendRenderer + 'static> ThreadedTexture<R> {
     ) -> Self {
         Self {
             inner: Some(inner),
-            thread,
+            target: DispatchTarget::Thread(thread),
+            width,
+            height,
+        }
+    }
+
+    /// Wrap a backend texture sharing the renderer's batched command stream.
+    #[must_use]
+    pub(crate) const fn with_stream(
+        inner: Arc<R::Texture>,
+        stream: Arc<BatchStream<R>>,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            target: DispatchTarget::Stream(stream),
             width,
             height,
         }
@@ -61,7 +130,10 @@ impl<R: BackendRenderer + 'static> ThreadedTexture<R> {
 impl<R: BackendRenderer + 'static> Drop for ThreadedTexture<R> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            self.thread.run(move |_| drop(inner));
+            match &self.target {
+                DispatchTarget::Stream(s) => s.push(RenderCmd::DropTexture(inner)),
+                DispatchTarget::Thread(t) => t.run(move |_| drop(inner)),
+            }
         }
     }
 }
@@ -77,37 +149,75 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
 
     fn set_data(&self, data: Vec<u8>) {
         let inner = Arc::clone(self.inner());
-        self.thread.run(move |_| inner.set_data(data));
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureSetData {
+                texture: inner,
+                data,
+            }),
+            DispatchTarget::Thread(t) => t.run(move |_| inner.set_data(data)),
+        }
+    }
+
+    fn set_data_slice(&self, data: &[u8]) {
+        let inner = Arc::clone(self.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.with_batch(|batch| {
+                let bytes = batch.push_bytes(data);
+                batch.cmds.push(RenderCmd::TextureSetDataSlice {
+                    texture: inner,
+                    bytes,
+                });
+            }),
+            DispatchTarget::Thread(t) => {
+                let owned = data.to_vec();
+                t.run(move |_| inner.set_data(owned));
+            }
+        }
     }
 
     fn set_data_layer_level(&self, data: Vec<u8>, layer: i32, level: i32) {
         let inner = Arc::clone(self.inner());
-        self.thread
+        self.target
             .run(move |_| inner.set_data_layer_level(data, layer, level));
     }
 
     fn set_data_region(&self, data: Vec<u8>, layer: i32, level: i32, region: Rectangle<i32>) {
         let inner = Arc::clone(self.inner());
-        self.thread
+        self.target
             .run(move |_| inner.set_data_region(data, layer, level, region));
+    }
+
+    fn upload_sparse_regions(&self, regions: Vec<(i32, i32, Rectangle<i32>, Vec<u8>)>) {
+        let inner = Arc::clone(self.inner());
+        self.target
+            .run(move |_| inner.upload_sparse_regions(regions));
     }
 
     fn get_data(&self) -> Vec<u8> {
         let inner = Arc::clone(self.inner());
-        self.thread.invoke(move |_| inner.get_data())
+        self.target.invoke(move |_| inner.get_data())
     }
 
     fn get_data_layer_level(&self, layer: i32, level: i32) -> Vec<u8> {
         let inner = Arc::clone(self.inner());
-        self.thread
+        self.target
             .invoke(move |_| inner.get_data_layer_level(layer, level))
     }
 
     fn copy_to(&self, dest: &Self, first_layer: i32, first_level: i32) {
-        let inner = Arc::clone(self.inner());
-        let target = Arc::clone(dest.inner());
-        self.thread
-            .run(move |_| inner.copy_to(&target, first_layer, first_level));
+        let src = Arc::clone(self.inner());
+        let target_tex = Arc::clone(dest.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureCopyTo {
+                src,
+                dst: target_tex,
+                first_layer,
+                first_level,
+            }),
+            DispatchTarget::Thread(t) => {
+                t.run(move |_| src.copy_to(&target_tex, first_layer, first_level));
+            }
+        }
     }
 
     fn copy_to_layer(
@@ -118,10 +228,21 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         src_level: i32,
         dst_level: i32,
     ) {
-        let inner = Arc::clone(self.inner());
-        let target = Arc::clone(dest.inner());
-        self.thread
-            .run(move |_| inner.copy_to_layer(&target, src_layer, dst_layer, src_level, dst_level));
+        let src = Arc::clone(self.inner());
+        let target_tex = Arc::clone(dest.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureCopyToLayer {
+                src,
+                dst: target_tex,
+                src_layer,
+                dst_layer,
+                src_level,
+                dst_level,
+            }),
+            DispatchTarget::Thread(t) => t.run(move |_| {
+                src.copy_to_layer(&target_tex, src_layer, dst_layer, src_level, dst_level);
+            }),
+        }
     }
 
     fn copy_to_region(
@@ -131,42 +252,75 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         dst_region: Extents2D,
         linear_filter: bool,
     ) {
-        let inner = Arc::clone(self.inner());
-        let target = Arc::clone(dest.inner());
-        self.thread
-            .run(move |_| inner.copy_to_region(&target, src_region, dst_region, linear_filter));
+        let src = Arc::clone(self.inner());
+        let target_tex = Arc::clone(dest.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureCopyToRegion {
+                src,
+                dst: target_tex,
+                src_region,
+                dst_region,
+                linear_filter,
+            }),
+            DispatchTarget::Thread(t) => {
+                t.run(move |_| {
+                    src.copy_to_region(&target_tex, src_region, dst_region, linear_filter);
+                });
+            }
+        }
     }
 
     fn copy_to_buffer(&self, range: BufferRange, layer: i32, level: i32, stride: i32) {
-        let inner = Arc::clone(self.inner());
-        self.thread
-            .run(move |_| inner.copy_to_buffer(range, layer, level, stride));
+        let src = Arc::clone(self.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureCopyToBuffer {
+                src,
+                range,
+                layer,
+                level,
+                stride,
+            }),
+            DispatchTarget::Thread(t) => {
+                t.run(move |_| src.copy_to_buffer(range, layer, level, stride));
+            }
+        }
     }
 
     fn create_view(&self, info: TextureCreateInfo, first_layer: i32, first_level: i32) -> Self {
         let (width, height) = (info.width, info.height);
         let inner = Arc::clone(self.inner());
         let view = self
-            .thread
+            .target
             .invoke(move |_| inner.create_view(info, first_layer, first_level));
-        Self::new(Arc::new(view), Arc::clone(&self.thread), width, height)
+        Self {
+            inner: Some(Arc::new(view)),
+            target: self.target.clone(),
+            width,
+            height,
+        }
     }
 
     fn set_storage(&self, buffer: BufferRange) {
-        let inner = Arc::clone(self.inner());
-        self.thread.run(move |_| inner.set_storage(buffer));
+        let texture = Arc::clone(self.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureSetStorage { texture, buffer }),
+            DispatchTarget::Thread(t) => t.run(move |_| texture.set_storage(buffer)),
+        }
     }
 
     fn release(&self) {
-        let inner = Arc::clone(self.inner());
-        self.thread.run(move |_| inner.release());
+        let texture = Arc::clone(self.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureRelease(texture)),
+            DispatchTarget::Thread(t) => t.run(move |_| texture.release()),
+        }
     }
 }
 
 /// A render-thread-backed sampler proxy.
 pub struct ThreadedSampler<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::Sampler>>,
-    thread: Arc<RenderThread<R>>,
+    target: DispatchTarget<R>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedSampler<R> {
@@ -175,7 +329,16 @@ impl<R: BackendRenderer + 'static> ThreadedSampler<R> {
     pub const fn new(inner: Arc<R::Sampler>, thread: Arc<RenderThread<R>>) -> Self {
         Self {
             inner: Some(inner),
-            thread,
+            target: DispatchTarget::Thread(thread),
+        }
+    }
+
+    /// Wrap a backend sampler sharing the renderer's batched command stream.
+    #[must_use]
+    pub(crate) const fn with_stream(inner: Arc<R::Sampler>, stream: Arc<BatchStream<R>>) -> Self {
+        Self {
+            inner: Some(inner),
+            target: DispatchTarget::Stream(stream),
         }
     }
 
@@ -195,7 +358,10 @@ impl<R: BackendRenderer + 'static> ThreadedSampler<R> {
 impl<R: BackendRenderer + 'static> Drop for ThreadedSampler<R> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            self.thread.run(move |_| drop(inner));
+            match &self.target {
+                DispatchTarget::Stream(s) => s.push(RenderCmd::DropSampler(inner)),
+                DispatchTarget::Thread(t) => t.run(move |_| drop(inner)),
+            }
         }
     }
 }
@@ -205,7 +371,7 @@ impl<R: BackendRenderer + 'static> Sampler for ThreadedSampler<R> {}
 /// A render-thread-backed program proxy.
 pub struct ThreadedProgram<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::Program>>,
-    thread: Arc<RenderThread<R>>,
+    target: DispatchTarget<R>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedProgram<R> {
@@ -214,7 +380,16 @@ impl<R: BackendRenderer + 'static> ThreadedProgram<R> {
     pub const fn new(inner: Arc<R::Program>, thread: Arc<RenderThread<R>>) -> Self {
         Self {
             inner: Some(inner),
-            thread,
+            target: DispatchTarget::Thread(thread),
+        }
+    }
+
+    /// Wrap a backend program sharing the renderer's batched command stream.
+    #[must_use]
+    pub(crate) const fn with_stream(inner: Arc<R::Program>, stream: Arc<BatchStream<R>>) -> Self {
+        Self {
+            inner: Some(inner),
+            target: DispatchTarget::Stream(stream),
         }
     }
 
@@ -234,21 +409,34 @@ impl<R: BackendRenderer + 'static> ThreadedProgram<R> {
 impl<R: BackendRenderer + 'static> Drop for ThreadedProgram<R> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            self.thread.run(move |_| drop(inner));
+            match &self.target {
+                DispatchTarget::Stream(s) => s.push(RenderCmd::DropProgram(inner)),
+                DispatchTarget::Thread(t) => t.run(move |_| drop(inner)),
+            }
         }
     }
 }
 
 impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
     fn check_program_link(&self, blocking: bool) -> ProgramLinkStatus {
+        if self.target.direct_reads_safe() {
+            return self.inner().check_program_link(blocking);
+        }
         let inner = Arc::clone(self.inner());
-        self.thread
+        self.target
             .invoke(move |_| inner.check_program_link(blocking))
     }
 
     fn get_binary(&self) -> Vec<u8> {
+        if self.target.direct_reads_safe() {
+            return self.inner().get_binary();
+        }
         let inner = Arc::clone(self.inner());
-        self.thread.invoke(move |_| inner.get_binary())
+        self.target.invoke(move |_| inner.get_binary())
+    }
+
+    fn ubo_used_sizes(&self) -> Option<&[u32]> {
+        self.inner().ubo_used_sizes()
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -258,69 +446,129 @@ impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
 
 /// A render-thread-backed counter-event proxy.
 pub struct ThreadedCounterEvent<R: BackendRenderer + 'static> {
-    inner: Option<Arc<R::CounterEvent>>,
-    thread: Arc<RenderThread<R>>,
+    slot: Option<AsyncCounterSlot<R>>,
+    invalid: AtomicBool,
+    target: DispatchTarget<R>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
     /// Wrap a backend counter event + the render thread.
     #[must_use]
-    pub const fn new(inner: Arc<R::CounterEvent>, thread: Arc<RenderThread<R>>) -> Self {
+    pub fn new(inner: Arc<R::CounterEvent>, thread: Arc<RenderThread<R>>) -> Self {
+        let invalid = inner.invalid();
+        let slot = Arc::new(OnceLock::new());
+        let _ = slot.set(inner);
         Self {
-            inner: Some(inner),
-            thread,
+            slot: Some(slot),
+            invalid: AtomicBool::new(invalid),
+            target: DispatchTarget::Thread(thread),
         }
     }
 
-    /// The underlying backend counter event.
+    /// Wrap an asynchronously-populated counter slot sharing the renderer's
+    /// batched command stream.
+    #[must_use]
+    pub(crate) const fn from_slot(slot: AsyncCounterSlot<R>, stream: Arc<BatchStream<R>>) -> Self {
+        Self {
+            slot: Some(slot),
+            invalid: AtomicBool::new(false),
+            target: DispatchTarget::Stream(stream),
+        }
+    }
+
+    /// Shared async counter slot.
     ///
     /// # Panics
     ///
     /// Never panics before `Drop` runs.
     #[must_use]
-    pub const fn inner(&self) -> &Arc<R::CounterEvent> {
-        self.inner
+    pub(crate) const fn slot(&self) -> &AsyncCounterSlot<R> {
+        self.slot
             .as_ref()
             .expect("ThreadedCounterEvent used after drop")
+    }
+
+    /// The underlying backend counter event (must already be initialized on the
+    /// render thread).
+    ///
+    /// # Panics
+    ///
+    /// Panics if used after drop or before the render thread has created it.
+    #[must_use]
+    pub fn inner(&self) -> &Arc<R::CounterEvent> {
+        self.slot()
+            .get()
+            .expect("ThreadedCounterEvent not yet materialized on render thread")
     }
 }
 
 impl<R: BackendRenderer + 'static> Drop for ThreadedCounterEvent<R> {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            self.thread.run(move |_| drop(inner));
+        if let Some(slot) = self.slot.take() {
+            match &self.target {
+                DispatchTarget::Stream(s) => s.push(RenderCmd::DropCounter(slot)),
+                DispatchTarget::Thread(t) => t.run(move |_| drop(slot)),
+            }
         }
     }
 }
 
 impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
     fn invalid(&self) -> bool {
-        let inner = Arc::clone(self.inner());
-        self.thread.invoke(move |_| inner.invalid())
+        if self.target.direct_reads_safe() {
+            if let Some(ev) = self.slot().get() {
+                return ev.invalid();
+            }
+            return self.invalid.load(Ordering::Acquire);
+        }
+        let slot = Arc::clone(self.slot());
+        self.target
+            .invoke(move |_| slot.get().is_some_and(|ev| ev.invalid()))
     }
 
     fn set_invalid(&self, value: bool) {
-        let inner = Arc::clone(self.inner());
-        self.thread.run(move |_| inner.set_invalid(value));
+        self.invalid.store(value, Ordering::Release);
+        let slot = Arc::clone(self.slot());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::CounterSetInvalid { slot, value }),
+            DispatchTarget::Thread(t) => t.run(move |_| {
+                if let Some(ev) = slot.get() {
+                    ev.set_invalid(value);
+                }
+            }),
+        }
     }
 
     fn reserve_for_host_access(&self) -> bool {
-        let inner = Arc::clone(self.inner());
-        self.thread.invoke(move |_| inner.reserve_for_host_access())
+        if self.target.direct_reads_safe() {
+            if let Some(ev) = self.slot().get() {
+                return ev.reserve_for_host_access();
+            }
+        }
+        let slot = Arc::clone(self.slot());
+        self.target
+            .invoke(move |_| slot.get().is_some_and(|ev| ev.reserve_for_host_access()))
     }
 
     fn flush(&self) {
-        // Block until the backend flush completes (C# `CounterQueueEvent.Flush`
-        // blocks via `FlushTo`). `invoke` runs the flush on the render thread and
-        // waits, so a caller that reads the result afterwards sees it resolved --
-        // without relying on later commands being FIFO-ordered behind this one.
-        let inner = Arc::clone(self.inner());
-        self.thread.invoke(move |_| inner.flush());
+        let slot = Arc::clone(self.slot());
+        self.target.invoke(move |_| {
+            if let Some(ev) = slot.get() {
+                ev.flush();
+            }
+        });
     }
 
     fn poll_result(&self) -> Option<u64> {
-        let inner = Arc::clone(self.inner());
-        self.thread.invoke(move |_| inner.poll_result())
+        if self.target.direct_reads_safe() {
+            // Lock-free fast path on thread-safe backends (Vulkan): if the
+            // render thread hasn't recorded the query yet, the GPU certainly
+            // hasn't finished it, so `None` avoids any stall or round-trip.
+            return self.slot().get().and_then(|ev| ev.poll_result());
+        }
+        let slot = Arc::clone(self.slot());
+        self.target
+            .invoke(move |_| slot.get().and_then(|ev| ev.poll_result()))
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -331,7 +579,7 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
 /// A render-thread-backed image-array proxy.
 pub struct ThreadedImageArray<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::ImageArray>>,
-    thread: Arc<RenderThread<R>>,
+    target: DispatchTarget<R>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedImageArray<R> {
@@ -340,7 +588,19 @@ impl<R: BackendRenderer + 'static> ThreadedImageArray<R> {
     pub const fn new(inner: Arc<R::ImageArray>, thread: Arc<RenderThread<R>>) -> Self {
         Self {
             inner: Some(inner),
-            thread,
+            target: DispatchTarget::Thread(thread),
+        }
+    }
+
+    /// Wrap a backend image array sharing the renderer's batched command stream.
+    #[must_use]
+    pub(crate) const fn with_stream(
+        inner: Arc<R::ImageArray>,
+        stream: Arc<BatchStream<R>>,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            target: DispatchTarget::Stream(stream),
         }
     }
 
@@ -360,7 +620,10 @@ impl<R: BackendRenderer + 'static> ThreadedImageArray<R> {
 impl<R: BackendRenderer + 'static> Drop for ThreadedImageArray<R> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            self.thread.run(move |_| drop(inner));
+            match &self.target {
+                DispatchTarget::Stream(s) => s.push(RenderCmd::DropImageArray(inner)),
+                DispatchTarget::Thread(t) => t.run(move |_| drop(inner)),
+            }
         }
     }
 }
@@ -371,7 +634,7 @@ impl<R: BackendRenderer + 'static> ImageArray for ThreadedImageArray<R> {
     fn set_images(&self, index: i32, images: &[&Self::Texture]) {
         let inner = Arc::clone(self.inner());
         let textures: Vec<Arc<R::Texture>> = images.iter().map(|t| Arc::clone(t.inner())).collect();
-        self.thread.run(move |_| {
+        self.target.run(move |_| {
             let refs: Vec<&R::Texture> = textures.iter().map(AsRef::as_ref).collect();
             inner.set_images(index, &refs);
         });
@@ -381,7 +644,7 @@ impl<R: BackendRenderer + 'static> ImageArray for ThreadedImageArray<R> {
 /// A render-thread-backed texture+sampler-array proxy.
 pub struct ThreadedTextureArray<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::TextureArray>>,
-    thread: Arc<RenderThread<R>>,
+    target: DispatchTarget<R>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedTextureArray<R> {
@@ -390,7 +653,19 @@ impl<R: BackendRenderer + 'static> ThreadedTextureArray<R> {
     pub const fn new(inner: Arc<R::TextureArray>, thread: Arc<RenderThread<R>>) -> Self {
         Self {
             inner: Some(inner),
-            thread,
+            target: DispatchTarget::Thread(thread),
+        }
+    }
+
+    /// Wrap a backend texture array sharing the renderer's batched command stream.
+    #[must_use]
+    pub(crate) const fn with_stream(
+        inner: Arc<R::TextureArray>,
+        stream: Arc<BatchStream<R>>,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            target: DispatchTarget::Stream(stream),
         }
     }
 
@@ -410,7 +685,10 @@ impl<R: BackendRenderer + 'static> ThreadedTextureArray<R> {
 impl<R: BackendRenderer + 'static> Drop for ThreadedTextureArray<R> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            self.thread.run(move |_| drop(inner));
+            match &self.target {
+                DispatchTarget::Stream(s) => s.push(RenderCmd::DropTextureArray(inner)),
+                DispatchTarget::Thread(t) => t.run(move |_| drop(inner)),
+            }
         }
     }
 }
@@ -422,7 +700,7 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
     fn set_samplers(&self, index: i32, samplers: &[&Self::Sampler]) {
         let inner = Arc::clone(self.inner());
         let owned: Vec<Arc<R::Sampler>> = samplers.iter().map(|s| Arc::clone(s.inner())).collect();
-        self.thread.run(move |_| {
+        self.target.run(move |_| {
             let refs: Vec<&R::Sampler> = owned.iter().map(AsRef::as_ref).collect();
             inner.set_samplers(index, &refs);
         });
@@ -431,7 +709,7 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
         let inner = Arc::clone(self.inner());
         let owned: Vec<Arc<R::Texture>> = textures.iter().map(|t| Arc::clone(t.inner())).collect();
-        self.thread.run(move |_| {
+        self.target.run(move |_| {
             let refs: Vec<&R::Texture> = owned.iter().map(AsRef::as_ref).collect();
             inner.set_textures(index, &refs);
         });
@@ -802,33 +1080,30 @@ mod tests {
                 }),
                 Arc::clone(&rt),
             );
-            let ia = ThreadedImageArray::new(
+            let img = ThreadedImageArray::new(
                 Arc::new(DropTracker {
                     log: Arc::clone(&log),
                     kind: "image_array",
                 }),
                 Arc::clone(&rt),
             );
-            let ta = ThreadedTextureArray::new(
+            let arr = ThreadedTextureArray::new(
                 Arc::new(DropTracker {
                     log: Arc::clone(&log),
                     kind: "texture_array",
                 }),
                 Arc::clone(&rt),
             );
-            drop((tex, smp, prg, cnt, ia, ta));
+            let _ = (&tex, &smp, &prg, &cnt, &img, &arr);
         }
 
-        // Flush render thread queue.
-        rt.invoke(|_| ());
-
+        rt.invoke(|_| {});
         let entries = log.lock().expect("drop log");
-        assert_eq!(entries.len(), 6);
-        for &(kind, tid) in entries.iter() {
-            assert_ne!(kind, "");
+        assert_eq!(entries.len(), 6, "all 6 backend resources dropped");
+        for (kind, tid) in entries.iter() {
             assert_eq!(
-                tid, render_tid,
-                "Threaded proxy `{kind}` dropped inner resource on caller thread instead of render thread"
+                *tid, render_tid,
+                "{kind} must drop on the render thread, not the caller thread"
             );
         }
     }

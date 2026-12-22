@@ -45,6 +45,10 @@ pub mod support_buffer_field {
     pub const TFE_OFFSET: i32 = 6;
     /// Transform feedback vertex count field index.
     pub const TFE_VERTEX_COUNT: i32 = 7;
+    /// 64-bit host `VkDeviceAddress` of the BDA 2-level page table L1 directory `(lo, hi, 0, 0)`.
+    pub const BDA_PAGE_TABLE_ADDR: i32 = 8;
+    /// 64-bit host `VkDeviceAddress` of the compute shared-memory overflow scratch buffer `(lo, hi, max_wgs, 0)`.
+    pub const SHARED_MEM_SCRATCH_ADDR: i32 = 9;
 }
 
 /// Number of `FragmentIsBgra` entries.
@@ -90,6 +94,10 @@ pub struct SupportBuffer {
     pub tfe_offset: Vector4<i32>,
     /// Transform feedback vertex count.
     pub tfe_vertex_count: Vector4<i32>,
+    /// Host `VkDeviceAddress` of the 2-level BDA page-table L1 directory (`x=lo, y=hi`).
+    pub bda_page_table_addr: Vector4<u32>,
+    /// Host `VkDeviceAddress` of the compute shared-memory overflow scratch buffer (`x=lo, y=hi, z=max_wgs`).
+    pub shared_mem_scratch_addr: Vector4<u32>,
 }
 
 /// Byte offset constants for [`SupportBuffer`] fields.
@@ -116,6 +124,11 @@ impl SupportBuffer {
     pub const TFE_OFFSET_OFFSET: usize = core::mem::offset_of!(Self, tfe_offset);
     /// Byte offset of `tfe_vertex_count`.
     pub const TFE_VERTEX_COUNT_OFFSET: usize = core::mem::offset_of!(Self, tfe_vertex_count);
+    /// Byte offset of `bda_page_table_addr`.
+    pub const BDA_PAGE_TABLE_ADDR_OFFSET: usize = core::mem::offset_of!(Self, bda_page_table_addr);
+    /// Byte offset of `shared_mem_scratch_addr`.
+    pub const SHARED_MEM_SCRATCH_ADDR_OFFSET: usize =
+        core::mem::offset_of!(Self, shared_mem_scratch_addr);
 }
 
 impl SupportBuffer {
@@ -153,6 +166,16 @@ impl SupportBuffer {
                 1,
             ),
             StructureField::new(AggregateType::S32, "tfe_vertex_count".to_owned(), 1),
+            StructureField::new(
+                AggregateType::VECTOR4.union(AggregateType::U32),
+                "bda_page_table_addr".to_owned(),
+                1,
+            ),
+            StructureField::new(
+                AggregateType::VECTOR4.union(AggregateType::U32),
+                "shared_mem_scratch_addr".to_owned(),
+                1,
+            ),
         ])
     }
 }

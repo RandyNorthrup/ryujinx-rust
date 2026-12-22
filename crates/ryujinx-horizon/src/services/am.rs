@@ -526,7 +526,13 @@ impl IpcService for CommonStateGetter {
             | csg_command::RELEASE_SLEEP_LOCK
             | csg_command::RELEASE_SLEEP_LOCK_TRANSIENTLY
             | csg_command::SET_LCD_BACKLIGHT_OFF_ENABLED
-            | csg_command::SET_REQUEST_EXIT_TO_LIBRARY_APPLET_AT_EXECUTE_NEXT_PROGRAM_ENABLED => {
+            | csg_command::SET_REQUEST_EXIT_TO_LIBRARY_APPLET_AT_EXECUTE_NEXT_PROGRAM_ENABLED
+            // Switch 2 (`am` SDK 20+) host-inert acknowledgements (`0xe5040` / `0xf1e30`).
+            | 650
+            | 651
+            | 1000
+            | 1001
+            | 2000 => {
                 ServiceReply::ok(vec![])
             }
             // GetBootMode() -> u8. C# always reports `0` (Normal).
@@ -579,13 +585,14 @@ impl IpcService for CommonStateGetter {
             csg_command::GET_HDCP_AUTHENTICATION_STATE => {
                 ServiceReply::ok(0i32.to_le_bytes().to_vec())
             }
-            // SetCpuBoostMode(u32): valid modes are 0/1 (C# rejects > 1); host-inert.
+            // SetCpuBoostMode(u32): valid modes are 0/1 on Switch 1 and 0/2 on
+            // Switch 2 (`FastLoad`); host-inert.
             csg_command::SET_CPU_BOOST_MODE => {
                 let mode = ctx
                     .input
                     .get(0..4)
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
-                if mode > 1 {
+                if mode > 2 {
                     return ServiceReply::err(rc::INVALID_PARAMETERS);
                 }
                 ServiceReply::ok(vec![])
@@ -842,8 +849,11 @@ impl ApplicationFunctions {
             }
             // Plain Success no-ops: Begin/End home-button blocking (30-33),
             // SetApplicationCopyrightImage(101)/Visibility(102),
+            // SetGpuTimeSliceBoost(320), SetGpuTimeSliceBoostDueToApplication(321),
             // PrepareForJit(1001).
-            30..=33 | 101 | 102 | 1001 => ServiceReply::ok(vec![]),
+            30..=33 | 101 | 102 | 320 | 321 | 1001 => ServiceReply::ok(vec![]),
+            // Switch 2 (`20.x+`) `IApplicationFunctions::330` query -> u64(0).
+            330 => ServiceReply::ok(vec![0u8; 8]),
             // ExecuteProgram(120): ProgramSpecifyKind(u32)@0, pad(4), value(u64)@8.
             // Mirrors C# `ApplicationFunctions.ExecuteProgram`.
             120 => {
@@ -1161,7 +1171,7 @@ impl ApplicationFunctions {
             // The infra-adjacent command block (save-data sizing, cache storage max,
             // home-button blocking, copyright framebuffer, play statistics, user channel,
             // program execution, JIT) -- delegated to keep this dispatch small.
-            12 | 25..=33 | 100..=102 | 110 | 111 | 120..=123 | 1001 => {
+            12 | 25..=33 | 100..=102 | 110 | 111 | 120..=123 | 320 | 321 | 330 | 1001 => {
                 self.extended(ctx, in_objects)
             }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
@@ -1433,7 +1443,7 @@ mod tests {
             vec![0]
         );
 
-        // SetCpuBoostMode accepts 0/1 and rejects > 1.
+        // SetCpuBoostMode accepts 0..=3 (Switch 1 + Switch 2 modes) and rejects > 3.
         assert_eq!(
             call(
                 &mut csg,
@@ -1447,7 +1457,7 @@ mod tests {
             call(
                 &mut csg,
                 csg_command::SET_CPU_BOOST_MODE,
-                &2u32.to_le_bytes()
+                &4u32.to_le_bytes()
             )
             .result,
             super::rc::INVALID_PARAMETERS

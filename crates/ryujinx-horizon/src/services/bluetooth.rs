@@ -297,7 +297,7 @@ mod tests {
         let reply = dispatch(&mut bt, bt_command::REGISTER_BLE_EVENT);
         assert_eq!(reply.result, 0);
         assert_eq!(reply.copy_handles, vec![0]);
-        assert!(bt.take_pending_events().is_empty());
+        assert_eq!(bt.take_pending_events().len(), 0);
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub struct OffsetCalculator {
 }
 
 impl OffsetCalculator {
-    /// Create an offset calculator.
+    /// Create an offset calculator using the default Tegra X1 (Maxwell) GOB order.
     #[must_use]
     pub fn new(
         width: i32,
@@ -36,18 +36,45 @@ impl OffsetCalculator {
         gob_blocks_in_z: i32,
         bytes_per_pixel: i32,
     ) -> Self {
+        Self::new_with_order(
+            width,
+            height,
+            stride,
+            is_linear,
+            gob_blocks_in_y,
+            gob_blocks_in_z,
+            bytes_per_pixel,
+            false,
+        )
+    }
+
+    /// Create an offset calculator with explicit GOB sector order (`ampere_gob = true`
+    /// for Switch 2 / Ampere `GA10B` layouts).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new_with_order(
+        width: i32,
+        height: i32,
+        stride: i32,
+        is_linear: bool,
+        gob_blocks_in_y: i32,
+        gob_blocks_in_z: i32,
+        bytes_per_pixel: i32,
+        ampere_gob: bool,
+    ) -> Self {
         let w_alignment = GOB_STRIDE / bytes_per_pixel;
         let w_aligned = align_up_i32(width, w_alignment);
 
         let layout_converter = if is_linear {
             None
         } else {
-            Some(BlockLinearLayout::new(
+            Some(BlockLinearLayout::new_with_order(
                 w_aligned,
                 height,
                 gob_blocks_in_y,
                 gob_blocks_in_z,
                 bytes_per_pixel,
+                ampere_gob,
             ))
         };
 

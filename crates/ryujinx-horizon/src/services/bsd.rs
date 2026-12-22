@@ -352,6 +352,14 @@ pub mod command {
     pub const DUPLICATE_SOCKET: u32 = 27;
     /// `EventFd(flags, initval) -> (fd, errno)`.
     pub const EVENT_FD: u32 = 31;
+    /// `RegisterClientShared` (10.0.0+ sysmodule-backed work buffer variant of `RegisterClient`).
+    pub const REGISTER_CLIENT_SHARED: u32 = 33;
+    /// Switch 2 (`Ounce`) `RegisterClient` v2 (`pid, u32 version, u64 pid_reserved -> errno`).
+    pub const REGISTER_CLIENT_S2: u32 = 36;
+    /// Firmware 18+ `Cmd38` (`u32, type-0x21 buf -> (ret, errno)`).
+    pub const CMD_38: u32 = 38;
+    /// Firmware 18+ / Switch 2 `NoSfEventFd(flags, initval) -> (fd, errno)`.
+    pub const NO_SF_EVENT_FD: u32 = 40;
 }
 
 /// `bsd:u` / `bsd:s` IPC service implementation.
@@ -1362,8 +1370,13 @@ impl IpcService for BsdClient {
         memory: Option<&dyn RequestMemory>,
     ) -> ServiceReply {
         match ctx.command_id {
-            command::REGISTER_CLIENT => ServiceReply::ok(errno::SUCCESS.to_le_bytes().to_vec()),
+            command::REGISTER_CLIENT
+            | command::REGISTER_CLIENT_SHARED
+            | command::REGISTER_CLIENT_S2 => {
+                ServiceReply::ok(errno::SUCCESS.to_le_bytes().to_vec())
+            }
             command::START_MONITORING => ServiceReply::ok(vec![]),
+            command::CMD_38 => Self::bsd_reply(0, errno::SUCCESS),
             command::SOCKET | command::SOCKET_EXEMPT => self.handle_socket(ctx),
             command::SELECT => self.handle_select(ctx, memory),
             command::IOCTL => self.handle_ioctl(ctx, memory),
@@ -1405,7 +1418,7 @@ impl IpcService for BsdClient {
                     |nfd| Self::bsd_reply(nfd, errno::SUCCESS),
                 )
             }
-            command::EVENT_FD => {
+            command::EVENT_FD | command::NO_SF_EVENT_FD => {
                 let flags = Self::read_i32(ctx.input, 0).unwrap_or(0);
                 let initval = Self::read_u64(ctx.input, 8).unwrap_or(0);
                 let nonblocking = (flags & 0x800) != 0;

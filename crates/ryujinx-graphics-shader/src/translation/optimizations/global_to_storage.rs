@@ -34,6 +34,7 @@ struct Entry {
     inst: Instruction,
     storage_kind: StorageKind,
     is_multi_target: bool,
+    has_bda_fallback: bool,
     target_cbs: Vec<u32>,
 }
 
@@ -53,6 +54,7 @@ struct LsKey {
 struct GtsContext {
     entries: Vec<Entry>,
     shared_entries: HashMap<LsKey, HashMap<u32, SearchResult>>,
+    bda_entries: HashMap<(Instruction, StorageKind, bool), usize>,
 }
 
 impl GtsContext {
@@ -60,6 +62,7 @@ impl GtsContext {
         Self {
             entries: Vec::new(),
             shared_entries: HashMap::new(),
+            bda_entries: HashMap::new(),
         }
     }
 
@@ -68,6 +71,7 @@ impl GtsContext {
         hfm: &mut HelperFunctionManager,
         base_op: &Operation,
         is_multi_target: bool,
+        has_bda_fallback: bool,
         target_cbs: &[u32],
         function: IrFunction,
     ) -> usize {
@@ -77,6 +81,7 @@ impl GtsContext {
             inst: base_op.inst,
             storage_kind: base_op.storage_kind,
             is_multi_target,
+            has_bda_fallback,
             target_cbs: target_cbs.to_vec(),
         });
         function_id
@@ -86,12 +91,14 @@ impl GtsContext {
         &self,
         base_op: &Operation,
         is_multi_target: bool,
+        has_bda_fallback: bool,
         target_cbs: &[u32],
     ) -> Option<usize> {
         for entry in &self.entries {
             if entry.inst != base_op.inst
                 || entry.storage_kind != base_op.storage_kind
                 || entry.is_multi_target != is_multi_target
+                || entry.has_bda_fallback != has_bda_fallback
                 || entry.target_cbs.len() != target_cbs.len()
             {
                 continue;
@@ -216,6 +223,7 @@ pub fn run_pass(
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     target_language: TargetLanguage,
+    is_ampere: bool,
 ) {
     let mut gts_ctx = GtsContext::new();
     let def_map = DefMap::build(blocks);
@@ -238,6 +246,7 @@ pub fn run_pass(
                     resource_manager,
                     gpu_accessor,
                     target_language,
+                    is_ampere,
                     blocks,
                     blk_index,
                     i,
@@ -352,6 +361,7 @@ fn replace_global_with_storage(
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     target_language: TargetLanguage,
+    is_ampere: bool,
     blocks: &mut [BasicBlock],
     blk_index: usize,
     op_index: usize,
@@ -360,8 +370,72 @@ fn replace_global_with_storage(
         .as_operation()
         .unwrap();
     let global_address = *op.source(0);
-    let result =
+    let global_address_high = (op.sources_count() > 1).then(|| *op.source(1));
+
+    let mut result =
         find_unique_base_address_cb(gts_ctx, def_map, blocks, blk_index, global_address, true);
+    if let Some(hi) = global_address_high.filter(|_| is_ampere) {
+        // On Ampere, implicit-GEMM / DLSS conv kernels initialize a pointer from
+        // a 64-bit CB base (`c0[0x58] + tile_off`) and then step it inside a loop
+        // by adding 64-bit CB stride deltas (`ptr = phi + c0[0x84]`, `c0[0x86]`,
+        // ..., `c0[0x92]`). Shallow `ADD` matching falsely latches onto the delta
+        // word (`va = 0x80` -> unmapped -> zeros) or onto a 32-bit scalar uniform
+        // offset (`cb1[0]` = 0x8/0x10/0x130) added to a dynamic 64-bit pointer.
+        // Trace to the root 64-bit CB base and reject any low-only CB match whose
+        // upper half `(slot, off + 1)` is absent from `global_address_high`.
+        match find_root_base_address_cb_ampere(
+            gts_ctx,
+            def_map,
+            blocks,
+            blk_index,
+            global_address,
+            hi,
+        ) {
+            RootCb::Found(slot, off) => {
+                if !result.found() || result.sb_cb_slot != slot || result.sb_cb_offset != off {
+                    result = SearchResult::new(slot, off);
+                }
+            }
+            RootCb::Ambiguous => {
+                // Multiple distinct 64-bit CB bases reach this address: do not
+                // collapse onto a single target; fall through to multi-target/BDA.
+                result = SearchResult::NOT_FOUND;
+            }
+            RootCb::None | RootCb::Cycle => {
+                if result.found()
+                    && !ampere_hi_contains_cb_pair(
+                        def_map,
+                        blocks,
+                        blk_index,
+                        hi,
+                        result.sb_cb_slot,
+                        result.sb_cb_offset,
+                    )
+                {
+                    result = SearchResult::NOT_FOUND;
+                }
+                if !result.found() {
+                    result = find_unique_base_address_cb_deep(
+                        gts_ctx,
+                        def_map,
+                        blocks,
+                        blk_index,
+                        global_address,
+                        global_address_high,
+                    );
+                }
+            }
+        }
+    } else if !result.found() {
+        result = find_unique_base_address_cb_deep(
+            gts_ctx,
+            def_map,
+            blocks,
+            blk_index,
+            global_address,
+            global_address_high,
+        );
+    }
 
     if result.found() {
         let (offset, inserted) = compute_offset(
@@ -380,21 +454,16 @@ fn replace_global_with_storage(
         let op = blocks[blk_index].operations[op_index]
             .as_operation()
             .unwrap();
-        if can_use_inline_storage_op(op, target_language) {
-            return generate_inline_storage_op(
+        let single_res = if can_use_inline_storage_op(op, target_language) {
+            generate_inline_storage_op(
                 resource_manager,
                 blocks,
                 blk_index,
                 op_index,
                 offset,
                 &result,
-            );
-        }
-
-        let op = blocks[blk_index].operations[op_index]
-            .as_operation()
-            .unwrap();
-        if let Some(function_id) = try_generate_single_target_storage_op(
+            )
+        } else if let Some(function_id) = try_generate_single_target_storage_op(
             gts_ctx,
             hfm,
             resource_manager,
@@ -402,13 +471,30 @@ fn replace_global_with_storage(
             op,
             &result,
         ) {
-            return generate_call_storage_op(
-                blocks,
-                blk_index,
-                op_index,
-                Some(offset),
-                function_id,
-            );
+            generate_call_storage_op(blocks, blk_index, op_index, Some(offset), function_id)
+        } else {
+            ReplaceResult::Failed(op_index)
+        };
+        if let ReplaceResult::Replaced(_) = single_res {
+            return single_res;
+        }
+        // On Ampere (`GA10B`) with Vulkan BDA, shaders can access more than
+        // 16 distinct storage buffers via CB-stored GPU VAs. When the fixed
+        // 16-SSBO slot table fills up, fall back to a `PhysicalStorageBuffer64`
+        // page-table walk on the original 64-bit GPU VA rather than dropping
+        // the load/store to zero.
+        if is_ampere
+            && target_language == TargetLanguage::Spirv
+            && gpu_accessor.query_host_supports_buffer_device_address()
+        {
+            let op = blocks[blk_index].operations[op_index]
+                .as_operation()
+                .unwrap();
+            if let Some(function_id) =
+                try_generate_bda_global_op(gts_ctx, hfm, resource_manager, op)
+            {
+                return generate_call_storage_op(blocks, blk_index, op_index, None, function_id);
+            }
         }
         ReplaceResult::Failed(op_index)
     } else {
@@ -422,6 +508,7 @@ fn replace_global_with_storage(
             resource_manager,
             gpu_accessor,
             target_language,
+            is_ampere,
             blocks,
             blk_index,
             op,
@@ -470,21 +557,31 @@ fn compute_offset(
         blocks[blk_index].operations.insert(op_index, sub_op);
         blocks[blk_index].operations.insert(op_index, mask_op);
         (host_offset, 2)
-    } else if result.const_offset != 0 {
-        let new_offset = emitter_context::local();
-        let add_op = IrNode::Op(Operation::new(
-            Instruction::ADD,
-            0,
-            vec![new_offset],
-            vec![
-                result.offset.unwrap(),
-                Operand::constant(result.const_offset),
-            ],
-        ));
-        blocks[blk_index].operations.insert(op_index, add_op);
-        (new_offset, 1)
+    } else if let Some(base_offset) = result.offset {
+        if result.const_offset != 0 {
+            let new_offset = emitter_context::local();
+            let add_op = IrNode::Op(Operation::new(
+                Instruction::ADD,
+                0,
+                vec![new_offset],
+                vec![base_offset, Operand::constant(result.const_offset)],
+            ));
+            blocks[blk_index].operations.insert(op_index, add_op);
+            (new_offset, 1)
+        } else {
+            (base_offset, 0)
+        }
     } else {
-        (result.offset.unwrap(), 0)
+        let base_address = emitter_context::cbuf(result.sb_cb_slot, result.sb_cb_offset);
+        let host_offset = emitter_context::local();
+        let sub_op = IrNode::Op(Operation::new(
+            Instruction::SUBTRACT,
+            0,
+            vec![host_offset],
+            vec![global_address, base_address],
+        ));
+        blocks[blk_index].operations.insert(op_index, sub_op);
+        (host_offset, 1)
     }
 }
 
@@ -658,7 +755,7 @@ fn try_generate_single_target_storage_op(
         result.sb_cb_offset,
     )];
 
-    if let Some(fid) = gts_ctx.try_get_function_id(operation, false, &target_cbs) {
+    if let Some(fid) = gts_ctx.try_get_function_id(operation, false, false, &target_cbs) {
         return Some(fid);
     }
 
@@ -705,15 +802,15 @@ fn try_generate_single_target_storage_op(
 
     let function_name = get_function_name(operation, false, &target_cbs);
     let cfg = ControlFlowGraph::create(ctx.get_operations());
-    let function = IrFunction {
-        blocks: cfg.blocks,
-        name: function_name,
+    let function = IrFunction::new(
+        cfg.blocks,
+        function_name,
         returns_value,
         in_arguments_count,
-        out_arguments_count: 0,
-    };
+        0,
+    );
 
-    let fid = gts_ctx.add_function(hfm, operation, false, &target_cbs, function);
+    let fid = gts_ctx.add_function(hfm, operation, false, false, &target_cbs, function);
     Some(fid)
 }
 
@@ -729,15 +826,19 @@ fn try_generate_multi_target_storage_op(
     resource_manager: &mut ResourceManager,
     gpu_accessor: &dyn GpuAccessor,
     target_language: TargetLanguage,
+    is_ampere: bool,
     blocks: &[BasicBlock],
     blk_index: usize,
     operation: &Operation,
 ) -> Option<usize> {
+    let can_bda = target_language == TargetLanguage::Spirv
+        && gpu_accessor.query_host_supports_buffer_device_address();
     // Phi worklist entries are phi destination ids: SSA gives each phi a
     // unique destination, standing in for the C# `PhiNode` object identity.
     let mut phis: VecDeque<&PhiNode> = VecDeque::new();
     let mut visited: HashSet<i32> = HashSet::new();
     let mut target_cbs: Vec<u32> = Vec::new();
+    let mut has_untraced_phi = false;
 
     let mut global_address = *operation.source(0);
 
@@ -770,10 +871,24 @@ fn try_generate_multi_target_storage_op(
             false,
         );
         if result.found() {
-            target_cbs.push(pack_cb_slot_and_offset(
-                result.sb_cb_slot,
-                result.sb_cb_offset,
-            ));
+            let hi_ok = !is_ampere
+                || operation.sources_count() <= 1
+                || ampere_hi_contains_cb_pair(
+                    def_map,
+                    blocks,
+                    blk_index,
+                    *operation.source(1),
+                    result.sb_cb_slot,
+                    result.sb_cb_offset,
+                );
+            if is_ampere && can_bda && (result.sb_cb_slot != DRIVER_RESERVED_CB || !hi_ok) {
+                has_untraced_phi = true;
+            } else if hi_ok {
+                target_cbs.push(pack_cb_slot_and_offset(
+                    result.sb_cb_slot,
+                    result.sb_cb_offset,
+                ));
+            }
         }
     }
 
@@ -783,7 +898,7 @@ fn try_generate_multi_target_storage_op(
             let phi_block_idx = phi.block(src_idx);
             let phi_source = *phi.source(src_idx);
 
-            let result = find_unique_base_address_cb(
+            let mut result = find_unique_base_address_cb(
                 gts_ctx,
                 def_map,
                 blocks,
@@ -791,15 +906,31 @@ fn try_generate_multi_target_storage_op(
                 phi_source,
                 false,
             );
+            if !result.found() {
+                result = find_unique_base_address_cb_deep(
+                    gts_ctx,
+                    def_map,
+                    blocks,
+                    phi_block_idx,
+                    phi_source,
+                    None,
+                );
+            }
             if result.found() {
-                let target_cb = pack_cb_slot_and_offset(result.sb_cb_slot, result.sb_cb_offset);
-                if !target_cbs.contains(&target_cb) {
-                    target_cbs.push(target_cb);
+                if is_ampere && can_bda && result.sb_cb_slot != DRIVER_RESERVED_CB {
+                    has_untraced_phi = true;
+                } else {
+                    let target_cb = pack_cb_slot_and_offset(result.sb_cb_slot, result.sb_cb_offset);
+                    if !target_cbs.contains(&target_cb) {
+                        target_cbs.push(target_cb);
+                    }
                 }
             } else if let Some(inner) = def_map.phi(phi_source) {
                 if visited.insert(inner.dest.map_or(i32::MIN, |d| d.value)) {
                     phis.push_back(inner);
                 }
+            } else {
+                has_untraced_phi = true;
             }
         }
     }
@@ -807,13 +938,69 @@ fn try_generate_multi_target_storage_op(
     target_cbs.sort_unstable();
 
     if target_cbs.is_empty() {
+        if can_bda {
+            if let Some(fid) = try_generate_bda_global_op(gts_ctx, hfm, resource_manager, operation)
+            {
+                return Some(fid);
+            }
+        }
+        if std::env::var_os("RYUJINX_GTS_TRACE").is_some() {
+            static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30 {
+                fn fmt_tree(def_map: &DefMap, opnd: Operand, depth: usize) -> String {
+                    if depth == 0 {
+                        return format!("{:?}({})", opnd.op_type, opnd.value);
+                    }
+                    match opnd.op_type {
+                        OperandType::Constant => format!("const({:#x})", opnd.value),
+                        OperandType::ConstantBuffer => {
+                            format!("cb[{}][{:#x}]", opnd.cbuf_slot(), opnd.cbuf_offset() * 4)
+                        }
+                        OperandType::LocalVariable => def_map.operation(opnd).map_or_else(
+                            || {
+                                def_map.phi(opnd).map_or_else(
+                                    || format!("L{}", opnd.value),
+                                    |phi| {
+                                        let srcs: Vec<String> = (0..phi.sources_count().min(3))
+                                            .map(|i| fmt_tree(def_map, *phi.source(i), depth - 1))
+                                            .collect();
+                                        format!("PHI({})", srcs.join(", "))
+                                    },
+                                )
+                            },
+                            |op| {
+                                let srcs: Vec<String> = (0..op.sources_count())
+                                    .map(|i| fmt_tree(def_map, *op.source(i), depth - 1))
+                                    .collect();
+                                format!("{:?}/{:?}({})", op.inst, op.storage_kind, srcs.join(", "))
+                            },
+                        ),
+                        _ => format!("{:?}({})", opnd.op_type, opnd.value),
+                    }
+                }
+                eprintln!(
+                    "[gts-miss] inst={:?} sk={:?} lo={} | hi={}",
+                    operation.inst,
+                    operation.storage_kind,
+                    fmt_tree(def_map, *operation.source(0), 5),
+                    fmt_tree(def_map, *operation.source(1), 4),
+                );
+            }
+        }
         gpu_accessor.log(&format!(
             "Failed to find storage buffer for global memory operation \"{:?}\".",
             operation.inst
         ));
     }
 
-    if let Some(fid) = gts_ctx.try_get_function_id(operation, true, &target_cbs) {
+    let bda_fallback_fid = if has_untraced_phi && can_bda {
+        try_generate_bda_global_op(gts_ctx, hfm, resource_manager, operation)
+    } else {
+        None
+    };
+    let has_bda_fallback = bda_fallback_fid.is_some();
+
+    if let Some(fid) = gts_ctx.try_get_function_id(operation, true, has_bda_fallback, &target_cbs) {
         return Some(fid);
     }
 
@@ -891,23 +1078,144 @@ fn try_generate_multi_target_storage_op(
     }
 
     let returns_value = operation.dest().is_some();
-    if returns_value {
+    if let Some(bda_fid) = bda_fallback_fid {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let mut call_srcs = Vec::with_capacity(1 + in_arguments_count as usize);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        call_srcs.push(Operand::constant(bda_fid as i32));
+        for a in 0..in_arguments_count {
+            call_srcs.push(emitter_context::argument(a));
+        }
+        if returns_value {
+            let rv = emitter_context::local();
+            ctx.add_operation(Operation::new(Instruction::CALL, 0, vec![rv], call_srcs));
+            ctx.return_val(rv);
+        } else {
+            ctx.add_operation(Operation::new(Instruction::CALL, 0, Vec::new(), call_srcs));
+            ctx.return_void();
+        }
+    } else if returns_value {
         ctx.return_val(emitter_context::const_val(0));
     } else {
         ctx.return_void();
     }
 
-    let function_name = get_function_name(operation, true, &target_cbs);
+    let mut function_name = get_function_name(operation, true, &target_cbs);
+    if has_bda_fallback {
+        function_name.push_str("_BdaFallback");
+    }
     let cfg = ControlFlowGraph::create(ctx.get_operations());
-    let function = IrFunction {
-        blocks: cfg.blocks,
-        name: function_name,
+    let function = IrFunction::new(
+        cfg.blocks,
+        function_name,
         returns_value,
         in_arguments_count,
-        out_arguments_count: 0,
+        0,
+    );
+
+    let fid = gts_ctx.add_function(
+        hfm,
+        operation,
+        true,
+        has_bda_fallback,
+        &target_cbs,
+        function,
+    );
+    Some(fid)
+}
+
+/// Registers (or reuses) a named `BdaGlobal*` helper function that the SPIR-V
+/// backend lowers directly to a 2-level `PhysicalStorageBuffer64` page-table
+/// lookup + load/store/atomic using `support_buffer.bda_page_table_addr`.
+fn try_generate_bda_global_op(
+    gts_ctx: &mut GtsContext,
+    hfm: &mut HelperFunctionManager,
+    resource_manager: &mut ResourceManager,
+    operation: &Operation,
+) -> Option<usize> {
+    let is_const_load = operation.inst == Instruction::LOAD
+        && operation.storage_kind == StorageKind::GlobalMemory
+        && operation.index == 1;
+    let key = (operation.inst, operation.storage_kind, is_const_load);
+    if let Some(&fid) = gts_ctx.bda_entries.get(&key) {
+        resource_manager.uses_global_bda = true;
+        return Some(fid);
+    }
+
+    let name = match operation.inst {
+        Instruction::LOAD => match operation.storage_kind {
+            StorageKind::GlobalMemory if is_const_load => "BdaGlobalConstLoad32",
+            StorageKind::GlobalMemory => "BdaGlobalLoad32",
+            StorageKind::GlobalMemoryU8 => "BdaGlobalLoadU8",
+            StorageKind::GlobalMemoryS8 => "BdaGlobalLoadS8",
+            StorageKind::GlobalMemoryU16 => "BdaGlobalLoadU16",
+            StorageKind::GlobalMemoryS16 => "BdaGlobalLoadS16",
+            _ => return None,
+        },
+        Instruction::STORE => match operation.storage_kind {
+            StorageKind::GlobalMemory => "BdaGlobalStore32",
+            StorageKind::GlobalMemoryU8 | StorageKind::GlobalMemoryS8 => "BdaGlobalStore8",
+            StorageKind::GlobalMemoryU16 | StorageKind::GlobalMemoryS16 => "BdaGlobalStore16",
+            _ => return None,
+        },
+        Instruction::ATOMIC_ADD if !is_small_int(operation.storage_kind) => "BdaGlobalAtomicAdd",
+        Instruction::ATOMIC_AND if !is_small_int(operation.storage_kind) => "BdaGlobalAtomicAnd",
+        Instruction::ATOMIC_OR if !is_small_int(operation.storage_kind) => "BdaGlobalAtomicOr",
+        Instruction::ATOMIC_XOR if !is_small_int(operation.storage_kind) => "BdaGlobalAtomicXor",
+        Instruction::ATOMIC_MIN_U32 if !is_small_int(operation.storage_kind) => {
+            "BdaGlobalAtomicMinU32"
+        }
+        Instruction::ATOMIC_MAX_U32 if !is_small_int(operation.storage_kind) => {
+            "BdaGlobalAtomicMaxU32"
+        }
+        Instruction::ATOMIC_MIN_S32 if !is_small_int(operation.storage_kind) => {
+            "BdaGlobalAtomicMinS32"
+        }
+        Instruction::ATOMIC_MAX_S32 if !is_small_int(operation.storage_kind) => {
+            "BdaGlobalAtomicMaxS32"
+        }
+        Instruction::ATOMIC_SWAP if !is_small_int(operation.storage_kind) => "BdaGlobalAtomicSwap",
+        Instruction::ATOMIC_COMPARE_AND_SWAP if !is_small_int(operation.storage_kind) => {
+            "BdaGlobalAtomicCas"
+        }
+        _ => return None,
     };
 
-    let fid = gts_ctx.add_function(hfm, operation, true, &target_cbs, function);
+    let in_arguments_count = if operation.inst == Instruction::ATOMIC_COMPARE_AND_SWAP {
+        4
+    } else if operation.inst == Instruction::STORE || operation.inst.is_atomic() {
+        3
+    } else {
+        2
+    };
+    let returns_value = operation.dest().is_some();
+
+    let mut ctx = EmitterContext::new();
+    // Touch all input arguments in a benign stub so structured-IR type inference
+    // assigns concrete 32-bit integer types to every parameter; SPIR-V codegen
+    // replaces the entire body of `BdaGlobal*` functions with native BDA IR.
+    let mut acc = emitter_context::argument(0);
+    for a in 1..in_arguments_count {
+        acc = ctx.bitwise_or(acc, emitter_context::argument(a));
+    }
+    if returns_value {
+        ctx.return_val(acc);
+    } else {
+        let _ = acc;
+        ctx.return_void();
+    }
+
+    let cfg = ControlFlowGraph::create(ctx.get_operations());
+    let function = IrFunction::new(
+        cfg.blocks,
+        name.to_owned(),
+        returns_value,
+        in_arguments_count,
+        0,
+    );
+    let fid = hfm.add_function(function);
+    gts_ctx.bda_entries.insert(key, fid);
+    resource_manager.uses_global_bda = true;
     Some(fid)
 }
 
@@ -1299,6 +1607,799 @@ fn find_unique_base_address_cb(
     }
 
     get_base_address_cb_with_offset(src1, src2, const_offset)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootCb {
+    None,
+    Cycle,
+    Found(i32, i32),
+    Ambiguous,
+}
+
+fn collect_ampere_hi_cbs(
+    def_map: &DefMap,
+    blocks: &[BasicBlock],
+    blk_index: usize,
+    opnd: Operand,
+    depth: usize,
+    visited: &mut HashSet<i32>,
+    out: &mut Vec<(i32, i32)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let opnd = utils::find_last_operation(opnd, blocks, blk_index, def_map.phi_nodes(), true);
+    if opnd.op_type == OperandType::ConstantBuffer {
+        let pair = (opnd.cbuf_slot(), opnd.cbuf_offset());
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+        return;
+    }
+    if opnd.op_type != OperandType::LocalVariable || !visited.insert(opnd.value) {
+        return;
+    }
+    if let Some(op) = def_map.operation(opnd) {
+        match op.inst {
+            Instruction::ADD | Instruction::BITWISE_OR => {
+                collect_ampere_hi_cbs(
+                    def_map,
+                    blocks,
+                    blk_index,
+                    *op.source(0),
+                    depth - 1,
+                    visited,
+                    out,
+                );
+                collect_ampere_hi_cbs(
+                    def_map,
+                    blocks,
+                    blk_index,
+                    *op.source(1),
+                    depth - 1,
+                    visited,
+                    out,
+                );
+            }
+            Instruction::SUBTRACT | Instruction::COPY => {
+                collect_ampere_hi_cbs(
+                    def_map,
+                    blocks,
+                    blk_index,
+                    *op.source(0),
+                    depth - 1,
+                    visited,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    } else if let Some(phi) = def_map.phi(opnd) {
+        for idx in 0..phi.sources_count() {
+            collect_ampere_hi_cbs(
+                def_map,
+                blocks,
+                phi.block(idx),
+                *phi.source(idx),
+                depth - 1,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+/// Returns `true` when `global_address_high` references `(cb_slot, cb_offset + 1)`,
+/// confirming that `(cb_slot, cb_offset)` is the low word of a 64-bit CB pointer
+/// rather than a 32-bit scalar uniform offset.
+fn ampere_hi_contains_cb_pair(
+    def_map: &DefMap,
+    blocks: &[BasicBlock],
+    blk_index: usize,
+    global_address_high: Operand,
+    cb_slot: i32,
+    cb_offset: i32,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut hi_cbs = Vec::new();
+    collect_ampere_hi_cbs(
+        def_map,
+        blocks,
+        blk_index,
+        global_address_high,
+        32,
+        &mut visited,
+        &mut hi_cbs,
+    );
+    hi_cbs.contains(&(cb_slot, cb_offset + 1))
+}
+
+/// Traces an Ampere 64-bit address `(lo, hi)` back to its **root** 64-bit
+/// constant-buffer base pointer `(cb[s][o], cb[s][o+1])`, skipping 64-bit CB
+/// stride/delta words added on top of an already-based pointer or on loop-Phi
+/// back-edges (e.g. DLSS 3x3 conv `phi = Phi(c0[0x58] + off, phi + c0[0x84..])`).
+fn find_root_base_address_cb_ampere(
+    gts_ctx: &GtsContext,
+    def_map: &DefMap,
+    blocks: &[BasicBlock],
+    blk_index: usize,
+    global_address: Operand,
+    global_address_high: Operand,
+) -> RootCb {
+    const fn merge_phi(a: RootCb, b: RootCb) -> RootCb {
+        match (a, b) {
+            (RootCb::Ambiguous, _) | (_, RootCb::Ambiguous) => RootCb::Ambiguous,
+            (RootCb::Cycle | RootCb::None, x) | (x, RootCb::Cycle | RootCb::None) => x,
+            (RootCb::Found(s1, o1), RootCb::Found(s2, o2)) => {
+                if s1 == s2 && o1 == o2 {
+                    RootCb::Found(s1, o1)
+                } else {
+                    RootCb::Ambiguous
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_expr_cbs(
+        def_map: &DefMap,
+        blocks: &[BasicBlock],
+        blk_index: usize,
+        opnd: Operand,
+        depth: usize,
+        visited: &mut HashSet<i32>,
+        out: &mut HashSet<(i32, i32)>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let opnd = utils::find_last_operation(opnd, blocks, blk_index, def_map.phi_nodes(), true);
+        if opnd.op_type == OperandType::ConstantBuffer {
+            out.insert((opnd.cbuf_slot(), opnd.cbuf_offset()));
+            return;
+        }
+        if opnd.op_type != OperandType::LocalVariable || !visited.insert(opnd.value) {
+            return;
+        }
+        if let Some(op) = def_map.operation(opnd) {
+            match op.inst {
+                Instruction::ADD | Instruction::SUBTRACT => {
+                    mark_expr_cbs(
+                        def_map,
+                        blocks,
+                        blk_index,
+                        *op.source(0),
+                        depth - 1,
+                        visited,
+                        out,
+                    );
+                    mark_expr_cbs(
+                        def_map,
+                        blocks,
+                        blk_index,
+                        *op.source(1),
+                        depth - 1,
+                        visited,
+                        out,
+                    );
+                }
+                Instruction::COPY => {
+                    mark_expr_cbs(
+                        def_map,
+                        blocks,
+                        blk_index,
+                        *op.source(0),
+                        depth - 1,
+                        visited,
+                        out,
+                    );
+                }
+                _ => {}
+            }
+        } else if let Some(phi) = def_map.phi(opnd) {
+            for idx in 0..phi.sources_count() {
+                mark_expr_cbs(
+                    def_map,
+                    blocks,
+                    phi.block(idx),
+                    *phi.source(idx),
+                    depth - 1,
+                    visited,
+                    out,
+                );
+            }
+        }
+    }
+
+    /// Identifies constant-buffer words that are proven stride/offset deltas
+    /// rather than root base pointers:
+    /// - any CB added onto a cyclic loop-carried pointer (`phi = phi + cb`),
+    /// - any CB added to itself (`cb + cb`),
+    /// - any CB scaled by a multiply or shift.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_delta_cbs(
+        def_map: &DefMap,
+        blocks: &[BasicBlock],
+        blk_index: usize,
+        opnd: Operand,
+        depth: usize,
+        in_stack: &mut HashSet<i32>,
+        non_cycle_memo: &mut HashSet<i32>,
+        delta_cbs: &mut HashSet<(i32, i32)>,
+    ) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let opnd = utils::find_last_operation(opnd, blocks, blk_index, def_map.phi_nodes(), true);
+        if opnd.op_type != OperandType::LocalVariable {
+            return false;
+        }
+        if in_stack.contains(&opnd.value) {
+            return true;
+        }
+        if non_cycle_memo.contains(&opnd.value) {
+            return false;
+        }
+        in_stack.insert(opnd.value);
+
+        let reaches_cycle = if let Some(op) = def_map.operation(opnd) {
+            match op.inst {
+                Instruction::ADD => {
+                    let s0 = utils::find_last_operation(
+                        *op.source(0),
+                        blocks,
+                        blk_index,
+                        def_map.phi_nodes(),
+                        true,
+                    );
+                    let s1 = utils::find_last_operation(
+                        *op.source(1),
+                        blocks,
+                        blk_index,
+                        def_map.phi_nodes(),
+                        true,
+                    );
+                    if s0.op_type == OperandType::ConstantBuffer && s0 == s1 {
+                        delta_cbs.insert((s0.cbuf_slot(), s0.cbuf_offset()));
+                    }
+                    let c0 = collect_delta_cbs(
+                        def_map,
+                        blocks,
+                        blk_index,
+                        s0,
+                        depth - 1,
+                        in_stack,
+                        non_cycle_memo,
+                        delta_cbs,
+                    );
+                    let c1 = collect_delta_cbs(
+                        def_map,
+                        blocks,
+                        blk_index,
+                        s1,
+                        depth - 1,
+                        in_stack,
+                        non_cycle_memo,
+                        delta_cbs,
+                    );
+                    if c0 && !c1 {
+                        let mut vis = HashSet::new();
+                        mark_expr_cbs(def_map, blocks, blk_index, s1, 16, &mut vis, delta_cbs);
+                    } else if c1 && !c0 {
+                        let mut vis = HashSet::new();
+                        mark_expr_cbs(def_map, blocks, blk_index, s0, 16, &mut vis, delta_cbs);
+                    }
+                    c0 || c1
+                }
+                Instruction::SUBTRACT => {
+                    let c0 = collect_delta_cbs(
+                        def_map,
+                        blocks,
+                        blk_index,
+                        *op.source(0),
+                        depth - 1,
+                        in_stack,
+                        non_cycle_memo,
+                        delta_cbs,
+                    );
+                    if c0 {
+                        let mut vis = HashSet::new();
+                        mark_expr_cbs(
+                            def_map,
+                            blocks,
+                            blk_index,
+                            *op.source(1),
+                            16,
+                            &mut vis,
+                            delta_cbs,
+                        );
+                    }
+                    c0
+                }
+                Instruction::COPY => collect_delta_cbs(
+                    def_map,
+                    blocks,
+                    blk_index,
+                    *op.source(0),
+                    depth - 1,
+                    in_stack,
+                    non_cycle_memo,
+                    delta_cbs,
+                ),
+                Instruction::MULTIPLY
+                | Instruction::SHIFT_LEFT
+                | Instruction::SHIFT_RIGHT_S32
+                | Instruction::SHIFT_RIGHT_U32 => {
+                    for idx in 0..op.sources_count() {
+                        let s = utils::find_last_operation(
+                            *op.source(idx),
+                            blocks,
+                            blk_index,
+                            def_map.phi_nodes(),
+                            true,
+                        );
+                        if s.op_type == OperandType::ConstantBuffer {
+                            delta_cbs.insert((s.cbuf_slot(), s.cbuf_offset()));
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        } else if let Some(phi) = def_map.phi(opnd) {
+            let mut any_cycle = false;
+            for idx in 0..phi.sources_count() {
+                if collect_delta_cbs(
+                    def_map,
+                    blocks,
+                    phi.block(idx),
+                    *phi.source(idx),
+                    depth - 1,
+                    in_stack,
+                    non_cycle_memo,
+                    delta_cbs,
+                ) {
+                    any_cycle = true;
+                }
+            }
+            any_cycle
+        } else {
+            false
+        };
+
+        in_stack.remove(&opnd.value);
+        if !reaches_cycle {
+            non_cycle_memo.insert(opnd.value);
+        }
+        reaches_cycle
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_root(
+        gts_ctx: &GtsContext,
+        def_map: &DefMap,
+        blocks: &[BasicBlock],
+        blk_index: usize,
+        opnd: Operand,
+        depth: usize,
+        hi_cbs: &[(i32, i32)],
+        delta_cbs: &HashSet<(i32, i32)>,
+        in_stack: &mut HashSet<i32>,
+        memo: &mut HashMap<i32, RootCb>,
+    ) -> RootCb {
+        if depth == 0 {
+            return RootCb::None;
+        }
+        let opnd = utils::find_last_operation(opnd, blocks, blk_index, def_map.phi_nodes(), true);
+        if opnd.op_type == OperandType::ConstantBuffer {
+            let slot = opnd.cbuf_slot();
+            let off = opnd.cbuf_offset();
+            if (off & 1) == 0
+                && !delta_cbs.contains(&(slot, off))
+                && hi_cbs.contains(&(slot, off + 1))
+            {
+                return RootCb::Found(slot, off);
+            }
+            return RootCb::None;
+        }
+        if opnd.op_type != OperandType::LocalVariable {
+            return RootCb::None;
+        }
+        if in_stack.contains(&opnd.value) {
+            return RootCb::Cycle;
+        }
+        if let Some(&cached) = memo.get(&opnd.value) {
+            return cached;
+        }
+        in_stack.insert(opnd.value);
+
+        let res = if let Some(op) = def_map.operation(opnd) {
+            match op.inst {
+                Instruction::ADD => {
+                    let s0 = utils::find_last_operation(
+                        *op.source(0),
+                        blocks,
+                        blk_index,
+                        def_map.phi_nodes(),
+                        true,
+                    );
+                    let s1 = utils::find_last_operation(
+                        *op.source(1),
+                        blocks,
+                        blk_index,
+                        def_map.phi_nodes(),
+                        true,
+                    );
+                    let cb0 = s0.op_type == OperandType::ConstantBuffer;
+                    let cb1 = s1.op_type == OperandType::ConstantBuffer;
+                    match (cb0, cb1) {
+                        (false, true) => {
+                            // Recurse into the non-CB operand FIRST so a pointer
+                            // chain (`phi + delta_cb` or `(base + off) + delta_cb`)
+                            // resolves to the root base pointer and ignores the
+                            // trailing CB delta.
+                            let r0 = walk_root(
+                                gts_ctx,
+                                def_map,
+                                blocks,
+                                blk_index,
+                                s0,
+                                depth - 1,
+                                hi_cbs,
+                                delta_cbs,
+                                in_stack,
+                                memo,
+                            );
+                            match r0 {
+                                RootCb::None => walk_root(
+                                    gts_ctx,
+                                    def_map,
+                                    blocks,
+                                    blk_index,
+                                    s1,
+                                    depth - 1,
+                                    hi_cbs,
+                                    delta_cbs,
+                                    in_stack,
+                                    memo,
+                                ),
+                                other => other,
+                            }
+                        }
+                        (true, false) => {
+                            let r1 = walk_root(
+                                gts_ctx,
+                                def_map,
+                                blocks,
+                                blk_index,
+                                s1,
+                                depth - 1,
+                                hi_cbs,
+                                delta_cbs,
+                                in_stack,
+                                memo,
+                            );
+                            match r1 {
+                                RootCb::None => walk_root(
+                                    gts_ctx,
+                                    def_map,
+                                    blocks,
+                                    blk_index,
+                                    s0,
+                                    depth - 1,
+                                    hi_cbs,
+                                    delta_cbs,
+                                    in_stack,
+                                    memo,
+                                ),
+                                other => other,
+                            }
+                        }
+                        _ => {
+                            let r0 = walk_root(
+                                gts_ctx,
+                                def_map,
+                                blocks,
+                                blk_index,
+                                s0,
+                                depth - 1,
+                                hi_cbs,
+                                delta_cbs,
+                                in_stack,
+                                memo,
+                            );
+                            let r1 = walk_root(
+                                gts_ctx,
+                                def_map,
+                                blocks,
+                                blk_index,
+                                s1,
+                                depth - 1,
+                                hi_cbs,
+                                delta_cbs,
+                                in_stack,
+                                memo,
+                            );
+                            match (r0, r1) {
+                                (RootCb::Cycle, _) | (_, RootCb::Cycle) => RootCb::Cycle,
+                                (RootCb::Ambiguous, _) | (_, RootCb::Ambiguous) => {
+                                    RootCb::Ambiguous
+                                }
+                                (RootCb::None, x) | (x, RootCb::None) => x,
+                                (RootCb::Found(a, b), RootCb::Found(c, d)) => {
+                                    if a == c && b == d {
+                                        RootCb::Found(a, b)
+                                    } else {
+                                        RootCb::Ambiguous
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Instruction::SUBTRACT | Instruction::COPY => walk_root(
+                    gts_ctx,
+                    def_map,
+                    blocks,
+                    blk_index,
+                    *op.source(0),
+                    depth - 1,
+                    hi_cbs,
+                    delta_cbs,
+                    in_stack,
+                    memo,
+                ),
+                _ => {
+                    let mem =
+                        find_base_address_cb_from_memory(gts_ctx, def_map, Some(op), 0, false);
+                    if mem.found()
+                        && !delta_cbs.contains(&(mem.sb_cb_slot, mem.sb_cb_offset))
+                        && hi_cbs.contains(&(mem.sb_cb_slot, mem.sb_cb_offset + 1))
+                    {
+                        RootCb::Found(mem.sb_cb_slot, mem.sb_cb_offset)
+                    } else {
+                        RootCb::None
+                    }
+                }
+            }
+        } else if let Some(phi) = def_map.phi(opnd) {
+            let mut acc = RootCb::Cycle;
+            for idx in 0..phi.sources_count() {
+                let r = walk_root(
+                    gts_ctx,
+                    def_map,
+                    blocks,
+                    phi.block(idx),
+                    *phi.source(idx),
+                    depth - 1,
+                    hi_cbs,
+                    delta_cbs,
+                    in_stack,
+                    memo,
+                );
+                acc = merge_phi(acc, r);
+                if acc == RootCb::Ambiguous {
+                    break;
+                }
+            }
+            acc
+        } else {
+            RootCb::None
+        };
+
+        in_stack.remove(&opnd.value);
+        // Only cache cycle-free results so a node visited along a cycle back-edge
+        // never poisons a later visit from outside the cycle.
+        if res != RootCb::Cycle {
+            memo.insert(opnd.value, res);
+        }
+        res
+    }
+
+    let mut hi_visited = HashSet::new();
+    let mut hi_cbs = Vec::new();
+    collect_ampere_hi_cbs(
+        def_map,
+        blocks,
+        blk_index,
+        global_address_high,
+        32,
+        &mut hi_visited,
+        &mut hi_cbs,
+    );
+    if hi_cbs.is_empty() {
+        return RootCb::None;
+    }
+
+    let mut delta_in_stack = HashSet::new();
+    let mut delta_non_cycle = HashSet::new();
+    let mut delta_cbs = HashSet::new();
+    collect_delta_cbs(
+        def_map,
+        blocks,
+        blk_index,
+        global_address,
+        32,
+        &mut delta_in_stack,
+        &mut delta_non_cycle,
+        &mut delta_cbs,
+    );
+
+    let mut in_stack = HashSet::new();
+    let mut memo = HashMap::new();
+    walk_root(
+        gts_ctx,
+        def_map,
+        blocks,
+        blk_index,
+        global_address,
+        32,
+        &hi_cbs,
+        &delta_cbs,
+        &mut in_stack,
+        &mut memo,
+    )
+}
+
+/// Deep recursive search over nested `ADD` / `SUBTRACT` / `COPY` chains (common
+/// in Ampere shaders that add multiple uniform/register offsets to a 64-bit
+/// constant-buffer base address). Uses the high 32-bit address operand (when
+/// available) to disambiguate the true 64-bit base pointer `(cb[s][o], cb[s][o+1])`
+/// from any scalar uniform offsets added to the low word.
+fn find_unique_base_address_cb_deep(
+    gts_ctx: &GtsContext,
+    def_map: &DefMap,
+    blocks: &[BasicBlock],
+    blk_index: usize,
+    global_address: Operand,
+    global_address_high: Option<Operand>,
+) -> SearchResult {
+    #[allow(clippy::too_many_arguments)]
+    fn collect_cb_candidates(
+        gts_ctx: &GtsContext,
+        def_map: &DefMap,
+        blocks: &[BasicBlock],
+        blk_index: usize,
+        opnd: Operand,
+        depth: usize,
+        allow_odd: bool,
+        visited: &mut HashSet<i32>,
+        out: &mut Vec<(i32, i32)>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let opnd = utils::find_last_operation(opnd, blocks, blk_index, def_map.phi_nodes(), true);
+        if opnd.op_type == OperandType::ConstantBuffer {
+            let slot = opnd.cbuf_slot();
+            let off = opnd.cbuf_offset();
+            if (allow_odd || (off & 1) == 0) && !out.contains(&(slot, off)) {
+                out.push((slot, off));
+            }
+            return;
+        }
+        if opnd.op_type != OperandType::LocalVariable || !visited.insert(opnd.value) {
+            return;
+        }
+        if let Some(op) = def_map.operation(opnd) {
+            match op.inst {
+                Instruction::ADD => {
+                    collect_cb_candidates(
+                        gts_ctx,
+                        def_map,
+                        blocks,
+                        blk_index,
+                        *op.source(0),
+                        depth - 1,
+                        allow_odd,
+                        visited,
+                        out,
+                    );
+                    collect_cb_candidates(
+                        gts_ctx,
+                        def_map,
+                        blocks,
+                        blk_index,
+                        *op.source(1),
+                        depth - 1,
+                        allow_odd,
+                        visited,
+                        out,
+                    );
+                }
+                Instruction::SUBTRACT | Instruction::COPY => {
+                    collect_cb_candidates(
+                        gts_ctx,
+                        def_map,
+                        blocks,
+                        blk_index,
+                        *op.source(0),
+                        depth - 1,
+                        allow_odd,
+                        visited,
+                        out,
+                    );
+                }
+                _ => {
+                    if !allow_odd {
+                        let mem =
+                            find_base_address_cb_from_memory(gts_ctx, def_map, Some(op), 0, false);
+                        if mem.found() {
+                            let pair = (mem.sb_cb_slot, mem.sb_cb_offset);
+                            if !out.contains(&pair) {
+                                out.push(pair);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(phi) = def_map.phi(opnd) {
+            for idx in 0..phi.sources_count() {
+                collect_cb_candidates(
+                    gts_ctx,
+                    def_map,
+                    blocks,
+                    phi.block(idx),
+                    *phi.source(idx),
+                    depth - 1,
+                    allow_odd,
+                    visited,
+                    out,
+                );
+            }
+        }
+    }
+
+    let mut lo_visited = HashSet::new();
+    let mut lo_cbs = Vec::new();
+    collect_cb_candidates(
+        gts_ctx,
+        def_map,
+        blocks,
+        blk_index,
+        global_address,
+        24,
+        false,
+        &mut lo_visited,
+        &mut lo_cbs,
+    );
+    if lo_cbs.is_empty() {
+        return SearchResult::NOT_FOUND;
+    }
+
+    // Disambiguate and verify cbuf candidates using the high 32-bit address word:
+    // a 64-bit SSBO pointer at `(slot, off)` MUST have its upper half at `(slot, off + 1)`.
+    // Never accept a lone scalar cbuf offset whose upper word is absent from `hi`.
+    if let Some(hi) = global_address_high {
+        let mut hi_visited = HashSet::new();
+        let mut hi_cbs = Vec::new();
+        collect_cb_candidates(
+            gts_ctx,
+            def_map,
+            blocks,
+            blk_index,
+            hi,
+            24,
+            true,
+            &mut hi_visited,
+            &mut hi_cbs,
+        );
+        let matched: Vec<(i32, i32)> = lo_cbs
+            .iter()
+            .copied()
+            .filter(|&(slot, off)| hi_cbs.contains(&(slot, off + 1)))
+            .collect();
+        if matched.len() == 1 {
+            return SearchResult::new(matched[0].0, matched[0].1);
+        }
+        return SearchResult::NOT_FOUND;
+    }
+
+    if lo_cbs.len() == 1 && lo_cbs[0].0 == DRIVER_RESERVED_CB {
+        return SearchResult::new(lo_cbs[0].0, lo_cbs[0].1);
+    }
+    SearchResult::NOT_FOUND
 }
 
 fn find_base_address_cb_from_memory(

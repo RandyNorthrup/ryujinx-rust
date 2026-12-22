@@ -69,6 +69,8 @@ enum NvDevice {
     HostCtrl,
     HostGpu,
     HostCtrlGpu,
+    HostTsgGpu,
+    HostProfGpu,
     HostNvdec,
     HostVic,
 }
@@ -78,7 +80,13 @@ enum NvDevice {
 struct AsGpuFile {
     space: GpuAddressSpace,
     backend_id: Option<u64>,
+    /// `true` when `backend_id` was adopted from Switch 2 `GsvGpuSession`
+    /// (`InitializeEx(as_fd)`); `nvdrv::close` must not destroy a GSV-owned AS.
+    gsv_owned: bool,
     big_page_shift: u32,
+    va_start: u64,
+    va_end: u64,
+    va_split: u64,
 }
 
 impl AsGpuFile {
@@ -88,7 +96,11 @@ impl AsGpuFile {
             // 4 GiB small-page base up to 128 GiB big-page limit.
             space: GpuAddressSpace::new(0x1_0000_0000, 0x1F_0000_0000),
             backend_id,
+            gsv_owned: false,
             big_page_shift: 16, // 64 KiB default big page size
+            va_start: 0x1_0000_0000,
+            va_end: 0x20_0000_0000,
+            va_split: 0x4_0000_0000,
         }
     }
 }
@@ -133,6 +145,13 @@ pub struct NvDrv {
     /// `SubmitGpfifo` releasing the semaphores its executed pushbuffers target),
     /// drained by the IPC service into the reply for the bridge to apply.
     pending_guest_writes: Vec<(u64, Vec<u8>)>,
+    /// Set to `true` once a Switch 2 (`Ounce` / T239 `ga10f`) `0xD0`-byte
+    /// `GetCharacteristics` query is observed on this session.
+    is_switch2: bool,
+    /// Shared Switch 2 `GsvGpuSession` address-space registry (`gsv_as_id -> backend_as_id`)
+    /// so `/dev/nvhost-as-gpu` `InitializeEx(as_fd)` adopts the exact GPU page table
+    /// populated by `GsvKUserWorkerSession`.
+    gsv_as_registry: Option<super::gsv::GsvAsRegistry>,
 }
 
 /// `NvHostCtrlDeviceFile.EventsCount`: the syncpoint-event slot table size.
@@ -233,7 +252,16 @@ impl NvDrv {
             device_syncpoints: [0; MAX_MODULE_SYNCPOINT],
             gpu: None,
             pending_guest_writes: Vec::new(),
+            is_switch2: false,
+            gsv_as_registry: None,
         }
+    }
+
+    /// Share the Switch 2 `GSV` GPU address-space registry with this session.
+    #[must_use]
+    pub fn with_gsv_as_registry(mut self, registry: super::gsv::GsvAsRegistry) -> Self {
+        self.gsv_as_registry = Some(registry);
+        self
     }
 
     /// Share an `nvmap` table across `nvdrv` sessions (and the display stack).
@@ -279,6 +307,8 @@ impl NvDrv {
             "/dev/nvhost-ctrl" => NvDevice::HostCtrl,
             "/dev/nvhost-gpu" | "/dev/nvhost-gpu-channel" => NvDevice::HostGpu,
             "/dev/nvhost-ctrl-gpu" => NvDevice::HostCtrlGpu,
+            "/dev/nvhost-tsg-gpu" => NvDevice::HostTsgGpu,
+            "/dev/nvhost-prof-gpu" | "/dev/nvhost-prof-dev-gpu" => NvDevice::HostProfGpu,
             "/dev/nvhost-nvdec" => NvDevice::HostNvdec,
             "/dev/nvhost-vic" => NvDevice::HostVic,
             _ => return None,
@@ -327,8 +357,10 @@ impl NvDrv {
     pub fn close(&mut self, fd: u32) {
         self.fds.remove(&fd);
         if let Some(as_file) = self.as_spaces.remove(&fd) {
-            if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
-                gpu.destroy_address_space(as_id);
+            if !as_file.gsv_owned {
+                if let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id) {
+                    gpu.destroy_address_space(as_id);
+                }
             }
             self.channel_as_fd.retain(|_, &mut as_fd| as_fd != fd);
         }
@@ -398,7 +430,9 @@ impl NvDrv {
             NvDevice::HostGpu | NvDevice::HostNvdec | NvDevice::HostVic => {
                 self.gpu_ioctl(fd, code, data, memory, inline_in)
             }
-            NvDevice::HostCtrlGpu => Self::ctrl_gpu_ioctl(nr, data),
+            NvDevice::HostCtrlGpu => self.ctrl_gpu_ioctl(nr, data),
+            NvDevice::HostTsgGpu => self.tsg_gpu_ioctl(nr, data),
+            NvDevice::HostProfGpu => nv_result::SUCCESS,
         };
         nv_trace(device, nr, code, data, result);
         result
@@ -412,8 +446,8 @@ impl NvDrv {
 
     /// Dispatch an `Ioctl3` (an ioctl that also fills a caller-provided inline
     /// output buffer). Mirrors `Ioctl3`. Only `/dev/nvhost-ctrl-gpu` needs the
-    /// inline buffer (`GetCharacteristics`/`GetTpcMasks`); other devices ignore
-    /// it and run the plain ioctl.
+    /// inline buffer (`GetCharacteristics`/`GetTpcMasks`/`VsmsMapping`/`GetEngineInfo`);
+    /// other devices ignore it and run the plain ioctl.
     pub fn ioctl3(&mut self, fd: u32, code: u32, data: &mut [u8], inline_out: &mut [u8]) -> u32 {
         let Some(&device) = self.fds.get(&fd) else {
             return nv_result::INVALID_INPUT;
@@ -421,7 +455,7 @@ impl NvDrv {
         let nr = code & 0xFF;
         match device {
             NvDevice::HostCtrlGpu => {
-                let result = Self::ctrl_gpu_ioctl3(nr, data, inline_out);
+                let result = self.ctrl_gpu_ioctl3(nr, data, inline_out);
                 nv_trace(device, nr, code, data, result);
                 result
             }
@@ -437,33 +471,86 @@ impl NvDrv {
     /// `/dev/nvhost-ctrl-gpu` `Ioctl3`s: like [`ctrl_gpu_ioctl`](Self::ctrl_gpu_ioctl)
     /// but the result also goes to the caller's inline output buffer (the copy the
     /// NVN driver reads at the `buffer_address` it passed).
-    fn ctrl_gpu_ioctl3(nr: u32, data: &mut [u8], inline_out: &mut [u8]) -> u32 {
+    fn ctrl_gpu_ioctl3(&mut self, nr: u32, data: &mut [u8], inline_out: &mut [u8]) -> u32 {
         match nr {
             // GetCharacteristics: fill both the main args' Characteristics and the
-            // separate inline output buffer.
+            // separate inline output buffer. Switch 2 (`Ounce` / T239 `ga10f`)
+            // requests a 0xD0-byte characteristics struct (0xE0 total ioctl buf),
+            // whereas Switch 1 (Maxwell GM20B) uses 0xA0 (0xB0 total ioctl buf).
             0x05 => {
-                write_u64(data, 0, 0xa0);
-                write_gpu_characteristics(data, 16);
-                write_gpu_characteristics(inline_out, 0);
+                if inline_out.len() >= 0xd0 || data.len() >= 0xe0 {
+                    self.is_switch2 = true;
+                    write_u64(data, 0, 0xd0);
+                    write_gpu_characteristics_s2(data, 16);
+                    write_gpu_characteristics_s2(inline_out, 0);
+                } else {
+                    write_u64(data, 0, 0xa0);
+                    write_gpu_characteristics(data, 16);
+                    write_gpu_characteristics(inline_out, 0);
+                }
                 nv_result::SUCCESS
             }
             // GetTpcMasks: the tpc mask, into both the args and the inline buffer.
             0x06 => {
                 if read_u32(data, 0) != 0 {
-                    write_u32(data, 16, 0x3);
-                    write_u32(inline_out, 0, 0x3);
+                    let mask = if self.is_switch2 { 0x3f } else { 0x3 };
+                    write_u32(data, 16, mask);
+                    write_u32(inline_out, 0, mask);
                 }
                 nv_result::SUCCESS
             }
-            _ => Self::ctrl_gpu_ioctl(nr, data),
+            // VsmsMapping (Ioctl3 on Switch 2): write `{ u8 gpc_index, u8 tpc_index }`
+            // pairs into `inline_out` (2 SMs per TPC across 6 TPCs on T239).
+            0x13 => {
+                if self.is_switch2 {
+                    for (idx, pair) in inline_out.chunks_exact_mut(2).enumerate() {
+                        pair[0] = 0; // gpc 0
+                        pair[1] = u8::try_from((idx / 2) % 6).unwrap_or(0);
+                    }
+                    nv_result::SUCCESS
+                } else {
+                    if let Some(slot) = inline_out.get_mut(0..4) {
+                        slot.copy_from_slice(&[0, 0, 0, 1]);
+                    }
+                    self.ctrl_gpu_ioctl(nr, data)
+                }
+            }
+            // [S2] NVGPU_GPU_IOCTL_GET_ENGINE_INFO (0x1f): returns 16-byte
+            // `engine_info_item { u32 engine_id, u32 engine_instance, s32 runlist_id, u32 reserved }`
+            // entries for GR (0), GR_COPY (1), and ASYNC_CE (2).
+            0x1f => {
+                let items: [(u32, u32, i32, u32); 3] = [
+                    (0, 0, 0, 0), // NVGPU_GPU_ENGINE_ID_GR
+                    (1, 0, 0, 0), // NVGPU_GPU_ENGINE_ID_GR_COPY
+                    (2, 0, 1, 0), // NVGPU_GPU_ENGINE_ID_ASYNC_CE
+                ];
+                let mut written = 0usize;
+                for (i, &(eid, inst, runlist, res)) in items.iter().enumerate() {
+                    let off = i * 16;
+                    if off + 16 <= inline_out.len() {
+                        write_u32(inline_out, off, eid);
+                        write_u32(inline_out, off + 4, inst);
+                        write_u32(
+                            inline_out,
+                            off + 8,
+                            u32::from_ne_bytes(runlist.to_ne_bytes()),
+                        );
+                        write_u32(inline_out, off + 12, res);
+                        written += 16;
+                    }
+                }
+                write_u32(data, 0, u32::try_from(written).unwrap_or(0));
+                nv_result::SUCCESS
+            }
+            _ => self.ctrl_gpu_ioctl(nr, data),
         }
     }
 
     /// `/dev/nvhost-ctrl-gpu` ioctls: the GPU's static characteristics + masks the
     /// NVN driver queries to build its device. Mirrors C#
     /// `NvHostCtrlGpuDeviceFile` (the same constants Ryujinx reports for a Maxwell
-    /// Tegra X1 GM20B). The argument buffer is read and written in place.
-    fn ctrl_gpu_ioctl(nr: u32, data: &mut [u8]) -> u32 {
+    /// Tegra X1 GM20B, with Switch 2 `ga10f` support when queried with 0xD0 buffer).
+    fn ctrl_gpu_ioctl(&mut self, nr: u32, data: &mut [u8]) -> u32 {
         match nr {
             // ZcullGetCtxSize { out u32 size }
             0x01 => {
@@ -480,25 +567,33 @@ impl NvDrv {
                 }
                 nv_result::SUCCESS
             }
-            // ZbcSetTable (0x03) / ZbcQueryTable (0x04) / FlushL2 (0x07).
-            0x03 | 0x04 | 0x07 => nv_result::SUCCESS,
+            // ZbcSetTable (0x03) / ZbcQueryTable (0x04) / FlushL2 (0x07) / SetDeterministicOpts (0x1e).
+            0x03 | 0x04 | 0x07 | 0x1e => nv_result::SUCCESS,
             // GetCharacteristics { u64 buffer_size; u64 buffer_address;
-            //                      GpuCharacteristics[0xa0] }.
+            //                      GpuCharacteristics[0xa0 or 0xd0] }.
             0x05 => {
-                write_u64(data, 0, 0xa0); // header.buffer_size
-                write_gpu_characteristics(data, 16);
+                if data.len() >= 0xe0 {
+                    self.is_switch2 = true;
+                    write_u64(data, 0, 0xd0);
+                    write_gpu_characteristics_s2(data, 16);
+                } else {
+                    write_u64(data, 0, 0xa0); // header.buffer_size
+                    write_gpu_characteristics(data, 16);
+                }
                 nv_result::SUCCESS
             }
             // GetTpcMasks { u32 mask_buffer_size; ..; out u32 tpc_mask @0x10 }
             0x06 => {
                 if read_u32(data, 0) != 0 {
-                    write_u32(data, 16, 0x3);
+                    let mask = if self.is_switch2 { 0x3f } else { 0x3 };
+                    write_u32(data, 16, mask);
                 }
                 nv_result::SUCCESS
             }
             // NumVsms { out u32 num_vsms; u32 reserved }
             0x12 => {
-                write_u32(data, 0, 0x2);
+                let count = if self.is_switch2 { 0xc } else { 0x2 };
+                write_u32(data, 0, count);
                 nv_result::SUCCESS
             }
             // VsmsMapping { u8 sm0_gpc, sm0_tpc, sm1_gpc, sm1_tpc; u32 reserved }
@@ -522,6 +617,30 @@ impl NvDrv {
                 #[allow(clippy::cast_possible_truncation)]
                 let ns = (start.elapsed().as_nanos() as u64) & 0x00ff_ffff_ffff_ffff;
                 write_u64(data, 0, ns);
+                nv_result::SUCCESS
+            }
+            _ => nv_result::NOT_SUPPORTED,
+        }
+    }
+
+    /// Switch 2 `/dev/nvhost-tsg-gpu` (Time Slice Group) ioctls (magic `0x54` `'T'`).
+    /// Per public Nintendo `SwitchBrew` `NV_services` documentation.
+    #[allow(clippy::unused_self)]
+    fn tsg_gpu_ioctl(&self, nr: u32, data: &mut [u8]) -> u32 {
+        match nr {
+            // 0x01 BIND_CHANNEL / 0x02 UNBIND_CHANNEL / 0x03 ENABLE / 0x04 DISABLE /
+            // 0x05 PREEMPT / 0x07 SET_RUNLIST_INTERLEAVE / 0x08 SET_TIMESLICE /
+            // 0x0b BIND_CHANNEL_EX / 0x0c READ_SINGLE_SM_ERROR_STATE /
+            // 0x0d SET_L2_SECTOR_PROMOTION.
+            0x01..=0x05 | 0x07 | 0x08 | 0x0b..=0x0d => nv_result::SUCCESS,
+            // 0x09 EVENT_ID_CTRL { in u32 cmd, u32 event_id; out s32 event_fd; u32 pad }.
+            0x09 => {
+                write_u32(data, 8, 1);
+                nv_result::SUCCESS
+            }
+            // 0x0a GET_TIMESLICE { out u32 timeslice_us } -> default 1300 us.
+            0x0a => {
+                write_u32(data, 0, 1300);
                 nv_result::SUCCESS
             }
             _ => nv_result::NOT_SUPPORTED,
@@ -760,9 +879,32 @@ impl NvDrv {
             // GetVaRegions { u64 unused; u32 buffer_size; u32 pad;
             //                VaRegion[2] regions } (+ optional Ioctl3 inline_out buffer).
             0x08 => {
+                let (regions, total_bytes): (Vec<(u64, u64, u32)>, u32) = if self.is_switch2 {
+                    let as_file = self.as_spaces.get(&fd).expect("as_gpu fd");
+                    let start = as_file.va_start;
+                    let end = as_file.va_end.max(start + 0x10_0000);
+                    if as_file.va_split > start && as_file.va_split < end {
+                        (
+                            vec![
+                                (start, as_file.va_split, 0x1000),
+                                (as_file.va_split, end, 1u32 << as_file.big_page_shift),
+                            ],
+                            VA_REGIONS_TOTAL_SIZE,
+                        )
+                    } else {
+                        // Switch 2 unified VA (`big_page_size = 0`, `va_range_split = 0`):
+                        // single 4 KiB region spanning `[va_start .. va_end]`.
+                        (
+                            vec![(start, end, 0x1000)],
+                            u32::try_from(VA_REGION_SIZE).unwrap_or(24),
+                        )
+                    }
+                } else {
+                    (AS_GPU_VA_REGIONS.to_vec(), VA_REGIONS_TOTAL_SIZE)
+                };
                 let write_entries = read_u32(data, 8) as usize / VA_REGION_SIZE;
                 for (i, &(start, limit, page_size)) in
-                    AS_GPU_VA_REGIONS.iter().enumerate().take(write_entries)
+                    regions.iter().enumerate().take(write_entries)
                 {
                     let base = 16 + i * VA_REGION_SIZE;
                     let pages = (limit - start) / u64::from(page_size);
@@ -774,7 +916,7 @@ impl NvDrv {
                 if let Some(inline) = inline_out {
                     let inline_entries = inline.len() / VA_REGION_SIZE;
                     for (i, &(start, limit, page_size)) in
-                        AS_GPU_VA_REGIONS.iter().enumerate().take(inline_entries)
+                        regions.iter().enumerate().take(inline_entries)
                     {
                         let base = i * VA_REGION_SIZE;
                         let pages = (limit - start) / u64::from(page_size);
@@ -784,7 +926,7 @@ impl NvDrv {
                         write_u64(inline, base + 16, pages);
                     }
                 }
-                write_u32(data, 8, VA_REGIONS_TOTAL_SIZE);
+                write_u32(data, 8, total_bytes);
                 nv_result::SUCCESS
             }
             // BindChannel (0x01) { in s32 channel_fd }
@@ -801,12 +943,117 @@ impl NvDrv {
                 }
                 nv_result::SUCCESS
             }
-            // InitializeEx (0x09) { in u32 flags, s32 as_fd, u32 big_page_size, .. }
+            // InitializeEx (0x09) { in u32 flags, s32 as_fd, u32 big_page_size, u32 pad,
+            //                       u64 va_range_start, u64 va_range_end, u64 va_range_split }
             0x09 => {
+                let flags = read_u32(data, 0);
+                let as_fd = read_u32(data, 4);
                 let big_page_size = read_u32(data, 8);
-                if big_page_size >= 0x1000 && big_page_size.is_power_of_two() {
-                    if let Some(as_file) = self.as_spaces.get_mut(&fd) {
+                let va_start = read_u64(data, 16);
+                let va_end = read_u64(data, 24);
+                let va_split = read_u64(data, 32);
+                if nv_trace_enabled() {
+                    eprintln!(
+                        "[nv-as-init] flags={flags:#x} as_fd={as_fd} big_page={big_page_size:#x} va={va_start:#x}..{va_end:#x} split={va_split:#x}"
+                    );
+                }
+                let adopted_backend_as = self.gsv_as_registry.as_ref().and_then(|reg| {
+                    let map = reg.lock();
+                    map.get(&as_fd).copied().or_else(|| {
+                        (as_fd == 0 && map.len() == 1).then(|| *map.values().next().unwrap())
+                    })
+                });
+                if let Some(as_file) = self.as_spaces.get_mut(&fd) {
+                    if let Some(shared_as) = adopted_backend_as {
+                        if let Some(old_as) = as_file.backend_id {
+                            if old_as != shared_as && !as_file.gsv_owned {
+                                if let Some(gpu) = &self.gpu {
+                                    gpu.destroy_address_space(old_as);
+                                }
+                            }
+                        }
+                        as_file.backend_id = Some(shared_as);
+                        as_file.gsv_owned = true;
+                        if nv_trace_enabled() {
+                            eprintln!(
+                                "[nv-as-init] adopted GSV address space gsv_as={as_fd} -> backend_as={shared_as}"
+                            );
+                        }
+                    }
+                    if big_page_size >= 0x1000 && big_page_size.is_power_of_two() {
                         as_file.big_page_shift = big_page_size.trailing_zeros();
+                    } else if self.is_switch2 && big_page_size == 0 {
+                        as_file.big_page_shift = 12; // 4 KiB unified pages
+                    }
+                    if va_end > va_start {
+                        as_file.va_start = va_start;
+                        as_file.va_end = va_end;
+                        as_file.va_split = va_split;
+                        as_file.space = GpuAddressSpace::new(va_start, va_end - va_start);
+                    } else if self.is_switch2 {
+                        as_file.va_start = 0x0800_0000;
+                        as_file.va_end = 0xC0_0000_0000;
+                        as_file.va_split = 0;
+                        as_file.space = GpuAddressSpace::new(0x0800_0000, 0xBF_F800_0000);
+                    }
+                }
+                if let (Some(gpu), Some(shared_as)) = (&self.gpu, adopted_backend_as) {
+                    for (&ch_fd, &bound_as_fd) in &self.channel_as_fd {
+                        if bound_as_fd == fd {
+                            if let Some(&backend_ch) = self.backend_channels.get(&ch_fd) {
+                                gpu.bind_channel(backend_ch, shared_as);
+                            }
+                        }
+                    }
+                }
+                nv_result::SUCCESS
+            }
+            // [S2] NVGPU_AS_IOCTL_GET_SYNC_RO_MAP (0x0b): returns GPU VA of
+            // read-only syncpoint shim (above user + GSV VA partitions).
+            0x0b => {
+                write_u64(data, 0, 0x0000_00F0_0000_0000); // base_gpuva
+                write_u32(data, 8, 0x1000); // sync_size (4 KiB per syncpt)
+                write_u32(data, 12, 512); // num_syncpoints
+                nv_result::SUCCESS
+            }
+            // [S2] NVGPU_AS_IOCTL_MAPPING_MODIFY (0x0c): acknowledge kind update.
+            0x0c => nv_result::SUCCESS,
+            // [S2] NVGPU_AS_IOCTL_REMAP (0x0d): 40-byte Switch 2 remap entries.
+            0x0d => {
+                const S2_REMAP_SIZE: usize = 40;
+                let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                let page_shift = as_file.big_page_shift;
+                let backend_id = as_file.backend_id;
+                let mut ops = Vec::new();
+                for chunk in data.chunks_exact(S2_REMAP_SIZE) {
+                    let mem_handle = read_u32(chunk, 8);
+                    let mem_off_pages = read_u64(chunk, 16);
+                    let virt_off_pages = read_u64(chunk, 24);
+                    let num_pages = read_u64(chunk, 32);
+                    let gpu_va = virt_off_pages << page_shift;
+                    let size = num_pages << page_shift;
+                    let buf_off = mem_off_pages << page_shift;
+                    ops.push((mem_handle, gpu_va, buf_off, size));
+                }
+                for (mem_handle, gpu_va, buf_off, size) in ops {
+                    if size == 0 {
+                        continue;
+                    }
+                    if mem_handle == 0 {
+                        let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                        let _ = as_file.space.unmap(gpu_va);
+                        if let (Some(gpu), Some(as_id)) = (&self.gpu, backend_id) {
+                            gpu.as_unmap(as_id, gpu_va, size);
+                        }
+                    } else {
+                        let mapping = GpuMapping {
+                            nvmap_handle: mem_handle,
+                            buffer_offset: buf_off,
+                            size,
+                        };
+                        let as_file = self.as_spaces.get_mut(&fd).expect("as_gpu fd");
+                        let _ = as_file.space.map_fixed(gpu_va, mapping);
+                        self.mirror_map_to_gpu(backend_id, gpu_va, &mapping, &[]);
                     }
                 }
                 nv_result::SUCCESS
@@ -849,8 +1096,9 @@ impl NvDrv {
                         if backing.allocated
                             && let (Some(gpu), Some(as_id)) = (&self.gpu, as_file.backend_id)
                         {
+                            let eff_kind = if kind == 0xFF { backing.kind } else { kind };
                             let cpu_va = backing.address.wrapping_add(map_offset);
-                            gpu.as_map(as_id, cpu_va, gpu_va, size, kind);
+                            gpu.as_map(as_id, cpu_va, gpu_va, size, eff_kind);
                         }
                     }
                 }
@@ -881,7 +1129,12 @@ impl NvDrv {
         if !backing.allocated {
             return;
         }
-        let kind = u8::try_from(read_u32(data, 4) & 0xFF).expect("masked to a byte");
+        let raw_kind = u8::try_from(read_u32(data, 4) & 0xFF).expect("masked to a byte");
+        let kind = if raw_kind == 0xFF {
+            backing.kind
+        } else {
+            raw_kind
+        };
         let cpu_va = backing.address.wrapping_add(mapping.buffer_offset);
         gpu.as_map(as_id, cpu_va, gpu_va, mapping.size, kind);
     }
@@ -1406,7 +1659,9 @@ impl NvDrv {
             //   (0x09), UnmapCommandBuffer (0x0a) -- work completes synchronously
             //   here, so there is no DMA command-buffer mapping to track.
             // NvGpuMagic (0x47): SetUserData (0x14).
-            (NV_HOST_MAGIC, 0x01 | 0x03 | 0x09 | 0x0b | 0x0c)
+            // [S2] NVGPU_IOCTL_CHANNEL_SET_PREEMPTION_MODE (0x1f) / CHANNEL_OPEN (0x20)
+            // share the same empty success acknowledgement as the Switch 1 no-op ioctls.
+            (NV_HOST_MAGIC, 0x01 | 0x03 | 0x09 | 0x0b | 0x0c | 0x1f | 0x20)
             | (NV_HOST_CUSTOM_MAGIC, 0x07)
             | (NV_GPU_MAGIC, 0x14) => nv_result::SUCCESS,
             // --- NvHostCustomMagic (0x00) Host1x channel ioctls (NVDEC / VIC) ---
@@ -1501,6 +1756,26 @@ impl NvDrv {
                 1000..=50000 => nv_result::SUCCESS,
                 _ => nv_result::INVALID_INPUT,
             },
+            // [S2] NVGPU_IOCTL_CHANNEL_GET_USER_SYNCPOINT (0x1e) -> { u64 gpu_va, u64 id, u64 max }.
+            (NV_HOST_MAGIC, 0x1e) => {
+                let id = self
+                    .channels
+                    .get(&fd)
+                    .map_or(1, super::nvhost_gpu::GpuChannel::syncpoint_id);
+                write_u64(data, 0, 0x0000_00F0_0000_0000 + u64::from(id) * 0x1000);
+                write_u64(data, 8, u64::from(id));
+                write_u64(data, 16, 0);
+                nv_result::SUCCESS
+            }
+            // [S2] NVGPU_IOCTL_CHANNEL_SETUP_BIND (0x21).
+            (NV_HOST_MAGIC, 0x21) => {
+                write_u32(data, 20, fd); // work_submit_token
+                write_u64(data, 40, 0x0000_00F1_0000_0000 + u64::from(fd) * 0x10_0000); // gpfifo_gpu_va
+                write_u64(data, 48, 0x0000_00F2_0000_0000 + u64::from(fd) * 0x1000); // userd_gpu_va
+                write_u64(data, 56, 0x0000_00F3_0000_0000 + u64::from(fd) * 0x1000); // usermode_mmio_gpu_va
+                write_u32(data, 64, fd); // hw_channel_id
+                nv_result::SUCCESS
+            }
             // --- NvHostCustomMagic (0x00) ---
             // GetSyncpoint { in u32 parameter; out u32 value }. C#
             // (`ChannelResourcePolicy.Device`) vends a device-scoped module
@@ -2148,8 +2423,68 @@ fn write_gpu_characteristics(data: &mut [u8], base: usize) {
     write_u64(data, base + 0x10, 0x4_0000); // L2CacheSize
     write_u64(data, base + 0x18, 0x0); // OnBoardVideoMemorySize
     write_u64(data, base + 0x50, 0x55); // Flags
-    write_u64(data, base + 0x90, 0x62_3032_6d67); // ChipName ("gm20" + ...)
+    write_u64(data, base + 0x90, 0x62_3032_6d67); // ChipName ("gm20b")
     write_u64(data, base + 0x98, 0x0); // GrCompbitStoreBaseHw
+}
+
+/// Write the 0xd0-byte Switch 2 (`Ounce` / T239 `ga10f` Ampere) `GpuCharacteristics`
+/// at `base` (per public Nintendo `SwitchBrew` `NV_services` documentation).
+fn write_gpu_characteristics_s2(data: &mut [u8], base: usize) {
+    let u32s: [(usize, u32); 44] = [
+        (0x00, 0x170),       // Arch (NVGPU_GPU_ARCH_GA100)
+        (0x04, 0x0e),        // Impl (T239 / GA10F)
+        (0x08, 0xa1),        // Rev (A1)
+        (0x0c, 0x1),         // NumGpc
+        (0x20, 0x6),         // NumTpcPerGpc (6 TPCs = 12 SMs)
+        (0x24, 0x20),        // BusType (AXI)
+        (0x28, 0x0),         // BigPageSize
+        (0x2c, 0x1_0000),    // CompressionPageSize (64 KiB)
+        (0x30, 0x15),        // PdeCoverageBitCount
+        (0x34, 0x0),         // AvailableBigPageSizes
+        (0x38, 0x1),         // GpcMask
+        (0x3c, 0x808),       // SmArchSmVersion
+        (0x40, 0x806),       // SmArchSpaVersion (SM 8.6 / 8.7)
+        (0x44, 0x60),        // SmArchWarpCount
+        (0x48, 0x28),        // GpuVaBitCount (40-bit)
+        (0x4c, 0x0),         // Reserved
+        (0x58, 0x902d),      // TwodClass (FERMI_TWOD_A)
+        (0x5c, 0xc797),      // ThreedClass (AMPERE_B)
+        (0x60, 0xc7c0),      // ComputeClass (AMPERE_COMPUTE_B)
+        (0x64, 0xc76f),      // GpfifoClass (AMPERE_CHANNEL_GPFIFO_B)
+        (0x68, 0xa140),      // InlineToMemoryClass (KEPLER_INLINE_TO_MEMORY_B)
+        (0x6c, 0xc7b5),      // DmaCopyClass (AMPERE_DMA_COPY_B)
+        (0x70, 0x000f_001f), // gpu_ioctl_nr_last=0x1F | tsg_ioctl_nr_last=0x0F
+        (0x74, 0x0021_002b), // dbg_gpu_ioctl_nr_last=0x2B | ioctl_channel_nr_last=0x21
+        (0x78, 0xffff_000d), // as_ioctl_nr_last=0x0D | unk0=-1
+        (0x7c, 0xffff_ffff), // unk1=-1 | unk2=-1
+        (0x80, 0x0),         // MaxFbpsCount
+        (0x84, 0x1),         // FbpEnMask
+        (0x88, 0x1),         // EmcEnMask
+        (0x8c, 0x1),         // MaxLtcPerFbp
+        (0x90, 0x4),         // MaxLtsPerLtc
+        (0x94, 0x0),         // MaxTexPerTpc
+        (0x98, 0x1),         // MaxGpcCount
+        (0x9c, 0x0),         // RopL2EnMask0
+        (0xa0, 0x0),         // RopL2EnMask1
+        (0xac, 0x0),         // unk0
+        (0xb0, 0x2),         // unk1
+        (0xb4, 0x40),        // unk2
+        (0xb8, 0x3),         // unk3
+        (0xbc, 0x7),         // unk4
+        (0xc0, 0x1),         // unk5
+        (0xc4, 0x1),         // unk6
+        (0xc8, 0x0),         // unk7
+        (0xcc, 0x0),         // unk8
+    ];
+    for (offset, value) in u32s {
+        write_u32(data, base + offset, value);
+    }
+    write_u64(data, base + 0x10, 0x10_0000); // L2CacheSize (1 MiB)
+    write_u64(data, base + 0x18, 0x0); // OnBoardVideoMemorySize
+    write_u64(data, base + 0x50, 0x0093_5faf_1edc_0155); // Flags
+    if let Some(slot) = data.get_mut(base + 0xa4..base + 0xac) {
+        slot.copy_from_slice(b"ga10f\0\0\0");
+    }
 }
 
 /// `INvDrvServices` command ids (this HLE subset).
@@ -2256,6 +2591,13 @@ impl NvDrvService {
         self.nvdrv = std::mem::take(&mut self.nvdrv)
             .with_shared_nvmap(nvmap)
             .with_shared_host_syncpt(host_syncpt);
+        self
+    }
+
+    /// Share the Switch 2 `GSV` address-space registry with this session.
+    #[must_use]
+    pub fn with_gsv_as_registry(mut self, registry: super::gsv::GsvAsRegistry) -> Self {
+        self.nvdrv = std::mem::take(&mut self.nvdrv).with_gsv_as_registry(registry);
         self
     }
 
@@ -2438,6 +2780,9 @@ impl NvDrvService {
                     .nvdrv
                     .open(path)
                     .map_or((0, nv_result::NOT_SUPPORTED), |fd| (fd, nv_result::SUCCESS));
+                if nv_trace_enabled() {
+                    eprintln!("[nv-open] path={path:?} -> fd={fd} errno={errno:#x}");
+                }
                 let mut out = fd.to_le_bytes().to_vec();
                 out.extend_from_slice(&errno.to_le_bytes());
                 ServiceReply::ok(out)

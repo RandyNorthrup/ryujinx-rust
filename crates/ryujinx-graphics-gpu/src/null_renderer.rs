@@ -220,6 +220,7 @@ fn null_capabilities() -> Capabilities {
         supports_separate_sampler: true,
         supports_shader_ballot: true,
         supports_shader_barrier_divergence: true,
+        supports_shader_float16: false,
         supports_shader_float64: true,
         supports_shader_non_uniform_indexing: false,
         supports_texture_gather_offsets: true,
@@ -230,6 +231,7 @@ fn null_capabilities() -> Capabilities {
         supports_viewport_swizzle: true,
         supports_indirect_parameters: true,
         supports_depth_clip_control: true,
+        supports_buffer_device_address: false,
 
         // Descriptor set indices (C# `PipelineBase` constants).
         uniform_buffer_set_index: 0,

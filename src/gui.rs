@@ -25,6 +25,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::Result;
 use iced::widget::{
@@ -38,12 +39,19 @@ use ryujinx_common::configuration::{
 use ryujinx_input::GamepadDriver;
 use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 
+use crate::big_picture::{
+    BigPictureCommand, BigPictureOverlay, BigPictureState, BigPictureViewProps, DockItem,
+    GamepadNavigator, NavAction, map_iced_key_to_nav, view_big_picture,
+};
+use crate::compat_report::{
+    COMPAT_PORTAL_URL, CompatibilityReport, CompatibilityTier, open_url_in_browser,
+};
 use crate::config::{
     DRAM_SIZE_OPTIONS, EmulatorConfig, GameConfigOverride, MAX_RES_SCALE, MIN_RES_SCALE,
     RES_SCALE_PRESETS, VramUsageModeConfig, install_firmware, install_keys, install_mod_zip,
     sanitize_dram_size_gib, sanitize_res_scale,
 };
-use crate::emulator::{LibraryEntry, scan_game_library};
+use crate::emulator::{LibraryEntry, scan_game_library, verify_rom_package};
 use crate::locale::{LocaleKey, LocaleManager, SUPPORTED_LOCALES};
 use crate::save_manager::{
     ExternalEmulatorInstall, backup_title_save_to_zip, delete_title_save,
@@ -104,11 +112,19 @@ enum FormatFilter {
     Nsp,
     Xci,
     Nsz,
+    Nup,
     Nro,
 }
 
 impl FormatFilter {
-    const ALL: &'static [Self] = &[Self::All, Self::Nsp, Self::Xci, Self::Nsz, Self::Nro];
+    const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Nsp,
+        Self::Xci,
+        Self::Nsz,
+        Self::Nup,
+        Self::Nro,
+    ];
 
     fn matches(self, fmt_str: &str) -> bool {
         match self {
@@ -116,6 +132,9 @@ impl FormatFilter {
             Self::Nsp => fmt_str.eq_ignore_ascii_case("NSP"),
             Self::Xci => fmt_str.eq_ignore_ascii_case("XCI"),
             Self::Nsz => fmt_str.eq_ignore_ascii_case("NSZ"),
+            Self::Nup => {
+                fmt_str.eq_ignore_ascii_case("NUP") || fmt_str.eq_ignore_ascii_case("NUP (S2)")
+            }
             Self::Nro => fmt_str.eq_ignore_ascii_case("NRO") || fmt_str.eq_ignore_ascii_case("NSO"),
         }
     }
@@ -128,6 +147,7 @@ impl fmt::Display for FormatFilter {
             Self::Nsp => f.write_str("NSP"),
             Self::Xci => f.write_str("XCI"),
             Self::Nsz => f.write_str("NSZ"),
+            Self::Nup => f.write_str("NUP (Switch 2)"),
             Self::Nro => f.write_str("NRO / Homebrew"),
         }
     }
@@ -627,6 +647,19 @@ enum Message {
     GameOvShowHud(Option<bool>),
     SaveGameOverride(u64),
     ResetGameOverride(u64),
+    // Switch 2 Joy-Con 2 mouse, ROM integrity, compatibility portal & Big Picture Mode
+    ToggleJoycon2Mouse(bool),
+    OpenCompatPortal,
+    VerifyTitleRom(usize),
+    SubmitCompatReport(usize),
+    ExportCompatReport(usize),
+    ToggleBigPicture,
+    BigPictureNav(NavAction),
+    BigPictureClickCard(usize),
+    BigPictureClickDock(DockItem),
+    BigPictureOverlayRow(usize),
+    BigPictureGamepadTick,
+    GlobalKeyEvent(iced::keyboard::Event),
 }
 
 struct RyujinxGui {
@@ -650,6 +683,11 @@ struct RyujinxGui {
     connected_gamepads: Vec<String>,
     audio_output_devices: Vec<String>,
     external_emulators: Vec<ExternalEmulatorInstall>,
+    big_picture_mode: bool,
+    big_picture: BigPictureState,
+    gamepad_driver: Option<GilrsGamepadDriver>,
+    gamepad_nav: GamepadNavigator,
+    last_verify_summary: Option<String>,
     status: String,
 }
 
@@ -660,6 +698,7 @@ impl RyujinxGui {
         extra_rom_dirs: &[PathBuf],
         cli_keys: Option<PathBuf>,
         cli_firmware: Option<PathBuf>,
+        start_big_picture: bool,
     ) -> Self {
         for dir in extra_rom_dirs {
             if !config.game_dirs.contains(dir) {
@@ -694,6 +733,11 @@ impl RyujinxGui {
             connected_gamepads: Vec::new(),
             audio_output_devices,
             external_emulators: Vec::new(),
+            big_picture_mode: start_big_picture,
+            big_picture: BigPictureState::default(),
+            gamepad_driver: GilrsGamepadDriver::new().ok(),
+            gamepad_nav: GamepadNavigator::default(),
+            last_verify_summary: None,
             status: "Ready".to_owned(),
         };
         gui.refresh_library();
@@ -705,8 +749,14 @@ impl RyujinxGui {
     fn subscription(&self) -> Subscription<Message> {
         if self.capturing_binding.is_some() {
             iced::keyboard::listen().map(Message::KeyboardCaptured)
+        } else if self.big_picture_mode {
+            Subscription::batch([
+                iced::keyboard::listen().map(Message::GlobalKeyEvent),
+                iced::time::every(Duration::from_millis(50))
+                    .map(|_| Message::BigPictureGamepadTick),
+            ])
         } else {
-            Subscription::none()
+            iced::keyboard::listen().map(Message::GlobalKeyEvent)
         }
     }
 
@@ -922,8 +972,11 @@ impl RyujinxGui {
             }
             Message::OpenSingleRom => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Open Switch ROM or Homebrew")
-                    .add_filter("Switch ROMs", &["nsp", "xci", "nsz", "nro", "nso"])
+                    .set_title("Open Switch / Switch 2 ROM or Homebrew")
+                    .add_filter(
+                        "Switch / Switch 2 ROMs",
+                        &["nsp", "xci", "nsz", "nup", "nro", "nso"],
+                    )
                     .pick_file()
                 {
                     self.spawn_rom_process(&path);
@@ -1434,6 +1487,293 @@ impl RyujinxGui {
                 let _ = GameConfigOverride::delete(&self.data_dir, tid);
                 self.status = format!("Reset {tid:016x} to global settings");
             }
+            Message::ToggleJoycon2Mouse(v) => {
+                self.config.joycon2_mouse_mode = v;
+                let _ = self.config.save(&self.data_dir);
+                self.status = if v {
+                    "Switch 2 Joy-Con 2 Optical Mouse Mode enabled (F12 toggles in-game)".to_owned()
+                } else {
+                    "Switch 2 Joy-Con 2 Optical Mouse Mode disabled".to_owned()
+                };
+            }
+            Message::OpenCompatPortal => match open_url_in_browser(COMPAT_PORTAL_URL) {
+                Ok(()) => self.status = format!("Opened {COMPAT_PORTAL_URL}"),
+                Err(err) => self.status = format!("Portal URL: {COMPAT_PORTAL_URL} ({err})"),
+            },
+            Message::VerifyTitleRom(idx) => {
+                self.verify_title_by_index(idx);
+            }
+            Message::SubmitCompatReport(idx) => {
+                self.submit_compat_report_by_index(idx);
+            }
+            Message::ExportCompatReport(idx) => {
+                self.export_compat_report_by_index(idx);
+            }
+            Message::ToggleBigPicture => {
+                self.big_picture_mode = !self.big_picture_mode;
+                self.big_picture.overlay = BigPictureOverlay::None;
+                self.status = if self.big_picture_mode {
+                    "Switch 2 Big Picture Mode active (F11 or B for Desktop)".to_owned()
+                } else {
+                    "Returned to Desktop Mode".to_owned()
+                };
+            }
+            Message::BigPictureNav(action) => {
+                let cmd = self
+                    .big_picture
+                    .handle_nav(action, &self.games, &self.config.favorites);
+                if let Some(cmd) = cmd {
+                    self.execute_big_picture_cmd(cmd);
+                }
+            }
+            Message::BigPictureClickCard(card_pos) => {
+                let filtered = self
+                    .big_picture
+                    .filtered_indices(&self.games, &self.config.favorites);
+                if let Some(cmd) = self
+                    .big_picture
+                    .click_card(card_pos, &filtered, &self.games)
+                {
+                    self.execute_big_picture_cmd(cmd);
+                }
+            }
+            Message::BigPictureClickDock(item) => {
+                let filtered = self
+                    .big_picture
+                    .filtered_indices(&self.games, &self.config.favorites);
+                if let Some(cmd) = self.big_picture.activate_dock_item(item, &filtered) {
+                    self.execute_big_picture_cmd(cmd);
+                }
+            }
+            Message::BigPictureOverlayRow(row_idx) => {
+                self.big_picture.overlay_index = row_idx;
+                let cmd = self.big_picture.handle_nav(
+                    NavAction::Confirm,
+                    &self.games,
+                    &self.config.favorites,
+                );
+                if let Some(cmd) = cmd {
+                    self.execute_big_picture_cmd(cmd);
+                }
+            }
+            Message::BigPictureGamepadTick => {
+                if let Some(ref driver) = self.gamepad_driver {
+                    let actions = self.gamepad_nav.poll(driver);
+                    for action in actions {
+                        let cmd = self.big_picture.handle_nav(
+                            action,
+                            &self.games,
+                            &self.config.favorites,
+                        );
+                        if let Some(cmd) = cmd {
+                            self.execute_big_picture_cmd(cmd);
+                        }
+                    }
+                }
+            }
+            Message::GlobalKeyEvent(ev) => {
+                if let iced::keyboard::Event::KeyPressed { key, .. } = ev {
+                    if self.big_picture_mode {
+                        if let Some(action) = map_iced_key_to_nav(&key) {
+                            let cmd = self.big_picture.handle_nav(
+                                action,
+                                &self.games,
+                                &self.config.favorites,
+                            );
+                            if let Some(cmd) = cmd {
+                                self.execute_big_picture_cmd(cmd);
+                            }
+                        }
+                    } else if matches!(
+                        key,
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::F11)
+                    ) {
+                        self.big_picture_mode = true;
+                        self.big_picture.overlay = BigPictureOverlay::None;
+                        "Switch 2 Big Picture Mode active (F11 or B for Desktop)"
+                            .clone_into(&mut self.status);
+                    }
+                }
+            }
+        }
+    }
+
+    fn verify_title_by_index(&mut self, idx: usize) {
+        let Some(entry) = self.games.get(idx).cloned() else {
+            return;
+        };
+        let keys_dir = self
+            .config
+            .resolve_keys_dir(&self.data_dir, self.cli_keys.as_deref());
+        match verify_rom_package(&entry.path, keys_dir.as_deref()) {
+            Ok(rep) => {
+                let short_sha = rep.sha256_hex.get(..16).unwrap_or(&rep.sha256_hex);
+                let msg = if rep.is_valid() {
+                    let toc_note = match rep.toc_hash_valid {
+                        Some(true) => " | NUP TOC SHA-256 OK",
+                        _ => "",
+                    };
+                    format!(
+                        "VERIFIED OK: {} ({}{toc_note}) | SHA-256: {short_sha}...",
+                        entry.meta.name, rep.format
+                    )
+                } else {
+                    format!(
+                        "VERIFY FAILED: {} -- {}",
+                        entry.meta.name,
+                        rep.issues.join("; ")
+                    )
+                };
+                self.last_verify_summary = Some(msg.clone());
+                self.big_picture.banner = Some(msg.clone());
+                self.status = msg;
+            }
+            Err(err) => {
+                let msg = format!("Verification error: {err}");
+                self.last_verify_summary = Some(msg.clone());
+                self.big_picture.banner = Some(msg.clone());
+                self.status = msg;
+            }
+        }
+    }
+
+    fn submit_compat_report_by_index(&mut self, idx: usize) {
+        let Some(entry) = self.games.get(idx) else {
+            return;
+        };
+        let report = CompatibilityReport::from_library_entry(
+            entry,
+            &self.config,
+            CompatibilityTier::Playable,
+            "",
+            None,
+        );
+        let url = report.portal_submit_url(COMPAT_PORTAL_URL);
+        match open_url_in_browser(&url) {
+            Ok(()) => {
+                let msg = format!("Opened compatibility report form for {}", entry.meta.name);
+                self.big_picture.banner = Some(msg.clone());
+                self.status = msg;
+            }
+            Err(err) => {
+                self.status = format!("Submit URL: {url} ({err})");
+            }
+        }
+    }
+
+    fn export_compat_report_by_index(&mut self, idx: usize) {
+        let Some(entry) = self.games.get(idx) else {
+            return;
+        };
+        let report = CompatibilityReport::from_library_entry(
+            entry,
+            &self.config,
+            CompatibilityTier::Playable,
+            "",
+            None,
+        );
+        let dest = self
+            .data_dir
+            .join("reports")
+            .join(format!("compat_{:016x}.json", entry.meta.title_id));
+        match report.write_json(&dest) {
+            Ok(()) => {
+                let msg = format!("Exported sanitized report to {}", dest.display());
+                self.big_picture.banner = Some(msg.clone());
+                self.status = msg;
+            }
+            Err(err) => {
+                self.status = format!("Export report failed: {err}");
+            }
+        }
+    }
+
+    fn execute_big_picture_cmd(&mut self, cmd: BigPictureCommand) {
+        match cmd {
+            BigPictureCommand::LaunchRom(path) => {
+                let _ = self.config.save(&self.data_dir);
+                self.spawn_rom_process(&path);
+            }
+            BigPictureCommand::ToggleFavorite(tid) => {
+                if let Some(pos) = self.config.favorites.iter().position(|t| t == &tid) {
+                    self.config.favorites.remove(pos);
+                    self.big_picture.banner = Some("Removed from Favorites".to_owned());
+                } else {
+                    self.config.favorites.push(tid);
+                    self.big_picture.banner = Some("Added to Favorites".to_owned());
+                }
+                let _ = self.config.save(&self.data_dir);
+            }
+            BigPictureCommand::VerifyRom(idx) => self.verify_title_by_index(idx),
+            BigPictureCommand::SubmitCompatReport(idx) => self.submit_compat_report_by_index(idx),
+            BigPictureCommand::ExportCompatReport(idx) => self.export_compat_report_by_index(idx),
+            BigPictureCommand::OpenCompatDb => {
+                let _ = open_url_in_browser(COMPAT_PORTAL_URL);
+                self.big_picture.banner = Some(format!("Opened {COMPAT_PORTAL_URL}"));
+            }
+            BigPictureCommand::ManageTitleDesktop(idx) => {
+                self.big_picture_mode = false;
+                if idx < self.games.len() {
+                    let tid = self.games[idx].meta.title_id;
+                    self.selected_game = Some(idx);
+                    self.selected_game_override =
+                        GameConfigOverride::load(&self.data_dir, tid).unwrap_or_default();
+                    self.tab = Tab::Content;
+                }
+            }
+            BigPictureCommand::ToggleDocked => {
+                self.config.docked_mode = !self.config.docked_mode;
+                let _ = self.config.save(&self.data_dir);
+            }
+            BigPictureCommand::CycleBackend => {
+                self.config.graphics_backend = match self.config.graphics_backend {
+                    GraphicsBackend::Vulkan => GraphicsBackend::OpenGl,
+                    GraphicsBackend::OpenGl => GraphicsBackend::Vulkan,
+                };
+                let _ = self.config.save(&self.data_dir);
+            }
+            BigPictureCommand::CycleVsync => {
+                self.config.vsync_mode = match self.config.vsync_mode {
+                    VSyncMode::Switch => VSyncMode::Unbounded,
+                    VSyncMode::Unbounded => VSyncMode::Custom,
+                    VSyncMode::Custom => VSyncMode::Switch,
+                };
+                let _ = self.config.save(&self.data_dir);
+            }
+            BigPictureCommand::CycleResScale => {
+                const QUICK_SCALES: &[f32] = &[0.75, 1.0, 1.5, 2.0, 3.0, 4.0];
+                let pos = QUICK_SCALES
+                    .iter()
+                    .position(|&s| (s - self.config.res_scale).abs() < 0.05)
+                    .unwrap_or(1);
+                self.config.res_scale = QUICK_SCALES[(pos + 1) % QUICK_SCALES.len()];
+                let _ = self.config.save(&self.data_dir);
+            }
+            BigPictureCommand::ToggleJoycon2Mouse => {
+                self.config.joycon2_mouse_mode = !self.config.joycon2_mouse_mode;
+                let _ = self.config.save(&self.data_dir);
+            }
+            BigPictureCommand::ToggleTheme => {
+                self.config.dark_theme = !self.config.dark_theme;
+                let _ = self.config.save(&self.data_dir);
+            }
+            BigPictureCommand::RefreshLibrary => {
+                self.refresh_library();
+                self.big_picture.banner = Some(self.status.clone());
+            }
+            BigPictureCommand::RefreshGamepads => {
+                self.gamepad_driver = GilrsGamepadDriver::new().ok();
+                self.refresh_gamepads();
+                self.big_picture.banner = Some(format!(
+                    "Detected {} gamepad(s)",
+                    self.connected_gamepads.len()
+                ));
+            }
+            BigPictureCommand::ExitToDesktop => {
+                self.big_picture_mode = false;
+                self.big_picture.overlay = BigPictureOverlay::None;
+                "Returned to Desktop Mode".clone_into(&mut self.status);
+            }
         }
     }
 
@@ -1448,6 +1788,22 @@ impl RyujinxGui {
 
     #[allow(clippy::too_many_lines)]
     fn view(&self) -> Element<'_, Message> {
+        if self.big_picture_mode {
+            return view_big_picture(&BigPictureViewProps {
+                state: &self.big_picture,
+                config: &self.config,
+                games: &self.games,
+                icons: &self.icons,
+                brand_logo: &self.brand_logo,
+                connected_gamepads: &self.connected_gamepads,
+                status: &self.status,
+                on_click_card: Message::BigPictureClickCard,
+                on_click_dock: Message::BigPictureClickDock,
+                on_nav: Message::BigPictureNav,
+                on_overlay_row: Message::BigPictureOverlayRow,
+            });
+        }
+
         let nav = row![
             row![
                 image(self.brand_logo.clone()).width(38).height(38),
@@ -1472,6 +1828,12 @@ impl RyujinxGui {
             self.nav_button("Content".to_owned(), Tab::Content),
             self.nav_button("Profiles".to_owned(), Tab::Profiles),
             container(row![]).width(Length::Fill),
+            button(text("Big Picture").size(13))
+                .style(button::secondary)
+                .on_press(Message::ToggleBigPicture),
+            button(text("Compat DB").size(13))
+                .style(button::secondary)
+                .on_press(Message::OpenCompatPortal),
             button(text("Open ROM...").size(13))
                 .style(button::primary)
                 .on_press(Message::OpenSingleRom),
@@ -2519,6 +2881,9 @@ impl RyujinxGui {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
+                checkbox(self.config.joycon2_mouse_mode)
+                    .label("Enable Switch 2 Joy-Con 2 Optical Mouse Mode (F12 in-game, 1920x1080 Nmouse)")
+                    .on_toggle(Message::ToggleJoycon2Mouse),
                 checkbox(self.config.dsu_enabled)
                     .label("Enable Cemuhook / DSU UDP Motion Server (DS4Windows, BetterJoy, SteamDeckGyroDSU, Phone)")
                     .on_toggle(Message::ToggleDsu),
@@ -2696,7 +3061,7 @@ impl RyujinxGui {
                 |handle| image(handle.clone()).width(88).height(88).into(),
             );
 
-        let header_card = container(
+        let mut header_actions = column![
             row![
                 icon_widget,
                 column![
@@ -2723,10 +3088,31 @@ impl RyujinxGui {
             ]
             .spacing(14)
             .align_y(Alignment::Center),
-        )
-        .padding(14)
-        .width(Length::Fill)
-        .style(Self::card_style);
+            row![
+                button(text("Verify ROM Integrity (SHA-256)").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::VerifyTitleRom(idx)),
+                button(text("Submit Compat Report").size(12))
+                    .style(button::primary)
+                    .on_press(Message::SubmitCompatReport(idx)),
+                button(text("Export Report JSON").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::ExportCompatReport(idx)),
+                button(text("Open Compat DB").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::OpenCompatPortal),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10);
+        if let Some(ref verify_msg) = self.last_verify_summary {
+            header_actions =
+                header_actions.push(text(verify_msg).size(12).color(self.muted_text_color()));
+        }
+        let header_card = container(header_actions)
+            .padding(14)
+            .width(Length::Fill)
+            .style(Self::card_style);
 
         let current_update = self
             .config
@@ -3586,6 +3972,7 @@ pub fn run_gui(
     extra_rom_dirs: Vec<PathBuf>,
     cli_keys: Option<PathBuf>,
     cli_firmware: Option<PathBuf>,
+    start_big_picture: bool,
 ) -> Result<()> {
     iced::application(
         move || {
@@ -3595,6 +3982,7 @@ pub fn run_gui(
                 &extra_rom_dirs,
                 cli_keys.clone(),
                 cli_firmware.clone(),
+                start_big_picture,
             )
         },
         RyujinxGui::update,

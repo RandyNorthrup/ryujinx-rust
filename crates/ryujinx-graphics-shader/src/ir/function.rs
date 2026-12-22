@@ -17,6 +17,9 @@ pub struct IrFunction {
     pub name: String,
     /// Whether the function returns a value.
     pub returns_value: bool,
+    /// Number of 32-bit scalar components in the return value (`0` = void,
+    /// `1` = scalar `S32`, `2`/`3`/`4` = `S32 | VECTOR2/3/4`).
+    pub return_components: u8,
     /// Number of input arguments.
     pub in_arguments_count: i32,
     /// Number of output arguments.
@@ -37,6 +40,27 @@ impl IrFunction {
             blocks,
             name,
             returns_value,
+            return_components: if returns_value { 1 } else { 0 },
+            in_arguments_count,
+            out_arguments_count,
+        }
+    }
+
+    /// Creates a new IR function returning a vector of `return_components`
+    /// 32-bit values (`0` = void, `1` = scalar, `2..=4` = vector).
+    #[must_use]
+    pub const fn with_return_components(
+        blocks: Vec<BasicBlock>,
+        name: String,
+        return_components: u8,
+        in_arguments_count: i32,
+        out_arguments_count: i32,
+    ) -> Self {
+        Self {
+            blocks,
+            name,
+            returns_value: return_components > 0,
+            return_components,
             in_arguments_count,
             out_arguments_count,
         }

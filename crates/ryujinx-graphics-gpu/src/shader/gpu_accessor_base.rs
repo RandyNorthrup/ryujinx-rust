@@ -83,6 +83,17 @@ impl GpuAccessorBase {
     /// Creates a constant buffer binding pair.
     #[must_use]
     pub fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+        if index == crate::constants::AMPERE_ROOT_TABLE_SLOT
+            && self.capabilities.api == TargetApi::Vulkan
+        {
+            return SetBindingPair::new(
+                self.capabilities.uniform_buffer_set_index,
+                crate::constants::ampere_root_table_binding(
+                    self.capabilities.maximum_uniform_buffers_per_stage,
+                ),
+            );
+        }
+
         let mut rc = self.resource_counts.lock();
         let reserved = rc.reserved_constant_buffers;
         let binding = if self.capabilities.api == TargetApi::Vulkan {
@@ -255,6 +266,12 @@ impl GpuAccessorBase {
         self.capabilities.shader_subgroup_size
     }
 
+    /// Host maximum compute workgroup shared memory size in bytes.
+    #[must_use]
+    pub const fn query_host_maximum_compute_shared_memory_size(&self) -> i32 {
+        self.capabilities.maximum_compute_shared_memory_size
+    }
+
     /// Whether the host supports BGRA format.
     #[must_use]
     pub const fn query_host_supports_bgra_format(&self) -> bool {
@@ -325,6 +342,18 @@ impl GpuAccessorBase {
     #[must_use]
     pub const fn query_host_supports_shader_barrier_divergence(&self) -> bool {
         self.capabilities.supports_shader_barrier_divergence
+    }
+
+    /// Whether the host supports native float16 in shaders.
+    #[must_use]
+    pub const fn query_host_supports_shader_float16(&self) -> bool {
+        self.capabilities.supports_shader_float16
+    }
+
+    /// Whether the host supports Vulkan 1.2 `bufferDeviceAddress` (`PhysicalStorageBuffer`).
+    #[must_use]
+    pub const fn query_host_supports_buffer_device_address(&self) -> bool {
+        self.capabilities.supports_buffer_device_address
     }
 
     /// Whether the host supports float64 in shaders.

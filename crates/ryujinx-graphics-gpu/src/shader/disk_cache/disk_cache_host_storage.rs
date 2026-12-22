@@ -39,7 +39,7 @@ const FILE_FORMAT_VERSION_MAJOR: u16 = 1;
 const FILE_FORMAT_VERSION_MINOR: u16 = 2;
 const FILE_FORMAT_VERSION_PACKED: u32 =
     ((FILE_FORMAT_VERSION_MAJOR as u32) << 16) | FILE_FORMAT_VERSION_MINOR as u32;
-const CODEGEN_VERSION: u32 = 7358;
+const CODEGEN_VERSION: u32 = 7377;
 
 const SHARED_TOC_FILE_NAME: &str = "shared.toc";
 const SHARED_DATA_FILE_NAME: &str = "shared.data";
@@ -101,7 +101,8 @@ struct DataShaderInfo {
     clip_distances_written: u8,
     fragment_output_map: i32,
     uses_draw_parameters: u8,
-    _padding: [u8; 3],
+    uses_global_bda: u8,
+    _padding: [u8; 2],
 }
 
 /// Buffer descriptor in serialization format.
@@ -871,6 +872,7 @@ pub fn read_shader_program_info<R: Read>(
         uses_rt_layer: data_info.uses_rt_layer != 0,
         clip_distances_written: data_info.clip_distances_written,
         fragment_output_map: data_info.fragment_output_map,
+        uses_global_bda: data_info.uses_global_bda != 0,
     })
 }
 
@@ -901,7 +903,8 @@ pub fn write_shader_program_info<W: Write>(
         clip_distances_written: info.clip_distances_written,
         fragment_output_map: info.fragment_output_map,
         uses_draw_parameters: u8::from(info.uses_draw_parameters),
-        _padding: [0; 3],
+        uses_global_bda: u8::from(info.uses_global_bda),
+        _padding: [0; 2],
     };
 
     writer.write_with_magic_and_size(&data_info, SHDI_MAGIC)?;
@@ -1044,6 +1047,7 @@ mod tests {
             uses_rt_layer: false,
             clip_distances_written: 0x0F,
             fragment_output_map: 0x76543210,
+            uses_global_bda: false,
         };
 
         // Write
@@ -1251,6 +1255,7 @@ mod tests {
             uses_rt_layer: false,
             clip_distances_written: 0,
             fragment_output_map: -1,
+            uses_global_bda: false,
         };
 
         struct DummyProgram;

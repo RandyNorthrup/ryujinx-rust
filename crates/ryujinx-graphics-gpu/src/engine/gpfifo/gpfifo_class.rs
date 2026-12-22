@@ -11,15 +11,15 @@
 use ryujinx_graphics_device::DeviceState;
 use ryujinx_graphics_gal::Capabilities;
 
+use crate::class_id::ClassId;
 use crate::engine::gpfifo::gpfifo_class_state::GpFifoClassState;
 use crate::engine::gpfifo::gpfifo_class_state_enums::{
     SemaphoredFormat, SemaphoredOperation, SemaphoredReduction, SemaphoredReleaseSize,
     SyncpointbOperation,
 };
-use crate::engine::mme::{Macro, MacroStartResult};
+use crate::engine::mme::{Macro, MacroStartResult, Mme2SharedState, Mme2Target};
 use crate::memory::MemoryManager;
-
-use ryujinx_graphics_device::IDeviceState;
+use crate::synchronization::{SynchronizationManager, try_decode_syncpt_shim};
 
 /// Number of macro slots.
 const MACROS_COUNT: usize = 0x80;
@@ -29,14 +29,22 @@ const MACRO_CODE_SIZE: usize = 256 * 256;
 
 /// Register byte offsets that trigger handler callbacks.
 mod offsets {
+    /// Set object (subchannel class binding).
+    pub const SET_OBJECT: i32 = 0x00;
     /// Semaphore D register (operation/flags).
     pub const SEMAPHORED: i32 = 0x1C;
     /// Set reference register.
     pub const SET_REFERENCE: i32 = 0x50;
+    /// Ampere GPFIFO semaphore execute register (`NVC76F_SEM_EXECUTE`).
+    pub const SEM_EXECUTE: i32 = 0x6C;
     /// Syncpoint B register (operation/index).
     pub const SYNCPOINTB: i32 = 0x74;
+    /// Ampere GPFIFO wait-for-idle register (`NVC76F_WFI`).
+    pub const WFI: i32 = 0x78;
     /// Wait-for-idle register.
     pub const WAIT_FOR_IDLE: i32 = 0x110;
+    /// Load MME instruction RAM pointer register.
+    pub const LOAD_MME_INSTRUCTION_RAM_POINTER: i32 = 0x114;
     /// Load MME instruction RAM register.
     pub const LOAD_MME_INSTRUCTION_RAM: i32 = 0x118;
     /// Load MME start address RAM register.
@@ -69,6 +77,9 @@ pub enum SyncpointbAction {
 pub enum FifoRegisterAction {
     /// Semaphore operation was handled internally.
     Semaphored,
+    /// Semaphore acquire is not yet satisfied; caller should yield this channel
+    /// so other channels can make progress and release the semaphore.
+    SemaphoreBlocked,
     /// Syncpoint operation needs external dispatch.
     Syncpointb(SyncpointbAction),
     /// Wait-for-idle: caller should barrier and perform deferred draws.
@@ -77,8 +88,30 @@ pub enum FifoRegisterAction {
     SetReference,
     /// Shadow RAM control changed.
     SetMmeShadowRamControl(i32),
+    /// Channel switched to Ampere (`0xC797`/`0xC7C0`/`0xC7B5`) engine mode.
+    SetAmpereMode(bool),
     /// No special handler.
     None,
+}
+
+/// Controls how unsatisfied GPU semaphore acquires behave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemaphoreAcquireMode {
+    /// Return [`FifoRegisterAction::SemaphoreBlocked`] immediately so
+    /// `GPFifoDevice` can cooperatively dispatch other channels.
+    Yield,
+    /// Step past a timed-out semaphore (logging when traced).
+    ForceStep,
+    /// Legacy bounded blocking wait (up to 50 ms) used by non-yieldable callers.
+    BlockingWait,
+}
+
+/// Internal outcome of a FIFO semaphore operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SemaphoreOutcome {
+    Done,
+    IncrementSyncpt(u32),
+    Blocked,
 }
 
 /// GPU General Purpose FIFO class.
@@ -90,6 +123,12 @@ pub struct GPFifoClass {
     state: DeviceState<GpFifoClassState>,
     /// Whether a host sync creation is pending after `WaitForIdle`.
     create_sync_pending: bool,
+    /// Whether this channel has bound a Turing/Ampere (`0xC5xx`/`0xC7xx`) class.
+    is_ampere: bool,
+    /// Word write cursor into `macro_code` for 96-bit Ampere `MMEv2` uploads.
+    mme2_write_word_ptr: usize,
+    /// Channel-shared `MMEv2` Data RAM and DMA register state.
+    mme2_shared: Mme2SharedState,
     /// Macro program slots.
     macros: Vec<Macro>,
     /// Macro code memory.
@@ -103,9 +142,23 @@ impl GPFifoClass {
         Self {
             state: DeviceState::new(),
             create_sync_pending: false,
+            is_ampere: false,
+            mme2_write_word_ptr: 0,
+            mme2_shared: Mme2SharedState::new(),
             macros: (0..MACROS_COUNT).map(|_| Macro::new(0)).collect(),
             macro_code: vec![0; MACRO_CODE_SIZE],
         }
+    }
+
+    /// Returns whether this channel is operating in Turing/Ampere mode.
+    #[must_use]
+    pub const fn is_ampere(&self) -> bool {
+        self.is_ampere
+    }
+
+    /// Mutable reference to channel-shared `MMEv2` Data RAM and DMA state.
+    pub const fn mme2_shared_mut(&mut self) -> &mut Mme2SharedState {
+        &mut self.mme2_shared
     }
 
     /// Reads a register value.
@@ -130,21 +183,78 @@ impl GPFifoClass {
         memory: Option<&MemoryManager>,
         timestamp: u64,
     ) -> FifoRegisterAction {
+        self.write_with_sem_mode(
+            offset,
+            data,
+            memory,
+            timestamp,
+            SemaphoreAcquireMode::BlockingWait,
+        )
+    }
+
+    /// Like [`Self::write`], with explicit semaphore acquire handling for
+    /// cooperative multi-channel FIFO scheduling.
+    pub fn write_with_sem_mode(
+        &mut self,
+        offset: i32,
+        data: i32,
+        memory: Option<&MemoryManager>,
+        timestamp: u64,
+        sem_mode: SemaphoreAcquireMode,
+    ) -> FifoRegisterAction {
         self.state.write(offset, data);
 
         match offset {
+            offsets::SET_OBJECT => {
+                if ClassId::is_ampere_class(data as u32) && !self.is_ampere {
+                    self.is_ampere = true;
+                    FifoRegisterAction::SetAmpereMode(true)
+                } else {
+                    FifoRegisterAction::None
+                }
+            }
             offsets::SEMAPHORED => {
                 if let Some(mem) = memory {
-                    self.semaphored(mem, timestamp);
+                    match self.semaphored(mem, timestamp, sem_mode) {
+                        SemaphoreOutcome::Done => FifoRegisterAction::Semaphored,
+                        SemaphoreOutcome::IncrementSyncpt(syncpt_id) => {
+                            FifoRegisterAction::Syncpointb(SyncpointbAction::Increment {
+                                id: syncpt_id,
+                            })
+                        }
+                        SemaphoreOutcome::Blocked => FifoRegisterAction::SemaphoreBlocked,
+                    }
+                } else {
+                    FifoRegisterAction::Semaphored
                 }
-                FifoRegisterAction::Semaphored
+            }
+            offsets::SEM_EXECUTE => {
+                if let Some(mem) = memory {
+                    match self.ampere_sem_execute(mem, timestamp, sem_mode) {
+                        SemaphoreOutcome::Done => FifoRegisterAction::Semaphored,
+                        SemaphoreOutcome::IncrementSyncpt(syncpt_id) => {
+                            FifoRegisterAction::Syncpointb(SyncpointbAction::Increment {
+                                id: syncpt_id,
+                            })
+                        }
+                        SemaphoreOutcome::Blocked => FifoRegisterAction::SemaphoreBlocked,
+                    }
+                } else {
+                    FifoRegisterAction::Semaphored
+                }
             }
             offsets::SYNCPOINTB => FifoRegisterAction::Syncpointb(self.decode_syncpointb()),
-            offsets::WAIT_FOR_IDLE => {
+            offsets::WFI | offsets::WAIT_FOR_IDLE => {
                 self.create_sync_pending = true;
                 FifoRegisterAction::WaitForIdle
             }
             offsets::SET_REFERENCE => FifoRegisterAction::SetReference,
+            offsets::LOAD_MME_INSTRUCTION_RAM_POINTER => {
+                if self.is_ampere {
+                    self.mme2_write_word_ptr = (data as u32 as usize).saturating_mul(3);
+                }
+                FifoRegisterAction::None
+            }
             offsets::LOAD_MME_INSTRUCTION_RAM => {
                 self.load_mme_instruction_ram(data);
                 FifoRegisterAction::None
@@ -155,6 +265,29 @@ impl GPFifoClass {
             }
             offsets::SET_MME_SHADOW_RAM_CONTROL => FifoRegisterAction::SetMmeShadowRamControl(data),
             _ => FifoRegisterAction::None,
+        }
+    }
+
+    /// Returns `true` if writing `data` to `offset` will release a CPU-visible
+    /// memory semaphore (as opposed to a syncpoint shim, which uses
+    /// `HostSyncFlags::STRICT_SYNCPOINT`).
+    #[must_use]
+    pub fn is_memory_semaphore_release(&self, offset: i32, data: i32) -> bool {
+        match offset {
+            offsets::SEMAPHORED => {
+                matches!(data & 0x1F, 2 | 16)
+                    && try_decode_syncpt_shim(self.semaphore_address()).is_none()
+            }
+            offsets::SEM_EXECUTE => {
+                if !matches!(data & 0x7, 1 | 6) {
+                    return false;
+                }
+                let st = self.state.state();
+                let addr = (u64::from(st.reserved_60 & 0x1_FFFF) << 32)
+                    | u64::from(st.reserved_5c & 0xFFFF_FFFC);
+                try_decode_syncpt_shim(addr).is_none()
+            }
+            _ => false,
         }
     }
 
@@ -238,7 +371,12 @@ impl GPFifoClass {
     }
 
     /// Processes a semaphore operation using the current register state.
-    fn semaphored(&self, memory: &MemoryManager, timestamp: u64) {
+    fn semaphored(
+        &self,
+        memory: &MemoryManager,
+        timestamp: u64,
+        sem_mode: SemaphoreAcquireMode,
+    ) -> SemaphoreOutcome {
         let address = self.semaphore_address();
         let mut value = self.state.state().semaphore_c as i32;
         let operation = self.semaphored_operation();
@@ -247,6 +385,9 @@ impl GPFifoClass {
 
         match operation {
             Some(SemaphoredOperation::Release) => {
+                if let Some(syncpt_id) = try_decode_syncpt_shim(address) {
+                    return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
+                }
                 // SAFETY: Writing payload (and optional 16-byte timestamp) to GPU-mapped memory.
                 unsafe {
                     if is_sixteen_bytes {
@@ -257,6 +398,9 @@ impl GPFifoClass {
                 }
             }
             Some(SemaphoredOperation::Reduction) => {
+                if let Some(syncpt_id) = try_decode_syncpt_shim(address) {
+                    return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
+                }
                 let signed = self.semaphored_format() == SemaphoredFormat::Signed;
                 // SAFETY: Reading the current semaphore value from GPU-mapped memory.
                 let mem: i32 = unsafe { memory.read_val(address, false) };
@@ -310,11 +454,11 @@ impl GPFifoClass {
                 | SemaphoredOperation::AcqGeq
                 | SemaphoredOperation::AcqAnd),
             ) => {
-                // Bounded wait for CPU/cross-channel semaphore release without
-                // clobbering guest memory.
                 let signed = self.semaphored_format() == SemaphoredFormat::Signed;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-                while memory.is_mapped(address) {
+                if !memory.is_mapped(address) {
+                    return SemaphoreOutcome::Done;
+                }
+                let check = || -> (bool, i32) {
                     // SAFETY: Reading 32-bit semaphore word from GPU-mapped memory.
                     let mem: i32 = unsafe { memory.read_val(address, false) };
                     let satisfied = match op {
@@ -329,14 +473,257 @@ impl GPFifoClass {
                         SemaphoredOperation::AcqAnd => (mem & value) != 0,
                         _ => true,
                     };
-                    if satisfied || std::time::Instant::now() >= deadline {
-                        break;
+                    (satisfied, mem)
+                };
+                let (satisfied, mut last_mem) = check();
+                if satisfied {
+                    return SemaphoreOutcome::Done;
+                }
+                match sem_mode {
+                    SemaphoreAcquireMode::Yield => return SemaphoreOutcome::Blocked,
+                    SemaphoreAcquireMode::ForceStep => {}
+                    SemaphoreAcquireMode::BlockingWait => {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(50);
+                        loop {
+                            let (ok, mem) = check();
+                            last_mem = mem;
+                            if ok {
+                                return SemaphoreOutcome::Done;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
                     }
-                    std::thread::yield_now();
+                }
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
+                    eprintln!(
+                        "[gpfifo-sem-timeout] legacy op={op:?} addr={address:#x} want={value:#x} got={last_mem:#x} signed={signed}"
+                    );
                 }
             }
             None => {}
         }
+        SemaphoreOutcome::Done
+    }
+
+    /// Processes an Ampere `NVC76F_SEM_EXECUTE` (`0x6C`) semaphore operation.
+    ///
+    /// Uses `reserved_5c` (`SEM_ADDR_LO`), `reserved_60` (`SEM_ADDR_HI`),
+    /// `reserved_64` (`SEM_PAYLOAD_LO`), `reserved_68` (`SEM_PAYLOAD_HI`), and
+    /// `reserved_6c` (`SEM_EXECUTE`).
+    fn ampere_sem_execute(
+        &self,
+        memory: &MemoryManager,
+        timestamp: u64,
+        sem_mode: SemaphoreAcquireMode,
+    ) -> SemaphoreOutcome {
+        let st = self.state.state();
+        let addr_lo = u64::from(st.reserved_5c & 0xFFFF_FFFC);
+        let addr_hi = u64::from(st.reserved_60 & 0x1_FFFF);
+        let address = (addr_hi << 32) | addr_lo;
+        let payload_lo = st.reserved_64;
+        let payload_hi = st.reserved_68;
+        let payload64 = (u64::from(payload_hi) << 32) | u64::from(payload_lo);
+        let exec = st.reserved_6c;
+
+        let op = exec & 0x7;
+        let is_64bit = ((exec >> 24) & 1) != 0;
+        let with_timestamp = ((exec >> 25) & 1) != 0;
+        let red_op = (exec >> 27) & 0xF;
+        let unsigned = ((exec >> 31) & 1) != 0;
+
+        match op {
+            // 1 = RELEASE
+            1 => {
+                if let Some(syncpt_id) = try_decode_syncpt_shim(address) {
+                    return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
+                }
+                if memory.is_mapped(address) {
+                    // SAFETY: Verified mapped GPU semaphore address.
+                    unsafe {
+                        if with_timestamp {
+                            memory.write_val(address + 8, timestamp);
+                        }
+                        if is_64bit {
+                            memory.write_val(address, payload64);
+                        } else {
+                            if with_timestamp {
+                                memory.write_val(address + 4, 0u32);
+                            }
+                            memory.write_val(address, payload_lo);
+                        }
+                    }
+                }
+            }
+            // 6 = REDUCTION
+            6 => {
+                if let Some(syncpt_id) = try_decode_syncpt_shim(address) {
+                    return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
+                }
+                if memory.is_mapped(address) {
+                    // SAFETY: Verified mapped GPU semaphore address.
+                    unsafe {
+                        if is_64bit {
+                            let mem: u64 = memory.read_val(address, false);
+                            let out = match red_op {
+                                0 => {
+                                    if unsigned {
+                                        mem.min(payload64)
+                                    } else {
+                                        (mem as i64).min(payload64 as i64) as u64
+                                    }
+                                }
+                                1 => {
+                                    if unsigned {
+                                        mem.max(payload64)
+                                    } else {
+                                        (mem as i64).max(payload64 as i64) as u64
+                                    }
+                                }
+                                2 => mem ^ payload64,
+                                3 => mem & payload64,
+                                4 => mem | payload64,
+                                5 => mem.wrapping_add(payload64),
+                                6 => {
+                                    if mem < payload64 {
+                                        mem.wrapping_add(1)
+                                    } else {
+                                        0
+                                    }
+                                }
+                                7 => {
+                                    if mem > 0 && mem <= payload64 {
+                                        mem.wrapping_sub(1)
+                                    } else {
+                                        payload64
+                                    }
+                                }
+                                _ => payload64,
+                            };
+                            if with_timestamp {
+                                memory.write_val(address + 8, timestamp);
+                            }
+                            memory.write_val(address, out);
+                        } else {
+                            let mem: u32 = memory.read_val(address, false);
+                            let out = match red_op {
+                                0 => {
+                                    if unsigned {
+                                        mem.min(payload_lo)
+                                    } else {
+                                        (mem as i32).min(payload_lo as i32) as u32
+                                    }
+                                }
+                                1 => {
+                                    if unsigned {
+                                        mem.max(payload_lo)
+                                    } else {
+                                        (mem as i32).max(payload_lo as i32) as u32
+                                    }
+                                }
+                                2 => mem ^ payload_lo,
+                                3 => mem & payload_lo,
+                                4 => mem | payload_lo,
+                                5 => mem.wrapping_add(payload_lo),
+                                6 => {
+                                    if mem < payload_lo {
+                                        mem.wrapping_add(1)
+                                    } else {
+                                        0
+                                    }
+                                }
+                                7 => {
+                                    if mem > 0 && mem <= payload_lo {
+                                        mem.wrapping_sub(1)
+                                    } else {
+                                        payload_lo
+                                    }
+                                }
+                                _ => payload_lo,
+                            };
+                            if with_timestamp {
+                                memory.write_val(address + 4, 0u32);
+                                memory.write_val(address + 8, timestamp);
+                            }
+                            memory.write_val(address, out);
+                        }
+                    }
+                }
+            }
+            // 0 = ACQUIRE, 2 = ACQ_STRICT_GEQ, 3 = ACQ_CIRC_GEQ, 4 = ACQ_AND, 5 = ACQ_NOR
+            0 | 2 | 3 | 4 | 5 => {
+                if !memory.is_mapped(address) {
+                    return SemaphoreOutcome::Done;
+                }
+                let check = || -> (bool, u64) {
+                    if is_64bit {
+                        // SAFETY: Verified mapped 64-bit semaphore address.
+                        let mem: u64 = unsafe { memory.read_val(address, false) };
+                        let ok = match op {
+                            0 => mem == payload64,
+                            2 => mem >= payload64,
+                            3 => (mem.wrapping_sub(payload64) as i64) >= 0,
+                            4 => (mem & payload64) != 0,
+                            5 => (mem & payload64) == 0,
+                            _ => true,
+                        };
+                        (ok, mem)
+                    } else {
+                        // SAFETY: Verified mapped 32-bit semaphore address.
+                        let mem: u32 = unsafe { memory.read_val(address, false) };
+                        let ok = match op {
+                            0 => mem == payload_lo,
+                            2 => mem >= payload_lo,
+                            3 => (mem.wrapping_sub(payload_lo) as i32) >= 0,
+                            4 => (mem & payload_lo) != 0,
+                            5 => (mem & payload_lo) == 0,
+                            _ => true,
+                        };
+                        (ok, u64::from(mem))
+                    }
+                };
+                let (satisfied, mut last_mem) = check();
+                if satisfied {
+                    return SemaphoreOutcome::Done;
+                }
+                match sem_mode {
+                    SemaphoreAcquireMode::Yield => return SemaphoreOutcome::Blocked,
+                    SemaphoreAcquireMode::ForceStep => {}
+                    SemaphoreAcquireMode::BlockingWait => {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(50);
+                        loop {
+                            let (ok, mem) = check();
+                            last_mem = mem;
+                            if ok {
+                                return SemaphoreOutcome::Done;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
+                    let want = if is_64bit {
+                        payload64
+                    } else {
+                        u64::from(payload_lo)
+                    };
+                    eprintln!(
+                        "[gpfifo-sem-timeout] ampere op={op} is64={is_64bit} addr={address:#x} want={want:#x} got={last_mem:#x}"
+                    );
+                }
+            }
+            _ => {}
+        }
+        SemaphoreOutcome::Done
     }
 
     // ---------------------------------------------------------------
@@ -378,6 +765,16 @@ impl GPFifoClass {
     /// Loads a word into the macro instruction RAM at the current pointer,
     /// then auto-increments the pointer.
     fn load_mme_instruction_ram(&mut self, data: i32) {
+        if self.is_ampere {
+            let word_ptr = self.mme2_write_word_ptr;
+            if word_ptr < self.macro_code.len() {
+                self.macro_code[word_ptr] = data;
+            }
+            self.mme2_write_word_ptr = word_ptr.wrapping_add(1);
+            self.state.state_mut().load_mme_instruction_ram_pointer =
+                (self.mme2_write_word_ptr / 3) as u32;
+            return;
+        }
         let ptr = self.state.state().load_mme_instruction_ram_pointer as usize;
         if ptr < self.macro_code.len() {
             self.macro_code[ptr] = data;
@@ -420,31 +817,52 @@ impl GPFifoClass {
         enable_macro_hle: bool,
         argument: i32,
     ) -> MacroStartResult {
+        // Maxwell MMEv1 HLE hashes must not be matched against 96-bit Ampere MMEv2 code.
+        let use_hle = enable_macro_hle && !self.is_ampere;
         if let Some(m) = self.macros.get_mut(index) {
-            m.start_execution(capabilities, enable_macro_hle, &self.macro_code, argument)
+            m.start_execution(capabilities, use_hle, &self.macro_code, argument)
         } else {
             MacroStartResult::None
         }
     }
 
-    /// Executes a pending macro via the MME interpreter.
-    pub fn call_mme(&mut self, index: usize, state: &mut dyn IDeviceState) {
+    /// Executes a pending macro via the MME interpreter (Maxwell `MMEv1` or Ampere `MMEv2`).
+    pub fn call_mme(&mut self, index: usize, state: &mut dyn Mme2Target) {
+        self.call_mme_with_context(index, state, None, None);
+    }
+
+    /// Executes a pending macro with optional GPU memory and syncpoint access
+    /// (needed for Ampere `MMEv2` DMA reads/writes and syncpoint shim writes).
+    pub fn call_mme_with_context(
+        &mut self,
+        index: usize,
+        state: &mut dyn Mme2Target,
+        memory: Option<&MemoryManager>,
+        sync: Option<&SynchronizationManager>,
+    ) {
         if let Some(m) = self.macros.get_mut(index) {
-            m.execute(&self.macro_code, state);
+            if self.is_ampere {
+                m.execute_mme2(&self.macro_code, &mut self.mme2_shared, state, memory, sync);
+            } else {
+                m.execute(&self.macro_code, state);
+            }
         }
     }
 
-    /// If slot `index` has a pending matched HLE macro, consumes its pending
-    /// execution state and returns `(function, arg0, fifo)`.
-    pub fn take_pending_hle(
-        &mut self,
-        index: usize,
-    ) -> Option<(
-        crate::engine::mme::MacroHleFunctionName,
-        i32,
-        std::collections::VecDeque<crate::engine::mme::FifoWord>,
-    )> {
-        self.macros.get_mut(index)?.take_pending_hle()
+    /// If slot `index` has a pending matched HLE macro, invokes `f` with its
+    /// `(function, arg0, &mut fifo)` in place (zero FIFO reallocation) and
+    /// returns `true`.
+    pub fn execute_pending_hle<F>(&mut self, index: usize, f: F) -> bool
+    where
+        F: FnOnce(
+            crate::engine::mme::MacroHleFunctionName,
+            i32,
+            &mut std::collections::VecDeque<crate::engine::mme::FifoWord>,
+        ),
+    {
+        self.macros
+            .get_mut(index)
+            .is_some_and(|m| m.execute_pending_hle(f))
     }
 
     /// A macro slot's start position and the first `words` code words at it
@@ -452,8 +870,13 @@ impl GPFifoClass {
     #[must_use]
     pub fn macro_snapshot(&self, index: usize, words: usize) -> Option<(usize, Vec<i32>)> {
         let position = self.macros.get(index)?.position();
-        let end = (position + words).min(self.macro_code.len());
-        Some((position, self.macro_code.get(position..end)?.to_vec()))
+        let word_start = if self.is_ampere {
+            position.saturating_mul(3)
+        } else {
+            position
+        };
+        let end = (word_start + words).min(self.macro_code.len());
+        Some((position, self.macro_code.get(word_start..end)?.to_vec()))
     }
 }
 
@@ -643,7 +1066,7 @@ mod tests {
         // Set operation = Release (2), release_size = FourBytes (bit 24)
         cls.state.write(0x1C, 2 | (1 << 24));
 
-        cls.semaphored(&mm, 0);
+        cls.semaphored(&mm, 0, SemaphoreAcquireMode::BlockingWait);
 
         assert_eq!(read_i32(&mm, 0x2000), 0xDEAD);
     }
@@ -659,7 +1082,11 @@ mod tests {
         // Release (2), SixteenBytes (bit 24 = 0)
         cls.state.write(0x1C, 2);
 
-        cls.semaphored(&mm, 0x1234_5678_9ABC_DEF0);
+        cls.semaphored(
+            &mm,
+            0x1234_5678_9ABC_DEF0,
+            SemaphoreAcquireMode::BlockingWait,
+        );
 
         // Payload at address
         assert_eq!(read_i32(&mm, 0x2000), 42);
@@ -686,7 +1113,7 @@ mod tests {
         // Reduction (16), FourBytes (1<<24), Reduction=Add (5<<27)
         cls.state.write(0x1C, 16 | (1 << 24) | (5 << 27));
 
-        cls.semaphored(&mm, 0);
+        cls.semaphored(&mm, 0, SemaphoreAcquireMode::BlockingWait);
 
         // 10 + 5 = 15
         assert_eq!(read_i32(&mm, 0x2000), 15);
@@ -705,7 +1132,7 @@ mod tests {
         // Reduction (16), FourBytes (1<<24), Reduction=Min (0<<27), Format=Signed (0<<31)
         cls.state.write(0x1C, 16 | (1 << 24));
 
-        cls.semaphored(&mm, 0);
+        cls.semaphored(&mm, 0, SemaphoreAcquireMode::BlockingWait);
 
         assert_eq!(read_i32(&mm, 0x2000), 5);
     }
@@ -725,7 +1152,7 @@ mod tests {
         cls.state
             .write(0x1C, 16 | (1 << 24) | (1 << 27) | unsigned_bit);
 
-        cls.semaphored(&mm, 0);
+        cls.semaphored(&mm, 0, SemaphoreAcquireMode::BlockingWait);
 
         // max(0xFFFFFFFF, 5) unsigned = 0xFFFFFFFF
         assert_eq!(read_i32(&mm, 0x2000), -1);
@@ -744,7 +1171,7 @@ mod tests {
         // Reduction (16), FourBytes (1<<24), Reduction=Xor (2<<27)
         cls.state.write(0x1C, 16 | (1 << 24) | (2 << 27));
 
-        cls.semaphored(&mm, 0);
+        cls.semaphored(&mm, 0, SemaphoreAcquireMode::BlockingWait);
 
         assert_eq!(read_i32(&mm, 0x2000), 0xFF ^ 0x0F);
     }
@@ -763,7 +1190,7 @@ mod tests {
         // Reduction (16), FourBytes (1<<24), Reduction=Inc (6<<27)
         cls.state.write(0x1C, 16 | (1 << 24) | (6 << 27));
 
-        cls.semaphored(&mm, 0);
+        cls.semaphored(&mm, 0, SemaphoreAcquireMode::BlockingWait);
 
         assert_eq!(read_i32(&mm, 0x2000), 4);
     }
@@ -782,7 +1209,7 @@ mod tests {
         // Reduction (16), FourBytes (1<<24), Reduction=Dec (7<<27)
         cls.state.write(0x1C, 16 | (1 << 24) | (7 << 27));
 
-        cls.semaphored(&mm, 0);
+        cls.semaphored(&mm, 0, SemaphoreAcquireMode::BlockingWait);
 
         assert_eq!(read_i32(&mm, 0x2000), 4);
     }
@@ -951,10 +1378,12 @@ mod tests {
     /// Dummy device state for macro execution tests.
     struct DummyDeviceState;
 
-    impl IDeviceState for DummyDeviceState {
+    impl ryujinx_graphics_device::IDeviceState for DummyDeviceState {
         fn read(&self, _offset: i32) -> i32 {
             0
         }
         fn write(&mut self, _offset: i32, _data: i32) {}
     }
+
+    impl Mme2Target for DummyDeviceState {}
 }

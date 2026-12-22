@@ -348,6 +348,7 @@ struct OptionalDeviceExtensions {
     provoking_vertex: bool,
     line_rasterization: bool,
     conditional_rendering: bool,
+    external_memory_host: bool,
 }
 
 /// Lowers the current worker thread's OS scheduling priority so background LTO
@@ -522,6 +523,11 @@ pub struct VulkanDevice {
     /// Lock-free mirror of `CommandRecorder::retired_submission_id` for zero-lock
     /// buffer hazard fast-path checks in `BufferRegistry::set_data`.
     retired_submission_atomic: std::sync::atomic::AtomicU64,
+    /// Highest submission id that executed a graphics draw or compute dispatch
+    /// whose SPIR-V uses `PhysicalStorageBufferAddresses` (BDA), so
+    /// `BufferRegistry::set_data` orders CPU updates to BDA-exposed buffers
+    /// through GPU transfers instead of tearing live mapped memory.
+    last_bda_submission_atomic: std::sync::atomic::AtomicU64,
     /// Monotonic epoch incremented each time `CommandRecorder::end_render_pass`
     /// flushes deferred mid-pass buffer mirror copies into canonical `VkBuffer`s.
     mirror_epoch_atomic: std::sync::atomic::AtomicU64,
@@ -606,6 +612,11 @@ pub struct VulkanDevice {
     push_descriptor: Option<ash::khr::push_descriptor::Device>,
     /// Physical device `maxPushDescriptors` limit (`0` when unsupported).
     max_push_descriptors: u32,
+    /// Optional `VK_EXT_external_memory_host` loader for zero-copy GPU BDA import
+    /// of guest DRAM slabs without duplicating memory or CPU->GPU copies.
+    external_memory_host: Option<ash::ext::external_memory_host::Device>,
+    /// Required host-pointer & byte-length alignment for `VK_EXT_external_memory_host` (`0` if unsupported).
+    min_imported_host_pointer_alignment: u64,
     /// Cached `(last_sample_instant, used_mib, budget_mib)` for `VK_EXT_memory_budget`
     /// so HUD and VRAM eviction checks stay zero-overhead per frame.
     vram_budget_cache: parking_lot::Mutex<(std::time::Instant, u64, u64)>,
@@ -618,6 +629,8 @@ pub struct VulkanDevice {
     /// Clamped physical-device sampler limits (`maxSamplerAnisotropy`, `maxSamplerLodBias`).
     max_sampler_anisotropy: f32,
     max_sampler_lod_bias: f32,
+    /// Nanoseconds per GPU timestamp tick (`limits.timestamp_period`; `0.0` if unsupported).
+    timestamp_period_ns: f32,
     /// Physical-device texel buffer, storage buffer, and memory-coherency limits.
     min_texel_buffer_offset_alignment: u64,
     max_texel_buffer_elements: u32,
@@ -631,6 +644,11 @@ pub struct VulkanDevice {
     /// Required subgroup size pinned on compute pipelines via `VK_EXT_subgroup_size_control`
     /// (`Some(32)` to match Maxwell's 32-lane warp on variable-width GPUs like Intel Gen12+).
     compute_required_subgroup_size: Option<u32>,
+    /// True when the physical device exposes a `DEVICE_LOCAL | HOST_VISIBLE |
+    /// HOST_COHERENT | HOST_CACHED` unified-memory heap (e.g. Intel Gen12+ Iris Xe
+    /// shared LLC), enabling full-speed WB CPU reads & LLC-snooped GPU access on
+    /// host-visible buffers without uncached WC read stalls.
+    unified_host_cached: bool,
     /// Lock-free cached GAL [`Format`] -> host-supported `VERTEX_BUFFER` `VkFormat`
     /// mapping (`i32::MIN` = uncached).
     vertex_format_cache: Box<[std::sync::atomic::AtomicI32; 256]>,
@@ -670,7 +688,7 @@ bitflags::bitflags! {
     /// Optional device features the render core enables when the device supports
     /// them, gating the per-draw pipeline state that needs them.
     #[derive(Clone, Copy)]
-    struct DeviceFeatures: u32 {
+    struct DeviceFeatures: u64 {
         /// `depthClamp` — a pipeline may set `depthClampEnable` (`set_depth_clamp`).
         const DEPTH_CLAMP = 1 << 0;
         /// `logicOp` — a pipeline may set `logicOpEnable`/`logicOp` (`set_logic_op_state`).
@@ -741,6 +759,16 @@ bitflags::bitflags! {
         const LINE_SMOOTH = 1 << 30;
         /// `VK_EXT_provoking_vertex` (`provokingVertexLast`).
         const PROVOKING_VERTEX_LAST = 1 << 31;
+        /// Vulkan 1.2 `shaderFloat16` (native 16-bit floating-point arithmetic in SPIR-V).
+        const SHADER_FLOAT16 = 1 << 32;
+        /// Vulkan 1.2 `bufferDeviceAddress` (64-bit GPU device pointers / `PhysicalStorageBuffer`).
+        const BUFFER_DEVICE_ADDRESS = 1 << 33;
+        /// Native `vkQueueBindSparse` sparse buffers with <= 64 KiB page granularity.
+        const SPARSE_BUFFER = 1 << 34;
+        /// Native `vkQueueBindSparse` 2D sparse virtual images (`sparseResidencyImage2D`).
+        const SPARSE_IMAGE_2D = 1 << 35;
+        /// Vulkan 1.2 `descriptorBindingVariableDescriptorCount` + `runtimeDescriptorArray`.
+        const DESCRIPTOR_VARIABLE_COUNT = 1 << 36;
     }
 }
 
@@ -774,6 +802,11 @@ impl DeviceFeatures {
         sampler_filter_minmax: bool,
         line_smooth: bool,
         provoking_vertex_last: bool,
+        shader_float16: bool,
+        buffer_device_address: bool,
+        sparse_buffer: bool,
+        sparse_image_2d: bool,
+        descriptor_variable_count: bool,
     ) -> Self {
         let mut set = Self::empty();
         set.set(Self::DEPTH_CLAMP, features.depth_clamp != 0);
@@ -829,6 +862,11 @@ impl DeviceFeatures {
         set.set(Self::SAMPLER_FILTER_MINMAX, sampler_filter_minmax);
         set.set(Self::LINE_SMOOTH, line_smooth);
         set.set(Self::PROVOKING_VERTEX_LAST, provoking_vertex_last);
+        set.set(Self::SHADER_FLOAT16, shader_float16);
+        set.set(Self::BUFFER_DEVICE_ADDRESS, buffer_device_address);
+        set.set(Self::SPARSE_BUFFER, sparse_buffer);
+        set.set(Self::SPARSE_IMAGE_2D, sparse_image_2d);
+        set.set(Self::DESCRIPTOR_VARIABLE_COUNT, descriptor_variable_count);
         set
     }
 }
@@ -984,6 +1022,7 @@ impl VulkanDevice {
         let provoking_vertex_ext = exts.provoking_vertex;
         let line_rast_ext = exts.line_rasterization;
         let cond_render_ext = exts.conditional_rendering;
+        let external_memory_host_ext = exts.external_memory_host;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -1070,6 +1109,7 @@ impl VulkanDevice {
         let mut subgroup_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT::default();
         let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut push_desc_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+        let mut ext_host_mem_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut vtx_divisor_props =
             vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::default();
         let mut vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
@@ -1085,6 +1125,9 @@ impl VulkanDevice {
         if push_descriptor_ext {
             props2_pre = props2_pre.push_next(&mut push_desc_props);
         }
+        if external_memory_host_ext {
+            props2_pre = props2_pre.push_next(&mut ext_host_mem_props);
+        }
         if vtx_divisor_ext {
             props2_pre = props2_pre.push_next(&mut vtx_divisor_props);
         }
@@ -1092,6 +1135,11 @@ impl VulkanDevice {
         unsafe { instance.get_physical_device_properties2(physical_device, &mut props2_pre) };
         let max_push_descriptors = if push_descriptor_ext {
             push_desc_props.max_push_descriptors
+        } else {
+            0
+        };
+        let min_imported_host_pointer_alignment = if external_memory_host_ext {
+            ext_host_mem_props.min_imported_host_pointer_alignment
         } else {
             0
         };
@@ -1165,8 +1213,10 @@ impl VulkanDevice {
             descriptor_indexing && vk12_supported.descriptor_binding_partially_bound != 0;
         let sampler_filter_minmax = vk12_supported.sampler_filter_minmax != 0;
         let timeline_semaphore = vk12_supported.timeline_semaphore != 0;
+        let buffer_device_address_supported = vk12_supported.buffer_device_address != 0;
         let mut vk12_enabled = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(timeline_semaphore)
+            .buffer_device_address(buffer_device_address_supported)
             .descriptor_indexing(descriptor_indexing)
             .draw_indirect_count(draw_indirect_count)
             .sampler_mirror_clamp_to_edge(sampler_mirror_clamp_to_edge)
@@ -1235,8 +1285,19 @@ impl VulkanDevice {
             .conditional_rendering(cond_render_supported);
 
         // Counter-query + core graphics features gated on device support.
-        let (enabled_features, counter_caps) =
-            Self::counter_query_features(&instance, physical_device, tf_supported);
+        // SAFETY: `physical_device` belongs to `instance`.
+        let queue_can_sparse = unsafe {
+            instance
+                .get_physical_device_queue_family_properties(physical_device)
+                .get(queue_family_index as usize)
+                .is_some_and(|p| p.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING))
+        };
+        let (enabled_features, counter_caps) = Self::counter_query_features(
+            &instance,
+            physical_device,
+            tf_supported,
+            queue_can_sparse,
+        );
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&exts.ptrs)
@@ -1312,18 +1373,63 @@ impl VulkanDevice {
             .then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
         let push_descriptor = (push_descriptor_ext && max_push_descriptors > 0)
             .then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        let external_memory_host = (external_memory_host_ext
+            && min_imported_host_pointer_alignment > 0)
+            .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
 
         // SAFETY: `queue_family_index` was validated by `select_device` and
         // requested above; index 0 always exists for a created queue.
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
-        let mut allocator = Self::create_allocator(&instance, &device, physical_device)?;
+        let mut allocator = Self::create_allocator(
+            &instance,
+            &device,
+            physical_device,
+            buffer_device_address_supported,
+        )?;
         let dummy = DummyResources::new(
             &device,
             &mut allocator,
             enabled_features.image_cube_array == vk::TRUE,
         )?;
         let recorder = crate::cb_pool::CommandRecorder::new(&device, queue_family_index)?;
+
+        // Probe exact sparse-buffer alignment so `supports_sparse_buffer` is only
+        // advertised when hardware granularity fits within `SPARSE_BUFFER_ALIGNMENT_SIZE` (64 KiB).
+        let sparse_buffer_supported = if enabled_features.sparse_binding != 0
+            && enabled_features.sparse_residency_buffer != 0
+            && enabled_features.sparse_residency_aliased != 0
+            && queue_can_sparse
+        {
+            let probe_info = vk::BufferCreateInfo::default()
+                .flags(
+                    vk::BufferCreateFlags::SPARSE_BINDING
+                        | vk::BufferCreateFlags::SPARSE_RESIDENCY
+                        | vk::BufferCreateFlags::SPARSE_ALIASED,
+                )
+                .size(65_536)
+                .usage(
+                    vk::BufferUsageFlags::VERTEX_BUFFER
+                        | vk::BufferUsageFlags::INDEX_BUFFER
+                        | vk::BufferUsageFlags::UNIFORM_BUFFER
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                )
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            // SAFETY: valid probe create info; buffer destroyed immediately below.
+            unsafe { device.create_buffer(&probe_info, None) }.is_ok_and(|probe_buf| {
+                let reqs = unsafe { device.get_buffer_memory_requirements(probe_buf) };
+                unsafe { device.destroy_buffer(probe_buf, None) };
+                reqs.alignment > 0 && reqs.alignment <= 65_536 && (65_536 % reqs.alignment) == 0
+            })
+        } else {
+            false
+        };
+
+        let sparse_image_2d_supported = enabled_features.sparse_binding != 0
+            && enabled_features.sparse_residency_image2_d != 0
+            && queue_can_sparse;
 
         // Driver pipeline-state-object caches: foreground cache + dedicated
         // background LTO cache (eliminates driver mutex contention on Intel/AMD).
@@ -1368,6 +1474,7 @@ impl VulkanDevice {
             };
         let max_sampler_anisotropy = phys_props.limits.max_sampler_anisotropy.max(1.0);
         let max_sampler_lod_bias = phys_props.limits.max_sampler_lod_bias.max(0.0);
+        let timestamp_period_ns = phys_props.limits.timestamp_period.max(0.0);
         let min_texel_buffer_offset_alignment =
             phys_props.limits.min_texel_buffer_offset_alignment.max(1);
         let max_texel_buffer_elements = phys_props.limits.max_texel_buffer_elements.max(65_536);
@@ -1394,6 +1501,7 @@ impl VulkanDevice {
             recorder: parking_lot::Mutex::new(recorder),
             current_submission_atomic: std::sync::atomic::AtomicU64::new(1),
             retired_submission_atomic: std::sync::atomic::AtomicU64::new(0),
+            last_bda_submission_atomic: std::sync::atomic::AtomicU64::new(0),
             mirror_epoch_atomic: std::sync::atomic::AtomicU64::new(1),
             buf_resolve_gen_atomic: std::sync::atomic::AtomicU64::new(1),
             mirror_bucket_gen: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(1)),
@@ -1426,6 +1534,8 @@ impl VulkanDevice {
             extended_dynamic_state2,
             push_descriptor,
             max_push_descriptors,
+            external_memory_host,
+            min_imported_host_pointer_alignment,
             vram_budget_cache: parking_lot::Mutex::new((
                 std::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(1))
@@ -1460,9 +1570,16 @@ impl VulkanDevice {
                 sampler_filter_minmax,
                 line_smooth_supported,
                 provoking_vertex_last_supported,
+                vk12_supported.shader_float16 != 0,
+                buffer_device_address_supported,
+                sparse_buffer_supported,
+                sparse_image_2d_supported,
+                vk12_supported.descriptor_binding_variable_descriptor_count != 0
+                    && vk12_supported.runtime_descriptor_array != 0,
             ),
             max_sampler_anisotropy,
             max_sampler_lod_bias,
+            timestamp_period_ns,
             min_texel_buffer_offset_alignment,
             max_texel_buffer_elements,
             max_storage_buffer_range,
@@ -1471,6 +1588,17 @@ impl VulkanDevice {
             max_uab_descriptors_in_all_pools,
             subgroup_size,
             compute_required_subgroup_size,
+            unified_host_cached: {
+                // SAFETY: `physical_device` came from `instance`.
+                let mp = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+                let want = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED;
+                mp.memory_types[..mp.memory_type_count as usize]
+                    .iter()
+                    .any(|mt| mt.property_flags.contains(want))
+            },
             vertex_format_cache: Box::new(std::array::from_fn(|_| {
                 std::sync::atomic::AtomicI32::new(i32::MIN)
             })),
@@ -1579,6 +1707,8 @@ impl VulkanDevice {
         let line_rasterization = has_extension(&device_exts, c"VK_EXT_line_rasterization");
         let conditional_rendering =
             has_extension(&device_exts, ash::ext::conditional_rendering::NAME);
+        let external_memory_host =
+            has_extension(&device_exts, ash::ext::external_memory_host::NAME);
         let mut ptrs = Vec::new();
         if swapchain {
             ptrs.push(ash::khr::swapchain::NAME.as_ptr());
@@ -1638,6 +1768,9 @@ impl VulkanDevice {
         if conditional_rendering {
             ptrs.push(ash::ext::conditional_rendering::NAME.as_ptr());
         }
+        if external_memory_host {
+            ptrs.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
         OptionalDeviceExtensions {
             ptrs,
             swapchain,
@@ -1659,6 +1792,7 @@ impl VulkanDevice {
             provoking_vertex,
             line_rasterization,
             conditional_rendering,
+            external_memory_host,
         }
     }
 
@@ -1670,6 +1804,7 @@ impl VulkanDevice {
         instance: &Instance,
         physical_device: vk::PhysicalDevice,
         tf_supported: bool,
+        queue_can_sparse: bool,
     ) -> (vk::PhysicalDeviceFeatures, CounterCapabilities) {
         // SAFETY: `physical_device` came from `instance`.
         let supported = unsafe { instance.get_physical_device_features(physical_device) };
@@ -1677,7 +1812,18 @@ impl VulkanDevice {
         let occlusion_precise = supported.occlusion_query_precise != 0;
         let transform_feedback_queries =
             tf_supported && Self::probe_transform_feedback_queries(instance, physical_device);
+        let enable_sparse_binding = queue_can_sparse && supported.sparse_binding != 0;
+        let enable_sparse_buf = enable_sparse_binding
+            && supported.sparse_residency_buffer != 0
+            && supported.sparse_residency_aliased != 0;
+        let enable_sparse_img2d = enable_sparse_binding && supported.sparse_residency_image2_d != 0;
+        let enable_sparse_aliased =
+            enable_sparse_binding && supported.sparse_residency_aliased != 0;
         let features = vk::PhysicalDeviceFeatures::default()
+            .sparse_binding(enable_sparse_buf || enable_sparse_img2d)
+            .sparse_residency_buffer(enable_sparse_buf)
+            .sparse_residency_image2_d(enable_sparse_img2d)
+            .sparse_residency_aliased(enable_sparse_aliased)
             .robust_buffer_access(supported.robust_buffer_access != 0)
             .occlusion_query_precise(occlusion_precise)
             .pipeline_statistics_query(pipeline_statistics)
@@ -1777,14 +1923,18 @@ impl VulkanDevice {
         instance: &Instance,
         device: &Device,
         physical_device: vk::PhysicalDevice,
+        buffer_device_address: bool,
     ) -> Result<Allocator, VulkanError> {
         Allocator::new(&AllocatorCreateDesc {
             instance: instance.clone(),
             device: device.clone(),
             physical_device,
             debug_settings: gpu_allocator::AllocatorDebugSettings::default(),
-            buffer_device_address: false,
-            allocation_sizes: gpu_allocator::AllocationSizes::default(),
+            buffer_device_address,
+            allocation_sizes: gpu_allocator::AllocationSizes::new(
+                64 * 1024 * 1024,
+                32 * 1024 * 1024,
+            ),
         })
         .map_err(|e| VulkanError::Allocator(e.to_string()))
     }
@@ -1848,6 +1998,28 @@ impl VulkanDevice {
             .ok_or(VulkanError::NoSuitableDevice)
     }
 
+    /// Whether the physical device exposes a unified `DEVICE_LOCAL | HOST_VISIBLE |
+    /// HOST_COHERENT | HOST_CACHED` memory type (e.g. Intel Gen12 shared LLC).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_unified_host_cached(&self) -> bool {
+        self.unified_host_cached
+    }
+
+    /// Optimal `gpu_allocator::MemoryLocation` for persistently-mapped GPU buffers
+    /// and staging rings: prefers `GpuToCpu` on unified-LLC iGPUs (`DEVICE_LOCAL |
+    /// HOST_CACHED | HOST_COHERENT`, avoiding 300 MB/s uncached WC read stalls)
+    /// and `CpuToGpu` on discrete GPUs.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn host_buffer_location(&self) -> gpu_allocator::MemoryLocation {
+        if self.unified_host_cached {
+            gpu_allocator::MemoryLocation::GpuToCpu
+        } else {
+            gpu_allocator::MemoryLocation::CpuToGpu
+        }
+    }
+
     /// The selected device's human-readable name.
     #[must_use]
     pub fn device_name(&self) -> &str {
@@ -1858,6 +2030,18 @@ impl VulkanDevice {
     #[must_use]
     pub const fn queue_family_index(&self) -> u32 {
         self.queue_family_index
+    }
+
+    /// Whether the device supports native `vkQueueBindSparse` buffers (`<= 64 KiB` alignment).
+    #[must_use]
+    pub(crate) const fn sparse_buffer_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::SPARSE_BUFFER)
+    }
+
+    /// Whether the device supports native 2D sparse virtual images (`sparseResidencyImage2D`).
+    #[must_use]
+    pub(crate) const fn sparse_image_2d_supported(&self) -> bool {
+        self.features.contains(DeviceFeatures::SPARSE_IMAGE_2D)
     }
 
     /// The logical device.
@@ -2002,6 +2186,13 @@ impl VulkanDevice {
         self.features.contains(DeviceFeatures::DRAW_INDIRECT_COUNT)
     }
 
+    /// Whether Vulkan 1.2 `bufferDeviceAddress` is enabled.
+    #[must_use]
+    pub(crate) const fn buffer_device_address_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::BUFFER_DEVICE_ADDRESS)
+    }
+
     /// Whether Vulkan 1.2 sampled + storage image array non-uniform indexing is enabled.
     #[must_use]
     pub(crate) const fn shader_non_uniform_indexing_supported(&self) -> bool {
@@ -2043,6 +2234,14 @@ impl VulkanDevice {
     pub(crate) const fn descriptor_partially_bound_supported(&self) -> bool {
         self.features
             .contains(DeviceFeatures::DESCRIPTOR_PARTIALLY_BOUND)
+    }
+
+    /// Whether Vulkan 1.2 `descriptorBindingVariableDescriptorCount` and
+    /// `runtimeDescriptorArray` are both enabled.
+    #[must_use]
+    pub(crate) const fn descriptor_variable_count_supported(&self) -> bool {
+        self.features
+            .contains(DeviceFeatures::DESCRIPTOR_VARIABLE_COUNT)
     }
 
     /// Whether `VK_EXT_shader_stencil_export` is enabled on this device.
@@ -2598,6 +2797,22 @@ impl VulkanDevice {
             .fetch_max(id, std::sync::atomic::Ordering::AcqRel);
     }
 
+    /// Record that submission `sub_id` invoked a shader using
+    /// `PhysicalStorageBufferAddresses` (BDA).
+    #[inline]
+    pub(crate) fn record_bda_submission(&self, sub_id: u64) {
+        self.last_bda_submission_atomic
+            .fetch_max(sub_id, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Lock-free snapshot of the highest submission id that ran a BDA shader.
+    #[inline]
+    #[must_use]
+    pub(crate) fn last_bda_submission_fast(&self) -> u64 {
+        self.last_bda_submission_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Lock-free current mid-render-pass buffer mirror epoch.
     #[inline]
     #[must_use]
@@ -2677,8 +2892,8 @@ impl VulkanDevice {
 
     /// End any currently open render pass (flushing deferred mid-pass buffer
     /// mirrors into canonical `VkBuffer`s) without submitting the command buffer.
-    pub(crate) fn end_render_pass(&self) {
-        self.recorder.lock().end_render_pass(self);
+    pub(crate) fn end_render_pass_reason(&self, reason: u8) {
+        self.recorder.lock().end_render_pass_reason(self, reason);
     }
 
     /// Monotonic Vulkan 1.2 timeline semaphore signaled with `sub_id` on every
@@ -2691,7 +2906,7 @@ impl VulkanDevice {
 
     /// Lock-free wait until the GPU timeline semaphore reaches `target_sub`.
     /// Caller must guarantee `target_sub` has already been submitted to `self.queue`.
-    fn wait_timeline_value(&self, target_sub: u64) -> Result<(), VulkanError> {
+    fn wait_timeline_value(&self, target_sub: u64, reason: u8) -> Result<(), VulkanError> {
         if target_sub == 0 || self.retired_submission_id_fast() >= target_sub {
             return Ok(());
         }
@@ -2714,9 +2929,9 @@ impl VulkanDevice {
         // has already been submitted; `wait_semaphores` requires no external sync.
         unsafe { self.device.wait_semaphores(&info, u64::MAX) }?;
         if let Some(t0) = wait_t0 {
-            ryujinx_common::performance_counter::perf_prof::record_vk_wait_fence(
-                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            ryujinx_common::performance_counter::perf_prof::record_vk_wait_fence(ns);
+            ryujinx_common::performance_counter::perf_prof::record_vk_wait_reason(reason, ns);
         }
         self.set_retired_submission_id_fast(target_sub);
         Ok(())
@@ -2827,7 +3042,7 @@ impl VulkanDevice {
         if self.timeline_sem != vk::Semaphore::null() {
             let target_sub = self.recorder.lock().prepare_wait_sync(self, id);
             if let Some(sub_id) = target_sub {
-                let _ = self.wait_timeline_value(sub_id);
+                let _ = self.wait_timeline_value(sub_id, 4);
             }
             return;
         }
@@ -2846,7 +3061,7 @@ impl VulkanDevice {
         }
         if self.timeline_sem != vk::Semaphore::null() && sub_id < self.current_submission_id_fast()
         {
-            return self.wait_timeline_value(sub_id);
+            return self.wait_timeline_value(sub_id, 2);
         }
         self.recorder.lock().wait_submission(self, sub_id)
     }
@@ -2858,6 +3073,15 @@ impl VulkanDevice {
     ///
     /// Returns [`VulkanError`] if flushing or waiting fails.
     pub(crate) fn wait_or_flush_submission(&self, sub_id: u64) -> Result<(), VulkanError> {
+        self.wait_or_flush_submission_tagged(sub_id, 5)
+    }
+
+    /// Tagged variant of [`Self::wait_or_flush_submission`] (`5=buf`, `6=qry`).
+    pub(crate) fn wait_or_flush_submission_tagged(
+        &self,
+        sub_id: u64,
+        reason: u8,
+    ) -> Result<(), VulkanError> {
         if sub_id == 0 || self.retired_submission_id_fast() >= sub_id {
             return Ok(());
         }
@@ -2875,7 +3099,7 @@ impl VulkanDevice {
                 sub_id < rec.current_submission_id()
             };
             if submitted {
-                return self.wait_timeline_value(sub_id);
+                return self.wait_timeline_value(sub_id, reason);
             }
             return Ok(());
         }
@@ -2887,6 +3111,123 @@ impl VulkanDevice {
     #[must_use]
     pub(crate) fn reclaim_nonblocking(&self) -> u64 {
         self.recorder.lock().reclaim_nonblocking(self)
+    }
+
+    /// Flush all pending GPU work, wait for retirement of all deferred resources,
+    /// and release idle cached staging chunks to recover memory under OOM pressure.
+    pub(crate) fn reclaim_memory_under_pressure(&self) {
+        let mut rec = self.recorder.lock();
+        let _ = rec.flush_and_wait(self);
+        rec.release_free_staging(self);
+    }
+
+    /// Allocates Vulkan device memory with staged OOM recovery: non-blocking
+    /// retirement, full deferred reclamation + staging release, exact-size
+    /// dedicated allocation, and optional fallback memory location.
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_resilient(
+        &self,
+        name: &'static str,
+        requirements: vk::MemoryRequirements,
+        location: gpu_allocator::MemoryLocation,
+        linear: bool,
+        dedicated: gpu_allocator::vulkan::AllocationScheme,
+        fallback_location: Option<gpu_allocator::MemoryLocation>,
+    ) -> Result<gpu_allocator::vulkan::Allocation, VulkanError> {
+        use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
+
+        let try_alloc = |loc: gpu_allocator::MemoryLocation,
+                         scheme: AllocationScheme|
+         -> Result<
+            gpu_allocator::vulkan::Allocation,
+            gpu_allocator::AllocationError,
+        > {
+            self.allocator
+                .as_ref()
+                .expect("allocator")
+                .lock()
+                .expect("lock")
+                .allocate(&AllocationCreateDesc {
+                    name,
+                    requirements,
+                    location: loc,
+                    linear,
+                    allocation_scheme: scheme,
+                })
+        };
+
+        // Allocate very large resources (>= 32 MiB) directly so they do not
+        // fragment or pin oversized suballocator blocks when freed.
+        let initial_scheme = if requirements.size >= 32 * 1024 * 1024 || name == "texture_ded" {
+            dedicated
+        } else {
+            AllocationScheme::GpuAllocatorManaged
+        };
+
+        if let Ok(alloc) = try_alloc(location, initial_scheme) {
+            return Ok(alloc);
+        }
+
+        let _ = self.reclaim_nonblocking();
+        if let Ok(alloc) = try_alloc(location, initial_scheme) {
+            return Ok(alloc);
+        }
+
+        self.reclaim_memory_under_pressure();
+        if let Ok(alloc) = try_alloc(location, initial_scheme) {
+            return Ok(alloc);
+        }
+
+        if let Ok(alloc) = try_alloc(location, dedicated) {
+            return Ok(alloc);
+        }
+
+        if let Some(alt) = fallback_location {
+            if let Ok(alloc) = try_alloc(alt, dedicated) {
+                return Ok(alloc);
+            }
+        }
+
+        let (alloc_mib, reserved_mib, block_count, top_allocs) = {
+            let report = self
+                .allocator
+                .as_ref()
+                .expect("allocator")
+                .lock()
+                .expect("lock")
+                .generate_report();
+            let mut by_name: std::collections::HashMap<&str, (usize, u64)> =
+                std::collections::HashMap::new();
+            for a in &report.allocations {
+                let entry = by_name.entry(a.name.as_str()).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += a.size;
+            }
+            let mut summary: Vec<String> = by_name
+                .into_iter()
+                .map(|(n, (cnt, sz))| format!("{n}:{cnt}={}MiB", sz / (1024 * 1024)))
+                .collect();
+            summary.sort();
+            (
+                report.total_allocated_bytes / (1024 * 1024),
+                report.total_reserved_bytes / (1024 * 1024),
+                report.blocks.len(),
+                summary.join(", "),
+            )
+        };
+        let (used_mib, budget_mib) = self.vram_usage_mib();
+        tracing::error!(
+            name,
+            req_bytes = requirements.size,
+            used_mib,
+            budget_mib,
+            alloc_mib,
+            reserved_mib,
+            block_count,
+            top_allocs = %top_allocs,
+            "Vulkan memory allocation failed after OOM reclamation"
+        );
+        try_alloc(location, dedicated).map_err(|e| VulkanError::Allocator(e.to_string()))
     }
 
     /// Flush any pending rendering commands asynchronously, record a pipelined
@@ -2915,7 +3256,7 @@ impl VulkanDevice {
         let mut rec = self.recorder.lock();
         // Keep any open frame draws and the present pass in a single command
         // buffer submission (1 WDDM `vkQueueSubmit` per frame instead of 2).
-        rec.end_render_pass(self);
+        rec.end_render_pass_reason(self, 9);
         let (_slot, cmd) = rec.ensure_recording(self)?;
         let ds = rec.allocate_descriptor_set(
             self,
@@ -2923,6 +3264,7 @@ impl VulkanDevice {
             1,
             false,
             &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+            None,
         )?;
         let hud_ds = if need_hud_ds {
             Some(rec.allocate_descriptor_set(
@@ -2931,6 +3273,7 @@ impl VulkanDevice {
                 1,
                 false,
                 &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+                None,
             )?)
         } else {
             None
@@ -3016,12 +3359,13 @@ impl VulkanDevice {
     /// # Errors
     ///
     /// Returns [`VulkanError`] if command buffer rental or auto-flush fails.
+    #[track_caller]
     pub(crate) fn record_batched(
         &self,
         record: impl FnOnce(vk::CommandBuffer),
     ) -> Result<(), VulkanError> {
         let mut rec = self.recorder.lock();
-        rec.end_render_pass(self);
+        rec.end_render_pass_reason(self, 4);
         let (_, cmd) = rec.ensure_recording(self)?;
         record(cmd);
         rec.note_command(self)
@@ -3055,6 +3399,12 @@ impl VulkanDevice {
     #[must_use]
     pub(crate) const fn entry(&self) -> &Entry {
         &self.entry
+    }
+
+    /// Nanoseconds per Vulkan timestamp query tick (`0.0` if unsupported).
+    #[must_use]
+    pub const fn timestamp_period_ns(&self) -> f32 {
+        self.timestamp_period_ns
     }
 
     /// Whether the swapchain present path (`VK_KHR_swapchain` + `VK_KHR_surface`)
@@ -3347,6 +3697,7 @@ impl VulkanDevice {
             .contains(DeviceFeatures::SHADER_OUTPUT_VIEWPORT_INDEX);
         caps.supports_cubemap_view = features.image_cube_array == vk::TRUE;
         caps.supports_shader_barrier_divergence = !is_intel;
+        caps.supports_shader_float16 = self.features.contains(DeviceFeatures::SHADER_FLOAT16);
         caps.supports_shader_float64 = features.shader_float64 == vk::TRUE;
         caps.supports_shader_non_uniform_indexing = self.shader_non_uniform_indexing_supported();
         caps.supports_texture_gather_offsets = features.shader_image_gather_extended == vk::TRUE;
@@ -3354,6 +3705,9 @@ impl VulkanDevice {
             features.vertex_pipeline_stores_and_atomics == vk::TRUE;
         caps.supports_indirect_parameters = self.draw_indirect_count_supported();
         caps.supports_depth_clip_control = self.depth_clip_control_supported();
+        caps.supports_buffer_device_address = self.buffer_device_address_supported();
+        caps.supports_sparse_buffer = self.sparse_buffer_supported();
+        caps.supports_sparse_image_2d = self.sparse_image_2d_supported();
         // Descriptor set indices matching C# `PipelineBase` (sets 0..3, extra at 4+).
         caps.uniform_buffer_set_index = 0;
         caps.storage_buffer_set_index = 1;
@@ -5689,7 +6043,7 @@ impl VulkanDevice {
         record: impl FnOnce(vk::CommandBuffer),
     ) -> Result<(), VulkanError> {
         let mut rec = self.recorder.lock();
-        rec.end_render_pass(self);
+        rec.end_render_pass_reason(self, 9);
         let (_, cmd) = rec.ensure_recording(self)?;
         record(cmd);
         rec.flush_and_wait(self)
@@ -5716,11 +6070,17 @@ impl VulkanDevice {
         flags: vk::ImageCreateFlags,
     ) -> Result<(vk::Image, gpu_allocator::vulkan::Allocation), VulkanError> {
         use gpu_allocator::MemoryLocation;
-        use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
+        use gpu_allocator::vulkan::AllocationScheme;
 
-        let w = width.max(1);
-        let h = height.max(1);
-        let d = depth.max(1);
+        let max_dim = if image_type == vk::ImageType::TYPE_3D {
+            2048u32
+        } else {
+            16_384u32
+        };
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
+        let d = depth.clamp(1, 2048);
+        let layers = layers.clamp(1, 2048);
         let max_extent = w.max(h).max(if image_type == vk::ImageType::TYPE_3D {
             d
         } else {
@@ -5746,20 +6106,21 @@ impl VulkanDevice {
         let image = unsafe { self.device.create_image(&info, None) }?;
         // SAFETY: image created above on this device.
         let reqs = unsafe { self.device.get_image_memory_requirements(image) };
-        let allocation = self
-            .allocator
-            .as_ref()
-            .expect("allocator")
-            .lock()
-            .expect("lock")
-            .allocate(&AllocationCreateDesc {
-                name: "texture",
-                requirements: reqs,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| VulkanError::Allocator(e.to_string()))?;
+        let allocation = match self.allocate_resilient(
+            "texture",
+            reqs,
+            MemoryLocation::GpuOnly,
+            false,
+            AllocationScheme::DedicatedImage(image),
+            Some(MemoryLocation::CpuToGpu),
+        ) {
+            Ok(alloc) => alloc,
+            Err(e) => {
+                // SAFETY: image is not bound or referenced anywhere.
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
         // SAFETY: allocation satisfies image memory requirements.
         unsafe {
             self.device
@@ -5985,6 +6346,9 @@ impl VulkanDevice {
                 depth: depth.max(1),
             })];
         let same_subresource = src == dst && src_level == dst_level && src_layer == dst_layer;
+        if ryujinx_common::performance_counter::perf_prof::enabled() {
+            ryujinx_common::performance_counter::perf_prof::record_vk_img_transfer();
+        }
         self.record_batched(|cmd| {
             if same_subresource {
                 let to_gen = Self::subresource_barrier(
@@ -6322,6 +6686,9 @@ impl VulkanDevice {
                 height,
                 depth: depth.max(1),
             })];
+        if ryujinx_common::performance_counter::perf_prof::enabled() {
+            ryujinx_common::performance_counter::perf_prof::record_vk_img_transfer();
+        }
         self.record_batched(|cmd| {
             let to_src = Self::subresource_barrier(
                 src,
@@ -6396,7 +6763,7 @@ impl VulkanDevice {
     /// # Errors
     ///
     /// Returns [`VulkanError`] if command submission fails.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn blit_image(
         &self,
         src: (
@@ -6465,6 +6832,9 @@ impl VulkanDevice {
             vk::Filter::NEAREST
         };
         let same_subresource = src == dst && src_level == dst_level && src_layer == dst_layer;
+        if ryujinx_common::performance_counter::perf_prof::enabled() {
+            ryujinx_common::performance_counter::perf_prof::record_vk_img_transfer();
+        }
         self.record_batched(|cmd| {
             if same_subresource {
                 let to_gen = Self::subresource_barrier(
@@ -6753,42 +7123,68 @@ impl VulkanDevice {
             let depth_len = depth_plane.len();
             let stencil_off = (depth_len + 15) & !15;
             let byte_len = stencil_off + stencil_plane.len();
+            let row_texels = width as usize;
+            let max_strip_bytes: usize = 4 * 1024 * 1024;
+            let strip_rows = if depth == 1 && byte_len > max_strip_bytes {
+                let raw = (max_strip_bytes / row_texels.saturating_mul(5).max(1))
+                    .clamp(1, height as usize);
+                let aligned = if raw >= 16 { raw & !15 } else { raw };
+                u32::try_from(aligned.max(1)).unwrap_or(1)
+            } else {
+                height
+            };
             let mut rec = self.recorder.lock();
-            rec.end_render_pass(self);
-            let (_, cmd) = rec.ensure_recording(self)?;
-            let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
-                None;
-            let (staging, staging_offset, dst_ptr) =
-                if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
-                    (buf, off, ptr)
-                } else {
-                    let (buf, alloc) = self.create_host_buffer(
-                        byte_len,
-                        vk::BufferUsageFlags::TRANSFER_SRC,
-                        gpu_allocator::MemoryLocation::CpuToGpu,
-                    )?;
-                    let ptr = alloc
-                        .mapped_ptr()
-                        .expect("CpuToGpu mapped")
-                        .as_ptr()
-                        .cast::<u8>();
-                    dedicated_staging = Some((buf, alloc));
-                    (buf, 0u64, ptr)
-                };
-            // SAFETY: staging covers `byte_len` bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(depth_plane.as_ptr(), dst_ptr, depth_len);
-                std::ptr::copy_nonoverlapping(
-                    stencil_plane.as_ptr(),
-                    dst_ptr.add(stencil_off),
-                    stencil_plane.len(),
-                );
-            }
-            if let Some((_, ref alloc)) = dedicated_staging {
-                self.flush_allocation(alloc, 0, byte_len as u64);
-            }
-            let regions = [
-                vk::BufferImageCopy::default()
+            rec.end_render_pass_reason(self, 7);
+            let mut y0 = 0u32;
+            while y0 < height {
+                let rows = strip_rows.min(height - y0);
+                let tex_start = (y0 as usize)
+                    .saturating_mul(row_texels)
+                    .saturating_mul(depth as usize);
+                let tex_cnt = (rows as usize)
+                    .saturating_mul(row_texels)
+                    .saturating_mul(depth as usize);
+                let d_slice = &depth_plane[tex_start * 4..(tex_start + tex_cnt) * 4];
+                let s_slice = &stencil_plane[tex_start..tex_start + tex_cnt];
+                let s_off = (d_slice.len() + 15) & !15;
+                let chunk_bytes = s_off + s_slice.len();
+                let (_, cmd) = rec.ensure_recording(self)?;
+                if y0 == 0 {
+                    // SAFETY: `cmd` is recording outside a render pass.
+                    unsafe { cmd_barrier(device, cmd, &to_dst) };
+                }
+                let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
+                    None;
+                let (staging, staging_offset, dst_ptr) =
+                    if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
+                        (buf, off, ptr)
+                    } else {
+                        let (buf, alloc) = self.create_host_buffer(
+                            chunk_bytes,
+                            vk::BufferUsageFlags::TRANSFER_SRC,
+                            gpu_allocator::MemoryLocation::CpuToGpu,
+                        )?;
+                        let ptr = alloc
+                            .mapped_ptr()
+                            .expect("CpuToGpu mapped")
+                            .as_ptr()
+                            .cast::<u8>();
+                        dedicated_staging = Some((buf, alloc));
+                        (buf, 0u64, ptr)
+                    };
+                // SAFETY: staging covers `chunk_bytes` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(d_slice.as_ptr(), dst_ptr, d_slice.len());
+                    std::ptr::copy_nonoverlapping(
+                        s_slice.as_ptr(),
+                        dst_ptr.add(s_off),
+                        s_slice.len(),
+                    );
+                }
+                if let Some((_, ref alloc)) = dedicated_staging {
+                    self.flush_allocation(alloc, 0, chunk_bytes as u64);
+                }
+                let depth_region = [vk::BufferImageCopy::default()
                     .buffer_offset(staging_offset)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
@@ -6799,16 +7195,16 @@ impl VulkanDevice {
                     )
                     .image_offset(vk::Offset3D {
                         x: 0,
-                        y: 0,
+                        y: i32::try_from(y0).unwrap_or(0),
                         z: z_offset,
                     })
                     .image_extent(vk::Extent3D {
                         width,
-                        height,
+                        height: rows,
                         depth,
-                    }),
-                vk::BufferImageCopy::default()
-                    .buffer_offset(staging_offset + stencil_off as u64)
+                    })];
+                let stencil_region = [vk::BufferImageCopy::default()
+                    .buffer_offset(staging_offset + s_off as u64)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::STENCIL)
@@ -6818,34 +7214,43 @@ impl VulkanDevice {
                     )
                     .image_offset(vk::Offset3D {
                         x: 0,
-                        y: 0,
+                        y: i32::try_from(y0).unwrap_or(0),
                         z: z_offset,
                     })
                     .image_extent(vk::Extent3D {
                         width,
-                        height,
+                        height: rows,
                         depth,
-                    }),
-            ];
+                    })];
+                // SAFETY: `cmd` is recording outside a render pass.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        staging,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &depth_region,
+                    );
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        staging,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &stencil_region,
+                    );
+                }
+                if let Some((buf, alloc)) = dedicated_staging {
+                    rec.defer_drop(
+                        self,
+                        crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                        chunk_bytes as u64,
+                    );
+                }
+                y0 += rows;
+            }
+            let (_, cmd) = rec.ensure_recording(self)?;
             // SAFETY: `cmd` is recording outside a render pass.
-            unsafe {
-                cmd_barrier(device, cmd, &to_dst);
-                device.cmd_copy_buffer_to_image(
-                    cmd,
-                    staging,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &regions,
-                );
-                cmd_barrier(device, cmd, &to_general);
-            }
-            if let Some((buf, alloc)) = dedicated_staging {
-                rec.defer_drop(
-                    self,
-                    crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
-                    byte_len as u64,
-                );
-            }
+            unsafe { cmd_barrier(device, cmd, &to_general) };
             rec.note_command(self)?;
             drop(rec);
             return Ok(vk::ImageLayout::GENERAL);
@@ -6879,7 +7284,7 @@ impl VulkanDevice {
         };
 
         let mut rec = self.recorder.lock();
-        rec.end_render_pass(self);
+        rec.end_render_pass_reason(self, 7);
         let (_, cmd) = rec.ensure_recording(self)?;
 
         // Fast path: sub-allocate from the persistently-mapped staging ring
@@ -7028,7 +7433,7 @@ impl VulkanDevice {
             let stencil_off = (depth_len + 15) & !15;
             let byte_len = stencil_off + stencil_plane.len();
             let mut rec = self.recorder.lock();
-            rec.end_render_pass(self);
+            rec.end_render_pass_reason(self, 7);
             let (_, cmd) = rec.ensure_recording(self)?;
             let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
                 None;
@@ -7131,7 +7536,7 @@ impl VulkanDevice {
             aspect
         };
         let mut rec = self.recorder.lock();
-        rec.end_render_pass(self);
+        rec.end_render_pass_reason(self, 7);
         let (_, cmd) = rec.ensure_recording(self)?;
 
         let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> = None;
@@ -7203,6 +7608,187 @@ impl VulkanDevice {
                 byte_len as u64,
             );
         }
+        rec.note_command(self)?;
+        drop(rec);
+        Ok(vk::ImageLayout::GENERAL)
+    }
+
+    /// Upload a batch of `(level, layer, x, y, z, width, height, pixels)` regions
+    /// into `image` with a single leading `old_layout -> TRANSFER_DST_OPTIMAL`
+    /// barrier and a single trailing `TRANSFER_DST_OPTIMAL -> GENERAL` barrier,
+    /// packing up to 16 MiB of tile data per staging buffer & `vkCmdCopyBufferToImage`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn upload_pixels_regions_batch(
+        &self,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        aspect: vk::ImageAspectFlags,
+        vk_format: vk::Format,
+        levels: u32,
+        layers: u32,
+        regions: &[(u32, u32, i32, i32, i32, u32, u32, &[u8])],
+    ) -> Result<vk::ImageLayout, VulkanError> {
+        const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+        if regions.is_empty() {
+            return Ok(old_layout);
+        }
+        let device = &self.device;
+        let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            aspect
+        };
+        let to_dst = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .base_mip_level(0)
+                    .level_count(levels.max(1))
+                    .base_array_layer(0)
+                    .layer_count(layers.max(1)),
+            );
+        let to_general = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .base_mip_level(0)
+                    .level_count(levels.max(1))
+                    .base_array_layer(0)
+                    .layer_count(layers.max(1)),
+            );
+
+        let mut rec = self.recorder.lock();
+        rec.end_render_pass_reason(self, 7);
+        let (_, cmd) = rec.ensure_recording(self)?;
+        // SAFETY: `cmd` is recording outside a render pass.
+        unsafe { cmd_barrier(device, cmd, &to_dst) };
+
+        let mut idx = 0usize;
+        while idx < regions.len() {
+            let mut chunk_bytes = 0usize;
+            let mut end = idx;
+            while end < regions.len() {
+                let (_, _, _, _, _, w, h, pixels) = regions[end];
+                let min_b = crate::format_table::vk_format_image_byte_size(vk_format, w, h);
+                let sz = (pixels.len().max(min_b) + 15) & !15;
+                if end > idx && chunk_bytes + sz > MAX_CHUNK_BYTES {
+                    break;
+                }
+                chunk_bytes += sz;
+                end += 1;
+            }
+            if chunk_bytes == 0 {
+                idx = end;
+                continue;
+            }
+
+            let mut dedicated_staging: Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> =
+                None;
+            let (staging, staging_offset, dst_ptr) =
+                if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
+                    (buf, off, ptr)
+                } else {
+                    let (buf, alloc) = self.create_host_buffer(
+                        chunk_bytes,
+                        vk::BufferUsageFlags::TRANSFER_SRC,
+                        gpu_allocator::MemoryLocation::CpuToGpu,
+                    )?;
+                    let ptr = alloc
+                        .mapped_ptr()
+                        .expect("CpuToGpu mapped")
+                        .as_ptr()
+                        .cast::<u8>();
+                    dedicated_staging = Some((buf, alloc));
+                    (buf, 0u64, ptr)
+                };
+
+            let mut copies: Vec<vk::BufferImageCopy> = Vec::with_capacity(end - idx);
+            let mut cursor = 0usize;
+            for &(level, layer, x, y, z, w, h, pixels) in &regions[idx..end] {
+                let min_b = crate::format_table::vk_format_image_byte_size(vk_format, w, h);
+                let raw_len = pixels.len().max(min_b);
+                if raw_len == 0 || w == 0 || h == 0 {
+                    continue;
+                }
+                let aligned_len = (raw_len + 15) & !15;
+                // SAFETY: mapped region covers `chunk_bytes`; slices do not overlap.
+                unsafe {
+                    if !pixels.is_empty() {
+                        std::ptr::copy_nonoverlapping(
+                            pixels.as_ptr(),
+                            dst_ptr.add(cursor),
+                            pixels.len(),
+                        );
+                    }
+                    if raw_len > pixels.len() {
+                        std::ptr::write_bytes(
+                            dst_ptr.add(cursor + pixels.len()),
+                            0,
+                            raw_len - pixels.len(),
+                        );
+                    }
+                }
+                copies.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(staging_offset + cursor as u64)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(copy_aspect)
+                                .mip_level(level)
+                                .base_array_layer(layer)
+                                .layer_count(1),
+                        )
+                        .image_offset(vk::Offset3D { x, y, z })
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        }),
+                );
+                cursor += aligned_len;
+            }
+            if let Some((_, ref alloc)) = dedicated_staging {
+                self.flush_allocation(alloc, 0, chunk_bytes as u64);
+            }
+            if !copies.is_empty() {
+                // SAFETY: `cmd` is recording outside a render pass; `staging` lives
+                // until this submission retires.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        staging,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &copies,
+                    );
+                }
+            }
+            if let Some((buf, alloc)) = dedicated_staging {
+                rec.defer_drop(
+                    self,
+                    crate::cb_pool::DeferredResource::Buffer(buf, Some(alloc)),
+                    chunk_bytes as u64,
+                );
+            }
+            idx = end;
+        }
+
+        // SAFETY: `cmd` is recording outside a render pass.
+        unsafe { cmd_barrier(device, cmd, &to_general) };
         rec.note_command(self)?;
         drop(rec);
         Ok(vk::ImageLayout::GENERAL)
@@ -7876,35 +8462,452 @@ impl VulkanDevice {
         usage: vk::BufferUsageFlags,
         location: gpu_allocator::MemoryLocation,
     ) -> Result<(vk::Buffer, gpu_allocator::vulkan::Allocation), VulkanError> {
-        use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
+        self.create_host_buffer_aligned(byte_len, usage, location, 1)
+    }
+
+    /// Create a host-visible buffer + allocation with minimum backing-memory
+    /// offset/size alignment `min_alignment` (use `65_536` for `SPARSE_COMPATIBLE`
+    /// buffers so `vkQueueBindSparse` memory offsets are always page-aligned).
+    pub(crate) fn create_host_buffer_aligned(
+        &self,
+        byte_len: usize,
+        usage: vk::BufferUsageFlags,
+        location: gpu_allocator::MemoryLocation,
+        min_alignment: u64,
+    ) -> Result<(vk::Buffer, gpu_allocator::vulkan::Allocation), VulkanError> {
+        use gpu_allocator::vulkan::AllocationScheme;
+        let align = min_alignment.max(1);
+        let alloc_len = if align > 1 {
+            let len64 = byte_len.max(1) as u64;
+            len64.div_ceil(align).saturating_mul(align)
+        } else {
+            byte_len.max(1) as u64
+        };
         let info = vk::BufferCreateInfo::default()
-            .size(byte_len as u64)
+            .size(alloc_len)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: valid create info; ownership transferred to the caller.
         let buffer = unsafe { self.device.create_buffer(&info, None) }?;
         // SAFETY: buffer just created.
-        let reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let allocation = self
-            .allocator
-            .as_ref()
-            .expect("allocator")
-            .lock()
-            .expect("lock")
-            .allocate(&AllocationCreateDesc {
-                name: "host_buffer",
-                requirements: reqs,
-                location,
-                linear: true,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| VulkanError::Allocator(e.to_string()))?;
+        let mut reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        if align > 1 {
+            reqs.alignment = reqs.alignment.max(align);
+            reqs.size = reqs.size.div_ceil(align).saturating_mul(align);
+        }
+        let fallback = match location {
+            gpu_allocator::MemoryLocation::GpuToCpu => {
+                Some(gpu_allocator::MemoryLocation::CpuToGpu)
+            }
+            gpu_allocator::MemoryLocation::CpuToGpu => {
+                Some(gpu_allocator::MemoryLocation::GpuToCpu)
+            }
+            _ => Some(gpu_allocator::MemoryLocation::CpuToGpu),
+        };
+        // Sparse-compatible backing allocations must NOT use
+        // `VkMemoryDedicatedAllocateInfo` (VUID-VkSparseMemoryBind-memory-01098).
+        let dedicated_scheme = if align > 1 {
+            AllocationScheme::GpuAllocatorManaged
+        } else {
+            AllocationScheme::DedicatedBuffer(buffer)
+        };
+        let allocation = match self.allocate_resilient(
+            "host_buffer",
+            reqs,
+            location,
+            true,
+            dedicated_scheme,
+            fallback,
+        ) {
+            Ok(alloc) => alloc,
+            Err(e) => {
+                // SAFETY: buffer is not bound or referenced anywhere.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
         // SAFETY: the allocation satisfies the buffer's requirements.
         unsafe {
             self.device
                 .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())
         }?;
         Ok((buffer, allocation))
+    }
+
+    /// Creates a zero-copy virtual sparse `VkBuffer` and binds its 64 KiB pages
+    /// onto existing backing `VkDeviceMemory` ranges via `vkQueueBindSparse`.
+    pub(crate) fn create_sparse_buffer(
+        &self,
+        byte_len: usize,
+        usage: vk::BufferUsageFlags,
+        binds: &[vk::SparseMemoryBind],
+    ) -> Result<vk::Buffer, VulkanError> {
+        let info = vk::BufferCreateInfo::default()
+            .flags(
+                vk::BufferCreateFlags::SPARSE_BINDING
+                    | vk::BufferCreateFlags::SPARSE_RESIDENCY
+                    | vk::BufferCreateFlags::SPARSE_ALIASED,
+            )
+            .size(byte_len.max(65_536) as u64)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: valid sparse create info; destroyed on error below or owned by caller.
+        let buffer = unsafe { self.device.create_buffer(&info, None) }?;
+        if !binds.is_empty() {
+            let buf_bind = [vk::SparseBufferMemoryBindInfo::default()
+                .buffer(buffer)
+                .binds(binds)];
+            let bind_info = [vk::BindSparseInfo::default().buffer_binds(&buf_bind)];
+            // `vkQueueBindSparse` is NOT implicitly ordered against `vkQueueSubmit`
+            // even on the same queue (WDDM paging engine runs asynchronously). Wait
+            // on a fence so page-table updates are 100% resident before any draw or
+            // compute dispatch references `buffer`.
+            // SAFETY: valid default fence create info; destroyed immediately below.
+            let fence = unsafe {
+                self.device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            };
+            let fence = match fence {
+                Ok(f) => f,
+                Err(err) => {
+                    // SAFETY: buffer was not exposed externally.
+                    unsafe { self.device.destroy_buffer(buffer, None) };
+                    return Err(err.into());
+                }
+            };
+            let res = {
+                let _rec = self.recorder.lock();
+                // SAFETY: queue access externally synchronized via `self.recorder`;
+                // every bound memory range is 64 KiB-aligned and live.
+                unsafe { self.device.queue_bind_sparse(self.queue, &bind_info, fence) }
+            };
+            let wait_res = if res.is_ok() {
+                // SAFETY: `fence` was submitted to `queue_bind_sparse` above.
+                unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
+            } else {
+                Ok(())
+            };
+            // SAFETY: fence wait completed (or submit failed); safe to destroy.
+            unsafe { self.device.destroy_fence(fence, None) };
+            if let Err(err) = res.and(wait_res) {
+                // SAFETY: buffer was not exposed externally.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(err.into());
+            }
+        }
+        Ok(buffer)
+    }
+
+    /// Finds a `DEVICE_LOCAL` (falling back to any) memory type index matching `type_bits`.
+    pub(crate) fn find_device_local_memory_type(&self, type_bits: u32) -> Option<u32> {
+        // SAFETY: `physical_device` came from `instance`.
+        let props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
+        };
+        let count = (props.memory_type_count as usize).min(props.memory_types.len());
+        for (i, mt) in props.memory_types[..count].iter().enumerate() {
+            if (type_bits & (1u32 << i)) != 0
+                && mt
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            {
+                return u32::try_from(i).ok();
+            }
+        }
+        for i in 0..count {
+            if (type_bits & (1u32 << i)) != 0 {
+                return u32::try_from(i).ok();
+            }
+        }
+        None
+    }
+
+    /// Creates a 2D / 2D-array sparse virtual `VkImage` (`SPARSE_BINDING | SPARSE_RESIDENCY`)
+    /// with zero upfront VRAM allocation, returning `(image, mem_reqs, sparse_reqs)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_sparse_image_2d(
+        &self,
+        width: u32,
+        height: u32,
+        vk_format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        levels: u32,
+        layers: u32,
+        extra_flags: vk::ImageCreateFlags,
+    ) -> Result<
+        (
+            vk::Image,
+            vk::MemoryRequirements,
+            Vec<vk::SparseImageMemoryRequirements>,
+        ),
+        VulkanError,
+    > {
+        if !self.sparse_image_2d_supported() {
+            return Err(VulkanError::Vk(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+        }
+        // Verify driver sparse support for this format/usage/tiling combination.
+        // SAFETY: `physical_device` came from `instance`.
+        let sparse_fmt_props = unsafe {
+            self.instance
+                .get_physical_device_sparse_image_format_properties(
+                    self.physical_device,
+                    vk_format,
+                    vk::ImageType::TYPE_2D,
+                    vk::SampleCountFlags::TYPE_1,
+                    usage,
+                    vk::ImageTiling::OPTIMAL,
+                )
+        };
+        if sparse_fmt_props.is_empty() {
+            return Err(VulkanError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+        }
+
+        let mut flags = vk::ImageCreateFlags::SPARSE_BINDING
+            | vk::ImageCreateFlags::SPARSE_RESIDENCY
+            | extra_flags;
+        // Include `SPARSE_ALIASED` when supported so drivers can alias zero/shared slabs.
+        // SAFETY: `physical_device` came from `instance`.
+        let phys_feats = unsafe {
+            self.instance
+                .get_physical_device_features(self.physical_device)
+        };
+        if phys_feats.sparse_residency_aliased != 0 {
+            flags |= vk::ImageCreateFlags::SPARSE_ALIASED;
+        }
+        // Only keep `MUTABLE_FORMAT` if the physical device approves it with sparse flags.
+        let try_mutable = flags | vk::ImageCreateFlags::MUTABLE_FORMAT;
+        // SAFETY: `physical_device` came from `instance`.
+        if unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.physical_device,
+                vk_format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                try_mutable,
+            )
+        }
+        .is_ok()
+        {
+            flags = try_mutable;
+        }
+
+        let info = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D {
+                width: width.max(1),
+                height: height.max(1),
+                depth: 1,
+            })
+            .mip_levels(levels.max(1))
+            .array_layers(layers.max(1))
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: valid sparse image create info; caller owns and defers destruction.
+        let image = unsafe { self.device.create_image(&info, None) }?;
+        // SAFETY: `image` was just created on `self.device`.
+        let mem_reqs = unsafe { self.device.get_image_memory_requirements(image) };
+        // SAFETY: `image` was created with `SPARSE_RESIDENCY`.
+        let sparse_reqs = unsafe { self.device.get_image_sparse_memory_requirements(image) };
+        if sparse_reqs.is_empty() {
+            // SAFETY: `image` has not been exposed externally.
+            unsafe { self.device.destroy_image(image, None) };
+            return Err(VulkanError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+        }
+        Ok((image, mem_reqs, sparse_reqs))
+    }
+
+    /// Allocates a raw non-dedicated `VkDeviceMemory` slab for sparse page bindings.
+    pub(crate) fn allocate_raw_memory(
+        &self,
+        size: u64,
+        memory_type_index: u32,
+    ) -> Result<vk::DeviceMemory, VulkanError> {
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(memory_type_index);
+        // SAFETY: valid allocate info; caller frees via `DeferredResource::SparseImage`.
+        Ok(unsafe { self.device.allocate_memory(&info, None) }?)
+    }
+
+    /// Binds one or more sparse image blocks and/or opaque mip-tail ranges via
+    /// `vkQueueBindSparse` and waits on a fence so WDDM page tables are 100%
+    /// resident before any transfer or draw references the newly bound pages.
+    pub(crate) fn bind_sparse_image_memory(
+        &self,
+        image: vk::Image,
+        image_binds: &[vk::SparseImageMemoryBind],
+        opaque_binds: &[vk::SparseMemoryBind],
+    ) -> Result<(), VulkanError> {
+        if image_binds.is_empty() && opaque_binds.is_empty() {
+            return Ok(());
+        }
+        let img_bind_info = [vk::SparseImageMemoryBindInfo::default()
+            .image(image)
+            .binds(image_binds)];
+        let opaque_bind_info = [vk::SparseImageOpaqueMemoryBindInfo::default()
+            .image(image)
+            .binds(opaque_binds)];
+        let mut bind = vk::BindSparseInfo::default();
+        if !image_binds.is_empty() {
+            bind = bind.image_binds(&img_bind_info);
+        }
+        if !opaque_binds.is_empty() {
+            bind = bind.image_opaque_binds(&opaque_bind_info);
+        }
+        let bind_infos = [bind];
+
+        // SAFETY: valid fence create info; destroyed immediately below.
+        let fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }?;
+        let res = {
+            let _rec = self.recorder.lock();
+            // SAFETY: queue access externally synchronized via `self.recorder`;
+            // every bound slab range is alignment-aligned and live.
+            unsafe {
+                self.device
+                    .queue_bind_sparse(self.queue, &bind_infos, fence)
+            }
+        };
+        let wait_res = if res.is_ok() {
+            // SAFETY: `fence` was submitted to `queue_bind_sparse` above.
+            unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
+        } else {
+            Ok(())
+        };
+        // SAFETY: fence wait completed (or submit failed); safe to destroy.
+        unsafe { self.device.destroy_fence(fence, None) };
+        res.and(wait_res)?;
+        Ok(())
+    }
+
+    /// Imports an aligned, OS-committed host memory slice zero-copy as a
+    /// `VkBuffer` + `VkDeviceMemory` via `VK_EXT_external_memory_host`.
+    pub(crate) fn create_external_host_buffer(
+        &self,
+        host_ptr: usize,
+        byte_len: usize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), VulkanError> {
+        let Some(ref ext_host) = self.external_memory_host else {
+            return Err(VulkanError::Vk(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
+        };
+        let align = usize::try_from(self.min_imported_host_pointer_alignment).unwrap_or(0);
+        if align == 0
+            || host_ptr == 0
+            || byte_len == 0
+            || host_ptr % align != 0
+            || byte_len % align != 0
+        {
+            return Err(VulkanError::Vk(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE));
+        }
+
+        let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(byte_len as u64)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut ext_buf_info);
+        // SAFETY: valid create info; destroyed on error below or owned by caller.
+        let buffer = unsafe { self.device.create_buffer(&buf_info, None) }?;
+        // SAFETY: buffer just created.
+        let reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        if reqs.size > byte_len as u64 {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err(VulkanError::Vk(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE));
+        }
+
+        let mut host_props = vk::MemoryHostPointerPropertiesEXT::default();
+        // SAFETY: `host_ptr` is aligned and committed for `byte_len` bytes per caller contract.
+        if let Err(e) = unsafe {
+            (ext_host.fp().get_memory_host_pointer_properties_ext)(
+                self.device.handle(),
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                host_ptr as *const core::ffi::c_void,
+                &raw mut host_props,
+            )
+            .result()
+        } {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err(e.into());
+        }
+
+        let compatible = reqs.memory_type_bits & host_props.memory_type_bits;
+        if compatible == 0 {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err(VulkanError::Vk(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE));
+        }
+
+        // SAFETY: `physical_device` came from `instance`.
+        let mem_props = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
+        };
+        let mut chosen_type: Option<u32> = None;
+        let mut best_score = 0u32;
+        for idx in 0..mem_props.memory_type_count {
+            if (compatible & (1u32 << idx)) == 0 {
+                continue;
+            }
+            let flags = mem_props.memory_types[idx as usize].property_flags;
+            let mut score = 1u32;
+            if flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
+                score += 4;
+            }
+            if flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                score += 8;
+            }
+            if flags.contains(vk::MemoryPropertyFlags::HOST_CACHED) {
+                score += 2;
+            }
+            if score > best_score {
+                best_score = score;
+                chosen_type = Some(idx);
+            }
+        }
+        let Some(memory_type_index) = chosen_type else {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err(VulkanError::Vk(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE));
+        };
+
+        let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+            .host_pointer(host_ptr as *mut core::ffi::c_void);
+        let mut alloc_flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(byte_len as u64)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut import_info);
+        if self.buffer_device_address_supported() {
+            alloc_info = alloc_info.push_next(&mut alloc_flags);
+        }
+        // SAFETY: `host_ptr..+byte_len` is committed, aligned, and outlives the buffer.
+        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(e.into());
+            }
+        };
+        // SAFETY: `memory` satisfies `reqs` for `buffer`.
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(e.into());
+        }
+        Ok((buffer, memory))
     }
 
     /// Create a host sampler with the given filters and address mode (a minimal
@@ -9064,5 +10067,115 @@ mod tests {
                 "reported shader_subgroup_size must match required compute warp size"
             );
         }
+    }
+
+    #[test]
+    fn upload_d24s8_1080p_and_follow_up_buffer_copy_succeeds() {
+        use ash::vk;
+
+        let Ok(dev) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        // Pre-allocate small image + host buffer so both the 1024x4096 D24S8 image
+        // and its 20 MiB dedicated staging buffer land at NON-ZERO suballocator offsets.
+        let (pad_img, pad_img_alloc) = dev
+            .create_image_2d(
+                64,
+                64,
+                1,
+                vk::ImageType::TYPE_2D,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                1,
+                1,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageCreateFlags::empty(),
+            )
+            .expect("pad img");
+        let (pad_buf, pad_buf_alloc) = dev
+            .create_host_buffer(
+                65_536,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                gpu_allocator::MemoryLocation::CpuToGpu,
+            )
+            .expect("pad buf");
+        for (w, h) in [(1920u32, 1080u32), (1024, 4096)] {
+            eprintln!("testing D24_UNORM_S8_UINT upload {w}x{h}...");
+            let (img, alloc) = dev
+                .create_image_2d(
+                    w,
+                    h,
+                    1,
+                    vk::ImageType::TYPE_2D,
+                    vk::Format::D24_UNORM_S8_UINT,
+                    vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                    1,
+                    1,
+                    vk::SampleCountFlags::TYPE_1,
+                    vk::ImageCreateFlags::empty(),
+                )
+                .expect("create d24s8 image");
+            eprintln!(
+                "  img alloc offset={} size={} props={:?}",
+                alloc.offset(),
+                alloc.size(),
+                alloc.memory_properties()
+            );
+            let aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+            dev.transition_image_to_general(img, vk::ImageLayout::UNDEFINED, aspect, 1, 1)
+                .expect("transition");
+            dev.flush_and_wait().expect("flush transition");
+            let data = vec![0x55u8; (w as usize) * (h as usize) * 4];
+            let layout = dev
+                .upload_image_bytes(
+                    img,
+                    vk::ImageLayout::GENERAL,
+                    aspect,
+                    ryujinx_graphics_gal::Format::D24UnormS8Uint,
+                    vk::Format::D24_UNORM_S8_UINT,
+                    w,
+                    h,
+                    1,
+                    0,
+                    0,
+                    0,
+                    &data,
+                )
+                .expect("upload d24s8");
+            assert_eq!(layout, vk::ImageLayout::GENERAL);
+            dev.flush_and_wait().expect("flush_and_wait d24s8");
+            // Submit a follow-up buffer copy + flush_and_wait to catch deferred WDDM device loss!
+            let (b1, a1) = dev
+                .create_host_buffer(
+                    65_536,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    gpu_allocator::MemoryLocation::CpuToGpu,
+                )
+                .expect("b1");
+            let (b2, a2) = dev
+                .create_host_buffer(
+                    65_536,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    gpu_allocator::MemoryLocation::CpuToGpu,
+                )
+                .expect("b2");
+            dev.record_batched(|cmd| {
+                let region = vk::BufferCopy::default().size(65_536);
+                unsafe { dev.device().cmd_copy_buffer(cmd, b1, b2, &[region]) };
+            })
+            .expect("follow-up copy record");
+            dev.flush_and_wait()
+                .expect("follow-up flush_and_wait AFTER d24s8");
+            dev.destroy_buffer_alloc(b1, a1);
+            dev.destroy_buffer_alloc(b2, a2);
+            dev.destroy_image_alloc(img, alloc);
+            eprintln!("PASSED D24_UNORM_S8_UINT {w}x{h} + follow-up submit!");
+        }
+        dev.destroy_buffer_alloc(pad_buf, pad_buf_alloc);
+        dev.destroy_image_alloc(pad_img, pad_img_alloc);
     }
 }

@@ -115,6 +115,7 @@ impl Window {
             gob_blocks_in_y,
             gob_blocks_in_z: 1,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
             target: Target::Texture2D,
             format_info,
             depth_stencil_mode: ryujinx_graphics_gal::DepthStencilMode::Depth,

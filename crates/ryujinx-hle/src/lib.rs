@@ -29,6 +29,7 @@ pub mod fs;
 pub mod gpu_executor;
 pub mod gpu_memory;
 pub mod gpu_syncpoints;
+pub mod gsv_video;
 pub mod host1x;
 pub mod ipc_bridge;
 pub mod jit_service;

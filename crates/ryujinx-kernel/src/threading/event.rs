@@ -25,6 +25,11 @@ pub struct KReadableEvent {
     signaled: bool,
     waiters: Vec<ThreadId>,
     on_signal: Option<EventSignalHook>,
+    /// Secondary host-side listener invoked when the guest signals this event
+    /// via `svcSignalEvent` (e.g. Switch 2 GSV syncpoint shared-memory doorbell).
+    /// Kept separate from `on_signal` so `KernelContext::set_event_signal_hook`
+    /// never overwrites it.
+    on_guest_signal: Option<EventSignalHook>,
 }
 
 impl std::fmt::Debug for KReadableEvent {
@@ -33,6 +38,7 @@ impl std::fmt::Debug for KReadableEvent {
             .field("signaled", &self.signaled)
             .field("waiters", &self.waiters)
             .field("has_hook", &self.on_signal.is_some())
+            .field("has_guest_hook", &self.on_guest_signal.is_some())
             .finish()
     }
 }
@@ -45,6 +51,7 @@ impl KReadableEvent {
             signaled: false,
             waiters: Vec::new(),
             on_signal: None,
+            on_guest_signal: None,
         }
     }
 
@@ -52,6 +59,13 @@ impl KReadableEvent {
     /// from unsignalled to signalled.
     pub fn set_on_signal(&mut self, hook: EventSignalHook) {
         self.on_signal = Some(hook);
+    }
+
+    /// Attaches a secondary host-side listener invoked whenever the guest
+    /// signals this event via `svcSignalEvent` (not overwritten by
+    /// [`Self::set_on_signal`]).
+    pub fn set_on_guest_signal(&mut self, hook: EventSignalHook) {
+        self.on_guest_signal = Some(hook);
     }
 
     /// `true` if the event is currently signalled.
@@ -69,6 +83,21 @@ impl KReadableEvent {
         }
         self.signaled = true;
         (std::mem::take(&mut self.waiters), self.on_signal.clone())
+    }
+
+    /// Signals the event from a guest `svcSignalEvent`, returning threads to
+    /// wake, the coordinator wake hook (if newly transitioned), and the
+    /// guest-signal doorbell listener (always returned if installed so back-to-back
+    /// doorbells are never missed).
+    pub fn signal_from_guest(
+        &mut self,
+    ) -> (
+        Vec<ThreadId>,
+        Option<EventSignalHook>,
+        Option<EventSignalHook>,
+    ) {
+        let (waiters, wake_hook) = self.signal_with_hook();
+        (waiters, wake_hook, self.on_guest_signal.clone())
     }
 
     /// Signals the event, returning the threads to wake (empty if it was already

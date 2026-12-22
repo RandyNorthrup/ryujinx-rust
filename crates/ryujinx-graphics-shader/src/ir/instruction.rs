@@ -258,6 +258,16 @@ bitflags! {
         const VOTE_ALL_EQUAL = 119;
         /// Subgroup vote any.
         const VOTE_ANY = 120;
+        /// Warp-cooperative half-precision matrix multiply-add (`HMMA`).
+        const HMMA = 121;
+        /// Warp-cooperative integer matrix multiply-add (`IMMA`).
+        const IMMA = 122;
+        /// Warp-cooperative 8x8 half-matrix transpose (`MOVM`).
+        const MOVM = 123;
+        /// Subgroup quad broadcast (`OpGroupNonUniformQuadBroadcast` / `subgroupQuadBroadcast`).
+        const SHUFFLE_QUAD_BROADCAST = 124;
+        /// Subgroup execution + workgroup-memory barrier (`OpControlBarrier(Subgroup, Workgroup, WorkgroupMemory|AcquireRelease)`).
+        const SUBGROUP_BARRIER = 125;
     }
 }
 
@@ -266,7 +276,7 @@ pub const INSTRUCTION_MASK: u32 = 0xFFFF;
 
 /// Number of opcodes (sentinel value).
 #[allow(dead_code)]
-pub const INSTRUCTION_COUNT: u32 = 121;
+pub const INSTRUCTION_COUNT: u32 = 126;
 
 impl Instruction {
     /// Get the base opcode without type modifiers.

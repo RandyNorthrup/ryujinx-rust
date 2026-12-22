@@ -819,6 +819,42 @@ pub fn emit_uqshl_v(ctx: &mut ArmEmitterContext) {
     emit_shl_reg_op(ctx, SHL_SATURATING);
 }
 
+/// Emits the `UQSHL` (scalar, immediate) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_uqshl_si(ctx: &mut ArmEmitterContext) {
+    emit_shl_imm_op(ctx, false, SHL_SCALAR | SHL_SATURATING);
+}
+
+/// Emits the `UQSHL` (vector, immediate) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_uqshl_vi(ctx: &mut ArmEmitterContext) {
+    emit_shl_imm_op(ctx, false, SHL_SATURATING);
+}
+
+/// Emits the `SQSHLU` (scalar, immediate) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_sqshlu_si(ctx: &mut ArmEmitterContext) {
+    emit_shl_imm_op(ctx, false, SHL_SIGNED | SHL_SCALAR | SHL_SATURATING);
+}
+
+/// Emits the `SQSHLU` (vector, immediate) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_sqshlu_vi(ctx: &mut ArmEmitterContext) {
+    emit_shl_imm_op(ctx, false, SHL_SIGNED | SHL_SATURATING);
+}
+
 // =========================================================================
 // UQSHRN (scalar / vector)
 // =========================================================================

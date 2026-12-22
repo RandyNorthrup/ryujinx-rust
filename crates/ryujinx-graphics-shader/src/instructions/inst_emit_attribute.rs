@@ -50,44 +50,66 @@ pub fn al2p(context: &mut EmitterContext) {
 
 pub fn ald(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstAld>() };
+    emit_ald(
+        context,
+        op.dest() as i32,
+        op.src_a() as i32,
+        op.src_b() as i32,
+        op.imm11() as i32,
+        op.al_size() as i32,
+        op.p(),
+        op.o(),
+        op.phys(),
+    );
+}
 
+pub(crate) fn emit_ald(
+    context: &mut EmitterContext,
+    dest: i32,
+    src_a: i32,
+    src_b: i32,
+    imm11: i32,
+    al_size: i32,
+    is_patch: bool,
+    is_output_flag: bool,
+    is_phys: bool,
+) {
     let stage = context.definitions.stage;
 
     // Some attributes are per invocation, so ignore primitive vertex indexing for those.
-    let mut has_prim_vertex = attribute_map::has_primitive_vertex(stage, op.o()) && !op.p();
+    let mut has_prim_vertex =
+        attribute_map::has_primitive_vertex(stage, is_output_flag) && !is_patch;
 
-    if !op.phys() {
-        has_prim_vertex &= has_primitive_vertex_attr(op.imm11() as i32);
+    if !is_phys {
+        has_prim_vertex &= has_primitive_vertex_attr(imm11);
     }
 
     let prim_vertex = if has_prim_vertex {
-        let src_b = get_src_reg(context, op.src_b() as i32, false);
-        Some(context.copy(src_b))
+        let src_b_op = get_src_reg(context, src_b, false);
+        Some(context.copy(src_b_op))
     } else {
         None
     };
 
-    let al_size = op.al_size() as i32;
-
     for index in 0..=al_size {
-        let rd = Register::new(op.dest() as i32 + index, RegisterType::Gpr);
+        let rd = Register::new(dest + index, RegisterType::Gpr);
 
         if rd.is_rz() {
             break;
         }
 
-        if op.phys() {
+        if is_phys {
             // Physical (indirect) attribute load.
-            let src_a = get_src_reg(context, op.src_a() as i32, false);
+            let src_a_op = get_src_reg(context, src_a, false);
             let offset = context.i_subtract(
-                src_a,
+                src_a_op,
                 emitter_context::const_val(attribute_consts::USER_ATTRIBUTE_BASE as i32),
             );
             let vec_index = context.shift_right_u32(offset, emitter_context::const_val(4));
             let shifted = context.shift_right_u32(offset, emitter_context::const_val(2));
             let elem_index = context.bitwise_and(shifted, emitter_context::const_val(3));
 
-            let storage_kind = if op.o() {
+            let storage_kind = if is_output_flag {
                 StorageKind::Output
             } else {
                 StorageKind::Input
@@ -101,13 +123,13 @@ pub fn ald(context: &mut EmitterContext) {
             };
 
             context.copy_to(emitter_context::register_from(rd), value);
-        } else if op.src_b() as i32 == register_consts::REGISTER_ZERO_INDEX || op.p() {
+        } else if src_b == register_consts::REGISTER_ZERO_INDEX || is_patch {
             // Zero-indexed (direct offset) load.
             let attr_offset =
-                fixed_func_to_user_attribute(context, op.imm11() as i32 + index * 4, op.o());
-            let is_output = op.o() && can_load_output(attr_offset);
+                fixed_func_to_user_attribute(context, imm11 + index * 4, is_output_flag);
+            let is_output = is_output_flag && can_load_output(attr_offset);
 
-            if !op.p() && !is_output {
+            if !is_patch && !is_output {
                 if let Some(value) = try_convert_id_to_index_for_vulkan(context, attr_offset) {
                     context.copy_to(emitter_context::register_from(rd), value);
                     continue;
@@ -119,14 +141,14 @@ pub fn ald(context: &mut EmitterContext) {
                 prim_vertex,
                 attr_offset,
                 is_output,
-                op.p(),
+                is_patch,
             );
 
             // Convert scaled vertex formats if host does not support them.
             let vertex_as_compute = context.vertex_as_compute;
             if (!context.definitions.supports_scaled_vertex_formats || vertex_as_compute)
                 && stage == ShaderStage::Vertex
-                && !op.o()
+                && !is_output_flag
                 && (0x80..0x280).contains(&attr_offset)
             {
                 let location = ((attr_offset - 0x80) >> 4) as usize;
@@ -148,8 +170,8 @@ pub fn ald(context: &mut EmitterContext) {
         } else {
             // Indexed primitive vertex load.
             let attr_offset =
-                fixed_func_to_user_attribute(context, op.imm11() as i32 + index * 4, op.o());
-            let is_output = op.o() && can_load_output(attr_offset);
+                fixed_func_to_user_attribute(context, imm11 + index * 4, is_output_flag);
+            let is_output = is_output_flag && can_load_output(attr_offset);
 
             let value = attribute_map::generate_attribute_load(
                 context,
@@ -170,22 +192,39 @@ pub fn ald(context: &mut EmitterContext) {
 
 pub fn ast(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstAst>() };
+    emit_ast(
+        context,
+        op.src_a() as i32,
+        op.src_b() as i32,
+        op.imm11() as i32,
+        op.al_size() as i32,
+        op.p(),
+        op.phys(),
+    );
+}
 
-    let al_size = op.al_size() as i32;
-
+pub(crate) fn emit_ast(
+    context: &mut EmitterContext,
+    src_a: i32,
+    src_b: i32,
+    imm11: i32,
+    al_size: i32,
+    is_patch: bool,
+    is_phys: bool,
+) {
     for index in 0..=al_size {
-        if op.src_b() as i32 + index > register_consts::REGISTER_ZERO_INDEX {
+        if src_b + index > register_consts::REGISTER_ZERO_INDEX {
             break;
         }
 
-        let rd = Register::new(op.src_b() as i32 + index, RegisterType::Gpr);
+        let rd = Register::new(src_b + index, RegisterType::Gpr);
         let rd_operand = emitter_context::register_from(rd);
 
-        if op.phys() {
+        if is_phys {
             // Physical (indirect) attribute store.
-            let src_a = get_src_reg(context, op.src_a() as i32, false);
+            let src_a_op = get_src_reg(context, src_a, false);
             let offset = context.i_subtract(
-                src_a,
+                src_a_op,
                 emitter_context::const_val(attribute_consts::USER_ATTRIBUTE_BASE as i32),
             );
             let vec_index = context.shift_right_u32(offset, emitter_context::const_val(4));
@@ -212,7 +251,7 @@ pub fn ast(context: &mut EmitterContext) {
                 );
             }
         } else {
-            let attr_offset = op.imm11() as i32 + index * 4;
+            let attr_offset = imm11 + index * 4;
 
             if !context
                 .attribute_usage
@@ -222,7 +261,7 @@ pub fn ast(context: &mut EmitterContext) {
             }
 
             let attr_offset = fixed_func_to_user_attribute(context, attr_offset, true);
-            attribute_map::generate_attribute_store(context, attr_offset, op.p(), rd_operand);
+            attribute_map::generate_attribute_store(context, attr_offset, is_patch, rd_operand);
         }
     }
 }
@@ -233,12 +272,35 @@ pub fn ast(context: &mut EmitterContext) {
 
 pub fn ipa(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstIpa>() };
+    let idx_address = if op.idx() {
+        Some(get_src_reg(context, op.src_a() as i32, false))
+    } else {
+        None
+    };
+    emit_ipa(
+        context,
+        idx_address,
+        op.imm10() as i32,
+        op.ipa_op(),
+        op.src_b() as i32,
+        op.sat(),
+        op.dest() as i32,
+    );
+}
 
-    let (res, is_fixed_func) = if op.idx() {
+pub(crate) fn emit_ipa(
+    context: &mut EmitterContext,
+    idx_address: Option<Operand>,
+    imm10: i32,
+    ipa_op: IpaOp,
+    src_b: i32,
+    sat: bool,
+    dest: i32,
+) {
+    let (res, is_fixed_func) = if let Some(addr_op) = idx_address {
         // Indirect (physical) interpolation.
-        let src_a = get_src_reg(context, op.src_a() as i32, false);
         let offset = context.i_subtract(
-            src_a,
+            addr_op,
             emitter_context::const_val(attribute_consts::USER_ATTRIBUTE_BASE as i32),
         );
         let vec_index = context.shift_right_u32(offset, emitter_context::const_val(4));
@@ -261,8 +323,6 @@ pub fn ipa(context: &mut EmitterContext) {
             false,
         )
     } else {
-        let imm10 = op.imm10() as i32;
-
         // Try fixed-function to user attribute mapping for IPA.
         let (fixed_res, fixed) = try_fixed_func_to_user_attribute_ipa(context, imm10);
         let mut val = fixed_res;
@@ -329,16 +389,16 @@ pub fn ipa(context: &mut EmitterContext) {
 
     let mut result = res;
 
-    if op.ipa_op() == IpaOp::Multiply && !is_fixed_func {
-        let src_b = get_src_reg(context, op.src_b() as i32, false);
-        result = context.fp_multiply(result, src_b, crate::ir::Instruction::FP32);
+    if ipa_op == IpaOp::Multiply && !is_fixed_func {
+        let src_b_op = get_src_reg(context, src_b, false);
+        result = context.fp_multiply(result, src_b_op, crate::ir::Instruction::FP32);
     }
 
-    if op.sat() {
+    if sat {
         result = context.fp_saturate(result, crate::ir::Instruction::FP32);
     }
 
-    context.copy_to(get_dest(op.dest() as i32), result);
+    context.copy_to(get_dest(dest), result);
 }
 
 // =======================================================================
@@ -428,7 +488,7 @@ pub fn out_c(context: &mut EmitterContext) {
 // Private helpers
 // =======================================================================
 
-fn emit_out(context: &mut EmitterContext, emit: bool, cut: bool) {
+pub(crate) fn emit_out(context: &mut EmitterContext, emit: bool, cut: bool) {
     if !(emit || cut) {
         context.log("Invalid OUT encoding.");
     }

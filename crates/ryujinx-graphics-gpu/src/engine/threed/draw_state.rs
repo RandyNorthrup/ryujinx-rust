@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ryujinx_graphics_gal::{PrimitiveTopology, Program};
 
 use super::ib_streamer::IbStreamer;
-use crate::shader::ShaderAsCompute;
+use crate::shader::{AmpereMeshProgram, ShaderAsCompute};
 
 /// Holds mutable draw state for the 3D engine.
 pub struct DrawState {
@@ -38,6 +38,8 @@ pub struct DrawState {
     pub vertex_as_compute: Option<ShaderAsCompute>,
     /// Geometry shader compiled as compute, if applicable.
     pub geometry_as_compute: Option<ShaderAsCompute>,
+    /// Ampere Task/Mesh compute-emulated pipeline, if active.
+    pub ampere_mesh: Option<AmpereMeshProgram>,
     /// Passthrough vertex shader program.
     pub vertex_passthrough: Option<Arc<dyn Program>>,
 }
@@ -60,6 +62,7 @@ impl DrawState {
             ib_streamer: IbStreamer::new(),
             vertex_as_compute: None,
             geometry_as_compute: None,
+            ampere_mesh: None,
             vertex_passthrough: None,
         }
     }

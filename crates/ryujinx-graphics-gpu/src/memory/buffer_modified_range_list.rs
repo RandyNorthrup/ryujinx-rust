@@ -486,7 +486,7 @@ impl BufferModifiedRangeList {
         from_parent_address: u64,
         from_parent_size: u64,
         from_flush_action: BufferFlushAction,
-        increment_ref: Box<dyn Fn() + Send + Sync>,
+        from_dispose_action: Box<dyn Fn() + Send + Sync>,
         register_range_action: &dyn Fn(u64, u64),
         register_migration_fn: &dyn Fn(Arc<BufferMigration>),
         current_sync: u64,
@@ -497,7 +497,7 @@ impl BufferModifiedRangeList {
         let span = BufferMigrationSpan::new(
             from_parent_address,
             from_parent_size,
-            Box::new(increment_ref),
+            from_dispose_action,
             from_flush_action,
             old_migration,
         );

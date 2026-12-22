@@ -88,6 +88,16 @@ impl<M: MemoryManager> GuestContext for NativeGuestContext<'_, M> {
         self.memory.atomic_load_u32(address)
     }
 
+    fn atomic_load_u64(&self, address: u64) -> Option<u64> {
+        if (address & 7) != 0 || !self.memory.is_mapped(address) {
+            return None;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let val = self.memory.read_u64(address);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        Some(val)
+    }
+
     fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
         self.memory.atomic_store_u32(address, value)
     }

@@ -272,7 +272,7 @@ pub fn i2i_c(context: &mut EmitterContext) {
 // Private helpers
 // =======================================================================
 
-fn emit_f2f(
+pub(crate) fn emit_f2f(
     context: &mut EmitterContext,
     src_type: DstFmt,
     dst_type: DstFmt,
@@ -311,7 +311,7 @@ fn emit_f2f(
     write_fp(context, dst_type, src_b, rd);
 }
 
-fn emit_f2i(
+pub(crate) fn emit_f2i(
     context: &mut EmitterContext,
     src_type: DstFmt,
     dst_type: IDstFmt,
@@ -383,7 +383,7 @@ fn emit_f2i(
     context.copy_to(get_dest(rd), src_b);
 }
 
-fn emit_i2f(
+pub(crate) fn emit_i2f(
     context: &mut EmitterContext,
     src_type: ISrcFmt,
     dst_type: DstFmt,

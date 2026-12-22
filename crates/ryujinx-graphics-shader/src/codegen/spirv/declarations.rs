@@ -17,7 +17,8 @@
 
 use crate::enums::AggregateType as EnumAggregateType;
 use crate::enums::{SamplerType, ShaderStage, TextureFormat, TextureUsageFlags};
-use crate::ir::{IoVariable, StorageKind};
+use crate::ir::{Instruction, IoVariable, OperandType, StorageKind};
+use crate::structured_ir::ast_node::{AstArena, AstBlockType, AstNodeData, NodeId};
 use crate::structured_ir::definitions::{BufferDefinition, BufferLayout, IoDefinition};
 use crate::structured_ir::structured_function::StructuredFunction;
 use crate::translation::aggregate_type::AggregateType;
@@ -27,7 +28,7 @@ use super::io_map;
 use super::types::{ImageDeclaration, SamplerDeclaration};
 
 use spv_generator::{Word, spirv};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // -----------------------------------------------------------------------
 // Public entry points
@@ -38,10 +39,7 @@ pub fn declare_parameters(context: &mut CodeGenContext<'_>, function: &Structure
     let mut arg_index = 0usize;
     for arg_type in &function.in_arguments {
         let spv_type = context.get_type(*arg_type, 1);
-        let ptr_type = context
-            .module
-            .type_pointer(None, spirv::StorageClass::Function, spv_type);
-        let spv_arg = context.module.function_parameter(ptr_type).expect("param");
+        let spv_arg = context.module.function_parameter(spv_type).expect("param");
         context.declare_argument(arg_index, spv_arg);
         arg_index += 1;
     }
@@ -57,8 +55,18 @@ pub fn declare_parameters(context: &mut CodeGenContext<'_>, function: &Structure
 }
 
 /// Declare local variables for the current function.
+///
+/// Single-assignment locals whose definition strictly dominates all uses and
+/// whose address is never taken by a `CALL` out-parameter are promoted to
+/// direct SPIR-V SSA values (skipping `OpVariable`/`OpStore`/`OpLoad`).
 pub fn declare_locals(context: &mut CodeGenContext<'_>, function: &StructuredFunction) {
+    let ssa_locals = compute_ssa_locals(context, function);
+    context.set_ssa_locals(ssa_locals);
+
     for &local_id in &function.locals {
+        if context.is_ssa_local(local_id) {
+            continue;
+        }
         let var_type = context.arena.operand(local_id).var_type;
         let spv_type = context.get_type(var_type, 1);
         let ptr_type = context
@@ -69,6 +77,185 @@ pub fn declare_locals(context: &mut CodeGenContext<'_>, function: &StructuredFun
                 .module
                 .variable(ptr_type, None, spirv::StorageClass::Function, None);
         context.declare_local(local_id, spv_local);
+    }
+}
+
+/// Identifies locals in `function` that have a single assignment strictly
+/// dominating every read and are never passed by pointer as an out-argument.
+fn compute_ssa_locals(
+    context: &CodeGenContext<'_>,
+    function: &StructuredFunction,
+) -> HashSet<NodeId> {
+    let mut visible_defs = HashSet::new();
+    let mut def_counts: HashMap<NodeId, usize> = HashMap::new();
+    let mut disqualified = HashSet::new();
+
+    visit_ssa_block(
+        context.arena,
+        context,
+        function.main_block,
+        &mut visible_defs,
+        &mut def_counts,
+        &mut disqualified,
+    );
+
+    function
+        .locals
+        .iter()
+        .copied()
+        .filter(|id| def_counts.get(id).copied() == Some(1) && !disqualified.contains(id))
+        .collect()
+}
+
+fn visit_ssa_block(
+    arena: &AstArena,
+    context: &CodeGenContext<'_>,
+    block: NodeId,
+    visible_defs: &mut HashSet<NodeId>,
+    def_counts: &mut HashMap<NodeId, usize>,
+    disqualified: &mut HashSet<NodeId>,
+) {
+    let mut block_defs: Vec<NodeId> = Vec::new();
+
+    for child in arena.block_children(block) {
+        match arena.get(child) {
+            AstNodeData::Assignment {
+                destination,
+                source,
+            } => {
+                let dest = *destination;
+                let src = *source;
+                visit_ssa_expr(arena, context, src, visible_defs, disqualified);
+                if arena.is_operand(dest)
+                    && arena.operand(dest).op_type == OperandType::LocalVariable
+                {
+                    let cnt = def_counts.entry(dest).or_insert(0);
+                    *cnt += 1;
+                    if *cnt > 1 {
+                        disqualified.insert(dest);
+                    }
+                    if visible_defs.insert(dest) {
+                        block_defs.push(dest);
+                    }
+                }
+            }
+            AstNodeData::Operation { .. } | AstNodeData::TextureOperation { .. } => {
+                visit_ssa_expr(arena, context, child, visible_defs, disqualified);
+            }
+            AstNodeData::Block { .. } => match arena.block_type(child) {
+                AstBlockType::If | AstBlockType::ElseIf => {
+                    if let Some(cond) = arena.block_condition(child) {
+                        visit_ssa_expr(arena, context, cond, visible_defs, disqualified);
+                    }
+                    visit_ssa_block(
+                        arena,
+                        context,
+                        child,
+                        visible_defs,
+                        def_counts,
+                        disqualified,
+                    );
+                }
+                AstBlockType::Else | AstBlockType::Main => {
+                    visit_ssa_block(
+                        arena,
+                        context,
+                        child,
+                        visible_defs,
+                        def_counts,
+                        disqualified,
+                    );
+                }
+                AstBlockType::DoWhile | AstBlockType::While => {
+                    visit_ssa_block(
+                        arena,
+                        context,
+                        child,
+                        visible_defs,
+                        def_counts,
+                        disqualified,
+                    );
+                    // Loop condition executes in `continue_target`, which early
+                    // `continue` statements can reach before loop-body defs.
+                    if let Some(cond) = arena.block_condition(child) {
+                        visit_ssa_expr(arena, context, cond, visible_defs, disqualified);
+                    }
+                }
+            },
+            AstNodeData::Operand(_) | AstNodeData::Comment(_) => {}
+        }
+    }
+
+    for id in block_defs {
+        visible_defs.remove(&id);
+    }
+}
+
+fn visit_ssa_expr(
+    arena: &AstArena,
+    context: &CodeGenContext<'_>,
+    node: NodeId,
+    visible_defs: &HashSet<NodeId>,
+    disqualified: &mut HashSet<NodeId>,
+) {
+    match arena.get(node) {
+        AstNodeData::Operand(op) => {
+            if op.op_type == OperandType::LocalVariable && !visible_defs.contains(&node) {
+                disqualified.insert(node);
+            }
+        }
+        AstNodeData::Operation {
+            inst,
+            sources,
+            sources_count,
+            ..
+        } => {
+            if *inst == Instruction::CALL && !sources.is_empty() {
+                let func_index = arena.operand(sources[0]).value as usize;
+                let in_count = context.get_function(func_index).0.in_arguments.len();
+                let in_end = (1 + in_count).min(sources.len());
+                for &src in &sources[1..in_end] {
+                    visit_ssa_expr(arena, context, src, visible_defs, disqualified);
+                }
+                for &out_src in &sources[in_end..] {
+                    if arena.is_operand(out_src)
+                        && arena.operand(out_src).op_type == OperandType::LocalVariable
+                    {
+                        disqualified.insert(out_src);
+                    }
+                }
+            } else {
+                let limit = (*sources_count).min(sources.len());
+                for &src in &sources[..limit] {
+                    visit_ssa_expr(arena, context, src, visible_defs, disqualified);
+                }
+                for &out_src in &sources[limit..] {
+                    if arena.is_operand(out_src)
+                        && arena.operand(out_src).op_type == OperandType::LocalVariable
+                    {
+                        disqualified.insert(out_src);
+                    }
+                }
+            }
+        }
+        AstNodeData::TextureOperation {
+            sources,
+            sources_count,
+            ..
+        } => {
+            let limit = (*sources_count).min(sources.len());
+            for &src in &sources[..limit] {
+                visit_ssa_expr(arena, context, src, visible_defs, disqualified);
+            }
+            for &out_src in &sources[limit..] {
+                if arena.is_operand(out_src)
+                    && arena.operand(out_src).op_type == OperandType::LocalVariable
+                {
+                    disqualified.insert(out_src);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -104,6 +291,9 @@ fn declare_memories(
     kind: MemoryKind,
     storage: spirv::StorageClass,
 ) {
+    if matches!(kind, MemoryKind::Shared) && context.shared_mem_bda_stride_bytes > 0 {
+        return;
+    }
     let memories = match kind {
         MemoryKind::Local => context.properties.local_memories(),
         MemoryKind::Shared => context.properties.shared_memories(),
@@ -308,7 +498,11 @@ fn declare_samplers(context: &mut CodeGenContext<'_>) {
             spirv::StorageClass::UniformConstant,
             sampled_or_separate,
         );
-        let array_ptr_type = if sampler.array_length == 0 {
+        let use_runtime_array = sampler.array_length == 0
+            || (context.target_api == crate::translation::target::TargetApi::Vulkan
+                && set_index >= 4
+                && sampler.array_length > 8192);
+        let array_ptr_type = if use_runtime_array {
             let arr = context.module.type_runtime_array(sampled_or_separate);
             context
                 .module
@@ -398,7 +592,11 @@ fn declare_images(context: &mut CodeGenContext<'_>) {
             context
                 .module
                 .type_pointer(None, spirv::StorageClass::UniformConstant, img_type);
-        let array_ptr_type = if image.array_length == 0 {
+        let use_runtime_array = image.array_length == 0
+            || (context.target_api == crate::translation::target::TargetApi::Vulkan
+                && set_index >= 4
+                && image.array_length > 8192);
+        let array_ptr_type = if use_runtime_array {
             let arr = context.module.type_runtime_array(img_type);
             context
                 .module
@@ -542,7 +740,7 @@ fn declare_per_vertex_block(context: &mut CodeGenContext<'_>) {
                 .host_capabilities
                 .supports_geometry_shader_passthrough
         {
-            for i in 0..4u32 {
+            for i in 0..3u32 {
                 context.module.member_decorate(
                     struct_type,
                     i,
@@ -626,12 +824,12 @@ fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
         let len = context.module.constant_bit32(u32_ty, 8);
         context.module.type_array(fp32_ty, len)
     };
-    let arr1 = {
-        let len = context.module.constant_bit32(u32_ty, 1);
-        context.module.type_array(fp32_ty, len)
-    };
 
-    let struct_type = context.module.type_struct([vec4_fp32, fp32_ty, arr8, arr1]);
+    // Only declare `gl_ClipDistance[8]` (never `gl_CullDistance`) because
+    // Maxwell/Ampere shaders never emit `BuiltIn::CullDistance` and Vulkan's
+    // `maxCombinedClipAndCullDistances` is 8 on Intel/baseline GPUs
+    // (`VUID-RuntimeSpirv-maxCombinedClipAndCullDistances-00710`).
+    let struct_type = context.module.type_struct([vec4_fp32, fp32_ty, arr8]);
 
     context.module.name(struct_type, "gl_PerVertex");
     context.module.member_name(struct_type, 0, "gl_Position");
@@ -639,9 +837,6 @@ fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
     context
         .module
         .member_name(struct_type, 2, "gl_ClipDistance");
-    context
-        .module
-        .member_name(struct_type, 3, "gl_CullDistance");
 
     context
         .module
@@ -676,14 +871,6 @@ fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
         spirv::Decoration::BuiltIn,
         &[spv_generator::dr::Operand::LiteralBit32(
             spirv::BuiltIn::ClipDistance as u32,
-        )],
-    );
-    context.module.member_decorate(
-        struct_type,
-        3,
-        spirv::Decoration::BuiltIn,
-        &[spv_generator::dr::Operand::LiteralBit32(
-            spirv::BuiltIn::CullDistance as u32,
         )],
     );
 

@@ -28,6 +28,10 @@ pub fn get_spirv_built_in(io_variable: IoVariable) -> Option<(spirv::BuiltIn, Ag
             spirv::BuiltIn::WorkgroupId,
             AggregateType::VECTOR3 | AggregateType::U32,
         ),
+        IoVariable::NumWorkgroups => (
+            spirv::BuiltIn::NumWorkgroups,
+            AggregateType::VECTOR3 | AggregateType::U32,
+        ),
         IoVariable::DrawIndex => (spirv::BuiltIn::DrawIndex, AggregateType::S32),
         IoVariable::FragmentCoord => (
             spirv::BuiltIn::FragCoord,

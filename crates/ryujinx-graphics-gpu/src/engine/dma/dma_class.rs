@@ -153,7 +153,7 @@ pub struct DmaClass<R: Renderer> {
     state: DeviceState<DmaClassState>,
 }
 
-impl<R: Renderer> DmaClass<R> {
+impl<R: Renderer + 'static> DmaClass<R> {
     /// Creates a new DMA engine class instance.
     pub fn new(context: Arc<GpuContext<R>>, channel: Arc<GpuChannel>) -> Self {
         Self {
@@ -218,27 +218,143 @@ impl<R: Renderer> DmaClass<R> {
             None => return,
         };
 
-        let address = (u64::from(self.state.state().set_semaphore_a & 0xFF) << 32)
+        let address = (u64::from(self.state.state().set_semaphore_a & 0x1_FFFF) << 32)
             | u64::from(self.state.state().set_semaphore_b);
 
-        if sem_type == 1 {
-            // ReleaseOneWordSemaphore
-            let payload = self.state.state().set_semaphore_payload;
-            let data = payload.to_ne_bytes();
-            mm.write(address, &data);
-        } else {
-            // ReleaseFourWordSemaphore
-            let timestamp = self.context.get_timestamp();
-            let ts_bytes = timestamp.to_ne_bytes();
-            mm.write(address + 8, &ts_bytes);
-            let payload = u64::from(self.state.state().set_semaphore_payload);
-            let p_bytes = payload.to_ne_bytes();
-            mm.write(address, &p_bytes);
+        if let Some(syncpt_id) = crate::synchronization::try_decode_syncpt_shim(address) {
+            self.context.advance_sequence();
+            self.context.create_host_sync_if_needed(
+                crate::synchronization::HostSyncFlags::STRICT_SYNCPOINT,
+            );
+            self.context.renderer().update_counters();
+            mm.flush_counter_writebacks();
+            self.context
+                .synchronization()
+                .increment_syncpoint(syncpt_id);
+            return;
         }
+
+        self.context
+            .create_host_sync_if_needed(crate::synchronization::HostSyncFlags::NONE);
+
+        let arg = argument as u32;
+        let payload_is_64 = ((arg >> 27) & 1) != 0;
+        let reduction_enable = ((arg >> 19) & 1) != 0;
+        let red_op = (arg >> 14) & 0xF;
+        let red_unsigned = ((arg >> 18) & 1) != 0;
+        let payload_lo = self.state.state().set_semaphore_payload;
+        let payload_hi = self.state.state().reserved_24c[0];
+
+        if payload_is_64 {
+            let mut payload64 = (u64::from(payload_hi) << 32) | u64::from(payload_lo);
+            if reduction_enable && mm.is_mapped(address) {
+                // SAFETY: Verified mapped 64-bit semaphore address.
+                let mem: u64 = unsafe { mm.read_val(address, false) };
+                payload64 = match red_op {
+                    0 => {
+                        if red_unsigned {
+                            mem.min(payload64)
+                        } else {
+                            (mem as i64).min(payload64 as i64) as u64
+                        }
+                    }
+                    1 => {
+                        if red_unsigned {
+                            mem.max(payload64)
+                        } else {
+                            (mem as i64).max(payload64 as i64) as u64
+                        }
+                    }
+                    2 => mem ^ payload64,
+                    3 => mem & payload64,
+                    4 => mem | payload64,
+                    5 => mem.wrapping_add(payload64),
+                    6 => {
+                        if mem < payload64 {
+                            mem.wrapping_add(1)
+                        } else {
+                            0
+                        }
+                    }
+                    7 => {
+                        if mem > 0 && mem <= payload64 {
+                            mem.wrapping_sub(1)
+                        } else {
+                            payload64
+                        }
+                    }
+                    _ => payload64,
+                };
+            }
+            if sem_type == 1 {
+                mm.write(address, &payload64.to_le_bytes());
+            } else {
+                let timestamp = self.context.get_timestamp();
+                mm.write(address + 8, &timestamp.to_le_bytes());
+                mm.write(address, &payload64.to_le_bytes());
+            }
+        } else {
+            let mut payload32 = payload_lo;
+            if reduction_enable && mm.is_mapped(address) {
+                // SAFETY: Verified mapped 32-bit semaphore address.
+                let mem: u32 = unsafe { mm.read_val(address, false) };
+                payload32 = match red_op {
+                    0 => {
+                        if red_unsigned {
+                            mem.min(payload32)
+                        } else {
+                            (mem as i32).min(payload32 as i32) as u32
+                        }
+                    }
+                    1 => {
+                        if red_unsigned {
+                            mem.max(payload32)
+                        } else {
+                            (mem as i32).max(payload32 as i32) as u32
+                        }
+                    }
+                    2 => mem ^ payload32,
+                    3 => mem & payload32,
+                    4 => mem | payload32,
+                    5 => mem.wrapping_add(payload32),
+                    6 => {
+                        if mem < payload32 {
+                            mem.wrapping_add(1)
+                        } else {
+                            0
+                        }
+                    }
+                    7 => {
+                        if mem > 0 && mem <= payload32 {
+                            mem.wrapping_sub(1)
+                        } else {
+                            payload32
+                        }
+                    }
+                    _ => payload32,
+                };
+            }
+            if sem_type == 1 {
+                // ReleaseOneWordSemaphore
+                mm.write(address, &payload32.to_le_bytes());
+            } else {
+                // ReleaseFourWordSemaphore
+                let timestamp = self.context.get_timestamp();
+                mm.write(address + 8, &timestamp.to_le_bytes());
+                mm.write(address, &u64::from(payload32).to_le_bytes());
+            }
+        }
+        self.context.advance_sequence();
     }
 
     /// Performs the main DMA copy operation.
     fn dma_copy(&self, argument: i32, caches: Option<(&mut BufferCache, &mut TextureCache<R>)>) {
+        // `LAUNCH_DMA_DATA_TRANSFER_TYPE` (bits 1:0): `0 = NONE` performs only
+        // flush / semaphore release without re-executing a stale copy.
+        if (argument & 0x3) == 0 {
+            return;
+        }
+
         let mm = match self.channel.memory_manager() {
             Some(mm) => mm,
             None => return,
@@ -255,17 +371,80 @@ impl<R: Renderer> DmaClass<R> {
             return;
         }
 
-        // GPU VAs are 40-bit: only the low 8 bits of the upper register word are
-        // address bits 39:32 (C# builds the VA from `OffsetInUpperUpper`/
-        // `OffsetOutUpperUpper`, each `& 0xFF`). Masking the reserved high bits off
-        // matches the reference and the sibling inline-to-memory engine.
-        let src_gpu_va = (self.state.state().offset_in_upper_upper() << 32)
+        // GPU VAs are 40-bit on Maxwell (`& 0xFF`) and 49-bit on Ampere (`& 0x1_FFFF`):
+        // mask off reserved upper register bits according to the active GPU generation.
+        let upper_mask = if self.context.is_ampere() {
+            0x1_FFFFu64
+        } else {
+            0xFFu64
+        };
+        let src_gpu_va = ((u64::from(self.state.state().offset_in_upper) & upper_mask) << 32)
             | u64::from(self.state.state().offset_in_lower);
-        let dst_gpu_va = (self.state.state().offset_out_upper_upper() << 32)
+        let dst_gpu_va = ((u64::from(self.state.state().offset_out_upper) & upper_mask) << 32)
             | u64::from(self.state.state().offset_out_lower);
 
         let x_count = self.state.state().line_length_in as i32;
         let y_count = self.state.state().line_count as i32;
+
+        static DMA_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static DMA_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if *DMA_TRACE.get_or_init(|| std::env::var_os("RYUJINX_DRAW_TRACE").is_some()) {
+            let n = DMA_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let is_vid = (0x31_0000_0000..0x31_0200_0000).contains(&src_gpu_va)
+                || (0x31_0000_0000..0x31_0200_0000).contains(&dst_gpu_va);
+            if n < 10
+                || (is_vid && n < 1000)
+                || (copy_2d && x_count >= 1024 && y_count >= 512 && n < 200)
+            {
+                let src_cpu = mm.translate(src_gpu_va);
+                let dst_cpu = mm.translate(dst_gpu_va);
+                eprintln!(
+                    "[dma-trace] #{n} 2d={copy_2d} src=({src_gpu_va:#x}->cpu={src_cpu:#x},lin={src_linear}) dst=({dst_gpu_va:#x}->cpu={dst_cpu:#x},lin={dst_linear}) {x_count}x{y_count} remap={remap} arg={argument:#x}"
+                );
+            }
+        }
+
+        static SPARSE_DMA_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SPARSE_DMA_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if *SPARSE_DMA_DIAG.get_or_init(|| std::env::var_os("RYUJINX_SPARSE_DIAG").is_some())
+            && (0x81_b4c3_0000..0x86_b000_0000).contains(&dst_gpu_va)
+        {
+            let n = SPARSE_DMA_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 50 || (dst_gpu_va < 0x84_0000_0000 && n < 200) {
+                let src_mod = caches.as_ref().is_some_and(|(bc, _)| {
+                    let pa = mm.translate(src_gpu_va);
+                    pa != PTE_UNMAPPED && bc.is_range_modified(pa, u64::from(size))
+                });
+                let src_nz = {
+                    let mut b = [0u8; 32];
+                    mm.read_bytes_into(src_gpu_va, &mut b, false);
+                    b.iter().any(|&v| v != 0)
+                };
+                eprintln!(
+                    "[sparse-dma] #{n} 2d={copy_2d} src={src_gpu_va:#x}(lin={src_linear},pitch={},mod={src_mod},nz={src_nz}) dst={dst_gpu_va:#x}(lin={dst_linear},pitch={}) {x_count}x{y_count} remap={remap} arg={argument:#x}",
+                    mm.get_kind(src_gpu_va).is_pitch(),
+                    mm.get_kind(dst_gpu_va).is_pitch(),
+                );
+            }
+        }
+
+        if std::env::var_os("RYUJINX_VDEC_TRACE").is_some()
+            && (src_gpu_va >= 0xc0_0000_0000 || dst_gpu_va >= 0xc0_0000_0000)
+        {
+            static GSV_DMA_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = GSV_DMA_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 24 || n % 60 == 0 {
+                let s = self.read_src_texture();
+                let d = self.read_dst_texture();
+                eprintln!(
+                    "[gsv-dma] #{n} 2d={copy_2d} src={src_gpu_va:#x}(cpu={:#x},lin={src_linear},gob_y={}) dst={dst_gpu_va:#x}(cpu={:#x},lin={dst_linear},gob_y={}) {x_count}x{y_count} remap={remap}",
+                    mm.translate(src_gpu_va),
+                    s.memory_layout.unpack_gob_blocks_in_y(),
+                    mm.translate(dst_gpu_va),
+                    d.memory_layout.unpack_gob_blocks_in_y(),
+                );
+            }
+        }
 
         if copy_2d {
             let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
@@ -345,13 +524,16 @@ impl<R: Renderer> DmaClass<R> {
         let dst_gob_y = dst.memory_layout.unpack_gob_blocks_in_y() as i32;
         let dst_gob_z = dst.memory_layout.unpack_gob_blocks_in_z() as i32;
 
-        let mut src_calculator = OffsetCalculator::new(
+        let ampere_gob = self.context.is_ampere();
+        let mut src_calculator = OffsetCalculator::new_with_order(
             src.width, src.height, src_stride, src_linear, src_gob_y, src_gob_z, src_bpp,
+            ampere_gob,
         );
         src_calculator.set_z(src_region_z);
 
-        let mut dst_calculator = OffsetCalculator::new(
+        let mut dst_calculator = OffsetCalculator::new_with_order(
             dst.width, dst.height, dst_stride, dst_linear, dst_gob_y, dst_gob_z, dst_bpp,
+            ampere_gob,
         );
         dst_calculator.set_z(dst_region_z);
 
@@ -498,22 +680,24 @@ impl<R: Renderer> DmaClass<R> {
                         target.set_data_linear(data)
                     } else {
                         let size_info = SizeInfo::new_linear(target.size() as i32);
-                        let data = layout_converter::convert_block_linear_to_linear_multilevel(
-                            src.width,
-                            src.height,
-                            src.depth.max(1),
-                            1,
-                            1,
-                            1,
-                            1,
-                            1,
-                            src_bpp,
-                            src_gob_y,
-                            src_gob_z,
-                            1,
-                            &size_info,
-                            src_span,
-                        );
+                        let data =
+                            layout_converter::convert_block_linear_to_linear_multilevel_with_order(
+                                src.width,
+                                src.height,
+                                src.depth.max(1),
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                src_bpp,
+                                src_gob_y,
+                                src_gob_z,
+                                1,
+                                &size_info,
+                                src_span,
+                                ampere_gob,
+                            );
                         target.set_data_linear(data)
                     };
                     if uploaded {
@@ -738,13 +922,14 @@ impl<R: Renderer> DmaClass<R> {
             let src_is_pitch = mm.get_kind(src_gpu_va).is_pitch();
             let dst_is_pitch = mm.get_kind(dst_gpu_va).is_pitch();
 
+            let ampere_gob = self.context.is_ampere();
             if !src_is_pitch && dst_is_pitch {
                 let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
                     .then(std::time::Instant::now);
                 if let Some((ref buffer_cache, ref texture_cache)) = caches {
                     flush_gpu_va_caches(mm, src_gpu_va, size, buffer_cache, texture_cache);
                 }
-                copy_gob_block_linear_to_linear(mm, src_gpu_va, dst_gpu_va, size);
+                copy_gob_block_linear_to_linear(mm, src_gpu_va, dst_gpu_va, size, ampere_gob);
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                     invalidate_gpu_va_caches(mm, dst_gpu_va, size, buffer_cache, texture_cache);
                 }
@@ -759,7 +944,7 @@ impl<R: Renderer> DmaClass<R> {
                 if let Some((ref buffer_cache, ref texture_cache)) = caches {
                     flush_gpu_va_caches(mm, src_gpu_va, size, buffer_cache, texture_cache);
                 }
-                copy_gob_linear_to_block_linear(mm, src_gpu_va, dst_gpu_va, size);
+                copy_gob_linear_to_block_linear(mm, src_gpu_va, dst_gpu_va, size, ampere_gob);
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                     invalidate_gpu_va_caches(mm, dst_gpu_va, size, buffer_cache, texture_cache);
                 }
@@ -887,6 +1072,7 @@ fn invalidate_gpu_va_caches<R: Renderer>(
     if size == 0 {
         return;
     }
+    texture_cache.invalidate_sparse_va_range(gpu_va, size);
     let range = mm.get_physical_regions(gpu_va, size);
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
@@ -907,6 +1093,7 @@ fn invalidate_texture_range_gpu_va<R: Renderer>(
     if size == 0 {
         return;
     }
+    texture_cache.invalidate_sparse_va_range(gpu_va, size);
     let range = mm.get_physical_regions(gpu_va, size);
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
@@ -1212,6 +1399,7 @@ fn copy_gob_block_linear_to_linear(
     src_gpu_va: u64,
     dst_gpu_va: u64,
     size: u64,
+    ampere_gob: bool,
 ) {
     if size == 0 {
         return;
@@ -1224,7 +1412,8 @@ fn copy_gob_block_linear_to_linear(
     if (src_gpu_va | dst_gpu_va | size) & 0xf == 0 {
         let mut offset = 0u64;
         while offset < size {
-            let src_addr = convert_gob_linear_to_block_linear_address(src_gpu_va + offset);
+            let src_addr =
+                convert_gob_linear_to_block_linear_address(src_gpu_va + offset, ampere_gob);
             let s = (src_addr - src_gob_start) as usize;
             let d = offset as usize;
             if s + 16 <= src_span.len() && d + 16 <= dst_buf.len() {
@@ -1235,7 +1424,8 @@ fn copy_gob_block_linear_to_linear(
     } else {
         let mut offset = 0u64;
         while offset < size {
-            let src_addr = convert_gob_linear_to_block_linear_address(src_gpu_va + offset);
+            let src_addr =
+                convert_gob_linear_to_block_linear_address(src_gpu_va + offset, ampere_gob);
             let s = (src_addr - src_gob_start) as usize;
             let d = offset as usize;
             if s < src_span.len() && d < dst_buf.len() {
@@ -1256,6 +1446,7 @@ fn copy_gob_linear_to_block_linear(
     src_gpu_va: u64,
     dst_gpu_va: u64,
     size: u64,
+    ampere_gob: bool,
 ) {
     if size == 0 {
         return;
@@ -1274,7 +1465,8 @@ fn copy_gob_linear_to_block_linear(
     if (src_gpu_va | dst_gpu_va | size) & 0xf == 0 {
         let mut offset = 0u64;
         while offset < size {
-            let dst_addr = convert_gob_linear_to_block_linear_address(dst_gpu_va + offset);
+            let dst_addr =
+                convert_gob_linear_to_block_linear_address(dst_gpu_va + offset, ampere_gob);
             let s = offset as usize;
             let d = (dst_addr - dst_gob_start) as usize;
             if s + 16 <= src_span.len() && d + 16 <= dst_buf.len() {
@@ -1285,7 +1477,8 @@ fn copy_gob_linear_to_block_linear(
     } else {
         let mut offset = 0u64;
         while offset < size {
-            let dst_addr = convert_gob_linear_to_block_linear_address(dst_gpu_va + offset);
+            let dst_addr =
+                convert_gob_linear_to_block_linear_address(dst_gpu_va + offset, ampere_gob);
             let s = offset as usize;
             let d = (dst_addr - dst_gob_start) as usize;
             if s < src_span.len() && d < dst_buf.len() {
@@ -1299,13 +1492,22 @@ fn copy_gob_linear_to_block_linear(
 
 /// Calculates the GOB block-linear address from a linear address.
 ///
-/// Maps: `y2 y1 y0 x5 x4 x3 x2 x1 x0` -> `x5 y2 y1 x4 y0 x3 x2 x1 x0`
-const fn convert_gob_linear_to_block_linear_address(address: u64) -> u64 {
-    (address & !0x1f0)
-        | ((address & 0x40) >> 2)
-        | ((address & 0x10) << 1)
-        | ((address & 0x180) >> 1)
-        | ((address & 0x20) << 3)
+/// - Maxwell (`ampere_gob == false`): `y2 y1 y0 x5 x4 x3 x2 x1 x0` -> `x5 y2 y1 x4 y0 x3 x2 x1 x0`
+/// - Ampere (`ampere_gob == true`):   `y2 y1 y0 x5 x4 x3 x2 x1 x0` -> `x5 y2 x4 y1 y0 x3 x2 x1 x0`
+const fn convert_gob_linear_to_block_linear_address(address: u64, ampere_gob: bool) -> u64 {
+    if ampere_gob {
+        (address & !0x1f0)
+            | ((address & 0x100) >> 1)
+            | ((address & 0x0c0) >> 2)
+            | ((address & 0x020) << 3)
+            | ((address & 0x010) << 2)
+    } else {
+        (address & !0x1f0)
+            | ((address & 0x40) >> 2)
+            | ((address & 0x10) << 1)
+            | ((address & 0x180) >> 1)
+            | ((address & 0x20) << 3)
+    }
 }
 
 // ===========================================================================
@@ -1321,29 +1523,51 @@ mod tests {
         // Low 4 bits should be preserved.
         for addr in 0u64..16 {
             assert_eq!(
-                convert_gob_linear_to_block_linear_address(addr),
+                convert_gob_linear_to_block_linear_address(addr, false),
                 addr,
-                "Low bits should pass through"
+                "Low bits should pass through (Maxwell)"
+            );
+            assert_eq!(
+                convert_gob_linear_to_block_linear_address(addr, true),
+                addr,
+                "Low bits should pass through (Ampere)"
             );
         }
     }
 
     #[test]
     fn gob_address_conversion_specific_values() {
-        // Verify bit shuffling for known patterns.
-        // addr = 0x1F0 = 0b_1_1111_0000
-        // y2=1, y1=1, y0=1, x5=1, x4=1 -> x5(1)=bit8, y2(1)=bit7, y1(1)=bit6, x4(1)=bit5, y0(1)=bit4
+        // Verify bit shuffling for known patterns (Maxwell and Ampere).
         let addr = 0x1F0u64;
-        let result = convert_gob_linear_to_block_linear_address(addr);
-        // Expected: (0 & ~0x1f0) | ((0x40)>>2=0x10) | ((0x10)<<1=0x20) | ((0x180)>>1=0xC0) | ((0x20)<<3=0x100)
-        assert_eq!(result, 0x10 | 0x20 | 0xC0 | 0x100);
+        assert_eq!(
+            convert_gob_linear_to_block_linear_address(addr, false),
+            0x10 | 0x20 | 0xC0 | 0x100
+        );
+        assert_eq!(
+            convert_gob_linear_to_block_linear_address(addr, true),
+            0x1F0
+        );
+        // Ampere swaps bits 5 and 6 relative to Maxwell: x4 (bit 4 -> bit 6), y1 (bit 7 -> bit 5).
+        assert_eq!(convert_gob_linear_to_block_linear_address(0x10, true), 0x40);
+        assert_eq!(convert_gob_linear_to_block_linear_address(0x80, true), 0x20);
+        assert_eq!(
+            convert_gob_linear_to_block_linear_address(0x10, false),
+            0x20
+        );
+        assert_eq!(
+            convert_gob_linear_to_block_linear_address(0x80, false),
+            0x40
+        );
     }
 
     #[test]
     fn gob_address_preserves_high_bits() {
         let addr = 0xFF00_0000_0000_0000u64;
-        let result = convert_gob_linear_to_block_linear_address(addr);
-        assert_eq!(result, addr);
+        assert_eq!(
+            convert_gob_linear_to_block_linear_address(addr, false),
+            addr
+        );
+        assert_eq!(convert_gob_linear_to_block_linear_address(addr, true), addr);
     }
 
     #[test]
@@ -1526,8 +1750,8 @@ mod tests {
         engine.state.state_mut().line_length_in = 8;
         engine.state.state_mut().line_count = 1;
 
-        // LaunchDma with SrcLinear | DstLinear (no MultiLineEnable for 1D path).
-        engine.dma_copy((1 << 7) | (1 << 8), None);
+        // LaunchDma with DataTransferType=NonPipelined (2) | SrcLinear | DstLinear.
+        engine.dma_copy(2 | (1 << 7) | (1 << 8), None);
 
         // Verify data was copied.
         let result = mm.get_span(0x2000, 8, false);
@@ -1614,7 +1838,7 @@ mod tests {
         engine.state.state_mut().line_length_in = 8;
         engine.state.state_mut().line_count = 1;
 
-        engine.dma_copy((1 << 7) | (1 << 8), None); // SrcLinear | DstLinear
+        engine.dma_copy(2 | (1 << 7) | (1 << 8), None); // NonPipelined | SrcLinear | DstLinear
 
         let result = mm.get_span(0x2000, 8, false);
         assert_eq!(

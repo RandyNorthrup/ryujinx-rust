@@ -16,9 +16,11 @@
 use std::collections::HashMap;
 
 use crate::enums::ShaderStage;
-use crate::ir::{Instruction, IoVariable, IrFunction, Operand, StorageKind};
+use crate::ir::{Instruction, IoVariable, IrFunction, Operand, Operation, StorageKind};
 use crate::translation::control_flow_graph::ControlFlowGraph;
-use crate::translation::emitter_context::{EmitterContext, argument, const_f, const_val, label};
+use crate::translation::emitter_context::{
+    EmitterContext, argument, const_f, const_val, label, local,
+};
 use crate::translation::helper_function_name::HelperFunctionName;
 
 // ---------------------------------------------------------------------------
@@ -111,6 +113,47 @@ impl HelperFunctionManager {
             return id;
         }
         let func = Self::generate_shuffle_function(name, subgroup_size);
+        let id = self.add_function(func);
+        self.function_ids.insert(key, id);
+        id
+    }
+
+    /// Gets or creates an `HMMA` warp-cooperative MMA helper for `variant`.
+    ///
+    /// `variant` bits: `bit 0 = f32_acc`, `bit 1 = size (0 -> k=8, 1 -> k=16)`.
+    pub fn get_or_create_hmma_function_id(&mut self, variant: i32, subgroup_size: i32) -> usize {
+        let key = HelperFunctionName::Hmma as i32 | (variant << 16);
+        if let Some(&id) = self.function_ids.get(&key) {
+            return id;
+        }
+        let func = generate_hmma(variant, subgroup_size);
+        let id = self.add_function(func);
+        self.function_ids.insert(key, id);
+        id
+    }
+
+    /// Gets or creates an `IMMA` warp-cooperative integer MMA helper for `variant`.
+    ///
+    /// `variant` bits: `bits 0..2 = size_idx (0: 8816, 1: 16816, 2: 16832)`,
+    /// `bit 2 = a_signed`, `bit 3 = b_signed`, `bit 4 = sat`.
+    pub fn get_or_create_imma_function_id(&mut self, variant: i32, subgroup_size: i32) -> usize {
+        let key = HelperFunctionName::Imma as i32 | (variant << 16);
+        if let Some(&id) = self.function_ids.get(&key) {
+            return id;
+        }
+        let func = generate_imma(variant, subgroup_size);
+        let id = self.add_function(func);
+        self.function_ids.insert(key, id);
+        id
+    }
+
+    /// Gets or creates the `MOVM.16.MT88` 8x8 warp-matrix transpose helper.
+    pub fn get_or_create_movm_function_id(&mut self, subgroup_size: i32) -> usize {
+        let key = HelperFunctionName::Movm as i32;
+        if let Some(&id) = self.function_ids.get(&key) {
+            return id;
+        }
+        let func = generate_movm(subgroup_size);
         let id = self.add_function(func);
         self.function_ids.insert(key, id);
         id
@@ -412,10 +455,27 @@ fn generate_shared_store(id: i32, bit_size: i32) -> IrFunction {
 
     let word_offset = ctx.shift_right_u32(offset, const_val(2));
     let bit_offset = get_bit_offset(&mut ctx, offset);
+    let mask = const_val(if bit_size == 8 { 0xff } else { 0xffff });
+    let clear_bits = ctx.shift_left(mask, bit_offset);
+    let clear_mask = ctx.bitwise_not(clear_bits);
+    let masked_val = ctx.bitwise_and(value, mask);
+    let insert_bits = ctx.shift_left(masked_val, bit_offset);
 
-    generate_shared_atomic_cas_loop(&mut ctx, word_offset, id, |ctx_inner, mem| {
-        ctx_inner.bitfield_insert(mem, value, bit_offset, const_val(bit_size))
-    });
+    // Lock-free disjoint byte/halfword update: avoids SIMT subgroup CAS-loop
+    // livelock/LICM stalls when all 32 warp lanes update adjacent bytes of the
+    // same 32-bit shared memory word (e.g. Ampere mesh ISBEWR.MAP.U8).
+    let _ = ctx.atomic_and(
+        StorageKind::SharedMemory,
+        const_val(id),
+        word_offset,
+        clear_mask,
+    );
+    let _ = ctx.atomic_or(
+        StorageKind::SharedMemory,
+        const_val(id),
+        word_offset,
+        insert_bits,
+    );
 
     ctx.return_void();
 
@@ -541,6 +601,268 @@ fn generate_shuffle_xor(subgroup_size: i32) -> IrFunction {
     build_function(ctx, "ShuffleXor", true, 3, 1)
 }
 
+// ---------------------------------------------------------------------------
+// Warp-cooperative Matrix Multiply-Add (Ampere HMMA / IMMA)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
+fn generate_hmma(variant: i32, subgroup_size: i32) -> IrFunction {
+    let f32_acc = (variant & 1) != 0;
+    let size = (variant >> 1) & 1;
+    let k: usize = if size == 1 { 16 } else { 8 };
+    let chunks: usize = k / 8;
+    let a_regs = k / 4;
+    let b_regs = k / 8;
+    let c_regs: usize = if f32_acc { 4 } else { 2 };
+    let c_base = (a_regs + b_regs) as i32;
+    let in_count = c_base + c_regs as i32;
+
+    let mut ctx = EmitterContext::new();
+    let lane = generate_load_subgroup_lane_id(&mut ctx, subgroup_size);
+    let t = ctx.bitwise_and(lane, const_val(3));
+    let t8 = ctx.shift_left(t, const_val(3));
+    let t8_p4 = ctx.bitwise_or(t8, const_val(4));
+
+    let mut acc = [const_val(0); 4];
+    for i in 0..4usize {
+        let row = i >> 1;
+        let c = i & 1;
+        acc[i] = if f32_acc {
+            argument(c_base + i as i32)
+        } else if c == 0 {
+            ctx.unpack_half_2x16_low(argument(c_base + row as i32))
+        } else {
+            ctx.unpack_half_2x16_high(argument(c_base + row as i32))
+        };
+    }
+
+    // Unroll K=8/K=16 tiles in pure SSA using compile-time constant
+    // `QuadBroadcast` for A (`src_a = (lane & ~3) + j`) and compact dynamic
+    // `Shuffle` for B (`src_b = (lane & 3) * 8 + {0,4} + j`), avoiding local
+    // allocas, loop branches, and redundant intermediate FP16 roundings.
+    for chunk in 0..chunks {
+        let a0_arg = argument((chunk * 2) as i32);
+        let a1_arg = argument((chunk * 2 + 1) as i32);
+        let b_arg = argument((a_regs + chunk) as i32);
+
+        for j in 0..4i32 {
+            let va0 = ctx.shuffle_quad_broadcast(a0_arg, const_val(j));
+            let va1 = ctx.shuffle_quad_broadcast(a1_arg, const_val(j));
+            let a00 = ctx.unpack_half_2x16_low(va0);
+            let a01 = ctx.unpack_half_2x16_high(va0);
+            let a10 = ctx.unpack_half_2x16_low(va1);
+            let a11 = ctx.unpack_half_2x16_high(va1);
+
+            let src_b0 = if j == 0 {
+                t8
+            } else {
+                ctx.bitwise_or(t8, const_val(j))
+            };
+            let shuf_b0 = generate_subgroup_shuffle_index(&mut ctx, src_b0, subgroup_size);
+            let vb0 = ctx.shuffle(b_arg, shuf_b0);
+            let src_b1 = if j == 0 {
+                t8_p4
+            } else {
+                ctx.bitwise_or(t8_p4, const_val(j))
+            };
+            let shuf_b1 = generate_subgroup_shuffle_index(&mut ctx, src_b1, subgroup_size);
+            let vb1 = ctx.shuffle(b_arg, shuf_b1);
+
+            let b00 = ctx.unpack_half_2x16_low(vb0);
+            let b01 = ctx.unpack_half_2x16_high(vb0);
+            let b10 = ctx.unpack_half_2x16_low(vb1);
+            let b11 = ctx.unpack_half_2x16_high(vb1);
+
+            let a_pairs = [(a00, a01), (a10, a11)];
+            let b_pairs = [(b00, b01), (b10, b11)];
+            for i in 0..4usize {
+                let (a_lo, a_hi) = a_pairs[i >> 1];
+                let (b_lo, b_hi) = b_pairs[i & 1];
+                let m0 = ctx.fp_fused_multiply_add(a_lo, b_lo, acc[i], Instruction::FP32);
+                acc[i] = ctx.fp_fused_multiply_add(a_hi, b_hi, m0, Instruction::FP32);
+            }
+        }
+
+        // Ampere `HMMA.16816.F16` rounds the intermediate accumulator to FP16
+        // between the two K=8 sub-tiles.
+        if !f32_acc && chunks == 2 && chunk == 0 {
+            for row in 0..2usize {
+                let packed = ctx.pack_half_2x16(acc[row * 2], acc[row * 2 + 1]);
+                acc[row * 2] = ctx.unpack_half_2x16_low(packed);
+                acc[row * 2 + 1] = ctx.unpack_half_2x16_high(packed);
+            }
+        }
+    }
+
+    let results: Vec<Operand> = if f32_acc {
+        acc.to_vec()
+    } else {
+        (0..2usize)
+            .map(|row| ctx.pack_half_2x16(acc[row * 2], acc[row * 2 + 1]))
+            .collect()
+    };
+
+    ctx.add_operation(Operation::new(Instruction::RETURN, 0, Vec::new(), results));
+
+    let name = match (k, f32_acc) {
+        (8, false) => "Hmma1688F16",
+        (8, true) => "Hmma1688F32",
+        (16, false) => "Hmma16816F16",
+        _ => "Hmma16816F32",
+    };
+    build_function_vec(ctx, name, c_regs as u8, in_count, 0)
+}
+
+#[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
+fn generate_imma(variant: i32, subgroup_size: i32) -> IrFunction {
+    let size_idx = variant & 3;
+    let a_signed = (variant & 4) != 0;
+    let b_signed = (variant & 8) != 0;
+    let sat = (variant & 16) != 0;
+    let rows: usize = if size_idx == 0 { 1 } else { 2 };
+    let chunks: usize = if size_idx == 2 { 2 } else { 1 };
+    let a_regs = chunks * rows;
+    let b_regs = chunks;
+    let c_regs = rows * 2;
+    let c_base = (a_regs + b_regs) as i32;
+    let in_count = c_base + c_regs as i32;
+
+    let mut ctx = EmitterContext::new();
+    let lane = generate_load_subgroup_lane_id(&mut ctx, subgroup_size);
+    let g_base = ctx.bitwise_and(lane, const_val(!3));
+    let lane_m3 = ctx.bitwise_and(lane, const_val(3));
+    let col_base = ctx.shift_left(lane_m3, const_val(3));
+
+    let col_base_p4 = ctx.bitwise_or(col_base, const_val(4));
+
+    let extract_byte = |c: &mut EmitterContext, word: Operand, i: i32, signed: bool| -> Operand {
+        if signed {
+            c.bitfield_extract_s32(word, const_val(8 * i), const_val(8))
+        } else {
+            c.bitfield_extract_u32(word, const_val(8 * i), const_val(8))
+        }
+    };
+
+    let sums: Vec<Operand> = (0..c_regs)
+        .map(|_| {
+            let s = local();
+            ctx.copy_to(s, const_val(0));
+            s
+        })
+        .collect();
+
+    let iters = (chunks * 4) as i32;
+    let step = local();
+    ctx.copy_to(step, const_val(0));
+    let lbl_loop = label();
+    ctx.mark_label(lbl_loop);
+
+    let j = ctx.bitwise_and(step, const_val(3));
+    let (a_args, b_arg) = if chunks == 2 {
+        let hi = ctx.i_compare_greater_or_equal(step, const_val(4));
+        let a_vec: Vec<Operand> = (0..rows)
+            .map(|row| {
+                ctx.conditional_select(hi, argument((rows + row) as i32), argument(row as i32))
+            })
+            .collect();
+        let b_sel =
+            ctx.conditional_select(hi, argument((a_regs + 1) as i32), argument(a_regs as i32));
+        (a_vec, b_sel)
+    } else {
+        let a_vec: Vec<Operand> = (0..rows).map(|row| argument(row as i32)).collect();
+        (a_vec, argument(a_regs as i32))
+    };
+
+    let src_a = ctx.bitwise_or(g_base, j);
+    let shuf_a = generate_subgroup_shuffle_index(&mut ctx, src_a, subgroup_size);
+    let mut a_bytes = [[const_val(0); 4]; 2];
+    for row in 0..rows {
+        let v = ctx.shuffle(a_args[row], shuf_a);
+        for bi in 0..4usize {
+            a_bytes[row][bi] = extract_byte(&mut ctx, v, bi as i32, a_signed);
+        }
+    }
+
+    let src_b0 = ctx.bitwise_or(col_base, j);
+    let shuf_b0 = generate_subgroup_shuffle_index(&mut ctx, src_b0, subgroup_size);
+    let vb0 = ctx.shuffle(b_arg, shuf_b0);
+    let src_b1 = ctx.bitwise_or(col_base_p4, j);
+    let shuf_b1 = generate_subgroup_shuffle_index(&mut ctx, src_b1, subgroup_size);
+    let vb1 = ctx.shuffle(b_arg, shuf_b1);
+    let mut b_bytes = [[const_val(0); 4]; 2];
+    for bi in 0..4usize {
+        b_bytes[0][bi] = extract_byte(&mut ctx, vb0, bi as i32, b_signed);
+        b_bytes[1][bi] = extract_byte(&mut ctx, vb1, bi as i32, b_signed);
+    }
+
+    for i in 0..c_regs {
+        let row = i >> 1;
+        let c = i & 1;
+        let mut s = sums[i];
+        for bi in 0..4usize {
+            let prod = ctx.i_multiply(a_bytes[row][bi], b_bytes[c][bi]);
+            s = ctx.i_add(s, prod);
+        }
+        ctx.copy_to(sums[i], s);
+    }
+
+    let step_next = ctx.i_add(step, const_val(1));
+    ctx.copy_to(step, step_next);
+    let cont = ctx.i_compare_less(step, const_val(iters));
+    ctx.branch_if_true(lbl_loop, cont);
+
+    let mut results = Vec::with_capacity(c_regs);
+    for i in 0..c_regs {
+        let sum = sums[i];
+        let acc = argument(c_base + i as i32);
+        let mut d = ctx.i_add(acc, sum);
+        if sat {
+            let xor_as = ctx.bitwise_exclusive_or(acc, sum);
+            let same_sign = ctx.bitwise_not(xor_as);
+            let xor_acc_dst = ctx.bitwise_exclusive_or(acc, d);
+            let ov_bits = ctx.bitwise_and(same_sign, xor_acc_dst);
+            let over = ctx.i_compare_less(ov_bits, const_val(0));
+            let acc_neg = ctx.i_compare_less(acc, const_val(0));
+            let clamp = ctx.conditional_select(acc_neg, const_val(i32::MIN), const_val(i32::MAX));
+            d = ctx.conditional_select(over, clamp, d);
+        }
+        results.push(d);
+    }
+
+    ctx.add_operation(Operation::new(Instruction::RETURN, 0, Vec::new(), results));
+
+    let name = format!("Imma_{variant}");
+    build_function_vec(ctx, &name, c_regs as u8, in_count, 0)
+}
+
+#[allow(clippy::many_single_char_names)]
+fn generate_movm(subgroup_size: i32) -> IrFunction {
+    let mut ctx = EmitterContext::new();
+    let src = argument(0);
+    let lane = generate_load_subgroup_lane_id(&mut ctx, subgroup_size);
+    let r = ctx.shift_right_u32(lane, const_val(2));
+    let t = ctx.bitwise_and(lane, const_val(3));
+
+    let mut h = [const_val(0); 2];
+    for j in 0..2i32 {
+        let t2 = ctx.shift_left(t, const_val(1));
+        let c = ctx.i_add(t2, const_val(j));
+        let c4 = ctx.shift_left(c, const_val(2));
+        let r_div2 = ctx.shift_right_u32(r, const_val(1));
+        let src_lane = ctx.i_add(c4, r_div2);
+        let shuf_idx = generate_subgroup_shuffle_index(&mut ctx, src_lane, subgroup_size);
+        let v = ctx.shuffle(src, shuf_idx);
+        let r_odd = ctx.bitwise_and(r, const_val(1));
+        let bit_pos = ctx.shift_left(r_odd, const_val(4));
+        h[j as usize] = ctx.bitfield_extract_u32(v, bit_pos, const_val(16));
+    }
+    let hi = ctx.shift_left(h[1], const_val(16));
+    let result = ctx.bitwise_or(h[0], hi);
+    ctx.return_val(result);
+
+    build_function(ctx, "Movm", true, 1, 0)
+}
+
 // ===========================================================================
 // Shared helpers
 // ===========================================================================
@@ -590,7 +912,12 @@ fn generate_shared_atomic_cas_loop(
 
     ctx.mark_label(lbl_loop_head);
 
-    let old_value = ctx.load_binding_1(StorageKind::SharedMemory, id, word_offset);
+    let old_value = ctx.atomic_or(
+        StorageKind::SharedMemory,
+        const_val(id),
+        word_offset,
+        const_val(0),
+    );
     let new_value = op_callback(ctx, old_value);
 
     let cas_result = ctx.atomic_compare_and_swap(
@@ -619,11 +946,28 @@ fn build_function(
     out_arguments_count: i32,
 ) -> IrFunction {
     let cfg = ControlFlowGraph::create(ctx.get_operations());
-    IrFunction {
-        blocks: cfg.blocks,
-        name: name.to_string(),
+    IrFunction::new(
+        cfg.blocks,
+        name.to_string(),
         returns_value,
         in_arguments_count,
         out_arguments_count,
-    }
+    )
+}
+
+fn build_function_vec(
+    ctx: EmitterContext,
+    name: &str,
+    return_components: u8,
+    in_arguments_count: i32,
+    out_arguments_count: i32,
+) -> IrFunction {
+    let cfg = ControlFlowGraph::create(ctx.get_operations());
+    IrFunction::with_return_components(
+        cfg.blocks,
+        name.to_string(),
+        return_components,
+        in_arguments_count,
+        out_arguments_count,
+    )
 }

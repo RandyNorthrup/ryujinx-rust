@@ -54,7 +54,8 @@ use ryujinx_horizon::sf::server::ServerManager;
 use ryujinx_kernel::kernel::{GuestContext, KernelContext};
 use ryujinx_kernel::memory::{
     KMemoryPermission, MemoryState, PAGE_SIZE, program_address_space_layout_32,
-    program_address_space_layout_64_deprecated_with_dram, program_address_space_layout_with_dram,
+    program_address_space_layout_64_deprecated_with_dram, program_address_space_layout_switch2,
+    program_address_space_layout_with_dram,
 };
 use ryujinx_kernel::process::KProcessCapabilities;
 use ryujinx_kernel::threading::{KThread, KTimeManager, ThreadId};
@@ -92,9 +93,13 @@ const NAMED_PORT_NOT_FOUND: u32 = u32::from_ne_bytes(
 /// Title id reported for the loaded sysmodule's kernel process (a generic program
 /// id; a real multi-process boot uses each title's own id).
 const SYSMODULE_TITLE_ID: u64 = 0x0100_0000_0000_8000;
-/// CPU cores the kernel schedules the sysmodule's threads across (the Switch has
-/// four application cores).
+/// CPU cores the kernel schedules the sysmodule's threads across (Switch 1 has
+/// four cores; Switch 2 `Ounce` exposes six application cores `0..=5`).
 const GUEST_CORES: usize = 4;
+const SWITCH2_GUEST_CORES: usize = 6;
+const MAX_GUEST_CORES: usize = ryujinx_kernel::constants::MAX_CPU_CORES_COUNT;
+/// Lower bound of Switch 2 (`Ounce`) application title IDs (`0x0400_0000_0000_0000`).
+const SWITCH2_TITLE_ID_BASE: u64 = 0x0400_0000_0000_0000;
 /// Default scheduling priority for the sysmodule's main thread.
 const MAIN_THREAD_PRIORITY: usize = 44;
 
@@ -288,11 +293,29 @@ impl SysmoduleExecutor {
     #[allow(clippy::too_many_lines)]
     pub fn load_with_dram_gib(image: &ProgramImage, dram_gib: u32) -> Self {
         let is_64bit = image.is_64bit;
-        let memory_12gib = dram_gib >= 12;
         let title_id = if image.title_id != 0 {
             image.title_id
         } else {
             SYSMODULE_TITLE_ID
+        };
+        let is_switch2 = title_id >= SWITCH2_TITLE_ID_BASE;
+        ryujinx_common::performance_counter::PerformanceCounter::set_system_tick_frequency(
+            if is_switch2 {
+                ryujinx_common::performance_counter::SWITCH2_CNTFRQ_HZ
+            } else {
+                ryujinx_common::performance_counter::SWITCH_CNTFRQ_HZ
+            },
+        );
+        let effective_dram_gib = if is_switch2 {
+            dram_gib.max(12)
+        } else {
+            dram_gib
+        };
+        let memory_12gib = effective_dram_gib >= 12;
+        let guest_cores = if is_switch2 {
+            SWITCH2_GUEST_CORES
+        } else {
+            GUEST_CORES
         };
         // A layout whose code region is sized to the image; the JIT space (raw
         // backing access) and the kernel process (the page table) share it.
@@ -300,7 +323,9 @@ impl SysmoduleExecutor {
         // for early 64-bit games (e.g. BotW v1.0.0) whose SDK truncates HIPC
         // buffer descriptor addresses to 36 bits.
         let is_64bit_deprecated = is_64bit && image.address_space_type == 1;
-        let layout = if is_64bit_deprecated {
+        let layout = if is_switch2 && is_64bit {
+            program_address_space_layout_switch2(image.size())
+        } else if is_64bit_deprecated {
             program_address_space_layout_64_deprecated_with_dram(image.size(), memory_12gib)
         } else if is_64bit {
             program_address_space_layout_with_dram(image.size(), memory_12gib)
@@ -327,7 +352,7 @@ impl SysmoduleExecutor {
         } else {
             usize::from(image.main_thread_priority)
         };
-        let default_core = usize::from(image.main_thread_core).min(GUEST_CORES - 1);
+        let default_core = usize::from(image.main_thread_core).min(guest_cores - 1);
         tracing::debug!(
             title_id = format_args!("{title_id:016x}"),
             main_priority,
@@ -355,8 +380,8 @@ impl SysmoduleExecutor {
         // A kernel process for this guest, its page table bound to the same
         // backing store the JIT executes against (and the same layout). Its main
         // thread is the context SVCs run under, and its handle is what X1 holds.
-        let mut kernel = KernelContext::with_dram_gib(GUEST_CORES, dram_gib);
-        let capabilities = parse_process_capabilities(image);
+        let mut kernel = KernelContext::with_dram_gib(guest_cores, effective_dram_gib);
+        let capabilities = parse_process_capabilities(image, is_switch2);
         let pid = kernel
             .create_process_with_backend_and_layout(
                 title_id,
@@ -593,22 +618,30 @@ struct ShmemMapping {
 
 /// Parse the NPDM kernel capabilities (`ACI0`), or fall back to a permissive
 /// default for bare-`NSO` test images with no manifest.
-fn parse_process_capabilities(image: &ProgramImage) -> KProcessCapabilities {
+fn parse_process_capabilities(image: &ProgramImage, is_switch2: bool) -> KProcessCapabilities {
     let mut capabilities = KProcessCapabilities::default();
+    let default_core_mask: u64 = if is_switch2 { 0x3f } else { 0xf };
     if image.kernel_capabilities.is_empty() {
         capabilities.svc_access_mask.fill(0xff);
-        capabilities.allowed_cpu_cores_mask = 0xf;
+        capabilities.allowed_cpu_cores_mask = default_core_mask;
         capabilities.allowed_thread_prios_mask = u64::MAX;
-    } else if let Err(err) = capabilities.parse_user(&image.kernel_capabilities) {
-        tracing::warn!(
-            "Failed to parse NPDM kernel capabilities ({err:?}); falling back to permissive capabilities"
-        );
-        capabilities.svc_access_mask.fill(0xff);
-        if capabilities.allowed_cpu_cores_mask == 0 {
-            capabilities.allowed_cpu_cores_mask = 0xf;
-        }
-        if capabilities.allowed_thread_prios_mask == 0 {
-            capabilities.allowed_thread_prios_mask = u64::MAX;
+    } else {
+        let parse_res = if is_switch2 {
+            capabilities.parse_user_with_max_cores(&image.kernel_capabilities, 8)
+        } else {
+            capabilities.parse_user(&image.kernel_capabilities)
+        };
+        if let Err(err) = parse_res {
+            tracing::warn!(
+                "Failed to parse NPDM kernel capabilities ({err:?}); falling back to permissive capabilities"
+            );
+            capabilities.svc_access_mask.fill(0xff);
+            if capabilities.allowed_cpu_cores_mask == 0 {
+                capabilities.allowed_cpu_cores_mask = default_core_mask;
+            }
+            if capabilities.allowed_thread_prios_mask == 0 {
+                capabilities.allowed_thread_prios_mask = u64::MAX;
+            }
         }
     }
     capabilities
@@ -692,7 +725,15 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
             }
             env.ctx.set_x(0, u64::from(outcome.result));
             zero_a32_tail_regs(env.ctx, env.is_64bit, 1);
-            if outcome.defer_sleep_ns > 0 {
+            if let Some(wait_event) = outcome.defer_wait_event {
+                let timed = outcome.defer_sleep_ns > 0;
+                if env
+                    .kernel
+                    .wait_on_readable_event(env.tid, wait_event.readable(), timed)
+                {
+                    env.ipc_defer_sleep_ns = outcome.defer_sleep_ns;
+                }
+            } else if outcome.defer_sleep_ns > 0 {
                 env.kernel.sleep_thread_timed(env.tid);
                 env.ipc_defer_sleep_ns = outcome.defer_sleep_ns;
             }
@@ -1361,6 +1402,10 @@ struct ThreadActivityState {
     /// or [`NO_HELD_CORE`] when parked / in SVC / compiling.
     held_core: AtomicU8,
     is_paused: AtomicBool,
+    /// Set once this thread has completed at least one blocking/yielding SVC or
+    /// exited, distinguishing freshly-spawned threads waiting for their first
+    /// CPU slice on a shared core from steady-state background threads.
+    has_blocked_once: AtomicBool,
     /// Guest TLS / IPC buffer address (`TPIDRRO_EL0`) for Horizon OS
     /// `UserDisableCount` (`+0x100`) and `UserInterruptFlag` (`+0x102`).
     ipc_buffer: u64,
@@ -1373,6 +1418,7 @@ impl ThreadActivityState {
             sched_flags: AtomicU8::new(SCHED_FLAG_NOT_SELECTED),
             held_core: AtomicU8::new(NO_HELD_CORE),
             is_paused: AtomicBool::new(false),
+            has_blocked_once: AtomicBool::new(false),
             ipc_buffer,
             snapshot: Mutex::new(ThreadContextSnapshot::default()),
         }
@@ -1383,11 +1429,11 @@ impl ThreadActivityState {
 /// SVCs, `KTimeManager` timeouts, `tick_services`, and thread startup/exit.
 #[derive(Clone)]
 struct SchedNotify {
-    /// Currently selected guest `ThreadId` per virtual core `0..4`, or [`NO_SELECTED_TID`].
-    selected_cores: Arc<[AtomicU32; 4]>,
+    /// Currently selected guest `ThreadId` per virtual core `0..MAX_GUEST_CORES`, or [`NO_SELECTED_TID`].
+    selected_cores: Arc<[AtomicU32; MAX_GUEST_CORES]>,
     /// Per-virtual-core mutual-exclusion gates ensuring zero concurrent guest
     /// execution overlap between two threads assigned to the same virtual core.
-    core_slots: Arc<[CoreSlot; 4]>,
+    core_slots: Arc<[CoreSlot; MAX_GUEST_CORES]>,
     /// Per-thread scheduler & cooperative pause state.
     thread_activity: Arc<Mutex<HashMap<ThreadId, Arc<ThreadActivityState>>>>,
     /// Host-thread handles by guest thread id, for unparking.
@@ -1417,7 +1463,7 @@ impl SchedNotify {
         None
     }
 
-    fn selected_snapshot(&self) -> [Option<ThreadId>; 4] {
+    fn selected_snapshot(&self) -> [Option<ThreadId>; MAX_GUEST_CORES] {
         std::array::from_fn(|c| {
             let v = self.selected_cores[c].load(Ordering::Acquire);
             (v != NO_SELECTED_TID).then_some(v)
@@ -1436,7 +1482,7 @@ impl SchedNotify {
 /// waking any newly-selected thread waiting to enter that core.
 fn release_held_core(notify: &SchedNotify, tid: ThreadId, activity: &ThreadActivityState) {
     let c = activity.held_core.swap(NO_HELD_CORE, Ordering::AcqRel);
-    if (c as usize) < 4 {
+    if (c as usize) < MAX_GUEST_CORES {
         let slot = &notify.core_slots[c as usize];
         let mut owner = slot.owner.lock().expect("core_slot");
         if *owner == Some(tid) {
@@ -1461,7 +1507,7 @@ fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) {
     for (&other_tid, act) in activity_map.iter() {
         if let Some(target_core) = selected.iter().position(|&s| s == Some(other_tid)) {
             let held = act.held_core.load(Ordering::Acquire);
-            if held < 4 && usize::from(held) != target_core {
+            if usize::from(held) < MAX_GUEST_CORES && usize::from(held) != target_core {
                 act.sched_flags
                     .fetch_or(SCHED_FLAG_MIGRATE, Ordering::Release);
             }
@@ -4247,7 +4293,7 @@ fn service_threaded_svc(
         // Mirror C# `Syscall.GetCurrentProcessorNumber` (`Horizon.CurrentThread.CurrentCore`):
         // report the virtual core this thread is *actually executing on* (`held_core`),
         // not `KThread.active_core` which may already reflect a pending migration.
-        let core = if held_core < 4 {
+        let core = if usize::from(held_core) < MAX_GUEST_CORES {
             u64::from(held_core)
         } else {
             shared
@@ -4303,9 +4349,9 @@ fn service_threaded_svc(
     // Whether the SVC handler descheduled or terminated this thread. Captured
     // while the kernel lock is still held, so no concurrent signal can race the
     // observation -- the basis for deciding to park and to finalise the wait result.
-    let blocked_after_svc;
+    let mut blocked_after_svc;
     let terminated_after_svc;
-    let schedule_timeout;
+    let mut schedule_timeout;
     let is_terminal;
     let mut newly_pinned_in_svc = false;
     let new_threads: Vec<ThreadId>;
@@ -4323,7 +4369,7 @@ fn service_threaded_svc(
                 );
             }
         } else if user_preemption_disabled {
-            let pin_core = if held_core < 4 {
+            let pin_core = if usize::from(held_core) < MAX_GUEST_CORES {
                 usize::from(held_core)
             } else {
                 kernel.thread(tid).map_or(0, |t| t.active_core)
@@ -4397,6 +4443,45 @@ fn service_threaded_svc(
             // releasing `kernel`, instead of waiting up to 1-5 ms for the
             // coordinator tick.
             let _ = kernel.reconcile_sync_waits();
+            // On real Horizon OS, `svcSendSyncRequest` blocks the caller while the
+            // remote sysmodule handles the IPC, allowing any lower-priority runnable
+            // thread pinned to the same core to run during the IPC round-trip. When
+            // a freshly-started worker thread shares this core and hasn't had its
+            // first run yet (e.g. *Mario Tennis Fever* spawning a core-0 worker
+            // reading stack args before `nn::ro::Initialize` IPCs), briefly yield
+            // this core during the IPC so the worker can initialize safely.
+            if !blocked_after_svc
+                && !terminated_after_svc
+                && !is_terminal
+                && !user_preemption_disabled
+                && raw_wait_timeout == 0
+                && !shared.stop.load(Ordering::Acquire)
+            {
+                if let Some(other_tid) = kernel.other_runnable_on_same_core(tid) {
+                    let other_never_blocked = shared
+                        .thread_activity
+                        .lock()
+                        .expect("thread_activity")
+                        .get(&other_tid)
+                        .is_none_or(|a| !a.has_blocked_once.load(Ordering::Acquire));
+                    if other_never_blocked {
+                        kernel.sleep_thread_timed(tid);
+                        blocked_after_svc = true;
+                        schedule_timeout = true;
+                        let wait_gen = kernel.current_wait_generation(tid);
+                        shared.time_manager.schedule_future_invocation_gen(
+                            tid,
+                            wait_gen,
+                            Duration::from_millis(5),
+                        );
+                    }
+                }
+            }
+        }
+        if blocked_after_svc || terminated_after_svc {
+            if let Some(ref act) = my_activity {
+                act.has_blocked_once.store(true, Ordering::Release);
+            }
         }
         if !is_readonly_nonblocking_svc || newly_pinned_in_svc {
             reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
@@ -5111,7 +5196,10 @@ fn maybe_dump_terminate_chain(
 ) {
     /// `IApplicationFunctions::SetTerminateResult` command id.
     const SET_TERMINATE_RESULT: u32 = 22;
-    if std::env::var_os("RYUJINX_TERMINATE_CHAIN").is_none() {
+    let watch_cmd: Option<u32> = std::env::var("RYUJINX_IPC_BT_CMD")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    if std::env::var_os("RYUJINX_TERMINATE_CHAIN").is_none() && watch_cmd.is_none() {
         return;
     }
     let mut request = vec![0u8; 0x100];
@@ -5122,19 +5210,36 @@ fn maybe_dump_terminate_chain(
         return;
     };
     let (object, command) = cmif_in_command(&message.raw_data);
-    if command != SET_TERMINATE_RESULT {
+    let matches_terminate =
+        std::env::var_os("RYUJINX_TERMINATE_CHAIN").is_some() && command == SET_TERMINATE_RESULT;
+    let matches_watch = watch_cmd == Some(command) && object.is_none();
+    if !matches_terminate && !matches_watch {
         return;
     }
     eprintln!(
-        "[terminate-chain] SetTerminateResult (obj={object:?}) call chain (lr={:#x}):",
+        "[ipc-chain] cmd={command} (obj={object:?}) call chain (lr={:#x}):",
         ctx.get_x(30)
     );
     dump_fp_call_chain(
-        "[terminate-chain]",
+        "[ipc-chain]",
         space,
         space.native_memory_base(),
         ctx.get_x(29),
     );
+    if let Ok(vas) = std::env::var("RYUJINX_IPC_DUMP_VA") {
+        for tok in vas.split(',') {
+            if let Ok(va) = u64::from_str_radix(tok.trim().trim_start_matches("0x"), 16) {
+                let words: Vec<String> = (0..8)
+                    .map(|i| {
+                        let lo = u64::from(space.read_u32(va + i * 8));
+                        let hi = u64::from(space.read_u32(va + i * 8 + 4));
+                        format!("{:#018x}", lo | (hi << 32))
+                    })
+                    .collect();
+                eprintln!("[ipc-dump] {va:#x}: {}", words.join(" "));
+            }
+        }
+    }
 }
 
 fn trace_guest_break_chain(ctx: &NativeContext, space: &HostMappedAddressSpace) {
@@ -5271,7 +5376,7 @@ fn try_pin_held_core_if_preemption_disabled(
     activity: &ThreadActivityState,
     held_core: u8,
 ) -> bool {
-    if held_core >= 4
+    if usize::from(held_core) >= MAX_GUEST_CORES
         || read_user_disable_count(
             shared.memory_base,
             shared.addr_space_size,
@@ -5352,7 +5457,7 @@ fn acquire_selected_core_or_park(
             }
             continue;
         }
-        if usize::from(cur_held) < 4 {
+        if usize::from(cur_held) < MAX_GUEST_CORES {
             if (flags & SCHED_FLAG_ACTIVITY_PAUSE) == 0
                 && try_pin_held_core_if_preemption_disabled(shared, tid, activity, cur_held)
             {

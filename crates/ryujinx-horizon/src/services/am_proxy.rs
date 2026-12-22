@@ -34,6 +34,7 @@ use crate::services::am_controllers::{
 };
 use crate::services::am_storage::IStorage;
 use crate::services::display::{DisplayManager, SharedDisplay};
+use crate::services::gsv::{GsvBridge, NvDrvFactory};
 use crate::sf::event::ServiceEvent;
 use crate::sf::memory::ServiceMemory;
 use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
@@ -119,6 +120,8 @@ pub struct AppletProxyState {
     cache_storage_data_and_journal_size_max: i64,
     applet_resource_user_id: u64,
     displays: SharedDisplay,
+    nvdrv_factory: Option<NvDrvFactory>,
+    gsv_bridge: Option<Arc<GsvBridge>>,
     /// The system-wide applet screenshot capture buffer, shared by every
     /// `IDisplayController` this proxy state vends (upstream's single
     /// `AppletCaptureBufferTransfer`).
@@ -149,6 +152,8 @@ impl AppletProxyState {
             // A standalone proxy gets its own compositor; a real boot shares one
             // with `vi` via `with_displays`.
             displays: Arc::new(Mutex::new(DisplayManager::new())),
+            nvdrv_factory: None,
+            gsv_bridge: None,
             capture_buffer: applet_capture_buffer(),
             save_data: Arc::new(crate::services::save_data::SaveDataStore::new(
                 crate::services::save_data::default_data_root(),
@@ -170,6 +175,20 @@ impl AppletProxyState {
     #[must_use]
     pub fn with_displays(mut self, displays: SharedDisplay) -> Self {
         self.displays = displays;
+        self
+    }
+
+    /// Share the host's `nvdrv` session factory with Switch 2 `GSV` sessions.
+    #[must_use]
+    pub fn with_nvdrv_factory(mut self, factory: NvDrvFactory) -> Self {
+        self.nvdrv_factory = Some(factory);
+        self
+    }
+
+    /// Share the host's Switch 2 [`GsvBridge`] with `GSV` sessions.
+    #[must_use]
+    pub fn with_gsv_bridge(mut self, bridge: Arc<GsvBridge>) -> Self {
+        self.gsv_bridge = Some(bridge);
         self
     }
 
@@ -265,7 +284,14 @@ impl AppletProxyState {
     }
 
     fn self_controller(&self) -> Box<dyn IpcService> {
-        Box::new(ISelfController::new(Arc::clone(&self.displays)))
+        let mut ctrl = ISelfController::new(Arc::clone(&self.displays));
+        if let Some(ref factory) = self.nvdrv_factory {
+            ctrl = ctrl.with_nvdrv_factory(Arc::clone(factory));
+        }
+        if let Some(ref bridge) = self.gsv_bridge {
+            ctrl = ctrl.with_gsv_bridge(Arc::clone(bridge));
+        }
+        Box::new(ctrl)
     }
 
     fn display_controller(&self) -> Box<dyn IpcService> {
@@ -311,8 +337,8 @@ impl IApplicationProxyService {
 impl IpcService for IApplicationProxyService {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            // OpenApplicationProxy / OpenSystemApplicationProxy.
-            0 => vend(
+            // OpenApplicationProxy (0) and Switch 2 (`Ounce`) variant (10).
+            0 | 10 => vend(
                 &mut self.pending,
                 Box::new(IApplicationProxy::new(self.state.clone())),
             ),
@@ -566,6 +592,61 @@ impl IApplicationProxy {
     }
 }
 
+/// `IPerformanceFunctions` -- Switch 2 (`Ounce`) CPU overclock query/control
+/// interface vended by `IApplicationProxy` command 40.
+#[derive(Default)]
+pub struct IPerformanceFunctions {
+    cpu_overclock_enabled: bool,
+}
+
+impl IpcService for IPerformanceFunctions {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // IsCpuOverclockEnabled() -> bool.
+            0 => ServiceReply::ok(vec![u8::from(self.cpu_overclock_enabled)]),
+            // SetCpuOverclockEnabled(bool).
+            1 => {
+                self.cpu_overclock_enabled = ctx.input.first().is_some_and(|&b| b != 0);
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
+/// `IGraphicsScalingParametersFunctions` -- Switch 2 (`Ounce`) dynamic
+/// graphics scaling parameters interface vended by `IApplicationProxy`
+/// command 60 (`GetGraphicsScalingParametersFunctions`).
+#[derive(Default)]
+pub struct IGraphicsScalingParametersFunctions {
+    notify_enabled: bool,
+}
+
+impl IpcService for IGraphicsScalingParametersFunctions {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // GetGraphicsScalingParameters() -> (u32 scale_percent, u32 unk1, u32 unk2).
+            // The Switch 2 SDK (`nn::oe::GetCurrentGraphicsScale`) validates
+            // the first word as 10, 20, or 30 (scale 0/1/2) and aborts otherwise.
+            10 => {
+                let mut out = Vec::with_capacity(12);
+                out.extend_from_slice(&10u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                ServiceReply::ok(out)
+            }
+            // Debug scaling overrides (1000..=1040): acknowledged no-ops.
+            1000 | 1010 | 1020 | 1030 | 1040 => ServiceReply::ok(vec![]),
+            // SetGraphicsScaleChangedNotificationEnabled(bool).
+            1050 => {
+                self.notify_enabled = ctx.input.first().is_some_and(|&b| b != 0);
+                ServiceReply::ok(vec![])
+            }
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
+    }
+}
+
 impl IpcService for IApplicationProxy {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
@@ -576,6 +657,13 @@ impl IpcService for IApplicationProxy {
             4 => vend(&mut self.pending, self.state.display_controller()),
             11 => vend(&mut self.pending, self.state.library_applet_creator()),
             20 => vend(&mut self.pending, self.state.application_functions()),
+            // Switch 2 (`Ounce`): GetPerformanceFunctions (40),
+            // GetGraphicsScalingParametersFunctions (60).
+            40 => vend(&mut self.pending, Box::<IPerformanceFunctions>::default()),
+            60 => vend(
+                &mut self.pending,
+                Box::<IGraphicsScalingParametersFunctions>::default(),
+            ),
             1000 => vend(&mut self.pending, debug_functions()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }

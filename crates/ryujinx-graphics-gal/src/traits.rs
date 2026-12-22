@@ -181,6 +181,14 @@ pub trait BackendRenderer {
     /// Create a texture.
     fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture;
 
+    /// Create a sparse virtual texture (`SPARSE_BINDING | SPARSE_RESIDENCY`)
+    /// backed by on-demand memory pages bound during
+    /// [`Texture::upload_sparse_regions`]. Backends without sparse image
+    /// residency fall back to [`Self::create_texture`].
+    fn create_texture_sparse(&self, info: TextureCreateInfo) -> Self::Texture {
+        self.create_texture(info)
+    }
+
     /// Create a texture array.
     fn create_texture_array(&self, size: i32, is_buffer: bool) -> Self::TextureArray;
 
@@ -195,6 +203,14 @@ pub trait BackendRenderer {
 
     /// Read data from a buffer.
     fn get_buffer_data(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8>;
+
+    /// Read data from a buffer whose target GPU writes have already been
+    /// synchronized via [`Self::wait_sync`]. Backends with thread-safe
+    /// persistently mapped buffers can read directly off the render thread
+    /// without stalling command recording or forcing a mid-frame flush.
+    fn get_buffer_data_synced(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
+        self.get_buffer_data(buffer, offset, size)
+    }
 
     /// Query backend capabilities.
     fn get_capabilities(&self) -> Capabilities;
@@ -215,6 +231,19 @@ pub trait BackendRenderer {
 
     /// Write data to a buffer.
     fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]);
+
+    /// Returns the 64-bit GPU device address (`VkDeviceAddress`) of `buffer`,
+    /// or `0` if buffer device addresses are unsupported or the handle is invalid.
+    fn get_buffer_device_address(&self, _buffer: BufferHandle) -> u64 {
+        0
+    }
+
+    /// Imports an existing aligned host memory slice zero-copy as a GPU buffer
+    /// (e.g. via `VK_EXT_external_memory_host`), returning `BufferHandle::NULL`
+    /// if unsupported or alignment/commit requirements are not met.
+    fn create_buffer_from_host_memory(&self, _host_ptr: usize, _size: i32) -> BufferHandle {
+        BufferHandle::NULL
+    }
 
     /// Update performance counters.
     fn update_counters(&self);
@@ -248,6 +277,10 @@ pub trait BackendRenderer {
     /// Persist any backend-level caches (e.g. Vulkan `VkPipelineCache`) to disk
     /// before shutdown. Default implementation is a no-op.
     fn flush_caches(&self) {}
+
+    /// Flush any buffered commands in a threaded command stream to the backend
+    /// render thread without blocking. Default implementation is a no-op.
+    fn flush_commands(&self) {}
 }
 
 /// A [`BackendRenderer`] that is also `Send + Sync`.
@@ -315,6 +348,8 @@ pub trait Pipeline: Send + Sync {
     );
     /// Dispatch compute.
     fn dispatch_compute(&self, groups_x: i32, groups_y: i32, groups_z: i32);
+    /// Dispatch compute indirectly from a 3x`u32` `{x, y, z}` command in `indirect_buffer`.
+    fn dispatch_compute_indirect(&self, _indirect_buffer: BufferRange) {}
     /// Draw primitives.
     fn draw(&self, vertex_count: i32, instance_count: i32, first_vertex: i32, first_instance: i32);
     /// Draw indexed.
@@ -553,6 +588,13 @@ pub trait Texture: Send + Sync {
     fn set_data_layer_level(&self, data: Vec<u8>, layer: i32, level: i32);
     /// Set texture data for a subregion.
     fn set_data_region(&self, data: Vec<u8>, layer: i32, level: i32, region: Rectangle<i32>);
+    /// Bind on-demand sparse backing pages (if sparse) and upload a batch of
+    /// `(layer, level, region, data)` subregions in one submission.
+    fn upload_sparse_regions(&self, regions: Vec<(i32, i32, Rectangle<i32>, Vec<u8>)>) {
+        for (layer, level, region, data) in regions {
+            self.set_data_region(data, layer, level, region);
+        }
+    }
     /// Set buffer storage for buffer textures.
     fn set_storage(&self, buffer: BufferRange);
     /// Release this texture.
@@ -567,6 +609,11 @@ pub trait Program: Send + Sync {
     fn check_program_link(&self, blocking: bool) -> ProgramLinkStatus;
     /// Get the compiled binary for caching.
     fn get_binary(&self) -> Vec<u8>;
+    /// Optional tight per-binding maximum byte sizes statically accessed in
+    /// set-0 uniform buffers (`0` or `>= 65536` means unbounded).
+    fn ubo_used_sizes(&self) -> Option<&[u32]> {
+        None
+    }
     /// Access the concrete type for downcasting. The shader cache stores host
     /// programs type-erased as `dyn Program`; the draw path downcasts back to the
     /// renderer's concrete `Program` to bind it on the pipeline. Implementors

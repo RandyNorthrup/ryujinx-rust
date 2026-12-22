@@ -41,7 +41,7 @@ const UPDATE_CONSTANT_BUFFER_ADDRESS_CBU: i32 = 0x3460;
 pub fn execute<R: Renderer + 'static>(
     function_name: MacroHleFunctionName,
     arg0: i32,
-    mut fifo: VecDeque<FifoWord>,
+    fifo: &mut VecDeque<FifoWord>,
     threed: &mut ThreeDClass<R>,
     deps: &mut StateUpdaterDeps<'_, R>,
 ) where
@@ -49,26 +49,26 @@ pub fn execute<R: Renderer + 'static>(
 {
     match function_name {
         MacroHleFunctionName::BindShaderProgram => {
-            bind_shader_program(arg0, &mut fifo, threed, deps);
+            bind_shader_program(arg0, fifo, threed, deps);
         }
         MacroHleFunctionName::ClearColor => clear_color(arg0, threed, deps),
         MacroHleFunctionName::ClearDepthStencil => clear_depth_stencil(arg0, threed, deps),
         MacroHleFunctionName::DrawArraysInstanced => {
-            draw_arrays_instanced(arg0, &mut fifo, threed, deps);
+            draw_arrays_instanced(arg0, fifo, threed, deps);
         }
-        MacroHleFunctionName::DrawElements => draw_elements(arg0, &mut fifo, threed, deps),
+        MacroHleFunctionName::DrawElements => draw_elements(arg0, fifo, threed, deps),
         MacroHleFunctionName::DrawElementsInstanced => {
-            draw_elements_instanced(arg0, &mut fifo, threed, deps);
+            draw_elements_instanced(arg0, fifo, threed, deps);
         }
         MacroHleFunctionName::DrawElementsIndirect => {
-            draw_elements_indirect(arg0, &mut fifo, threed, deps);
+            draw_elements_indirect(arg0, fifo, threed, deps);
         }
         MacroHleFunctionName::MultiDrawElementsIndirectCount => {
-            multi_draw_elements_indirect_count(arg0, &mut fifo, threed, deps);
+            multi_draw_elements_indirect_count(arg0, fifo, threed, deps);
         }
         MacroHleFunctionName::UpdateBlendState => update_blend_state(arg0, threed, deps),
         MacroHleFunctionName::UpdateColorMasks => {
-            update_color_masks(arg0, &mut fifo, threed);
+            update_color_masks(arg0, fifo, threed);
         }
         MacroHleFunctionName::UpdateUniformBufferState => {
             update_uniform_buffer_state(arg0, threed);

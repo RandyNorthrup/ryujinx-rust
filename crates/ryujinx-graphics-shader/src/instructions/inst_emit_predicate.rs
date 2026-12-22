@@ -131,7 +131,7 @@ pub fn p2r_c(context: &mut EmitterContext) {
 // Private helpers
 // =======================================================================
 
-fn emit_p2r(
+pub(crate) fn emit_p2r(
     context: &mut EmitterContext,
     src_a: Operand,
     rd: i32,

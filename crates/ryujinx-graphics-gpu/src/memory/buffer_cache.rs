@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use ryujinx_graphics_gal::types::{BufferHandle, BufferRange};
 use ryujinx_memory::range::{
@@ -34,8 +34,10 @@ const BUFFER_ALIGNMENT_MASK: u64 = BUFFER_ALIGNMENT_SIZE - 1;
 /// Alignment required for sparse buffer mappings.
 pub const SPARSE_BUFFER_ALIGNMENT_SIZE: u64 = 0x10000;
 
-/// Max growth when extending a buffer (1 MB).
-const MAX_DYNAMIC_GROWTH_SIZE: u64 = 0x100000;
+/// Max speculative growth when extending a buffer sequentially (4 MiB).
+const MAX_DYNAMIC_GROWTH_SIZE: u64 = 4 * 1024 * 1024;
+/// Soft VRAM budget for cached non-sparse stitched [`MultiRangeBuffer`]s (768 MiB).
+const MAX_MULTI_RANGE_BUFFER_BYTES: u64 = 768 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // BufferRef -- newtype wrapper for orphan-rule compliance
@@ -172,6 +174,12 @@ pub struct BufferCache {
     buffers: NonOverlappingRangeList<BufferRef>,
     /// Virtual / sparse buffers spanning multiple non-contiguous physical ranges.
     multi_range_buffers: MultiRangeList<MultiRangeBufferRef>,
+    /// Live stitched virtual buffers tracked for LRU eviction under VRAM budget.
+    multi_range_entries: Vec<Arc<MultiRangeBuffer>>,
+    /// Total bytes held by cached non-sparse stitched virtual buffers.
+    multi_range_total_bytes: u64,
+    /// Monotonic LRU access counter for `MultiRangeBuffer` eviction.
+    multi_range_use_seq: AtomicU64,
     /// Monotonic sequence counter for virtual buffer write-back ordering.
     virtual_modified_sequence: AtomicI32,
 
@@ -195,9 +203,10 @@ pub struct BufferCache {
     /// replaced/merged/recreated, so channel `BufferManager`s automatically
     /// rebind to live handles instead of keeping stale deleted handles.
     generation: u64,
-    /// 4-entry MRU cache of existing physical buffer `[start, end)` intervals
-    /// for O(1) `create_buffer_aligned` fast-path hits on hot UBO/VB ring buffers.
-    mru_ranges: [(u64, u64); 4],
+    /// 16-entry MRU cache of existing physical buffers `(start, end, Arc<Buffer>)`
+    /// for O(1) `create_buffer_aligned` and `get_buffer_range*` fast-path hits on
+    /// hot UBO/VB ring buffers without binary searching `NonOverlappingRangeList`.
+    mru_buffers: [Option<(u64, u64, Arc<Buffer>)>; 16],
     mru_cursor: usize,
 }
 
@@ -211,6 +220,9 @@ impl BufferCache {
         Self {
             buffers: NonOverlappingRangeList::new(),
             multi_range_buffers: MultiRangeList::new(),
+            multi_range_entries: Vec::new(),
+            multi_range_total_bytes: 0,
+            multi_range_use_seq: AtomicU64::new(1),
             virtual_modified_sequence: AtomicI32::new(0),
             renderer,
             physical_memory,
@@ -220,26 +232,40 @@ impl BufferCache {
             prune_caches: false,
             buffers_modified_callback: None,
             generation: 0,
-            mru_ranges: [(0, 0); 4],
+            mru_buffers: std::array::from_fn(|_| None),
             mru_cursor: 0,
         }
     }
 
     #[inline]
-    fn record_mru_range(&mut self, start: u64, end: u64) {
-        for &(s, e) in &self.mru_ranges {
-            if s == start && e == end {
+    fn record_mru_buffer(&mut self, buf: &Arc<Buffer>) {
+        let start = buf.address();
+        let end = buf.end_address();
+        for (s, e, _) in self.mru_buffers.iter().flatten() {
+            if *s == start && *e == end {
                 return;
             }
         }
-        self.mru_ranges[self.mru_cursor] = (start, end);
-        self.mru_cursor = (self.mru_cursor + 1) & 3;
+        self.mru_buffers[self.mru_cursor] = Some((start, end, Arc::clone(buf)));
+        self.mru_cursor = (self.mru_cursor + 1) & 15;
     }
 
     #[inline]
-    fn clear_mru_ranges(&mut self) {
-        self.mru_ranges = [(0, 0); 4];
+    fn clear_mru_buffers(&mut self) {
+        for slot in &mut self.mru_buffers {
+            *slot = None;
+        }
         self.mru_cursor = 0;
+    }
+
+    #[inline]
+    fn lookup_mru_buffer(&self, address: u64, end: u64) -> Option<&Arc<Buffer>> {
+        for (s, e, buf) in self.mru_buffers.iter().flatten() {
+            if address >= *s && end <= *e {
+                return Some(buf);
+            }
+        }
+        None
     }
 
     /// Current buffer-backing generation (bumped whenever an existing buffer is
@@ -293,14 +319,18 @@ impl BufferCache {
         alignment: u64,
     ) {
         let alignment_mask = alignment - 1;
-        let page_alignment_mask = BUFFER_ALIGNMENT_MASK;
+        let end_mask = if alignment >= SPARSE_BUFFER_ALIGNMENT_SIZE {
+            alignment_mask
+        } else {
+            BUFFER_ALIGNMENT_MASK
+        };
         let end_address = address + size;
 
         let aligned_address = address & !alignment_mask;
-        let mut aligned_end = (end_address + page_alignment_mask) & !page_alignment_mask;
+        let mut aligned_end = (end_address + end_mask) & !end_mask;
 
         if aligned_end == aligned_address {
-            aligned_end += page_alignment_mask;
+            aligned_end += end_mask + 1;
         }
 
         self.create_buffer_aligned_with_sparse(
@@ -415,10 +445,14 @@ impl BufferCache {
         let can_use_sparse = self.context.supports_sparse_buffer()
             && (0..range.count()).all(|i| {
                 let sub = range.get_sub_range(i);
-                let start_ok = i == 0 || (sub.address() & alignment_mask) == 0;
-                let end_ok = i + 1 == range.count()
-                    || ((sub.address().wrapping_add(sub.size())) & alignment_mask) == 0;
-                sub.address() == PTE_UNMAPPED || (start_ok && end_ok)
+                if sub.address() == PTE_UNMAPPED {
+                    i + 1 == range.count() || (sub.size() & alignment_mask) == 0
+                } else {
+                    let start_ok = i == 0 || (sub.address() & alignment_mask) == 0;
+                    let end_ok = i + 1 == range.count()
+                        || ((sub.address().wrapping_add(sub.size())) & alignment_mask) == 0;
+                    start_ok && end_ok
+                }
             });
 
         // Ensure physical backing buffers exist for every mapped sub-range.
@@ -450,8 +484,34 @@ impl BufferCache {
 
         for overlap in &overlaps {
             if range.contains(overlap.range()) {
-                self.multi_range_buffers.remove(overlap);
-                overlap.0.dispose();
+                self.remove_multi_range_buffer(&overlap.0);
+            }
+        }
+
+        let seq = self.multi_range_use_seq.fetch_add(1, Ordering::Relaxed);
+
+        if !can_use_sparse && range.total_size() >= 16 * 1024 * 1024 {
+            static FALLBACK_LOG: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = FALLBACK_LOG.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 10 || n % 25 == 0 {
+                let bad = (0..range.count()).find_map(|i| {
+                    let s = range.get_sub_range(i);
+                    let ok = if s.address() == PTE_UNMAPPED {
+                        i + 1 == range.count() || (s.size() & alignment_mask) == 0
+                    } else {
+                        (i == 0 || (s.address() & alignment_mask) == 0)
+                            && (i + 1 == range.count()
+                                || ((s.address().wrapping_add(s.size())) & alignment_mask) == 0)
+                    };
+                    (!ok).then_some((i, s.address(), s.size()))
+                });
+                eprintln!(
+                    "[mrb-fallback] #{n} stage={stage:?} supports_sparse={} total={}MiB count={} bad={bad:?}",
+                    self.context.supports_sparse_buffer(),
+                    range.total_size() / (1024 * 1024),
+                    range.count()
+                );
             }
         }
 
@@ -481,22 +541,73 @@ impl BufferCache {
                 }
             }
 
-            MultiRangeBuffer::new_sparse(
+            let vbuf = MultiRangeBuffer::new_sparse(
                 self.renderer.clone(),
                 MultiRange::new(aligned_sub_ranges),
                 &storages,
-            )
+            );
+            vbuf.touch(seq);
+            vbuf
         } else {
+            let new_bytes = range.total_size();
+            self.evict_multi_range_buffers_for(new_bytes);
             // Non-sparse stitched virtual buffer: preserve exact interior sub-range
             // boundaries so `MultiRange::contains`/`find_offset` work for both 4 KB
             // and 64 KB non-contiguous GPU mappings.
             let vbuf = MultiRangeBuffer::new(self.renderer.clone(), range.clone());
+            vbuf.touch(seq);
             self.update_virtual_buffer_dependencies(&vbuf);
+            self.multi_range_total_bytes = self.multi_range_total_bytes.saturating_add(new_bytes);
+            self.multi_range_entries.push(Arc::clone(&vbuf));
             vbuf
         };
 
         self.multi_range_buffers
             .add(MultiRangeBufferRef(multi_range_buffer));
+    }
+
+    /// Removes and disposes a cached [`MultiRangeBuffer`], flushing any modified
+    /// regions back to its physical buffers first.
+    fn remove_multi_range_buffer(&mut self, vbuf: &Arc<MultiRangeBuffer>) {
+        vbuf.flush_to_physical_dependencies();
+        self.multi_range_buffers
+            .remove(&MultiRangeBufferRef(Arc::clone(vbuf)));
+        let prev_len = self.multi_range_entries.len();
+        self.multi_range_entries.retain(|e| !Arc::ptr_eq(e, vbuf));
+        if self.multi_range_entries.len() != prev_len {
+            self.multi_range_total_bytes = self
+                .multi_range_total_bytes
+                .saturating_sub(vbuf.range().total_size());
+        }
+        vbuf.dispose();
+    }
+
+    /// Evicts least-recently-used stitched [`MultiRangeBuffer`]s so adding
+    /// `incoming_bytes` stays within `MAX_MULTI_RANGE_BUFFER_BYTES`.
+    fn evict_multi_range_buffers_for(&mut self, incoming_bytes: u64) {
+        let mut evicted_any = false;
+        while !self.multi_range_entries.is_empty()
+            && self.multi_range_total_bytes.saturating_add(incoming_bytes)
+                > MAX_MULTI_RANGE_BUFFER_BYTES
+        {
+            let Some((oldest_idx, _)) = self
+                .multi_range_entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.last_use_seq())
+            else {
+                break;
+            };
+            let oldest = Arc::clone(&self.multi_range_entries[oldest_idx]);
+            self.remove_multi_range_buffer(&oldest);
+            evicted_any = true;
+        }
+        if evicted_any {
+            self.generation = self.generation.wrapping_add(1);
+            if let Some(ref cb) = self.buffers_modified_callback {
+                cb();
+            }
+        }
     }
 
     /// Wire two-way dependencies between a virtual [`MultiRangeBuffer`] and all
@@ -547,8 +658,7 @@ impl BufferCache {
         }
         let ranges: Vec<MultiRange> = overlaps.iter().map(|o| o.range().clone()).collect();
         for overlap in &overlaps {
-            self.multi_range_buffers.remove(overlap);
-            overlap.0.dispose();
+            self.remove_multi_range_buffer(&overlap.0);
         }
         for range in ranges {
             self.create_multi_range_buffer(&range, BufferStage::None);
@@ -632,6 +742,7 @@ impl BufferCache {
             .into_iter()
             .find(|o| o.range().contains(range))
             .map(MultiRangeBufferRef::into_inner)?;
+        found.touch(self.multi_range_use_seq.fetch_add(1, Ordering::Relaxed));
 
         if write && !self.context.supports_sparse_buffer() {
             let seq = self
@@ -670,22 +781,20 @@ impl BufferCache {
     /// Create aligned buffer, merging with overlaps.
     fn create_buffer_aligned(&mut self, address: u64, size: u64, stage: BufferStage) {
         let end = address.saturating_add(size);
-        for &(s, e) in &self.mru_ranges {
-            if e != 0 && address >= s && end <= e {
-                return;
-            }
+        if self.lookup_mru_buffer(address, end).is_some() {
+            return;
         }
         // Fast path (99.9%+ of draws): existing buffer already covers [address, address + size).
-        if let Some((s, e)) = self
+        if let Some(buf) = self
             .buffers
             .with_overlap(address, size, |br| {
                 let bs = br.address();
                 let be = br.end_address();
-                (bs <= address && end <= be).then_some((bs, be))
+                (bs <= address && end <= be).then(|| Arc::clone(br.inner()))
             })
             .flatten()
         {
-            self.record_mru_range(s, e);
+            self.record_mru_buffer(&buf);
             return;
         }
         let overlaps = self.buffers.find_overlaps(address, size);
@@ -702,10 +811,8 @@ impl BufferCache {
                 false,
                 &[],
             );
-            let s = buf.address();
-            let e = buf.end_address();
+            self.record_mru_buffer(&buf);
             self.buffers.add(BufferRef(buf));
-            self.record_mru_range(s, e);
         } else {
             let end_address = address + size;
 
@@ -714,23 +821,33 @@ impl BufferCache {
                 let mut end_address = end_address;
                 let mut any_sparse_compatible = false;
 
-                // Growth heuristic: if single overlap at start, grow 1.5x.
+                // Growth heuristic: when appending just past the end of a single
+                // existing buffer, speculatively grow by min(size/2, 4 MiB)
+                // clamped to contiguous mapped memory so streaming writes past a
+                // large buffer do not reallocate and copy it on every 4 KiB page.
                 let overlaps = if overlaps.len() == 1
                     && address >= overlaps[0].address()
-                    && end_address - overlaps[0].end_address() <= BUFFER_ALIGNMENT_SIZE * 2
+                    && end_address > overlaps[0].end_address()
+                    && end_address - overlaps[0].end_address() <= BUFFER_ALIGNMENT_SIZE * 4
                 {
+                    let base = overlaps[0].address();
                     let existing_size = overlaps[0].size();
-                    let growth = (existing_size
-                        + existing_size.wrapping_shr(1).min(MAX_DYNAMIC_GROWTH_SIZE))
+                    let extra = existing_size
+                        .wrapping_shr(1)
+                        .clamp(BUFFER_ALIGNMENT_SIZE, MAX_DYNAMIC_GROWTH_SIZE)
                         & !BUFFER_ALIGNMENT_MASK;
-                    let new_size = size.max(growth);
-                    let new_end = address + new_size;
-
-                    self.buffers.find_overlaps(address, new_end - address)
+                    let target_end = base.saturating_add(existing_size.saturating_add(extra));
+                    let mut probe = end_address;
+                    while probe < target_end && self.physical_memory.is_mapped(probe) {
+                        probe = probe.saturating_add(BUFFER_ALIGNMENT_SIZE);
+                    }
+                    end_address = probe.max(end_address);
+                    self.buffers.find_overlaps(base, end_address - base)
                 } else {
                     overlaps
                 };
 
+                let mut overlaps = overlaps;
                 address = address.min(overlaps[0].address());
                 end_address = end_address.max(overlaps.last().unwrap().end_address());
 
@@ -738,11 +855,29 @@ impl BufferCache {
                     any_sparse_compatible |= o.sparse_compatible();
                 }
 
+                // Preserve 64 KiB alignment invariants whenever merging into a
+                // sparse-compatible physical buffer so `vkQueueBindSparse`
+                // offsets stay page-aligned.
+                if any_sparse_compatible {
+                    let align_mask = SPARSE_BUFFER_ALIGNMENT_SIZE - 1;
+                    loop {
+                        address = address.min(overlaps[0].address()) & !align_mask;
+                        end_address = (end_address.max(overlaps.last().unwrap().end_address())
+                            + align_mask)
+                            & !align_mask;
+                        let old_count = overlaps.len();
+                        overlaps = self.buffers.find_overlaps(address, end_address - address);
+                        if overlaps.len() == old_count {
+                            break;
+                        }
+                    }
+                }
+
                 // Remove overlaps from list.
                 let first_addr = overlaps[0].address();
                 let last_end = overlaps.last().unwrap().end_address();
                 self.buffers.remove_range(first_addr, last_end - first_addr);
-                self.clear_mru_ranges();
+                self.clear_mru_buffers();
 
                 let new_size = end_address - address;
                 let new_buffer = self.create_buffer_merged(
@@ -752,10 +887,8 @@ impl BufferCache {
                     any_sparse_compatible,
                     &overlaps,
                 );
-                let s = new_buffer.address();
-                let e = new_buffer.end_address();
+                self.record_mru_buffer(&new_buffer);
                 self.buffers.add(BufferRef(new_buffer));
-                self.record_mru_range(s, e);
             }
             // else: existing buffer fully contains the range, nothing to do.
         }
@@ -787,9 +920,11 @@ impl BufferCache {
         } else {
             let end_address = address + size;
 
-            if overlaps[0].address() > address
+            if overlaps.len() > 1
+                || overlaps[0].address() > address
                 || overlaps[0].end_address() < end_address
                 || (overlaps[0].address() & (alignment - 1)) != 0
+                || (sparse_aligned && (overlaps[0].end_address() & (alignment - 1)) != 0)
                 || (!overlaps[0].sparse_compatible() && sparse_aligned)
             {
                 // Extend the range to cover all overlapping buffers, aligned
@@ -801,6 +936,9 @@ impl BufferCache {
                     address = address.min(overlaps[0].address());
                     end_address = end_address.max(overlaps.last().unwrap().end_address());
                     address &= !(alignment - 1);
+                    if sparse_aligned {
+                        end_address = (end_address + alignment - 1) & !(alignment - 1);
+                    }
 
                     let old_count = overlaps.len();
                     overlaps = self.buffers.find_overlaps(address, end_address - address);
@@ -812,15 +950,13 @@ impl BufferCache {
                 let first_addr = overlaps[0].address();
                 let last_end = overlaps.last().unwrap().end_address();
                 self.buffers.remove_range(first_addr, last_end - first_addr);
-                self.clear_mru_ranges();
+                self.clear_mru_buffers();
 
                 let new_size = end_address - address;
                 let new_buffer =
                     self.create_buffer_merged(address, new_size, stage, sparse_aligned, &overlaps);
-                let s = new_buffer.address();
-                let e = new_buffer.end_address();
+                self.record_mru_buffer(&new_buffer);
                 self.buffers.add(BufferRef(new_buffer));
-                self.record_mru_range(s, e);
             }
         }
     }
@@ -852,7 +988,7 @@ impl BufferCache {
         for old_buf in overlaps {
             let dst_offset = (old_buf.address() - new_buffer.address()) as i32;
             old_buf.copy_to(&new_buffer, dst_offset);
-            new_buffer.inherit_modified_ranges(old_buf);
+            new_buffer.inherit_modified_ranges(&old_buf.0);
             old_buf.decrement_reference_count();
         }
 
@@ -975,6 +1111,73 @@ impl BufferCache {
                 .with_overlap(address, 1, |br| br.get_range(address, size, write))
                 .expect("Buffer not found for address")
         }
+    }
+
+    /// Resolve both the synchronized host [`BufferRange`] and the owning
+    /// [`Arc<Buffer>`] in a single MRU or `NonOverlappingRangeList` lookup,
+    /// synchronizing only `sync_size` bytes (`<= size`) from guest memory.
+    #[must_use]
+    pub fn get_buffer_range_with_arc_sync(
+        &self,
+        address: u64,
+        size: u64,
+        sync_size: u64,
+        stage: BufferStage,
+        write: bool,
+        aligned: bool,
+    ) -> (BufferRange, Arc<Buffer>) {
+        let lookup_sz = size.max(1);
+        let end = address.saturating_add(lookup_sz);
+        if let Some(br) = self.lookup_mru_buffer(address, end) {
+            if size != 0 {
+                br.copy_from_dependant_virtual_buffers();
+                if sync_size != 0 {
+                    br.synchronize_memory(address, sync_size);
+                }
+                if write {
+                    br.signal_modified(address, size, stage);
+                }
+            }
+            let range = if aligned {
+                br.get_range_aligned(address, size, write)
+            } else {
+                br.get_range(address, size, write)
+            };
+            return (range, Arc::clone(br));
+        }
+        self.buffers
+            .with_overlap(address, lookup_sz, |br| {
+                if size != 0 {
+                    br.copy_from_dependant_virtual_buffers();
+                    if sync_size != 0 {
+                        br.synchronize_memory(address, sync_size);
+                    }
+                    if write {
+                        br.signal_modified(address, size, stage);
+                    }
+                }
+                let range = if aligned {
+                    br.get_range_aligned(address, size, write)
+                } else {
+                    br.get_range(address, size, write)
+                };
+                (range, Arc::clone(br.inner()))
+            })
+            .expect("Buffer not found for address range")
+    }
+
+    /// Resolve both the synchronized host [`BufferRange`] and the owning
+    /// [`Arc<Buffer>`] in a single MRU or `NonOverlappingRangeList` lookup.
+    #[must_use]
+    pub fn get_buffer_range_with_arc(
+        &self,
+        address: u64,
+        size: u64,
+        stage: BufferStage,
+        write: bool,
+        aligned: bool,
+    ) -> (BufferRange, Arc<Buffer>) {
+        self.get_buffer_range_with_arc_sync(address, size, size, stage, write, aligned)
     }
 
     // -----------------------------------------------------------------------
@@ -1138,6 +1341,24 @@ impl BufferCache {
                 self.force_dirty_range(address, sub.size());
             }
         }
+    }
+
+    /// Returns whether any cached buffer overlapping `[address, address + size)`
+    /// has GPU-modified bytes not yet flushed to guest memory.
+    #[must_use]
+    pub fn is_range_modified(&self, address: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        for buf_ref in self.buffers.find_overlaps(address, size) {
+            let buf = buf_ref.inner();
+            let start = address.max(buf.address());
+            let end = address.saturating_add(size).min(buf.end_address());
+            if start < end && buf.is_modified(start, end - start) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Check if a buffer region has been GPU-modified (cached lookup).
@@ -1408,6 +1629,25 @@ impl BufferCache {
     /// Number of buffers in the cache.
     pub fn buffer_count(&self) -> usize {
         self.buffers.count()
+    }
+
+    /// Returns all cached physical buffers overlapping `[pa, pa + size)`.
+    #[must_use]
+    pub fn find_physical_buffer_overlaps(&self, pa: u64, size: u64) -> Vec<Arc<Buffer>> {
+        self.buffers
+            .find_overlaps(pa, size)
+            .into_iter()
+            .map(BufferRef::into_inner)
+            .collect()
+    }
+
+    /// Synchronizes CPU-dirty pages across all cached physical buffers (O(1) per
+    /// clean buffer) so `PhysicalStorageBuffer64` BDA reads observe up-to-date data.
+    pub fn synchronize_dirty_buffers(&self) {
+        for buf_ref in self.buffers.to_vec() {
+            let buf = buf_ref.inner();
+            buf.synchronize_memory(buf.address(), buf.size());
+        }
     }
 }
 

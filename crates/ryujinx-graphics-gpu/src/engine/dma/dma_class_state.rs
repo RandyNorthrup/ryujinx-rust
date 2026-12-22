@@ -244,19 +244,16 @@ impl DmaClassState {
         unsafe { core::mem::transmute(((self.launch_dma >> 20) & 0x1) as u8) }
     }
 
-    /// The high 8 bits of the source GPU VA (`OffsetInUpper & 0xFF`). GPU VAs are
-    /// 40-bit, so only bits 7:0 of the upper register word are address bits 39:32;
-    /// C# `OffsetInUpperUpper` masks the reserved high bits off.
+    /// The high bits of the source GPU VA (`OffsetInUpper & 0x1_FFFF` for 49-bit Ampere / 40-bit Maxwell VAs).
     #[must_use]
     pub const fn offset_in_upper_upper(&self) -> u64 {
-        (self.offset_in_upper & 0xFF) as u64
+        (self.offset_in_upper & 0x1_FFFF) as u64
     }
 
-    /// The high 8 bits of the destination GPU VA (`OffsetOutUpper & 0xFF`).
-    /// C# `OffsetOutUpperUpper`.
+    /// The high bits of the destination GPU VA (`OffsetOutUpper & 0x1_FFFF` for 49-bit Ampere / 40-bit Maxwell VAs).
     #[must_use]
     pub const fn offset_out_upper_upper(&self) -> u64 {
-        (self.offset_out_upper & 0xFF) as u64
+        (self.offset_out_upper & 0x1_FFFF) as u64
     }
 
     /// Set remap components destination X (bits 2:0).

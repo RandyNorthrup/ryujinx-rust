@@ -232,6 +232,8 @@ fn dispatch(
         gen_ballot(ctx, sources, index)
     } else if op == Instruction::BARRIER.opcode() {
         gen_barrier(ctx, NodeId::INVALID)
+    } else if op == Instruction::SUBGROUP_BARRIER.opcode() {
+        gen_subgroup_barrier(ctx)
     } else if op == Instruction::BIT_COUNT.opcode() {
         gen_unary_s32(ctx, sources, Module::bit_count)
     } else if op == Instruction::BITFIELD_EXTRACT_S32.opcode() {
@@ -547,13 +549,23 @@ fn dispatch(
     } else if op == Instruction::SHIFT_RIGHT_U32.opcode() {
         gen_binary_s32(ctx, sources, Module::shift_right_logical)
     } else if op == Instruction::SHUFFLE.opcode() {
-        gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle)
+        let is_const_lane = matches!(
+            ctx.arena.get(sources[1]),
+            AstNodeData::Operand(o) if o.op_type == OperandType::Constant
+        );
+        if is_const_lane {
+            gen_shuffle(ctx, sources, Module::group_non_uniform_broadcast)
+        } else {
+            gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle)
+        }
     } else if op == Instruction::SHUFFLE_DOWN.opcode() {
         gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle_down)
     } else if op == Instruction::SHUFFLE_UP.opcode() {
         gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle_up)
     } else if op == Instruction::SHUFFLE_XOR.opcode() {
         gen_shuffle(ctx, sources, Module::group_non_uniform_shuffle_xor)
+    } else if op == Instruction::SHUFFLE_QUAD_BROADCAST.opcode() {
+        gen_shuffle(ctx, sources, Module::group_non_uniform_quad_broadcast)
     } else if op == Instruction::SINE.opcode() {
         gen_unary_fp(ctx, inst, sources, Module::glsl_sin)
     } else if op == Instruction::SQUARE_ROOT.opcode() {
@@ -1027,6 +1039,20 @@ fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
         ctx.module
             .control_barrier(wg, inv, none)
             .expect("control_barrier");
+    } else if ctx.shared_mem_bda_stride_bytes > 0 {
+        let dev = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+        let sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::WORKGROUP_MEMORY
+                | spirv::MemorySemantics::UNIFORM_MEMORY
+                | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits(),
+        );
+        ctx.module
+            .control_barrier(wg, dev, sem)
+            .expect("control_barrier");
     } else {
         let sem = ctx.module.constant_bit32(
             u32_ty,
@@ -1036,6 +1062,51 @@ fn gen_barrier(ctx: &mut CodeGenContext<'_>, node: NodeId) -> OperationResult {
         ctx.module
             .control_barrier(wg, wg, sem)
             .expect("control_barrier");
+    }
+    OperationResult::INVALID
+}
+
+fn gen_subgroup_barrier(ctx: &mut CodeGenContext<'_>) -> OperationResult {
+    let u32_ty = ctx.type_u32();
+    let sg = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
+    if ctx.definitions.stage == crate::enums::ShaderStage::TessellationControl {
+        let inv = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Invocation as u32);
+        let none = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::MemorySemantics::NONE.bits());
+        ctx.module
+            .control_barrier(sg, inv, none)
+            .expect("subgroup_control_barrier");
+    } else if ctx.shared_mem_bda_stride_bytes > 0 {
+        let dev = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Device as u32);
+        let sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::WORKGROUP_MEMORY
+                | spirv::MemorySemantics::UNIFORM_MEMORY
+                | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits(),
+        );
+        ctx.module
+            .control_barrier(sg, dev, sem)
+            .expect("subgroup_control_barrier");
+    } else {
+        let wg = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+        let sem = ctx.module.constant_bit32(
+            u32_ty,
+            (spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                .bits(),
+        );
+        ctx.module
+            .control_barrier(sg, wg, sem)
+            .expect("subgroup_control_barrier");
     }
     OperationResult::INVALID
 }
@@ -1070,18 +1141,22 @@ fn gen_bitfield_insert(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> Oper
 fn gen_call(
     ctx: &mut CodeGenContext<'_>,
     sources: &[NodeId],
-    sources_count: usize,
+    _sources_count: usize,
 ) -> OperationResult {
     let func_id_data = ctx.arena.operand(sources[0]);
     let func_index = func_id_data.value as usize;
     let (function, spv_func) = ctx.get_function(func_index).clone();
 
-    // Every call argument is a local operand: the structured-program builder
-    // copies in-arguments to temps and out-arguments are locals by
-    // construction (the C# code casts to `AstOperand` unconditionally).
-    let mut args: Vec<Word> = Vec::with_capacity(sources_count - 1);
-    for source in &sources[1..sources_count] {
-        args.push(ctx.get_local_pointer(*source));
+    let in_count = function.in_arguments.len();
+    let total_args = (in_count + function.out_arguments.len()).min(sources.len().saturating_sub(1));
+    let mut args: Vec<Word> = Vec::with_capacity(total_args);
+    for (idx, source) in sources[1..=total_args].iter().enumerate() {
+        if idx < in_count {
+            let arg_type = function.in_arguments[idx];
+            args.push(ctx.get(arg_type, *source));
+        } else {
+            args.push(ctx.get_local_pointer(*source));
+        }
     }
 
     let ret_type = function.return_type;
@@ -1243,16 +1318,37 @@ fn gen_return(
     sources_count: usize,
 ) -> OperationResult {
     ctx.may_have_returned = true;
-    if sources_count != 0 {
-        let ret_type = ctx
-            .current_function
-            .as_ref()
-            .expect("current function")
-            .return_type;
-        let val = ctx.get(ret_type, sources[0]);
-        ctx.module.ret_value(val).expect("ret_value");
-    } else {
-        ctx.module.ret().expect("ret");
+    match sources_count {
+        0 => {
+            ctx.module.ret().expect("ret");
+        }
+        1 => {
+            let ret_type = ctx
+                .current_function
+                .as_ref()
+                .expect("current function")
+                .return_type;
+            let val = ctx.get(ret_type, sources[0]);
+            ctx.module.ret_value(val).expect("ret_value");
+        }
+        _ => {
+            let ret_type = ctx
+                .current_function
+                .as_ref()
+                .expect("current function")
+                .return_type;
+            let elem_type = ret_type & !AggregateType::ELEMENT_COUNT_MASK;
+            let mut elems = Vec::with_capacity(sources_count);
+            for &src in &sources[..sources_count] {
+                elems.push(ctx.get(elem_type, src));
+            }
+            let vec_ty = ctx.get_type(ret_type, 1);
+            let vec_val = ctx
+                .module
+                .composite_construct(vec_ty, elems)
+                .expect("ret_vec");
+            ctx.module.ret_value(vec_val).expect("ret_value");
+        }
     }
     OperationResult::INVALID
 }
@@ -1401,6 +1497,51 @@ fn gen_vote(
 // Load / Store
 // ---------------------------------------------------------------------------
 
+/// Resolves a 4-byte-aligned `PhysicalStorageBuffer` pointer into the current
+/// workgroup's spilled shared-memory slice.
+fn gen_shared_mem_bda_ptr(ctx: &mut CodeGenContext<'_>, binding_id: i32, word_idx: Word) -> Word {
+    let wg_base = ctx
+        .current_shared_mem_bda_base
+        .expect("shared_mem_bda_base");
+    let (base_off, word_count) = ctx.shared_mem_bda_layout[&binding_id];
+    let (u32_block_ptr, u32_field_ptr) = ctx.ensure_smem_bda_pointer_types();
+    let u32_ty = ctx.type_u32();
+    let s32_ty = ctx.type_s32();
+    let u64_ty = ctx.module.type_int(64, 0);
+    let max_idx = ctx
+        .module
+        .constant_bit32(u32_ty, word_count.saturating_sub(1));
+    let clamped = ctx
+        .module
+        .glsl_u_min(u32_ty, word_idx, max_idx)
+        .expect("smem clamp");
+    let idx64 = ctx.module.u_convert(u64_ty, clamped).expect("smem idx64");
+    let c2_u64 = ctx.module.constant_bit64(u64_ty, 2);
+    let mut byte_off = ctx
+        .module
+        .shift_left_logical(u64_ty, idx64, c2_u64)
+        .expect("smem byte_off");
+    if base_off != 0 {
+        let base_c = ctx.module.constant_bit64(u64_ty, base_off);
+        byte_off = ctx
+            .module
+            .i_add(u64_ty, byte_off, base_c)
+            .expect("smem base_off");
+    }
+    let elem_addr = ctx
+        .module
+        .i_add(u64_ty, wg_base, byte_off)
+        .expect("smem addr");
+    let blk_ptr = ctx
+        .module
+        .convert_u_to_ptr(u32_block_ptr, elem_addr)
+        .expect("smem u2p");
+    let c0_s32 = ctx.module.constant_bit32(s32_ty, 0);
+    ctx.module
+        .access_chain(u32_field_ptr, blk_ptr, [c0_s32])
+        .expect("smem ac")
+}
+
 fn gen_load_or_store(
     ctx: &mut CodeGenContext<'_>,
     inst: Instruction,
@@ -1409,6 +1550,34 @@ fn gen_load_or_store(
     storage_kind: StorageKind,
     is_store: bool,
 ) -> OperationResult {
+    if storage_kind == StorageKind::SharedMemory && ctx.current_shared_mem_bda_base.is_some() {
+        let binding_id = ctx.arena.operand(sources[0]).value;
+        let var_type = ctx.properties.shared_memories()[&binding_id].mem_type
+            & AggregateType::ELEMENT_TYPE_MASK;
+        let min_indexed = if is_store { 3 } else { 2 };
+        let word_idx = if sources_count >= min_indexed {
+            ctx.get_u32(sources[1])
+        } else {
+            let u32_ty = ctx.type_u32();
+            ctx.module.constant_bit32(u32_ty, 0)
+        };
+        let ptr = gen_shared_mem_bda_ptr(ctx, binding_id, word_idx);
+        let u32_ty = ctx.type_u32();
+        if is_store {
+            let val = ctx.get_u32(sources[sources_count - 1]);
+            ctx.module
+                .store_aligned(ptr, val, 4)
+                .expect("smem bda store");
+            return OperationResult::INVALID;
+        }
+        let raw = ctx
+            .module
+            .load_aligned(u32_ty, ptr, 4)
+            .expect("smem bda load");
+        let typed = ctx.bitcast_if_needed(var_type, AggregateType::U32, raw);
+        return OperationResult::new(var_type, typed);
+    }
+
     let (pointer, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
     if is_store {
         let val = ctx.get(var_type, sources[sources_count - 1]);
@@ -1436,6 +1605,28 @@ fn gen_atomic_mem(
     emit: AtomicFn,
 ) -> OperationResult {
     let _ = index;
+    if storage_kind == StorageKind::SharedMemory && ctx.current_shared_mem_bda_base.is_some() {
+        let binding_id = ctx.arena.operand(sources[0]).value;
+        let var_type = ctx.properties.shared_memories()[&binding_id].mem_type
+            & AggregateType::ELEMENT_TYPE_MASK;
+        let word_idx = if sources_count >= 3 {
+            ctx.get_u32(sources[1])
+        } else {
+            let u32_ty = ctx.type_u32();
+            ctx.module.constant_bit32(u32_ty, 0)
+        };
+        let ptr = gen_shared_mem_bda_ptr(ctx, binding_id, word_idx);
+        let value = ctx.get_u32(sources[sources_count - 1]);
+        let u32_ty = ctx.type_u32();
+        let scope_wg = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+        let zero = ctx.module.constant_bit32(u32_ty, 0);
+        let raw = emit(&mut ctx.module, u32_ty, ptr, scope_wg, zero, value).expect("smem atomic");
+        let typed = ctx.bitcast_if_needed(var_type, AggregateType::U32, raw);
+        return OperationResult::new(var_type, typed);
+    }
+
     let (ptr, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
     let value = ctx.get(var_type, sources[sources_count - 1]);
     let u32_ty = ctx.type_u32();
@@ -1457,6 +1648,32 @@ fn gen_atomic_mem_cas(
     index: i32,
 ) -> OperationResult {
     let _ = index;
+    if storage_kind == StorageKind::SharedMemory && ctx.current_shared_mem_bda_base.is_some() {
+        let binding_id = ctx.arena.operand(sources[0]).value;
+        let var_type = ctx.properties.shared_memories()[&binding_id].mem_type
+            & AggregateType::ELEMENT_TYPE_MASK;
+        let word_idx = if sources_count >= 4 {
+            ctx.get_u32(sources[1])
+        } else {
+            let u32_ty = ctx.type_u32();
+            ctx.module.constant_bit32(u32_ty, 0)
+        };
+        let ptr = gen_shared_mem_bda_ptr(ctx, binding_id, word_idx);
+        let value0 = ctx.get_u32(sources[sources_count - 2]);
+        let value1 = ctx.get_u32(sources[sources_count - 1]);
+        let u32_ty = ctx.type_u32();
+        let scope_wg = ctx
+            .module
+            .constant_bit32(u32_ty, spirv::Scope::Workgroup as u32);
+        let zero = ctx.module.constant_bit32(u32_ty, 0);
+        let raw = ctx
+            .module
+            .atomic_compare_exchange(u32_ty, ptr, scope_wg, zero, zero, value1, value0)
+            .expect("smem cas");
+        let typed = ctx.bitcast_if_needed(var_type, AggregateType::U32, raw);
+        return OperationResult::new(var_type, typed);
+    }
+
     let (ptr, var_type) = get_storage_pointer(ctx, inst, sources, sources_count, storage_kind);
     let value0 = ctx.get(var_type, sources[sources_count - 2]);
     let value1 = ctx.get(var_type, sources[sources_count - 1]);
@@ -1737,6 +1954,21 @@ fn mark_non_uniform(ctx: &mut CodeGenContext<'_>, inst: Word) {
     }
 }
 
+/// Returns a `NonUniform`-decorated copy of a dynamic descriptor-array index so
+/// `SPV_EXT_descriptor_indexing` consumers (such as Intel's SPIR-V compiler)
+/// treat both the index operand and resulting pointer/image as dynamically
+/// non-uniform without mutating a shared SSA value.
+fn make_non_uniform_index(ctx: &mut CodeGenContext<'_>, idx: Word) -> Word {
+    if ctx.host_capabilities.supports_shader_non_uniform_indexing {
+        let s32_ty = ctx.type_s32();
+        let copy = ctx.module.copy_object(s32_ty, idx).expect("copy_object");
+        mark_non_uniform(ctx, copy);
+        copy
+    } else {
+        idx
+    }
+}
+
 fn gen_image_atomic(
     ctx: &mut CodeGenContext<'_>,
     sources: &[NodeId],
@@ -1756,8 +1988,9 @@ fn gen_image_atomic(
             .type_pointer(None, spirv::StorageClass::Image, result_type_word);
 
     if declaration.is_indexed {
-        let tex_index = ctx.get(AggregateType::S32, sources[si]);
+        let raw_tex_index = ctx.get(AggregateType::S32, sources[si]);
         si += 1;
+        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.image_pointer_type, image, [tex_index])
@@ -1870,8 +2103,9 @@ fn gen_image_load(
 
     let is_indexed = declaration.is_indexed;
     if is_indexed {
-        let tex_index = ctx.get(AggregateType::S32, sources[si]);
+        let raw_tex_index = ctx.get(AggregateType::S32, sources[si]);
         si += 1;
+        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.image_pointer_type, image, [tex_index])
@@ -1925,8 +2159,9 @@ fn gen_image_store(
 
     let is_indexed = declaration.is_indexed;
     if is_indexed {
-        let tex_index = ctx.get(AggregateType::S32, sources[si]);
+        let raw_tex_index = ctx.get(AggregateType::S32, sources[si]);
         si += 1;
+        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.image_pointer_type, image, [tex_index])
@@ -2264,6 +2499,9 @@ fn gen_texture_sample(
             .module
             .image(declaration.image_type, image)
             .expect("image");
+        if declaration.is_indexed {
+            mark_non_uniform(ctx, image);
+        }
     }
 
     // Emit the actual sampling instruction
@@ -2366,6 +2604,9 @@ fn gen_texture_query_samples(
             .module
             .image(declaration.image_type, image)
             .expect("image");
+        if declaration.is_indexed {
+            mark_non_uniform(ctx, image);
+        }
     }
     let s32_ty = ctx.type_s32();
     let r = ctx
@@ -2392,6 +2633,9 @@ fn gen_texture_query_size(
             .module
             .image(declaration.image_type, image)
             .expect("image");
+        if declaration.is_indexed {
+            mark_non_uniform(ctx, image);
+        }
     }
 
     // index == 3 => query levels count
@@ -2461,8 +2705,9 @@ fn load_sampled_image(
     let image_indexed = declaration.is_indexed;
 
     if image_indexed {
-        let tex_index = ctx.get(AggregateType::S32, sources[*si]);
+        let raw_tex_index = ctx.get(AggregateType::S32, sources[*si]);
         *si += 1;
+        let tex_index = make_non_uniform_index(ctx, raw_tex_index);
         image = ctx
             .module
             .access_chain(declaration.sampled_image_pointer_type, image, [tex_index])
@@ -2487,8 +2732,9 @@ fn load_sampled_image(
         let sampler_indexed = sampler_decl.is_indexed;
 
         if sampler_indexed {
-            let sampler_index = ctx.get(AggregateType::S32, sources[*si]);
+            let raw_sampler_index = ctx.get(AggregateType::S32, sources[*si]);
             *si += 1;
+            let sampler_index = make_non_uniform_index(ctx, raw_sampler_index);
             sampler = ctx
                 .module
                 .access_chain(

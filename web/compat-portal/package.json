@@ -1,0 +1,18 @@
+{
+  "name": "switchemu-compat-portal",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "cf-typegen": "wrangler types",
+    "db:migrate:local": "wrangler d1 migrations apply switchemu-compat-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply switchemu-compat-db --remote"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "wrangler": "latest"
+  }
+}

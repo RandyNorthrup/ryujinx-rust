@@ -35,6 +35,8 @@ pub mod command {
     pub const CONFIRM_STEREO_VISION_PERMISSION: u32 = 1013;
     /// `GetSafetyLevel() -> u32`.
     pub const GET_SAFETY_LEVEL: u32 = 1014;
+    /// `IsFreeCommunicationDefaultOnFeature() -> bool` / Switch 2 `pctl` query (`1018`).
+    pub const IS_FREE_COMMUNICATION_DEFAULT_ON: u32 = 1018;
     /// `IsRestrictionEnabled() -> bool`.
     pub const IS_RESTRICTION_ENABLED: u32 = 1031;
     /// `GetCurrentSettings() -> RestrictionSettings (0x20)`.
@@ -118,13 +120,13 @@ impl IpcService for ParentalControl {
                 }
             }
             command::GET_SAFETY_LEVEL => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
+            command::IS_FREE_COMMUNICATION_DEFAULT_ON | command::IS_STEREO_VISION_PERMITTED => {
+                ServiceReply::ok(vec![u8::from(!self.restrictions_enabled)])
+            }
             command::IS_RESTRICTION_ENABLED => {
                 ServiceReply::ok(vec![u8::from(self.restrictions_enabled)])
             }
             command::GET_CURRENT_SETTINGS => ServiceReply::ok(vec![0u8; 0x20]),
-            command::IS_STEREO_VISION_PERMITTED => {
-                ServiceReply::ok(vec![u8::from(!self.restrictions_enabled)])
-            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

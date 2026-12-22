@@ -215,6 +215,19 @@ struct Inner {
     guest_flags: Arc<TrackingPageFlags>,
 }
 
+static REPROTECT_GUEST_CALLS: AtomicU64 = AtomicU64::new(0);
+static REPROTECT_GUEST_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(guest_reprotect_calls, guest_reprotect_ns)` accumulated while
+/// `RYUJINX_PERF_PROFILE=1` is active.
+#[must_use]
+pub fn guest_reprotect_prof() -> (u64, u64) {
+    (
+        REPROTECT_GUEST_CALLS.load(Ordering::Relaxed),
+        REPROTECT_GUEST_NS.load(Ordering::Relaxed),
+    )
+}
+
 /// [`TrackableMemory`] over a [`GuestMemoryView`]: answers mapped-range queries
 /// for [`MemoryTracking`] and applies protection changes to the host-mapped
 /// guest pages (C# `MemoryBlock.Reprotect` through `MemoryTracking`) and the
@@ -244,7 +257,17 @@ impl TrackableMemory for ViewTrackable {
         // `signal()` skips untracked ranges in O(1) without locking.
         if guest {
             self.guest_flags.set_protection(va, size, permission);
-            self.view.reprotect(va, size, permission);
+            if ryujinx_common::performance_counter::perf_prof::enabled() {
+                let t0 = std::time::Instant::now();
+                self.view.reprotect(va, size, permission);
+                REPROTECT_GUEST_CALLS.fetch_add(1, Ordering::Relaxed);
+                REPROTECT_GUEST_NS.fetch_add(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0),
+                    Ordering::Relaxed,
+                );
+            } else {
+                self.view.reprotect(va, size, permission);
+            }
         } else {
             self.host_flags.set_protection(va, size, permission);
         }
@@ -464,9 +487,19 @@ impl CpuMemoryBackend for GuestCpuMemory {
         // C# `MemoryManagerHostMapped.WriteWithRedundancyCheck`: signal a READ
         // (the data flows CPU -> GPU; no invalidation), compare, copy on change.
         signal(&self.inner, va, data.len() as u64, false, false, None);
-        let current = self.inner.view.read_vec_backing(va, data.len());
-        if current == data {
-            return false;
+        let len = data.len();
+        if len <= 2048 {
+            let mut stack = [0u8; 2048];
+            let cur = &mut stack[..len];
+            self.inner.view.read_backing(va, cur);
+            if cur == data {
+                return false;
+            }
+        } else {
+            let current = self.inner.view.read_vec_backing(va, len);
+            if current == data {
+                return false;
+            }
         }
         self.inner.view.write_backing(va, data);
         true
@@ -500,6 +533,18 @@ impl CpuMemoryBackend for GuestCpuMemory {
         self.inner
             .tracking
             .begin_smart_granular_tracking(address, size, granularity, id)
+    }
+
+    fn backing_host_info(&self) -> Option<(usize, usize)> {
+        Some(self.inner.view.backing_host_info())
+    }
+
+    fn translate_to_backing_pa(&self, va: u64) -> Option<u64> {
+        self.inner.view.translate_to_backing_pa(va)
+    }
+
+    fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+        self.inner.view.commit_backing_range(backing_offset, len)
     }
 }
 

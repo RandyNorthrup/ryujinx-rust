@@ -762,6 +762,7 @@ pub struct Capabilities {
     pub supports_snorm_buffer_texture_format: bool,
     pub supports_5bit_component_format: bool,
     pub supports_sparse_buffer: bool,
+    pub supports_sparse_image_2d: bool,
 
     // Feature support
     pub supports_blend_equation_advanced: bool,
@@ -779,6 +780,7 @@ pub struct Capabilities {
     pub supports_separate_sampler: bool,
     pub supports_shader_ballot: bool,
     pub supports_shader_barrier_divergence: bool,
+    pub supports_shader_float16: bool,
     pub supports_shader_float64: bool,
     pub supports_shader_non_uniform_indexing: bool,
     pub supports_texture_gather_offsets: bool,
@@ -789,6 +791,7 @@ pub struct Capabilities {
     pub supports_viewport_swizzle: bool,
     pub supports_indirect_parameters: bool,
     pub supports_depth_clip_control: bool,
+    pub supports_buffer_device_address: bool,
 
     // Descriptor set indices
     pub uniform_buffer_set_index: i32,

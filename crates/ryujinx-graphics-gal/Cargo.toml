@@ -11,6 +11,8 @@ ryujinx-common = { workspace = true }
 thiserror = { workspace = true }
 bitflags = { workspace = true }
 byteorder = { workspace = true }
+crossbeam = { workspace = true }
+parking_lot = { workspace = true }
 
 [dev-dependencies]
 mockall = { workspace = true }

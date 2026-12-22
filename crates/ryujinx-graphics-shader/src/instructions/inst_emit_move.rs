@@ -103,12 +103,25 @@ pub fn r2p_c(context: &mut EmitterContext) {
 /// S2R -- move special register to GPR.
 pub fn s2r(context: &mut EmitterContext) {
     let op = unsafe { context.get_op::<InstS2r>() };
+    let src = emit_sreg(context, op.s_reg());
+    context.copy_to(get_dest(op.dest() as i32), src);
+}
 
-    let src = match op.s_reg() {
+/// Emits an IR load for a hardware special register (`SReg`).
+pub(crate) fn emit_sreg(context: &mut EmitterContext, sreg: SReg) -> Operand {
+    match sreg {
         SReg::LaneId => emit_load_subgroup_lane_id(context),
 
         SReg::InvocationId => {
-            context.load_binding(StorageKind::Input, IoVariable::InvocationId as i32)
+            if context.definitions.stage == ShaderStage::Compute {
+                context.load_binding_1(
+                    StorageKind::Input,
+                    IoVariable::ThreadId as i32,
+                    emitter_context::const_val(0),
+                )
+            } else {
+                context.load_binding(StorageKind::Input, IoVariable::InvocationId as i32)
+            }
         }
 
         SReg::YDirection => emitter_context::const_f(1.0), // NOTE: [upstream] GPU register
@@ -199,13 +212,14 @@ pub fn s2r(context: &mut EmitterContext) {
         SReg::GtMask => emit_load_subgroup_mask(context, IoVariable::SubgroupGtMask),
         SReg::GeMask => emit_load_subgroup_mask(context, IoVariable::SubgroupGeMask),
 
-        _ => emitter_context::const_val(0),
-    };
+        // Host shades at 1x1 pixels per fragment: X=1 (bits 8..15), Y=1 (bits 16..23).
+        SReg::VariableRate => emitter_context::const_val(0x10100),
 
-    context.copy_to(get_dest(op.dest() as i32), src);
+        _ => emitter_context::const_val(0),
+    }
 }
 
-fn emit_load_subgroup_lane_id(context: &mut EmitterContext) -> Operand {
+pub(crate) fn emit_load_subgroup_lane_id(context: &mut EmitterContext) -> Operand {
     let subgroup_size = context.gpu_accessor().query_host_subgroup_size();
     if subgroup_size <= 32 {
         context.load_binding(StorageKind::Input, IoVariable::SubgroupLaneId as i32)
@@ -316,7 +330,7 @@ pub fn sel_c(context: &mut EmitterContext) {
 // Private helpers
 // -----------------------------------------------------------------------
 
-fn emit_r2p(
+pub(crate) fn emit_r2p(
     context: &mut EmitterContext,
     value: Operand,
     mask: Operand,

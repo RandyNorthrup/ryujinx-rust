@@ -577,6 +577,11 @@ pub fn generate_attribute_store(
     let idx = (offset as usize) / 4;
 
     let Some(entry) = table.get(idx).copied().flatten() else {
+        // Ampere VRS shading-rate table index (`0x5c`, `NAK_ATTR_VPRS_TABLE_INDEX`):
+        // dropping the hint preserves full 1x1 shading quality.
+        if !is_per_patch && offset == 0x5c {
+            return;
+        }
         context.log(&format!("Attribute offset 0x{offset:X} is not valid."));
         return;
     };

@@ -122,6 +122,42 @@ pub struct ShaderHeader {
     pub omap_sample_mask: bool,
     /// Whether depth is in the output map.
     pub omap_depth: bool,
+    /// VTG output map system values A+B (SPH bits `400..432`, bytes `0x32..0x36`).
+    pub omap_sysvals_ab: u32,
+    /// VTG output map generic attributes (SPH bits `432..560`, 32 vec4s = 128 bits).
+    pub omap_generic: [u32; 4],
+    /// VTG output map system values C (SPH bits `576..592`, clip/cull + misc).
+    pub omap_sysvals_c: u16,
+    /// VTG output map system values D (SPH bits `632..640`, viewport mask + bary).
+    pub omap_sysvals_d: u8,
+}
+
+/// One scalar 32-bit output component declared in a VTG/Mesh Shader Program Header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MeshOutputComp {
+    /// `gl_PrimitiveID` (`0x060`, `omap_sysvals_ab` bit 24).
+    PrimitiveId,
+    /// `gl_Layer` (`0x064`, `omap_sysvals_ab` bit 25).
+    Layer,
+    /// `gl_ViewportIndex` (`0x068`, `omap_sysvals_ab` bit 26).
+    ViewportIndex,
+    /// `gl_PointSize` (`0x06c`, `omap_sysvals_ab` bit 27).
+    PointSize,
+    /// `gl_Position[comp]` (`0x070..0x07c`, `omap_sysvals_ab` bits `28..32`).
+    Position(u8),
+    /// Generic user-defined output `location` (`0..32`), `component` (`0..4`).
+    UserDefined {
+        /// Generic attribute location (`0..32`).
+        location: u8,
+        /// Vector component (`0..4`).
+        component: u8,
+    },
+    /// `gl_ClipDistance[index]` (`0x2c0..0x2dc`, `omap_sysvals_c` bits `0..8`).
+    ClipDistance(u8),
+    /// `gl_ViewportMaskNV` (`0x3a0`, `omap_sysvals_d` bit 0; value 0 culls the primitive).
+    ViewportMask,
+    /// Unforwarded system value that still occupies a skew slot in ISBE attribute memory.
+    Skip,
 }
 
 impl ShaderHeader {
@@ -213,6 +249,19 @@ impl ShaderHeader {
         let omap_sample_mask = extract_bit(header[19], 0);
         let omap_depth = extract_bit(header[19], 1);
 
+        // VTG SPH output maps (bits 400..432, 432..560, 576..592, 632..640).
+        #[allow(clippy::cast_sign_loss)]
+        let h_u32 = |idx: usize| header[idx] as u32;
+        let omap_sysvals_ab = (h_u32(12) >> 16) | (h_u32(13) << 16);
+        let omap_generic = [
+            (h_u32(13) >> 16) | (h_u32(14) << 16),
+            (h_u32(14) >> 16) | (h_u32(15) << 16),
+            (h_u32(15) >> 16) | (h_u32(16) << 16),
+            (h_u32(16) >> 16) | (h_u32(17) << 16),
+        ];
+        let omap_sysvals_c = (h_u32(18) & 0xffff) as u16;
+        let omap_sysvals_d = (h_u32(19) >> 24) as u8;
+
         Self {
             sph_type,
             version,
@@ -238,7 +287,73 @@ impl ShaderHeader {
             omap_targets,
             omap_sample_mask,
             omap_depth,
+            omap_sysvals_ab,
+            omap_generic,
+            omap_sysvals_c,
+            omap_sysvals_d,
         }
+    }
+
+    /// Collects all enabled VTG output components in exact NVIDIA Turing/Ampere
+    /// mesh ISBE skew-attribute order (ascending hardware attribute address).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn collect_vtg_output_components(&self) -> Vec<MeshOutputComp> {
+        let mut out = Vec::new();
+
+        // System values A+B (attr 0x000..0x07c).
+        for bit in 0..32u32 {
+            if (self.omap_sysvals_ab & (1u32 << bit)) != 0 {
+                let comp = match bit {
+                    24 => MeshOutputComp::PrimitiveId,
+                    25 => MeshOutputComp::Layer,
+                    26 => MeshOutputComp::ViewportIndex,
+                    27 => MeshOutputComp::PointSize,
+                    28..=31 => MeshOutputComp::Position((bit - 28) as u8),
+                    _ => MeshOutputComp::Skip,
+                };
+                out.push(comp);
+            }
+        }
+
+        // Generic attributes 0..31 x xyzw (attr 0x080..0x27c).
+        for (word_idx, &word) in self.omap_generic.iter().enumerate() {
+            for bit in 0..32u32 {
+                if (word & (1u32 << bit)) != 0 {
+                    let flat = (word_idx as u32) * 32 + bit;
+                    out.push(MeshOutputComp::UserDefined {
+                        location: (flat / 4) as u8,
+                        component: (flat & 3) as u8,
+                    });
+                }
+            }
+        }
+
+        // System values C (attr 0x2c0..0x2fc): clip/cull distances 0..7 + misc.
+        for bit in 0..16u32 {
+            if (u32::from(self.omap_sysvals_c) & (1u32 << bit)) != 0 {
+                let comp = if bit < 8 {
+                    MeshOutputComp::ClipDistance(bit as u8)
+                } else {
+                    MeshOutputComp::Skip
+                };
+                out.push(comp);
+            }
+        }
+
+        // System values D (attr 0x3a0..0x3bc): viewport mask + barycentrics.
+        for bit in 0..8u32 {
+            if (u32::from(self.omap_sysvals_d) & (1u32 << bit)) != 0 {
+                let comp = if bit == 0 {
+                    MeshOutputComp::ViewportMask
+                } else {
+                    MeshOutputComp::Skip
+                };
+                out.push(comp);
+            }
+        }
+
+        out
     }
 }
 

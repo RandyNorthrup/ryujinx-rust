@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use crate::services::UNKNOWN_COMMAND;
 use crate::services::display::SharedDisplay;
+use crate::services::gsv::{GsvBridge, GsvUserSession, NvDrvFactory};
 use crate::sf::event::ServiceEvent;
 use crate::sf::memory::{MemorySource, ServiceMemory};
 use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
@@ -107,9 +108,12 @@ pub struct ISelfController {
     idle_time_detection_extension: u32,
     auto_sleep_disabled: bool,
     displays: SharedDisplay,
+    nvdrv_factory: Option<NvDrvFactory>,
+    gsv_bridge: Option<Arc<GsvBridge>>,
     library_applet_launchable_event: ServiceEvent,
     accumulated_suspended_tick_changed_event: ServiceEvent,
     pending_events: Vec<ServiceEvent>,
+    pending_sessions: Vec<Box<dyn IpcService>>,
 }
 
 impl ISelfController {
@@ -122,10 +126,27 @@ impl ISelfController {
             idle_time_detection_extension: 0,
             auto_sleep_disabled: false,
             displays,
+            nvdrv_factory: None,
+            gsv_bridge: None,
             library_applet_launchable_event: ServiceEvent::new(),
             accumulated_suspended_tick_changed_event: ServiceEvent::new(),
             pending_events: Vec::new(),
+            pending_sessions: Vec::new(),
         }
+    }
+
+    /// Attach the host's shared `nvdrv` session factory for Switch 2 `GSV`.
+    #[must_use]
+    pub fn with_nvdrv_factory(mut self, factory: NvDrvFactory) -> Self {
+        self.nvdrv_factory = Some(factory);
+        self
+    }
+
+    /// Attach the host's Switch 2 [`GsvBridge`] for GPU VA mapping & syncpt SHM.
+    #[must_use]
+    pub fn with_gsv_bridge(mut self, bridge: Arc<GsvBridge>) -> Self {
+        self.gsv_bridge = Some(bridge);
+        self
     }
 
     /// `EnterFatalSection()` -- increment the fatal-section depth.
@@ -174,7 +195,34 @@ impl IpcService for ISelfController {
             //   100     SetAlbumImageTakenNotificationEnabled
             //   130     SetRecordVolumeMuted
             // (the setters' values are write-only on hardware too -- never read).
-            0..=2 | 10..=16 | 19 | 20 | 50 | 51 | 60 | 61 | 64 | 65 | 72 | 100 | 110 | 130 => {
+            0..=2
+            | 10..=16
+            | 19
+            | 20
+            | 50
+            | 51
+            | 60
+            | 61
+            | 64
+            | 65
+            | 72
+            | 100
+            | 110
+            | 130
+            | 2100
+            | 2200
+            | 2300
+            | 2400..=2402 => ServiceReply::ok(vec![]),
+            // Switch 2 GetGraphicsSupervisor(2000) -> standalone TIPC GsvUserSession copy handle.
+            2000 => {
+                let mut gsv = GsvUserSession::new(self.displays.clone());
+                if let Some(ref factory) = self.nvdrv_factory {
+                    gsv = gsv.with_nvdrv_factory(Arc::clone(factory));
+                }
+                if let Some(ref bridge) = self.gsv_bridge {
+                    gsv = gsv.with_bridge(Arc::clone(bridge));
+                }
+                self.pending_sessions.push(Box::new(gsv));
                 ServiceReply::ok(vec![])
             }
             3 => self.enter_fatal_section(),
@@ -240,6 +288,10 @@ impl IpcService for ISelfController {
 
     fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+
+    fn take_pending_copy_sessions(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending_sessions)
     }
 }
 

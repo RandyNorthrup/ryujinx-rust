@@ -1067,6 +1067,17 @@ pub fn prmt(context: &mut EmitterContext) {
         }
     };
 
+    let result = emit_prmt_value(context, src_a, sel, src_c, mode);
+    context.copy_to(get_dest(rd), result);
+}
+
+pub(crate) fn emit_prmt_value(
+    context: &mut EmitterContext,
+    src_a: Operand,
+    sel: Operand,
+    src_c: Operand,
+    mode: PMode,
+) -> Operand {
     let s2 = context.bitwise_and(sel, emitter_context::const_val(3));
     let mut result = emitter_context::const_val(0);
 
@@ -1146,5 +1157,5 @@ pub fn prmt(context: &mut EmitterContext) {
         }
     }
 
-    context.copy_to(get_dest(rd), result);
+    result
 }

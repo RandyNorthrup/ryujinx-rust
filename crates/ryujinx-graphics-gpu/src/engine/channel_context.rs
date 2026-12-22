@@ -118,6 +118,11 @@ impl<R: Renderer + 'static> BufferRendererOps for RendererBufferOps<R> {
     fn get_buffer_data(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
         self.0.renderer().get_buffer_data(buffer, offset, size)
     }
+    fn get_buffer_data_synced(&self, buffer: BufferHandle, offset: i32, size: i32) -> Vec<u8> {
+        self.0
+            .renderer()
+            .get_buffer_data_synced(buffer, offset, size)
+    }
     fn copy_buffer(
         &self,
         src: BufferHandle,
@@ -202,6 +207,105 @@ struct ThreedMacroTarget<'a, R: Renderer + 'static> {
     deps: StateUpdaterDeps<'a, R>,
 }
 
+/// Synchronizes GPU-side writes into guest physical memory before an Ampere
+/// `MMEv2` DMA read (`MME_DMA_READ` / `MME_DMA_READ_FIFOED` / `MME_DMA_REDUCTION`),
+/// amortizing host readbacks across back-to-back reads within one GPU-write epoch.
+fn sync_mme_dma_read<R: Renderer + 'static>(
+    deps: &mut StateUpdaterDeps<'_, R>,
+    gpu_va: u64,
+    byte_len: u64,
+    shared: &mut crate::engine::mme::Mme2SharedState,
+) {
+    if byte_len == 0 || gpu_va == 0 || !deps.memory_manager.is_mapped(gpu_va) {
+        return;
+    }
+
+    // Flush any pending GPU counter query (e.g. occlusion / samples-passed) at this VA.
+    if let Some(evt) = deps.memory_manager.counter_cache().find_event(gpu_va) {
+        evt.flush();
+        let mut wrote_this = false;
+        deps.memory_manager.flush_counter_writebacks_with(|va| {
+            deps.buffer_cache
+                .force_dirty_gpu_va(deps.memory_manager, va, 16);
+            if va == gpu_va {
+                wrote_this = true;
+            }
+        });
+        if wrote_this {
+            return;
+        }
+    }
+
+    let pa = deps.memory_manager.translate(gpu_va);
+    if pa == crate::memory::PTE_UNMAPPED {
+        return;
+    }
+    let cur_epoch = deps.context.gpu_write_epoch();
+    let epoch_changed = shared.synced_gpu_write_epoch != cur_epoch;
+    if epoch_changed {
+        shared.flushed_pa_ranges.clear();
+    }
+
+    let end_pa = pa.saturating_add(byte_len);
+    if !epoch_changed
+        && shared
+            .flushed_pa_ranges
+            .iter()
+            .any(|&(s, e)| pa >= s && end_pa <= e)
+    {
+        return;
+    }
+
+    let overlaps = deps
+        .buffer_cache
+        .find_physical_buffer_overlaps(pa, byte_len);
+    if !overlaps.is_empty() {
+        let mut did_gpu_flush = false;
+        for buf in overlaps {
+            buf.copy_from_dependant_virtual_buffers();
+            if buf.is_modified(pa, byte_len) {
+                // SSBO-written buffer: flush all GPU-modified ranges in this buffer at once.
+                buf.flush_modified_range(buf.address(), buf.size());
+                shared
+                    .flushed_pa_ranges
+                    .push((buf.address(), buf.end_address()));
+                did_gpu_flush = true;
+            } else if !buf.has_dirty() && cur_epoch > 0 {
+                // Buffer may have been written via BDA (`PhysicalStorageBuffer64`)
+                // through `BdaPageTable`'s priority BufferCache overlay. Flush a
+                // bounded window around `pa` once per epoch so 300+ consecutive
+                // visibility reads share a single GPU readback.
+                let (win_start, win_end) = if buf.size() <= 4 * 1024 * 1024 {
+                    (buf.address(), buf.end_address())
+                } else {
+                    let s = pa.saturating_sub(256 * 1024).max(buf.address());
+                    let e = end_pa.saturating_add(1024 * 1024).min(buf.end_address());
+                    (s, e)
+                };
+                if win_start < win_end {
+                    buf.flush(win_start, win_end - win_start, deps.context.sync_number());
+                    shared.flushed_pa_ranges.push((win_start, win_end));
+                    did_gpu_flush = true;
+                }
+            }
+        }
+        if did_gpu_flush {
+            shared.synced_gpu_write_epoch = cur_epoch;
+            return;
+        }
+    }
+
+    // No BufferCache overlap (or buffer was CPU-dirty): synchronize the GPU queue
+    // ONCE per GPU-write epoch so zero-copy BDA writes to host DRAM are visible.
+    if epoch_changed && cur_epoch > 0 {
+        let sync_id = deps.context.sync_number();
+        deps.context
+            .create_host_sync_if_needed(HostSyncFlags::FORCE | HostSyncFlags::STRICT);
+        deps.context.renderer().wait_sync(sync_id);
+        shared.synced_gpu_write_epoch = cur_epoch;
+    }
+}
+
 impl<R: Renderer + 'static> IDeviceState for ThreedMacroTarget<'_, R>
 where
     R::Program: 'static,
@@ -215,6 +319,26 @@ where
         if !self.threed.try_write_fast(offset, data) {
             self.threed.write(offset, data, None, &mut self.deps);
         }
+    }
+}
+
+impl<R: Renderer + 'static> crate::engine::mme::Mme2Target for ThreedMacroTarget<'_, R>
+where
+    R::Program: 'static,
+{
+    fn sync_dma_read(
+        &mut self,
+        gpu_va: u64,
+        byte_len: u64,
+        shared: &mut crate::engine::mme::Mme2SharedState,
+    ) {
+        sync_mme_dma_read(&mut self.deps, gpu_va, byte_len, shared);
+    }
+
+    fn notify_dma_write(&mut self, gpu_va: u64, byte_len: u64) {
+        self.deps
+            .buffer_cache
+            .force_dirty_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
     }
 }
 
@@ -234,6 +358,87 @@ impl<R: Renderer + 'static> IDeviceState for TwodMacroTarget<'_, R> {
         self.twod
             .lock()
             .write(offset, data, self.memory, &mut self.texture_cache.lock());
+    }
+}
+
+impl<R: Renderer + 'static> crate::engine::mme::Mme2Target for TwodMacroTarget<'_, R> {}
+
+/// [`IDeviceState`] view of the Compute engine (`subchannel 1`) for Ampere
+/// `MMEv2` macro execution (`AMPERE_COMPUTE_B` / `0xC7C0`).
+struct ComputeMacroTarget<'a, R: Renderer + 'static> {
+    compute: &'a Mutex<ComputeClass<R>>,
+    deps: StateUpdaterDeps<'a, R>,
+    dispatched: bool,
+}
+
+impl<R: Renderer + 'static> IDeviceState for ComputeMacroTarget<'_, R>
+where
+    R::Program: 'static,
+{
+    fn read(&self, offset: i32) -> i32 {
+        self.compute.lock().read(offset)
+    }
+    fn write(&mut self, offset: i32, data: i32) {
+        let action = {
+            let mut compute = self.compute.lock();
+            if offset
+                == crate::engine::inline_to_memory::inline_to_memory_class::offsets::LOAD_INLINE_DATA
+            {
+                compute.write_with_caches(
+                    offset,
+                    data,
+                    self.deps.buffer_cache,
+                    self.deps.texture_cache,
+                )
+            } else {
+                compute.write(offset, data)
+            }
+        };
+        match action {
+            ComputeClassAction::SendSignalingPcasB => {
+                self.compute.lock().dispatch_compute(&mut self.deps);
+                self.dispatched = true;
+            }
+            ComputeClassAction::SendSignalingPcas2B(act) => {
+                self.compute.lock().dispatch_pcas2(act, &mut self.deps);
+                self.dispatched = true;
+            }
+            ComputeClassAction::DispatchInlineQmd => {
+                self.compute.lock().dispatch_inline_qmd(&mut self.deps);
+                self.dispatched = true;
+            }
+            ComputeClassAction::ReportAmpereSemaphore(arg) => {
+                self.compute
+                    .lock()
+                    .report_ampere_semaphore(arg, &mut self.deps);
+            }
+            ComputeClassAction::ReportLegacySemaphore(arg) => {
+                self.compute
+                    .lock()
+                    .report_legacy_semaphore(arg, &mut self.deps);
+            }
+            ComputeClassAction::None => {}
+        }
+    }
+}
+
+impl<R: Renderer + 'static> crate::engine::mme::Mme2Target for ComputeMacroTarget<'_, R>
+where
+    R::Program: 'static,
+{
+    fn sync_dma_read(
+        &mut self,
+        gpu_va: u64,
+        byte_len: u64,
+        shared: &mut crate::engine::mme::Mme2SharedState,
+    ) {
+        sync_mme_dma_read(&mut self.deps, gpu_va, byte_len, shared);
+    }
+
+    fn notify_dma_write(&mut self, gpu_va: u64, byte_len: u64) {
+        self.deps
+            .buffer_cache
+            .force_dirty_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
     }
 }
 
@@ -387,6 +592,13 @@ where
                 return;
             };
             mm.counter_cache().memory_unmapped_handler(e);
+            if mm.is_range_unmapped(e.address, e.size) {
+                let flag = Arc::clone(&reload_pools_flag);
+                e.add_remap_action(Box::new(move || {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }));
+                return;
+            }
             let unmapped = mm.get_physical_regions(e.address, e.size);
             {
                 let bc = unmap_buffers.lock();
@@ -614,19 +826,56 @@ where
                         compute.write(byte_offset, argument)
                     }
                 };
-                if action == ComputeClassAction::SendSignalingPcasB {
-                    // C# `ComputeClass.SendSignalingPcasB`: flush pending 3D
-                    // draws & UBOs, execute full compute dispatch, then force
-                    // 3D shader rebind before the next draw.
-                    self.perform_deferred_draws();
-                    self.flush_ubo_dirty();
-                    {
-                        let mut compute = self.compute.lock();
+                match action {
+                    ComputeClassAction::SendSignalingPcasB => {
+                        // C# `ComputeClass.SendSignalingPcasB`: flush pending 3D
+                        // draws & UBOs, execute full compute dispatch, then force
+                        // 3D shader rebind before the next draw.
+                        self.perform_deferred_draws();
+                        self.flush_ubo_dirty();
+                        {
+                            let mut compute = self.compute.lock();
+                            let mut guards = self.lock_deps();
+                            let mut deps = guards.deps();
+                            compute.dispatch_compute(&mut deps);
+                        }
+                        self.threed.lock().force_shader_update();
+                    }
+                    ComputeClassAction::SendSignalingPcas2B(act) => {
+                        self.perform_deferred_draws();
+                        self.flush_ubo_dirty();
+                        {
+                            let mut compute = self.compute.lock();
+                            let mut guards = self.lock_deps();
+                            let mut deps = guards.deps();
+                            compute.dispatch_pcas2(act, &mut deps);
+                        }
+                        self.threed.lock().force_shader_update();
+                    }
+                    ComputeClassAction::DispatchInlineQmd => {
+                        self.perform_deferred_draws();
+                        self.flush_ubo_dirty();
+                        {
+                            let mut compute = self.compute.lock();
+                            let mut guards = self.lock_deps();
+                            let mut deps = guards.deps();
+                            compute.dispatch_inline_qmd(&mut deps);
+                        }
+                        self.threed.lock().force_shader_update();
+                    }
+                    ComputeClassAction::ReportAmpereSemaphore(arg) => {
+                        let compute = self.compute.lock();
                         let mut guards = self.lock_deps();
                         let mut deps = guards.deps();
-                        compute.dispatch_compute(&mut deps);
+                        compute.report_ampere_semaphore(arg, &mut deps);
                     }
-                    self.threed.lock().force_shader_update();
+                    ComputeClassAction::ReportLegacySemaphore(arg) => {
+                        let compute = self.compute.lock();
+                        let mut guards = self.lock_deps();
+                        let mut deps = guards.deps();
+                        compute.report_legacy_semaphore(arg, &mut deps);
+                    }
+                    ComputeClassAction::None => {}
                 }
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_gpu_sub1(
@@ -764,6 +1013,11 @@ where
         self.threed.lock().set_shadow_ram_control(control);
     }
 
+    fn set_ampere_mode(&self, enabled: bool) {
+        self.context.set_ampere_mode(enabled);
+        self.threed.lock().set_ampere_mode(enabled);
+    }
+
     fn force_all_dirty(&self) {
         // C# `GPFifoProcessor.ForceAllDirty`: `_3dClass.ForceStateDirty()` +
         // `_channel.BufferManager.Rebind()` + `_channel.TextureManager.Rebind()`.
@@ -787,7 +1041,7 @@ where
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         match subchannel {
             0 => {
-                if let Some((hle_fn, arg0, fifo)) = fifo_class.take_pending_hle(macro_index) {
+                if !fifo_class.execute_pending_hle(macro_index, |hle_fn, arg0, fifo| {
                     let mut threed = self.threed.lock();
                     let mut guards = self.lock_deps();
                     let mut deps = guards.deps();
@@ -798,14 +1052,41 @@ where
                         &mut threed,
                         &mut deps,
                     );
-                } else {
+                }) {
                     let mut threed = self.threed.lock();
                     let mut guards = self.lock_deps();
                     let mut target = ThreedMacroTarget {
                         threed: &mut threed,
                         deps: guards.deps(),
                     };
-                    fifo_class.call_mme(macro_index, &mut target);
+                    fifo_class.call_mme_with_context(
+                        macro_index,
+                        &mut target,
+                        Some(&self.memory_manager),
+                        Some(self.context.synchronization()),
+                    );
+                }
+            }
+            1 => {
+                self.perform_deferred_draws();
+                self.flush_ubo_dirty();
+                let dispatched = {
+                    let mut guards = self.lock_deps();
+                    let mut target = ComputeMacroTarget {
+                        compute: &self.compute,
+                        deps: guards.deps(),
+                        dispatched: false,
+                    };
+                    fifo_class.call_mme_with_context(
+                        macro_index,
+                        &mut target,
+                        Some(&self.memory_manager),
+                        Some(self.context.synchronization()),
+                    );
+                    target.dispatched
+                };
+                if dispatched {
+                    self.threed.lock().force_shader_update();
                 }
             }
             3 => {
@@ -814,7 +1095,12 @@ where
                     texture_cache: &self.texture_cache,
                     memory: &self.memory_manager,
                 };
-                fifo_class.call_mme(macro_index, &mut target);
+                fifo_class.call_mme_with_context(
+                    macro_index,
+                    &mut target,
+                    Some(&self.memory_manager),
+                    Some(self.context.synchronization()),
+                );
             }
             _ => {}
         }
@@ -1001,6 +1287,7 @@ where
         self.channel.channel.device().set_flush_skips(count);
     }
 
+    #[inline]
     fn write_subchannel0_batch(
         &self,
         start_method: i32,
@@ -1020,11 +1307,30 @@ where
                 eprintln!("[gpu-method] sub=0 offset={byte_offset:#x} arg={argument:#x}");
             }
             if !threed.try_write_fast(byte_offset, argument) {
-                drop(threed);
-                self.with_threed_and_deps(|td, deps| {
-                    td.write(byte_offset, argument, Some(fifo_class), deps);
+                let mut bm = self.buffer_manager.borrow_mut();
+                let mut sc_opt = self.shared_caches.borrow_mut();
+                let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards {
+                    buffer_cache: self.channel.buffer_cache.lock(),
+                    texture_cache: self.channel.texture_cache.lock(),
+                    shader_cache: self.channel.shader_cache.lock(),
+                    support_buffer_updater: self.channel.context.support_buffer_updater().lock(),
                 });
-                threed = self.threed.borrow_mut();
+                let ubo_handled = threed.try_write_ubo_bind_fast(
+                    byte_offset,
+                    argument,
+                    &self.channel.memory_manager,
+                    &mut bm,
+                    &mut sc.buffer_cache,
+                );
+                drop(sc_opt);
+                drop(bm);
+                if !ubo_handled {
+                    drop(threed);
+                    self.with_threed_and_deps(|td, deps| {
+                        td.write(byte_offset, argument, Some(fifo_class), deps);
+                    });
+                    threed = self.threed.borrow_mut();
+                }
             }
             if !non_inc {
                 method += 1;
@@ -1041,6 +1347,7 @@ where
         }
     }
 
+    #[inline]
     fn write_subchannel(
         &self,
         subchannel: i32,
@@ -1054,14 +1361,37 @@ where
         match subchannel {
             0 => {
                 let t0 = self.prof.then(std::time::Instant::now);
-                let handled = self
-                    .threed
-                    .borrow_mut()
-                    .try_write_fast(byte_offset, argument);
-                if !handled {
-                    self.with_threed_and_deps(|td, deps| {
-                        td.write(byte_offset, argument, Some(fifo_class), deps);
+                let mut threed = self.threed.borrow_mut();
+                if threed.try_write_fast(byte_offset, argument) {
+                    drop(threed);
+                } else {
+                    let mut bm = self.buffer_manager.borrow_mut();
+                    let mut sc_opt = self.shared_caches.borrow_mut();
+                    let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards {
+                        buffer_cache: self.channel.buffer_cache.lock(),
+                        texture_cache: self.channel.texture_cache.lock(),
+                        shader_cache: self.channel.shader_cache.lock(),
+                        support_buffer_updater: self
+                            .channel
+                            .context
+                            .support_buffer_updater()
+                            .lock(),
                     });
+                    let ubo_handled = threed.try_write_ubo_bind_fast(
+                        byte_offset,
+                        argument,
+                        &self.channel.memory_manager,
+                        &mut bm,
+                        &mut sc.buffer_cache,
+                    );
+                    drop(sc_opt);
+                    drop(bm);
+                    drop(threed);
+                    if !ubo_handled {
+                        self.with_threed_and_deps(|td, deps| {
+                            td.write(byte_offset, argument, Some(fifo_class), deps);
+                        });
+                    }
                 }
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_gpu_sub0(
@@ -1084,16 +1414,55 @@ where
                         compute.write(byte_offset, argument)
                     }
                 };
-                if action == ComputeClassAction::SendSignalingPcasB {
-                    self.perform_deferred_draws();
-                    self.flush_ubo_dirty();
-                    self.release_shared_caches();
-                    let mut compute = self.channel.compute.lock();
-                    self.with_deps(|deps| {
-                        compute.dispatch_compute(deps);
-                    });
-                    drop(compute);
-                    self.threed.borrow_mut().force_shader_update();
+                match action {
+                    ComputeClassAction::SendSignalingPcasB => {
+                        self.perform_deferred_draws();
+                        self.flush_ubo_dirty();
+                        self.release_shared_caches();
+                        let mut compute = self.channel.compute.lock();
+                        self.with_deps(|deps| {
+                            compute.dispatch_compute(deps);
+                        });
+                        drop(compute);
+                        self.threed.borrow_mut().force_shader_update();
+                    }
+                    ComputeClassAction::SendSignalingPcas2B(act) => {
+                        self.perform_deferred_draws();
+                        self.flush_ubo_dirty();
+                        self.release_shared_caches();
+                        let mut compute = self.channel.compute.lock();
+                        self.with_deps(|deps| {
+                            compute.dispatch_pcas2(act, deps);
+                        });
+                        drop(compute);
+                        self.threed.borrow_mut().force_shader_update();
+                    }
+                    ComputeClassAction::DispatchInlineQmd => {
+                        self.perform_deferred_draws();
+                        self.flush_ubo_dirty();
+                        self.release_shared_caches();
+                        let mut compute = self.channel.compute.lock();
+                        self.with_deps(|deps| {
+                            compute.dispatch_inline_qmd(deps);
+                        });
+                        drop(compute);
+                        self.threed.borrow_mut().force_shader_update();
+                    }
+                    ComputeClassAction::ReportAmpereSemaphore(arg) => {
+                        self.release_shared_caches();
+                        let compute = self.channel.compute.lock();
+                        self.with_deps(|deps| {
+                            compute.report_ampere_semaphore(arg, deps);
+                        });
+                    }
+                    ComputeClassAction::ReportLegacySemaphore(arg) => {
+                        self.release_shared_caches();
+                        let compute = self.channel.compute.lock();
+                        self.with_deps(|deps| {
+                            compute.report_legacy_semaphore(arg, deps);
+                        });
+                    }
+                    ComputeClassAction::None => {}
                 }
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_gpu_sub1(
@@ -1239,6 +1608,11 @@ where
         self.threed.borrow_mut().set_shadow_ram_control(control);
     }
 
+    fn set_ampere_mode(&self, enabled: bool) {
+        self.channel.context.set_ampere_mode(enabled);
+        self.threed.borrow_mut().set_ampere_mode(enabled);
+    }
+
     fn force_all_dirty(&self) {
         self.threed.borrow_mut().force_state_dirty();
         self.buffer_manager.borrow_mut().rebind();
@@ -1253,11 +1627,11 @@ where
         let t0 = self.prof.then(std::time::Instant::now);
         match subchannel {
             0 => {
-                if let Some((hle_fn, arg0, fifo)) = fifo_class.take_pending_hle(macro_index) {
+                if !fifo_class.execute_pending_hle(macro_index, |hle_fn, arg0, fifo| {
                     self.with_threed_and_deps(|td, deps| {
                         crate::engine::mme::macro_hle::execute(hle_fn, arg0, fifo, td, deps);
                     });
-                } else {
+                }) {
                     let mut threed = self.threed.borrow_mut();
                     let mut bm = self.buffer_manager.borrow_mut();
                     let mut tm = self.texture_manager.borrow_mut();
@@ -1290,7 +1664,61 @@ where
                             support_buffer_updater: &mut sc.support_buffer_updater,
                         },
                     };
-                    fifo_class.call_mme(macro_index, &mut target);
+                    fifo_class.call_mme_with_context(
+                        macro_index,
+                        &mut target,
+                        Some(&self.channel.memory_manager),
+                        Some(self.channel.context.synchronization()),
+                    );
+                }
+            }
+            1 => {
+                self.perform_deferred_draws();
+                self.flush_ubo_dirty();
+                self.release_shared_caches();
+                let dispatched = {
+                    let mut bm = self.buffer_manager.borrow_mut();
+                    let mut tm = self.texture_manager.borrow_mut();
+                    let mut tpc = self.texture_pool_cache.borrow_mut();
+                    let mut spc = self.sampler_pool_cache.borrow_mut();
+                    let mut sc_opt = self.shared_caches.borrow_mut();
+                    let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards {
+                        buffer_cache: self.channel.buffer_cache.lock(),
+                        texture_cache: self.channel.texture_cache.lock(),
+                        shader_cache: self.channel.shader_cache.lock(),
+                        support_buffer_updater: self
+                            .channel
+                            .context
+                            .support_buffer_updater()
+                            .lock(),
+                    });
+                    let mut target = ComputeMacroTarget {
+                        compute: &self.channel.compute,
+                        deps: StateUpdaterDeps {
+                            context: &self.channel.context,
+                            memory_manager: &self.channel.memory_manager,
+                            physical_memory: &self.channel.physical_memory,
+                            buffer_manager: &mut bm,
+                            buffer_cache: &mut sc.buffer_cache,
+                            texture_manager: &mut tm,
+                            texture_cache: &mut sc.texture_cache,
+                            texture_pool_cache: &mut tpc,
+                            sampler_pool_cache: &mut spc,
+                            shader_cache: &mut sc.shader_cache,
+                            support_buffer_updater: &mut sc.support_buffer_updater,
+                        },
+                        dispatched: false,
+                    };
+                    fifo_class.call_mme_with_context(
+                        macro_index,
+                        &mut target,
+                        Some(&self.channel.memory_manager),
+                        Some(self.channel.context.synchronization()),
+                    );
+                    target.dispatched
+                };
+                if dispatched {
+                    self.threed.borrow_mut().force_shader_update();
                 }
             }
             3 => {
@@ -1300,7 +1728,12 @@ where
                     texture_cache: &self.channel.texture_cache,
                     memory: &self.channel.memory_manager,
                 };
-                fifo_class.call_mme(macro_index, &mut target);
+                fifo_class.call_mme_with_context(
+                    macro_index,
+                    &mut target,
+                    Some(&self.channel.memory_manager),
+                    Some(self.channel.context.synchronization()),
+                );
             }
             _ => {}
         }
@@ -1336,6 +1769,21 @@ where
         let locked = LockedChannelContext::new(self);
         self.channel
             .process_command_buffer_typed(base_gpu_va, command_buffer, &locked);
+    }
+
+    fn process_yieldable(
+        &self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        force_first_sem: bool,
+    ) -> Option<usize> {
+        let locked = LockedChannelContext::new(self);
+        self.channel.process_command_buffer_yieldable(
+            base_gpu_va,
+            command_buffer,
+            &locked,
+            force_first_sem,
+        )
     }
 }
 
@@ -1603,7 +2051,7 @@ mod tests {
                 method_of(core::mem::offset_of!(DmaClassState, launch_dma)),
                 1,
             ),
-            (1 << 7) | (1 << 8), // SrcLinear | DstLinear (1D copy)
+            2 | (1 << 7) | (1 << 8), // NonPipelined | SrcLinear | DstLinear (1D copy)
         ]);
 
         assert_eq!(h.mm.get_span(dst_va, data.len(), false), data);

@@ -115,7 +115,32 @@ pub fn emit_fabs_s(ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_fabs_v(ctx: &mut ArmEmitterContext) {
+    let raw = ctx
+        .curr_op
+        .as_ref()
+        .expect("no current opcode")
+        .as_a64()
+        .raw_op_code();
     let op = read_simd_op(ctx);
+    // AdvSIMD two-register misc: FP32/FP64 uses bits[21:17] == 10000 (bit 20 == 0),
+    // while FEAT_FP16 (4H/8H) uses bits[21:17] == 11100 (bit 20 == 1, bit 19 == 1).
+    if ((raw >> 19) & 3) == 3 {
+        // FEAT_FP16 FABS (4H/8H): clear bit 15 of every 16-bit lane.
+        let mask_lane = ctx.ctx.const_i64(0x7FFF_7FFF_7FFF_7FFF_i64);
+        let z = ctx.ctx.vector_zero();
+        let m = ctx.ctx.vector_insert(z, mask_lane, 0);
+        let mask = ctx.ctx.vector_insert(m, mask_lane, 1);
+        let n = get_vec(ctx, op.rn as i32);
+        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[mask, n]);
+        let res = if op.is_simd64 {
+            ctx.ctx.vector_zero_upper64(res)
+        } else {
+            res
+        };
+        let d = get_vec(ctx, op.rd as i32);
+        ctx.ctx.copy_to(d, res);
+        return;
+    }
     let size_f = op.size & 1;
 
     if size_f == 0 {
@@ -709,7 +734,34 @@ pub fn emit_fneg_s(ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_fneg_v(ctx: &mut ArmEmitterContext) {
+    let raw = ctx
+        .curr_op
+        .as_ref()
+        .expect("no current opcode")
+        .as_a64()
+        .raw_op_code();
     let op = read_simd_op(ctx);
+    // AdvSIMD two-register misc: FP32/FP64 uses bits[21:17] == 10000 (bit 20 == 0),
+    // while FEAT_FP16 (4H/8H) uses bits[21:17] == 11100 (bit 20 == 1, bit 19 == 1).
+    if ((raw >> 19) & 3) == 3 {
+        // FEAT_FP16 FNEG (4H/8H): flip bit 15 of every 16-bit lane.
+        let mask_lane = ctx
+            .ctx
+            .const_i64(i64::from_ne_bytes(0x8000_8000_8000_8000_u64.to_ne_bytes()));
+        let z = ctx.ctx.vector_zero();
+        let m = ctx.ctx.vector_insert(z, mask_lane, 0);
+        let mask = ctx.ctx.vector_insert(m, mask_lane, 1);
+        let n = get_vec(ctx, op.rn as i32);
+        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[mask, n]);
+        let res = if op.is_simd64 {
+            ctx.ctx.vector_zero_upper64(res)
+        } else {
+            res
+        };
+        let d = get_vec(ctx, op.rd as i32);
+        ctx.ctx.copy_to(d, res);
+        return;
+    }
     let size_f = op.size & 1;
 
     if size_f == 0 {

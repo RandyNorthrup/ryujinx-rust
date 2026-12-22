@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 
 use crate::services::UNKNOWN_COMMAND;
 use crate::sf::memory::{MemorySource, ServiceMemory};
-use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
+use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
 /// Number of shared font types (C# `SharedFontType.Count`). The build order is
 /// `JapanUsEurope, SimplifiedChinese, SimplifiedChineseEx, TraditionalChinese,
@@ -54,6 +54,14 @@ mod cmd {
     pub const GET_SHARED_MEMORY_NATIVE_HANDLE: u32 = 4;
     pub const GET_SHARED_FONT_IN_ORDER_OF_PRIORITY: u32 = 5;
     pub const GET_SHARED_FONT_IN_ORDER_OF_PRIORITY_FOR_SYSTEM: u32 = 6;
+    /// Switch 2 (`Ounce`): `GetBuiltInFontSharedMemory() -> (u32 size, handle<copy>)`.
+    pub const GET_BUILT_IN_FONT_SHARED_MEMORY: u32 = 2000;
+    /// Switch 2 (`Ounce`): `GetBuiltInFontData(u8 type, u8 flag) -> (u8 loaded, entry)`.
+    pub const GET_BUILT_IN_FONT_DATA: u32 = 2010;
+    /// Switch 2 (`Ounce`): `GetBuiltInFontDataSet(types[], u64 lang, u8 flag) -> (u8 loaded, u32 count, entries[])`.
+    pub const GET_BUILT_IN_FONT_DATA_SET: u32 = 2020;
+    /// Switch 2 (`Ounce`): `RequestLoadNxFont(u8 flag, u32 tmem_size, handle<copy> tmem) -> object<INxFontLoader>`.
+    pub const REQUEST_LOAD_NX_FONT: u32 = 2100;
 }
 
 /// A font's location within the shared-memory block: the byte `offset` of its
@@ -183,6 +191,7 @@ fn read_font_type(ctx: &ServiceContext) -> usize {
 pub struct SharedFontManager {
     state: Arc<Mutex<SharedFont>>,
     pending: Vec<ServiceMemory>,
+    pending_objects: Vec<Box<dyn IpcService>>,
 }
 
 impl SharedFontManager {
@@ -192,6 +201,60 @@ impl SharedFontManager {
         Self {
             state,
             pending: Vec::new(),
+            pending_objects: Vec::new(),
+        }
+    }
+
+    fn built_in_font_data(state: &Mutex<SharedFont>, ctx: &ServiceContext) -> ServiceReply {
+        let font_type = ctx.input.first().copied().unwrap_or(0);
+        let idx = usize::from(font_type);
+        let (offset, size) = {
+            let guard = state.lock();
+            (guard.font_data_offset(idx), guard.font_size(idx))
+        };
+        let loaded = u8::from(idx < SHARED_FONT_COUNT);
+        let mut out = [0u8; 16];
+        out[0] = loaded;
+        out[4] = font_type;
+        out[8..12].copy_from_slice(&offset.to_le_bytes());
+        out[12..16].copy_from_slice(&size.to_le_bytes());
+        ServiceReply::ok(out.to_vec())
+    }
+
+    fn built_in_font_data_set(state: &Mutex<SharedFont>, ctx: &ServiceContext) -> ServiceReply {
+        let types = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+        let max_bytes = ctx
+            .request
+            .out_buffer(0)
+            .map_or(0, |(_, sz)| usize::try_from(sz).unwrap_or(0));
+        let cap_entries = max_bytes / 12;
+        let mut recv_data = Vec::with_capacity(cap_entries * 12);
+        let mut count = 0u32;
+        {
+            let guard = state.lock();
+            for &ty in types {
+                if usize::try_from(count).unwrap_or(usize::MAX) >= cap_entries {
+                    break;
+                }
+                let idx = usize::from(ty);
+                if idx >= SHARED_FONT_COUNT {
+                    continue;
+                }
+                let mut entry = [0u8; 12];
+                entry[0] = ty;
+                entry[4..8].copy_from_slice(&guard.font_data_offset(idx).to_le_bytes());
+                entry[8..12].copy_from_slice(&guard.font_size(idx).to_le_bytes());
+                recv_data.extend_from_slice(&entry);
+                count += 1;
+            }
+            drop(guard);
+        }
+        let mut out = [0u8; 8];
+        out[0] = u8::from(count > 0);
+        out[4..8].copy_from_slice(&count.to_le_bytes());
+        ServiceReply {
+            recv_data,
+            ..ServiceReply::ok(out.to_vec())
         }
     }
 
@@ -287,12 +350,101 @@ impl IpcService for SharedFontManager {
             | cmd::GET_SHARED_FONT_IN_ORDER_OF_PRIORITY_FOR_SYSTEM => {
                 self.shared_font_in_order_of_priority(ctx)
             }
+            // Switch 2 (`Ounce`): GetBuiltInFontSharedMemory() -> (u32 size, handle<copy>).
+            cmd::GET_BUILT_IN_FONT_SHARED_MEMORY => {
+                let mem = ServiceMemory::shared(Arc::clone(&self.state) as Arc<dyn MemorySource>);
+                self.pending.push(mem);
+                let size = u32::try_from(FONT_SHARED_MEM_SIZE).unwrap_or(0x0110_0000);
+                ServiceReply::ok(size.to_le_bytes().to_vec())
+            }
+            // Switch 2 (`Ounce`): GetBuiltInFontData(u8 font_type, u8 flag) ->
+            // u8 loaded at +0, 12-byte entry {u8 type, u8 flag, u16 pad, u32 offset, u32 size} at +4.
+            cmd::GET_BUILT_IN_FONT_DATA => Self::built_in_font_data(&self.state, ctx),
+            // Switch 2 (`Ounce`): GetBuiltInFontDataSet(A buf u8 types, u64 lang, u8 flag) ->
+            // B buf of 12-byte entries, u8 loaded at +0, u32 count at +4.
+            cmd::GET_BUILT_IN_FONT_DATA_SET => Self::built_in_font_data_set(&self.state, ctx),
+            cmd::REQUEST_LOAD_NX_FONT => {
+                self.pending_objects
+                    .push(Box::new(NxFontLoader::new(Arc::clone(&self.state))));
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
 
+    fn dispatch_with_memory(
+        &mut self,
+        ctx: &ServiceContext,
+        _in_objects: &[&dyn IpcService],
+        memory: Option<&dyn RequestMemory>,
+    ) -> ServiceReply {
+        if ctx.command_id == cmd::REQUEST_LOAD_NX_FONT {
+            let mut guest_writes = Vec::new();
+            if let (Some(&handle), Some(memory)) = (ctx.request.copy_handles.first(), memory) {
+                #[allow(clippy::cast_possible_wrap)]
+                if let Some((tmem_va, tmem_size)) = memory.resolve_transfer_memory(handle as i32) {
+                    let guard = self.state.lock();
+                    let used_end = guard
+                        .fonts
+                        .iter()
+                        .map(|f| {
+                            if f.size == 0 {
+                                0usize
+                            } else {
+                                usize::try_from(f.offset)
+                                    .unwrap_or(0)
+                                    .saturating_add(8)
+                                    .saturating_add(usize::try_from(f.size).unwrap_or(0))
+                            }
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        .min(guard.block.len());
+                    let copy_len = used_end.min(usize::try_from(tmem_size).unwrap_or(usize::MAX));
+                    if copy_len > 0 {
+                        guest_writes.push((tmem_va, guard.block[..copy_len].to_vec()));
+                    }
+                }
+            }
+            self.pending_objects
+                .push(Box::new(NxFontLoader::new(Arc::clone(&self.state))));
+            return ServiceReply {
+                guest_writes,
+                ..ServiceReply::ok(vec![])
+            };
+        }
+        self.dispatch(ctx)
+    }
+
     fn take_pending_memories(&mut self) -> Vec<ServiceMemory> {
         std::mem::take(&mut self.pending)
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending_objects)
+    }
+}
+
+/// Switch 2 (`Ounce`) `pl:u` NX-font session returned by `RequestLoadNxFont` (cmd 2100).
+/// Exposes `cmd 0` (`GetNxFontData`, same wire layout as `pl::2010`) and
+/// `cmd 1` (`GetNxFontDataSet`, same wire layout as `pl::2020`).
+struct NxFontLoader {
+    state: Arc<Mutex<SharedFont>>,
+}
+
+impl NxFontLoader {
+    const fn new(state: Arc<Mutex<SharedFont>>) -> Self {
+        Self { state }
+    }
+}
+
+impl IpcService for NxFontLoader {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            0 => SharedFontManager::built_in_font_data(&self.state, ctx),
+            1 => SharedFontManager::built_in_font_data_set(&self.state, ctx),
+            _ => ServiceReply::err(UNKNOWN_COMMAND),
+        }
     }
 }
 

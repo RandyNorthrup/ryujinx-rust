@@ -181,6 +181,11 @@ pub struct StateUpdater<R: Renderer + 'static> {
     prev_tf_enable: bool,
     /// Previous no-alpha render target mask (C# `_prevRtNoAlphaMask`).
     prev_rt_no_alpha_mask: u32,
+    /// Whether this channel bound an Ampere (`0xC797`) 3D class (uses 64-bit
+    /// `SET_PIPELINE_PROGRAM_ADDRESS_A/B` instead of Maxwell `base + offset`).
+    is_ampere: bool,
+    /// Last bound `(vs_or_mesh_va, fs_va)` for `RYUJINX_FRAME_DUMP`.
+    last_shader_vas: (u64, u64),
 
     /// The updater itself stores no renderer objects; `R` only flows through
     /// the per-call [`StateUpdaterDeps`].
@@ -229,6 +234,7 @@ where
                 ),
                 field_range!(vertex_buffer_state, [VertexBufferState; 16]),
                 field_range!(vertex_buffer_end_address, [GpuVa; 16]),
+                field_range!(vertex_buffer_size, [GpuVa; 16]),
             ],
             // 1: UpdateVertexAttribState (must be after vertex buffer updates).
             &[field_range!(vertex_attrib_state, [VertexAttribState; 32])],
@@ -245,6 +251,7 @@ where
                 field_range!(blend_enable_common, u32),
                 field_range!(blend_enable, [u32; 8]),
                 field_range!(blend_state, [super::state_gal_structs::BlendState; 8]),
+                field_range!(blend_float_option, u32),
             ],
             // 3: UpdateFaceState
             &[field_range!(
@@ -365,6 +372,10 @@ where
             &[
                 field_range!(shader_base_address, GpuVa),
                 field_range!(shader_state, [super::state_structs::ShaderState; 6]),
+                field_range!(mesh_control, u32),
+                field_range!(mesh_shader_a, u32),
+                field_range!(mesh_shader_b, u32),
+                field_range!(mesh_init_shader, u32),
             ],
             // 27: UpdateRenderTargetState
             &[
@@ -396,7 +407,23 @@ where
             prev_first_vertex: 0,
             prev_tf_enable: false,
             prev_rt_no_alpha_mask: 0,
+            is_ampere: false,
+            last_shader_vas: (0, 0),
             _renderer: core::marker::PhantomData,
+        }
+    }
+
+    /// Returns the last bound `(vs_or_mesh_va, fs_va)` for frame-dump diagnostics.
+    #[must_use]
+    pub const fn last_shader_vas(&self) -> (u64, u64) {
+        self.last_shader_vas
+    }
+
+    /// Enables or disables Ampere (`0xC797`) 3D register decoding.
+    pub fn set_ampere_mode(&mut self, enabled: bool) {
+        if self.is_ampere != enabled {
+            self.is_ampere = enabled;
+            self.set_all_dirty();
         }
     }
 
@@ -471,6 +498,9 @@ where
         blend_manager: &AdvancedBlendManager,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        if self.is_ampere {
+            deps.support_buffer_updater.ensure_root_table_initialized();
+        }
         let caps = deps.context.capabilities();
 
         // The vertex buffer size is calculated using a different method when
@@ -675,7 +705,7 @@ where
             18 => self.update_user_clip_state(state, deps),
             19 => Self::update_alpha_test_state(state, spec, deps),
             20 => Self::update_sampler_pool_state(state, deps),
-            21 => Self::update_texture_pool_state(state, spec, deps),
+            21 => self.update_texture_pool_state(state, spec, deps),
             22 => Self::update_point_state(state, spec, deps),
             23 => Self::update_index_buffer_state(state, draw_state, deps),
             24 => Self::update_multisample_state(state, spec, deps),
@@ -747,6 +777,20 @@ where
         }
 
         let capabilities = deps.context.capabilities();
+        if self
+            .current_shader
+            .as_ref()
+            .is_some_and(|s| s.uses_global_bda)
+            && capabilities.supports_buffer_device_address
+        {
+            deps.support_buffer_updater.sync_bda_page_table(
+                deps.context.renderer(),
+                deps.buffer_cache,
+                deps.texture_cache,
+                deps.memory_manager,
+                deps.context.sequence_number(),
+            );
+        }
         let t_buf = prof.then(std::time::Instant::now);
         deps.buffer_manager.commit_graphics_bindings(
             deps.context.renderer(),
@@ -783,10 +827,12 @@ where
 
         let buffer_manager: &BufferManager = deps.buffer_manager;
         let memory_manager: &MemoryManager = deps.memory_manager;
+        let root_table = deps.support_buffer_updater.root_table_snapshot();
         let read_cbuf_word = |stage_index: usize, cbuf_slot: i32, word_offset: i32| -> i32 {
             read_packed_texture_id(
                 buffer_manager,
                 memory_manager,
+                root_table.as_deref(),
                 stage_index,
                 cbuf_slot,
                 word_offset,
@@ -829,21 +875,70 @@ where
             }
 
             for sb in &info.s_buffers {
-                let mut sb_desc_address = deps
-                    .buffer_manager
-                    .get_graphics_uniform_buffer_address(stage, usize::from(sb.sb_cb_slot));
-                sb_desc_address = sb_desc_address.wrapping_add(u64::from(sb.sb_cb_offset) * 4);
+                let (sb_desc_address, sb_descriptor) =
+                    if i32::from(sb.sb_cb_slot) == crate::constants::AMPERE_ROOT_TABLE_SLOT {
+                        (
+                            0u64,
+                            deps.support_buffer_updater
+                                .read_root_table_sb_descriptor(i32::from(sb.sb_cb_offset)),
+                        )
+                    } else {
+                        let mut addr = deps
+                            .buffer_manager
+                            .get_graphics_uniform_buffer_address(stage, usize::from(sb.sb_cb_slot));
+                        addr = addr.wrapping_add(u64::from(sb.sb_cb_offset) * 4);
+                        (addr, read_sb_descriptor(deps.memory_manager, addr))
+                    };
 
-                let sb_descriptor = read_sb_descriptor(deps.memory_manager, sb_desc_address);
+                static SB_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                static SB_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if *SB_TRACE.get_or_init(|| std::env::var_os("RYUJINX_DRAW_TRACE").is_some()) {
+                    let c = SB_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if c < 12 {
+                        let sb_va = sb_descriptor.pack_address();
+                        let sb_cpu = deps.memory_manager.translate(sb_va);
+                        let mut sbb = [0u8; 64];
+                        if sb_va != 0 && deps.memory_manager.is_mapped(sb_va) {
+                            deps.memory_manager.read_bytes_into(sb_va, &mut sbb, false);
+                        }
+                        let sbf: [f32; 16] = core::array::from_fn(|k| {
+                            f32::from_le_bytes([
+                                sbb[k * 4],
+                                sbb[k * 4 + 1],
+                                sbb[k * 4 + 2],
+                                sbb[k * 4 + 3],
+                            ])
+                        });
+                        eprintln!(
+                            "[sb-trace] #{c} stg={stage} slot={} cb=({},off={:#x}) desc_phys={sb_desc_address:#x} -> va={sb_va:#x}->cpu={sb_cpu:#x} sz={:#x} f={sbf:?}",
+                            sb.slot, sb.sb_cb_slot, sb.sb_cb_offset, sb_descriptor.size
+                        );
+                    }
+                }
 
-                let size = if usize::from(sb.sb_cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER {
-                    // Only trust the SbDescriptor size if it comes from slot 0.
-                    sb_descriptor.size as u32
+                let sb_va = sb_descriptor.pack_address();
+                let size = if usize::from(sb.sb_cb_slot) == DRIVER_RESERVED_UNIFORM_BUFFER
+                    && sb_descriptor.padding == 0
+                    && sb_descriptor.size > 0
+                {
+                    // Only trust the SbDescriptor size if it comes from slot 0 and
+                    // carries Maxwell's zero padding word. Ampere NVN2 `c[0]` packs
+                    // 8-byte raw GPU pointers where word +2/+3 is the next pointer
+                    // (non-zero upper half or bogus hundreds-of-MiB low word).
+                    let raw = u64::from(sb_descriptor.size as u32);
+                    if raw <= 64 * 1024 * 1024
+                        && deps.memory_manager.get_mapped_size(sb_va, raw) == raw
+                    {
+                        raw as u32
+                    } else {
+                        deps.memory_manager
+                            .get_mapped_size(sb_va, MAX_UNKNOWN_STORAGE_SIZE)
+                            as u32
+                    }
                 } else {
                     // TODO: Use full mapped size and somehow speed up buffer sync.
                     deps.memory_manager
-                        .get_mapped_size(sb_descriptor.pack_address(), MAX_UNKNOWN_STORAGE_SIZE)
-                        as u32
+                        .get_mapped_size(sb_va, MAX_UNKNOWN_STORAGE_SIZE) as u32
                 };
 
                 deps.buffer_manager.set_graphics_storage_buffer(
@@ -852,7 +947,7 @@ where
                     capabilities,
                     stage,
                     usize::from(sb.slot),
-                    sb_descriptor.pack_address(),
+                    sb_va,
                     u64::from(size),
                     sb.flags,
                 );
@@ -1304,20 +1399,20 @@ where
     /// Updates current texture pool address and size based on guest GPU
     /// state. Mirrors C# `StateUpdater.UpdateTexturePoolState`.
     fn update_texture_pool_state(
+        &self,
         state: &State,
         spec: &mut SpecializationStateUpdater<R>,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
         let texture_pool =
             state.field::<PoolState>(offset_of!(ThreedClassState, texture_pool_state));
+        let tbi = effective_texture_buffer_index(state, self.is_ampere);
 
         deps.texture_manager
             .set_graphics_texture_pool(texture_pool.address.pack(), texture_pool.maximum_id);
-        deps.texture_manager.set_graphics_texture_buffer_index(
-            state.field::<u32>(offset_of!(ThreedClassState, texture_buffer_index)) as i32,
-        );
+        deps.texture_manager.set_graphics_texture_buffer_index(tbi);
 
-        spec.set_pool_state(get_pool_state(state));
+        spec.set_pool_state(get_pool_state(state, self.is_ampere));
     }
 
     /// Updates host vertex attributes based on guest GPU state. Mirrors C#
@@ -1584,15 +1679,25 @@ where
 
             draw_state.is_any_vb_instanced |= divisor != 0;
 
-            // Match C# `StateUpdater.UpdateVertexBufferState` unchecked
-            // `ulong vbSize = endAddress.Pack() - address + 1;`: games can
-            // update a vertex buffer's start address to a higher pool without
-            // updating its end address (leaving `end_va < address`), relying
-            // on the wrapping difference to trigger the small-index / mapped-
-            // size clamp instead of collapsing to a zero-sized buffer whose
-            // memory is never synchronized.
-            let end_va = end_address.pack();
-            let vb_size = end_va.wrapping_sub(address).wrapping_add(1);
+            // Ampere (`0xC797`) replaces `SET_VERTEX_STREAM_LIMIT` (`0x1f00`) with
+            // direct 40-bit byte sizes in `SET_VERTEX_STREAM_SIZE_A/B` (`0x0600`).
+            // On Maxwell (or when Ampere size is 0), fall back to the unchecked
+            // `end_address - address + 1` calculation matching C# `StateUpdater`.
+            let vb_size = if self.is_ampere {
+                let stream_size = state
+                    .field::<GpuVa>(
+                        offset_of!(ThreedClassState, vertex_buffer_size)
+                            + index * size_of::<GpuVa>(),
+                    )
+                    .pack();
+                if stream_size != 0 {
+                    stream_size
+                } else {
+                    end_address.pack().wrapping_sub(address).wrapping_add(1)
+                }
+            } else {
+                end_address.pack().wrapping_sub(address).wrapping_add(1)
+            };
             let size = compute_vertex_buffer_size(
                 deps.memory_manager,
                 address,
@@ -1862,6 +1967,77 @@ where
         }
 
         spec.set_dual_source_blend_enabled(dual_source_blend_enabled);
+        self.update_blend_zero_mask(state, deps);
+    }
+
+    /// Computes the per-RT 2-bit `SET_BLEND_FLOAT_OPTION` (`ZERO_TIMES_ANYTHING_IS_ZERO`)
+    /// guard mask and pushes it to `SupportBuffer.bda_page_table_addr.z`.
+    fn update_blend_zero_mask(&self, state: &State, deps: &mut StateUpdaterDeps<'_, R>) {
+        if (state.field::<u32>(offset_of!(ThreedClassState, blend_float_option)) & 1) == 0 {
+            deps.support_buffer_updater.set_blend_zero_mask(0);
+            return;
+        }
+        let rt_control = state.field::<RtControl>(offset_of!(ThreedClassState, rt_control));
+        let count = (rt_control.unpack_count() as usize).min(TOTAL_RENDER_TARGETS);
+        let mut mask = 0u32;
+        for index in 0..count {
+            let desc = self.pipeline.blend_descriptors[index];
+            if !desc.enable {
+                continue;
+            }
+            let additive = matches!(
+                desc.color_op,
+                BlendOp::Add
+                    | BlendOp::AddGl
+                    | BlendOp::Subtract
+                    | BlendOp::SubtractGl
+                    | BlendOp::ReverseSubtract
+                    | BlendOp::ReverseSubtractGl
+            );
+            if !additive {
+                continue;
+            }
+            let dst_reads_src_color = matches!(
+                desc.color_dst_factor,
+                BlendFactor::SrcColor
+                    | BlendFactor::SrcColorGl
+                    | BlendFactor::OneMinusSrcColor
+                    | BlendFactor::OneMinusSrcColorGl
+            );
+            if dst_reads_src_color {
+                continue;
+            }
+            let bits = match desc.color_src_factor {
+                BlendFactor::SrcAlpha | BlendFactor::SrcAlphaGl => 1u32,
+                BlendFactor::OneMinusSrcAlpha | BlendFactor::OneMinusSrcAlphaGl => 2u32,
+                _ => 0u32,
+            };
+            if bits == 0 {
+                continue;
+            }
+            let rt_index = rt_control.unpack_permutation_index(index as i32) as usize;
+            let color_regs = read_rt_color_registers(state, rt_index);
+            if color_regs.format_raw == 0 || color_regs.width_or_stride == 0 {
+                continue;
+            }
+            let fmt = color_format_info(color_regs.format_raw).format;
+            let is_float = matches!(
+                fmt,
+                Format::R16Float
+                    | Format::R32Float
+                    | Format::R16G16Float
+                    | Format::R32G32Float
+                    | Format::R16G16B16Float
+                    | Format::R32G32B32Float
+                    | Format::R16G16B16A16Float
+                    | Format::R32G32B32A32Float
+                    | Format::R11G11B10Float
+            );
+            if is_float {
+                mask |= bits << (index * 2);
+            }
+        }
+        deps.support_buffer_updater.set_blend_zero_mask(mask);
     }
 
     /// Updates host logical operation state, based on guest state. Mirrors C#
@@ -2169,6 +2345,8 @@ where
             self.prev_rt_no_alpha_mask = rt_no_alpha_mask;
 
             self.update_blend_state(state, spec, blend_manager, deps);
+        } else {
+            self.update_blend_zero_mask(state, deps);
         }
     }
 
@@ -2216,12 +2394,22 @@ where
             let shader_offset =
                 offset_of!(ThreedClassState, shader_state) + index * size_of::<ShaderStateRegs>();
             let control = state.field::<u32>(shader_offset + offset_of!(ShaderStateRegs, control));
-            let offset = state.field::<u32>(shader_offset + offset_of!(ShaderStateRegs, offset));
 
             if (control & 1) == 0 && index != 1 {
                 continue;
             }
 
+            if self.is_ampere {
+                let prog_addr = state
+                    .field::<GpuVa>(shader_offset + offset_of!(ShaderStateRegs, program_address))
+                    .pack();
+                if prog_addr != 0 {
+                    *address = prog_addr;
+                    continue;
+                }
+            }
+
+            let offset = state.field::<u32>(shader_offset + offset_of!(ShaderStateRegs, offset));
             *address = base_address.wrapping_add(u64::from(offset));
         }
 
@@ -2249,24 +2437,61 @@ where
         let transform_feedback_descriptors = get_transform_feedback_descriptors(state);
         self.update_pipeline_info(state, spec, deps);
 
+        let mesh_enabled = self.is_ampere
+            && (state.field::<u32>(offset_of!(ThreedClassState, mesh_control)) & 1) != 0;
+
         let gs = {
             let buffer_manager: &BufferManager = deps.buffer_manager;
             let cb_use_mask = |is_compute: bool, stage: usize| {
                 constant_buffer_use_mask(buffer_manager, is_compute, stage)
             };
 
-            deps.shader_cache.get_graphics_shader(
-                capabilities,
-                spec.pool_state(),
-                spec.graphics_state(),
-                addresses,
-                sampler_pool_maximum_id,
-                Some(self.pipeline),
-                transform_feedback_descriptors,
-                buffer_manager,
-                deps.memory_manager,
-                &cb_use_mask,
-            )
+            if mesh_enabled && addresses_array[1] != 0 {
+                let (task_va, mesh_va) = if addresses_array[3] != 0 {
+                    (addresses_array[1], addresses_array[3])
+                } else {
+                    (0, addresses_array[1])
+                };
+                self.last_shader_vas = (mesh_va, addresses_array[5]);
+                let key = crate::shader::AmpereMeshKey {
+                    task_va,
+                    mesh_va,
+                    gs_sph_va: addresses_array[4],
+                    frag_va: addresses_array[5],
+                    mesh_shader_a: state.field::<u32>(offset_of!(ThreedClassState, mesh_shader_a)),
+                    mesh_shader_b: state.field::<u32>(offset_of!(ThreedClassState, mesh_shader_b)),
+                    mesh_init_shader: state
+                        .field::<u32>(offset_of!(ThreedClassState, mesh_init_shader)),
+                };
+                deps.shader_cache.get_ampere_mesh_shader(
+                    capabilities,
+                    spec.pool_state(),
+                    spec.graphics_state(),
+                    key,
+                    sampler_pool_maximum_id,
+                    Some(self.pipeline),
+                    buffer_manager,
+                    deps.memory_manager,
+                    &cb_use_mask,
+                    deps.support_buffer_updater.root_table_snapshot(),
+                )
+            } else {
+                self.last_shader_vas = (addresses.vertex_b, addresses.fragment);
+                deps.shader_cache.get_graphics_shader(
+                    capabilities,
+                    spec.pool_state(),
+                    spec.graphics_state(),
+                    addresses,
+                    sampler_pool_maximum_id,
+                    Some(self.pipeline),
+                    transform_feedback_descriptors,
+                    buffer_manager,
+                    deps.memory_manager,
+                    &cb_use_mask,
+                    self.is_ampere,
+                    deps.support_buffer_updater.root_table_snapshot(),
+                )
+            }
         };
 
         // Consume the modified flag for spec state so that it isn't checked again.
@@ -2298,7 +2523,11 @@ where
             .and_then(|stage| stage.info.as_ref());
         draw_state.vs_uses_instance_id = vertex_info.is_some_and(|info| info.uses_instance_id);
         self.vs_uses_draw_parameters = vertex_info.is_some_and(|info| info.uses_draw_parameters);
-        self.vs_clip_distances_written = vertex_info.map_or(0, |info| info.clip_distances_written);
+        self.vs_clip_distances_written = if let Some(ref mesh) = gs.ampere_mesh {
+            mesh.clip_distances_written
+        } else {
+            vertex_info.map_or(0, |info| info.clip_distances_written)
+        };
 
         let has_transform_feedback = gs
             .specialization_state
@@ -2323,9 +2552,17 @@ where
 
         // UpdateShaderBindings(gs.Bindings).
         deps.texture_manager.set_graphics_bindings(&gs.bindings);
+        let ubo_used_sizes = if gs.ampere_mesh.is_some() || gs.vertex_as_compute.is_some() {
+            None
+        } else {
+            gs.host_program.ubo_used_sizes()
+        };
         deps.buffer_manager
-            .set_graphics_buffer_bindings(&gs.bindings);
+            .set_graphics_buffer_bindings_with_sizes(&gs.bindings, ubo_used_sizes);
 
+        if gs.ampere_mesh.as_ref().is_some_and(|m| m.uses_rt_layer) {
+            self.vtg_writes_rt_layer = true;
+        }
         for stage_index in 0..SHADER_STAGES {
             let info = gs
                 .shaders
@@ -2364,13 +2601,20 @@ where
             self.fs_reads_frag_coord = false;
         }
 
-        if gs.vertex_as_compute.is_some() {
+        if gs.ampere_mesh.is_some() {
+            draw_state.vertex_as_compute = None;
+            draw_state.geometry_as_compute = None;
+            draw_state.ampere_mesh = gs.ampere_mesh.clone();
+            draw_state.vertex_passthrough = Some(Arc::clone(&gs.host_program));
+        } else if gs.vertex_as_compute.is_some() {
             draw_state.vertex_as_compute = gs.vertex_as_compute.clone();
             draw_state.geometry_as_compute = gs.geometry_as_compute.clone();
+            draw_state.ampere_mesh = None;
             draw_state.vertex_passthrough = Some(Arc::clone(&gs.host_program));
         } else {
             draw_state.vertex_as_compute = None;
             draw_state.geometry_as_compute = None;
+            draw_state.ampere_mesh = None;
             draw_state.vertex_passthrough = None;
         }
 
@@ -2604,14 +2848,28 @@ pub(crate) const fn zeta_format_info(format_raw: u32) -> FormatInfo {
     }
 }
 
+/// Resolves the texture constant-buffer slot index.
+///
+/// On Maxwell (`0xB197`), the guest writes `SET_BINDLESS_TEXTURE` (`0x2608`,
+/// typically `2` under NVN). On Ampere (`0xC797`), texture instructions encode
+/// the constant-buffer bank directly (`c[2]` for NVN2's texture handle table,
+/// mapped to `DEFAULT_CBUF_SLOT` in the Ampere decoder) and `0x2608` is not
+/// written, leaving `texture_buffer_index == 0`. Defaulting an unset `0` to
+/// `2` on Ampere aligns `TextureBindingsManager` and `GpuChannelPoolState`
+/// with NVN2's `c[2]` handle table.
+fn effective_texture_buffer_index(state: &State, is_ampere: bool) -> i32 {
+    let raw = state.field::<u32>(offset_of!(ThreedClassState, texture_buffer_index)) as i32;
+    if is_ampere && raw == 0 { 2 } else { raw }
+}
+
 /// Gets the current texture pool state. Mirrors C# `StateUpdater.GetPoolState`.
-fn get_pool_state(state: &State) -> GpuChannelPoolState {
+fn get_pool_state(state: &State, is_ampere: bool) -> GpuChannelPoolState {
     let texture_pool = state.field::<PoolState>(offset_of!(ThreedClassState, texture_pool_state));
 
     GpuChannelPoolState::new(
         texture_pool.address.pack(),
         texture_pool.maximum_id,
-        state.field::<u32>(offset_of!(ThreedClassState, texture_buffer_index)) as i32,
+        effective_texture_buffer_index(state, is_ampere),
     )
 }
 
@@ -2824,11 +3082,30 @@ fn constant_buffer_use_mask(buffer_manager: &BufferManager, is_compute: bool, st
 fn read_packed_texture_id(
     buffer_manager: &BufferManager,
     memory_manager: &MemoryManager,
+    root_table: Option<&[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>,
     stage_index: usize,
     cbuf_slot: i32,
     word_offset: i32,
 ) -> i32 {
-    if !(0..32).contains(&cbuf_slot) {
+    if cbuf_slot == crate::constants::AMPERE_ROOT_TABLE_SLOT {
+        let Some(rt) = root_table else {
+            return 0;
+        };
+        let Ok(word_idx) = usize::try_from(word_offset) else {
+            return 0;
+        };
+        let byte_off = word_idx.saturating_mul(4);
+        if byte_off + 4 > rt.len() {
+            return 0;
+        }
+        return i32::from_le_bytes([
+            rt[byte_off],
+            rt[byte_off + 1],
+            rt[byte_off + 2],
+            rt[byte_off + 3],
+        ]);
+    }
+    if cbuf_slot < 0 || (cbuf_slot as usize) >= crate::constants::TOTAL_GP_UNIFORM_BUFFERS {
         return 0;
     }
     let stage = stage_index.saturating_sub(1);
@@ -2985,6 +3262,7 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
         gob_blocks_in_y,
         gob_blocks_in_z,
         gob_blocks_in_tile_x: 1,
+        ampere_gob: texture_cache.is_ampere(),
         target,
         format_info,
         ..TextureInfo::default()
@@ -3090,6 +3368,7 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
         gob_blocks_in_y,
         gob_blocks_in_z,
         gob_blocks_in_tile_x: 1,
+        ampere_gob: texture_cache.is_ampere(),
         target,
         format_info,
         ..TextureInfo::default()

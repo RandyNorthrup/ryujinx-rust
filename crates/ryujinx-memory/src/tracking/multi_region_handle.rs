@@ -27,11 +27,30 @@ struct SequenceState {
     /// Handles already checked during the current sequence number.
     /// Mirrors C# `_sequenceNumberBitmap`.
     sequence_bitmap: BitMap,
-    /// Handles whose last sequenced check found them clean.
-    /// Mirrors C# `_dirtyCheckedBitmap`.
-    dirty_checked_bitmap: BitMap,
     /// Mirrors C# `_uncheckedHandles`.
     unchecked_handles: usize,
+    /// Word indices dirtied in `sequence_bitmap`/`checked_words` during the
+    /// current sequence number so rollovers on large buffers only clear the
+    /// handful of actually-touched words instead of sweeping hundreds of words.
+    touched_words: Vec<usize>,
+    /// Set when `touched_words` exceeded the sparse threshold (fallback to full clear).
+    touched_overflow: bool,
+}
+
+impl SequenceState {
+    #[inline]
+    fn note_word_touched(&mut self, w: usize, word_count: usize) {
+        if self.touched_overflow {
+            return;
+        }
+        let sparse_limit = (word_count >> 2).max(8);
+        if self.touched_words.len() >= sparse_limit {
+            self.touched_overflow = true;
+            self.touched_words.clear();
+        } else {
+            self.touched_words.push(w);
+        }
+    }
 }
 
 /// A region handle that tracks a large region using many smaller handles.
@@ -65,6 +84,10 @@ pub struct MultiRegionHandle {
     seq_num_atomic: AtomicI32,
     /// Lock-free mirror of `SequenceState::sequence_bitmap` (`1` bit per handle).
     checked_words: Box<[AtomicU64]>,
+    /// Lock-free atomic mirror of C# `_dirtyCheckedBitmap` (`1` bit = handle's
+    /// last sequenced check found it clean), enabling clean ranges to exit
+    /// `query_modified_seq` without acquiring `self.seq`.
+    dirty_checked_words: Box<[AtomicU64]>,
     seq: Mutex<SequenceState>,
 }
 
@@ -186,6 +209,10 @@ impl MultiRegionHandle {
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let dirty_checked_words = (0..word_count)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
         Self {
             handles,
@@ -197,11 +224,13 @@ impl MultiRegionHandle {
             all_checked_seq: AtomicI32::new(i32::MIN),
             seq_num_atomic: AtomicI32::new(i32::MIN),
             checked_words,
+            dirty_checked_words,
             seq: Mutex::new(SequenceState {
                 sequence_number: 0,
                 sequence_bitmap: BitMap::new(handle_count),
-                dirty_checked_bitmap: BitMap::new(handle_count),
                 unchecked_handles: handle_count,
+                touched_words: Vec::new(),
+                touched_overflow: false,
             }),
         }
     }
@@ -236,7 +265,6 @@ impl MultiRegionHandle {
     pub fn force_dirty(&self, address: u64, size: u64) {
         self.dirty.store(true, Ordering::Release);
         self.all_checked_seq.store(i32::MIN, Ordering::Release);
-        self.seq_num_atomic.store(i32::MIN, Ordering::Release);
 
         let (start, last) = self.handle_range(address, size);
 
@@ -346,6 +374,7 @@ impl MultiRegionHandle {
     ///
     /// Mirrors C# `QueryModified(ulong, ulong, Action, int)`.
     #[allow(clippy::significant_drop_tightening)]
+    #[allow(clippy::too_many_lines)]
     pub fn query_modified_seq(
         &self,
         address: u64,
@@ -395,6 +424,65 @@ impl MultiRegionHandle {
             }
         }
 
+        // Lock-free clean-bitmap fast-exit: when no page in `start..=last` is
+        // dirty (and for single-page queries, not volatile), record the clean
+        // check in `dirty_checked_words` (zero writes once already set) and
+        // return without acquiring `self.seq` or rolling `sequence_bitmap`.
+        if start == last {
+            let w = start >> 6;
+            let bit = 1u64 << (start & 63);
+            let handle = &self.handles[start];
+            #[allow(clippy::cast_sign_loss)]
+            if (self.dirty_bitmap.read_word(w) as u64 & bit) == 0 && !handle.is_volatile() {
+                if (self.dirty_checked_words[w].load(Ordering::Relaxed) & bit) == 0 {
+                    self.dirty_checked_words[w].fetch_or(bit, Ordering::Relaxed);
+                }
+                handle.note_clean_check();
+                return;
+            }
+        } else {
+            let start_word = start >> 6;
+            let end_word = last >> 6;
+            let mut any_dirty = false;
+            for w in start_word..=end_word {
+                let low = if w == start_word {
+                    u64::MAX << (start & 63)
+                } else {
+                    u64::MAX
+                };
+                let high = if w == end_word {
+                    u64::MAX >> (63 - (last & 63))
+                } else {
+                    u64::MAX
+                };
+                let mask = low & high;
+                #[allow(clippy::cast_sign_loss)]
+                if (self.dirty_bitmap.read_word(w) as u64 & mask) != 0 {
+                    any_dirty = true;
+                    break;
+                }
+            }
+            if !any_dirty {
+                for w in start_word..=end_word {
+                    let low = if w == start_word {
+                        u64::MAX << (start & 63)
+                    } else {
+                        u64::MAX
+                    };
+                    let high = if w == end_word {
+                        u64::MAX >> (63 - (last & 63))
+                    } else {
+                        u64::MAX
+                    };
+                    let mask = low & high;
+                    if (self.dirty_checked_words[w].load(Ordering::Relaxed) & mask) != mask {
+                        self.dirty_checked_words[w].fetch_or(mask, Ordering::Relaxed);
+                    }
+                }
+                return;
+            }
+        }
+
         let mut rg_start = self.address + start as u64 * self.granularity;
 
         let mut seq = self.seq.lock();
@@ -402,10 +490,25 @@ impl MultiRegionHandle {
         if sequence_number != seq.sequence_number {
             if seq.unchecked_handles != self.handles.len() {
                 self.seq_num_atomic.store(i32::MIN, Ordering::Release);
-                seq.sequence_bitmap.clear();
-                for word in &self.checked_words {
-                    word.store(0, Ordering::Release);
+                if seq.touched_overflow || seq.touched_words.is_empty() {
+                    seq.sequence_bitmap.clear();
+                    for word in &self.checked_words {
+                        word.store(0, Ordering::Release);
+                    }
+                } else {
+                    let SequenceState {
+                        sequence_bitmap,
+                        touched_words,
+                        ..
+                    } = &mut *seq;
+                    let masks = sequence_bitmap.masks_mut();
+                    for &w in touched_words.iter() {
+                        masks[w] = 0;
+                        self.checked_words[w].store(0, Ordering::Release);
+                    }
                 }
+                seq.touched_words.clear();
+                seq.touched_overflow = false;
                 seq.unchecked_handles = self.handles.len();
             }
 
@@ -421,24 +524,27 @@ impl MultiRegionHandle {
         if start == last {
             let handle = &self.handles[start];
 
+            let w = start >> 6;
+            let was_zero = seq.sequence_bitmap.masks()[w] == 0;
             if seq.sequence_bitmap.set(start) {
-                self.checked_words[start >> 6].fetch_or(1u64 << (start & 63), Ordering::Release);
+                if was_zero {
+                    seq.note_word_touched(w, self.checked_words.len());
+                }
+                self.checked_words[w].fetch_or(1u64 << (start & 63), Ordering::Release);
                 seq.unchecked_handles -= 1;
                 if seq.unchecked_handles == 0 {
                     self.all_checked_seq
                         .store(sequence_number, Ordering::Release);
                 }
 
-                let w = start >> 6;
-                let bit_mask = 1_i64 << (start & 63);
+                let bit_mask = 1_u64 << (start & 63);
                 if handle.dirty_or_volatile() {
-                    let checked_word = &mut seq.dirty_checked_bitmap.masks_mut()[w];
-                    let consecutive_check = (*checked_word & bit_mask) == 0;
+                    let prev = self.dirty_checked_words[w].fetch_and(!bit_mask, Ordering::Relaxed);
+                    let consecutive_check = (prev & bit_mask) == 0;
                     handle.reprotect_with_check(false, consecutive_check);
-                    *checked_word &= !bit_mask;
                     action(rg_start, handle.real_size());
-                } else {
-                    seq.dirty_checked_bitmap.masks_mut()[w] |= bit_mask;
+                } else if (self.dirty_checked_words[w].load(Ordering::Relaxed) & bit_mask) == 0 {
+                    self.dirty_checked_words[w].fetch_or(bit_mask, Ordering::Relaxed);
                 }
             }
 
@@ -478,6 +584,9 @@ impl MultiRegionHandle {
 
             #[allow(clippy::cast_possible_wrap)]
             {
+                if seq_word == 0 {
+                    seq.note_word_touched(w, self.checked_words.len());
+                }
                 seq.sequence_bitmap.masks_mut()[w] = (seq_word | unchecked) as i64;
             }
             self.checked_words[w].fetch_or(unchecked, Ordering::Release);
@@ -490,11 +599,9 @@ impl MultiRegionHandle {
             #[allow(clippy::cast_sign_loss)]
             let dirty_word = self.dirty_bitmap.read_word(w) as u64;
             let clean = unchecked & !dirty_word;
-            if clean != 0 {
-                #[allow(clippy::cast_possible_wrap)]
-                {
-                    seq.dirty_checked_bitmap.masks_mut()[w] |= clean as i64;
-                }
+            if clean != 0 && (self.dirty_checked_words[w].load(Ordering::Relaxed) & clean) != clean
+            {
+                self.dirty_checked_words[w].fetch_or(clean, Ordering::Relaxed);
             }
 
             let mut dirty = unchecked & dirty_word;
@@ -519,11 +626,10 @@ impl MultiRegionHandle {
                 // Mirrors C# `handle.Reprotect(false, (checkMasks[index] &
                 // bitValue) == 0)`: the check is "consecutive" when the last
                 // sequenced check did not find the handle clean.
-                let bit_mask = 1_i64 << bit;
-                let checked_word = &mut seq.dirty_checked_bitmap.masks_mut()[w];
-                let consecutive_check = (*checked_word & bit_mask) == 0;
+                let bit_mask = 1_u64 << bit;
+                let prev = self.dirty_checked_words[w].fetch_and(!bit_mask, Ordering::Relaxed);
+                let consecutive_check = (prev & bit_mask) == 0;
                 handle.reprotect_with_check(false, consecutive_check);
-                *checked_word &= !bit_mask;
 
                 next_expected = i + 1;
             }
@@ -721,5 +827,66 @@ mod tests {
         // dirties the handle and shows up in a range query.
         assert!(tracking.virtual_memory_event(0x1000, 4, true, false, None, false));
         assert!(multi.handles()[1].dirty());
+    }
+
+    #[test]
+    fn query_modified_seq_clean_fast_exit_and_dirty_recovery() {
+        let tracking = make_tracking();
+        let multi =
+            tracking.begin_granular_tracking(0x0, 0x8000, None, 0x1000, 0, RegionFlags::NONE);
+
+        // First sequenced query consumes all 8 pages.
+        let calls = AtomicU64::new(0);
+        multi.query_modified_seq(
+            0x0,
+            0x8000,
+            &|_a, s| {
+                calls.fetch_add(s, Ordering::Relaxed);
+            },
+            1,
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0x8000);
+
+        // Across multiple new sequence numbers with no writes, the lock-free
+        // clean-bitmap fast-exit must report zero bytes for both multi-page
+        // and single-page queries.
+        for seq in 2..=6 {
+            calls.store(0, Ordering::Relaxed);
+            multi.query_modified_seq(
+                0x0,
+                0x8000,
+                &|_a, s| {
+                    calls.fetch_add(s, Ordering::Relaxed);
+                },
+                seq,
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+            multi.query_modified_seq(
+                0x2000,
+                0x1000,
+                &|_a, s| {
+                    calls.fetch_add(s, Ordering::Relaxed);
+                },
+                seq,
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+
+        // Writing a single page must still be observed on the next query.
+        assert!(tracking.virtual_memory_event(0x3000, 16, true, false, None, false));
+        let dirty_start = AtomicU64::new(0);
+        calls.store(0, Ordering::Relaxed);
+        multi.query_modified_seq(
+            0x0,
+            0x8000,
+            &|a, s| {
+                dirty_start.store(a, Ordering::Relaxed);
+                calls.fetch_add(s, Ordering::Relaxed);
+            },
+            7,
+        );
+        assert_eq!(dirty_start.load(Ordering::Relaxed), 0x3000);
+        assert_eq!(calls.load(Ordering::Relaxed), 0x1000);
     }
 }

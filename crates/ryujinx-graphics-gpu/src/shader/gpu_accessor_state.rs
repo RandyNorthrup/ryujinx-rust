@@ -30,6 +30,9 @@ pub struct GpuAccessorState {
     pub transform_feedback_descriptors: Option<Vec<TransformFeedbackDescriptor>>,
     /// Shader resource counts (shared by all stages).
     pub resource_counts: ResourceCounts,
+    /// Optional snapshot of the Ampere (`NVC797`) hardware root table (`c[24..31]`)
+    /// for shaders that read texture handles or descriptors from slot 24.
+    pub ampere_root_table: Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>>,
 }
 
 impl GpuAccessorState {
@@ -51,6 +54,7 @@ impl GpuAccessorState {
             specialization_state,
             transform_feedback_descriptors,
             resource_counts: ResourceCounts::default(),
+            ampere_root_table: None,
         }
     }
 }

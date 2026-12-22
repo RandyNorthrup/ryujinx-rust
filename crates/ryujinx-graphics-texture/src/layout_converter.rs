@@ -12,6 +12,92 @@ use crate::size_info::SizeInfo;
 /// Host stride alignment for linear texture data.
 pub const HOST_STRIDE_ALIGNMENT: i32 = 4;
 
+/// Convert a single 2D block-linear tile or mip slice into tightly-packed
+/// linear layout (`width_blocks * bytes_per_pixel` bytes per row × `height_blocks`
+/// rows).
+///
+/// Used by sparse virtual textures to deswizzle a single contiguous 64 KiB
+/// guest tile (or a single mip-tail slice) without allocating or reading the
+/// surrounding multi-GiB virtual texture.
+///
+/// * `width_blocks` - visible tile width in blocks/pixels (`<= aligned_width_blocks`)
+/// * `height_blocks` - visible tile height in blocks/pixels
+/// * `aligned_width_blocks` - GOB-aligned stride width in blocks/pixels of `data`
+/// * `bytes_per_pixel` - bytes per pixel or compressed block (1, 2, 4, 8, or 16)
+/// * `gob_blocks_in_y` - GOBs per block in Y for this mip level (`1..=32`, power of 2)
+/// * `data` - swizzled guest tile bytes
+/// * `ampere_gob` - `true` for Switch 2 / Ampere GOB sector order
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn deswizzle_block_linear_tile(
+    width_blocks: i32,
+    height_blocks: i32,
+    aligned_width_blocks: i32,
+    bytes_per_pixel: i32,
+    gob_blocks_in_y: i32,
+    data: &[u8],
+    ampere_gob: bool,
+) -> Vec<u8> {
+    if width_blocks <= 0 || height_blocks <= 0 || bytes_per_pixel <= 0 {
+        return Vec::new();
+    }
+    let row_bytes = (width_blocks * bytes_per_pixel) as usize;
+    let mut dst = vec![0u8; row_bytes * (height_blocks as usize)];
+    let stride_trunc64 = align_down_i32(width_blocks * bytes_per_pixel, 64);
+    let stride_trunc = align_down_i32(width_blocks * bytes_per_pixel, 16);
+    let x_start = stride_trunc / bytes_per_pixel;
+    let bpp = bytes_per_pixel as usize;
+    let x4_stride: usize = if ampere_gob { 0x40 } else { 0x20 };
+
+    let mut layout = BlockLinearLayout::new_with_order(
+        aligned_width_blocks.max(width_blocks),
+        height_blocks,
+        gob_blocks_in_y.max(1),
+        1,
+        bytes_per_pixel,
+        ampere_gob,
+    );
+
+    let mut out_pos: usize = 0;
+    for y in 0..height_blocks {
+        layout.set_y(y);
+
+        let mut x = 0i32;
+        while x < stride_trunc64 {
+            let offset = layout.get_offset_with_line_offset64(x) as usize;
+            if offset + 0x100 + x4_stride + 16 <= data.len() {
+                copy_16(&mut dst, &mut out_pos, data, offset);
+                copy_16(&mut dst, &mut out_pos, data, offset + x4_stride);
+                copy_16(&mut dst, &mut out_pos, data, offset + 0x100);
+                copy_16(&mut dst, &mut out_pos, data, offset + 0x100 + x4_stride);
+            } else {
+                out_pos += 64;
+            }
+            x += 64;
+        }
+
+        while x < stride_trunc {
+            let offset = layout.get_offset_with_line_offset16(x) as usize;
+            if offset + 16 <= data.len() {
+                copy_16(&mut dst, &mut out_pos, data, offset);
+            } else {
+                out_pos += 16;
+            }
+            x += 16;
+        }
+
+        for px in x_start..width_blocks {
+            let offset = layout.get_offset(px) as usize;
+            if offset + bpp <= data.len() {
+                dst[out_pos..out_pos + bpp].copy_from_slice(&data[offset..offset + bpp]);
+            }
+            out_pos += bpp;
+        }
+    }
+
+    dst
+}
+
 /// Convert a single-level block-linear texture to linear layout (in-place into `dst`).
 #[allow(clippy::too_many_arguments)]
 pub fn convert_block_linear_to_linear(
@@ -68,7 +154,8 @@ pub fn convert_block_linear_to_linear(
     }
 }
 
-/// Convert a multi-level, multi-layer block-linear texture to linear layout.
+/// Convert a multi-level, multi-layer block-linear texture to linear layout
+/// using the default Tegra X1 (Maxwell) GOB order.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn convert_block_linear_to_linear_multilevel(
@@ -86,6 +173,46 @@ pub fn convert_block_linear_to_linear_multilevel(
     gob_blocks_in_tile_x: i32,
     size_info: &SizeInfo,
     data: &[u8],
+) -> Vec<u8> {
+    convert_block_linear_to_linear_multilevel_with_order(
+        width,
+        height,
+        depth,
+        slice_depth,
+        levels,
+        layers,
+        block_width,
+        block_height,
+        bytes_per_pixel,
+        gob_blocks_in_y,
+        gob_blocks_in_z,
+        gob_blocks_in_tile_x,
+        size_info,
+        data,
+        false,
+    )
+}
+
+/// Convert a multi-level, multi-layer block-linear texture to linear layout
+/// with explicit GOB order (`ampere_gob = true` for Switch 2 / Ampere textures).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn convert_block_linear_to_linear_multilevel_with_order(
+    width: i32,
+    height: i32,
+    depth: i32,
+    slice_depth: i32,
+    levels: i32,
+    layers: i32,
+    block_width: i32,
+    block_height: i32,
+    bytes_per_pixel: i32,
+    gob_blocks_in_y: i32,
+    gob_blocks_in_z: i32,
+    gob_blocks_in_tile_x: i32,
+    size_info: &SizeInfo,
+    data: &[u8],
+    ampere_gob: bool,
 ) -> Vec<u8> {
     let out_size = get_texture_size(
         width,
@@ -137,13 +264,15 @@ pub fn convert_block_linear_to_linear_multilevel(
 
         let w_aligned = align_up_i32(w, alignment);
 
-        let mut layout = BlockLinearLayout::new(
+        let mut layout = BlockLinearLayout::new_with_order(
             w_aligned,
             h,
             mip_gob_blocks_in_y,
             mip_gob_blocks_in_z,
             bytes_per_pixel,
+            ampere_gob,
         );
+        let x4_stride: usize = if ampere_gob { 0x40 } else { 0x20 };
 
         let sd = (slice_depth >> level).max(1);
         let bpp = bytes_per_pixel as usize;
@@ -167,9 +296,9 @@ pub fn convert_block_linear_to_linear_multilevel(
                     while x < stride_trunc64 {
                         let offset = in_base + layout.get_offset_with_line_offset64(x) as usize;
                         copy_16(&mut output, &mut out_offs, data, offset);
-                        copy_16(&mut output, &mut out_offs, data, offset + 0x20);
+                        copy_16(&mut output, &mut out_offs, data, offset + x4_stride);
                         copy_16(&mut output, &mut out_offs, data, offset + 0x100);
-                        copy_16(&mut output, &mut out_offs, data, offset + 0x120);
+                        copy_16(&mut output, &mut out_offs, data, offset + 0x100 + x4_stride);
                         x += 64;
                     }
 
@@ -283,7 +412,8 @@ pub fn convert_linear_to_block_linear(
     }
 }
 
-/// Convert a multi-level, multi-layer linear texture to block-linear layout.
+/// Convert a multi-level, multi-layer linear texture to block-linear layout
+/// using the default Tegra X1 (Maxwell) GOB order.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_linear_to_block_linear_multilevel(
     output: &mut Vec<u8>,
@@ -301,6 +431,47 @@ pub fn convert_linear_to_block_linear_multilevel(
     gob_blocks_in_tile_x: i32,
     size_info: &SizeInfo,
     data: &[u8],
+) {
+    convert_linear_to_block_linear_multilevel_with_order(
+        output,
+        width,
+        height,
+        depth,
+        slice_depth,
+        levels,
+        layers,
+        block_width,
+        block_height,
+        bytes_per_pixel,
+        gob_blocks_in_y,
+        gob_blocks_in_z,
+        gob_blocks_in_tile_x,
+        size_info,
+        data,
+        false,
+    );
+}
+
+/// Convert a multi-level, multi-layer linear texture to block-linear layout
+/// with explicit GOB order (`ampere_gob = true` for Switch 2 / Ampere textures).
+#[allow(clippy::too_many_arguments)]
+pub fn convert_linear_to_block_linear_multilevel_with_order(
+    output: &mut Vec<u8>,
+    width: i32,
+    height: i32,
+    depth: i32,
+    slice_depth: i32,
+    levels: i32,
+    layers: i32,
+    block_width: i32,
+    block_height: i32,
+    bytes_per_pixel: i32,
+    gob_blocks_in_y: i32,
+    gob_blocks_in_z: i32,
+    gob_blocks_in_tile_x: i32,
+    size_info: &SizeInfo,
+    data: &[u8],
+    ampere_gob: bool,
 ) {
     if output.is_empty() {
         output.resize(size_info.total_size as usize, 0);
@@ -344,13 +515,15 @@ pub fn convert_linear_to_block_linear_multilevel(
 
         let w_aligned = align_up_i32(w, alignment);
 
-        let mut layout = BlockLinearLayout::new(
+        let mut layout = BlockLinearLayout::new_with_order(
             w_aligned,
             h,
             mip_gob_blocks_in_y,
             mip_gob_blocks_in_z,
             bytes_per_pixel,
+            ampere_gob,
         );
+        let x4_stride: usize = if ampere_gob { 0x40 } else { 0x20 };
 
         let sd = (slice_depth >> level).max(1);
         let bpp = bytes_per_pixel as usize;
@@ -374,9 +547,9 @@ pub fn convert_linear_to_block_linear_multilevel(
                     while x < stride_trunc64 {
                         let offset = out_base + layout.get_offset_with_line_offset64(x) as usize;
                         copy_16_from_input(output, offset, data, &mut in_offs);
-                        copy_16_from_input(output, offset + 0x20, data, &mut in_offs);
+                        copy_16_from_input(output, offset + x4_stride, data, &mut in_offs);
                         copy_16_from_input(output, offset + 0x100, data, &mut in_offs);
-                        copy_16_from_input(output, offset + 0x120, data, &mut in_offs);
+                        copy_16_from_input(output, offset + 0x100 + x4_stride, data, &mut in_offs);
                         x += 64;
                     }
 
@@ -622,5 +795,78 @@ mod tests {
     fn texture_size_single_level() {
         let size = get_texture_size(64, 64, 1, 1, 1, 1, 1, 4);
         assert_eq!(size, 256 * 64); // stride=64*4=256, height=64
+    }
+
+    #[test]
+    fn deswizzle_block_linear_tile_matches_full_mip_ampere_and_maxwell() {
+        // 1024x1024 ASTC 8x8 -> 128x128 blocks (16 B/blk), gob_y=8, gob_tile_x=16 -> 2x2 64 KiB tiles
+        let (width, height) = (1024, 1024);
+        let (bw, bh, bpp) = (8, 8, 16);
+        let (gob_y, gob_z, gob_tile_x) = (8, 1, 16);
+        let w_blks = width / bw;
+        let h_blks = height / bh;
+        let tile_blks = 64; // 16 GOBs * 4 blocks/GOB = 64 blocks wide; 8 GOBs * 8 rows/GOB = 64 blocks tall
+        let rob_size = 2 * 65_536; // 2 tiles wide * 64 KiB
+
+        let size_info = get_block_linear_texture_size(
+            width, height, 1, 1, 1, bw, bh, bpp, gob_y, gob_z, gob_tile_x, 0,
+        );
+        assert_eq!(size_info.total_size_u64, 4 * 65_536);
+
+        let linear_src: Vec<u8> = (0..(w_blks * h_blks * bpp))
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+
+        for ampere_gob in [false, true] {
+            let mut swizzled = Vec::new();
+            convert_linear_to_block_linear_multilevel_with_order(
+                &mut swizzled,
+                width,
+                height,
+                1,
+                1,
+                1,
+                1,
+                bw,
+                bh,
+                bpp,
+                gob_y,
+                gob_z,
+                gob_tile_x,
+                &size_info,
+                &linear_src,
+                ampere_gob,
+            );
+            assert_eq!(swizzled.len(), 4 * 65_536);
+
+            for ty in 0..2 {
+                for tx in 0..2 {
+                    let tile_off = (ty * rob_size + tx * 65_536) as usize;
+                    let tile_linear = deswizzle_block_linear_tile(
+                        tile_blks,
+                        tile_blks,
+                        tile_blks,
+                        bpp,
+                        gob_y,
+                        &swizzled[tile_off..tile_off + 65_536],
+                        ampere_gob,
+                    );
+                    assert_eq!(tile_linear.len(), 65_536);
+                    let row_bytes = (tile_blks * bpp) as usize;
+                    let full_stride = (w_blks * bpp) as usize;
+                    for row in 0..tile_blks as usize {
+                        let full_y = (ty as usize) * (tile_blks as usize) + row;
+                        let full_x = (tx as usize) * row_bytes;
+                        let expected = &linear_src[full_y * full_stride + full_x
+                            ..full_y * full_stride + full_x + row_bytes];
+                        let got = &tile_linear[row * row_bytes..(row + 1) * row_bytes];
+                        assert_eq!(
+                            got, expected,
+                            "tile ({tx},{ty}) row {row} mismatch (ampere_gob={ampere_gob})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

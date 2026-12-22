@@ -138,13 +138,27 @@ impl Default for KProcessCapabilities {
 }
 
 impl KProcessCapabilities {
-    /// Parses user-process capabilities.
+    /// Parses user-process capabilities (Switch 1 4-core ceiling).
     ///
     /// # Errors
     ///
     /// Returns a kernel error code if a descriptor is invalid or inconsistent.
     pub fn parse_user(&mut self, capabilities: &[u32]) -> Result<(), ResultCode> {
-        self.parse(capabilities)
+        self.parse_with_max_cores(capabilities, CPU_CORES_COUNT)
+    }
+
+    /// Parses user-process capabilities allowing up to `max_cores` CPU cores
+    /// (e.g. `8` for Switch 2 `Ounce` titles declaring cores `0..=5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a kernel error code if a descriptor is invalid or inconsistent.
+    pub fn parse_user_with_max_cores(
+        &mut self,
+        capabilities: &[u32],
+        max_cores: u32,
+    ) -> Result<(), ResultCode> {
+        self.parse_with_max_cores(capabilities, max_cores)
     }
 
     /// `true` if `svc_id` is permitted by these capabilities.
@@ -156,7 +170,11 @@ impl KProcessCapabilities {
                 != 0
     }
 
-    fn parse(&mut self, capabilities: &[u32]) -> Result<(), ResultCode> {
+    fn parse_with_max_cores(
+        &mut self,
+        capabilities: &[u32],
+        max_cores: u32,
+    ) -> Result<(), ResultCode> {
         let mut mask0 = 0i32;
         let mut mask1 = 0i32;
 
@@ -199,7 +217,7 @@ impl KProcessCapabilities {
                     is_normal: cap >> 31 != 0,
                 });
             } else {
-                self.parse_capability(cap, &mut mask0, &mut mask1)?;
+                self.parse_capability(cap, &mut mask0, &mut mask1, max_cores)?;
             }
             index += 1;
         }
@@ -212,6 +230,7 @@ impl KProcessCapabilities {
         cap: u32,
         mask0: &mut i32,
         mask1: &mut i32,
+        max_cores: u32,
     ) -> Result<(), ResultCode> {
         let code = CapabilityType::of(cap);
         match code {
@@ -242,7 +261,7 @@ impl KProcessCapabilities {
                 if lowest_thread_prio > highest_thread_prio {
                     return Err(kernel_result::INVALID_COMBINATION);
                 }
-                if highest_cpu_core >= CPU_CORES_COUNT {
+                if highest_cpu_core >= max_cores {
                     return Err(kernel_result::INVALID_CPU_CORE);
                 }
                 self.allowed_cpu_cores_mask = mask_from_min_max(lowest_cpu_core, highest_cpu_core);

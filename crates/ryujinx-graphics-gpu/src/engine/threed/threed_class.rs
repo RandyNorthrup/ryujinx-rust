@@ -84,6 +84,15 @@ pub struct ThreeDClass<R: Renderer + 'static> {
 
 const LAUNCH_DMA: usize = offset_of!(ThreedClassState, launch_dma);
 const LOAD_INLINE_DATA: usize = offset_of!(ThreedClassState, load_inline_data);
+/// Ampere 3D report semaphore payload/address/execute registers (`clc797.h`).
+const AMPERE_REPORT_SEMAPHORE_PAYLOAD_LOWER: usize = 0x0158;
+const AMPERE_REPORT_SEMAPHORE_PAYLOAD_UPPER: usize = 0x015c;
+const AMPERE_REPORT_SEMAPHORE_ADDRESS_LOWER: usize = 0x0160;
+const AMPERE_REPORT_SEMAPHORE_ADDRESS_UPPER: usize = 0x0164;
+const AMPERE_REPORT_SEMAPHORE_EXECUTE: usize = 0x0168;
+/// Ampere 3D hardware root table (`c[24..31]`) selector & inline data registers (`clc797.h`).
+const AMPERE_SET_ROOT_TABLE_SELECTOR: usize = 0x0504;
+const AMPERE_LOAD_ROOT_TABLE: usize = 0x0508;
 const SYNCPOINT_ACTION: usize = offset_of!(ThreedClassState, syncpoint_action);
 const INVALIDATE_SAMPLER_CACHE: usize =
     offset_of!(ThreedClassState, invalidate_sampler_cache_no_wfi);
@@ -219,7 +228,10 @@ where
     pub const fn offset_needs_deps(offset: usize) -> bool {
         matches!(
             offset,
-            LOAD_INLINE_DATA
+            AMPERE_REPORT_SEMAPHORE_EXECUTE
+                | AMPERE_SET_ROOT_TABLE_SELECTOR
+                | AMPERE_LOAD_ROOT_TABLE
+                | LOAD_INLINE_DATA
                 | SYNCPOINT_ACTION
                 | DRAW_TEXTURE_SRC_Y
                 | DRAW_VERTEX_ARRAY_FIRST
@@ -246,6 +258,80 @@ where
                     | UNIFORM_BUFFER_BIND_GEOMETRY
                     | UNIFORM_BUFFER_BIND_FRAGMENT
         )
+    }
+
+    /// Fast path for `UNIFORM_BUFFER_BIND_*` register writes, avoiding locking
+    /// texture/shader/support-buffer deps on every UBO rebind.
+    #[inline]
+    pub fn try_write_ubo_bind_fast(
+        &mut self,
+        offset: i32,
+        data: i32,
+        memory_manager: &MemoryManager,
+        buffer_manager: &mut BufferManager,
+        buffer_cache: &mut BufferCache,
+    ) -> bool {
+        let Ok(off) = usize::try_from(offset) else {
+            return false;
+        };
+        if !matches!(
+            off,
+            UNIFORM_BUFFER_BIND_VERTEX
+                | UNIFORM_BUFFER_BIND_TESS_CONTROL
+                | UNIFORM_BUFFER_BIND_TESS_EVALUATION
+                | UNIFORM_BUFFER_BIND_GEOMETRY
+                | UNIFORM_BUFFER_BIND_FRAGMENT
+        ) {
+            return false;
+        }
+        if self.state.write_with_redundancy_check(offset, data) {
+            self.state_updater.set_dirty(offset);
+        }
+        let argument = self.state.read(offset);
+        match off {
+            UNIFORM_BUFFER_BIND_VERTEX => {
+                self.constant_buffer_bind_vertex(
+                    argument,
+                    memory_manager,
+                    buffer_manager,
+                    buffer_cache,
+                );
+            }
+            UNIFORM_BUFFER_BIND_TESS_CONTROL => {
+                self.constant_buffer_bind_tess_control(
+                    argument,
+                    memory_manager,
+                    buffer_manager,
+                    buffer_cache,
+                );
+            }
+            UNIFORM_BUFFER_BIND_TESS_EVALUATION => {
+                self.constant_buffer_bind_tess_evaluation(
+                    argument,
+                    memory_manager,
+                    buffer_manager,
+                    buffer_cache,
+                );
+            }
+            UNIFORM_BUFFER_BIND_GEOMETRY => {
+                self.constant_buffer_bind_geometry(
+                    argument,
+                    memory_manager,
+                    buffer_manager,
+                    buffer_cache,
+                );
+            }
+            UNIFORM_BUFFER_BIND_FRAGMENT => {
+                self.constant_buffer_bind_fragment(
+                    argument,
+                    memory_manager,
+                    buffer_manager,
+                    buffer_cache,
+                );
+            }
+            _ => unreachable!(),
+        }
+        true
     }
 
     /// Fast path for register writes that do not touch [`StateUpdaterDeps`] or
@@ -360,6 +446,18 @@ where
         }
 
         match offset {
+            AMPERE_REPORT_SEMAPHORE_EXECUTE => self.report_ampere_semaphore(argument, deps),
+            AMPERE_SET_ROOT_TABLE_SELECTOR => {
+                deps.support_buffer_updater
+                    .set_root_table_selector(argument as u32);
+            }
+            AMPERE_LOAD_ROOT_TABLE => {
+                // `0x0508` is a streaming push-constant FIFO port; pass raw
+                // `data` directly so `MethodReplay` shadow RAM cannot replay a
+                // stale single word across multi-word root-table uploads.
+                deps.support_buffer_updater
+                    .load_root_table_word(data as u32);
+            }
             LAUNCH_DMA => self.launch_dma(argument),
             // The single-register inline-data path pushes exactly one word
             // (mirrors C# `LoadInlineData(int)` -> `_i2mClass.LoadInlineData`).
@@ -1001,6 +1099,40 @@ where
             ThreedClassState,
             set_mme_shadow_scratch
         )) = 1;
+    }
+
+    /// Enables or disables Ampere (`0xC797`) register behavior (64-bit shader
+    /// program addresses at `0x2014`/`0x2018`, etc.).
+    pub fn set_ampere_mode(&mut self, enabled: bool) {
+        self.state_updater.set_ampere_mode(enabled);
+    }
+
+    /// Executes an Ampere `NVC797_REPORT_SEMAPHORE_EXECUTE` (`0x0168`) write.
+    fn report_ampere_semaphore(&self, argument: i32, deps: &mut StateUpdaterDeps<'_, R>) {
+        let payload_lo = self
+            .state
+            .field::<u32>(AMPERE_REPORT_SEMAPHORE_PAYLOAD_LOWER);
+        let payload_hi = self
+            .state
+            .field::<u32>(AMPERE_REPORT_SEMAPHORE_PAYLOAD_UPPER);
+        let addr_lo = self
+            .state
+            .field::<u32>(AMPERE_REPORT_SEMAPHORE_ADDRESS_LOWER);
+        let addr_hi = self
+            .state
+            .field::<u32>(AMPERE_REPORT_SEMAPHORE_ADDRESS_UPPER)
+            & 0x1_FFFF;
+        let gpu_va = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
+        semaphore_updater::report_ampere(
+            &self.context,
+            deps.memory_manager,
+            argument,
+            gpu_va,
+            payload_lo,
+            payload_hi,
+            deps.texture_manager.render_target_scale(),
+            false,
+        );
     }
 
     /// Reads the `SemaphoreAddress`/`SemaphorePayload` registers and reports

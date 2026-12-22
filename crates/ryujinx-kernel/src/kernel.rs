@@ -168,6 +168,8 @@ pub mod svc {
     pub const MAP_PROCESS_CODE_MEMORY: u32 = 0x77;
     /// `svcUnmapProcessCodeMemory`.
     pub const UNMAP_PROCESS_CODE_MEMORY: u32 = 0x78;
+    /// Switch 2 (`Ounce`) `svcSetGpuMemoryAttribute(address, size, mask, attr)`.
+    pub const SET_GPU_MEMORY_ATTRIBUTE: u32 = 0x80;
     /// `svcMapInsecureMemory`.
     pub const MAP_INSECURE_MEMORY: u32 = 0x90;
     /// `svcUnmapInsecureMemory`.
@@ -239,6 +241,16 @@ pub mod info {
     pub const IO_REGION_HINT: u64 = 27;
     /// Extra alias-region size.
     pub const ALIAS_REGION_EXTRA_SIZE: u64 = 28;
+    /// Switch 2 (`Ounce`) extended alias/transfer region address (`0x1D`).
+    pub const SWITCH2_EXT_REGION_ADDRESS: u64 = 29;
+    /// Switch 2 (`Ounce`) extended alias/transfer region size (`0x1E`).
+    pub const SWITCH2_EXT_REGION_SIZE: u64 = 30;
+    /// Switch 2 (`Ounce`) reserved info id `31` (`0x1F`).
+    pub const SWITCH2_RESERVED_31: u64 = 31;
+    /// Switch 2 (`Ounce`) reserved info id `32` (`0x20`).
+    pub const SWITCH2_RESERVED_32: u64 = 32;
+    /// Switch 2 (`Ounce`) granule/page-size hint `33` (`0x21`).
+    pub const SWITCH2_PAGE_GRANULE: u64 = 33;
 }
 
 /// Errors from servicing an SVC.
@@ -284,6 +296,17 @@ pub trait GuestContext {
     fn atomic_load_u32(&self, address: u64) -> Option<u32> {
         let bytes = self.read_memory(address, 4);
         (bytes.len() >= 4).then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Atomically reads an 8-byte-aligned 64-bit little-endian guest word with
+    /// `Acquire` ordering (used by Horizon 19.0.0+ `WaitIfEqual64`).
+    fn atomic_load_u64(&self, address: u64) -> Option<u64> {
+        let bytes = self.read_memory(address, 8);
+        (bytes.len() >= 8).then(|| {
+            u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+        })
     }
 
     /// Atomically writes a 4-byte-aligned 32-bit little-endian guest word with
@@ -405,6 +428,11 @@ pub struct KernelContext {
     /// the CPU runtime finalises `X0`/`X1` on wake via
     /// [`take_sync_result`](Self::take_sync_result).
     sync_waits: HashMap<ThreadId, SyncWait>,
+    /// Threads blocked off-core inside `svcSendSyncRequest` waiting on an HLE
+    /// service event (e.g. Switch 2 `GsvSyncptSession` failing-fence wait).
+    /// Separate from `sync_waits` so `svcCancelSynchronization` does not
+    /// interfere with an internal IPC wait and waking leaves `X0` intact.
+    ipc_event_waits: HashMap<ThreadId, Arc<Mutex<crate::threading::event::KReadableEvent>>>,
     /// Threads blocked in a positive-duration `svcSleepThread(ns)` awaiting
     /// wakeup from the kernel timer (`KTimeManager`).
     sleeping_threads: HashSet<ThreadId>,
@@ -591,6 +619,7 @@ impl KernelContext {
             condvar_invalid_handle: HashSet::new(),
             arbiter_timed_out: HashSet::new(),
             sync_waits: HashMap::new(),
+            ipc_event_waits: HashMap::new(),
             sleeping_threads: HashSet::new(),
             debug_output: Vec::new(),
             next_pid: 1,
@@ -912,6 +941,13 @@ impl KernelContext {
         // is waiting purely on thread exits (a join).
         if let Some(wait) = self.sync_waits.get(&tid) {
             return Some(format!("sync-wait targets={:?}", wait.targets));
+        }
+        if let Some(ev) = self.ipc_event_waits.get(&tid) {
+            let signaled = ev
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_signaled();
+            return Some(format!("ipc-event-wait signaled={signaled}"));
         }
         None
     }
@@ -1519,7 +1555,10 @@ impl KernelContext {
     /// `KThread.Pin`). Returns `true` iff this call newly pinned `tid` (so the
     /// caller should set `TLS[0x102] UserInterruptFlag = 1`).
     pub fn try_pin_thread(&mut self, pid: u64, core: usize, tid: ThreadId) -> bool {
-        let cores = self.scheduler.cores().min(4);
+        let cores = self
+            .scheduler
+            .cores()
+            .min(crate::constants::MAX_CPU_CORES_COUNT);
         if core >= cores {
             return false;
         }
@@ -1654,11 +1693,38 @@ impl KernelContext {
             .is_some()
     }
 
+    /// Returns another runnable thread scheduled on the same active virtual core
+    /// as `tid`, if any. Used to model Horizon OS blocking IPC round-trips when
+    /// a freshly-started lower-priority worker thread shares `tid`'s core.
+    #[must_use]
+    pub fn other_runnable_on_same_core(&self, tid: ThreadId) -> Option<ThreadId> {
+        let my_core = self
+            .threads
+            .get(&tid)
+            .filter(|t| t.active_core_valid)
+            .map(|t| t.active_core)?;
+        self.threads
+            .values()
+            .find(|t| {
+                t.id != tid
+                    && !t.terminated
+                    && t.is_runnable()
+                    && t.active_core_valid
+                    && t.active_core == my_core
+            })
+            .map(|t| t.id)
+    }
+
     /// Run Horizon OS 2-pass multi-core selection (`KScheduler.SelectThreadsImpl`),
-    /// selecting at most one runnable thread per virtual core (`0..4`) with
-    /// idle-core affinity load-balancing. Returns `[core0, core1, core2, core3]`.
-    pub fn select_scheduled_threads(&mut self) -> [Option<ThreadId>; 4] {
-        let cores = self.scheduler.cores().min(4);
+    /// selecting at most one runnable thread per active virtual core (`0..cores`)
+    /// with idle-core affinity load-balancing.
+    pub fn select_scheduled_threads(
+        &mut self,
+    ) -> [Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT] {
+        let cores = self
+            .scheduler
+            .cores()
+            .min(crate::constants::MAX_CPU_CORES_COUNT);
         // Pass 1: select highest-priority scheduled thread per core, respecting
         // per-core Horizon preemption pinning (`KScheduler.cs:75-91`).
         for core in 0..cores {
@@ -1756,12 +1822,7 @@ impl KernelContext {
                 }
             }
         }
-        [
-            self.scheduler.current(0),
-            self.scheduler.current(1),
-            self.scheduler.current(2),
-            self.scheduler.current(3),
-        ]
+        std::array::from_fn(|c| (c < cores).then(|| self.scheduler.current(c)).flatten())
     }
 
     /// Perform the Horizon OS 10 ms preemption timer rotation across all cores
@@ -1832,6 +1893,39 @@ impl KernelContext {
     pub fn sleep_thread_timed(&mut self, current_tid: ThreadId) {
         self.sleeping_threads.insert(current_tid);
         self.block_thread_timed(current_tid, true);
+    }
+
+    /// Park `current_tid` off-core waiting on an HLE service event (used by
+    /// blocking IPC services such as Switch 2 `GsvSyncptSession` failing-fence
+    /// waits so the calling guest thread yields its virtual core without holding
+    /// global kernel/server locks and wakes immediately via
+    /// [`reconcile_sync_waits`](Self::reconcile_sync_waits) when `readable`
+    /// signals).
+    ///
+    /// Returns `false` without blocking if `readable` is already signalled.
+    pub fn wait_on_readable_event(
+        &mut self,
+        current_tid: ThreadId,
+        readable: Arc<Mutex<crate::threading::event::KReadableEvent>>,
+        timed: bool,
+    ) -> bool {
+        let already_signaled = {
+            let mut ev = readable.lock().unwrap_or_else(PoisonError::into_inner);
+            if ev.is_signaled() {
+                true
+            } else {
+                if let Some(ref hook) = self.event_signal_hook {
+                    ev.set_on_signal(Arc::clone(&hook.0));
+                }
+                false
+            }
+        };
+        if already_signaled {
+            return false;
+        }
+        self.ipc_event_waits.insert(current_tid, readable);
+        self.block_thread_timed(current_tid, timed);
+        true
     }
 
     /// Execute Horizon `svcSleepThread(timeout <= 0)` cooperative yields:
@@ -2005,6 +2099,24 @@ impl KernelContext {
                     .page_table
                     .set_memory_attribute(address, size, mask, value);
                 guest.write_register(0, res.err().map_or(0, result_code_x0));
+                Ok(())
+            }
+            svc::SET_GPU_MEMORY_ATTRIBUTE => {
+                let address = guest.read_register(0);
+                let size = guest.read_register(1);
+                if (address & (PAGE_SIZE - 1)) != 0 {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_ADDRESS),
+                    );
+                } else if size == 0 || (size & (PAGE_SIZE - 1)) != 0 {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_SIZE),
+                    );
+                } else {
+                    guest.write_register(0, 0);
+                }
                 Ok(())
             }
             svc::MAP_MEMORY => {
@@ -2526,10 +2638,10 @@ impl KernelContext {
             }
             svc::WAIT_FOR_ADDRESS => {
                 // C# `Syscall.WaitForAddress` -> `KAddressArbiter.WaitForAddress*`.
-                // X0 = address, X1 = ArbitrationType, X2 = value (i32), X3 = timeout.
+                // X0 = address, X1 = ArbitrationType, X2 = value (i32 for 0..=2, u64 for 3), X3 = timeout.
                 let address = guest.read_register(0);
                 let arb_type = guest.read_register(1) as u32;
-                let value = guest.read_register(2) as i32;
+                let value = guest.read_register(2);
                 let timeout = guest.read_register(3) as i64;
                 self.svc_wait_for_address(guest, current_tid, address, arb_type, value, timeout);
                 Ok(())
@@ -2695,6 +2807,9 @@ impl KernelContext {
             fn atomic_load_u32(&self, address: u64) -> Option<u32> {
                 self.inner.atomic_load_u32(address)
             }
+            fn atomic_load_u64(&self, address: u64) -> Option<u64> {
+                self.inner.atomic_load_u64(address)
+            }
             fn atomic_store_u32(&mut self, address: u64, value: u32) -> bool {
                 self.inner.atomic_store_u32(address, value)
             }
@@ -2857,6 +2972,11 @@ impl KernelContext {
             }
             return Err(err);
         }
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.physical_memory_size = process
+                .physical_memory_size
+                .saturating_add(unmapped_pages.saturating_mul(PAGE_SIZE));
+        }
         Ok(())
     }
 
@@ -2874,12 +2994,25 @@ impl KernelContext {
         use ryujinx_horizon_common::kernel_result;
         self.validate_physical_memory_args(pid, address, size, require_system_resource)?;
 
+        let mapped_pages = {
+            let process = self
+                .processes
+                .get(&pid)
+                .ok_or(kernel_result::INVALID_STATE)?;
+            (size / PAGE_SIZE).saturating_sub(process.page_table.unmapped_pages_in(address, size))
+        };
+
         let freed = self
             .processes
             .get_mut(&pid)
             .ok_or(kernel_result::INVALID_STATE)?
             .page_table
             .unmap_physical_memory(address, size)?;
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.physical_memory_size = process
+                .physical_memory_size
+                .saturating_sub(mapped_pages.saturating_mul(PAGE_SIZE));
+        }
         for node in freed.nodes() {
             self.memory_manager
                 .decrement_pages_reference_count(node.address, node.pages_count);
@@ -3858,11 +3991,21 @@ impl KernelContext {
         let id = self
             .resolve_event(pid, handle)
             .ok_or(SvcError::InvalidArgument)?;
-        let woken = self
-            .events
-            .get_mut(&id)
-            .map(KEvent::signal)
-            .unwrap_or_default();
+        let (woken, wake_hook, guest_hook) = if let Some(ev) = self.events.get_mut(&id) {
+            (ev.signal(), None, None)
+        } else if let Some(ev) = self.service_events.get(&id) {
+            ev.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .signal_from_guest()
+        } else {
+            (Vec::new(), None, None)
+        };
+        if let Some(wake) = wake_hook {
+            wake();
+        }
+        if let Some(doorbell) = guest_hook {
+            doorbell();
+        }
         // Threads parked in `svcWaitSynchronization` learn which handle
         // signalled (and leave the wait's other targets) before waking.
         for tid in &woken {
@@ -4051,28 +4194,47 @@ impl KernelContext {
     ///
     /// Returns `true` if at least one waiting thread was woken.
     pub fn reconcile_sync_waits(&mut self) -> bool {
-        if self.sync_waits.is_empty() {
-            return false;
+        let mut woke_any = false;
+        if !self.sync_waits.is_empty() {
+            let ready: Vec<(ThreadId, WaitTarget)> = self
+                .sync_waits
+                .iter()
+                .filter(|(_, wait)| wait.signaled_index.is_none())
+                .filter_map(|(tid, wait)| {
+                    wait.targets
+                        .iter()
+                        .find(|t| self.target_is_signaled(**t))
+                        .map(|t| (*tid, *t))
+                })
+                .collect();
+            if !ready.is_empty() {
+                for (tid, target) in &ready {
+                    self.complete_sync_wait(*tid, *target);
+                }
+                self.wake_threads(&ready.iter().map(|(tid, _)| *tid).collect::<Vec<_>>());
+                woke_any = true;
+            }
         }
-        let ready: Vec<(ThreadId, WaitTarget)> = self
-            .sync_waits
-            .iter()
-            .filter(|(_, wait)| wait.signaled_index.is_none())
-            .filter_map(|(tid, wait)| {
-                wait.targets
-                    .iter()
-                    .find(|t| self.target_is_signaled(**t))
-                    .map(|t| (*tid, *t))
-            })
-            .collect();
-        if ready.is_empty() {
-            return false;
+        if !self.ipc_event_waits.is_empty() {
+            let ready_ipc: Vec<ThreadId> = self
+                .ipc_event_waits
+                .iter()
+                .filter(|(_, ev)| {
+                    ev.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_signaled()
+                })
+                .map(|(tid, _)| *tid)
+                .collect();
+            if !ready_ipc.is_empty() {
+                for tid in &ready_ipc {
+                    self.ipc_event_waits.remove(tid);
+                }
+                self.wake_threads(&ready_ipc);
+                woke_any = true;
+            }
         }
-        for (tid, target) in &ready {
-            self.complete_sync_wait(*tid, *target);
-        }
-        self.wake_threads(&ready.iter().map(|(tid, _)| *tid).collect::<Vec<_>>());
-        true
+        woke_any
     }
 
     /// Reads-and-clears the completed `svcWaitSynchronization` result for `tid`
@@ -4127,7 +4289,10 @@ impl KernelContext {
                     let layout = process.page_table.layout();
                     let total_memory = (layout.heap_region_end - layout.heap_region_start)
                         .min(self.application_pool_size);
-                    let used_memory = process.image_and_stack_size + process.heap_size;
+                    let used_memory = process
+                        .image_and_stack_size
+                        .saturating_add(process.heap_size)
+                        .saturating_add(process.physical_memory_size);
                     let system_resource = process.system_resource_size;
                     match info_id {
                         info::CORE_MASK => Ok(process.capabilities.allowed_cpu_cores_mask),
@@ -4148,7 +4313,11 @@ impl KernelContext {
                             Ok(total_memory.saturating_sub(system_resource))
                         }
                         info::SYSTEM_RESOURCE_SIZE_TOTAL => Ok(system_resource),
-                        info::SYSTEM_RESOURCE_SIZE_USED | info::IO_REGION_HINT => Ok(0),
+                        info::SYSTEM_RESOURCE_SIZE_USED
+                        | info::IO_REGION_HINT
+                        | info::SWITCH2_EXT_REGION_SIZE
+                        | info::SWITCH2_RESERVED_31
+                        | info::SWITCH2_RESERVED_32 => Ok(0),
                         info::ASLR_REGION_ADDRESS => Ok(layout.aslr_region_start),
                         info::ASLR_REGION_SIZE => {
                             Ok(layout.aslr_region_end - layout.aslr_region_start)
@@ -4162,6 +4331,8 @@ impl KernelContext {
                             Ok(process.user_exception_context_address)
                         }
                         info::ALIAS_REGION_EXTRA_SIZE => Ok(layout.alias_region_extra_size),
+                        info::SWITCH2_EXT_REGION_ADDRESS => Ok(layout.alias_region_end),
+                        info::SWITCH2_PAGE_GRANULE => Ok(PAGE_SIZE),
                         info::IS_APPLICATION => Ok(u64::from(process.is_application)),
                         info::FREE_THREAD_COUNT => {
                             // Switch default application thread resource limit = 608.
@@ -4201,7 +4372,9 @@ impl KernelContext {
                         }
                         info::THREAD_TICK_COUNT => {
                             let sub_i64 = i64::from_ne_bytes(sub_id.to_ne_bytes());
-                            if !(-1..=3).contains(&sub_i64) {
+                            let max_core = i64::try_from(self.scheduler.cores().saturating_sub(1))
+                                .unwrap_or(3);
+                            if !(-1..=max_core).contains(&sub_i64) {
                                 Err(kernel_result::INVALID_COMBINATION)
                             } else if handle != SELF_THREAD_HANDLE
                                 && self.resolve_thread(pid, handle).is_none()
@@ -4768,6 +4941,10 @@ impl KernelContext {
             self.wake_threads(&[tid]);
             return true;
         }
+        if self.ipc_event_waits.remove(&tid).is_some() {
+            self.wake_threads(&[tid]);
+            return true;
+        }
         if self
             .sync_waits
             .get(&tid)
@@ -4819,49 +4996,61 @@ impl KernelContext {
         tid: ThreadId,
         address: u64,
         arb_type: u32,
-        value: i32,
+        raw_value: u64,
         timeout: i64,
     ) {
         use ryujinx_horizon_common::kernel_result;
-        if address & 0x3 != 0 {
-            guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
-            return;
-        }
         let kind = match arb_type {
             0 => ArbitrationType::WaitIfLessThan,
             1 => ArbitrationType::DecrementAndWaitIfLessThan,
             2 => ArbitrationType::WaitIfEqual,
+            3 => ArbitrationType::WaitIfEqual64,
             _ => {
                 guest.write_register(0, result_code_x0(kernel_result::INVALID_ENUM_VALUE));
                 return;
             }
         };
-        let current = if kind == ArbitrationType::DecrementAndWaitIfLessThan {
-            // Horizon OS / Mesosphere `DecrementIfLessThan`: atomically
-            // decrement `*address` ONLY when `cur < value`, returning the
-            // pre-decrement value. When `cur >= value`, leave `*address`
-            // untouched and return `InvalidState`.
-            loop {
-                let raw = read_lock_word(guest, address);
-                let cur = i32::from_ne_bytes(raw.to_ne_bytes());
-                if cur >= value {
-                    break cur;
-                }
-                let dec = cur.wrapping_sub(1);
-                let next_raw = u32::from_ne_bytes(dec.to_ne_bytes());
-                match guest.atomic_compare_exchange_u32(address, raw, next_raw) {
-                    Some(Ok(_)) | None => break cur,
-                    Some(Err(_)) => {}
-                }
+        let condition = if kind == ArbitrationType::WaitIfEqual64 {
+            if address & 0x7 != 0 {
+                guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+                return;
             }
+            let current = guest.atomic_load_u64(address).unwrap_or(0);
+            current == raw_value
         } else {
-            i32::from_ne_bytes(read_lock_word(guest, address).to_ne_bytes())
-        };
-        let condition = match kind {
-            ArbitrationType::WaitIfLessThan | ArbitrationType::DecrementAndWaitIfLessThan => {
-                current < value
+            if address & 0x3 != 0 {
+                guest.write_register(0, result_code_x0(kernel_result::INVALID_ADDRESS));
+                return;
             }
-            ArbitrationType::WaitIfEqual => current == value,
+            let value = raw_value as i32;
+            let current = if kind == ArbitrationType::DecrementAndWaitIfLessThan {
+                // Horizon OS / Mesosphere `DecrementIfLessThan`: atomically
+                // decrement `*address` ONLY when `cur < value`, returning the
+                // pre-decrement value. When `cur >= value`, leave `*address`
+                // untouched and return `InvalidState`.
+                loop {
+                    let raw = read_lock_word(guest, address);
+                    let cur = i32::from_ne_bytes(raw.to_ne_bytes());
+                    if cur >= value {
+                        break cur;
+                    }
+                    let dec = cur.wrapping_sub(1);
+                    let next_raw = u32::from_ne_bytes(dec.to_ne_bytes());
+                    match guest.atomic_compare_exchange_u32(address, raw, next_raw) {
+                        Some(Ok(_)) | None => break cur,
+                        Some(Err(_)) => {}
+                    }
+                }
+            } else {
+                i32::from_ne_bytes(read_lock_word(guest, address).to_ne_bytes())
+            };
+            match kind {
+                ArbitrationType::WaitIfLessThan | ArbitrationType::DecrementAndWaitIfLessThan => {
+                    current < value
+                }
+                ArbitrationType::WaitIfEqual => current == value,
+                ArbitrationType::WaitIfEqual64 => unreachable!(),
+            }
         };
         if !condition {
             guest.write_register(0, result_code_x0(kernel_result::INVALID_STATE));
@@ -5034,6 +5223,7 @@ impl KernelContext {
         if let Some((prio, core, valid, mask)) = info {
             self.dequeue_thread_from_scheduler(tid, prio, core, valid, mask);
         }
+        self.ipc_event_waits.remove(&tid);
         // A thread is a waitable object signalled by its termination (C#
         // `KThread.ExitImpl` sets `_hasExited` and calls `Signal()`): complete
         // any `svcWaitSynchronization` joins parked on it and wake the joiners.
@@ -6658,21 +6848,40 @@ mod tests {
         assert_eq!(info.permission, KMemoryPermission::READ_AND_WRITE);
         assert_eq!(info.size, size);
 
-        // Mapping the same, already-backed range again is a success no-op.
+        // `svcGetInfo(UsedMemorySize / UsedNonSystemMemorySize)` accounts for
+        // alias-region physical mappings (`KProcess.GetMemoryUsage`).
+        for info_id in [
+            super::info::USED_MEMORY_SIZE,
+            super::info::USED_NON_SYSTEM_MEMORY_SIZE,
+        ] {
+            guest.write_register(1, info_id);
+            kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0);
+            assert_eq!(guest.read_register(1), size);
+        }
+
+        // Mapping the same, already-backed range again is a success no-op and
+        // must not double-count `UsedMemorySize`.
         load_args(&mut guest);
         kernel
             .handle_svc(svc::MAP_PHYSICAL_MEMORY, &mut guest, tid)
             .unwrap();
         assert_eq!(guest.read_register(0), 0);
         assert_eq!(state_at(&kernel, alias_start).state, MemoryState::HEAP);
+        guest.write_register(1, super::info::USED_NON_SYSTEM_MEMORY_SIZE);
+        kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+        assert_eq!(guest.read_register(1), size);
 
-        // Unmap restores the range to unmapped.
+        // Unmap restores the range to unmapped and releases `UsedMemorySize`.
         load_args(&mut guest);
         kernel
             .handle_svc(svc::UNMAP_PHYSICAL_MEMORY, &mut guest, tid)
             .unwrap();
         assert_eq!(guest.read_register(0), 0);
         assert_eq!(state_at(&kernel, alias_start).state, MemoryState::UNMAPPED);
+        guest.write_register(1, super::info::USED_NON_SYSTEM_MEMORY_SIZE);
+        kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+        assert_eq!(guest.read_register(1), 0);
     }
 
     #[test]
@@ -7777,6 +7986,34 @@ mod tests {
     }
 
     #[test]
+    fn wait_on_readable_event_wakes_on_signal_or_timeout() {
+        let (mut kernel, _pid, waiter) = kernel_with_thread();
+        let event = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::threading::KReadableEvent::new(),
+        ));
+
+        // Unsignalled event parks the thread off-core and wakes via `reconcile_sync_waits`.
+        assert!(kernel.wait_on_readable_event(waiter, std::sync::Arc::clone(&event), true));
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        assert!(!kernel.reconcile_sync_waits());
+        event.lock().unwrap().signal();
+        assert!(kernel.reconcile_sync_waits());
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+
+        // Already-signalled event does not block at all.
+        assert!(!kernel.wait_on_readable_event(waiter, std::sync::Arc::clone(&event), true));
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+
+        // Timeout cleans up the parked wait and wakes the thread.
+        event.lock().unwrap().clear();
+        assert!(kernel.wait_on_readable_event(waiter, std::sync::Arc::clone(&event), true));
+        assert!(!kernel.thread(waiter).unwrap().is_runnable());
+        let wait_gen = kernel.current_wait_generation(waiter);
+        assert!(kernel.condvar_timeout_for_generation(waiter, wait_gen));
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
+    }
+
+    #[test]
     fn preemption_pinning_prevents_priority_inversion_until_svc_0x36() {
         let mut kernel = KernelContext::new(4);
         let mut caps = KProcessCapabilities::default();
@@ -7923,5 +8160,52 @@ mod tests {
                 (layout.heap_region_end - layout.heap_region_start).min(expected_pool);
             assert_eq!(guest.read_register(1), expected_total);
         }
+    }
+
+    #[test]
+    fn switch2_get_info_ids_and_six_core_tick_count() {
+        let mut kernel = KernelContext::with_dram_gib(6, 12);
+        let mut caps = KProcessCapabilities::default();
+        caps.svc_access_mask.fill(0xFF);
+        caps.allowed_cpu_cores_mask = 0x3F;
+        let layout = crate::memory::program_address_space_layout_switch2(0x20_0000);
+        let pid = kernel
+            .create_process_with_backend_and_layout(
+                0x0400_4860_24DE_C000,
+                "s2_test",
+                caps,
+                Box::new(crate::memory::NullBackend),
+                layout,
+            )
+            .unwrap();
+        let tid = kernel.create_thread(pid, "main", 0x1000, 0, 0x8000, 44, 5);
+        kernel.start_thread(tid);
+        let mut guest = MockGuest::new();
+
+        for (id, expected) in [
+            (
+                super::info::SWITCH2_EXT_REGION_ADDRESS,
+                layout.alias_region_end,
+            ),
+            (super::info::SWITCH2_EXT_REGION_SIZE, 0),
+            (super::info::SWITCH2_RESERVED_31, 0),
+            (super::info::SWITCH2_RESERVED_32, 0),
+            (super::info::SWITCH2_PAGE_GRANULE, crate::memory::PAGE_SIZE),
+        ] {
+            guest.write_register(1, id);
+            guest.write_register(2, SELF_PROCESS_HANDLE as u64);
+            guest.write_register(3, 0);
+            kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+            assert_eq!(guest.read_register(0), 0, "info id {id} failed");
+            assert_eq!(guest.read_register(1), expected, "info id {id} mismatch");
+        }
+
+        // Core 5 must be valid for THREAD_TICK_COUNT on a 6-core Switch 2 kernel.
+        guest.write_register(1, super::info::THREAD_TICK_COUNT);
+        guest.write_register(2, SELF_THREAD_HANDLE as u64);
+        guest.write_register(3, 5);
+        kernel.handle_svc(svc::GET_INFO, &mut guest, tid).unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        assert!(guest.read_register(1) > 0);
     }
 }

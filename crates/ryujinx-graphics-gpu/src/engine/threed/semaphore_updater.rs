@@ -25,6 +25,7 @@ use ryujinx_graphics_gal::Renderer;
 use crate::engine::types::GpuVa;
 use crate::gpu_context::GpuContext;
 use crate::memory::MemoryManager;
+use crate::synchronization::{HostSyncFlags, try_decode_syncpt_shim};
 
 /// Counter type for GPU counter reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +208,15 @@ fn release_semaphore<R: Renderer>(
     four_words: bool,
 ) {
     let gpu_va = semaphore_address.pack();
+    if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
+        context.advance_sequence();
+        context.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
+        context.renderer().update_counters();
+        memory_manager.flush_counter_writebacks();
+        context.synchronization().increment_syncpoint(syncpt_id);
+        return;
+    }
+    context.create_host_sync_if_needed(HostSyncFlags::NONE);
     if four_words {
         let counter_data = CounterData {
             counter: u64::from(semaphore_payload as u32),
@@ -216,6 +226,224 @@ fn release_semaphore<R: Renderer>(
     } else {
         let data = semaphore_payload.to_le_bytes();
         memory_manager.write(gpu_va, &data);
+    }
+    context.advance_sequence();
+}
+
+/// Executes an Ampere `NVC797_REPORT_SEMAPHORE_EXECUTE` (`0x0168`) or
+/// `NVC7C0_REPORT_SEMAPHORE_EXECUTE` (`0x0168`) semaphore operation.
+#[allow(clippy::too_many_arguments)]
+pub fn report_ampere<R: Renderer + 'static>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    execute_word: i32,
+    gpu_va: u64,
+    payload_lo: u32,
+    payload_hi: u32,
+    render_target_scale: f32,
+    is_compute: bool,
+) {
+    let exec = execute_word as u32;
+    let op = exec & 0x3;
+    let (structure_size, reduction_en, red_op, red_signed, payload64_en, report_type) =
+        if is_compute {
+            (
+                (exec >> 3) & 0x3,
+                ((exec >> 6) & 1) != 0,
+                (exec >> 7) & 0x7,
+                ((exec >> 10) & 0x3) == 1,
+                ((exec >> 12) & 1) != 0,
+                0u32,
+            )
+        } else {
+            (
+                (exec >> 13) & 0x3,
+                ((exec >> 20) & 1) != 0,
+                (exec >> 21) & 0x7,
+                ((exec >> 24) & 0x3) == 1,
+                ((exec >> 27) & 1) != 0,
+                (exec >> 7) & 0x1F,
+            )
+        };
+
+    match op {
+        // 0 = RELEASE
+        0 => {
+            if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
+                context.advance_sequence();
+                context.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
+                context.renderer().update_counters();
+                memory_manager.flush_counter_writebacks();
+                context.synchronization().increment_syncpoint(syncpt_id);
+                return;
+            }
+            let payload64 = (u64::from(payload_hi) << 32) | u64::from(payload_lo);
+            if reduction_en {
+                if memory_manager.is_mapped(gpu_va) {
+                    if payload64_en {
+                        // SAFETY: Verified mapped 64-bit address.
+                        let mem: u64 = unsafe { memory_manager.read_val(gpu_va, false) };
+                        let out = match red_op {
+                            0 => mem.wrapping_add(payload64),
+                            1 => {
+                                if red_signed {
+                                    (mem as i64).min(payload64 as i64) as u64
+                                } else {
+                                    mem.min(payload64)
+                                }
+                            }
+                            2 => {
+                                if red_signed {
+                                    (mem as i64).max(payload64 as i64) as u64
+                                } else {
+                                    mem.max(payload64)
+                                }
+                            }
+                            3 => {
+                                if mem < payload64 {
+                                    mem.wrapping_add(1)
+                                } else {
+                                    0
+                                }
+                            }
+                            4 => {
+                                if mem > 0 && mem <= payload64 {
+                                    mem.wrapping_sub(1)
+                                } else {
+                                    payload64
+                                }
+                            }
+                            5 => mem & payload64,
+                            6 => mem | payload64,
+                            _ => mem ^ payload64,
+                        };
+                        write_ampere_release(
+                            context,
+                            memory_manager,
+                            gpu_va,
+                            out,
+                            true,
+                            structure_size,
+                        );
+                    } else {
+                        // SAFETY: Verified mapped 32-bit address.
+                        let mem: u32 = unsafe { memory_manager.read_val(gpu_va, false) };
+                        let out = match red_op {
+                            0 => mem.wrapping_add(payload_lo),
+                            1 => {
+                                if red_signed {
+                                    (mem as i32).min(payload_lo as i32) as u32
+                                } else {
+                                    mem.min(payload_lo)
+                                }
+                            }
+                            2 => {
+                                if red_signed {
+                                    (mem as i32).max(payload_lo as i32) as u32
+                                } else {
+                                    mem.max(payload_lo)
+                                }
+                            }
+                            3 => {
+                                if mem < payload_lo {
+                                    mem.wrapping_add(1)
+                                } else {
+                                    0
+                                }
+                            }
+                            4 => {
+                                if mem > 0 && mem <= payload_lo {
+                                    mem.wrapping_sub(1)
+                                } else {
+                                    payload_lo
+                                }
+                            }
+                            5 => mem & payload_lo,
+                            6 => mem | payload_lo,
+                            _ => mem ^ payload_lo,
+                        };
+                        write_ampere_release(
+                            context,
+                            memory_manager,
+                            gpu_va,
+                            u64::from(out),
+                            false,
+                            structure_size,
+                        );
+                    }
+                }
+            } else {
+                write_ampere_release(
+                    context,
+                    memory_manager,
+                    gpu_va,
+                    if payload64_en {
+                        payload64
+                    } else {
+                        u64::from(payload_lo)
+                    },
+                    payload64_en,
+                    structure_size,
+                );
+            }
+        }
+        // 2 = REPORT_ONLY
+        2 => {
+            if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
+                context.advance_sequence();
+                context.create_host_sync_if_needed(HostSyncFlags::STRICT_SYNCPOINT);
+                context.renderer().update_counters();
+                memory_manager.flush_counter_writebacks();
+                context.synchronization().increment_syncpoint(syncpt_id);
+                return;
+            }
+            let addr = GpuVa {
+                high: (gpu_va >> 32) as u32,
+                low: gpu_va as u32,
+            };
+            report_counter(
+                context,
+                memory_manager,
+                report_type,
+                addr,
+                payload_lo as i32,
+                render_target_scale,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn write_ampere_release<R: Renderer>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    gpu_va: u64,
+    payload: u64,
+    payload64: bool,
+    structure_size: u32,
+) {
+    context.create_host_sync_if_needed(HostSyncFlags::NONE);
+    match structure_size {
+        // 0 = FOUR_WORDS (16 bytes: payload + timestamp)
+        0 => {
+            let counter_data = CounterData {
+                counter: payload,
+                timestamp: context.get_timestamp(),
+            };
+            write_counter_data(memory_manager, gpu_va, counter_data);
+        }
+        // 2 = TWO_WORDS (8 bytes)
+        2 => {
+            memory_manager.write(gpu_va, &payload.to_le_bytes());
+        }
+        // 1 = ONE_WORD (4 bytes, or 8 bytes if payload64)
+        _ => {
+            if payload64 {
+                memory_manager.write(gpu_va, &payload.to_le_bytes());
+            } else {
+                memory_manager.write(gpu_va, &(payload as u32).to_le_bytes());
+            }
+        }
     }
     context.advance_sequence();
 }

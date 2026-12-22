@@ -76,7 +76,11 @@ fn print_function<'a>(
     let is_main = func_name == Some("main");
     let uniform_barriers =
         if is_main && !context.host_capabilities.supports_shader_barrier_divergence {
-            crate::structured_ir::uniformity::analyze_uniform_barriers(arena, function.main_block)
+            crate::structured_ir::uniformity::analyze_uniform_barriers_with_functions(
+                arena,
+                function.main_block,
+                &context.info.functions,
+            )
         } else {
             std::collections::HashSet::new()
         };

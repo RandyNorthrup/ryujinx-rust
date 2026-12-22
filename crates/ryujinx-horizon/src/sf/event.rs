@@ -48,6 +48,12 @@ impl ServiceEvent {
         self.locked().clear();
     }
 
+    /// Attaches a host-side listener invoked whenever a guest signals this
+    /// event via `svcSignalEvent` (used for Switch 2 GSV doorbell events).
+    pub fn set_on_guest_signal(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.locked().set_on_guest_signal(hook);
+    }
+
     /// `true` if the event is currently signalled.
     #[must_use]
     pub fn is_signaled(&self) -> bool {
@@ -75,6 +81,14 @@ impl std::fmt::Debug for ServiceEvent {
             .finish()
     }
 }
+
+impl PartialEq for ServiceEvent {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for ServiceEvent {}
 
 /// The audio sessions notify buffer completion through a
 /// [`ryujinx_audio::session::ReleaseEvent`]; backing it with a [`ServiceEvent`]

@@ -962,6 +962,28 @@ impl OpCodeBReg {
             rn,
         })
     }
+
+    /// Decode `RETAA`/`RETAB` (ARMv8.3 Pointer Authentication return via `X30`).
+    ///
+    /// Unlike plain `RET`, the encoding fixes bits `[9:5]` to `11111` while
+    /// implicitly returning to `LR` (`X30`).
+    #[must_use]
+    pub const fn create_ret_auth(inst_name: InstName, address: u64, op_code: u32) -> OpCode {
+        OpCode::BReg(Self {
+            base: base(inst_name, address, op_code),
+            rn: 30,
+        })
+    }
+
+    /// Decode `BRAA`/`BRAB`/`BRAAZ`/`BRABZ`/`BLRAA`/`BLRAB`/`BLRAAZ`/`BLRABZ`
+    /// (ARMv8.3 Pointer Authentication indirect branch/call via `Rn`).
+    #[must_use]
+    pub const fn create_auth(inst_name: InstName, address: u64, op_code: u32) -> OpCode {
+        OpCode::BReg(Self {
+            base: base(inst_name, address, op_code),
+            rn: (op_code >> 5) & 0x1F,
+        })
+    }
 }
 
 // ===========================================================================
@@ -1341,6 +1363,28 @@ impl OpCodeMemImm {
             unscaled,
         })
     }
+
+    /// Decode `LDRAA`/`LDRAB` (ARMv8.3 Pointer Authentication 64-bit load with
+    /// 10-bit signed scaled offset `S:imm9 << 3` and optional pre-index writeback `W`).
+    #[must_use]
+    pub const fn create_ldra(inst_name: InstName, address: u64, op_code: u32) -> OpCode {
+        let mut mem = OpCodeMem::decode(inst_name, address, op_code);
+        mem.size = 3;
+        mem.extend64 = false;
+        let s = (op_code >> 22) & 1;
+        let imm9 = (op_code >> 12) & 0x1FF;
+        let raw10 = ((s << 9) | imm9) as i32;
+        // Sign-extend 10-bit immediate and scale by 8 bytes.
+        let simm = ((raw10 << 22) >> 22) * 8;
+        let wback = ((op_code >> 11) & 1) != 0;
+        OpCode::MemImm(Self {
+            mem,
+            immediate: simm as i64,
+            wback,
+            post_idx: false,
+            unscaled: false,
+        })
+    }
 }
 
 /// Memory with register offset.
@@ -1395,6 +1439,28 @@ impl OpCodeMemEx {
             mem,
             rt2: (op_code >> 10) & 0x1F,
             rs: (op_code >> 16) & 0x1F,
+        })
+    }
+
+    /// Decode `CASP`/`CASPA`/`CASPL`/`CASPAL` (ARMv8.1 LSE compare-and-swap pair).
+    ///
+    /// Bit 30 (`sz`) selects 32-bit pair (`size = 2`) vs 64-bit pair (`size = 3`).
+    /// Odd `Rs` or `Rt` registers are unallocated (`Undefined`).
+    #[must_use]
+    pub const fn create_casp(inst_name: InstName, address: u64, op_code: u32) -> OpCode {
+        let mut mem = OpCodeMem::decode(inst_name, address, op_code);
+        let rs = (op_code >> 16) & 0x1F;
+        let rt = mem.rt;
+        if ((rs | rt) & 1) != 0 {
+            let mut b = base(inst_name, address, op_code);
+            b.inst_name = InstName::Und;
+            return OpCode::Undefined(b);
+        }
+        mem.size = 2 + ((op_code >> 30) & 1);
+        OpCode::MemEx(Self {
+            mem,
+            rt2: (op_code >> 10) & 0x1F,
+            rs,
         })
     }
 }

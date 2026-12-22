@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SwitchEmu Compatibility Database &amp; Community Reports — compat.switchemu.dev</title>
+    <meta name="description" content="Official SwitchEmu (ryujinx-rust) Switch 1 &amp; Switch 2 Compatibility Database with verified live 3D benchmarks, screenshots, and privacy-sanitized community reports." />
+    <link rel="icon" type="image/png" href="/branding/logo-icon.png" />
+    <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+    <header class="topbar">
+        <div class="container topbar-inner">
+            <a href="/" class="brand">
+                <img src="/branding/logo-icon.png" alt="SwitchEmu SE emblem" class="brand-logo" width="42" height="42" />
+                <div>
+                    <div class="brand-title">SWITCHEMU <span class="brand-accent">COMPAT DB</span></div>
+                    <div class="brand-sub">Switch 1 &amp; Switch 2 Verified Benchmarks • Rust Edition</div>
+                </div>
+            </a>
+            <nav class="topbar-actions">
+                <a class="nav-link" href="https://switchemu.dev" target="_blank" rel="noopener">switchemu.dev</a>
+                <a class="nav-link" href="https://github.com/RandyNorthrup/ryujinx-rust" target="_blank" rel="noopener">GitHub</a>
+                <a class="nav-link" href="https://git.switchemu.dev/RandyNorthrup/ryujinx-rust" target="_blank" rel="noopener">Forgejo</a>
+                <button id="themeToggle" class="btn btn-ghost" type="button" title="Switch 2 Dark / Light Theme">Light Theme</button>
+                <button id="openSubmitBtn" class="btn btn-primary" type="button">+ Submit Report</button>
+            </nav>
+        </div>
+    </header>
+
+    <section class="hero">
+        <div class="hero-backdrop" aria-hidden="true"></div>
+        <div class="container hero-grid">
+            <div class="hero-copy">
+                <div class="hero-eyebrow">ZERO TITLE-SCREEN POLICY • 100% LIVE 3D VERIFIED</div>
+                <h1>Switch 1 &amp; Switch 2 Compatibility Portal</h1>
+                <p>
+                    Real in-game benchmarks, frame-pacing telemetry (P50 / P99 / 1% Low / Jitter),
+                    live Vulkan screenshots, and privacy-sanitized community test reports for
+                    <strong>SwitchEmu (ryujinx-rust)</strong>.
+                </p>
+                <div class="hero-cta">
+                    <button id="heroSubmitBtn" class="btn btn-primary btn-lg" type="button">Submit Your Test Result</button>
+                    <button id="heroSwitch2Btn" class="btn btn-coral btn-lg" type="button">Browse Switch 2 (.nup)</button>
+                </div>
+            </div>
+            <div class="hero-metrics" id="heroMetrics">
+                <div class="metric-card">
+                    <div class="metric-value" id="statTotal">—</div>
+                    <div class="metric-label">Verified Titles</div>
+                </div>
+                <div class="metric-card metric-coral">
+                    <div class="metric-value" id="statSwitch2">—</div>
+                    <div class="metric-label">Switch 2 (Ounce)</div>
+                </div>
+                <div class="metric-card metric-cyan">
+                    <div class="metric-value" id="statSwitch1">—</div>
+                    <div class="metric-label">Switch 1 (NX)</div>
+                </div>
+                <div class="metric-card metric-emerald">
+                    <div class="metric-value" id="statReports">—</div>
+                    <div class="metric-label">Community Reports</div>
+                </div>
+            </div>
+        </div>
+        <div class="container">
+            <div class="dist-panel">
+                <div class="dist-header">
+                    <span>Compatibility Status Breakdown (click any tier to filter)</span>
+                    <span id="distSummary" class="muted">Loading live metrics…</span>
+                </div>
+                <div class="dist-bar" id="distBar" role="group" aria-label="Compatibility distribution"></div>
+                <div class="dist-legend" id="distLegend"></div>
+            </div>
+        </div>
+    </section>
+
+    <main class="container main-content">
+        <section class="controls-card" aria-label="Filter and search titles">
+            <div class="controls-row">
+                <div class="search-wrap">
+                    <input id="searchInput" type="search" placeholder="Search by title name, publisher, or 16-hex Title ID (e.g. 04008e001f098000)..." autocomplete="off" />
+                </div>
+                <div class="segmented" id="consoleTabs" role="tablist" aria-label="Console family">
+                    <button type="button" class="seg-btn active" data-console="all">All</button>
+                    <button type="button" class="seg-btn" data-console="switch2">Switch 2</button>
+                    <button type="button" class="seg-btn" data-console="switch1">Switch 1</button>
+                </div>
+                <select id="gpuFilter" aria-label="GPU vendor filter">
+                    <option value="all">All GPUs</option>
+                    <option value="Intel">Intel (Iris / Arc)</option>
+                    <option value="NVIDIA">NVIDIA (GeForce)</option>
+                    <option value="AMD">AMD (Radeon)</option>
+                    <option value="Apple">Apple Silicon</option>
+                </select>
+                <select id="sortSelect" aria-label="Sort titles">
+                    <option value="featured">Sort: Featured &amp; Benchmarked</option>
+                    <option value="fps">Sort: Highest Live 3D FPS</option>
+                    <option value="name">Sort: Title A–Z</option>
+                    <option value="console">Sort: Switch 2 First</option>
+                    <option value="updated">Sort: Recently Updated</option>
+                </select>
+                <button id="viewToggle" class="btn btn-ghost" type="button">Table View</button>
+            </div>
+            <div class="status-pills" id="statusPills">
+                <button type="button" class="pill active" data-status="all">All Statuses</button>
+                <button type="button" class="pill pill-perfect" data-status="perfect">Perfect</button>
+                <button type="button" class="pill pill-playable" data-status="playable">Playable</button>
+                <button type="button" class="pill pill-ingame" data-status="ingame">In-Game</button>
+                <button type="button" class="pill pill-menus" data-status="menus">Menus</button>
+                <button type="button" class="pill pill-boots" data-status="boots">Boots</button>
+                <button type="button" class="pill pill-nothing" data-status="nothing">Nothing</button>
+            </div>
+        </section>
+
+        <div class="results-bar">
+            <span id="resultsCount" class="muted">Loading titles…</span>
+            <span class="muted">Click any game card for live 3D screenshots, frame-pacing telemetry &amp; community reports</span>
+        </div>
+
+        <section id="gamesContainer" class="games-grid" aria-live="polite"></section>
+
+        <section class="recent-section">
+            <div class="section-head">
+                <h2>Recent Community Reports</h2>
+                <span class="muted">Zero-account privacy-sanitized submissions • Logs auto-expire in 90 days</span>
+            </div>
+            <div id="recentReports" class="recent-list"></div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <div class="container footer-inner">
+            <div>
+                <strong>SwitchEmu (ryujinx-rust)</strong> — MIT Licensed • Clean-Room Switch 1 &amp; Switch 2 Emulator
+            </div>
+            <div class="muted">
+                No accounts required • Usernames, paths &amp; keys stripped locally before upload
+            </div>
+        </div>
+    </footer>
+
+    <!-- Game Detail Modal -->
+    <div id="detailModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+        <div class="modal-backdrop" data-close="detailModal"></div>
+        <div class="modal-card modal-lg">
+            <div class="modal-header">
+                <div>
+                    <div id="detailBadges" class="badge-row"></div>
+                    <h2 id="detailTitle">Title</h2>
+                    <div id="detailSub" class="muted"></div>
+                </div>
+                <button class="icon-close" type="button" data-close="detailModal" aria-label="Close">×</button>
+            </div>
+            <div id="detailBody" class="modal-body"></div>
+        </div>
+    </div>
+
+    <!-- Submit Compatibility Report Modal -->
+    <div id="submitModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="submitModalTitle">
+        <div class="modal-backdrop" data-close="submitModal"></div>
+        <div class="modal-card">
+            <div class="modal-header">
+                <div>
+                    <div class="hero-eyebrow">ZERO ACCOUNT • LOCAL PRIVACY SANITIZATION</div>
+                    <h2 id="submitModalTitle">Submit Compatibility Report</h2>
+                </div>
+                <button class="icon-close" type="button" data-close="submitModal" aria-label="Close">×</button>
+            </div>
+            <form id="reportForm" class="modal-body form-grid">
+                <div class="form-row-2">
+                    <label>
+                        <span>16-Hex Title ID *</span>
+                        <input id="fTitleId" name="title_id" required pattern="[0-9a-fA-F]{16}" placeholder="04008e001f098000" />
+                    </label>
+                    <label>
+                        <span>Console Generation *</span>
+                        <select id="fConsole" name="console" required>
+                            <option value="switch2">Switch 2 (Ounce / .nup)</option>
+                            <option value="switch1">Switch 1 (NX / NSP / XCI / NSZ)</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="form-row-2">
+                    <label>
+                        <span>Game Title Name *</span>
+                        <input id="fTitleName" name="title_name" required maxlength="120" placeholder="Nintendo Switch Sports Resort" />
+                    </label>
+                    <label>
+                        <span>Compatibility Tier *</span>
+                        <select id="fStatus" name="status" required>
+                            <option value="perfect">Perfect — Zero issues start-to-finish</option>
+                            <option value="playable" selected>Playable — Full gameplay, minor caveats</option>
+                            <option value="ingame">In-Game — Reaches gameplay with notable bugs</option>
+                            <option value="menus">Menus — Title / menus only</option>
+                            <option value="boots">Boots — Boots then crashes/hangs</option>
+                            <option value="nothing">Nothing — Does not boot</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="form-row-3">
+                    <label>
+                        <span>SwitchEmu Version *</span>
+                        <input id="fEmuVer" name="emulator_version" required value="0.3.0" />
+                    </label>
+                    <label>
+                        <span>Game Version</span>
+                        <input id="fGameVer" name="game_version" value="1.0.0" />
+                    </label>
+                    <label>
+                        <span>Avg Live FPS (optional)</span>
+                        <input id="fAvgFps" name="avg_fps" type="number" step="0.1" min="0" max="2000" placeholder="60.0" />
+                    </label>
+                </div>
+                <div class="form-row-3">
+                    <label>
+                        <span>Operating System *</span>
+                        <select id="fOs" name="os" required>
+                            <option value="Windows">Windows</option>
+                            <option value="Linux">Linux</option>
+                            <option value="macOS">macOS</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span>GPU Model *</span>
+                        <input id="fGpu" name="gpu_model" required placeholder="Intel Iris Xe / RTX 4070 / RX 7800 XT" />
+                    </label>
+                    <label>
+                        <span>Graphics Backend</span>
+                        <select id="fBackend" name="graphics_backend">
+                            <option value="Vulkan" selected>Vulkan</option>
+                            <option value="OpenGL">OpenGL</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="form-row-3">
+                    <label>
+                        <span>Console Mode</span>
+                        <select id="fDocked" name="docked">
+                            <option value="1" selected>Docked (1080p)</option>
+                            <option value="0">Handheld (720p)</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span>Resolution Scale</span>
+                        <input id="fResScale" name="resolution_scale" type="number" step="0.25" min="0.5" max="8" value="1.0" />
+                    </label>
+                    <label>
+                        <span>VSync Mode</span>
+                        <select id="fVsync" name="vsync_mode">
+                            <option value="Switch" selected>Switch (60 Hz)</option>
+                            <option value="Unbounded">Unbounded</option>
+                            <option value="Custom">Custom</option>
+                        </select>
+                    </label>
+                </div>
+                <label>
+                    <span>Gameplay Notes &amp; Observations</span>
+                    <textarea id="fNotes" name="notes" rows="3" maxlength="2000" placeholder="Describe tested chapters/scenes, frame pacing, audio sync, or any rendering glitches..."></textarea>
+                </label>
+                <div class="log-box">
+                    <div class="log-box-head">
+                        <span>Optional Log Excerpt (sanitized locally in browser • auto-deleted after 90 days)</span>
+                        <input id="fLogFile" type="file" accept=".log,.txt" />
+                    </div>
+                    <textarea id="fLog" name="sanitized_log" rows="4" placeholder="Drop or paste a SwitchEmu log excerpt here. Local usernames, home directories, and key assignments are automatically redacted before submission."></textarea>
+                    <div id="logPrivacyBadge" class="privacy-note">Privacy guard active: paths &amp; keys redacted client-side and server-side.</div>
+                </div>
+                <div id="submitFeedback" class="feedback hidden"></div>
+                <div class="form-actions">
+                    <button type="button" class="btn btn-ghost" data-close="submitModal">Cancel</button>
+                    <button id="submitBtn" type="submit" class="btn btn-primary">Publish Compatibility Report</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script src="/app.js" defer></script>
+</body>
+</html>

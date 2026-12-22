@@ -95,10 +95,10 @@ impl AppletManager {
             | AppletId::LibAppletWhitelisted
             | AppletId::LibAppletAuth => Box::new(BrowserApplet::new(state_changed)),
             AppletId::MiiEdit => Box::new(MiiEditApplet { state_changed }),
-            AppletId::Controller => Box::new(ControllerApplet::new(
-                state_changed,
-                context.controller_support,
-            )),
+            AppletId::Controller => Box::new(
+                ControllerApplet::new(state_changed, context.controller_support)
+                    .with_on_players_configured(context.on_controller_players.clone()),
+            ),
             AppletId::SoftwareKeyboard => Box::new(SoftwareKeyboardApplet::new(
                 state_changed,
                 context.keyboard_text.clone(),

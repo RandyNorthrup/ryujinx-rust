@@ -23,6 +23,24 @@ pub struct ComputeQmd {
 }
 
 impl ComputeQmd {
+    /// Constructs a [`ComputeQmd`] from its 64 packed 32-bit words (e.g. from
+    /// Ampere `NVC7C0_LOAD_INLINE_QMD_DATA(0..63)`).
+    #[must_use]
+    pub const fn from_words(words: [i32; QMD_WORD_COUNT]) -> Self {
+        Self { words }
+    }
+
+    /// Serializes the 64 packed QMD words into a little-endian 256-byte block.
+    #[must_use]
+    #[allow(clippy::wrong_self_convention)]
+    pub fn to_le_bytes(&self) -> [u8; QMD_WORD_COUNT * 4] {
+        let mut out = [0u8; QMD_WORD_COUNT * 4];
+        for (i, &w) in self.words.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
     /// Extracts a single bit from the packed words.
     #[inline]
     #[must_use]
@@ -759,6 +777,194 @@ impl ComputeQmd {
     pub const fn debug_id_lower(&self) -> i32 {
         self.bit_range(2047, 2016)
     }
+
+    // -----------------------------------------------------------------------
+    // Ampere QMDv3 (`NVC7C0_QMDV03_00`, `clc7c0qmd.h`) accessors
+    // -----------------------------------------------------------------------
+
+    /// `QMDv3` major version (bits 583..580; `3` for `NVC7C0_QMDV03_00`).
+    #[must_use]
+    pub const fn v3_major_version(&self) -> i32 {
+        self.bit_range(583, 580)
+    }
+
+    /// `QMDv3` minor version (bits 579..576).
+    #[must_use]
+    pub const fn v3_minor_version(&self) -> i32 {
+        self.bit_range(579, 576)
+    }
+
+    /// Returns `true` when this 64-word QMD uses the Ampere `NVC7C0_QMDV03_00` layout.
+    #[must_use]
+    pub const fn is_qmd_v3(&self) -> bool {
+        self.v3_major_version() >= 3
+    }
+
+    /// `QMDv3` initial dependence counter (bits 157..142).
+    #[must_use]
+    pub const fn v3_dependence_counter(&self) -> u32 {
+        self.bit_range(157, 142) as u32
+    }
+
+    /// `QMDv3` sampler index mode (bit 382).
+    #[must_use]
+    pub const fn v3_sampler_index(&self) -> SamplerIndex {
+        if self.bit(382) {
+            SamplerIndex::ViaHeaderIndex
+        } else {
+            SamplerIndex::Independently
+        }
+    }
+
+    /// `QMDv3` CTA raster width (bits 415..384).
+    #[must_use]
+    pub const fn v3_cta_raster_width(&self) -> i32 {
+        self.words[12]
+    }
+
+    /// `QMDv3` CTA raster height (bits 431..416).
+    #[must_use]
+    pub const fn v3_cta_raster_height(&self) -> i32 {
+        self.bit_range(431, 416)
+    }
+
+    /// `QMDv3` CTA raster depth (bits 463..448).
+    #[must_use]
+    pub const fn v3_cta_raster_depth(&self) -> i32 {
+        self.bit_range(463, 448)
+    }
+
+    /// `QMDv3` dependent QMD0 pointer shifted right by 8 (bits 511..480).
+    #[must_use]
+    pub const fn v3_dependent_qmd0_pointer(&self) -> u32 {
+        self.words[15] as u32
+    }
+
+    /// `QMDv3` dependent QMD0 enable (bit 512).
+    #[must_use]
+    pub const fn v3_dependent_qmd0_enable(&self) -> bool {
+        self.bit(512)
+    }
+
+    /// `QMDv3` dependent QMD0 action (bits 515..513: 1=Schedule, 3=InvCopySched, 4=DecDep).
+    #[must_use]
+    pub const fn v3_dependent_qmd0_action(&self) -> u32 {
+        self.bit_range(515, 513) as u32
+    }
+
+    /// `QMDv3` shared memory size in bytes (bits 561..544).
+    #[must_use]
+    pub const fn v3_shared_memory_size(&self) -> i32 {
+        self.bit_range(561, 544)
+    }
+
+    /// `QMDv3` CTA thread X dimension (bits 607..592).
+    #[must_use]
+    pub const fn v3_cta_thread_dimension0(&self) -> i32 {
+        self.bit_range(607, 592)
+    }
+
+    /// `QMDv3` CTA thread Y dimension (bits 623..608).
+    #[must_use]
+    pub const fn v3_cta_thread_dimension1(&self) -> i32 {
+        self.bit_range(623, 608)
+    }
+
+    /// `QMDv3` CTA thread Z dimension (bits 639..624).
+    #[must_use]
+    pub const fn v3_cta_thread_dimension2(&self) -> i32 {
+        self.bit_range(639, 624)
+    }
+
+    /// `QMDv3` constant buffer valid flag for slot `i` (`0..8`, bit `640 + i`).
+    #[must_use]
+    pub const fn v3_constant_buffer_valid(&self, i: usize) -> bool {
+        self.bit(640 + i)
+    }
+
+    /// `QMDv3` constant buffer 49-bit GPU VA for slot `i` (`0..8`).
+    #[must_use]
+    pub const fn v3_constant_buffer_addr(&self, i: usize) -> u64 {
+        let lo = self.words[32 + i * 2] as u32;
+        let hi = (self.words[33 + i * 2] as u32) & 0x1_FFFF;
+        ((hi as u64) << 32) | (lo as u64)
+    }
+
+    /// `QMDv3` constant buffer byte size for slot `i` (`0..8`, 13-bit shifted4).
+    #[must_use]
+    pub const fn v3_constant_buffer_size(&self, i: usize) -> u64 {
+        let shifted4 = (self.words[33 + i * 2] as u32) >> 19;
+        (shifted4 as u64) << 4
+    }
+
+    /// `QMDv3` shader local memory low size (bits 759..736).
+    #[must_use]
+    pub const fn v3_shader_local_memory_low_size(&self) -> i32 {
+        self.bit_range(759, 736)
+    }
+
+    /// `QMDv3` shader local memory high size (bits 1623..1600).
+    #[must_use]
+    pub const fn v3_shader_local_memory_high_size(&self) -> i32 {
+        self.bit_range(1623, 1600)
+    }
+
+    /// `QMDv3` 49-bit compute shader entry GPU VA (`words[48]` + `words[49][16:0]`).
+    #[must_use]
+    pub const fn v3_program_address(&self) -> u64 {
+        let lo = self.words[48] as u32;
+        let hi = (self.words[49] as u32) & 0x1_FFFF;
+        ((hi as u64) << 32) | (lo as u64)
+    }
+
+    /// Decodes `QMDv3` semaphore release slot `idx` (`0` = words 24..27,
+    /// `1` = words 28..31, `2` = words 52..55), returning `None` if disabled.
+    #[must_use]
+    pub const fn v3_release(&self, idx: usize) -> Option<QmdV3Release> {
+        let base = match idx {
+            0 => 24,
+            1 => 28,
+            2 => 52,
+            _ => return None,
+        };
+        let w1 = self.words[base + 1] as u32;
+        if ((w1 >> 23) & 1) == 0 {
+            return None;
+        }
+        let addr_lo = self.words[base] as u32;
+        let addr_hi = w1 & 0x1_FFFF;
+        Some(QmdV3Release {
+            address: ((addr_hi as u64) << 32) | (addr_lo as u64),
+            payload_lo: self.words[base + 2] as u32,
+            payload_hi: self.words[base + 3] as u32,
+            reduction_op: (w1 >> 20) & 0x7,
+            reduction_format: (w1 >> 24) & 0x3,
+            reduction_enable: ((w1 >> 26) & 1) != 0,
+            payload64: ((w1 >> 29) & 1) != 0,
+            structure_size: (w1 >> 30) & 0x3,
+        })
+    }
+}
+
+/// Decoded Ampere `NVC7C0_QMDV03_00` completion semaphore release descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QmdV3Release {
+    /// 49-bit target GPU VA (or Tegra Orin syncpoint shim address).
+    pub address: u64,
+    /// Lower 32 bits of semaphore payload.
+    pub payload_lo: u32,
+    /// Upper 32 bits of semaphore payload (used when `payload64` is set).
+    pub payload_hi: u32,
+    /// Reduction op (`0=ADD..7=XOR`).
+    pub reduction_op: u32,
+    /// Reduction format (`0=UNSIGNED`, `1=SIGNED`).
+    pub reduction_format: u32,
+    /// Whether atomic memory reduction is enabled.
+    pub reduction_enable: bool,
+    /// Whether the payload/reduction is 64-bit.
+    pub payload64: bool,
+    /// Structure size (`0=FOUR_WORDS`, `1=ONE_WORD`, `2=TWO_WORDS`).
+    pub structure_size: u32,
 }
 
 impl core::fmt::Debug for ComputeQmd {

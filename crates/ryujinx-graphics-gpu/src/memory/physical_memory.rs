@@ -80,6 +80,19 @@ pub trait CpuMemoryBackend: Send + Sync {
         granularity: u64,
         id: i32,
     ) -> SmartMultiRegionHandle;
+    /// Optional unprotected linear DRAM host backing `(ptr, size)` for zero-copy
+    /// `VK_EXT_external_memory_host` GPU BDA import.
+    fn backing_host_info(&self) -> Option<(usize, usize)> {
+        None
+    }
+    /// Optional lock-free translation of guest CPU VA -> linear DRAM backing offset.
+    fn translate_to_backing_pa(&self, _va: u64) -> Option<u64> {
+        None
+    }
+    /// Ensures a linear DRAM backing slice is OS-committed for external GPU import.
+    fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
+        false
+    }
 }
 
 /// Blanket implementation of [`CpuMemoryBackend`] for any
@@ -546,6 +559,18 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
 
     fn is_mapped(&self, pa: u64) -> bool {
         self.cpu_memory.is_mapped(pa)
+    }
+
+    fn backing_host_info(&self) -> Option<(usize, usize)> {
+        self.cpu_memory.backing_host_info()
+    }
+
+    fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
+        self.cpu_memory.translate_to_backing_pa(pa)
+    }
+
+    fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+        self.cpu_memory.commit_backing_range(backing_offset, len)
     }
 }
 

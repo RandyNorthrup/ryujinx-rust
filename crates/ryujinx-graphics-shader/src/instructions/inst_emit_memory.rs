@@ -23,7 +23,7 @@ use crate::decoders::operand_enums::{
     AddressMode, AtomOp, AtomSize, AtomsSize, LsSize, LsSize2, RedOp,
 };
 use crate::enums::ShaderStage;
-use crate::ir::{Operand, OperandType, StorageKind};
+use crate::ir::{Instruction, Operand, OperandType, StorageKind};
 use crate::ir::{Register, RegisterType, register_consts};
 use crate::translation::emitter_context::{self, EmitterContext};
 
@@ -398,7 +398,12 @@ pub fn sts(context: &mut EmitterContext) {
 // Private helper functions
 // =======================================================================
 
-fn emit_load_constant(context: &mut EmitterContext, slot: Operand, offset: Operand) -> Operand {
+pub(crate) fn emit_load_constant_banks(
+    context: &mut EmitterContext,
+    slot: Operand,
+    offset: Operand,
+    banks: Option<u32>,
+) -> Operand {
     let vec_index = context.shift_right_u32(offset, emitter_context::const_val(2));
     let elem_index = context.bitwise_and(offset, emitter_context::const_val(3));
 
@@ -416,7 +421,8 @@ fn emit_load_constant(context: &mut EmitterContext, slot: Operand, offset: Opera
     } else {
         // Dynamic slot: iterate over possible constant buffers.
         let mut value = emitter_context::const_val(0);
-        let cb_use_mask: u32 = context.gpu_accessor().query_constant_buffer_use();
+        let cb_use_mask: u32 =
+            banks.unwrap_or_else(|| context.gpu_accessor().query_constant_buffer_use());
 
         let mut mask = cb_use_mask;
         while mask != 0 {
@@ -442,7 +448,71 @@ fn emit_load_constant(context: &mut EmitterContext, slot: Operand, offset: Opera
     }
 }
 
-fn emit_atomic_op(
+fn emit_load_constant(context: &mut EmitterContext, slot: Operand, offset: Operand) -> Operand {
+    emit_load_constant_banks(context, slot, offset, None)
+}
+
+fn emit_atomic_f32_cas(
+    context: &mut EmitterContext,
+    storage_kind: StorageKind,
+    op: AtomOp,
+    e0: Operand,
+    e1: Operand,
+    value: Operand,
+) -> Operand {
+    let lbl_loop = emitter_context::label();
+    context.mark_label(lbl_loop);
+    let cur = context.load_2(storage_kind, e0, e1);
+    let next = match op {
+        AtomOp::Add => context.fp_add(cur, value, Instruction::FP32),
+        AtomOp::Min => context.fp_minimum(cur, value, Instruction::FP32),
+        AtomOp::Max => context.fp_maximum(cur, value, Instruction::FP32),
+        _ => value,
+    };
+    let prev = context.atomic_compare_and_swap(storage_kind, e0, e1, cur, next);
+    let eq = context.i_compare_equal(prev, cur);
+    context.branch_if_false(lbl_loop, eq);
+    cur
+}
+
+fn emit_atomic_f16x2_cas(
+    context: &mut EmitterContext,
+    storage_kind: StorageKind,
+    op: AtomOp,
+    e0: Operand,
+    e1: Operand,
+    value: Operand,
+) -> Operand {
+    let v_lo = context.unpack_half_2x16_low(value);
+    let v_hi = context.unpack_half_2x16_high(value);
+    let lbl_loop = emitter_context::label();
+    context.mark_label(lbl_loop);
+    let cur = context.load_2(storage_kind, e0, e1);
+    let c_lo = context.unpack_half_2x16_low(cur);
+    let c_hi = context.unpack_half_2x16_high(cur);
+    let (n_lo, n_hi) = match op {
+        AtomOp::Add => (
+            context.fp_add(c_lo, v_lo, Instruction::FP32),
+            context.fp_add(c_hi, v_hi, Instruction::FP32),
+        ),
+        AtomOp::Min => (
+            context.fp_minimum(c_lo, v_lo, Instruction::FP32),
+            context.fp_minimum(c_hi, v_hi, Instruction::FP32),
+        ),
+        AtomOp::Max => (
+            context.fp_maximum(c_lo, v_lo, Instruction::FP32),
+            context.fp_maximum(c_hi, v_hi, Instruction::FP32),
+        ),
+        _ => (v_lo, v_hi),
+    };
+    let next = context.pack_half_2x16(n_lo, n_hi);
+    let prev = context.atomic_compare_and_swap(storage_kind, e0, e1, cur, next);
+    let eq = context.i_compare_equal(prev, cur);
+    context.branch_if_false(lbl_loop, eq);
+    cur
+}
+
+pub(crate) fn emit_atomic_op(
     context: &mut EmitterContext,
     storage_kind: StorageKind,
     op: AtomOp,
@@ -457,6 +527,10 @@ fn emit_atomic_op(
         AtomOp::Add => {
             if matches!(atom_type, AtomSize::S32 | AtomSize::U32) {
                 res = context.atomic_add_sk(storage_kind, e0, e1, value);
+            } else if atom_type == AtomSize::F32FtzRn {
+                res = emit_atomic_f32_cas(context, storage_kind, op, e0, e1, value);
+            } else if atom_type == AtomSize::F16x2FtzRn {
+                res = emit_atomic_f16x2_cas(context, storage_kind, op, e0, e1, value);
             } else {
                 context.log(&format!("Invalid reduction type: {atom_type:?}."));
             }
@@ -466,6 +540,10 @@ fn emit_atomic_op(
                 res = context.atomic_min_s32(storage_kind, e0, e1, value);
             } else if atom_type == AtomSize::U32 {
                 res = context.atomic_min_u32(storage_kind, e0, e1, value);
+            } else if atom_type == AtomSize::F32FtzRn {
+                res = emit_atomic_f32_cas(context, storage_kind, op, e0, e1, value);
+            } else if atom_type == AtomSize::F16x2FtzRn {
+                res = emit_atomic_f16x2_cas(context, storage_kind, op, e0, e1, value);
             } else {
                 context.log(&format!("Invalid reduction type: {atom_type:?}."));
             }
@@ -475,6 +553,10 @@ fn emit_atomic_op(
                 res = context.atomic_max_s32(storage_kind, e0, e1, value);
             } else if atom_type == AtomSize::U32 {
                 res = context.atomic_max_u32(storage_kind, e0, e1, value);
+            } else if atom_type == AtomSize::F32FtzRn {
+                res = emit_atomic_f32_cas(context, storage_kind, op, e0, e1, value);
+            } else if atom_type == AtomSize::F16x2FtzRn {
+                res = emit_atomic_f16x2_cas(context, storage_kind, op, e0, e1, value);
             } else {
                 context.log(&format!("Invalid reduction type: {atom_type:?}."));
             }
@@ -515,7 +597,7 @@ fn emit_atomic_op(
     res
 }
 
-fn emit_load(
+pub(crate) fn emit_load(
     context: &mut EmitterContext,
     storage_kind: StorageKind,
     size: LsSize2,
@@ -601,7 +683,7 @@ fn emit_ldg(
     }
 }
 
-fn emit_store(
+pub(crate) fn emit_store(
     context: &mut EmitterContext,
     storage_kind: StorageKind,
     size: LsSize2,
@@ -699,7 +781,7 @@ fn emit_stg(
     }
 }
 
-const fn get_storage_kind(size: LsSize) -> StorageKind {
+pub(crate) const fn get_storage_kind(size: LsSize) -> StorageKind {
     match size {
         LsSize::U8 => StorageKind::GlobalMemoryU8,
         LsSize::S8 => StorageKind::GlobalMemoryS8,
@@ -719,7 +801,7 @@ const fn get_storage_kind_ls2(size: LsSize2) -> StorageKind {
     }
 }
 
-const fn get_vector_count(size: LsSize) -> i32 {
+pub(crate) const fn get_vector_count(size: LsSize) -> i32 {
     match size {
         LsSize::B64 => 2,
         LsSize::B128 | LsSize::UB128 => 4,
@@ -764,13 +846,13 @@ fn get_40_bits_address(
     (addr_low, addr_high)
 }
 
-fn get_bit_offset(context: &mut EmitterContext, base_offset: Operand) -> Operand {
+pub(crate) fn get_bit_offset(context: &mut EmitterContext, base_offset: Operand) -> Operand {
     // bit offset = (base_offset & 0b11) * 8
     let masked = context.bitwise_and(base_offset, emitter_context::const_val(3));
     context.shift_left(masked, emitter_context::const_val(3))
 }
 
-fn extract_small_int(
+pub(crate) fn extract_small_int(
     context: &mut EmitterContext,
     size: u8,
     bit_offset: Operand,

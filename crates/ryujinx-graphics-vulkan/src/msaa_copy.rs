@@ -639,14 +639,16 @@ fn copy_color_ms_to_non_ms(
         1,
         false,
         &[(vk::DescriptorType::UNIFORM_BUFFER, 1)],
+        None,
     )?;
-    let ds1 = rec.allocate_descriptor_set(device, set1, 1, false, &[])?;
+    let ds1 = rec.allocate_descriptor_set(device, set1, 1, false, &[], None)?;
     let ds2 = rec.allocate_descriptor_set(
         device,
         set2,
         1,
         false,
         &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+        None,
     )?;
     let ds3 = rec.allocate_descriptor_set(
         device,
@@ -654,6 +656,7 @@ fn copy_color_ms_to_non_ms(
         1,
         false,
         &[(vk::DescriptorType::STORAGE_IMAGE, 1)],
+        None,
     )?;
 
     let ubo_info = [vk::DescriptorBufferInfo::default()
@@ -842,14 +845,16 @@ fn copy_color_non_ms_to_ms(
         1,
         false,
         &[(vk::DescriptorType::UNIFORM_BUFFER, 1)],
+        None,
     )?;
-    let ds1 = rec.allocate_descriptor_set(device, set1, 1, false, &[])?;
+    let ds1 = rec.allocate_descriptor_set(device, set1, 1, false, &[], None)?;
     let ds2 = rec.allocate_descriptor_set(
         device,
         set2,
         1,
         false,
         &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+        None,
     )?;
 
     let ubo_info = [vk::DescriptorBufferInfo::default()
@@ -988,6 +993,8 @@ fn copy_depth_stencil_ms(
         color_count: 0,
         depth_stencil_format: dst.vk_format,
         samples: dst.samples,
+        clear_mask: 0,
+        general_subpass_mask: 0,
     };
     let render_pass = device.rp_cache().get_or_create_render_pass(dev, rp_key)?;
 
@@ -1140,8 +1147,9 @@ fn copy_depth_stencil_ms(
         1,
         false,
         &[(vk::DescriptorType::UNIFORM_BUFFER, 1)],
+        None,
     )?;
-    let ds1 = rec.allocate_descriptor_set(device, set1, 1, false, &[])?;
+    let ds1 = rec.allocate_descriptor_set(device, set1, 1, false, &[], None)?;
     let ubo_info = [vk::DescriptorBufferInfo::default()
         .buffer(params_buf)
         .offset(ubo_offset_for_samples(ms_samples))
@@ -1161,6 +1169,7 @@ fn copy_depth_stencil_ms(
             1,
             false,
             &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+            None,
         )?;
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(sampler_nearest)
@@ -1185,6 +1194,7 @@ fn copy_depth_stencil_ms(
             1,
             false,
             &[(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1)],
+            None,
         )?;
         let img_info = [vk::DescriptorImageInfo::default()
             .sampler(sampler_nearest)

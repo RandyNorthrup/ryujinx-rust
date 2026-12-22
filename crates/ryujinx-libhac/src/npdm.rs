@@ -200,22 +200,30 @@ impl Npdm {
     }
 
     fn read_acid(data: &[u8], base: usize) -> Result<Acid, NpdmError> {
-        // ACID begins with a 0x100 signature + 0x100 public key; the magic is at
-        // +0x200.
-        if data
-            .get(base + 0x200..base + 0x204)
-            .ok_or(NpdmError::Truncated)?
-            != ACID_MAGIC
-        {
+        // Switch 1 ACID begins with a 0x100 RSA-2048 signature + 0x100 public
+        // key (magic at +0x200). Switch 2 (`Ounce`) ACID uses a 0x180 RSA-3072
+        // signature + 0x180 public key (magic at +0x300).
+        let magic_off = if data.get(base + 0x200..base + 0x204) == Some(ACID_MAGIC.as_slice()) {
+            0x200usize
+        } else if data.get(base + 0x300..base + 0x304) == Some(ACID_MAGIC.as_slice()) {
+            0x300usize
+        } else if base + 0x204 > data.len() {
+            return Err(NpdmError::Truncated);
+        } else {
             return Err(NpdmError::BadMagic);
-        }
-        let flags = read_u32(data, base + 0x20C).ok_or(NpdmError::Truncated)?;
-        let program_id_min = read_u64(data, base + 0x210).ok_or(NpdmError::Truncated)?;
-        let program_id_max = read_u64(data, base + 0x218).ok_or(NpdmError::Truncated)?;
-        // The FAC/SAC/KAC offsets are relative to the ACID base (which includes
-        // the signature/key), as with ACI0.
-        let service_access = parse_sac(sub_region(data, base, 0x228, 0x22C)?);
-        let kernel_capabilities = parse_kac(sub_region(data, base, 0x230, 0x234)?);
+        };
+        let flags = read_u32(data, base + magic_off + 0x0C).ok_or(NpdmError::Truncated)?;
+        let program_id_min = read_u64(data, base + magic_off + 0x10).ok_or(NpdmError::Truncated)?;
+        let program_id_max = read_u64(data, base + magic_off + 0x18).ok_or(NpdmError::Truncated)?;
+        // FAC/SAC/KAC offsets are relative to the ACID base (or header on Switch 2).
+        let service_access = sub_region(data, base, magic_off + 0x28, magic_off + 0x2C)
+            .or_else(|_| sub_region(data, base + magic_off, 0x28, 0x2C))
+            .map(parse_sac)
+            .unwrap_or_default();
+        let kernel_capabilities = sub_region(data, base, magic_off + 0x30, magic_off + 0x34)
+            .or_else(|_| sub_region(data, base + magic_off, 0x30, 0x34))
+            .map(parse_kac)
+            .unwrap_or_default();
         Ok(Acid {
             program_id_min,
             program_id_max,

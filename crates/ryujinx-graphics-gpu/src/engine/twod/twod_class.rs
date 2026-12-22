@@ -98,11 +98,73 @@ impl<R: Renderer + 'static> TwodClass<R> {
         let state = self.state.state();
 
         let Some(dst_copy_texture) = state.dst_texture() else {
+            if std::env::var_os("RYUJINX_VDEC_TRACE").is_some() {
+                eprintln!(
+                    "[gsv-twod-skip] dst_texture=None dst_fmt={:#x} src_fmt={:#x} src_va={:#x} dst_va={:#x}",
+                    state.set_dst_format,
+                    state.set_src_format,
+                    ((u64::from(state.set_src_offset_upper) & 0xff) << 32)
+                        | u64::from(state.set_src_offset_lower),
+                    ((u64::from(state.set_dst_offset_upper) & 0xff) << 32)
+                        | u64::from(state.set_dst_offset_lower),
+                );
+            }
             return;
         };
+        static SPARSE_2D_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SPARSE_2D_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if *SPARSE_2D_DIAG.get_or_init(|| std::env::var_os("RYUJINX_SPARSE_DIAG").is_some()) {
+            let dva = dst_copy_texture.address.pack();
+            if (0x81_b4c3_0000..0x86_b000_0000).contains(&dva) {
+                let n = SPARSE_2D_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 30 {
+                    eprintln!(
+                        "[sparse-2d] #{n} dst={dva:#x} {}x{} fmt={:?}",
+                        dst_copy_texture.width, dst_copy_texture.height, dst_copy_texture.format
+                    );
+                }
+            }
+        }
         let Some(mut src_copy_texture) = state.src_texture() else {
+            if std::env::var_os("RYUJINX_VDEC_TRACE").is_some() {
+                eprintln!(
+                    "[gsv-twod-skip] src_texture=None dst_fmt={:#x} src_fmt={:#x} src_va={:#x} dst_va={:#x}",
+                    state.set_dst_format,
+                    state.set_src_format,
+                    ((u64::from(state.set_src_offset_upper) & 0xff) << 32)
+                        | u64::from(state.set_src_offset_lower),
+                    ((u64::from(state.set_dst_offset_upper) & 0xff) << 32)
+                        | u64::from(state.set_dst_offset_lower),
+                );
+            }
             return;
         };
+        if std::env::var_os("RYUJINX_VDEC_TRACE").is_some()
+            && (src_copy_texture.address.pack() >= 0xc0_0000_0000
+                || dst_copy_texture.address.pack() >= 0xc0_0000_0000)
+        {
+            static GSV_2D_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = GSV_2D_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 24 || n % 60 == 0 {
+                let sva = src_copy_texture.address.pack();
+                let dva = dst_copy_texture.address.pack();
+                eprintln!(
+                    "[gsv-twod] #{n} src={sva:#x}(cpu={:#x},{}x{},lin={:?},gob_y={},fmt={:?}) dst={dva:#x}(cpu={:#x},{}x{},lin={:?},gob_y={},fmt={:?})",
+                    memory.translate(sva),
+                    src_copy_texture.width,
+                    src_copy_texture.height,
+                    src_copy_texture.linear_layout,
+                    src_copy_texture.memory_layout.unpack_gob_blocks_in_y(),
+                    src_copy_texture.format,
+                    memory.translate(dva),
+                    dst_copy_texture.width,
+                    dst_copy_texture.height,
+                    dst_copy_texture.linear_layout,
+                    dst_copy_texture.memory_layout.unpack_gob_blocks_in_y(),
+                    dst_copy_texture.format,
+                );
+            }
+        }
 
         // Fixed-point source origin and per-pixel steps (16.16 split across two
         // registers each: an `int` high word, an unsigned `frac` low word).
@@ -262,6 +324,21 @@ impl<R: Renderer + 'static> TwodClass<R> {
         let linear_filter = state.set_pixels_from_memory_sample_mode_filter()
             == SetPixelsFromMemorySampleModeFilter::Bilinear;
 
+        if crate::frame_dump::is_active() {
+            let pid = crate::frame_dump::next_pass_id();
+            eprintln!(
+                "[frame-dump] PASS #{pid} TWOD src={:#x}({}x{} {:?}) ({src_x1},{src_y1})->({src_x2},{src_y2}) => dst={:#x}({}x{} {:?}) ({dst_x1},{dst_y1})->({dst_x2},{dst_y2}) filter={linear_filter}",
+                src_info.gpu_address,
+                src_info.width,
+                src_info.height,
+                src_info.format_info.format,
+                dst_info.gpu_address,
+                dst_info.width,
+                dst_info.height,
+                dst_info.format_info.format,
+            );
+        }
+
         // Issue the host region copy, passing both host textures by reference
         // (avoids requiring `R::Texture: Clone`).
         src_texture.with_host_texture(|src_host| {
@@ -275,6 +352,14 @@ impl<R: Renderer + 'static> TwodClass<R> {
         });
 
         dst_texture.signal_modified();
+        if crate::frame_dump::is_active() {
+            crate::frame_dump::dump_texture(
+                crate::frame_dump::current_pass().saturating_sub(1),
+                "twod_dst",
+                &dst_texture,
+                true,
+            );
+        }
     }
 
     /// Performs a full data copy between two textures by reading and writing
@@ -295,7 +380,10 @@ impl<R: Renderer + 'static> TwodClass<R> {
         let gob_y = src.memory_layout.unpack_gob_blocks_in_y() as i32;
         let gob_z = src.memory_layout.unpack_gob_blocks_in_z() as i32;
 
-        let src_calculator = OffsetCalculator::new(w, h, src.stride, src_linear, gob_y, gob_z, bpp);
+        let ampere_gob = self.context.is_ampere();
+        let src_calculator = OffsetCalculator::new_with_order(
+            w, h, src.stride, src_linear, gob_y, gob_z, bpp, ampere_gob,
+        );
         let (_, src_size) = src_calculator.get_rectangle_range(0, 0, w, h);
         let src_size = src_size as usize;
 
@@ -341,7 +429,9 @@ impl<R: Renderer + 'static> TwodClass<R> {
             } else {
                 // Block-linear: recreate the calculator with bpp 1 (byte addressing).
                 let stride = w * bpp;
-                let mut calc = OffsetCalculator::new(stride, h, 0, false, gob_y, gob_z, 1);
+                let mut calc = OffsetCalculator::new_with_order(
+                    stride, h, 0, false, gob_y, gob_z, 1, ampere_gob,
+                );
                 let stride_trunc = align_down_i32(stride, 16);
 
                 for y in 0..h {
@@ -433,7 +523,8 @@ fn is_data_compatible(
     lhs_format: FormatInfo,
     rhs_format: FormatInfo,
 ) -> bool {
-    if lhs_format.bytes_per_pixel != rhs_format.bytes_per_pixel
+    if lhs_format.format != rhs_format.format
+        || lhs_format.bytes_per_pixel != rhs_format.bytes_per_pixel
         || lhs.height != rhs.height
         || lhs.depth != rhs.depth
         || bool::from(lhs.linear_layout) != bool::from(rhs.linear_layout)
@@ -524,6 +615,15 @@ mod tests {
         let mut c = b;
         c.stride = 32;
         assert!(!is_data_compatible(&a, &c, fmt, fmt));
+
+        // Different channel order with identical bpp (BGRA8 vs RGBA8) ->
+        // incompatible so TWOD runs a format-converting GPU blit instead of a
+        // raw byte copy that would swap red and blue.
+        let mut bgra = b;
+        bgra.format = ColorFormat::B8G8R8A8Unorm;
+        let bgra_fmt = bgra.format.convert();
+        assert_eq!(fmt.bytes_per_pixel, bgra_fmt.bytes_per_pixel);
+        assert!(!is_data_compatible(&a, &bgra, fmt, bgra_fmt));
     }
 
     #[test]

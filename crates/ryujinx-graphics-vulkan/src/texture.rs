@@ -24,22 +24,185 @@ use crate::format_table::{
     vk_format_block_info, vk_format_image_byte_size, vk_format_is_compressed, vk_format_is_integer,
 };
 
+/// A single raw device-local `VkDeviceMemory` slab carved into sparse tiles.
+struct SparseSlab {
+    memory: vk::DeviceMemory,
+    size: u64,
+    next_offset: u64,
+}
+
+/// On-demand physical memory allocator & page-binding tracker for a Vulkan
+/// `SPARSE_BINDING | SPARSE_RESIDENCY` 2D / 2D-array image.
+struct SparseImageState {
+    device: Arc<VulkanDevice>,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mem_type_index: u32,
+    block_alignment: u64,
+    granularity: vk::Extent3D,
+    mip_tail_first_lod: u32,
+    mip_tail_size: u64,
+    mip_tail_offset: u64,
+    mip_tail_stride: u64,
+    single_mip_tail: bool,
+    bound_blocks: std::collections::HashSet<(u32, u32, u32, u32)>,
+    bound_mip_tails: std::collections::HashSet<u32>,
+    slabs: Vec<SparseSlab>,
+}
+
+impl SparseImageState {
+    fn alloc_chunk(&mut self, size: u64) -> Result<(vk::DeviceMemory, u64), VulkanError> {
+        let align = self.block_alignment.max(65_536);
+        let aligned = size.div_ceil(align).saturating_mul(align).max(align);
+        if let Some(slab) = self.slabs.last_mut() {
+            if slab.next_offset.saturating_add(aligned) <= slab.size {
+                let off = slab.next_offset;
+                slab.next_offset += aligned;
+                return Ok((slab.memory, off));
+            }
+        }
+        // Grow slabs from 4 MiB -> 8 MiB -> 16 MiB so small sparse textures use
+        // minimal VRAM while multi-hundred-MiB virtual textures stay well under
+        // `maxMemoryAllocationCount`.
+        let target_slab: u64 = match self.slabs.len() {
+            0 => 4 * 1024 * 1024,
+            1 => 8 * 1024 * 1024,
+            _ => 16 * 1024 * 1024,
+        };
+        let slab_size = aligned
+            .max(target_slab)
+            .div_ceil(align)
+            .saturating_mul(align);
+        let memory = self
+            .device
+            .allocate_raw_memory(slab_size, self.mem_type_index)?;
+        self.slabs.push(SparseSlab {
+            memory,
+            size: slab_size,
+            next_offset: aligned,
+        });
+        Ok((memory, 0))
+    }
+
+    /// Ensures every sparse block and mip-tail touched by `regions`
+    /// (`(layer, level, x, y, w, h)`) has resident device-local backing memory,
+    /// submitting at most one batched `vkQueueBindSparse`.
+    fn ensure_regions_bound(
+        &mut self,
+        regions: &[(u32, u32, u32, u32, u32, u32)],
+    ) -> Result<(), VulkanError> {
+        let mut image_binds: Vec<vk::SparseImageMemoryBind> = Vec::new();
+        let mut opaque_binds: Vec<vk::SparseMemoryBind> = Vec::new();
+
+        let gx = self.granularity.width.max(1);
+        let gy = self.granularity.height.max(1);
+
+        for &(layer, level, x, y, w, h) in regions {
+            if layer >= self.layers || w == 0 || h == 0 {
+                continue;
+            }
+            if level >= self.mip_tail_first_lod {
+                if self.mip_tail_size == 0 {
+                    continue;
+                }
+                let tail_key = if self.single_mip_tail { 0 } else { layer };
+                if self.bound_mip_tails.insert(tail_key) {
+                    let (memory, mem_off) = self.alloc_chunk(self.mip_tail_size)?;
+                    let res_off = if self.single_mip_tail {
+                        self.mip_tail_offset
+                    } else {
+                        self.mip_tail_offset
+                            .saturating_add(u64::from(layer).saturating_mul(self.mip_tail_stride))
+                    };
+                    opaque_binds.push(
+                        vk::SparseMemoryBind::default()
+                            .resource_offset(res_off)
+                            .size(self.mip_tail_size)
+                            .memory(memory)
+                            .memory_offset(mem_off),
+                    );
+                }
+            } else {
+                let mip_w = (self.width >> level).max(1);
+                let mip_h = (self.height >> level).max(1);
+                let bx0 = x / gx;
+                let bx1 = x.saturating_add(w).min(mip_w).div_ceil(gx);
+                let by0 = y / gy;
+                let by1 = y.saturating_add(h).min(mip_h).div_ceil(gy);
+                for by in by0..by1 {
+                    for bx in bx0..bx1 {
+                        if self.bound_blocks.insert((layer, level, bx, by)) {
+                            let (memory, mem_off) = self.alloc_chunk(self.block_alignment)?;
+                            let ox = bx.saturating_mul(gx);
+                            let oy = by.saturating_mul(gy);
+                            let ew = gx.min(mip_w.saturating_sub(ox)).max(1);
+                            let eh = gy.min(mip_h.saturating_sub(oy)).max(1);
+                            image_binds.push(
+                                vk::SparseImageMemoryBind::default()
+                                    .subresource(
+                                        vk::ImageSubresource::default()
+                                            .aspect_mask(self.aspect)
+                                            .mip_level(level)
+                                            .array_layer(layer),
+                                    )
+                                    .offset(vk::Offset3D {
+                                        x: i32::try_from(ox).unwrap_or(i32::MAX),
+                                        y: i32::try_from(oy).unwrap_or(i32::MAX),
+                                        z: 0,
+                                    })
+                                    .extent(vk::Extent3D {
+                                        width: ew,
+                                        height: eh,
+                                        depth: 1,
+                                    })
+                                    .memory(memory)
+                                    .memory_offset(mem_off),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if !image_binds.is_empty() || !opaque_binds.is_empty() {
+            self.device
+                .bind_sparse_image_memory(self.image, &image_binds, &opaque_binds)?;
+        }
+        Ok(())
+    }
+}
+
 /// Shared ownership of a backing `VkImage` + allocation so child texture views
 /// (`create_view`) keep the underlying image alive even if the parent drops.
 struct ImageBacking {
     device: Arc<VulkanDevice>,
     image: vk::Image,
     allocation: Option<gpu_allocator::vulkan::Allocation>,
+    sparse: Option<parking_lot::Mutex<SparseImageState>>,
     byte_weight: u64,
 }
 
 impl Drop for ImageBacking {
     fn drop(&mut self) {
         if self.image != vk::Image::null() {
-            self.device.defer_drop(
-                DeferredResource::Image(self.image, self.allocation.take()),
-                self.byte_weight,
-            );
+            if let Some(sparse_mtx) = self.sparse.take() {
+                let state = sparse_mtx.into_inner();
+                let total_bytes: u64 = state.slabs.iter().map(|s| s.size).sum();
+                let slabs: Vec<vk::DeviceMemory> =
+                    state.slabs.into_iter().map(|s| s.memory).collect();
+                self.device.defer_drop(
+                    DeferredResource::SparseImage(self.image, slabs),
+                    total_bytes,
+                );
+            } else {
+                self.device.defer_drop(
+                    DeferredResource::Image(self.image, self.allocation.take()),
+                    self.byte_weight,
+                );
+            }
         }
     }
 }
@@ -413,6 +576,240 @@ impl VulkanTexture {
         )
     }
 
+    /// Create a sparse virtual Vulkan texture (`SPARSE_BINDING | SPARSE_RESIDENCY`)
+    /// allocating zero upfront VRAM and binding 64 KiB backing blocks on demand
+    /// during `upload_sparse_regions`. Falls back to [`Self::from_create_info`]
+    /// if the device or format does not support sparse 2D residency.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if both sparse and fallback creation fail.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_create_info_sparse(
+        device: Arc<VulkanDevice>,
+        info: &TextureCreateInfo,
+    ) -> Result<Self, VulkanError> {
+        if !device.sparse_image_2d_supported() || info.samples > 1 {
+            return Self::from_create_info(device, info);
+        }
+        let (view_type, layers, extra_flags) = match info.target {
+            Target::Texture2D => (
+                vk::ImageViewType::TYPE_2D,
+                1u32,
+                vk::ImageCreateFlags::empty(),
+            ),
+            Target::Texture2DArray => (
+                vk::ImageViewType::TYPE_2D_ARRAY,
+                u32::try_from(info.depth).unwrap_or(1).max(1),
+                vk::ImageCreateFlags::empty(),
+            ),
+            Target::Cubemap => (
+                vk::ImageViewType::CUBE,
+                6u32,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            ),
+            Target::CubemapArray => (
+                vk::ImageViewType::CUBE_ARRAY,
+                u32::try_from(info.depth).unwrap_or(6).max(6),
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            ),
+            _ => return Self::from_create_info(device, info),
+        };
+
+        let (vk_format, _, aspect) =
+            select_image_format_and_usage(device.instance(), device.physical_device(), info.format);
+        if aspect != vk::ImageAspectFlags::COLOR {
+            return Self::from_create_info(device, info);
+        }
+        let width = u32::try_from(info.width).unwrap_or(1).max(1);
+        let height = u32::try_from(info.height).unwrap_or(1).max(1);
+        let max_dim = width.max(height);
+        let max_levels = (32 - max_dim.leading_zeros()).max(1);
+        let levels = u32::try_from(info.levels).unwrap_or(1).clamp(1, max_levels);
+        let usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC;
+
+        let Ok((image, mem_reqs, sparse_reqs)) = device.create_sparse_image_2d(
+            width,
+            height,
+            vk_format,
+            usage,
+            levels,
+            layers,
+            extra_flags,
+        ) else {
+            return Self::from_create_info(device, info);
+        };
+
+        let Some(mem_type_index) = device.find_device_local_memory_type(mem_reqs.memory_type_bits)
+        else {
+            device.defer_drop(DeferredResource::Image(image, None), 0);
+            return Self::from_create_info(device, info);
+        };
+
+        let Some(color_req) = sparse_reqs.iter().find(|r| {
+            r.format_properties
+                .aspect_mask
+                .contains(vk::ImageAspectFlags::COLOR)
+        }) else {
+            device.defer_drop(DeferredResource::Image(image, None), 0);
+            return Self::from_create_info(device, info);
+        };
+
+        let block_alignment = mem_reqs.alignment.max(65_536);
+        let (bw, bh, bpb) = vk_format_block_info(vk_format);
+        let raw_gran = color_req.format_properties.image_granularity;
+        // Intel Windows Vulkan drivers report `imageGranularity` for compressed
+        // formats (ASTC/BCn) in compressed *blocks* (e.g. 64x64 = 64 KiB) rather
+        // than texels (512x512 for ASTC 8x8, 256x256 for BC6H). Convert to texels
+        // whenever `(raw_w * raw_h * bpb) == block_alignment` while treating
+        // `raw_gran` as texels would under-size the sparse block.
+        let granularity = if bw > 1 || bh > 1 {
+            let bytes_as_texels = u64::from((raw_gran.width / bw).max(1))
+                .saturating_mul(u64::from((raw_gran.height / bh).max(1)))
+                .saturating_mul(u64::from(bpb));
+            let bytes_as_blocks = u64::from(raw_gran.width)
+                .saturating_mul(u64::from(raw_gran.height))
+                .saturating_mul(u64::from(bpb));
+            if bytes_as_texels < block_alignment && bytes_as_blocks == block_alignment {
+                vk::Extent3D {
+                    width: raw_gran.width.saturating_mul(bw),
+                    height: raw_gran.height.saturating_mul(bh),
+                    depth: raw_gran.depth.max(1),
+                }
+            } else {
+                raw_gran
+            }
+        } else {
+            raw_gran
+        };
+
+        let mut sparse_state = SparseImageState {
+            device: Arc::clone(&device),
+            image,
+            aspect,
+            width,
+            height,
+            layers,
+            mem_type_index,
+            block_alignment,
+            granularity,
+            mip_tail_first_lod: color_req.image_mip_tail_first_lod,
+            mip_tail_size: color_req.image_mip_tail_size,
+            mip_tail_offset: color_req.image_mip_tail_offset,
+            mip_tail_stride: color_req.image_mip_tail_stride,
+            single_mip_tail: color_req
+                .format_properties
+                .flags
+                .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL),
+            bound_blocks: std::collections::HashSet::new(),
+            bound_mip_tails: std::collections::HashSet::new(),
+            slabs: Vec::new(),
+        };
+
+        // Bind any driver-required sparse metadata aspect up front (e.g. AMD DCC/HTILE).
+        if let Some(meta_req) = sparse_reqs.iter().find(|r| {
+            r.format_properties
+                .aspect_mask
+                .contains(vk::ImageAspectFlags::METADATA)
+        }) {
+            if meta_req.image_mip_tail_size > 0 {
+                let single = meta_req
+                    .format_properties
+                    .flags
+                    .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+                let count = if single { 1 } else { layers };
+                let mut meta_binds = Vec::with_capacity(count as usize);
+                for layer in 0..count {
+                    if let Ok((memory, mem_off)) =
+                        sparse_state.alloc_chunk(meta_req.image_mip_tail_size)
+                    {
+                        let res_off = meta_req.image_mip_tail_offset.saturating_add(
+                            u64::from(layer).saturating_mul(meta_req.image_mip_tail_stride),
+                        );
+                        meta_binds.push(
+                            vk::SparseMemoryBind::default()
+                                .resource_offset(res_off)
+                                .size(meta_req.image_mip_tail_size)
+                                .memory(memory)
+                                .memory_offset(mem_off)
+                                .flags(vk::SparseMemoryBindFlags::METADATA),
+                        );
+                    }
+                }
+                if !meta_binds.is_empty() {
+                    let _ = device.bind_sparse_image_memory(image, &[], &meta_binds);
+                }
+            }
+        }
+
+        let swizzle = component_mapping_for_format(info.format, vk_format, info);
+        let sampled_view = device.create_image_view(
+            image,
+            view_type,
+            vk_format,
+            aspect,
+            swizzle,
+            0,
+            levels,
+            0,
+            layers,
+            vk::ImageUsageFlags::SAMPLED,
+        )?;
+        let _ = device.transition_image_to_general(
+            image,
+            vk::ImageLayout::UNDEFINED,
+            aspect,
+            levels,
+            layers,
+        );
+
+        let backing = Arc::new(ImageBacking {
+            device: Arc::clone(&device),
+            image,
+            allocation: None,
+            sparse: Some(parking_lot::Mutex::new(sparse_state)),
+            byte_weight: 0,
+        });
+        Ok(Self {
+            device,
+            backing: Some(backing),
+            image,
+            sampled_view,
+            attachment_view: sampled_view,
+            distinct_attachment_view: false,
+            sampled_view_is_storage: false,
+            storage_identity_view: OnceLock::new(),
+            present_unorm_view: OnceLock::new(),
+            image_usage: usage,
+            view_type,
+            is_3d_image: false,
+            width,
+            height,
+            depth: 1,
+            base_level: 0,
+            base_layer: 0,
+            levels,
+            layers,
+            vk_format,
+            gal_format: info.format,
+            requested_samples: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            layout: Arc::new(Mutex::new(vk::ImageLayout::GENERAL)),
+            buffers: None,
+            aspect,
+            texel_format: vk::Format::UNDEFINED,
+            buffer_view: Mutex::new((
+                vk::BufferView::null(),
+                vk::Buffer::null(),
+                0,
+                0,
+                ryujinx_graphics_gal::BufferHandle::NULL,
+            )),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_image_texture(
         device: Arc<VulkanDevice>,
@@ -544,11 +941,13 @@ impl VulkanTexture {
             levels,
             layers,
         );
+        let initial_layout = vk::ImageLayout::GENERAL;
 
         let backing = Arc::new(ImageBacking {
             device: Arc::clone(&device),
             image,
             allocation: Some(allocation),
+            sparse: None,
             byte_weight,
         });
         Ok(Self {
@@ -575,7 +974,7 @@ impl VulkanTexture {
             gal_format,
             requested_samples,
             samples,
-            layout: Arc::new(Mutex::new(vk::ImageLayout::GENERAL)),
+            layout: Arc::new(Mutex::new(initial_layout)),
             buffers: None,
             aspect,
             texel_format: vk::Format::UNDEFINED,
@@ -1982,6 +2381,18 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         if (bw > 1 || bh > 1) && (ux % bw != 0 || uy % bh != 0) {
             return;
         }
+        if let Some(ref backing) = self.backing {
+            if let Some(ref sparse) = backing.sparse {
+                let _ = sparse.lock().ensure_regions_bound(&[(
+                    arr_layer,
+                    self.base_level + lvl,
+                    ux,
+                    uy,
+                    width,
+                    height,
+                )]);
+            }
+        }
         let new = self
             .device
             .upload_pixels_region(
@@ -1999,6 +2410,99 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             )
             .expect("VulkanTexture::set_data_region");
         self.set_layout(new);
+    }
+
+    fn upload_sparse_regions(
+        &self,
+        regions: Vec<(
+            i32,
+            i32,
+            ryujinx_graphics_gal::types::Rectangle<i32>,
+            Vec<u8>,
+        )>,
+    ) {
+        type SparseValidIndex = (usize, u32, u32, i32, i32, i32, u32, u32);
+        type PixelRegionBatch<'a> = (u32, u32, i32, i32, i32, u32, u32, &'a [u8]);
+        if self.image == vk::Image::null() || regions.is_empty() {
+            return;
+        }
+        let (bw, bh, _) = vk_format_block_info(self.vk_format);
+        let mut bind_rects: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::with_capacity(regions.len());
+        let mut valid_indices: Vec<SparseValidIndex> = Vec::with_capacity(regions.len());
+        for (idx, (layer, level, region, data)) in regions.iter().enumerate() {
+            if data.is_empty() || *level < 0 || *layer < 0 {
+                continue;
+            }
+            let Ok(lvl) = u32::try_from(*level) else {
+                continue;
+            };
+            if lvl >= self.levels {
+                continue;
+            }
+            let (arr_layer, z_off) = self.resolve_slice_layer_z(*layer, lvl);
+            let mip_w = (self.width >> lvl).max(1);
+            let mip_h = (self.height >> lvl).max(1);
+            let Ok(ux) = u32::try_from(region.x.max(0)) else {
+                continue;
+            };
+            let Ok(uy) = u32::try_from(region.y.max(0)) else {
+                continue;
+            };
+            if ux >= mip_w || uy >= mip_h {
+                continue;
+            }
+            let w = u32::try_from(region.width).unwrap_or(0).min(mip_w - ux);
+            let h = u32::try_from(region.height).unwrap_or(0).min(mip_h - uy);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            if (bw > 1 || bh > 1) && (ux % bw != 0 || uy % bh != 0) {
+                continue;
+            }
+            bind_rects.push((arr_layer, self.base_level + lvl, ux, uy, w, h));
+            valid_indices.push((
+                idx,
+                self.base_level + lvl,
+                arr_layer,
+                i32::try_from(ux).unwrap_or(i32::MAX),
+                i32::try_from(uy).unwrap_or(i32::MAX),
+                z_off,
+                w,
+                h,
+            ));
+        }
+        if valid_indices.is_empty() {
+            return;
+        }
+        if let Some(ref backing) = self.backing {
+            if let Some(ref sparse) = backing.sparse {
+                let bind_res = sparse.lock().ensure_regions_bound(&bind_rects);
+                if let Err(err) = bind_res {
+                    tracing::warn!(
+                        target: "gpu",
+                        "VulkanTexture::upload_sparse_regions bind failed: {err}"
+                    );
+                    return;
+                }
+            }
+        }
+        let batch: Vec<PixelRegionBatch<'_>> = valid_indices
+            .iter()
+            .map(|&(idx, lvl, layer, x, y, z, w, h)| {
+                (lvl, layer, x, y, z, w, h, regions[idx].3.as_slice())
+            })
+            .collect();
+        if let Ok(new_layout) = self.device.upload_pixels_regions_batch(
+            self.image,
+            self.current_layout(),
+            self.aspect,
+            self.vk_format,
+            self.levels,
+            self.layers,
+            &batch,
+        ) {
+            self.set_layout(new_layout);
+        }
     }
 
     fn set_storage(&self, buffer: ryujinx_graphics_gal::BufferRange) {
@@ -2146,6 +2650,116 @@ mod tests {
             pixels,
             "copy_to duplicates the image"
         );
+    }
+
+    #[test]
+    fn sparse_compressed_image_bind_and_upload_roundtrip() {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, Rectangle, SwizzleComponent, Target, Texture as _,
+            TextureCreateInfo,
+        };
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        if !device.sparse_image_2d_supported() {
+            eprintln!("skipping: sparse_image_2d unsupported");
+            return;
+        }
+        let device = Arc::new(device);
+        let caps = device.query_capabilities();
+        if !caps.supports_bc67_compression {
+            eprintln!("skipping: BC6H unsupported");
+            return;
+        }
+        // 512x512x2 BC6H (2x2 tiles of 256x256 texels = 64x64 blocks = 64 KiB each).
+        let info = TextureCreateInfo {
+            width: 512,
+            height: 512,
+            depth: 2,
+            levels: 10,
+            samples: 1,
+            block_width: 4,
+            block_height: 4,
+            bytes_per_pixel: 16,
+            format: Format::Bc6HUfloat,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2DArray,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::One,
+        };
+        let tex = VulkanTexture::from_create_info_sparse(Arc::clone(&device), &info)
+            .expect("create sparse BC6H");
+        // Upload ONLY tile (1, 1) = texels (256..512, 256..512) of layer 1, level 0!
+        let tile_data: Vec<u8> = (0..65_536usize)
+            .map(|i| u8::try_from((i.wrapping_mul(13) ^ 0xA5) & 0xFF).unwrap())
+            .collect();
+        tex.upload_sparse_regions(vec![(
+            1,
+            0,
+            Rectangle::new(256, 256, 256, 256),
+            tile_data.clone(),
+        )]);
+        // Download full layer 1, level 0 (128x128 blocks * 16 B = 256 KiB) and verify:
+        // - Bottom-right quadrant (rows 64..128, cols 64..128) matches `tile_data` EXACTLY!
+        // - Top-left quadrant (unbound) reads back zeros (not corrupted)!
+        let downloaded = tex.get_data_layer_level(1, 0);
+        assert_eq!(downloaded.len(), 128 * 128 * 16);
+        let full_row = 128 * 16;
+        let tile_row = 64 * 16;
+        for r in 0..64 {
+            let expected = &tile_data[r * tile_row..(r + 1) * tile_row];
+            let got =
+                &downloaded[(64 + r) * full_row + tile_row..(64 + r) * full_row + 2 * tile_row];
+            assert_eq!(got, expected, "sparse BC6H tile (1,1) row {r} mismatch");
+        }
+        // Verify unbound tile (0, 0) did not allocate > 1 block!
+        let top_left_nonzero = (0..64)
+            .flat_map(|r| &downloaded[r * full_row..r * full_row + tile_row])
+            .filter(|&&b| b != 0)
+            .count();
+        assert_eq!(
+            top_left_nonzero, 0,
+            "unbound sparse tile (0,0) should read 0"
+        );
+
+        if caps.supports_astc_compression {
+            // 1024x1024x2 ASTC 8x8 (2x2 tiles of 512x512 texels = 64x64 blocks = 64 KiB each).
+            let astc_info = TextureCreateInfo {
+                width: 1024,
+                height: 1024,
+                depth: 2,
+                levels: 11,
+                samples: 1,
+                block_width: 8,
+                block_height: 8,
+                bytes_per_pixel: 16,
+                format: Format::Astc8x8Srgb,
+                depth_stencil_mode: DepthStencilMode::Depth,
+                target: Target::Texture2DArray,
+                swizzle_r: SwizzleComponent::Red,
+                swizzle_g: SwizzleComponent::Green,
+                swizzle_b: SwizzleComponent::Blue,
+                swizzle_a: SwizzleComponent::Alpha,
+            };
+            let atex = VulkanTexture::from_create_info_sparse(Arc::clone(&device), &astc_info)
+                .expect("create sparse ASTC 8x8");
+            atex.upload_sparse_regions(vec![(
+                1,
+                0,
+                Rectangle::new(512, 512, 512, 512),
+                tile_data.clone(),
+            )]);
+            let dl = atex.get_data_layer_level(1, 0);
+            assert_eq!(dl.len(), 128 * 128 * 16);
+            for r in 0..64 {
+                let expected = &tile_data[r * tile_row..(r + 1) * tile_row];
+                let got = &dl[(64 + r) * full_row + tile_row..(64 + r) * full_row + 2 * tile_row];
+                assert_eq!(got, expected, "sparse ASTC 8x8 tile (1,1) row {r} mismatch");
+            }
+        }
     }
 
     #[test]

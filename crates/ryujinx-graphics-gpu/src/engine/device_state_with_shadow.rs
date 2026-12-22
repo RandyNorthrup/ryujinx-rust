@@ -14,6 +14,7 @@ use super::shadow_state::{IShadowState, shadow_ram_control_mode};
 pub struct DeviceStateWithShadow<T: Send + Sync + IShadowState> {
     state: DeviceState<T>,
     shadow_state: DeviceState<T>,
+    shadow_ram_control: SetMmeShadowRamControlMode,
 }
 
 impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
@@ -23,10 +24,12 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
         Self {
             state: DeviceState::new(),
             shadow_state: DeviceState::new(),
+            shadow_ram_control: shadow_ram_control_mode(0),
         }
     }
 
     /// Reads a register value at the given byte offset.
+    #[inline]
     #[must_use]
     pub fn read(&self, offset: i32) -> i32 {
         self.state.read(offset)
@@ -36,6 +39,7 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
     ///
     /// Typed analogue of [`read`](Self::read); sound for any field type whose
     /// every bit pattern is valid (see [`RegisterField`]).
+    #[inline]
     #[must_use]
     pub fn field<U: RegisterField>(&self, byte_offset: usize) -> U {
         self.state.field::<U>(byte_offset)
@@ -45,11 +49,13 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
     /// tracking -- the C# `_state.State.<field> = value` pattern engine side
     /// effects use (e.g. `ThreedClass.SetFalcon04` storing into
     /// `SetMmeShadowScratch`).
+    #[inline]
     pub fn field_mut<U: RegisterField>(&mut self, byte_offset: usize) -> &mut U {
         self.state.field_mut::<U>(byte_offset)
     }
 
     /// Writes a value to a register.
+    #[inline]
     pub fn write(&mut self, offset: i32, value: i32) {
         self.write_with_redundancy_check(offset, value);
     }
@@ -60,18 +66,14 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
     /// - `MethodPassthrough`: write directly to state.
     /// - `MethodTrack` / `MethodTrackWithFilter`: write to both shadow and state.
     /// - `MethodReplay`: read from shadow, write to state.
+    #[inline]
     pub fn write_with_redundancy_check(&mut self, offset: i32, value: i32) -> bool {
-        // The control register is read straight from the raw register file by
-        // offset; the state struct is never materialized by value.
-        let raw_control = self
-            .state
-            .read(i32::try_from(T::SHADOW_RAM_CONTROL_OFFSET).unwrap_or(0));
-        let shadow_ram_control = shadow_ram_control_mode(raw_control);
-
-        if shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough || offset < 0x200 {
+        let changed = if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodPassthrough
+            || offset < 0x200
+        {
             self.state.write_with_redundancy_check(offset, value)
-        } else if shadow_ram_control == SetMmeShadowRamControlMode::MethodTrack
-            || shadow_ram_control == SetMmeShadowRamControlMode::MethodTrackWithFilter
+        } else if self.shadow_ram_control == SetMmeShadowRamControlMode::MethodTrack
+            || self.shadow_ram_control == SetMmeShadowRamControlMode::MethodTrackWithFilter
         {
             self.shadow_state.write(offset, value);
             self.state.write_with_redundancy_check(offset, value)
@@ -79,7 +81,11 @@ impl<T: Send + Sync + IShadowState> DeviceStateWithShadow<T> {
             // MethodReplay
             let shadow_value = self.shadow_state.read(offset);
             self.state.write_with_redundancy_check(offset, shadow_value)
+        };
+        if offset as usize == T::SHADOW_RAM_CONTROL_OFFSET {
+            self.shadow_ram_control = shadow_ram_control_mode(self.state.read(offset));
         }
+        changed
     }
 }
 

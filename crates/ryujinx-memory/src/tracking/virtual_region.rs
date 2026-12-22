@@ -101,8 +101,17 @@ impl VirtualRegion {
     /// behavior: the C# code copies lazily before running a pre-action; the
     /// Rust port always iterates a snapshot so no per-region lock is held
     /// while handle callbacks run.
-    fn handles_snapshot(&self) -> Vec<Arc<RegionHandleState>> {
+    pub(crate) fn handles_snapshot(&self) -> Vec<Arc<RegionHandleState>> {
         self.handles.lock().clone()
+    }
+
+    /// Returns `true` if any non-exempt handle on this region has a pending or
+    /// in-flight `pre_action` that must run outside `tracking_lock`.
+    #[must_use]
+    pub(crate) fn any_pending_or_inflight_pre_action(&self, exempt_id: Option<i32>) -> bool {
+        self.handles.lock().iter().any(|h| {
+            exempt_id.is_none_or(|id| h.id() != id) && h.has_pending_or_inflight_pre_action()
+        })
     }
 
     /// Signal that a memory access occurred in this region, then recompute

@@ -35,6 +35,23 @@ pub trait PageTableBackend: core::fmt::Debug + Send {
         permission: KMemoryPermission,
     ) -> Result<(), ResultCode>;
 
+    /// Maps freshly-allocated, unaliased physical pages (e.g. from
+    /// `svcMapPhysicalMemory`) at virtual address `va`. Backends may optimize
+    /// this with coarsened host mappings while preserving exact `get_physical_regions`
+    /// and aliasing semantics if a page is later aliased via `map_pages`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a kernel error code if the backend cannot perform the mapping.
+    fn map_fresh_pages(
+        &mut self,
+        va: u64,
+        page_list: &KPageList,
+        permission: KMemoryPermission,
+    ) -> Result<(), ResultCode> {
+        self.map_pages(va, page_list, permission)
+    }
+
     /// Unmaps `pages_count` pages at virtual address `va`.
     ///
     /// # Errors
@@ -1103,7 +1120,7 @@ impl KPageTable {
                 let sub = cursor.take(chunk_pages);
                 if let Err(err) =
                     self.backend
-                        .map_pages(current, &sub, KMemoryPermission::READ_AND_WRITE)
+                        .map_fresh_pages(current, &sub, KMemoryPermission::READ_AND_WRITE)
                 {
                     for (va, pages) in mapped.iter().rev() {
                         let _ = self.backend.unmap(*va, *pages);

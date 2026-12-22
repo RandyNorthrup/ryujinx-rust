@@ -1,0 +1,1108 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Randy Northrup
+// Clean-room Rust port informed by Mesa's MIT-licensed `nouveau/mme/mme_tu104*`
+// (Copyright (c) 2022 Collabora Ltd., MIT) and NVIDIA `open-gpu-doc` `clc797.h` (MIT).
+
+//! Turing / Ampere MMEv2 (96-bit VLIW) GPU macro interpreter.
+//!
+//! Used by Switch 2 (`AMPERE_B` / `0xC797`, `AMPERE_COMPUTE_B` / `0xC7C0`).
+//! Each instruction occupies 3 x 32-bit words in reversed word order and encodes
+//! a 4-lane predicate, 2 ALU operations, 2 16-bit immediates, and 2 method/data
+//! output slots, plus access to channel-shared 3,072-word MME Data RAM and DMA
+//! memory transfers.
+
+use std::collections::VecDeque;
+
+use ryujinx_graphics_device::IDeviceState;
+
+use super::FifoWord;
+use crate::memory::MemoryManager;
+use crate::synchronization::{SynchronizationManager, try_decode_syncpt_shim};
+
+/// Number of 32-bit words in Ampere `MMEv2` Data RAM (`0xC00` = 3,072 words).
+pub const MME2_DRAM_COUNT: usize = 0xC00;
+
+/// Maximum instructions executed in a single macro invocation (safety guard).
+const MAX_MME2_STEPS: u32 = 1_000_000;
+
+/// `MMEv2` DMA register byte offsets (`clc797.h`).
+mod dma_offsets {
+    pub const SET_MME_MEM_ADDRESS_A: i32 = 0x0550;
+    pub const SET_MME_MEM_ADDRESS_B: i32 = 0x0554;
+    pub const SET_MME_DATA_RAM_ADDRESS: i32 = 0x0558;
+    pub const MME_DMA_READ: i32 = 0x055C;
+    pub const MME_DMA_READ_FIFOED: i32 = 0x0560;
+    pub const MME_DMA_WRITE: i32 = 0x0564;
+    pub const MME_DMA_REDUCTION: i32 = 0x0568;
+    pub const MME_DMA_SYSMEMBAR: i32 = 0x056C;
+    pub const MME_DMA_SYNC: i32 = 0x0570;
+    pub const SET_MME_DATA_FIFO_CONFIG: i32 = 0x0574;
+}
+
+/// Predicate lookup strings (4 lanes: `[alu0, alu1, out0, out1]`).
+/// Matches hardware-verified Mesa `mme_tu104.c` `pred_to_str`.
+const PRED_LANES: [[u8; 4]; 16] = [
+    *b"UUUU", // 0
+    *b"TTTT", // 1
+    *b"FFFF", // 2
+    *b"TTUU", // 3
+    *b"FFUU", // 4
+    *b"TFUU", // 5
+    *b"TUUU", // 6
+    *b"FUUU", // 7
+    *b"UUTT", // 8
+    *b"UUTF", // 9
+    *b"UUTU", // 10
+    *b"UUFT", // 11
+    *b"UUFF", // 12
+    *b"UUFU", // 13
+    *b"UUUT", // 14
+    *b"UUUF", // 15
+];
+
+/// Register indices in `MMEv2` (`R0..=R23` are GPRs `0..=23`).
+mod reg {
+    pub const R23: u8 = 23;
+    pub const ZERO: u8 = 24;
+    pub const IMM: u8 = 25;
+    pub const IMMPAIR: u8 = 26;
+    pub const IMM32: u8 = 27;
+    pub const LOAD0: u8 = 28;
+    pub const LOAD1: u8 = 29;
+}
+
+/// ALU opcodes in `MMEv2` (5-bit field).
+mod alu_op {
+    pub const ADD: u8 = 0;
+    pub const ADDC: u8 = 1;
+    pub const SUB: u8 = 2;
+    pub const SUBB: u8 = 3;
+    pub const MUL: u8 = 4;
+    pub const MULH: u8 = 5;
+    pub const MULU: u8 = 6;
+    pub const EXTENDED: u8 = 7;
+    pub const CLZ: u8 = 8;
+    pub const SLL: u8 = 9;
+    pub const SRL: u8 = 10;
+    pub const SRA: u8 = 11;
+    pub const AND: u8 = 12;
+    pub const NAND: u8 = 13;
+    pub const OR: u8 = 14;
+    pub const XOR: u8 = 15;
+    pub const MERGE: u8 = 16;
+    pub const SLT: u8 = 17;
+    pub const SLTU: u8 = 18;
+    pub const SLE: u8 = 19;
+    pub const SLEU: u8 = 20;
+    pub const SEQ: u8 = 21;
+    pub const STATE: u8 = 22;
+    pub const LOOP: u8 = 23;
+    pub const JAL: u8 = 24;
+    pub const BLT: u8 = 25;
+    pub const BLTU: u8 = 26;
+    pub const BLE: u8 = 27;
+    pub const BLEU: u8 = 28;
+    pub const BEQ: u8 = 29;
+    pub const DREAD: u8 = 30;
+    pub const DWRITE: u8 = 31;
+}
+
+/// Output multiplexer source selectors in `MMEv2`.
+mod out_op {
+    pub const NONE: u8 = 0;
+    pub const ALU0: u8 = 1;
+    pub const ALU1: u8 = 2;
+    pub const LOAD0: u8 = 3;
+    pub const LOAD1: u8 = 4;
+    pub const IMM0: u8 = 5;
+    pub const IMM1: u8 = 6;
+    pub const IMMHIGH0: u8 = 8;
+    pub const IMMHIGH1: u8 = 9;
+    pub const IMM32: u8 = 10;
+}
+
+/// Decoded `MMEv2` ALU lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mme2Alu {
+    /// ALU opcode (`0..=31`).
+    pub op: u8,
+    /// Destination register (`0..=24`).
+    pub dst: u8,
+    /// Source operands (`src[0]`, `src[1]`).
+    pub src: [u8; 2],
+}
+
+/// Decoded `MMEv2` output lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mme2Out {
+    /// Method address/increment source selector (`0..=7`).
+    pub mthd: u8,
+    /// Emitted method data source selector (`0..=15`).
+    pub emit: u8,
+}
+
+/// Decoded 96-bit Turing/Ampere `MMEv2` VLIW instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mme2Inst {
+    /// Exit after executing the next instruction (1-instruction delay slot).
+    pub end_next: bool,
+    /// 4-bit predicate mode index into `PRED_LANES`.
+    pub pred_mode: u8,
+    /// 5-bit predicate source register.
+    pub pred: u8,
+    /// 16-bit immediate operands for ALU0 / ALU1.
+    pub imm: [u16; 2],
+    /// Two parallel ALU lanes.
+    pub alu: [Mme2Alu; 2],
+    /// Two parallel method/emit output lanes.
+    pub out: [Mme2Out; 2],
+}
+
+impl Mme2Inst {
+    /// Decodes a 96-bit VLIW instruction from three pushbuffer words `[w0, w1, w2]`.
+    ///
+    /// Hardware encodes the three words in reversed order: `b = [w2, w1, w0]`.
+    #[inline]
+    #[must_use]
+    pub const fn decode(w0: u32, w1: u32, w2: u32) -> Self {
+        const fn unpack(bits: u128, lo: u32, hi: u32) -> u32 {
+            let width = hi - lo + 1;
+            ((bits >> lo) & ((1u128 << width) - 1)) as u32
+        }
+
+        let bits = (w2 as u128) | ((w1 as u128) << 32) | ((w0 as u128) << 64);
+
+        Self {
+            end_next: unpack(bits, 0, 0) != 0,
+            pred_mode: unpack(bits, 1, 4) as u8,
+            pred: unpack(bits, 5, 9) as u8,
+            alu: [
+                Mme2Alu {
+                    op: unpack(bits, 10, 14) as u8,
+                    dst: unpack(bits, 15, 19) as u8,
+                    src: [unpack(bits, 20, 24) as u8, unpack(bits, 25, 29) as u8],
+                },
+                Mme2Alu {
+                    op: unpack(bits, 46, 50) as u8,
+                    dst: unpack(bits, 51, 55) as u8,
+                    src: [unpack(bits, 56, 60) as u8, unpack(bits, 61, 65) as u8],
+                },
+            ],
+            imm: [unpack(bits, 30, 45) as u16, unpack(bits, 66, 81) as u16],
+            out: [
+                Mme2Out {
+                    mthd: unpack(bits, 82, 84) as u8,
+                    emit: unpack(bits, 85, 88) as u8,
+                },
+                Mme2Out {
+                    mthd: unpack(bits, 89, 91) as u8,
+                    emit: unpack(bits, 92, 95) as u8,
+                },
+            ],
+        }
+    }
+
+    #[inline]
+    const fn uses_reg(&self, r: u8) -> bool {
+        self.pred == r
+            || self.alu[0].src[0] == r
+            || self.alu[0].src[1] == r
+            || self.alu[1].src[0] == r
+            || self.alu[1].src[1] == r
+    }
+
+    #[inline]
+    const fn uses_out(&self, o: u8) -> bool {
+        self.out[0].mthd == o
+            || self.out[0].emit == o
+            || self.out[1].mthd == o
+            || self.out[1].emit == o
+    }
+}
+
+/// Device-state target for Ampere `MMEv2` execution, extending [`IDeviceState`]
+/// with optional GPU memory coherence hooks for MME DMA reads and writes.
+pub trait Mme2Target: IDeviceState {
+    /// Ensures GPU-side writes overlapping `[gpu_va, gpu_va + byte_len)` are
+    /// visible in guest physical memory before an MME DMA read.
+    fn sync_dma_read(&mut self, _gpu_va: u64, _byte_len: u64, _shared: &mut Mme2SharedState) {}
+    /// Marks cached GPU buffers overlapping `[gpu_va, gpu_va + byte_len)` dirty
+    /// after an MME DMA write or reduction.
+    fn notify_dma_write(&mut self, _gpu_va: u64, _byte_len: u64) {}
+}
+
+/// Per-channel persistent `MMEv2` state shared across all macros on a GPU channel
+/// (both 3D subchannel 0 and Compute subchannel 1).
+pub struct Mme2SharedState {
+    /// 3,072-word MME Data RAM accessed by `DREAD`/`DWRITE` and MME DMA.
+    pub dram: Box<[u32; MME2_DRAM_COUNT]>,
+    /// Current MME Data RAM word index (`SET_MME_DATA_RAM_ADDRESS`).
+    pub dram_addr: u32,
+    /// Upper bits of MME DMA GPU VA (`SET_MME_MEM_ADDRESS_A`).
+    pub mem_addr_hi: u32,
+    /// Lower 32 bits of MME DMA GPU VA (`SET_MME_MEM_ADDRESS_B`).
+    pub mem_addr_lo: u32,
+    /// Pending word count queued by `MME_DMA_READ_FIFOED` for the next `EXTENDED` barrier.
+    pub dma_read_fifo_count: u32,
+    /// Last `GpuContext::gpu_write_epoch()` already synchronized for MME DMA reads.
+    pub synced_gpu_write_epoch: u64,
+    /// Physical address ranges `[start, end)` already read back from `BufferCache`
+    /// during `synced_gpu_write_epoch` (avoids redundant GPU readbacks across
+    /// back-to-back per-draw MME visibility reads).
+    pub flushed_pa_ranges: Vec<(u64, u64)>,
+}
+
+impl Default for Mme2SharedState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Mme2SharedState {
+    /// Allocates zero-initialized channel `MMEv2` state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            dram: Box::new([0u32; MME2_DRAM_COUNT]),
+            dram_addr: 0,
+            mem_addr_hi: 0,
+            mem_addr_lo: 0,
+            dma_read_fifo_count: 0,
+            synced_gpu_write_epoch: 0,
+            flushed_pa_ranges: Vec::new(),
+        }
+    }
+
+    /// Returns the combined GPU VA configured by `SET_MME_MEM_ADDRESS_A/B`.
+    #[inline]
+    #[must_use]
+    pub const fn mem_addr(&self) -> u64 {
+        (((self.mem_addr_hi & 0x1_FFFF) as u64) << 32) | (self.mem_addr_lo as u64)
+    }
+
+    /// Reads a word from MME Data RAM (returns 0 if out of range).
+    #[inline]
+    #[must_use]
+    pub fn dram_read(&self, idx: u32) -> u32 {
+        self.dram.get(idx as usize).copied().unwrap_or(0)
+    }
+
+    /// Writes a word to MME Data RAM (ignores out-of-range indices).
+    #[inline]
+    pub fn dram_write(&mut self, idx: u32, val: u32) {
+        if let Some(slot) = self.dram.get_mut(idx as usize) {
+            *slot = val;
+        }
+    }
+
+    /// Handles `MMEv2` DMA method writes (`0x0550..=0x0574`).
+    ///
+    /// Returns `true` if `offset` was an MME DMA method and was consumed.
+    pub fn handle_dma_method(
+        &mut self,
+        offset: i32,
+        data: i32,
+        target: &mut dyn Mme2Target,
+        memory: Option<&MemoryManager>,
+        sync: Option<&SynchronizationManager>,
+    ) -> bool {
+        let udata = data as u32;
+        match offset {
+            dma_offsets::SET_MME_MEM_ADDRESS_A => {
+                self.mem_addr_hi = udata & 0x1_FFFF;
+                true
+            }
+            dma_offsets::SET_MME_MEM_ADDRESS_B => {
+                self.mem_addr_lo = udata;
+                true
+            }
+            dma_offsets::SET_MME_DATA_RAM_ADDRESS => {
+                self.dram_addr = udata;
+                true
+            }
+            dma_offsets::MME_DMA_READ => {
+                let count = udata as usize;
+                let base_va = self.mem_addr();
+                if count > 0 {
+                    target.sync_dma_read(base_va, (count as u64) * 4, self);
+                }
+                if let Some(mm) = memory {
+                    for i in 0..count {
+                        let dst = (self.dram_addr as usize).wrapping_add(i);
+                        if dst >= MME2_DRAM_COUNT {
+                            break;
+                        }
+                        let va = base_va.wrapping_add((i as u64) * 4);
+                        let word = if mm.is_mapped(va) {
+                            // SAFETY: Verified mapped 32-bit word in GPU memory.
+                            unsafe { mm.read_val::<u32>(va, false) }
+                        } else {
+                            0
+                        };
+                        self.dram[dst] = word;
+                    }
+                    if crate::frame_dump::is_active() {
+                        let start = self.dram_addr as usize;
+                        let n = count.min(4).min(MME2_DRAM_COUNT.saturating_sub(start));
+                        eprintln!(
+                            "[frame-dump] MME_DMA_READ va={base_va:#x} dram={:#x} cnt={count} words={:#x?}",
+                            self.dram_addr,
+                            &self.dram[start..start + n]
+                        );
+                    }
+                }
+                true
+            }
+            dma_offsets::MME_DMA_READ_FIFOED => {
+                self.dma_read_fifo_count = udata;
+                true
+            }
+            dma_offsets::MME_DMA_WRITE => {
+                let count = udata as usize;
+                let base_va = self.mem_addr();
+                if let Some(syncpt_id) = try_decode_syncpt_shim(base_va) {
+                    if let Some(sync_mgr) = sync {
+                        sync_mgr.increment_syncpoint(syncpt_id);
+                    }
+                    return true;
+                }
+                if let Some(mm) = memory {
+                    for i in 0..count {
+                        let src = (self.dram_addr as usize).wrapping_add(i);
+                        let word = self.dram.get(src).copied().unwrap_or(0);
+                        let va = base_va.wrapping_add((i as u64) * 4);
+                        if mm.is_mapped(va) {
+                            // SAFETY: Verified mapped 32-bit word in GPU memory.
+                            unsafe {
+                                mm.write_val::<u32>(va, word);
+                            }
+                        }
+                    }
+                    if count > 0 {
+                        target.notify_dma_write(base_va, (count as u64) * 4);
+                    }
+                }
+                true
+            }
+            dma_offsets::MME_DMA_REDUCTION => {
+                let base_va = self.mem_addr();
+                if let Some(syncpt_id) = try_decode_syncpt_shim(base_va) {
+                    if let Some(sync_mgr) = sync {
+                        sync_mgr.increment_syncpoint(syncpt_id);
+                    }
+                    return true;
+                }
+                if let Some(mm) = memory
+                    && mm.is_mapped(base_va)
+                {
+                    let op = udata & 0x7;
+                    let signed = ((udata >> 4) & 0x3) == 1;
+                    let size_8 = ((udata >> 8) & 1) != 0;
+                    let byte_len = if size_8 { 8 } else { 4 };
+                    target.sync_dma_read(base_va, byte_len, self);
+                    let operand = self.dram_read(self.dram_addr);
+                    if size_8 {
+                        let op_hi = self.dram_read(self.dram_addr.wrapping_add(1));
+                        let val = u64::from(operand) | (u64::from(op_hi) << 32);
+                        // SAFETY: Verified mapped 64-bit word in GPU memory.
+                        let mem = unsafe { mm.read_val::<u64>(base_va, false) };
+                        let out = apply_reduction_u64(op, signed, mem, val);
+                        // SAFETY: Verified mapped 64-bit word in GPU memory.
+                        unsafe {
+                            mm.write_val::<u64>(base_va, out);
+                        }
+                    } else {
+                        // SAFETY: Verified mapped 32-bit word in GPU memory.
+                        let mem = unsafe { mm.read_val::<u32>(base_va, false) };
+                        let out = apply_reduction_u32(op, signed, mem, operand);
+                        // SAFETY: Verified mapped 32-bit word in GPU memory.
+                        unsafe {
+                            mm.write_val::<u32>(base_va, out);
+                        }
+                    }
+                    target.notify_dma_write(base_va, byte_len);
+                }
+                true
+            }
+            dma_offsets::MME_DMA_SYNC => {
+                self.dram_write(self.dram_addr, udata);
+                true
+            }
+            dma_offsets::MME_DMA_SYSMEMBAR | dma_offsets::SET_MME_DATA_FIFO_CONFIG => true,
+            _ => false,
+        }
+    }
+}
+
+#[inline]
+const fn apply_reduction_u32(op: u32, signed: bool, mem: u32, val: u32) -> u32 {
+    match op {
+        0 => mem.wrapping_add(val),
+        1 => {
+            if signed {
+                let a = mem as i32;
+                let b = val as i32;
+                (if a < b { a } else { b }) as u32
+            } else if mem < val {
+                mem
+            } else {
+                val
+            }
+        }
+        2 => {
+            if signed {
+                let a = mem as i32;
+                let b = val as i32;
+                (if a > b { a } else { b }) as u32
+            } else if mem > val {
+                mem
+            } else {
+                val
+            }
+        }
+        3 => {
+            if mem < val {
+                mem.wrapping_add(1)
+            } else {
+                0
+            }
+        }
+        4 => {
+            if mem > 0 && mem <= val {
+                mem.wrapping_sub(1)
+            } else {
+                val
+            }
+        }
+        5 => mem & val,
+        6 => mem | val,
+        _ => mem ^ val,
+    }
+}
+
+#[inline]
+const fn apply_reduction_u64(op: u32, signed: bool, mem: u64, val: u64) -> u64 {
+    match op {
+        0 => mem.wrapping_add(val),
+        1 => {
+            if signed {
+                let a = mem as i64;
+                let b = val as i64;
+                (if a < b { a } else { b }) as u64
+            } else if mem < val {
+                mem
+            } else {
+                val
+            }
+        }
+        2 => {
+            if signed {
+                let a = mem as i64;
+                let b = val as i64;
+                (if a > b { a } else { b }) as u64
+            } else if mem > val {
+                mem
+            } else {
+                val
+            }
+        }
+        3 => {
+            if mem < val {
+                mem.wrapping_add(1)
+            } else {
+                0
+            }
+        }
+        4 => {
+            if mem > 0 && mem <= val {
+                mem.wrapping_sub(1)
+            } else {
+                val
+            }
+        }
+        5 => mem & val,
+        6 => mem | val,
+        _ => mem ^ val,
+    }
+}
+
+/// Sign-extends the low 13 bits of a 16-bit branch immediate.
+#[inline]
+const fn sign_extend_13(imm: u16) -> i32 {
+    (((imm as i16) << 3) >> 3) as i32
+}
+
+/// Evaluates an `MMEv2` comparison condition.
+#[inline]
+const fn eval_cond(op: u8, x: u32, y: u32) -> bool {
+    match op {
+        alu_op::BLT | alu_op::SLT => (x as i32) < (y as i32),
+        alu_op::BLTU | alu_op::SLTU => x < y,
+        alu_op::BLE | alu_op::SLE => (x as i32) <= (y as i32),
+        alu_op::BLEU | alu_op::SLEU => x <= y,
+        alu_op::BEQ | alu_op::SEQ => x == y,
+        _ => false,
+    }
+}
+
+/// Per-invocation `MMEv2` execution state.
+struct Mme2Exec {
+    load: [u32; 2],
+    mthd_byte: u16,
+    mthd_inc: u8,
+    regs: [u32; 24],
+    alu_res: [u32; 2],
+    alu_carry: u32,
+    ip: usize,
+    next_ip: usize,
+    stop: bool,
+    loop_count: u32,
+    loop_start: usize,
+    loop_end: usize,
+}
+
+impl Mme2Exec {
+    const fn new(start_ip: usize) -> Self {
+        Self {
+            load: [0; 2],
+            mthd_byte: 0,
+            mthd_inc: 0,
+            regs: [0; 24],
+            alu_res: [0; 2],
+            alu_carry: 0,
+            ip: start_ip,
+            next_ip: start_ip,
+            stop: false,
+            loop_count: 0,
+            loop_start: 0,
+            loop_end: 0,
+        }
+    }
+
+    #[inline]
+    fn load_reg(&self, inst: &Mme2Inst, imm_idx: Option<usize>, r: u8) -> u32 {
+        if r <= reg::R23 {
+            return self.regs[r as usize];
+        }
+        match r {
+            reg::ZERO => 0,
+            reg::IMM => {
+                let idx = imm_idx.unwrap_or(0);
+                i32::from(inst.imm[idx] as i16) as u32
+            }
+            reg::IMMPAIR => {
+                let idx = 1 - imm_idx.unwrap_or(0);
+                i32::from(inst.imm[idx] as i16) as u32
+            }
+            reg::IMM32 => (u32::from(inst.imm[0]) << 16) | u32::from(inst.imm[1]),
+            reg::LOAD0 => self.load[0],
+            reg::LOAD1 => self.load[1],
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn store_reg(&mut self, r: u8, val: u32) {
+        if r <= reg::R23 {
+            self.regs[r as usize] = val;
+        }
+    }
+
+    #[inline]
+    fn load_pred(&self, inst: &Mme2Inst) -> u8 {
+        if inst.pred_mode == 0 {
+            return 0xF;
+        }
+        let val = self.load_reg(inst, None, inst.pred);
+        let lanes = PRED_LANES[(inst.pred_mode & 0xF) as usize];
+        let suppressed = if val != 0 { b'T' } else { b'F' };
+        let mut mask = 0u8;
+        for (i, &lane) in lanes.iter().enumerate() {
+            if lane != suppressed {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    const fn load_out(&self, inst: &Mme2Inst, op: u8) -> u32 {
+        match op {
+            out_op::ALU0 => self.alu_res[0],
+            out_op::ALU1 => self.alu_res[1],
+            out_op::LOAD0 => self.load[0],
+            out_op::LOAD1 => self.load[1],
+            out_op::IMM0 => inst.imm[0] as u32,
+            out_op::IMM1 => inst.imm[1] as u32,
+            out_op::IMMHIGH0 => (inst.imm[0] >> 12) as u32,
+            out_op::IMMHIGH1 => (inst.imm[1] >> 12) as u32,
+            out_op::IMM32 => ((inst.imm[0] as u32) << 16) | (inst.imm[1] as u32),
+            _ => 0,
+        }
+    }
+}
+
+/// Executes a Turing/Ampere `MMEv2` macro starting at instruction index `start_inst`
+/// within `code` (where each instruction occupies 3 words `code[ip*3 .. ip*3+3]`).
+///
+/// `arg0` (from `CALL_MME_MACRO`) is placed at the head of the parameter FIFO
+/// ahead of all words pushed via `CALL_MME_DATA`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mme2(
+    code: &[i32],
+    start_inst: usize,
+    arg0: i32,
+    fifo: &mut VecDeque<FifoWord>,
+    shared: &mut Mme2SharedState,
+    state: &mut dyn Mme2Target,
+    memory: Option<&MemoryManager>,
+    sync: Option<&SynchronizationManager>,
+) {
+    let total_insts = code.len() / 3;
+    if start_inst >= total_insts {
+        fifo.clear();
+        return;
+    }
+
+    // Build parameter load queue: CALL_MME_MACRO arg0 first, followed by CALL_MME_DATA words.
+    let mut load_queue: VecDeque<u32> = VecDeque::with_capacity(fifo.len() + 1);
+    load_queue.push_back(arg0 as u32);
+    while let Some(word) = fifo.pop_front() {
+        load_queue.push_back(word.word as u32);
+    }
+
+    let mut exec = Mme2Exec::new(start_inst);
+    let mut end_next = false;
+    let mut steps = 0u32;
+
+    loop {
+        if exec.ip >= total_insts || steps >= MAX_MME2_STEPS {
+            break;
+        }
+        steps += 1;
+
+        let base = exec.ip * 3;
+        let inst = Mme2Inst::decode(
+            code[base] as u32,
+            code[base + 1] as u32,
+            code[base + 2] as u32,
+        );
+        exec.next_ip = exec.ip + 1;
+
+        // Fetch LOAD0 / LOAD1 if referenced by any predicate, ALU, or output slot.
+        let has_load0 = inst.uses_reg(reg::LOAD0) || inst.uses_out(out_op::LOAD0);
+        let has_load1 = inst.uses_reg(reg::LOAD1) || inst.uses_out(out_op::LOAD1);
+        if has_load0 {
+            exec.load[0] = load_queue.pop_front().unwrap_or(0);
+        }
+        if has_load1 {
+            exec.load[1] = load_queue.pop_front().unwrap_or(0);
+        }
+
+        let pred = exec.load_pred(&inst);
+        let mut cond_branch_taken = false;
+
+        // Execute ALU0 and ALU1 against the pre-instruction register file
+        // (NVIDIA MMEv2 VLIW executes both ALU lanes in parallel, so ALU1 reads
+        // pre-instruction GPRs before ALU0's writeback commits, while dedicated
+        // carry/high-product forwarding still flows from ALU0 to ALU1).
+        let mut pending_writes: [(bool, u8, u32); 2] = [(false, 0, 0); 2];
+        for alu_idx in 0..2 {
+            if (pred & (1 << alu_idx)) == 0 {
+                continue;
+            }
+            let alu = inst.alu[alu_idx];
+            let x = exec.load_reg(&inst, Some(alu_idx), alu.src[0]);
+            let y = exec.load_reg(&inst, Some(alu_idx), alu.src[1]);
+
+            let mut res = 0u32;
+            match alu.op {
+                alu_op::ADD => {
+                    let (sum, carry) = x.overflowing_add(y);
+                    res = sum;
+                    exec.alu_carry = u32::from(carry);
+                }
+                alu_op::ADDC => {
+                    res = x.wrapping_add(y).wrapping_add(exec.alu_carry);
+                }
+                alu_op::SUB => {
+                    let (diff, borrow) = x.overflowing_sub(y);
+                    res = diff;
+                    exec.alu_carry = u32::from(borrow);
+                }
+                alu_op::SUBB => {
+                    res = x.wrapping_sub(y).wrapping_sub(exec.alu_carry);
+                }
+                alu_op::MUL => {
+                    let prod = (i64::from(x as i32)).wrapping_mul(i64::from(y as i32)) as u64;
+                    res = prod as u32;
+                    exec.alu_carry = (prod >> 32) as u32;
+                }
+                alu_op::MULH => {
+                    res = exec.alu_carry;
+                }
+                alu_op::MULU => {
+                    let prod = u64::from(x).wrapping_mul(u64::from(y));
+                    res = prod as u32;
+                    exec.alu_carry = (prod >> 32) as u32;
+                }
+                alu_op::EXTENDED => {
+                    // Barrier synchronizing MME_DMA_READ_FIFOED into the load FIFO.
+                    if shared.dma_read_fifo_count > 0 {
+                        let count = shared.dma_read_fifo_count as usize;
+                        shared.dma_read_fifo_count = 0;
+                        let base_va = shared.mem_addr();
+                        state.sync_dma_read(base_va, (count as u64) * 4, shared);
+                        if let Some(mm) = memory {
+                            let mut preview = [0u32; 4];
+                            // Push in reverse onto front so DMA words are consumed next in order.
+                            for i in (0..count).rev() {
+                                let va = base_va.wrapping_add((i as u64) * 4);
+                                let word = if mm.is_mapped(va) {
+                                    // SAFETY: Verified mapped 32-bit word in GPU memory.
+                                    unsafe { mm.read_val::<u32>(va, false) }
+                                } else {
+                                    0
+                                };
+                                if i < 4 {
+                                    preview[i] = word;
+                                }
+                                load_queue.push_front(word);
+                            }
+                            if crate::frame_dump::is_active() {
+                                eprintln!(
+                                    "[frame-dump] MME_DMA_READ_FIFOED va={base_va:#x} cnt={count} words={:#x?}",
+                                    &preview[..count.min(4)]
+                                );
+                            }
+                        }
+                    }
+                }
+                alu_op::CLZ => {
+                    res = x.leading_zeros();
+                }
+                alu_op::SLL => {
+                    res = x << (y & 31);
+                }
+                alu_op::SRL => {
+                    res = x >> (y & 31);
+                }
+                alu_op::SRA => {
+                    res = ((x as i32) >> (y & 31)) as u32;
+                }
+                alu_op::AND => {
+                    res = x & y;
+                }
+                alu_op::NAND => {
+                    res = !(x & y);
+                }
+                alu_op::OR => {
+                    res = x | y;
+                }
+                alu_op::XOR => {
+                    res = x ^ y;
+                }
+                alu_op::MERGE => {
+                    let immed = inst.imm[alu_idx];
+                    let dst_pos = u32::from((immed >> 10) & 0x3F);
+                    let bits = u32::from((immed >> 5) & 0x1F);
+                    let src_pos = u32::from(immed & 0x1F);
+                    let mask = if bits == 0 { 0 } else { (1u32 << bits) - 1 };
+                    if dst_pos < 32 {
+                        let extracted = (y >> src_pos) & mask;
+                        res = (x & !(mask << dst_pos)) | (extracted << dst_pos);
+                    } else {
+                        res = x;
+                    }
+                }
+                alu_op::SLT | alu_op::SLTU | alu_op::SLE | alu_op::SLEU | alu_op::SEQ => {
+                    res = if eval_cond(alu.op, x, y) { u32::MAX } else { 0 };
+                }
+                alu_op::STATE => {
+                    let reg_byte_off = i32::from(x.wrapping_add(y) as u16) * 4;
+                    res = state.read(reg_byte_off) as u32;
+                }
+                alu_op::LOOP => {
+                    let span = usize::from(inst.imm[alu_idx]);
+                    if x == 0 {
+                        // Zero iterations: skip the loop body.
+                        exec.next_ip = exec.ip.wrapping_add(span);
+                    } else {
+                        exec.loop_count = x - 1;
+                        exec.loop_start = exec.ip;
+                        exec.loop_end = exec.ip.saturating_add(span).saturating_sub(1);
+                    }
+                }
+                alu_op::JAL => {
+                    let offset = usize::from(inst.imm[alu_idx] & 0x7FFF);
+                    exec.next_ip = exec.ip.wrapping_add(offset);
+                }
+                alu_op::BLT | alu_op::BLTU | alu_op::BLE | alu_op::BLEU | alu_op::BEQ => {
+                    let expect = (inst.imm[alu_idx] & 0x8000) != 0;
+                    if eval_cond(alu.op, x, y) == expect {
+                        cond_branch_taken = true;
+                        let offset = sign_extend_13(inst.imm[alu_idx]);
+                        if (offset as u16) == 0xF000 {
+                            exec.stop = true;
+                        } else {
+                            let target = (exec.ip as isize).wrapping_add(offset as isize);
+                            if target >= 0 {
+                                exec.next_ip = target as usize;
+                            } else {
+                                exec.stop = true;
+                            }
+                        }
+                    }
+                }
+                alu_op::DREAD => {
+                    res = shared.dram_read(x);
+                }
+                alu_op::DWRITE => {
+                    shared.dram_write(x, y);
+                }
+                _ => {}
+            }
+
+            exec.alu_res[alu_idx] = res;
+            pending_writes[alu_idx] = (true, alu.dst, res);
+        }
+        for &(valid, dst, val) in &pending_writes {
+            if valid {
+                exec.store_reg(dst, val);
+            }
+        }
+
+        // Execute OUT0 and OUT1.
+        for out_idx in 0..2 {
+            if (pred & (1 << (out_idx + 2))) == 0 {
+                continue;
+            }
+            let out = inst.out[out_idx];
+            if out.mthd != out_op::NONE {
+                let data = exec.load_out(&inst, out.mthd);
+                exec.mthd_byte = ((data & 0xFFF) << 2) as u16;
+                exec.mthd_inc = ((data >> 12) & 0xF) as u8;
+            }
+            if out.emit != out_op::NONE {
+                let data = exec.load_out(&inst, out.emit) as i32;
+                let byte_off = i32::from(exec.mthd_byte);
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_METHOD_TRACE").is_some()) {
+                    eprintln!(
+                        "[mme2-emit] ip={:#x} off={byte_off:#x} data={:#x}",
+                        exec.ip, data as u32
+                    );
+                }
+                if !shared.handle_dma_method(byte_off, data, state, memory, sync) {
+                    state.write(byte_off, data);
+                }
+                exec.mthd_byte = exec.mthd_byte.wrapping_add(u16::from(exec.mthd_inc) * 4);
+            }
+        }
+
+        if end_next || exec.stop {
+            break;
+        }
+        // In Ampere MMEv2 hardware, `end_next` on a conditional branch only
+        // applies on the fall-through path (e.g. a loop-closing BNE with
+        // `end_next=true` continues looping while taken and exits via the
+        // delay slot once the branch is not taken).
+        if !cond_branch_taken {
+            end_next = inst.end_next;
+        }
+
+        if exec.loop_count > 0 && exec.ip == exec.loop_end {
+            exec.loop_count -= 1;
+            exec.next_ip = exec.loop_start + 1;
+        }
+
+        exec.ip = exec.next_ip;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingState {
+        writes: Vec<(i32, i32)>,
+        regs: std::collections::HashMap<i32, i32>,
+    }
+
+    impl RecordingState {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                regs: std::collections::HashMap::new(),
+            }
+        }
+    }
+
+    impl IDeviceState for RecordingState {
+        fn read(&self, offset: i32) -> i32 {
+            self.regs.get(&offset).copied().unwrap_or(0)
+        }
+        fn write(&mut self, offset: i32, data: i32) {
+            self.writes.push((offset, data));
+            self.regs.insert(offset, data);
+        }
+    }
+
+    impl Mme2Target for RecordingState {}
+
+    #[test]
+    fn decodes_live_ampere_nop_and_end_next() {
+        let nop_end = Mme2Inst::decode(0x0000_0003, 0x18c0_0000, 0x318c_0301);
+        assert!(nop_end.end_next);
+        assert_eq!(nop_end.pred_mode, 0);
+        assert_eq!(nop_end.pred, reg::ZERO);
+        assert_eq!(nop_end.alu[0].op, alu_op::ADD);
+        assert_eq!(nop_end.alu[0].dst, reg::ZERO);
+        assert_eq!(nop_end.alu[0].src, [reg::ZERO, reg::ZERO]);
+
+        let nop = Mme2Inst::decode(0x0000_0003, 0x18c0_0000, 0x318c_0300);
+        assert!(!nop.end_next);
+    }
+
+    #[test]
+    fn executes_predicated_merge_branch_and_dwrite() {
+        // Real 8-instruction Ampere MMEv2 sequence: selects bit 0/4/6/8 of R2
+        // based on R0 and bits 5/7 of R2, emits method 0x11F0, and DWRITEs R2 to dram[0x545].
+        let code: Vec<i32> = [
+            0x0000_0003u32,
+            0x18c0_0001,
+            0x700c_7700, // 0: BEQ r0, 0 -> +5 if r0 != 0
+            0x0000_0094,
+            0x5804_0008,
+            0x0580_c300, // 1: r1=bit0(r2), r0=bit5(r2)
+            0x0000_009c,
+            0x5804_0009,
+            0x0580_c00e, // 2: pred FUUU(r0): r1=bit4(r2), r0=bit7(r2)
+            0x0000_0003,
+            0x18c0_0009,
+            0x8580_c004, // 3: pred FFFF(r0): r1=bit6(r2)
+            0x0000_0003,
+            0x18c0_2000,
+            0xb18c_6300, // 4: JAL +2 -> 6
+            0x0000_0003,
+            0x18c0_000a,
+            0x0580_c300, // 5: r1=bit8(r2)
+            0x0034_1514,
+            0x59c7_c11f,
+            0x301c_0301, // 6: end_next; emit(0x11F0, r1); DWRITE(0x545, r2)
+            0x0000_0003,
+            0x18c0_0000,
+            0x318c_0300, // 7: delay slot NOP
+        ]
+        .iter()
+        .map(|&w| w as i32)
+        .collect();
+
+        let mut shared = Mme2SharedState::new();
+        let mut state = RecordingState::new();
+        let mut fifo = VecDeque::new();
+        execute_mme2(&code, 0, 0, &mut fifo, &mut shared, &mut state, None, None);
+        assert_eq!(state.writes, vec![(0x11F0, 0)]);
+        assert_eq!(shared.dram_read(0x545), 0);
+    }
+
+    #[test]
+    fn vliw_alu1_reads_pre_instruction_register_written_by_alu0() {
+        // Mirrors NVN2 BindConstantBuffer ip=0x27:
+        //   r0 = 0x520; r1 = 0x480;
+        //   ALU0: ADD r0, r1, IMM(1)  |  ALU1: DREAD r5, r0, ZERO
+        // ALU1 must read dram[0x520] (old r0), NOT dram[0x481] (new r0).
+        let mut shared = Mme2SharedState::new();
+        shared.dram_write(0x520, 0x1234_5678);
+        shared.dram_write(0x481, 0xDEAD_BEEF);
+
+        let pack = |end: u32,
+                    a0_op: u32,
+                    a0_d: u32,
+                    a0_s0: u32,
+                    a0_s1: u32,
+                    imm0: u32,
+                    a1_op: u32,
+                    a1_d: u32,
+                    a1_s0: u32,
+                    a1_s1: u32,
+                    imm1: u32,
+                    o0_m: u32,
+                    o0_e: u32|
+         -> [i32; 3] {
+            let bits: u128 = u128::from(end)
+                | (u128::from(a0_op) << 10)
+                | (u128::from(a0_d) << 15)
+                | (u128::from(a0_s0) << 20)
+                | (u128::from(a0_s1) << 25)
+                | (u128::from(imm0) << 30)
+                | (u128::from(a1_op) << 46)
+                | (u128::from(a1_d) << 51)
+                | (u128::from(a1_s0) << 56)
+                | (u128::from(a1_s1) << 61)
+                | (u128::from(imm1) << 66)
+                | (u128::from(o0_m) << 82)
+                | (u128::from(o0_e) << 85);
+            [
+                (bits >> 64) as u32 as i32,
+                (bits >> 32) as u32 as i32,
+                bits as u32 as i32,
+            ]
+        };
+
+        let mut code = Vec::new();
+        // 0: r0 = 0x520, r1 = 0x480
+        code.extend_from_slice(&pack(
+            0,
+            u32::from(alu_op::ADD),
+            0,
+            u32::from(reg::ZERO),
+            u32::from(reg::IMM),
+            0x520,
+            u32::from(alu_op::ADD),
+            1,
+            u32::from(reg::ZERO),
+            u32::from(reg::IMM),
+            0x480,
+            0,
+            0,
+        ));
+        // 1 (end_next): ALU0 r0 = r1 + 1; ALU1 r5 = dram[old r0]; emit(mthd=0x100<<2, ALU1)
+        code.extend_from_slice(&pack(
+            1,
+            u32::from(alu_op::ADD),
+            0,
+            1,
+            u32::from(reg::IMM),
+            1,
+            u32::from(alu_op::DREAD),
+            5,
+            0,
+            u32::from(reg::ZERO),
+            0x0100,
+            u32::from(out_op::IMM1),
+            u32::from(out_op::ALU1),
+        ));
+        // 2: delay slot emit r0 via mthd=0x101<<2
+        code.extend_from_slice(&pack(
+            0,
+            u32::from(alu_op::ADD),
+            u32::from(reg::ZERO),
+            0,
+            u32::from(reg::ZERO),
+            0x0101,
+            u32::from(alu_op::ADD),
+            u32::from(reg::ZERO),
+            u32::from(reg::ZERO),
+            u32::from(reg::ZERO),
+            0,
+            u32::from(out_op::IMM0),
+            u32::from(out_op::ALU0),
+        ));
+
+        let mut state = RecordingState::new();
+        let mut fifo = VecDeque::new();
+        execute_mme2(&code, 0, 0, &mut fifo, &mut shared, &mut state, None, None);
+        assert_eq!(state.writes, vec![(0x0400, 0x1234_5678), (0x0404, 0x0481)]);
+    }
+}

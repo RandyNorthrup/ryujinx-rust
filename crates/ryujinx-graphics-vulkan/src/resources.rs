@@ -97,6 +97,7 @@ static NEXT_ARRAY_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ImageArraySlot {
     pub(crate) image_view: vk::ImageView,
+    pub(crate) image: vk::Image,
     pub(crate) buffer_view: vk::BufferView,
     pub(crate) buffer_handle: ryujinx_graphics_gal::BufferHandle,
     pub(crate) is_buffer: bool,
@@ -193,6 +194,7 @@ impl ImageArray for VulkanImageArray {
                 if bv != vk::BufferView::null() || self.is_buffer {
                     ImageArraySlot {
                         image_view: vk::ImageView::null(),
+                        image: vk::Image::null(),
                         buffer_view: bv,
                         buffer_handle: bh,
                         is_buffer: true,
@@ -200,6 +202,7 @@ impl ImageArray for VulkanImageArray {
                 } else {
                     ImageArraySlot {
                         image_view: tex.storage_view(),
+                        image: tex.image(),
                         buffer_view: vk::BufferView::null(),
                         buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
                         is_buffer: false,
@@ -250,6 +253,7 @@ impl ImageArray for VulkanImageArray {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TextureArraySlot {
     pub(crate) image_view: vk::ImageView,
+    pub(crate) image: vk::Image,
     pub(crate) buffer_view: vk::BufferView,
     pub(crate) buffer_handle: ryujinx_graphics_gal::BufferHandle,
     pub(crate) sampler: vk::Sampler,
@@ -382,6 +386,7 @@ impl TextureArray for VulkanTextureArray {
         };
         let updates: Vec<(
             vk::ImageView,
+            vk::Image,
             vk::BufferView,
             ryujinx_graphics_gal::BufferHandle,
             bool,
@@ -390,10 +395,11 @@ impl TextureArray for VulkanTextureArray {
             .map(|tex| {
                 let (bv, bh) = tex.buffer_view_and_handle();
                 if bv != vk::BufferView::null() || self.is_buffer {
-                    (vk::ImageView::null(), bv, bh, true)
+                    (vk::ImageView::null(), vk::Image::null(), bv, bh, true)
                 } else {
                     (
                         tex.sampled_view(),
+                        tex.image(),
                         vk::BufferView::null(),
                         ryujinx_graphics_gal::BufferHandle::NULL,
                         false,
@@ -407,7 +413,7 @@ impl TextureArray for VulkanTextureArray {
             || updates
                 .iter()
                 .enumerate()
-                .any(|(offset, &(iv, bv, bh, is_buf))| {
+                .any(|(offset, &(iv, img, bv, bh, is_buf))| {
                     let idx = start + offset;
                     guard.3.get(&idx).map_or_else(
                         || iv != vk::ImageView::null() || bv != vk::BufferView::null(),
@@ -417,6 +423,7 @@ impl TextureArray for VulkanTextureArray {
                                 && prev.sampler == vk::Sampler::null();
                             next_empty
                                 || prev.image_view != iv
+                                || prev.image != img
                                 || prev.buffer_view != bv
                                 || prev.buffer_handle != bh
                                 || prev.is_buffer != is_buf
@@ -431,7 +438,7 @@ impl TextureArray for VulkanTextureArray {
         }
         let mut any_buf = guard.2;
         let slots = Arc::make_mut(&mut guard.3);
-        for (offset, (iv, bv, bh, is_buf)) in updates.into_iter().enumerate() {
+        for (offset, (iv, img, bv, bh, is_buf)) in updates.into_iter().enumerate() {
             let idx = start + offset;
             let sampler = slots.get(&idx).map_or(vk::Sampler::null(), |s| s.sampler);
             if iv == vk::ImageView::null()
@@ -447,6 +454,7 @@ impl TextureArray for VulkanTextureArray {
                     idx,
                     TextureArraySlot {
                         image_view: iv,
+                        image: img,
                         buffer_view: bv,
                         buffer_handle: bh,
                         sampler,
@@ -784,6 +792,7 @@ impl VulkanWindow {
     /// # Panics
     ///
     /// Panics if the internal state mutex is poisoned.
+    #[allow(clippy::too_many_lines)]
     pub fn present_texture_cropped(
         &self,
         texture: &VulkanTexture,
@@ -863,6 +872,12 @@ impl VulkanWindow {
                     }
                 }
             }
+            drop(st);
+            // Flush the active frame's command buffer asynchronously on every
+            // headless present (matching windowed swapchain submission) so
+            // multi-frame workloads (especially heavy Ampere compute/DLSS passes)
+            // never batch dozens of frames into one WDDM TDR-exceeding submit.
+            let _ = self.device.flush();
             return Ok(false);
         }
 

@@ -74,6 +74,27 @@ pub fn run_pass(
     }
 }
 
+/// Returns the index of the first texture coordinate in `tex_op.op.sources`,
+/// skipping any leading bindless handle, texture array index, and separate
+/// sampler array index operands.
+fn texture_coords_start_index(
+    resource_manager: &ResourceManager,
+    tex_op: &TextureOperation,
+    is_image: bool,
+) -> usize {
+    let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
+    let is_indexed =
+        resource_manager.is_array_of_textures_or_images(tex_op.set, tex_op.binding, is_image);
+    let is_separate_sampler_indexed = !is_image
+        && tex_op.sampler_binding >= 0
+        && resource_manager.is_array_of_textures_or_images(
+            tex_op.sampler_set,
+            tex_op.sampler_binding,
+            false,
+        );
+    usize::from(is_bindless || is_indexed) + usize::from(is_separate_sampler_indexed)
+}
+
 // ---------------------------------------------------------------------------
 // InsertTexelFetchScale
 // ---------------------------------------------------------------------------
@@ -92,7 +113,9 @@ fn insert_texel_fetch_scale(
     let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
     let int_coords = tex_op.flags.contains(TextureFlags::INT_COORDS);
     let is_image = is_image_instruction_with_scale(tex_op.op.inst);
-    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, is_image);
+    let is_indexed =
+        resource_manager.is_array_of_textures_or_images(tex_op.set, tex_op.binding, is_image);
+    let is_separate = tex_op.sampler_binding >= 0;
     let sampler_type = tex_op.sampler_type;
     let binding = tex_op.binding;
     let inst = tex_op.op.inst;
@@ -100,6 +123,7 @@ fn insert_texel_fetch_scale(
     if (is_image || (inst == Instruction::TEXTURE_SAMPLE && int_coords))
         && !is_bindless
         && !is_indexed
+        && !is_separate
         && stage.supports_render_scale()
         && type_supports_scale(sampler_type)
     {
@@ -177,7 +201,9 @@ fn insert_texture_size_unscale(
 ) -> usize {
     let tex_op = block.operations[idx].as_texture_op().unwrap();
     let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
-    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, false);
+    let is_indexed =
+        resource_manager.is_array_of_textures_or_images(tex_op.set, tex_op.binding, false);
+    let is_separate = tex_op.sampler_binding >= 0;
     let inst = tex_op.op.inst;
     let index_val = tex_op.op.index;
     let sampler_type = tex_op.sampler_type;
@@ -187,6 +213,7 @@ fn insert_texture_size_unscale(
         || index_val >= 2
         || is_bindless
         || is_indexed
+        || is_separate
         || !stage.supports_render_scale()
         || !type_supports_scale(sampler_type)
     {
@@ -251,10 +278,12 @@ fn insert_coord_normalization(
 ) -> usize {
     let tex_op = block.operations[idx].as_texture_op().unwrap();
     let is_bindless = tex_op.flags.contains(TextureFlags::BINDLESS);
-    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, false);
+    let is_indexed =
+        resource_manager.is_array_of_textures_or_images(tex_op.set, tex_op.binding, false);
+    let is_separate = tex_op.sampler_binding >= 0;
     let binding = tex_op.binding;
 
-    if is_bindless || is_indexed {
+    if is_bindless || is_indexed || is_separate {
         return idx;
     }
 
@@ -370,14 +399,15 @@ fn insert_coord_gather_bias(
         return idx;
     }
 
-    let is_indexed = resource_manager.is_array_of_textures_or_images(tex_op.binding, false);
+    let is_indexed =
+        resource_manager.is_array_of_textures_or_images(tex_op.set, tex_op.binding, false);
     let sampler_type = tex_op.sampler_type;
     let format = tex_op.format;
     let flags = tex_op.flags;
     let set = tex_op.set;
     let binding = tex_op.binding;
     let coords_count = sampler_type.dimensions() as usize;
-    let coords_index = usize::from(is_bindless || is_indexed);
+    let coords_index = texture_coords_start_index(resource_manager, tex_op, false);
 
     let base_type = SamplerType::from_bits(sampler_type.bits() & SamplerType::MASK);
     let norm_coords_count = if base_type == SamplerType::TEXTURE_CUBE {
@@ -533,6 +563,8 @@ fn extract_and_replace_offsets(
     let flags = tex_op.flags;
     let set = tex_op.set;
     let binding = tex_op.binding;
+    let sampler_set = tex_op.sampler_set;
+    let sampler_binding = tex_op.sampler_binding;
     let component_index = tex_op.op.index;
 
     let is_gather = flags.contains(TextureFlags::GATHER);
@@ -544,7 +576,8 @@ fn extract_and_replace_offsets(
     let is_multisample = (sampler_type.bits() & SamplerType::MULTISAMPLE.bits()) != 0;
     let is_shadow = (sampler_type.bits() & SamplerType::SHADOW.bits()) != 0;
     let coords_count = sampler_type.dimensions() as usize;
-    let is_indexed = resource_manager.is_array_of_textures_or_images(binding, false);
+    let is_indexed = resource_manager.is_array_of_textures_or_images(set, binding, false);
+    let coords_index = texture_coords_start_index(resource_manager, tex_op, false);
 
     let offsets_count = if has_offsets {
         coords_count * 4
@@ -559,7 +592,7 @@ fn extract_and_replace_offsets(
     let all_sources: Vec<Operand> = tex_op.op.sources.clone();
     let dests: Vec<Operand> = tex_op.op.dests.clone();
 
-    let mut copy_count = usize::from(is_bindless || is_indexed);
+    let mut copy_count = coords_index;
     let lod_sources: Vec<Operand> = all_sources[..copy_count + coords_count].to_vec();
     copy_count += coords_count;
     if is_array {
@@ -608,7 +641,6 @@ fn extract_and_replace_offsets(
         src_idx += 1;
     }
 
-    let coords_index = usize::from(is_bindless || is_indexed);
     let bindless_handle = if is_bindless || is_indexed {
         Some(sources[0])
     } else {
@@ -670,7 +702,7 @@ fn extract_and_replace_offsets(
                 new_sources[coords_index + index] = coord_plus_offset;
             }
 
-            let new_tex_op = TextureOperation::new(
+            let mut new_tex_op = TextureOperation::new(
                 Instruction::TEXTURE_SAMPLE,
                 sampler_type,
                 format,
@@ -681,6 +713,8 @@ fn extract_and_replace_offsets(
                 vec![dests[dest_index]],
                 new_sources.clone(),
             );
+            new_tex_op.sampler_set = sampler_set;
+            new_tex_op.sampler_binding = sampler_binding;
             dest_index += 1;
 
             block
@@ -726,6 +760,8 @@ fn extract_and_replace_offsets(
                     flags,
                     set,
                     binding,
+                    sampler_set,
+                    sampler_binding,
                     &lod_sources,
                     bindless_handle,
                     coords_count,
@@ -764,7 +800,7 @@ fn extract_and_replace_offsets(
             }
         }
 
-        let new_tex_op = TextureOperation::new(
+        let mut new_tex_op = TextureOperation::new(
             Instruction::TEXTURE_SAMPLE,
             sampler_type,
             format,
@@ -775,6 +811,8 @@ fn extract_and_replace_offsets(
             dests,
             sources,
         );
+        new_tex_op.sampler_set = sampler_set;
+        new_tex_op.sampler_binding = sampler_binding;
 
         block
             .operations
@@ -966,6 +1004,8 @@ fn insert_texture_lod(
     flags: TextureFlags,
     set: i32,
     binding: i32,
+    sampler_set: i32,
+    sampler_binding: i32,
     lod_sources: &[Operand],
     bindless_handle: Option<Operand>,
     coords_count: usize,
@@ -973,20 +1013,22 @@ fn insert_texture_lod(
 ) -> Vec<Operand> {
     let lod = if stage == ShaderStage::Fragment {
         let lod_var = emitter_context::local();
-        block.operations.insert(
-            *cur,
-            IrNode::TextureOp(Box::new(TextureOperation::new(
-                Instruction::LOD,
-                sampler_type,
-                format,
-                flags,
-                set,
-                binding,
-                0,
-                vec![lod_var],
-                lod_sources.to_vec(),
-            ))),
+        let mut lod_op = TextureOperation::new(
+            Instruction::LOD,
+            sampler_type,
+            format,
+            flags,
+            set,
+            binding,
+            0,
+            vec![lod_var],
+            lod_sources.to_vec(),
         );
+        lod_op.sampler_set = sampler_set;
+        lod_op.sampler_binding = sampler_binding;
+        block
+            .operations
+            .insert(*cur, IrNode::TextureOp(Box::new(lod_op)));
         *cur += 1;
         lod_var
     } else {

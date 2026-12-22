@@ -103,6 +103,147 @@ impl RomFs {
         let end = start.checked_add(usize::try_from(file.size).ok()?)?;
         data.get(start..end)
     }
+
+    /// Synthesizes a valid flat root-directory `RomFS` image (with Nintendo
+    /// directory/file hash tables) from `(file_name, bytes)` entries.
+    ///
+    /// Leading `/` characters on `file_name` are stripped. Duplicate names are
+    /// ignored (first entry wins).
+    #[must_use]
+    pub fn build_flat(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut unique: Vec<(&[u8], &[u8])> = Vec::with_capacity(entries.len());
+        for &(raw_name, bytes) in entries {
+            let name = raw_name.trim_start_matches('/');
+            if name.is_empty() || name.contains('/') {
+                continue;
+            }
+            let nb = name.as_bytes();
+            if unique.iter().any(|(existing, _)| *existing == nb) {
+                continue;
+            }
+            unique.push((nb, bytes));
+        }
+
+        let dir_bucket_count = romfs_hash_table_size(1);
+        let file_bucket_count = romfs_hash_table_size(unique.len());
+
+        let mut dir_hash = vec![NONE; dir_bucket_count];
+        let root_hash = (romfs_calc_hash(0, &[]) as usize) % dir_bucket_count;
+        dir_hash[root_hash] = 0;
+
+        let mut file_meta_offs = Vec::with_capacity(unique.len());
+        let mut file_data_offs = Vec::with_capacity(unique.len());
+        let mut file_table_len = 0u32;
+        let mut data_cursor = 0u64;
+        for &(name, bytes) in &unique {
+            file_meta_offs.push(file_table_len);
+            file_data_offs.push(data_cursor);
+            let entry_sz = u32::try_from(FILE_ENTRY_FIXED + align4(name.len())).unwrap_or(0);
+            file_table_len = file_table_len.saturating_add(entry_sz);
+            data_cursor = data_cursor.saturating_add((bytes.len() as u64 + 15) & !15);
+        }
+
+        let mut file_hash = vec![NONE; file_bucket_count];
+        let mut hash_next = vec![NONE; unique.len()];
+        for (idx, &(name, _)) in unique.iter().enumerate() {
+            let h = (romfs_calc_hash(0, name) as usize) % file_bucket_count;
+            hash_next[idx] = file_hash[h];
+            file_hash[h] = file_meta_offs[idx];
+        }
+
+        let dir_hash_off = HEADER_SIZE as u64;
+        let dir_hash_size = (dir_bucket_count as u64) * 4;
+        let dir_meta_off = dir_hash_off + dir_hash_size;
+        let dir_meta_size = DIR_ENTRY_FIXED as u64;
+        let file_hash_off = dir_meta_off + dir_meta_size;
+        let file_hash_size = (file_bucket_count as u64) * 4;
+        let file_meta_off = file_hash_off + file_hash_size;
+        let file_meta_size = u64::from(file_table_len);
+        let data_off = (file_meta_off + file_meta_size + 15) & !15;
+        let total_size = usize::try_from(data_off.saturating_add(data_cursor)).unwrap_or(0);
+
+        let mut out = Vec::with_capacity(total_size);
+        out.extend_from_slice(&(HEADER_SIZE as u64).to_le_bytes());
+        out.extend_from_slice(&dir_hash_off.to_le_bytes());
+        out.extend_from_slice(&dir_hash_size.to_le_bytes());
+        out.extend_from_slice(&dir_meta_off.to_le_bytes());
+        out.extend_from_slice(&dir_meta_size.to_le_bytes());
+        out.extend_from_slice(&file_hash_off.to_le_bytes());
+        out.extend_from_slice(&file_hash_size.to_le_bytes());
+        out.extend_from_slice(&file_meta_off.to_le_bytes());
+        out.extend_from_slice(&file_meta_size.to_le_bytes());
+        out.extend_from_slice(&data_off.to_le_bytes());
+
+        for b in &dir_hash {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        // Root directory entry at offset 0.
+        let first_file_off = file_meta_offs.first().copied().unwrap_or(NONE);
+        out.extend_from_slice(&0u32.to_le_bytes()); // parent
+        out.extend_from_slice(&NONE.to_le_bytes()); // sibling
+        out.extend_from_slice(&NONE.to_le_bytes()); // first_child_dir
+        out.extend_from_slice(&first_file_off.to_le_bytes()); // first_child_file
+        out.extend_from_slice(&NONE.to_le_bytes()); // hash_next
+        out.extend_from_slice(&0u32.to_le_bytes()); // name_len
+
+        for b in &file_hash {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for (idx, &(name, bytes)) in unique.iter().enumerate() {
+            let sibling_off = file_meta_offs.get(idx + 1).copied().unwrap_or(NONE);
+            out.extend_from_slice(&0u32.to_le_bytes()); // parent = root
+            out.extend_from_slice(&sibling_off.to_le_bytes());
+            out.extend_from_slice(&file_data_offs[idx].to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hash_next[idx].to_le_bytes());
+            let name_len = u32::try_from(name.len()).unwrap_or(0);
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(name);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        let data_off_usize = usize::try_from(data_off).unwrap_or(out.len());
+        if out.len() < data_off_usize {
+            out.resize(data_off_usize, 0);
+        }
+        for &(_, bytes) in &unique {
+            out.extend_from_slice(bytes);
+            while out.len() % 16 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+}
+
+fn romfs_calc_hash(parent: u32, name: &[u8]) -> u32 {
+    let mut hash = parent ^ 0x075b_cd15;
+    for &b in name {
+        hash = hash.rotate_right(5) ^ u32::from(b);
+    }
+    hash
+}
+
+const fn romfs_hash_table_size(count: usize) -> usize {
+    if count < 3 {
+        3
+    } else if count < 19 {
+        count | 1
+    } else {
+        let mut n = count | 1;
+        while n % 2 == 0
+            || n % 3 == 0
+            || n % 5 == 0
+            || n % 7 == 0
+            || n % 11 == 0
+            || n % 13 == 0
+            || n % 17 == 0
+        {
+            n += 2;
+        }
+        n
+    }
 }
 
 /// Slices a `(offset, size)` table whose 64-bit offset/size live at the given
@@ -295,6 +436,25 @@ mod tests {
         assert_eq!(
             RomFs::read(&[0u8; 0x10]).unwrap_err(),
             super::RomFsError::Truncated,
+        );
+    }
+
+    #[test]
+    fn builds_flat_romfs_round_trip() {
+        let img = RomFs::build_flat(&[
+            ("/ShapeHigh.dat", b"shape-high"),
+            ("OunceTextureLowSRGB.dat", b"tex-low-srgb"),
+            ("/ShapeHigh.dat", b"duplicate-ignored"),
+        ]);
+        let parsed = RomFs::read(&img).expect("parse built RomFS");
+        assert_eq!(parsed.files().len(), 2);
+        assert_eq!(
+            parsed.open(&img, "/ShapeHigh.dat"),
+            Some(&b"shape-high"[..])
+        );
+        assert_eq!(
+            parsed.open(&img, "/OunceTextureLowSRGB.dat"),
+            Some(&b"tex-low-srgb"[..])
         );
     }
 }

@@ -117,9 +117,11 @@ impl IpcService for NifmGeneralService {
                 ServiceReply::ok(vec![])
             }
             // GetCurrentNetworkProfile(5) / GetNetworkProfile(6) -> buffer<NetworkProfileData, 0x1a, 0x17c>
-            5 | 6 => {
+            // GetCurrentNetworkProfileV2(101) [Switch 2] -> buffer<NetworkProfileDataV2, 0x1a, 0x1b4>
+            5 | 6 | 101 => {
                 let ip = detect_local_ipv4();
-                let mut profile = vec![0u8; 0x17C];
+                let size = if ctx.command_id == 101 { 0x1B4 } else { 0x17C };
+                let mut profile = vec![0u8; size];
                 let name = b"RyujinxNetwork";
                 // UUID at 0x00..0x10, Name at 0x10..0x50
                 profile[0] = 0x52;

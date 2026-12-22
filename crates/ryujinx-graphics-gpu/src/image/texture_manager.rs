@@ -92,6 +92,11 @@ pub struct TextureManager<R: Renderer + 'static> {
     /// Cross-thread flag set by `MemoryManager` unmap/remap callbacks so
     /// guest-programmed pool addresses are re-translated on the next commit.
     reload_pools_flag: Arc<AtomicBool>,
+    /// Temporary `RYUJINX_FRAME_DUMP` tracking for the active graphics pass.
+    dump_gfx_draws: u32,
+    dump_gfx_mesh_draws: u32,
+    dump_gfx_shaders: Vec<(u64, u64, bool)>,
+    dump_gfx_state: String,
 }
 
 impl<R: Renderer + 'static> Default for TextureManager<R> {
@@ -119,6 +124,159 @@ impl<R: Renderer + 'static> TextureManager<R> {
             clip_region_height: 0,
             render_target_scale: 1.0,
             reload_pools_flag: Arc::new(AtomicBool::new(false)),
+            dump_gfx_draws: 0,
+            dump_gfx_mesh_draws: 0,
+            dump_gfx_shaders: Vec::new(),
+            dump_gfx_state: String::new(),
+        }
+    }
+
+    /// Records a draw or clear into the currently bound render targets during `RYUJINX_FRAME_DUMP`.
+    pub fn frame_dump_record_draw(&mut self, vs_or_mesh_va: u64, fs_va: u64, is_mesh: bool) {
+        if is_mesh {
+            crate::frame_dump::notify_mesh_draw();
+        }
+        if !crate::frame_dump::is_active() {
+            return;
+        }
+        self.dump_gfx_draws = self.dump_gfx_draws.saturating_add(1);
+        if is_mesh {
+            self.dump_gfx_mesh_draws = self.dump_gfx_mesh_draws.saturating_add(1);
+        }
+        let key = (vs_or_mesh_va, fs_va, is_mesh);
+        if self.dump_gfx_shaders.len() < 16 && !self.dump_gfx_shaders.contains(&key) {
+            self.dump_gfx_shaders.push(key);
+        }
+    }
+
+    /// Dumps per-draw stats for 1920x1080 render targets during `RYUJINX_FRAME_DUMP`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_dump_1080p_draw(
+        &self,
+        vs_va: u64,
+        fs_va: u64,
+        count: i32,
+        indexed: bool,
+        blend0: &ryujinx_graphics_gal::BlendDescriptor,
+        cwm0: u32,
+    ) -> bool {
+        if !crate::frame_dump::is_active() {
+            return false;
+        }
+        let Some(rt0) = self.rt_colors[0].as_ref() else {
+            return false;
+        };
+        let info = rt0.info();
+        if info.width != 1920 || info.height != 1080 {
+            return false;
+        }
+        let draw_n = self.dump_gfx_draws;
+        if draw_n > 20 {
+            return false;
+        }
+        eprintln!(
+            "[fd-1080p] draw #{draw_n} V:{vs_va:#x} F:{fs_va:#x} idx={indexed} cnt={count} blend0=(en={} cop={:?} csrc={:?} cdst={:?} aop={:?} asrc={:?} adst={:?} const=({:.2},{:.2},{:.2},{:.2})) cwm0={cwm0:#x}",
+            blend0.enable,
+            blend0.color_op,
+            blend0.color_src_factor,
+            blend0.color_dst_factor,
+            blend0.alpha_op,
+            blend0.alpha_src_factor,
+            blend0.alpha_dst_factor,
+            blend0.blend_constant.red,
+            blend0.blend_constant.green,
+            blend0.blend_constant.blue,
+            blend0.blend_constant.alpha,
+        );
+        self.graphics.dump_bound_fragment_textures(draw_n);
+        crate::frame_dump::dump_texture(900 + u64::from(draw_n), "rt1080", rt0, false);
+        true
+    }
+
+    /// Records a draw plus pipeline state summary during `RYUJINX_FRAME_DUMP`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_dump_record_draw_state(
+        &mut self,
+        vs_or_mesh_va: u64,
+        fs_va: u64,
+        is_mesh: bool,
+        cwm0: u32,
+        depth_test: bool,
+        depth_write: bool,
+        depth_func: ryujinx_graphics_gal::CompareOp,
+        blend0: bool,
+    ) {
+        self.frame_dump_record_draw(vs_or_mesh_va, fs_va, is_mesh);
+        if crate::frame_dump::is_active() && self.dump_gfx_state.is_empty() {
+            self.dump_gfx_state = format!(
+                "cwm0={cwm0:#x} depth=({depth_test},{depth_write},{depth_func:?}) blend0={blend0}"
+            );
+        }
+    }
+
+    /// Flushes and dumps the currently bound graphics render targets during `RYUJINX_FRAME_DUMP`.
+    pub fn frame_dump_flush_gfx(&mut self) {
+        if self.dump_gfx_draws == 0 {
+            return;
+        }
+        let pass_id = crate::frame_dump::next_pass_id();
+        let sh_list: Vec<String> = self
+            .dump_gfx_shaders
+            .iter()
+            .map(|(v, f, m)| {
+                if *m {
+                    format!("M:{v:#x}/F:{f:#x}")
+                } else {
+                    format!("V:{v:#x}/F:{f:#x}")
+                }
+            })
+            .collect();
+        eprintln!(
+            "[frame-dump] PASS #{pass_id} GFX draws={} mesh={} {} shaders=[{}]",
+            self.dump_gfx_draws,
+            self.dump_gfx_mesh_draws,
+            self.dump_gfx_state,
+            sh_list.join(", ")
+        );
+        let save_png = std::env::var_os("RYUJINX_FRAME_DUMP_NOPNG").is_none();
+        for (idx, rt) in self.rt_colors.iter().enumerate() {
+            if let Some(tex) = rt {
+                crate::frame_dump::dump_texture(pass_id, &format!("rt{idx}"), tex, save_png);
+            }
+        }
+        if let Some(ds) = &self.rt_depth_stencil {
+            crate::frame_dump::dump_texture(pass_id, "depth", ds, false);
+        }
+        self.dump_gfx_draws = 0;
+        self.dump_gfx_mesh_draws = 0;
+        self.dump_gfx_shaders.clear();
+        self.dump_gfx_state.clear();
+    }
+
+    /// Dumps storage images written by a compute dispatch during `RYUJINX_FRAME_DUMP`.
+    pub fn frame_dump_flush_compute(&mut self, shader_va: u64, grid: (i32, i32, i32)) {
+        let written = self.compute.take_last_written_images();
+        if !crate::frame_dump::is_active() {
+            return;
+        }
+        let pass_id = crate::frame_dump::next_pass_id();
+        if written.is_empty() {
+            eprintln!(
+                "[frame-dump] PASS #{pass_id} CS-NOIMG shader={shader_va:#x} grid=({},{},{})",
+                grid.0, grid.1, grid.2
+            );
+            return;
+        }
+        eprintln!(
+            "[frame-dump] PASS #{pass_id} CS shader={shader_va:#x} grid=({},{},{}) imgs={}",
+            grid.0,
+            grid.1,
+            grid.2,
+            written.len()
+        );
+        let save_png = std::env::var_os("RYUJINX_FRAME_DUMP_NOPNG").is_none();
+        for (idx, tex) in written.iter().enumerate() {
+            crate::frame_dump::dump_texture(pass_id, &format!("cs_img{idx}"), tex, save_png);
         }
     }
 
@@ -302,6 +460,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
         };
 
         if !same_texture {
+            if self.dump_gfx_draws > 0 {
+                self.frame_dump_flush_gfx();
+            }
             if self.rt_colors_bound[index] {
                 if let Some(current) = &self.rt_colors[index] {
                     current.signal_modifying(false);
@@ -347,6 +508,9 @@ impl<R: Renderer + 'static> TextureManager<R> {
         };
 
         if !same_texture {
+            if self.dump_gfx_draws > 0 {
+                self.frame_dump_flush_gfx();
+            }
             if self.rt_ds_bound {
                 if let Some(current) = &self.rt_depth_stencil {
                     current.signal_modifying(false);
@@ -896,6 +1060,7 @@ mod tests {
             gob_blocks_in_y: 1,
             gob_blocks_in_z: 1,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
             target: Target::Texture2D,
             format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
             depth_stencil_mode: DepthStencilMode::Depth,

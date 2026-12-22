@@ -12,9 +12,9 @@ use crate::translation::feature_flags::FeatureFlags;
 use crate::translation::target::TargetLanguage;
 use crate::translation::transform_context::TransformContext;
 use crate::translation::transforms::{
-    draw_parameters_replace, force_precise_enable, geometry_to_compute, shared_atomic_signed_cas,
-    shared_store_small_int_cas, shuffle_pass, texture_pass, vector_component_select,
-    vertex_to_compute,
+    draw_parameters_replace, force_precise_enable, geometry_to_compute, hmma_pass,
+    shared_atomic_signed_cas, shared_store_small_int_cas, shuffle_pass, texture_pass,
+    vector_component_select, vertex_to_compute,
 };
 
 /// Runs all enabled transform passes over the shader IR in `ctx`.
@@ -77,6 +77,11 @@ pub fn run_pass(ctx: &mut TransformContext<'_>) {
         for blk_index in 0..ctx.blocks.len() {
             shared_atomic_signed_cas::run_pass(ctx.hfm, &mut ctx.blocks[blk_index]);
         }
+    }
+
+    // HmmaPass: lower Ampere HMMA/IMMA warp-matrix ops to shared helpers.
+    for blk_index in 0..ctx.blocks.len() {
+        hmma_pass::run_pass(ctx.hfm, ctx.gpu_accessor, &mut ctx.blocks[blk_index]);
     }
 
     // ShufflePass: when shuffle operations present.

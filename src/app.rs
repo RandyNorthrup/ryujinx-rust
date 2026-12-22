@@ -12,7 +12,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliVramMode};
 use crate::config::{EmulatorConfig, VramUsageModeConfig, install_firmware, install_keys};
-use crate::emulator::{CliOverrides, LaunchOptions, run_headless, scan_game_library};
+use crate::emulator::{
+    CliOverrides, LaunchOptions, run_headless, scan_game_library, verify_rom_package,
+};
 use crate::gui::run_gui;
 use crate::test_harness::{InputScript, TestHarnessConfig};
 use crate::window::run_windowed;
@@ -24,6 +26,7 @@ use crate::window::run_windowed;
 ///
 /// Returns an error if configuration, installation, ROM loading, or UI/window
 /// execution fails.
+#[allow(clippy::too_many_lines)]
 pub fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -63,6 +66,43 @@ pub fn run() -> Result<()> {
             dest.display()
         );
         return Ok(());
+    }
+
+    if let Some(ref rom_to_verify) = args.verify_rom {
+        let keys_dir = config.resolve_keys_dir(&data_dir, args.keys.as_deref());
+        let report = verify_rom_package(rom_to_verify, keys_dir.as_deref())?;
+        println!("ROM Path:   {}", report.path.display());
+        println!("Format:     {}", report.format);
+        println!("Size:       {} bytes", report.file_size);
+        println!(
+            "Magic:      {}",
+            if report.magic_valid { "OK" } else { "INVALID" }
+        );
+        if let Some(toc_ok) = report.toc_hash_valid {
+            println!(
+                "NUP TOC:    {}",
+                if toc_ok { "SHA-256 OK" } else { "MISMATCH" }
+            );
+        }
+        if let Some(pkgs) = report.nup_package_count {
+            println!("Packages:   {pkgs}");
+        }
+        if let Some(ref meta) = report.metadata {
+            println!("Title ID:   {:016x}", meta.title_id);
+            println!("Title Name: {}", meta.name);
+            if !meta.display_version.is_empty() {
+                println!("Version:    {}", meta.display_version);
+            }
+        }
+        println!("SHA-256:    {}", report.sha256_hex);
+        if report.is_valid() {
+            println!("Status:     VERIFIED OK");
+            return Ok(());
+        }
+        for issue in &report.issues {
+            eprintln!("Issue:      {issue}");
+        }
+        anyhow::bail!("ROM verification failed for {}", report.path.display());
     }
 
     if args.list_games {
@@ -193,5 +233,12 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
-    run_gui(data_dir, config, args.rom_dirs, args.keys, args.firmware)
+    run_gui(
+        data_dir,
+        config,
+        args.rom_dirs,
+        args.keys,
+        args.firmware,
+        args.big_picture,
+    )
 }

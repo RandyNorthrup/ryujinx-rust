@@ -35,8 +35,8 @@ use super::inst_emit_simd_helper::{
     emit_saturating_unary_op_sx, emit_scalar_binary_op_zx, emit_scalar_unary_op_sx,
     emit_ssse3_vector_pairwise_op, emit_vector_across_vector_op_sx,
     emit_vector_across_vector_op_zx, emit_vector_binary_op_by_elem_zx, emit_vector_binary_op_sx,
-    emit_vector_binary_op_zx, emit_vector_extract, emit_vector_extract_zx, emit_vector_insert,
-    emit_vector_long_across_vector_op_sx, emit_vector_long_across_vector_op_zx,
+    emit_vector_binary_op_zx, emit_vector_extract, emit_vector_extract_sx, emit_vector_extract_zx,
+    emit_vector_insert, emit_vector_long_across_vector_op_sx, emit_vector_long_across_vector_op_zx,
     emit_vector_pairwise_op_sx, emit_vector_pairwise_op_zx, emit_vector_ternary_op_by_elem_zx,
     emit_vector_ternary_op_sx, emit_vector_ternary_op_zx, emit_vector_unary_op_sx,
     emit_vector_widen_binary_op_by_elem_sx, emit_vector_widen_binary_op_by_elem_zx,
@@ -2416,4 +2416,197 @@ pub fn emit_usubw_v(ctx: &mut ArmEmitterContext) {
     } else {
         emit_vector_widen_rm_binary_op_zx(ctx, |ctx, op1, op2| ctx.ctx.subtract(op1, op2));
     }
+}
+
+// =========================================================================
+// Public emitters -- ARMv8.2 FEAT_DotProd (SDOT / UDOT)
+// =========================================================================
+
+fn emit_dot_prod(ctx: &mut ArmEmitterContext, signed: bool, by_elem: bool) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let rm = op.simd_rm();
+    let elem_idx = if by_elem { op.simd_index() } else { 0 };
+    let lanes = if op.register_size() == RegisterSize::Simd128 {
+        4u32
+    } else {
+        2u32
+    };
+
+    let mut res = ctx.ctx.vector_zero();
+    for lane in 0..lanes {
+        let mut acc = emit_vector_extract(ctx, rd, lane, 2, signed);
+        let m_lane = if by_elem { elem_idx } else { lane };
+        for k in 0..4u32 {
+            let ne = emit_vector_extract(ctx, rn, lane * 4 + k, 0, signed);
+            let me = emit_vector_extract(ctx, rm, m_lane * 4 + k, 0, signed);
+            let prod = ctx.ctx.multiply(ne, me);
+            acc = ctx.ctx.add(acc, prod);
+        }
+        res = emit_vector_insert(ctx, res, acc, lane, 2);
+    }
+
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
+/// Emits the `SDOT` (vector) instruction (`FEAT_DotProd`).
+pub fn emit_sdot_v(ctx: &mut ArmEmitterContext) {
+    emit_dot_prod(ctx, true, false);
+}
+
+/// Emits the `SDOT` (by element) instruction (`FEAT_DotProd`).
+pub fn emit_sdot_ve(ctx: &mut ArmEmitterContext) {
+    emit_dot_prod(ctx, true, true);
+}
+
+/// Emits the `UDOT` (vector) instruction (`FEAT_DotProd`).
+pub fn emit_udot_v(ctx: &mut ArmEmitterContext) {
+    emit_dot_prod(ctx, false, false);
+}
+
+/// Emits the `UDOT` (by element) instruction (`FEAT_DotProd`).
+pub fn emit_udot_ve(ctx: &mut ArmEmitterContext) {
+    emit_dot_prod(ctx, false, true);
+}
+
+// =========================================================================
+// Public emitters -- SQDMLAL / SQDMLSL / SQDMULL (vector & by-element)
+// =========================================================================
+
+#[derive(Clone, Copy)]
+enum SqdLongOp {
+    Mul,
+    Add,
+    Sub,
+}
+
+fn emit_sat_add64(ctx: &mut ArmEmitterContext, a: OperandId, b: OperandId) -> OperandId {
+    let sum = ctx.ctx.add(a, b);
+    let zero = ctx.ctx.const_i64(0);
+    let xor_a = ctx.ctx.bitwise_exclusive_or(a, sum);
+    let xor_b = ctx.ctx.bitwise_exclusive_or(b, sum);
+    let ovf_bits = ctx.ctx.bitwise_and(xor_a, xor_b);
+    let ovf = ctx.ctx.i_compare_less(ovf_bits, zero);
+    let neg_a = ctx.ctx.i_compare_less(a, zero);
+    let min64 = ctx.ctx.const_i64(i64::MIN);
+    let max64 = ctx.ctx.const_i64(i64::MAX);
+    let sat = ctx.ctx.conditional_select(neg_a, min64, max64);
+    ctx.ctx.conditional_select(ovf, sat, sum)
+}
+
+fn emit_sat_sub64(ctx: &mut ArmEmitterContext, a: OperandId, b: OperandId) -> OperandId {
+    let diff = ctx.ctx.subtract(a, b);
+    let zero = ctx.ctx.const_i64(0);
+    let xor_ab = ctx.ctx.bitwise_exclusive_or(a, b);
+    let xor_ad = ctx.ctx.bitwise_exclusive_or(a, diff);
+    let ovf_bits = ctx.ctx.bitwise_and(xor_ab, xor_ad);
+    let ovf = ctx.ctx.i_compare_less(ovf_bits, zero);
+    let neg_a = ctx.ctx.i_compare_less(a, zero);
+    let min64 = ctx.ctx.const_i64(i64::MIN);
+    let max64 = ctx.ctx.const_i64(i64::MAX);
+    let sat = ctx.ctx.conditional_select(neg_a, min64, max64);
+    ctx.ctx.conditional_select(ovf, sat, diff)
+}
+
+fn emit_sqd_long(ctx: &mut ArmEmitterContext, kind: SqdLongOp, by_elem: bool) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let rm = op.simd_rm();
+    let size = op.simd_size();
+    let reg_size = op.register_size();
+    let elem_idx = if by_elem { op.simd_index() } else { 0 };
+
+    let elems = 8u32 >> size;
+    let part = if reg_size == RegisterSize::Simd128 {
+        elems
+    } else {
+        0
+    };
+
+    let mut res = ctx.ctx.vector_zero();
+    for i in 0..elems {
+        let ne = emit_vector_extract_sx(ctx, rn, part + i, size);
+        let me = emit_vector_extract_sx(ctx, rm, if by_elem { elem_idx } else { part + i }, size);
+        let prod_raw = ctx.ctx.multiply(ne, me);
+
+        let val = if size == 1 {
+            // 16-bit -> 32-bit: 2 * n * m and d +/- 2*n*m both fit losslessly in i64.
+            let one = ctx.ctx.const_i32(1);
+            let prod = ctx.ctx.shift_left(prod_raw, one);
+            let raw = match kind {
+                SqdLongOp::Mul => prod,
+                SqdLongOp::Add => {
+                    let de = emit_vector_extract_sx(ctx, rd, i, 2);
+                    ctx.ctx.add(de, prod)
+                }
+                SqdLongOp::Sub => {
+                    let de = emit_vector_extract_sx(ctx, rd, i, 2);
+                    ctx.ctx.subtract(de, prod)
+                }
+            };
+            let min32 = ctx.ctx.const_i64(i64::from(i32::MIN));
+            let max32 = ctx.ctx.const_i64(i64::from(i32::MAX));
+            let too_lo = ctx.ctx.i_compare_less(raw, min32);
+            let clamped_lo = ctx.ctx.conditional_select(too_lo, min32, raw);
+            let too_hi = ctx.ctx.i_compare_greater(clamped_lo, max32);
+            ctx.ctx.conditional_select(too_hi, max32, clamped_lo)
+        } else {
+            // 32-bit -> 64-bit: only i32::MIN * i32::MIN == (1 << 62) overflows doubling.
+            let ovf_thresh = ctx.ctx.const_i64(1i64 << 62);
+            let is_ovf = ctx.ctx.i_compare_equal(prod_raw, ovf_thresh);
+            let one = ctx.ctx.const_i32(1);
+            let doubled = ctx.ctx.shift_left(prod_raw, one);
+            let max64 = ctx.ctx.const_i64(i64::MAX);
+            let prod = ctx.ctx.conditional_select(is_ovf, max64, doubled);
+            match kind {
+                SqdLongOp::Mul => prod,
+                SqdLongOp::Add => {
+                    let de = emit_vector_extract_sx(ctx, rd, i, 3);
+                    emit_sat_add64(ctx, de, prod)
+                }
+                SqdLongOp::Sub => {
+                    let de = emit_vector_extract_sx(ctx, rd, i, 3);
+                    emit_sat_sub64(ctx, de, prod)
+                }
+            }
+        };
+
+        res = emit_vector_insert(ctx, res, val, i, size + 1);
+    }
+
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
+/// Emits the `SQDMLAL` (vector) instruction.
+pub fn emit_sqdmlal_v(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Add, false);
+}
+
+/// Emits the `SQDMLAL` (by element) instruction.
+pub fn emit_sqdmlal_ve(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Add, true);
+}
+
+/// Emits the `SQDMLSL` (vector) instruction.
+pub fn emit_sqdmlsl_v(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Sub, false);
+}
+
+/// Emits the `SQDMLSL` (by element) instruction.
+pub fn emit_sqdmlsl_ve(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Sub, true);
+}
+
+/// Emits the `SQDMULL` (vector) instruction.
+pub fn emit_sqdmull_v(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Mul, false);
+}
+
+/// Emits the `SQDMULL` (by element) instruction.
+pub fn emit_sqdmull_ve(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Mul, true);
 }

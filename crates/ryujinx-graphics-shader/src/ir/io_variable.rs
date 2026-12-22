@@ -93,6 +93,8 @@ pub enum IoVariable {
     ViewportMask = 41,
     /// Sample ID (`gl_SampleID`).
     SampleId = 42,
+    /// Number of workgroups (`gl_NumWorkGroups`).
+    NumWorkgroups = 43,
 }
 
 impl IoVariable {
@@ -145,6 +147,7 @@ impl IoVariable {
             40 => Some(Self::ViewportIndex),
             41 => Some(Self::ViewportMask),
             42 => Some(Self::SampleId),
+            43 => Some(Self::NumWorkgroups),
             _ => None,
         }
     }

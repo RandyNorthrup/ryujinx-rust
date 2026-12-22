@@ -323,6 +323,14 @@ impl GpuAccessorTrait for DiskCacheGpuAccessor {
         self.base.query_host_supports_shader_barrier_divergence()
     }
 
+    fn query_host_supports_shader_float16(&self) -> bool {
+        self.base.query_host_supports_shader_float16()
+    }
+
+    fn query_host_supports_buffer_device_address(&self) -> bool {
+        self.base.query_host_supports_buffer_device_address()
+    }
+
     fn query_host_supports_shader_float64(&self) -> bool {
         self.base.query_host_supports_shader_float64()
     }

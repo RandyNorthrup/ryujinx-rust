@@ -14,7 +14,7 @@
     clippy::items_after_statements
 )]
 
-use crate::ir::Instruction;
+use crate::ir::{INSTRUCTION_COUNT, Instruction};
 use crate::translation::aggregate_type::AggregateType;
 
 /// Destination and source type info for one instruction.
@@ -26,8 +26,9 @@ struct InstInfo {
 
 /// Static type table indexed by instruction opcode.
 static INFO_TABLE: std::sync::LazyLock<Vec<InstInfo>> = std::sync::LazyLock::new(|| {
-    let mut tbl = Vec::with_capacity(121);
-    tbl.resize_with(121, || InstInfo {
+    let cap = INSTRUCTION_COUNT as usize;
+    let mut tbl = Vec::with_capacity(cap);
+    tbl.resize_with(cap, || InstInfo {
         dest_type: AggregateType::VOID,
         src_types: &[],
     });
@@ -142,6 +143,7 @@ static INFO_TABLE: std::sync::LazyLock<Vec<InstInfo>> = std::sync::LazyLock::new
     add!(I::SHUFFLE_DOWN, T::FP32, T::FP32, T::U32);
     add!(I::SHUFFLE_UP, T::FP32, T::FP32, T::U32);
     add!(I::SHUFFLE_XOR, T::FP32, T::FP32, T::U32);
+    add!(I::SHUFFLE_QUAD_BROADCAST, T::FP32, T::FP32, T::U32);
     add!(I::SINE, T::S32, T::S32);
     add!(I::SQUARE_ROOT, T::S32, T::S32);
     add!(I::STORE, T::VOID);
@@ -157,6 +159,9 @@ static INFO_TABLE: std::sync::LazyLock<Vec<InstInfo>> = std::sync::LazyLock::new
     add!(I::VOTE_ALL, T::BOOL, T::BOOL);
     add!(I::VOTE_ALL_EQUAL, T::BOOL, T::BOOL);
     add!(I::VOTE_ANY, T::BOOL, T::BOOL);
+    add!(I::HMMA, T::S32);
+    add!(I::IMMA, T::S32);
+    add!(I::MOVM, T::S32, T::S32);
 
     tbl
 });

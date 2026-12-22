@@ -17,6 +17,31 @@ pub const TOTAL_CP_STORAGE_BUFFERS: usize = 16;
 /// Maximum number of graphics uniform buffers.
 pub const TOTAL_GP_UNIFORM_BUFFERS: usize = 18;
 
+/// Logical constant-buffer slot used by the Ampere (`NVC797`) hardware root table
+/// (`c[24..31]`, 8 x 256-byte push-constant blocks = 2048 bytes total).
+pub const AMPERE_ROOT_TABLE_SLOT: i32 = 24;
+
+/// Byte size of one Ampere hardware root table (`c[24 + i]`, 64 `u32` words).
+pub const AMPERE_ROOT_TABLE_STRIDE: usize = 256;
+
+/// Number of Ampere hardware root tables (`c[24..31]`).
+pub const AMPERE_ROOT_TABLE_COUNT: usize = 8;
+
+/// Total byte size of all 8 Ampere hardware root tables (`8 * 256 = 2048`).
+pub const AMPERE_ROOT_TABLE_BYTES: usize = AMPERE_ROOT_TABLE_COUNT * AMPERE_ROOT_TABLE_STRIDE;
+
+/// Fixed set-0 UBO binding for the shared Ampere hardware root table (`c[24..31]`).
+///
+/// Placed past all 5 graphics stages' UBO slots and up to 4 reserved UBOs
+/// (`5 * 18 + 4 = 94 < MAX_TRACKED_UBO_BINDINGS = 128`) so it never collides
+/// with any per-stage slot or vertex-as-compute/TFE reservation and requires
+/// zero binding-stride changes for existing Switch 1 / Switch 2 shaders.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)]
+pub const fn ampere_root_table_binding(max_uniform_buffers_per_stage: u32) -> i32 {
+    max_uniform_buffers_per_stage as i32 * SHADER_STAGES as i32 + 4
+}
+
 /// Maximum number of graphics storage buffers.
 ///
 /// The maximum number of storage buffers is API limited; the hardware supports an

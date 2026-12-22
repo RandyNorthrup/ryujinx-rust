@@ -78,7 +78,7 @@ pub struct InlineToMemoryClass<R: Renderer> {
     buffer: Vec<i32>,
 }
 
-impl<R: Renderer> InlineToMemoryClass<R> {
+impl<R: Renderer + 'static> InlineToMemoryClass<R> {
     /// Creates a new Inline-to-Memory engine instance.
     ///
     /// If `initialize_state` is `true`, the internal `DeviceState` is
@@ -231,7 +231,7 @@ impl<R: Renderer> InlineToMemoryClass<R> {
         }
 
         let dst_gpu_va =
-            ((u64::from(state.offset_out_upper) & 0xFF) << 32) | u64::from(state.offset_out);
+            ((u64::from(state.offset_out_upper) & 0x1_FFFF) << 32) | u64::from(state.offset_out);
 
         self.dst_gpu_va = dst_gpu_va;
         self.dst_x = state.set_dst_origin_bytes_x_v();
@@ -319,15 +319,36 @@ impl<R: Renderer> InlineToMemoryClass<R> {
                                 false,
                             );
                         if host_compatible
+                            && !target_info.format_info.is_compressed()
                             && (target.scale_factor() - 1.0).abs() <= f32::EPSILON
                             && self.dst_x % bpp == 0
                             && self.line_length_in % bpp == 0
                         {
+                            // Inline-to-memory pushes each row 4-byte aligned (`align_up(line_length_in, 4)`),
+                            // while `set_data_region` expects tightly packed rows of `line_length_in` bytes.
+                            let row_bytes = self.line_length_in as usize;
+                            let aligned_row = align_up(row_bytes, 4);
+                            let line_count = self.line_count as usize;
+                            let packed = if aligned_row == row_bytes {
+                                data[..row_bytes.saturating_mul(line_count).min(data.len())]
+                                    .to_vec()
+                            } else {
+                                let mut out =
+                                    Vec::with_capacity(row_bytes.saturating_mul(line_count));
+                                for row in 0..line_count {
+                                    let start = row * aligned_row;
+                                    let end = (start + row_bytes).min(data.len());
+                                    if start < end {
+                                        out.extend_from_slice(&data[start..end]);
+                                    }
+                                }
+                                out
+                            };
                             target.synchronize_memory();
                             let uploaded = target.with_host_texture(|host| {
                                 if let Some(h) = host {
                                     h.set_data_region(
-                                        data.to_vec(),
+                                        packed,
                                         0,
                                         0,
                                         Rectangle::new(
@@ -352,7 +373,7 @@ impl<R: Renderer> InlineToMemoryClass<R> {
                 }
             }
 
-            let dst_calc = OffsetCalculator::new(
+            let dst_calc = OffsetCalculator::new_with_order(
                 self.dst_width,
                 self.dst_height,
                 self.dst_stride,
@@ -360,6 +381,7 @@ impl<R: Renderer> InlineToMemoryClass<R> {
                 self.dst_gob_blocks_in_y,
                 self.dst_gob_blocks_in_z,
                 1, // bytes_per_pixel = 1 (byte-level addressing)
+                self.context.is_ampere(),
             );
 
             let (dst_base_offset, dst_total_size) = dst_calc.get_rectangle_range(

@@ -8,29 +8,40 @@
 //! created it. The GAL [`Renderer`](crate::traits::Renderer) trait, however, is
 //! `Send + Sync`. [`RenderThread`] bridges the two: it spawns a dedicated render
 //! thread that *owns* the (possibly `!Send`) renderer `R`, and exposes a
-//! `Send + Sync` handle that ships closures to that thread to run against `R`.
+//! `Send + Sync` handle that ships commands to that thread to run against `R`.
 //!
 //! `RenderThread<R>` is `Send + Sync` **for any `R`** -- `R` itself never appears
-//! in the handle (it lives only on the render thread); only a channel of
-//! `Send` command closures crosses the boundary. This is the spine of the
-//! multithreaded GAL command stream (C# `Ryujinx.Graphics.GAL.Multithreading`),
-//! on which the per-resource command proxies are layered.
+//! in the handle (it lives only on the render thread); only a lock-free
+//! `crossbeam` channel of `Send` commands crosses the boundary. This is the spine
+//! of the multithreaded GAL command stream (C# `Ryujinx.Graphics.GAL.Multithreading`),
+//! on which the batched command stream and per-resource proxies are layered.
 
-use std::sync::Mutex;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+
+use crossbeam::channel::{Sender, bounded, unbounded};
+use parking_lot::Mutex;
 
 /// A command shipped to the render thread: a closure run against the renderer.
 type Command<R> = Box<dyn FnOnce(&mut R) + Send>;
+
+/// Channel message sent to the render thread.
+enum RenderMsg<R> {
+    /// Execute a command closure (single command or an entire recycled batch).
+    Run(Command<R>),
+    /// Drain all prior messages and exit the render loop cleanly.
+    Shutdown,
+}
 
 /// Owns a dedicated render thread that holds the renderer `R` and executes
 /// commands against it in submission order.
 ///
 /// Cloning is not provided; share via `Arc<RenderThread<R>>`.
 pub struct RenderThread<R: 'static> {
-    /// Command sender (taken on shutdown to close the channel). `Mutex` makes the
-    /// otherwise-`!Sync` [`Sender`] usable from `&self` on multiple threads.
-    sender: Mutex<Option<Sender<Command<R>>>>,
+    /// Lock-free MPSC sender (`crossbeam::channel::Sender` is `Sync`).
+    sender: Sender<RenderMsg<R>>,
+    /// Ensures `Shutdown` is sent at most once and turns post-shutdown `run` calls into no-ops.
+    closed: AtomicBool,
     /// The render thread's join handle (taken + joined on shutdown).
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -47,21 +58,38 @@ impl<R: 'static> RenderThread<R> {
     where
         F: FnOnce() -> R + Send + 'static,
     {
-        let (tx, rx) = channel::<Command<R>>();
+        let (tx, rx) = unbounded::<RenderMsg<R>>();
         let handle = std::thread::Builder::new()
             .name("gal-render".to_owned())
             .spawn(move || {
                 let mut renderer = factory();
-                // Run commands until the channel closes (all senders dropped).
-                while let Ok(command) = rx.recv() {
-                    command(&mut renderer);
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        RenderMsg::Run(command) => command(&mut renderer),
+                        RenderMsg::Shutdown => break,
+                    }
                 }
             })
             .expect("spawn render thread");
         Self {
-            sender: Mutex::new(Some(tx)),
+            sender: tx,
+            closed: AtomicBool::new(false),
             handle: Mutex::new(Some(handle)),
         }
+    }
+
+    /// Spawn the render thread taking ownership of an already-constructed `Send`
+    /// backend renderer `renderer` (e.g. a pre-initialized `VulkanRenderer`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the render thread cannot be spawned.
+    #[must_use]
+    pub fn from_existing(renderer: R) -> Self
+    where
+        R: Send + 'static,
+    {
+        Self::new(move || renderer)
     }
 
     /// Spawn the render thread, running fallible `factory` on the thread and
@@ -79,15 +107,18 @@ impl<R: 'static> RenderThread<R> {
         F: FnOnce() -> Result<R, E> + Send + 'static,
         E: Send + 'static,
     {
-        let (tx, rx) = channel::<Command<R>>();
-        let (init_tx, init_rx) = channel::<Result<(), E>>();
+        let (tx, rx) = unbounded::<RenderMsg<R>>();
+        let (init_tx, init_rx) = bounded::<Result<(), E>>(1);
         let handle = std::thread::Builder::new()
             .name("gal-render".to_owned())
             .spawn(move || match factory() {
                 Ok(mut renderer) => {
                     let _ = init_tx.send(Ok(()));
-                    while let Ok(command) = rx.recv() {
-                        command(&mut renderer);
+                    while let Ok(msg) = rx.recv() {
+                        match msg {
+                            RenderMsg::Run(command) => command(&mut renderer),
+                            RenderMsg::Shutdown => break,
+                        }
                     }
                 }
                 Err(err) => {
@@ -97,7 +128,8 @@ impl<R: 'static> RenderThread<R> {
             .expect("spawn render thread");
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
-                sender: Mutex::new(Some(tx)),
+                sender: tx,
+                closed: AtomicBool::new(false),
                 handle: Mutex::new(Some(handle)),
             }),
             Ok(Err(err)) => {
@@ -111,22 +143,23 @@ impl<R: 'static> RenderThread<R> {
         }
     }
 
+    /// Returns whether [`shutdown`](Self::shutdown) has been requested.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Queue `command` to run against the renderer (fire-and-forget, preserving
-    /// submission order). A no-op after [`shutdown`](Self::shutdown).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the sender lock is poisoned.
+    /// submission order). Lock-free; a no-op after [`shutdown`](Self::shutdown).
+    #[inline]
     pub fn run<F>(&self, command: F)
     where
         F: FnOnce(&mut R) + Send + 'static,
     {
-        // Clone the sender out and release the lock before sending (cloning a
-        // `Sender` is a cheap refcount bump).
-        let sender = self.sender.lock().expect("sender lock").clone();
-        let Some(sender) = sender else { return };
-        // Send only fails if the render thread has gone; drop the command then.
-        let _ = sender.send(Box::new(command));
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.sender.send(RenderMsg::Run(Box::new(command)));
     }
 
     /// Queue `command` and block until the render thread produces its result.
@@ -135,15 +168,14 @@ impl<R: 'static> RenderThread<R> {
     /// # Panics
     ///
     /// Panics if the render thread is shut down / dropped before producing the
-    /// result, or if the sender lock is poisoned.
+    /// result.
     pub fn invoke<T, F>(&self, command: F) -> T
     where
         F: FnOnce(&mut R) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let (result_tx, result_rx) = channel::<T>();
+        let (result_tx, result_rx) = bounded::<T>(1);
         self.run(move |renderer| {
-            // If the receiver is gone the caller stopped waiting; ignore.
             let _ = result_tx.send(command(renderer));
         });
         result_rx
@@ -151,17 +183,13 @@ impl<R: 'static> RenderThread<R> {
             .expect("render thread dropped before producing a result")
     }
 
-    /// Stop the render thread: close the command channel (so the loop ends after
-    /// draining queued commands) and join it. Idempotent.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a lock is poisoned (a prior panic on the render thread).
+    /// Stop the render thread: send a shutdown sentinel (so the loop ends after
+    /// draining all prior queued commands) and join it. Idempotent.
     pub fn shutdown(&self) {
-        // Dropping the sender closes the channel; the render thread finishes the
-        // queued commands, sees `recv` return `Err`, and exits.
-        drop(self.sender.lock().expect("sender lock").take());
-        let handle = self.handle.lock().expect("handle lock").take();
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.sender.send(RenderMsg::Shutdown);
+        }
+        let handle = self.handle.lock().take();
         if let Some(handle) = handle {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();

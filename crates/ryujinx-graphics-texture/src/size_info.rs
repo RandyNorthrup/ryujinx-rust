@@ -20,14 +20,22 @@ pub struct SizeInfo {
     pub level_sizes: Vec<i32>,
     /// Size of a single layer in bytes (aligned).
     pub layer_size: i32,
-    /// Total texture size in bytes across all layers.
+    /// Total texture size in bytes across all layers (saturated to `i32::MAX`
+    /// when a virtual/sparse texture exceeds 2 GiB; use [`Self::total_size_u64`]
+    /// for exact 64-bit byte sizes).
     pub total_size: i32,
+    /// Exact 64-bit size of a single aligned layer in bytes.
+    pub layer_size_u64: u64,
+    /// Exact 64-bit total texture size in bytes across all layers (supports
+    /// multi-GiB sparse virtual textures without `i32` overflow).
+    pub total_size_u64: u64,
 }
 
 impl SizeInfo {
     /// Create a simple linear texture `SizeInfo` with a single level/layer.
     #[must_use]
     pub fn new_linear(size: i32) -> Self {
+        let size_u64 = u64::try_from(size).unwrap_or(0);
         Self {
             mip_offsets: vec![0],
             all_offsets: vec![0],
@@ -37,11 +45,14 @@ impl SizeInfo {
             levels: 1,
             layer_size: size,
             total_size: size,
+            layer_size_u64: size_u64,
+            total_size_u64: size_u64,
             is_3d: false,
         }
     }
 
-    /// Create a fully specified `SizeInfo` (used by `SizeCalculator`).
+    /// Create a fully specified `SizeInfo` (used by unit tests).
+    #[cfg(test)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -55,6 +66,37 @@ impl SizeInfo {
         total_size: i32,
         is_3d: bool,
     ) -> Self {
+        Self::new_with_u64(
+            mip_offsets,
+            all_offsets,
+            slice_sizes,
+            level_sizes,
+            depth,
+            levels,
+            layer_size,
+            total_size,
+            u64::try_from(layer_size).unwrap_or(0),
+            u64::try_from(total_size).unwrap_or(0),
+            is_3d,
+        )
+    }
+
+    /// Create a fully specified `SizeInfo` with explicit 64-bit layer/total sizes.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_u64(
+        mip_offsets: Vec<i32>,
+        all_offsets: Vec<i32>,
+        slice_sizes: Vec<i32>,
+        level_sizes: Vec<i32>,
+        depth: i32,
+        levels: i32,
+        layer_size: i32,
+        total_size: i32,
+        layer_size_u64: u64,
+        total_size_u64: u64,
+        is_3d: bool,
+    ) -> Self {
         Self {
             mip_offsets,
             all_offsets,
@@ -64,8 +106,25 @@ impl SizeInfo {
             levels,
             layer_size,
             total_size,
+            layer_size_u64,
+            total_size_u64,
             is_3d,
         }
+    }
+
+    /// Number of mip levels.
+    #[must_use]
+    pub const fn levels(&self) -> i32 {
+        self.levels
+    }
+
+    /// Exact 64-bit byte offset of `(layer, level)` within a 2D/2D-array texture.
+    #[must_use]
+    pub fn layer_level_offset_u64(&self, layer: i32, level: i32) -> u64 {
+        u64::try_from(layer)
+            .unwrap_or(0)
+            .saturating_mul(self.layer_size_u64)
+            .saturating_add(u64::try_from(self.mip_offsets[level as usize]).unwrap_or(0))
     }
 
     /// Get the byte offset of a mip level within a layer.

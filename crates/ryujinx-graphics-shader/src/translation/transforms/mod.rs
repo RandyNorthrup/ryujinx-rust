@@ -9,6 +9,7 @@
 pub mod draw_parameters_replace;
 pub mod force_precise_enable;
 pub mod geometry_to_compute;
+pub mod hmma_pass;
 pub mod shared_atomic_signed_cas;
 pub mod shared_store_small_int_cas;
 pub mod shuffle_pass;

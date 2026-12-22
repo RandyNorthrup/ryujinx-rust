@@ -89,6 +89,20 @@ impl GpuChannel {
             .process_with(base_gpu_va, command_buffer, ctx);
     }
 
+    /// Cooperatively processes a command buffer, returning `Some(resume_index)`
+    /// if the channel blocked on an unsatisfied cross-channel GPU semaphore acquire.
+    pub fn process_command_buffer_yieldable<C: ProcessorContext + ?Sized>(
+        &self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        ctx: &C,
+        force_first_sem: bool,
+    ) -> Option<usize> {
+        self.processor
+            .write()
+            .process_yieldable(base_gpu_va, command_buffer, ctx, force_first_sem)
+    }
+
     /// Creates pending syncs from `WaitForIdle`.
     pub fn create_pending_syncs(&self, ctx: &dyn ProcessorContext) {
         self.processor.write().create_pending_syncs(ctx);

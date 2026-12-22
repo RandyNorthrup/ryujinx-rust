@@ -1299,7 +1299,7 @@ fn add_texture_offset(
 // Conversion helpers
 // =======================================================================
 
-const fn convert_sampler_type_dim(dimensions: TexDim) -> SamplerType {
+pub(crate) const fn convert_sampler_type_dim(dimensions: TexDim) -> SamplerType {
     match dimensions {
         TexDim::Dim1d => SamplerType::TEXTURE_1D,
         TexDim::Array1d => {

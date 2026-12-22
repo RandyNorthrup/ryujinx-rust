@@ -65,10 +65,12 @@ pub fn make_structured_program(
     for func in functions_ro {
         let blocks_count = func.blocks.len();
 
-        let return_type = if func.returns_value {
-            FUNC_PARAMETER_TYPE
-        } else {
-            AggregateType::VOID
+        let return_type = match func.return_components {
+            0 => AggregateType::VOID,
+            1 => FUNC_PARAMETER_TYPE,
+            2 => FUNC_PARAMETER_TYPE | AggregateType::VECTOR2,
+            3 => FUNC_PARAMETER_TYPE | AggregateType::VECTOR3,
+            _ => FUNC_PARAMETER_TYPE | AggregateType::VECTOR4,
         };
 
         let in_arguments = vec![FUNC_PARAMETER_TYPE; func.in_arguments_count as usize];
@@ -93,7 +95,7 @@ pub fn make_structured_program(
                         ctx.leave_block(block, op, &func.blocks);
                     }
                 } else {
-                    add_node_to_ast(&mut ctx, node, target_language, functions_ro);
+                    add_node_to_ast(&mut ctx, node, functions_ro);
                 }
             }
         }
@@ -121,7 +123,6 @@ pub fn make_structured_program(
 fn add_node_to_ast(
     ctx: &mut StructuredProgramContext<'_>,
     node: &IrNode,
-    target_language: TargetLanguage,
     functions: &[IrFunction],
 ) {
     // Decompose by variant; texture ops provide extra fields via `tex_op`.
@@ -142,7 +143,11 @@ fn add_node_to_ast(
     // Track I/O definitions and constant-buffer usage.
     track_io_and_cb(ctx, op);
 
-    let vector_dest = is_vector_dest_inst(inst);
+    let vector_dest = is_vector_dest_inst(inst)
+        || (inst == Instruction::CALL
+            && !op.sources.is_empty()
+            && op.dests.len() > 1
+            && functions[op.sources[0].value as usize].return_components > 1);
     let sources_count = op.sources.len();
     let out_dests_count = if !op.dests.is_empty() && !vector_dest {
         op.dests.len() - 1
@@ -150,31 +155,12 @@ fn add_node_to_ast(
         0
     };
 
-    // Build the sources vector (IR operands → AST nodes).
+    // Build the sources vector (IR operands -> AST nodes).
+    // Both SPIR-V and GLSL pass `in_arguments` by value, so no scratch
+    // `arg_temp` locals are needed for call inputs (out-arguments are locals).
     let mut sources = vec![NodeId::INVALID; sources_count + out_dests_count];
-
-    if inst == Instruction::CALL && target_language == TargetLanguage::Spirv {
-        // SPIR-V requires that in-arguments to calls are copied to locals first.
-        let func_index = op.sources[0].value as usize;
-        sources[0] = ctx
-            .arena
-            .alloc_operand(OperandType::Constant, func_index as i32);
-        let in_args_count = functions[func_index].in_arguments_count as usize;
-        for i in 1..op.sources.len() {
-            let src = ctx.get_operand_or_cb_load(op.sources[i]);
-            if i - 1 < in_args_count {
-                let arg_temp = ctx.new_temp(FUNC_PARAMETER_TYPE);
-                let asg = ctx.arena.alloc_assignment(arg_temp, src);
-                ctx.add_node(asg);
-                sources[i] = arg_temp;
-            } else {
-                sources[i] = src;
-            }
-        }
-    } else {
-        for i in 0..op.sources.len() {
-            sources[i] = ctx.get_operand_or_cb_load(op.sources[i]);
-        }
+    for i in 0..op.sources.len() {
+        sources[i] = ctx.get_operand_or_cb_load(op.sources[i]);
     }
 
     // Append out-destination operands after the regular sources.
@@ -186,9 +172,13 @@ fn add_node_to_ast(
     }
 
     // -----------------------------------------------------------------------
-    // Vector-destination case (TextureSample / ImageLoad with >1 component)
+    // Vector-destination case (TextureSample / ImageLoad / vector-return Call)
     // -----------------------------------------------------------------------
-    let components_count = op.index.count_ones() as usize;
+    let components_count = if inst == Instruction::CALL {
+        op.dests.len()
+    } else {
+        op.index.count_ones() as usize
+    };
 
     if vector_dest && components_count > 1 {
         let mut dest_type = InstructionInfo::get_dest_var_type(inst);
@@ -233,6 +223,9 @@ fn add_node_to_ast(
         ctx.add_node(asg);
 
         for (i, &op_dest) in op.dests.iter().enumerate() {
+            if op_dest.op_type == OperandType::Undefined {
+                continue;
+            }
             let dest = ctx.get_operand(op_dest);
             let idx = ctx.arena.alloc_operand(OperandType::Constant, i as i32);
             ctx.arena.operand_mut(dest).var_type = dest_elem_type;
@@ -254,7 +247,14 @@ fn add_node_to_ast(
     // -----------------------------------------------------------------------
     // Single-destination case
     // -----------------------------------------------------------------------
-    if let Some(&dest_operand) = op.dests.first() {
+    // Void subroutine `CALL` instructions place `Operand::undefined()` at
+    // `dests[0]` when out-arguments occupy `dests[1..]`; skip assignment and
+    // emit the bare call operation below.
+    if let Some(&dest_operand) = op
+        .dests
+        .first()
+        .filter(|d| d.op_type != OperandType::Undefined)
+    {
         let dest = ctx.get_operand(dest_operand);
 
         // Promote bitwise ops to logical when all sources are bool.

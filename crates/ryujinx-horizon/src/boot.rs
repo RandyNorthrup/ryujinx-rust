@@ -26,7 +26,7 @@ use crate::services::aoc::{AddOnContentManager, SharedAocRegistry};
 use crate::services::apm::ApmManager;
 use crate::services::audio_in::AudioInManager;
 use crate::services::audio_out::AudioOutManager;
-use crate::services::audio_renderer::AudioRendererManager;
+use crate::services::audio_renderer::{AudioRendererManager, AudioUserService};
 use crate::services::bluetooth::{
     BluetoothDriver, BluetoothUser, Btm, BtmDebug, BtmSystem, BtmUser, SharedBleEvents,
 };
@@ -185,6 +185,9 @@ pub struct BootConfig {
     /// Optional default text supplied to the Software Keyboard (`swkbd`) applet
     /// (typically the active user's profile nickname instead of `"Ryujinx"`).
     pub keyboard_default_text: Option<String>,
+    /// Optional host elementary-stream video decoder factory backing Switch 2
+    /// (`Ounce`) `GSV` `VideoDecoderSession` (`H.264`, `VP8`, `HEVC`, `VP9`, `AV1`).
+    pub gsv_video_decoder: Option<crate::services::gsv::GsvVideoDecoderFactory>,
 }
 
 /// A placeholder guest-memory accessor for the audio services.
@@ -231,6 +234,7 @@ impl Default for BootConfig {
             gamepad_driver: None,
             user_channel: None,
             keyboard_default_text: None,
+            gsv_video_decoder: None,
         }
     }
 }
@@ -350,9 +354,27 @@ impl ServiceHost {
         // The display compositor is shared with `vi` so `am`'s managed display
         // layers and `vi`'s layers land in the same registry.
         let (displays, vsync_event) = build_display_stack(&config);
+        let hid_state = Arc::new(parking_lot::Mutex::new(HidState::new()));
+        let controller_hid = Arc::clone(&hid_state);
         let applet_context = AppletContext {
             selected_user: config.users.first().copied(),
             keyboard_text: config.keyboard_default_text.clone(),
+            on_controller_players: Some(Arc::new(move |player_count: u8| {
+                let mut hid = controller_hid.lock();
+                let mut changed = false;
+                for player in 0..usize::from(player_count.min(8)) {
+                    if !hid.npads.is_configured(player) {
+                        hid.npads.configure(
+                            player,
+                            crate::services::hid::controller_type::PRO_CONTROLLER,
+                        );
+                        changed = true;
+                    }
+                }
+                if changed {
+                    hid.tick_input();
+                }
+            })),
             ..Default::default()
         };
         // The save-data store + running-application program id, shared between
@@ -425,14 +447,28 @@ impl ServiceHost {
         );
         let (data_storage, system_data_loader) =
             register_fsp_srv(&mut server, &mut boot_order, &save_data, &program_id);
+        // Switch 2 (`Ounce`) GSV bridge connecting GSV GPU VA maps and syncpoint
+        // shared memory to the live GPU backend, syncpoints, and guest RAM.
+        let gsv_bridge = crate::services::gsv::GsvBridge::new(
+            config.gpu_backend.clone(),
+            config.gpu_syncpoints.clone(),
+            Arc::clone(&config.audio_memory),
+            config.gsv_video_decoder.clone(),
+        );
         // The NVIDIA driver multiplexer (`nvdrv` / `nvdrv:a` / `nvdrv:s` / `nvdrv:t`):
         // per-session fd/channel tables over a shared `nvmap` + `NvHostSyncpt`.
-        let nvmap = register_nvdrv(
+        let (nvmap, nvdrv_factory) = register_nvdrv(
             &mut server,
             &mut boot_order,
             config.gpu_backend.as_ref(),
             config.gpu_syncpoints.as_ref(),
+            gsv_bridge.as_registry(),
         );
+        applet_proxy_state = applet_proxy_state
+            .with_nvdrv_factory(nvdrv_factory)
+            .with_gsv_bridge(Arc::clone(&gsv_bridge));
+        let tick_gsv = Arc::clone(&gsv_bridge);
+        server.register_tick_hook(Box::new(move || tick_gsv.sync_syncpt_shms()));
         // Share the process's `nvmap` table with the display compositor so
         // `SurfaceFlinger` can resolve queued `NvGraphicBuffer` handles to
         // guest CPU addresses for GPU presentation.
@@ -625,12 +661,13 @@ impl ServiceHost {
         let shared_font = register_shared_font(&mut server, &mut boot_order);
 
         // Audio (output/capture/renderer/opus) + input (hid) services.
-        let hid_state = register_audio_and_input(
+        register_audio_and_input(
             &mut server,
             &mut boot_order,
             &config.audio_driver,
             &config.audio_memory,
             config.gamepad_driver.as_ref(),
+            &hid_state,
         );
 
         let amiibo: SharedAmiiboBridge = Arc::new(parking_lot::Mutex::new(AmiiboBridge::new(
@@ -1172,29 +1209,31 @@ fn register_nvdrv(
     order: &mut Vec<String>,
     gpu_backend: Option<&Arc<dyn crate::services::gpu_backend::GpuChannelBackend>>,
     gpu_syncpoints: Option<&Arc<dyn crate::services::syncpoints::GpuSyncpoints>>,
-) -> Arc<parking_lot::Mutex<NvMap>> {
+    gsv_as_registry: crate::services::gsv::GsvAsRegistry,
+) -> (
+    Arc<parking_lot::Mutex<NvMap>>,
+    crate::services::gsv::NvDrvFactory,
+) {
     let nvmap = Arc::new(parking_lot::Mutex::new(NvMap::new()));
     let host_syncpt = Arc::new(NvHostSyncpt::new());
+    let shared_gpu_backend = gpu_backend.cloned();
+    let shared_gpu_syncpoints = gpu_syncpoints.cloned();
+    let factory_nvmap = Arc::clone(&nvmap);
+    let factory_syncpt = Arc::clone(&host_syncpt);
+    let make_nvdrv: crate::services::gsv::NvDrvFactory = Arc::new(move || {
+        let mut nv = NvDrvService::new()
+            .with_shared_state(Arc::clone(&factory_nvmap), Arc::clone(&factory_syncpt))
+            .with_gsv_as_registry(Arc::clone(&gsv_as_registry));
+        if let (Some(gpu), Some(syncpoints)) = (&shared_gpu_backend, &shared_gpu_syncpoints) {
+            nv = nv.with_gpu_backend(Arc::clone(gpu), Arc::clone(syncpoints));
+        }
+        Box::new(nv)
+    });
     for port in ["nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t"] {
-        let gpu_backend = gpu_backend.cloned();
-        let gpu_syncpoints = gpu_syncpoints.cloned();
-        let shared_nvmap = Arc::clone(&nvmap);
-        let shared_host_syncpt = Arc::clone(&host_syncpt);
-        register_factory(
-            server,
-            order,
-            port,
-            Box::new(move || {
-                let mut nv = NvDrvService::new()
-                    .with_shared_state(Arc::clone(&shared_nvmap), Arc::clone(&shared_host_syncpt));
-                if let (Some(gpu), Some(syncpoints)) = (&gpu_backend, &gpu_syncpoints) {
-                    nv = nv.with_gpu_backend(Arc::clone(gpu), Arc::clone(syncpoints));
-                }
-                Box::new(nv)
-            }),
-        );
+        let make = Arc::clone(&make_nvdrv);
+        register_factory(server, order, port, Box::new(move || make()));
     }
-    nvmap
+    (nvmap, make_nvdrv)
 }
 
 /// Registers the time static services over one backing clock (and so one
@@ -1276,7 +1315,8 @@ fn register_audio_and_input(
     driver: &Arc<dyn HardwareDeviceDriver>,
     memory: &Arc<dyn AudioMemoryManager>,
     gamepad_driver: Option<&Arc<dyn ryujinx_input::GamepadDriver>>,
-) -> Arc<parking_lot::Mutex<HidState>> {
+    hid_state: &Arc<parking_lot::Mutex<HidState>>,
+) {
     let mut reg = |name: &str, svc: Box<dyn IpcService>| {
         server.register_service(name, svc);
         order.push(name.to_owned());
@@ -1291,6 +1331,7 @@ fn register_audio_and_input(
     );
     let audren = AudioRendererManager::new(Arc::clone(driver), Arc::clone(memory));
     let audren_tick = audren.tick_hook();
+    let audren_shared = audren.shared_renderers();
     reg("audren:u", Box::new(audren));
     reg(
         "hwopus",
@@ -1300,7 +1341,6 @@ fn register_audio_and_input(
     // .LoadDefault`): Player1 is the always-present keyboard mapped as a
     // ProController. Controllers connect lazily on the first update tick /
     // `ActivateNpad` (C# `NpadDevices.Remap`).
-    let hid_state = Arc::new(parking_lot::Mutex::new(HidState::new()));
     {
         let mut hid = hid_state.lock();
         hid.npads
@@ -1309,10 +1349,25 @@ fn register_audio_and_input(
             hid.set_gamepad_driver(Arc::clone(gp));
         }
     }
-    reg("hid", Box::new(HidServer::new(Arc::clone(&hid_state))));
+    reg("hid", Box::new(HidServer::new(Arc::clone(hid_state))));
     reg(
         "hid:sys",
-        Box::new(HidSystemServer::new(Arc::clone(&hid_state))),
+        Box::new(HidSystemServer::new(Arc::clone(hid_state))),
+    );
+    // Switch 2 (`Ounce`) unified audio entrypoint (`aud:u`) vending audin/audout/audren.
+    let aud_driver = Arc::clone(driver);
+    let aud_memory = Arc::clone(memory);
+    register_factory(
+        server,
+        order,
+        "aud:u",
+        Box::new(move || {
+            Box::new(AudioUserService::new(
+                Arc::clone(&aud_driver),
+                Arc::clone(&aud_memory),
+                Arc::clone(&audren_shared),
+            ))
+        }),
     );
     register_factory(
         server,
@@ -1338,13 +1393,61 @@ fn register_audio_and_input(
         "hidbus",
         Box::new(|| Box::new(HidbusServer::new())),
     );
+    // Switch 2 (`Ounce`) platform services: GameChat (`chat:u`), USB camera
+    // (`cam:u`), GameShare (`stpl:u`), VI2 (`vi2:u`), and audio auxiliary ports.
+    register_factory(
+        server,
+        order,
+        "chat:u",
+        Box::new(|| Box::new(crate::services::switch2::ChatUserService::default())),
+    );
+    register_factory(
+        server,
+        order,
+        "cam:u",
+        Box::new(|| Box::new(crate::services::switch2::CameraUserService::default())),
+    );
+    register_factory(
+        server,
+        order,
+        "auddmg:u",
+        Box::new(|| Box::new(crate::services::switch2::AudioDeviceManagerService::default())),
+    );
+    let audsmx_shared = Arc::new(crate::services::switch2::AudioSystemMixerShared::new(
+        Arc::clone(memory),
+    ));
+    let audsmx_factory_shared = Arc::clone(&audsmx_shared);
+    register_factory(
+        server,
+        order,
+        "audsmx:u",
+        Box::new(move || {
+            Box::new(
+                crate::services::switch2::AudioSystemMixerService::with_shared(Arc::clone(
+                    &audsmx_factory_shared,
+                )),
+            )
+        }),
+    );
+    register_factory(
+        server,
+        order,
+        "stpl:u",
+        Box::new(|| Box::new(crate::services::switch2::StplService::default())),
+    );
+    register_factory(
+        server,
+        order,
+        "vi2:u",
+        Box::new(|| Box::new(crate::services::switch2::Switch2AuxService::default())),
+    );
     // The per-tick host input update (C# `AppHost.UpdateFrame` ->
     // `NpadManager.Update`), driven by the executor through
     // `ServerManager::tick`.
-    let tick_hid = Arc::clone(&hid_state);
+    let tick_hid = Arc::clone(hid_state);
     server.register_tick_hook(Box::new(move || tick_hid.lock().tick_input()));
     server.register_tick_hook(audren_tick);
-    hid_state
+    server.register_tick_hook(Box::new(move || audsmx_shared.tick()));
 }
 
 /// Run the headless system boot: bring up all system services and register the
@@ -1484,7 +1587,15 @@ mod tests {
             order.iter().any(|n| n == "hid:dbg"),
             "missing service hid:dbg"
         );
-        assert_eq!(order.len(), 160);
+        for s2 in [
+            "aud:u", "chat:u", "cam:u", "stpl:u", "vi2:u", "auddmg:u", "audsmx:u",
+        ] {
+            assert!(
+                order.iter().any(|n| n == s2),
+                "missing Switch 2 service {s2}"
+            );
+        }
+        assert_eq!(order.len(), 167);
     }
 
     #[test]
@@ -1545,7 +1656,7 @@ mod tests {
         use crate::services::pm::command as pm_cmd;
 
         let mut host = headless_boot();
-        assert_eq!(host.boot_order().len(), 160, "all system services booted");
+        assert_eq!(host.boot_order().len(), 167, "all system services booted");
 
         // ns reports the qlaunch application record.
         let (r, out) = call(

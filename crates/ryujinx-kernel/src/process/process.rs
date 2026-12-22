@@ -71,6 +71,11 @@ pub struct KProcess {
     pub page_table: KPageTable,
     /// Current heap size in bytes (managed by `svcSetHeapSize`).
     pub heap_size: u64,
+    /// Total alias-region physical memory currently mapped by
+    /// `svcMapPhysicalMemory` / `svcMapPhysicalMemoryUnsafe` /
+    /// `svcMapInsecureMemory`, in bytes. Reported as part of `svcGetInfo`
+    /// `UsedMemorySize` and `UsedNonSystemMemorySize` (C# `KProcess.GetMemoryUsage`).
+    pub physical_memory_size: u64,
     /// The personal-mm-heap / system-resource size in bytes (the NPDM
     /// `system_resource_size`). Reported by `svcGetInfo` `SystemResourceSizeTotal`;
     /// `0` for a process that declares none.
@@ -95,11 +100,11 @@ pub struct KProcess {
     pub thread_ids: Vec<ThreadId>,
     /// The main thread, once created.
     pub main_thread_id: Option<ThreadId>,
-    /// Per-core preemption-pinned threads (`KProcess.PinnedThreads[4]`): when a
+    /// Per-core preemption-pinned threads (`KProcess.PinnedThreads`): when a
     /// thread has Horizon TLS `UserDisableCount != 0` on a core and is
     /// interrupted or enters a syscall, it is pinned here until
     /// `svcSynchronizePreemptionState` (`SVC 0x36`) unpins it.
-    pub pinned_threads: [Option<ThreadId>; 4],
+    pub pinned_threads: [Option<ThreadId>; crate::constants::MAX_CPU_CORES_COUNT],
     /// Four 64-bit random entropy words seeded at process creation, returned by
     /// `svcGetInfo(InfoType::RandomEntropy, sub_id = 0..=3)` (C#
     /// `KProcess.RandomEntropy`).
@@ -217,6 +222,7 @@ impl KProcess {
             capabilities,
             page_table: KPageTable::new(layout, backend),
             heap_size: 0,
+            physical_memory_size: 0,
             system_resource_size: 0,
             image_and_stack_size: 0,
             is_application: false,
@@ -224,7 +230,7 @@ impl KProcess {
             handle_table,
             thread_ids: Vec::new(),
             main_thread_id: Option::None,
-            pinned_threads: [None; 4],
+            pinned_threads: [None; crate::constants::MAX_CPU_CORES_COUNT],
             random_entropy: generate_process_entropy(pid, title_id),
         })
     }

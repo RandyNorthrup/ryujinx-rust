@@ -198,6 +198,7 @@ mod tests {
                 uses_rt_layer: false,
                 clip_distances_written: 0,
                 fragment_output_map: 0,
+                uses_global_bda: false,
             }),
             code: None,
             cb1_data: None,

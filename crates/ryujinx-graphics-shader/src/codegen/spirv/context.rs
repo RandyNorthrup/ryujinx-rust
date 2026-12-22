@@ -9,7 +9,7 @@
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use spv_generator::{Module, Word};
 
@@ -71,6 +71,22 @@ impl BlockState {
 // CodeGenContext
 // -----------------------------------------------------------------------
 
+/// Maximum number of native `Hmma*` calls merged into one `DontUnroll` batch
+/// loop in `main()`.
+pub const HMMA_BATCH_MAX: usize = 64;
+
+/// Reusable `Function`-scope scratch arrays for batching repeated `Hmma*`
+/// helper calls inside a single basic block of `main()`.
+#[derive(Clone, Copy)]
+pub struct HmmaBatchScratch {
+    /// Up to 10 `[u32; HMMA_BATCH_MAX]` input-argument arrays.
+    pub arg_arrs: [Word; 10],
+    /// Up to 4 `[u32; HMMA_BATCH_MAX]` return-element arrays.
+    pub res_arrs: [Word; 4],
+    /// `OpTypePointer Function u32` for array-element `OpAccessChain`.
+    pub ptr_u32: Word,
+}
+
 /// Central context for SPIR-V code generation.
 ///
 /// Owns the SPIR-V module and all declaration lookup tables.
@@ -125,8 +141,12 @@ pub struct CodeGenContext<'a> {
     // -- Function state --
     /// Current function being generated.
     pub current_function: Option<StructuredFunction>,
-    /// Local variable `NodeId` -> SPIR-V variable `Word`.
+    /// Local variable `NodeId` -> SPIR-V variable `Word` (for multi-def / address-taken locals).
     locals: HashMap<NodeId, Word>,
+    /// Single-def strictly-dominating locals emitted directly as SPIR-V SSA values (no `OpVariable`).
+    ssa_locals: HashSet<NodeId>,
+    /// Recorded SPIR-V SSA value `Word` for each SSA-promoted local once its assignment executes.
+    ssa_local_values: HashMap<NodeId, Word>,
     /// Argument index -> SPIR-V parameter variable `Word`.
     func_args: HashMap<usize, Word>,
     /// Function index -> (`StructuredFunction`, SPIR-V function ID).
@@ -150,6 +170,23 @@ pub struct CodeGenContext<'a> {
     /// Whether `SPV_EXT_descriptor_indexing` and its non-uniform capabilities
     /// have already been added to this SPIR-V module.
     pub was_non_uniform_access_declared: bool,
+    /// Lazily-declared `(u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr)`
+    /// `PhysicalStorageBuffer` pointer types for BDA page-table global memory helpers.
+    pub bda_pointer_types: Option<(Word, Word, Word, Word)>,
+    /// Lazily-declared `(u32_block_ptr, u32_field_ptr)` `Coherent` `PhysicalStorageBuffer`
+    /// pointer types for spilled compute shared memory.
+    pub smem_bda_pointer_types: Option<(Word, Word)>,
+    /// Reusable `Function`-scope scratch arrays for batching repeated native
+    /// `Hmma*` calls in `main()` into a single `DontUnroll` loop.
+    pub hmma_batch_scratch: Option<HmmaBatchScratch>,
+    /// Per-shared-memory BDA layout `(byte_offset, word_count)` when compute
+    /// shared memory exceeds `host_capabilities.maximum_compute_shared_memory_size`.
+    pub shared_mem_bda_layout: HashMap<i32, (u64, u32)>,
+    /// Per-workgroup byte stride in the shared-memory BDA scratch buffer (`0` when on-chip).
+    pub shared_mem_bda_stride_bytes: u64,
+    /// Per-function SSA `u64` base address for the current workgroup's spilled
+    /// shared-memory slice (`None` when shared memory fits in on-chip `Workgroup` SLM).
+    pub current_shared_mem_bda_base: Option<Word>,
 }
 
 impl<'a> CodeGenContext<'a> {
@@ -182,6 +219,8 @@ impl<'a> CodeGenContext<'a> {
             outputs_per_patch: HashMap::new(),
             current_function: None,
             locals: HashMap::new(),
+            ssa_locals: HashSet::new(),
+            ssa_local_values: HashMap::new(),
             func_args: HashMap::new(),
             functions: HashMap::new(),
             block_labels: HashMap::new(),
@@ -191,7 +230,103 @@ impl<'a> CodeGenContext<'a> {
             may_have_returned: false,
             uniform_barriers: std::collections::HashSet::new(),
             was_non_uniform_access_declared: false,
+            bda_pointer_types: None,
+            smem_bda_pointer_types: None,
+            hmma_batch_scratch: None,
+            shared_mem_bda_layout: HashMap::new(),
+            shared_mem_bda_stride_bytes: 0,
+            current_shared_mem_bda_base: None,
         }
+    }
+
+    /// Lazily creates and caches the `Block`-decorated `PhysicalStorageBuffer`
+    /// pointer types `(u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr)`.
+    pub fn ensure_bda_pointer_types(&mut self) -> (Word, Word, Word, Word) {
+        if let Some(types) = self.bda_pointer_types {
+            return types;
+        }
+        let u64_ty = self.module.type_int(64, 0);
+        let u64_struct = self.module.type_struct([u64_ty]);
+        self.module
+            .decorate(u64_struct, spv_generator::spirv::Decoration::Block, []);
+        self.module.member_decorate(
+            u64_struct,
+            0,
+            spv_generator::spirv::Decoration::Offset,
+            [spv_generator::Operand::LiteralBit32(0)],
+        );
+        let u64_block_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            u64_struct,
+        );
+        let u64_field_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            u64_ty,
+        );
+
+        let u32_ty = self.type_u32();
+        let u32_struct = self.module.type_struct([u32_ty]);
+        self.module
+            .decorate(u32_struct, spv_generator::spirv::Decoration::Block, []);
+        self.module.member_decorate(
+            u32_struct,
+            0,
+            spv_generator::spirv::Decoration::Offset,
+            [spv_generator::Operand::LiteralBit32(0)],
+        );
+        let u32_block_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            u32_struct,
+        );
+        let u32_field_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            u32_ty,
+        );
+
+        let types = (u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr);
+        self.bda_pointer_types = Some(types);
+        types
+    }
+
+    /// Lazily creates and caches `Coherent` `Block`-decorated `PhysicalStorageBuffer`
+    /// pointer types `(u32_block_ptr, u32_field_ptr)` for spilled compute shared memory.
+    pub fn ensure_smem_bda_pointer_types(&mut self) -> (Word, Word) {
+        if let Some(types) = self.smem_bda_pointer_types {
+            return types;
+        }
+        let u32_ty = self.type_u32();
+        let u32_struct = self.module.type_struct([u32_ty]);
+        self.module
+            .decorate(u32_struct, spv_generator::spirv::Decoration::Block, []);
+        self.module.member_decorate(
+            u32_struct,
+            0,
+            spv_generator::spirv::Decoration::Offset,
+            [spv_generator::Operand::LiteralBit32(0)],
+        );
+        self.module.member_decorate(
+            u32_struct,
+            0,
+            spv_generator::spirv::Decoration::Coherent,
+            [],
+        );
+        let u32_block_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            u32_struct,
+        );
+        let u32_field_ptr = self.module.type_pointer(
+            None,
+            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
+            u32_ty,
+        );
+        let types = (u32_block_ptr, u32_field_ptr);
+        self.smem_bda_pointer_types = Some(types);
+        types
     }
 
     // -- Function lifecycle ------------------------------------------------
@@ -201,7 +336,26 @@ impl<'a> CodeGenContext<'a> {
         self.is_main_function = is_main_function;
         self.may_have_returned = false;
         self.locals.clear();
+        self.ssa_locals.clear();
+        self.ssa_local_values.clear();
         self.func_args.clear();
+    }
+
+    /// Register the set of single-def strictly-dominating locals that are
+    /// emitted directly as SPIR-V SSA values instead of `Function` variables.
+    pub fn set_ssa_locals(&mut self, locals: HashSet<NodeId>) {
+        self.ssa_locals = locals;
+    }
+
+    /// Returns whether `local_id` is promoted to a direct SPIR-V SSA value.
+    #[must_use]
+    pub fn is_ssa_local(&self, local_id: NodeId) -> bool {
+        self.ssa_locals.contains(&local_id)
+    }
+
+    /// Record the SPIR-V SSA value `Word` produced by `local_id`'s single assignment.
+    pub fn set_ssa_local_value(&mut self, local_id: NodeId, spv_val: Word) {
+        self.ssa_local_values.insert(local_id, spv_val);
     }
 
     /// Register a local variable.
@@ -415,12 +569,18 @@ impl<'a> CodeGenContext<'a> {
     }
 
     /// Load a local variable and bitcast to the destination type.
+    ///
+    /// For single-def SSA-promoted locals, reuses the recorded SSA value
+    /// directly without emitting `OpLoad`.
     pub fn get_local(
         &mut self,
         dst_type: AggregateType,
         local_id: NodeId,
         src_type: AggregateType,
     ) -> Word {
+        if let Some(val) = self.ssa_local_values.get(&local_id).copied() {
+            return self.bitcast_if_needed(dst_type, src_type, val);
+        }
         let ptr = self.get_local_pointer(local_id);
         let load_type = self.get_type(src_type, 1);
         let loaded = self.module.load(load_type, ptr, None).expect("load");
@@ -428,16 +588,27 @@ impl<'a> CodeGenContext<'a> {
     }
 
     /// Load a function argument and bitcast to the destination type.
+    ///
+    /// Input arguments (`arg_index < in_arguments.len()`) are passed by value,
+    /// while output arguments are `Pointer Function` parameters loaded via `OpLoad`.
     pub fn get_argument(
         &mut self,
         dst_type: AggregateType,
         arg_index: usize,
         src_type: AggregateType,
     ) -> Word {
-        let ptr = self.get_argument_pointer(arg_index);
-        let load_type = self.get_type(src_type, 1);
-        let loaded = self.module.load(load_type, ptr, None).expect("load");
-        self.bitcast_if_needed(dst_type, src_type, loaded)
+        let is_by_value = self
+            .current_function
+            .as_ref()
+            .is_some_and(|f| arg_index < f.in_arguments.len());
+        let val = if is_by_value {
+            self.get_argument_pointer(arg_index)
+        } else {
+            let ptr = self.get_argument_pointer(arg_index);
+            let load_type = self.get_type(src_type, 1);
+            self.module.load(load_type, ptr, None).expect("load")
+        };
+        self.bitcast_if_needed(dst_type, src_type, val)
     }
 
     // -- Type helpers ------------------------------------------------------

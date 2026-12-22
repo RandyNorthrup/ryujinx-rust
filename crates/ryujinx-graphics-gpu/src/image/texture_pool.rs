@@ -40,6 +40,14 @@ use crate::memory::{MemoryManager, PhysicalMemory};
 /// depth-stencil mode from the swizzle.
 #[must_use]
 pub(crate) fn get_info(descriptor: &TextureDescriptor) -> (TextureInfo, i32) {
+    get_info_with_ampere(descriptor, false)
+}
+
+#[must_use]
+pub(crate) fn get_info_with_ampere(
+    descriptor: &TextureDescriptor,
+    is_ampere: bool,
+) -> (TextureInfo, i32) {
     let mut depth_or_layers = descriptor.unpack_depth();
     let mut levels = descriptor.unpack_levels();
 
@@ -187,6 +195,7 @@ pub(crate) fn get_info(descriptor: &TextureDescriptor) -> (TextureInfo, i32) {
         gob_blocks_in_y,
         gob_blocks_in_z,
         gob_blocks_in_tile_x,
+        ampere_gob: is_ampere && !descriptor.unpack_tegra_x1_gob(),
         target,
         format_info,
         depth_stencil_mode,
@@ -512,22 +521,22 @@ impl<R: Renderer + 'static> TexturePool<R> {
             self.set_invalid_slot(idx);
             return None;
         }
-        let head_mapped = memory_manager.is_mapped(raw_gpu_va);
-        if !head_mapped {
-            // Validate format before decoding/scanning an unmapped-head slot so
-            // garbage descriptors never spam format errors or scan bogus ranges.
-            let fmt = descriptor.unpack_format();
-            if fmt == 0
-                || format_table::try_get_texture_format(fmt, descriptor.unpack_srgb()).is_none()
-            {
-                self.set_invalid_slot(idx);
-                return None;
-            }
+        // Validate format unconditionally before decoding or allocating so
+        // uninitialized / garbage bindless TIC slots pointing into mapped GPU
+        // memory never fall back to `FormatInfo::DEFAULT` with bogus multi-GiB
+        // dimensions.
+        let fmt = descriptor.unpack_format();
+        if fmt == 0 || format_table::try_get_texture_format(fmt, descriptor.unpack_srgb()).is_none()
+        {
+            self.set_invalid_slot(idx);
+            return None;
         }
-        let (info, layer_size) = get_info(&descriptor);
+        let (info, layer_size) = get_info_with_ampere(&descriptor, self.pool.context().is_ampere());
         if info.width < 1
             || info.height < 1
             || info.levels < 1
+            || (info.target != Target::TextureBuffer
+                && (info.width > 16_384 || info.height > 16_384 || info.depth_or_layers > 2048))
             || (matches!(
                 info.target,
                 Target::Texture3D
@@ -540,14 +549,59 @@ impl<R: Renderer + 'static> TexturePool<R> {
             return None;
         }
         let size_info = info.calculate_size_info(layer_size);
-        if size_info.total_size <= 0 {
+        let total_size_u64 = size_info.total_size_u64;
+        if total_size_u64 == 0 {
+            self.set_invalid_slot(idx);
+            return None;
+        }
+
+        // Native Vulkan sparse virtual texture path for multi-GiB open-world
+        // megatextures / lightmap atlases (e.g. Switch 2 8192x8192x68 ASTC/BC6H
+        // virtual arrays up to 5.67 GiB backed by sparse 64 KiB remapped tiles).
+        const SPARSE_VT_THRESHOLD: u64 = 256 * 1024 * 1024;
+        const SPARSE_VT_MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+        let caps = self.pool.context().capabilities();
+        let is_sparse_vt = caps.supports_sparse_image_2d
+            && !info.is_linear
+            && info.samples() == 1
+            && !info.format_info.format.is_depth_or_stencil()
+            && matches!(
+                info.target,
+                Target::Texture2D | Target::Texture2DArray | Target::Cubemap | Target::CubemapArray
+            )
+            && total_size_u64 > SPARSE_VT_THRESHOLD
+            && total_size_u64 <= SPARSE_VT_MAX_BYTES
+            && info.gpu_address.saturating_add(total_size_u64) <= (1u64 << 40);
+
+        if is_sparse_vt {
+            let first_mapped =
+                memory_manager.translate_first_mapped(info.gpu_address, total_size_u64);
+            if first_mapped == crate::memory::PTE_UNMAPPED {
+                self.set_invalid_slot(idx);
+                if !self.unmapped_sparse_slots.contains(&idx) {
+                    self.unmapped_sparse_slots.push(idx);
+                }
+                return None;
+            }
+            let texture = cache.find_or_create_sparse_texture(info, size_info, memory_manager);
+            texture.increment_pool_reference(
+                self.pool.address(),
+                idx as i32,
+                raw_gpu_va,
+                Arc::downgrade(&self.invalidator),
+            );
+            self.pool.items_mut()[idx] = Some(Arc::clone(&texture));
+            self.pool.descriptor_cache_mut()[idx] = descriptor;
+            return Some(texture);
+        }
+
+        if total_size_u64 > 1024 * 1024 * 1024 {
             self.set_invalid_slot(idx);
             return None;
         }
         let mut address = memory_manager.translate(info.gpu_address);
         if address == crate::memory::PTE_UNMAPPED {
-            address = memory_manager
-                .translate_first_mapped(info.gpu_address, size_info.total_size as u64);
+            address = memory_manager.translate_first_mapped(info.gpu_address, total_size_u64);
         }
         if address == crate::memory::PTE_UNMAPPED {
             self.set_invalid_slot(idx);
@@ -556,8 +610,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             }
             return None;
         }
-        let range =
-            memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
+        let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
         let is_partially_mapped = range_is_partially_mapped(&range);
         // Pool-owned textures use `ForSampler` so the auto-delete cache does
         // not also take ownership (the pool keeps them alive via its own
@@ -572,6 +625,44 @@ impl<R: Renderer + 'static> TexturePool<R> {
             self.set_invalid_slot(idx);
             return None;
         };
+        if raw_gpu_va >= 0xc0_0000_0000
+            || (std::env::var_os("RYUJINX_VDEC_TRACE").is_some()
+                && info.width == 1920
+                && info.height == 1080
+                && !info.format_info.format.is_depth_or_stencil())
+        {
+            static GSV_POOL_CNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let n = GSV_POOL_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 32 {
+                let ti = texture.info();
+                eprintln!(
+                    "[gsv-tic] pool #{n} idx={idx} va={raw_gpu_va:#x} phys={address:#x} {}x{}x{} fmt={:?} linear={} stride={} gob_y={} gob_z={} tile_x={} amp={} swz=({:?},{:?},{:?},{:?}) w=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
+                    ti.width,
+                    ti.height,
+                    ti.depth_or_layers,
+                    ti.format_info.format,
+                    ti.is_linear,
+                    ti.stride,
+                    ti.gob_blocks_in_y,
+                    ti.gob_blocks_in_z,
+                    ti.gob_blocks_in_tile_x,
+                    ti.ampere_gob,
+                    ti.swizzle_r,
+                    ti.swizzle_g,
+                    ti.swizzle_b,
+                    ti.swizzle_a,
+                    descriptor.word0,
+                    descriptor.word1,
+                    descriptor.word2,
+                    descriptor.word3,
+                    descriptor.word4,
+                    descriptor.word5,
+                    descriptor.word6,
+                    descriptor.word7,
+                );
+            }
+        }
         texture.increment_pool_reference(
             self.pool.address(),
             idx as i32,
@@ -905,10 +996,10 @@ mod tests {
         assert!(pool.is_invalid_slot(130));
         assert!(pool.is_invalid_slot(255));
 
-        // Write a valid 2D descriptor at slot 130 (second 4 KiB page) via tracked write.
+        // Write a valid 2D R8G8B8A8_UNORM descriptor at slot 130 (second 4 KiB page) via tracked write.
         let tex_va = va_base + 0x10000;
         let tex_desc: [u32; 8] = [
-            0,
+            0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16),
             tex_va as u32,
             ((tex_va >> 32) as u32) & 0xFFFF,
             0,

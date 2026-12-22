@@ -9,10 +9,17 @@
 //! support, ...) have no UI here, so the host supplies the outcome they would
 //! have produced (e.g. the selected user). This is that injection point.
 
+use std::sync::Arc;
+
 use super::controller::ControllerSupportOutcome;
 
+/// Callback invoked by [`ControllerApplet`](super::controller::ControllerApplet)
+/// with the approved player count (`1..=8`) so HID can ensure those player slots
+/// are configured and connected before the game reads them.
+pub type ControllerPlayersCallback = Arc<dyn Fn(u8) + Send + Sync>;
+
 /// The host state applets read when they are created.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct AppletContext {
     /// The user account the host selected (for the player-select applet); `None`
     /// means the selection was cancelled / no user is available.
@@ -23,7 +30,34 @@ pub struct AppletContext {
     /// The text the host "types" into the software keyboard; `None` falls back to
     /// the keyboard's default text.
     pub keyboard_text: Option<String>,
+    /// Optional host callback invoked when the controller-support applet
+    /// commits `player_count` active players (`1..=8`).
+    pub on_controller_players: Option<ControllerPlayersCallback>,
 }
+
+impl std::fmt::Debug for AppletContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppletContext")
+            .field("selected_user", &self.selected_user)
+            .field("controller_support", &self.controller_support)
+            .field("keyboard_text", &self.keyboard_text)
+            .field(
+                "on_controller_players",
+                &self.on_controller_players.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for AppletContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.selected_user == other.selected_user
+            && self.controller_support == other.controller_support
+            && self.keyboard_text == other.keyboard_text
+    }
+}
+
+impl Eq for AppletContext {}
 
 impl AppletContext {
     /// An empty context (no selected user, default controller configuration, no
@@ -34,6 +68,7 @@ impl AppletContext {
             selected_user: None,
             controller_support: ControllerSupportOutcome::DEFAULT,
             keyboard_text: None,
+            on_controller_players: None,
         }
     }
 
@@ -44,6 +79,7 @@ impl AppletContext {
             selected_user: Some(user_id),
             controller_support: ControllerSupportOutcome::DEFAULT,
             keyboard_text: None,
+            on_controller_players: None,
         }
     }
 

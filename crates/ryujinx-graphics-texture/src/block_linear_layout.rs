@@ -30,6 +30,9 @@ pub struct BlockLinearLayout {
 
     rob_size: i32,
     slice_size: i32,
+    /// When `true`, uses Turing/Ampere (`Switch 2` / `GA10B`) GOB sector order
+    /// (bits 5 and 6 swapped relative to Tegra X1 / Maxwell: `x5 y2 x4 y1 y0`).
+    ampere_gob: bool,
 
     // Mutable state for built-in iteration.
     y_part: i32,
@@ -52,6 +55,20 @@ impl BlockLinearLayout {
         gob_blocks_in_y: i32,
         gob_blocks_in_z: i32,
         bpp: i32,
+    ) -> Self {
+        Self::new_with_order(width, height, gob_blocks_in_y, gob_blocks_in_z, bpp, false)
+    }
+
+    /// Create a new layout with explicit GOB intra-tile order (`ampere_gob = true`
+    /// selects the Switch 2 / Ampere sector order with offset bits 5 and 6 swapped).
+    #[must_use]
+    pub fn new_with_order(
+        width: i32,
+        height: i32,
+        gob_blocks_in_y: i32,
+        gob_blocks_in_z: i32,
+        bpp: i32,
+        ampere_gob: bool,
     ) -> Self {
         let bpp_shift = (bpp as u32).trailing_zeros() as i32;
 
@@ -81,6 +98,7 @@ impl BlockLinearLayout {
             x_shift,
             rob_size,
             slice_size,
+            ampere_gob,
             y_part: 0,
             yz_part: 0,
             z_part: 0,
@@ -108,8 +126,14 @@ impl BlockLinearLayout {
         offset += ((z & self.bd_mask) * GOB_SIZE) << self.bh_shift;
 
         offset += ((x & 0x3f) >> 5) << 8;
-        offset += ((y & 0x07) >> 1) << 6;
-        offset += ((x & 0x1f) >> 4) << 5;
+        if self.ampere_gob {
+            offset += ((y & 0x07) >> 2) << 7;
+            offset += ((x & 0x1f) >> 4) << 6;
+            offset += ((y & 0x03) >> 1) << 5;
+        } else {
+            offset += ((y & 0x07) >> 1) << 6;
+            offset += ((x & 0x1f) >> 4) << 5;
+        }
         offset += (y & 0x01) << 4;
         offset += x & 0x0f;
 
@@ -145,6 +169,7 @@ impl BlockLinearLayout {
             && self.tex_bpp == other.tex_bpp
             && self.bh_mask == other.bh_mask
             && self.bd_mask == other.bd_mask
+            && self.ampere_gob == other.ampere_gob
     }
 
     /// Set the Y coordinate for iterative offset computation.
@@ -154,7 +179,12 @@ impl BlockLinearLayout {
         let mut offset = (yh >> self.bh_shift) * self.rob_size;
 
         offset += (yh & self.bh_mask) * GOB_SIZE;
-        offset += ((y & 0x07) >> 1) << 6;
+        if self.ampere_gob {
+            offset += ((y & 0x07) >> 2) << 7;
+            offset += ((y & 0x03) >> 1) << 5;
+        } else {
+            offset += ((y & 0x07) >> 1) << 6;
+        }
         offset += (y & 0x01) << 4;
 
         self.y_part = offset;
@@ -179,7 +209,7 @@ impl BlockLinearLayout {
         let mut offset = (x / GOB_STRIDE) << self.x_shift;
 
         offset += ((x & 0x3f) >> 5) << 8;
-        offset += ((x & 0x1f) >> 4) << 5;
+        offset += ((x & 0x1f) >> 4) << if self.ampere_gob { 6 } else { 5 };
 
         offset + self.yz_part
     }
@@ -202,7 +232,7 @@ impl BlockLinearLayout {
         let mut offset = (x / GOB_STRIDE) << self.x_shift;
 
         offset += ((x & 0x3f) >> 5) << 8;
-        offset += ((x & 0x1f) >> 4) << 5;
+        offset += ((x & 0x1f) >> 4) << if self.ampere_gob { 6 } else { 5 };
         offset += x & 0x0f;
 
         offset + self.yz_part
@@ -303,5 +333,29 @@ mod tests {
         let off64 = layout.get_offset_with_line_offset64(64);
         let off16 = layout.get_offset_with_line_offset16(64);
         assert_eq!(off64, off16);
+    }
+
+    #[test]
+    fn ampere_gob_swaps_bits_5_and_6() {
+        let mut x1 = BlockLinearLayout::new_with_order(64, 16, 1, 1, 4, false);
+        let mut amp = BlockLinearLayout::new_with_order(64, 16, 1, 1, 4, true);
+        // Linear byte x=16, y=0 -> X1=0x20, Ampere=0x40.
+        assert_eq!(x1.get_offset_with_line_offset(16, 0, 0), 0x20);
+        assert_eq!(amp.get_offset_with_line_offset(16, 0, 0), 0x40);
+        // Linear byte x=0, y=2 -> X1=0x40, Ampere=0x20.
+        assert_eq!(x1.get_offset_with_line_offset(0, 2, 0), 0x40);
+        assert_eq!(amp.get_offset_with_line_offset(0, 2, 0), 0x20);
+        // Iterative access matches direct for every (x, y) inside a 64B x 8 GOB.
+        for y in 0..8 {
+            x1.set_y(y);
+            amp.set_y(y);
+            for x in 0..16 {
+                assert_eq!(amp.get_offset_xyz(x, y, 0), amp.get_offset(x));
+                let xo = x1.get_offset_xyz(x, y, 0);
+                let ao = amp.get_offset_xyz(x, y, 0);
+                let swapped = (xo & !0x60) | (((xo >> 5) & 1) << 6) | (((xo >> 6) & 1) << 5);
+                assert_eq!(ao, swapped);
+            }
+        }
     }
 }

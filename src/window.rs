@@ -53,6 +53,10 @@ use crate::emulator::{LaunchOptions, PreparedSession, RunReport};
 const TOUCH_SCREEN_W: f64 = 1280.0;
 /// Switch touchscreen logical height.
 const TOUCH_SCREEN_H: f64 = 720.0;
+/// Switch 2 Joy-Con 2 Optical Mouse (`Nmouse`) logical width (1080p HID coordinate space).
+const SWITCH2_MOUSE_W: f64 = 1920.0;
+/// Switch 2 Joy-Con 2 Optical Mouse (`Nmouse`) logical height.
+const SWITCH2_MOUSE_H: f64 = 1080.0;
 
 /// Launches `opts` in a live native OS window and blocks until the window is
 /// closed or the guest exits.
@@ -92,6 +96,7 @@ struct WindowRunner {
     muted: bool,
     paused: bool,
     mouse_panning: bool,
+    joycon2_mouse_mode: bool,
     ctrl_held: bool,
     start_fullscreen: bool,
     screenshots_dir: PathBuf,
@@ -133,6 +138,7 @@ impl WindowRunner {
         screenshots_dir: PathBuf,
     ) -> Self {
         let now = Instant::now();
+        let joycon2_mouse_mode = emulator_config.joycon2_mouse_mode;
         Self {
             title_id: session.title_id,
             title_name: session.title_name.clone(),
@@ -143,6 +149,7 @@ impl WindowRunner {
             muted: session.audio_volume <= 0.0,
             paused: false,
             mouse_panning: false,
+            joycon2_mouse_mode,
             ctrl_held: false,
             start_fullscreen,
             screenshots_dir,
@@ -292,6 +299,44 @@ impl WindowRunner {
         self.refresh_title(self.gpu.presented_frames());
     }
 
+    fn set_joycon2_mouse_mode(&mut self, enabled: bool) {
+        if enabled && self.mouse_panning {
+            self.set_mouse_panning(false);
+        }
+        self.joycon2_mouse_mode = enabled;
+        if enabled {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.hid_state.lock().mouse.position = (
+                    (SWITCH2_MOUSE_W * 0.5) as f32,
+                    (SWITCH2_MOUSE_H * 0.5) as f32,
+                );
+            }
+        }
+        if let Some(ref win) = self.window {
+            if enabled {
+                let grabbed = win
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
+                if let Err(err) = grabbed {
+                    tracing::debug!(
+                        error = %err,
+                        "cursor grab unavailable; Switch 2 Joy-Con 2 mouse scaling still active"
+                    );
+                }
+                win.set_cursor_visible(false);
+            } else {
+                let _ = win.set_cursor_grab(CursorGrabMode::None);
+                win.set_cursor_visible(true);
+            }
+        }
+        tracing::info!(
+            enabled,
+            "toggled Switch 2 Joy-Con 2 Optical Mouse Mode (F12)"
+        );
+        self.refresh_title(self.gpu.presented_frames());
+    }
+
     fn restart_session(&mut self, program_index: u8) -> bool {
         let keep_hud = self
             .vulkan_window
@@ -424,9 +469,15 @@ impl WindowRunner {
             } else {
                 ""
             };
-            let pan_tag = if self.mouse_panning { " [PAN]" } else { "" };
+            let pan_tag = if self.mouse_panning {
+                " [PAN]"
+            } else if self.joycon2_mouse_mode {
+                " [JC2-MOUSE]"
+            } else {
+                ""
+            };
             win.set_title(&format!(
-                "SwitchEmu - {}{state_tag}{pan_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full Ctrl+R:Reset]",
+                "SwitchEmu - {}{state_tag}{pan_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full F12:JC2Mouse Ctrl+R:Reset]",
                 self.title_name, self.last_fps, ms, self.backend_name, self.res_scale, mode
             ));
         }
@@ -636,9 +687,15 @@ impl ApplicationHandler for WindowRunner {
                             KeyCode::F10 => {
                                 self.toggle_mute();
                             }
+                            KeyCode::F12 => {
+                                self.set_joycon2_mouse_mode(!self.joycon2_mouse_mode);
+                            }
                             KeyCode::Escape => {
                                 if self.mouse_panning {
                                     self.set_mouse_panning(false);
+                                }
+                                if self.joycon2_mouse_mode {
+                                    self.set_joycon2_mouse_mode(false);
                                 }
                                 if let Some(ref win) = self.window {
                                     if win.fullscreen().is_some() {
@@ -658,14 +715,31 @@ impl ApplicationHandler for WindowRunner {
                 if self.mouse_panning {
                     self.set_mouse_panning(false);
                 }
+                if self.joycon2_mouse_mode {
+                    self.set_joycon2_mouse_mode(false);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    self.hid_state.lock().mouse.position = (position.x as f32, position.y as f32);
+                let (mx, my) = self.window.as_ref().map_or_else(
+                    || {
+                        #[allow(clippy::cast_possible_truncation)]
+                        (position.x as f32, position.y as f32)
+                    },
+                    |win| {
+                        let size = win.inner_size();
+                        scale_to_switch2_mouse(
+                            position.x,
+                            position.y,
+                            f64::from(size.width.max(1)),
+                            f64::from(size.height.max(1)),
+                        )
+                    },
+                );
+                if !self.joycon2_mouse_mode {
+                    self.hid_state.lock().mouse.position = (mx, my);
                 }
-                if self.left_mouse_down && !self.mouse_panning {
+                if self.left_mouse_down && !self.mouse_panning && !self.joycon2_mouse_mode {
                     self.update_mouse_touch();
                 }
             }
@@ -674,7 +748,7 @@ impl ApplicationHandler for WindowRunner {
                 let mapped = match button {
                     WinitMouseButton::Left => {
                         self.left_mouse_down = pressed;
-                        if !self.mouse_panning {
+                        if !self.mouse_panning && !self.joycon2_mouse_mode {
                             self.update_mouse_touch();
                         }
                         Some(MouseButton::Button1)
@@ -736,6 +810,11 @@ impl ApplicationHandler for WindowRunner {
                 self.hid_state
                     .lock()
                     .apply_mouse_panning_delta(dx as f32, dy as f32);
+            }
+        } else if self.joycon2_mouse_mode {
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                let mut hid = self.hid_state.lock();
+                hid.mouse.position = apply_joycon2_optical_delta(hid.mouse.position, dx, dy);
             }
         }
     }
@@ -803,6 +882,30 @@ fn scale_to_touchscreen(x: f64, y: f64, width: f64, height: f64) -> (u32, u32) {
     let tx = (nx * (TOUCH_SCREEN_W - 1.0)).round() as u32;
     let ty = (ny * (TOUCH_SCREEN_H - 1.0)).round() as u32;
     (tx, ty)
+}
+
+/// Scales a window pixel coordinate `(x, y)` inside `width x height` into the
+/// Switch 2 `Nmouse` (`1920x1080`) HID pointer space `(0..=1919, 0..=1079)`.
+#[allow(clippy::cast_possible_truncation)]
+fn scale_to_switch2_mouse(x: f64, y: f64, width: f64, height: f64) -> (f32, f32) {
+    let nx = (x / width.max(1.0)).clamp(0.0, 1.0);
+    let ny = (y / height.max(1.0)).clamp(0.0, 1.0);
+    (
+        (nx * (SWITCH2_MOUSE_W - 1.0)) as f32,
+        (ny * (SWITCH2_MOUSE_H - 1.0)) as f32,
+    )
+}
+
+/// Integrates raw relative optical-sensor motion `(dx, dy)` into Switch 2
+/// Joy-Con 2 Optical Mouse coordinates clamped within `[0..1919, 0..1079]`.
+#[allow(clippy::cast_possible_truncation)]
+fn apply_joycon2_optical_delta(pos: (f32, f32), dx: f64, dy: f64) -> (f32, f32) {
+    let rx = if dx.is_finite() { dx as f32 } else { 0.0 };
+    let ry = if dy.is_finite() { dy as f32 } else { 0.0 };
+    (
+        (pos.0 + rx).clamp(0.0, (SWITCH2_MOUSE_W - 1.0) as f32),
+        (pos.1 + ry).clamp(0.0, (SWITCH2_MOUSE_H - 1.0) as f32),
+    )
 }
 
 /// Encodes a captured framebuffer (`RGBA8` or `BGRA8`) as a PNG file inside
@@ -917,8 +1020,27 @@ const fn map_keycode(code: KeyCode) -> Option<Key> {
 
 #[cfg(test)]
 mod tests {
-    use super::{scale_to_touchscreen, write_screenshot_png};
+    use super::{
+        apply_joycon2_optical_delta, scale_to_switch2_mouse, scale_to_touchscreen,
+        write_screenshot_png,
+    };
     use ryujinx_graphics_gal::ScreenCaptureImageInfo;
+
+    #[test]
+    fn switch2_joycon2_mouse_scaling_and_optical_delta_clamp_to_1080p() {
+        let (x, y) = scale_to_switch2_mouse(640.0, 360.0, 1280.0, 720.0);
+        assert!((x - 959.5).abs() < 1.0);
+        assert!((y - 539.5).abs() < 1.0);
+        assert_eq!(
+            scale_to_switch2_mouse(1280.0, 720.0, 1280.0, 720.0),
+            (1919.0, 1079.0)
+        );
+
+        let moved = apply_joycon2_optical_delta((960.0, 540.0), 40.0, -25.0);
+        assert_eq!(moved, (1000.0, 515.0));
+        let clamped = apply_joycon2_optical_delta((1910.0, 5.0), 500.0, -50.0);
+        assert_eq!(clamped, (1919.0, 0.0));
+    }
 
     #[test]
     fn touchscreen_coordinate_scaling_clamps_to_720p() {

@@ -1,5 +1,6 @@
 # Generated / build artifacts
 /target/
+/target_*/
 *.so
 *.dylib
 *.dll
@@ -9,6 +10,10 @@
 *.profraw
 *.profdata
 lcov.info
+
+# Web portal / Node / Cloudflare Wrangler local artifacts
+node_modules/
+.wrangler/
 
 # Local reference trees, emulator runtime data, and test assets (NEVER commit)
 /temp/
@@ -22,6 +27,7 @@ lcov.info
 *.xci
 *.nsz
 *.ncz
+*.nup
 *.nro
 *.nca
 *.tik

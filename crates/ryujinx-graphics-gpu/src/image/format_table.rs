@@ -311,15 +311,28 @@ const fn texture_format_lookup(key: u32) -> Option<FormatInfo> {
         // -- Depth / Stencil --
         0x0002_493a => FormatInfo::new(Format::D16Unorm, 1, 1, 2, 1),
         0x0004_913a => FormatInfo::new(Format::D16Unorm, 1, 1, 2, 1),
+        0x0002_4baf => FormatInfo::new(Format::D32Float, 1, 1, 4, 1),
         0x0004_93af => FormatInfo::new(Format::D32Float, 1, 1, 4, 1),
         0x0007_ffaf => FormatInfo::new(Format::D32Float, 1, 1, 4, 1),
+        0x0002_490d => FormatInfo::new(Format::S8UintD24Unorm, 1, 1, 4, 2),
+        0x0002_510d => FormatInfo::new(Format::S8UintD24Unorm, 1, 1, 4, 2),
+        0x0004_910d => FormatInfo::new(Format::S8UintD24Unorm, 1, 1, 4, 2),
         0x0002_4a0e => FormatInfo::new(Format::D24UnormS8Uint, 1, 1, 4, 2),
+        0x0004_8a0e => FormatInfo::new(Format::D24UnormS8Uint, 1, 1, 4, 2),
         0x0002_4a29 => FormatInfo::new(Format::D24UnormS8Uint, 1, 1, 4, 2),
         0x0004_8a29 => FormatInfo::new(Format::D24UnormS8Uint, 1, 1, 4, 2),
+        0x0002_492a => FormatInfo::new(Format::X8UintD24Unorm, 1, 1, 4, 2),
+        0x0002_512a => FormatInfo::new(Format::X8UintD24Unorm, 1, 1, 4, 2),
         0x0004_912a => FormatInfo::new(Format::X8UintD24Unorm, 1, 1, 4, 2),
+        0x0002_492b => FormatInfo::new(Format::S8UintD24Unorm, 1, 1, 4, 2),
+        0x0002_512b => FormatInfo::new(Format::S8UintD24Unorm, 1, 1, 4, 2),
         0x0004_912b => FormatInfo::new(Format::S8UintD24Unorm, 1, 1, 4, 2),
         0x0002_5385 => FormatInfo::new(Format::D32FloatS8Uint, 1, 1, 8, 2),
+        0x0004_9385 => FormatInfo::new(Format::D32FloatS8Uint, 1, 1, 8, 2),
+        0x0007_f385 => FormatInfo::new(Format::D32FloatS8Uint, 1, 1, 8, 2),
         0x0002_53b0 => FormatInfo::new(Format::D32FloatS8Uint, 1, 1, 8, 2),
+        0x0004_93b0 => FormatInfo::new(Format::D32FloatS8Uint, 1, 1, 8, 2),
+        0x0007_f3b0 => FormatInfo::new(Format::D32FloatS8Uint, 1, 1, 8, 2),
         // -- sRGB --
         0x000a_4908 => FormatInfo::new(Format::R8G8B8A8Srgb, 1, 1, 4, 4),
         // -- Packed small --
@@ -427,6 +440,20 @@ mod tests {
 
         let info = try_get_texture_format(0x0002_4a29, false).unwrap();
         assert_eq!(info.format, Format::D24UnormS8Uint);
+
+        let info = try_get_texture_format(0x0002_510d, false).unwrap();
+        assert_eq!(info.format, Format::S8UintD24Unorm);
+        assert_eq!(info.bytes_per_pixel, 4);
+
+        let info = try_get_texture_format(0x0002_512b, false).unwrap();
+        assert_eq!(info.format, Format::S8UintD24Unorm);
+        assert_eq!(info.bytes_per_pixel, 4);
+
+        let info = try_get_texture_format(0x0002_512a, false).unwrap();
+        assert_eq!(info.format, Format::X8UintD24Unorm);
+
+        let info = try_get_texture_format(0x0004_9385, false).unwrap();
+        assert_eq!(info.format, Format::D32FloatS8Uint);
     }
 
     #[test]

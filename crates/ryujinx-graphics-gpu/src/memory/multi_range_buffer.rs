@@ -52,6 +52,8 @@ pub struct MultiRangeBuffer {
     modified_ranges: RwLock<Option<BufferModifiedRangeList>>,
     /// Renderer ops for buffer deletion.
     renderer: Arc<dyn BufferRendererOps>,
+    /// Monotonic LRU access stamp updated on every cache hit.
+    last_use_seq: AtomicU64,
 }
 
 impl MultiRangeBuffer {
@@ -68,6 +70,7 @@ impl MultiRangeBuffer {
             dependencies: RwLock::new(Vec::new()),
             modified_ranges: RwLock::new(None),
             renderer,
+            last_use_seq: AtomicU64::new(0),
         })
     }
 
@@ -86,7 +89,38 @@ impl MultiRangeBuffer {
             dependencies: RwLock::new(Vec::new()),
             modified_ranges: RwLock::new(None),
             renderer,
+            last_use_seq: AtomicU64::new(0),
         })
+    }
+
+    /// Update this virtual buffer's LRU access timestamp.
+    #[inline]
+    pub fn touch(&self, seq: u64) {
+        self.last_use_seq.store(seq, Ordering::Relaxed);
+    }
+
+    /// Last LRU access timestamp.
+    #[inline]
+    #[must_use]
+    pub fn last_use_seq(&self) -> u64 {
+        self.last_use_seq.load(Ordering::Relaxed)
+    }
+
+    /// Flushes any GPU-modified regions in this virtual buffer back into its
+    /// underlying physical buffers before eviction.
+    pub fn flush_to_physical_dependencies(&self) {
+        if self.modified_ranges.read().is_none() {
+            return;
+        }
+        let bufs: Vec<Arc<Buffer>> = self
+            .dependencies
+            .read()
+            .iter()
+            .map(|d| Arc::clone(&d.buffer))
+            .collect();
+        for buf in bufs {
+            buf.copy_from_dependant_virtual_buffers();
+        }
     }
 
     /// Host buffer handle.

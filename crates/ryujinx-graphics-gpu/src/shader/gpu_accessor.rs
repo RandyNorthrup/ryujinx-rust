@@ -45,6 +45,8 @@ pub struct GpuAccessor {
     /// within the same 4 KiB page reuse the decoded slice without re-reading
     /// guest memory. Interior-mutable because the trait method takes `&self`.
     code_cache: RefCell<(u64, Vec<u64>)>,
+    /// Optional Ampere Task/Mesh ISBE stage-memory byte offsets `[s0, s1, s2, s3]`.
+    ampere_stage_memory: Option<[i32; 4]>,
 }
 
 impl GpuAccessor {
@@ -82,7 +84,15 @@ impl GpuAccessor {
             has_geometry_shader,
             supports_quads,
             code_cache: RefCell::new((0, Vec::new())),
+            ampere_stage_memory: None,
         }
+    }
+
+    /// Configures Ampere Task/Mesh stage-memory byte offsets for `ISBERD`/`ISBEWR`.
+    #[must_use]
+    pub const fn with_ampere_stage_memory(mut self, offsets: [i32; 4]) -> Self {
+        self.ampere_stage_memory = Some(offsets);
+        self
     }
 
     /// Creates a new GPU accessor for compute shader translation.
@@ -109,11 +119,35 @@ impl GpuAccessor {
             has_geometry_shader: false,
             supports_quads: false,
             code_cache: RefCell::new((0, Vec::new())),
+            ampere_stage_memory: None,
         }
     }
     /// Reads a 32-bit word from a uniform buffer at physical address `base + word_offset * 4`.
     fn read_ubuf_word(&self, cbuf_slot: i32, word_offset: i32) -> i32 {
-        if !(0..32).contains(&cbuf_slot) {
+        if !self.compute && cbuf_slot == constants::AMPERE_ROOT_TABLE_SLOT {
+            let Some(ref rt) = self.state.ampere_root_table else {
+                return 0;
+            };
+            let Ok(word_idx) = usize::try_from(word_offset) else {
+                return 0;
+            };
+            let byte_off = word_idx.saturating_mul(4);
+            if byte_off + 4 > rt.len() {
+                return 0;
+            }
+            return i32::from_le_bytes([
+                rt[byte_off],
+                rt[byte_off + 1],
+                rt[byte_off + 2],
+                rt[byte_off + 3],
+            ]);
+        }
+        let max_slots = if self.compute {
+            constants::TOTAL_CP_UNIFORM_BUFFERS
+        } else {
+            constants::TOTAL_GP_UNIFORM_BUFFERS
+        };
+        if cbuf_slot < 0 || (cbuf_slot as usize) >= max_slots {
             return 0;
         }
         let slot = cbuf_slot as usize;
@@ -255,6 +289,27 @@ impl GpuAccessorTrait for GpuAccessor {
             }
         }
         0
+    }
+
+    fn query_constant_buffer_1_size(&self) -> i32 {
+        let bounds = self.buffer_manager.get_uniform_buffer_bounds(
+            self.compute,
+            self.stage_index as usize,
+            1,
+        );
+        let mut total = 0u64;
+        for i in 0..bounds.range.count() {
+            let sub = bounds.range.get_sub_range(i);
+            if sub.address() == PTE_UNMAPPED {
+                break;
+            }
+            total = total.saturating_add(sub.size());
+        }
+        i32::try_from(total).unwrap_or(i32::MAX)
+    }
+
+    fn query_ampere_stage_memory(&self) -> Option<&[i32]> {
+        self.ampere_stage_memory.as_ref().map(<[i32; 4]>::as_slice)
     }
 
     fn log(&self, message: &str) {
@@ -412,6 +467,10 @@ impl GpuAccessorTrait for GpuAccessor {
         self.base.query_host_subgroup_size()
     }
 
+    fn query_host_maximum_compute_shared_memory_size(&self) -> i32 {
+        self.base.query_host_maximum_compute_shared_memory_size()
+    }
+
     fn query_host_supports_bgra_format(&self) -> bool {
         self.base.query_host_supports_bgra_format()
     }
@@ -461,6 +520,14 @@ impl GpuAccessorTrait for GpuAccessor {
         self.base.query_host_supports_shader_barrier_divergence()
     }
 
+    fn query_host_supports_shader_float16(&self) -> bool {
+        self.base.query_host_supports_shader_float16()
+    }
+
+    fn query_host_supports_buffer_device_address(&self) -> bool {
+        self.base.query_host_supports_buffer_device_address()
+    }
+
     fn query_host_supports_shader_float64(&self) -> bool {
         self.base.query_host_supports_shader_float64()
     }
@@ -508,7 +575,9 @@ impl GpuAccessorTrait for GpuAccessor {
     }
 
     fn query_texture_array_length_from_buffer(&self, slot: i32) -> i32 {
-        let size = if self.compute {
+        let size = if !self.compute && slot == constants::AMPERE_ROOT_TABLE_SLOT {
+            constants::AMPERE_ROOT_TABLE_BYTES as i32
+        } else if self.compute {
             self.buffer_manager
                 .get_compute_uniform_buffer_size(slot as usize)
         } else {
@@ -554,10 +623,31 @@ impl GpuAccessorTrait for GpuAccessor {
                 .record_texture_format(self.stage_index, handle, cbuf_slot);
         }
         let descriptor = self.get_texture_descriptor(handle, cbuf_slot);
-        GpuAccessorBase::convert_to_texture_format(
+        let fmt = GpuAccessorBase::convert_to_texture_format(
             descriptor.unpack_format(),
             descriptor.unpack_srgb(),
-        )
+        );
+        if fmt == TextureFormat::Unknown && std::env::var_os("RYUJINX_TEX_FMT_TRACE").is_some() {
+            let packed = self.read_packed_id(handle, cbuf_slot);
+            let tid = texture_handle::unpack_texture_id(packed);
+            eprintln!(
+                "[tex-fmt-unk] compute={} stage={} handle={} cbuf_slot={} tbi={} packed={:#x} tid={} pool_va={:#x} max_id={} w0={:#x} fmt={:#x} srgb={} target={:?}",
+                self.compute,
+                self.stage_index,
+                handle,
+                cbuf_slot,
+                self.state.pool_state.texture_buffer_index,
+                packed,
+                tid,
+                self.state.pool_state.texture_pool_gpu_va,
+                self.state.pool_state.texture_pool_maximum_id,
+                descriptor.word0,
+                descriptor.unpack_format(),
+                descriptor.unpack_srgb(),
+                descriptor.unpack_texture_target(),
+            );
+        }
+        fmt
     }
 
     fn query_texture_coord_normalized(&self, handle: i32, cbuf_slot: i32) -> bool {
@@ -565,8 +655,28 @@ impl GpuAccessorTrait for GpuAccessor {
             spec.lock()
                 .record_texture_coord_normalized(self.stage_index, handle, cbuf_slot);
         }
-        self.get_texture_descriptor(handle, cbuf_slot)
-            .unpack_texture_coord_normalized()
+        let descriptor = self.get_texture_descriptor(handle, cbuf_slot);
+        let norm = descriptor.unpack_texture_coord_normalized();
+        if !norm && std::env::var_os("RYUJINX_TEX_FMT_TRACE").is_some() {
+            let packed = self.read_packed_id(handle, cbuf_slot);
+            let tid = texture_handle::unpack_texture_id(packed);
+            eprintln!(
+                "[tex-unnorm] compute={} stage={} handle={:#x} cbuf_slot={} packed={:#x} tid={} w0={:#x} w4={:#x} w5={:#x} {}x{} target={:?}",
+                self.compute,
+                self.stage_index,
+                handle,
+                cbuf_slot,
+                packed,
+                tid,
+                descriptor.word0,
+                descriptor.word4,
+                descriptor.word5,
+                descriptor.unpack_width(),
+                descriptor.unpack_height(),
+                descriptor.unpack_texture_target(),
+            );
+        }
+        norm
     }
 
     fn register_texture(&self, handle: i32, cbuf_slot: i32) {

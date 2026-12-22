@@ -88,6 +88,22 @@ pub trait PhysicalMemoryOps: Send + Sync {
 
     /// Check if a physical address is mapped.
     fn is_mapped(&self, pa: u64) -> bool;
+
+    /// Optional unprotected linear DRAM host backing `(ptr, size)` for zero-copy
+    /// `VK_EXT_external_memory_host` GPU BDA import.
+    fn backing_host_info(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Optional lock-free translation of guest CPU VA (`pa`) -> linear DRAM backing offset.
+    fn translate_to_backing_pa(&self, _pa: u64) -> Option<u64> {
+        None
+    }
+
+    /// Ensures a linear DRAM backing slice is OS-committed for external GPU import.
+    fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
+        false
+    }
 }
 
 /// Shared physical memory (e.g. the per-process `Arc<PhysicalMemory>` held by
@@ -116,6 +132,15 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
     }
     fn is_mapped(&self, pa: u64) -> bool {
         (**self).is_mapped(pa)
+    }
+    fn backing_host_info(&self) -> Option<(usize, usize)> {
+        (**self).backing_host_info()
+    }
+    fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
+        (**self).translate_to_backing_pa(pa)
+    }
+    fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+        (**self).commit_backing_range(backing_offset, len)
     }
 }
 
@@ -157,6 +182,10 @@ pub struct MemoryManager {
     /// Monotonic counter incremented on every GPU page-table `map`/`unmap` so
     /// descriptor pools can detect sparse texture tile remaps in O(1).
     remap_generation: AtomicU64,
+    /// Per-L0-slot (64 MiB GPU VA region) monotonic generation bumped on
+    /// `map`/`unmap` so [`super::bda_page_table::BdaPageTable`] only rebuilds
+    /// the L2 table(s) whose mappings actually changed.
+    l0_generations: Box<[AtomicU64]>,
 }
 
 /// A GPU counter result waiting to be written back to guest memory.
@@ -181,6 +210,8 @@ impl MemoryManager {
         let page_table = (0..PT_LVL0_SIZE)
             .map(|_| std::sync::OnceLock::new())
             .collect();
+        let l0_generations: Box<[AtomicU64]> =
+            (0..PT_LVL0_SIZE).map(|_| AtomicU64::new(0)).collect();
         Self {
             physical,
             page_table,
@@ -189,6 +220,7 @@ impl MemoryManager {
             counter_cache: super::counter_cache::CounterCache::new(),
             counter_writebacks: parking_lot::Mutex::new(Vec::new()),
             remap_generation: AtomicU64::new(0),
+            l0_generations,
         }
     }
 
@@ -198,6 +230,16 @@ impl MemoryManager {
     pub fn remap_generation(&self) -> u64 {
         self.remap_generation
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Per-L0-slot (64 MiB VA region) generation bumped whenever any page in
+    /// `l0` is mapped or unmapped.
+    #[inline]
+    #[must_use]
+    pub fn l0_generation(&self, l0: usize) -> u64 {
+        self.l0_generations
+            .get(l0)
+            .map_or(0, |g| g.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Registers an unmap event handler.
@@ -250,6 +292,12 @@ impl MemoryManager {
     /// Call after [`BackendRenderer::update_counters`](ryujinx_graphics_gal::traits::BackendRenderer::update_counters),
     /// which resolves the backend queries the pending results read.
     pub fn flush_counter_writebacks(&self) {
+        self.flush_counter_writebacks_with(|_| {});
+    }
+
+    /// Flushes resolved counter writebacks into guest memory, invoking
+    /// `on_write(gpu_va)` for each 16-byte counter record actually written.
+    pub fn flush_counter_writebacks_with<F: FnMut(u64)>(&self, mut on_write: F) {
         self.counter_writebacks.lock().retain(|p| {
             if p.event.invalid() {
                 // The counter's memory region was unmapped; drop without writing.
@@ -265,6 +313,7 @@ impl MemoryManager {
             bytes[..8].copy_from_slice(&result.to_le_bytes());
             bytes[8..].copy_from_slice(&p.ticks.to_le_bytes());
             self.write(p.gpu_va, &bytes);
+            on_write(p.gpu_va);
             false
         });
     }
@@ -506,6 +555,13 @@ impl MemoryManager {
             self.set_pte(va + offset, pack_pte(pa + offset, kind));
             offset += PAGE_SIZE;
         }
+        if size > 0 {
+            let start_l0 = ((va >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            let end_l0 = (((va.saturating_add(size - 1)) >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            for l0 in start_l0..=end_l0.min(PT_LVL0_SIZE - 1) {
+                self.l0_generations[l0].fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        }
         self.remap_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
 
@@ -525,6 +581,13 @@ impl MemoryManager {
         while offset < size {
             self.set_pte(va + offset, PTE_UNMAPPED);
             offset += PAGE_SIZE;
+        }
+        if size > 0 {
+            let start_l0 = ((va >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            let end_l0 = (((va.saturating_add(size - 1)) >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            for l0 in start_l0..=end_l0.min(PT_LVL0_SIZE - 1) {
+                self.l0_generations[l0].fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
         }
         self.remap_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -575,32 +638,42 @@ impl MemoryManager {
             return MultiRange::single(self.translate(va), size);
         }
 
-        let mut region_start = self.translate(va);
-        let mut region_size = size.min(PAGE_SIZE - (va & PAGE_MASK));
-
-        let end_va = va + size;
-        let end_va_rounded = (end_va + PAGE_MASK) & !PAGE_MASK;
-        let mut cur = va & !PAGE_MASK;
-        let pages = ((end_va_rounded - cur) / PAGE_SIZE) as usize;
-
+        let end_va = va.saturating_add(size);
+        let l0_span = (PT_LVL1_SIZE as u64) * PAGE_SIZE;
+        let mut cur = va;
+        let mut region_start = self.translate(cur);
+        let mut region_size = 0u64;
         let mut regions: Vec<MemoryRange> = Vec::new();
 
-        for _ in 0..pages.saturating_sub(1) {
-            let curr_pa = self.translate(cur);
-            let next_pa = self.translate(cur + PAGE_SIZE);
+        while cur < end_va {
+            let l0 = ((cur >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            let (curr_pa, step) = if !self.validate_address(cur) {
+                (PTE_UNMAPPED, end_va - cur)
+            } else if self.page_table[l0].get().is_none() {
+                let next_l0 = (cur & !(l0_span - 1)).saturating_add(l0_span);
+                (PTE_UNMAPPED, (next_l0.min(end_va)) - cur)
+            } else {
+                let page_rem = PAGE_SIZE - (cur & PAGE_MASK);
+                (self.translate(cur), page_rem.min(end_va - cur))
+            };
 
-            let contiguous = (curr_pa == PTE_UNMAPPED && next_pa == PTE_UNMAPPED)
-                || (curr_pa != PTE_UNMAPPED
-                    && next_pa != PTE_UNMAPPED
-                    && curr_pa.checked_add(PAGE_SIZE) == Some(next_pa));
-            if !contiguous {
-                regions.push(MemoryRange::new(region_start, region_size));
-                region_start = next_pa;
-                region_size = 0;
+            if region_size == 0 {
+                region_start = curr_pa;
+                region_size = step;
+            } else {
+                let contiguous = (region_start == PTE_UNMAPPED && curr_pa == PTE_UNMAPPED)
+                    || (region_start != PTE_UNMAPPED
+                        && curr_pa != PTE_UNMAPPED
+                        && region_start.checked_add(region_size) == Some(curr_pa));
+                if contiguous {
+                    region_size += step;
+                } else {
+                    regions.push(MemoryRange::new(region_start, region_size));
+                    region_start = curr_pa;
+                    region_size = step;
+                }
             }
-
-            cur += PAGE_SIZE;
-            region_size += (end_va - cur).min(PAGE_SIZE);
+            cur += step;
         }
 
         if regions.is_empty() {
@@ -609,6 +682,13 @@ impl MemoryManager {
 
         regions.push(MemoryRange::new(region_start, region_size));
         MultiRange::new(regions)
+    }
+
+    /// Returns `true` if every page intersecting `[va, va + size)` is currently
+    /// unmapped, skipping unpopulated 64 MiB L0 slots in O(1).
+    #[must_use]
+    pub fn is_range_unmapped(&self, va: u64, size: u64) -> bool {
+        self.translate_first_mapped(va, size) == PTE_UNMAPPED
     }
 
     /// Checks if a GPU VA region is mapped to the same physical regions as `range`.
@@ -749,6 +829,102 @@ impl MemoryManager {
     #[inline]
     const fn validate_address(&self, va: u64) -> bool {
         va < (1u64 << ADDRESS_SPACE_BITS)
+    }
+
+    /// Visits every contiguous mapped `(gpu_va, cpu_pa, size, pte_kind_raw)` run
+    /// inside a single L0 slot (64 MiB GPU VA region).
+    pub fn for_each_mapped_run_in_l0(&self, l0: usize, mut f: impl FnMut(u64, u64, u64, u8)) {
+        let Some(table) = self.page_table.get(l0).and_then(std::sync::OnceLock::get) else {
+            return;
+        };
+        let l0_base = (l0 as u64) << PT_LVL0_BIT;
+        let mut run_va = 0u64;
+        let mut run_pa = 0u64;
+        let mut run_size = 0u64;
+        let mut run_kind = 0u8;
+
+        for (l1, entry) in table.iter().enumerate() {
+            let pte = entry.load(std::sync::atomic::Ordering::Acquire);
+            if pte == PTE_UNMAPPED {
+                if run_size > 0 {
+                    f(run_va, run_pa, run_size, run_kind);
+                    run_size = 0;
+                }
+                continue;
+            }
+            let va = l0_base | ((l1 as u64) << PT_LVL1_BIT);
+            let pa = unpack_pa_from_pte(pte);
+            let kind = (pte >> 56) as u8;
+            if run_size > 0
+                && run_va + run_size == va
+                && run_pa + run_size == pa
+                && run_kind == kind
+            {
+                run_size += PAGE_SIZE;
+            } else {
+                if run_size > 0 {
+                    f(run_va, run_pa, run_size, run_kind);
+                }
+                run_va = va;
+                run_pa = pa;
+                run_size = PAGE_SIZE;
+                run_kind = kind;
+            }
+        }
+        if run_size > 0 {
+            f(run_va, run_pa, run_size, run_kind);
+        }
+    }
+
+    /// Visits every contiguous mapped `(gpu_va, cpu_pa, size, pte_kind_raw)` run
+    /// in the 2-level page table, skipping unpopulated L0 slots in O(1).
+    pub fn for_each_mapped_run(&self, mut f: impl FnMut(u64, u64, u64, u8)) {
+        let mut run_va = 0u64;
+        let mut run_pa = 0u64;
+        let mut run_size = 0u64;
+        let mut run_kind = 0u8;
+
+        for (l0, slot) in self.page_table.iter().enumerate() {
+            let Some(table) = slot.get() else {
+                if run_size > 0 {
+                    f(run_va, run_pa, run_size, run_kind);
+                    run_size = 0;
+                }
+                continue;
+            };
+            let l0_base = (l0 as u64) << PT_LVL0_BIT;
+            for (l1, entry) in table.iter().enumerate() {
+                let pte = entry.load(std::sync::atomic::Ordering::Acquire);
+                if pte == PTE_UNMAPPED {
+                    if run_size > 0 {
+                        f(run_va, run_pa, run_size, run_kind);
+                        run_size = 0;
+                    }
+                    continue;
+                }
+                let va = l0_base | ((l1 as u64) << PT_LVL1_BIT);
+                let pa = unpack_pa_from_pte(pte);
+                let kind = (pte >> 56) as u8;
+                if run_size > 0
+                    && run_va + run_size == va
+                    && run_pa + run_size == pa
+                    && run_kind == kind
+                {
+                    run_size += PAGE_SIZE;
+                } else {
+                    if run_size > 0 {
+                        f(run_va, run_pa, run_size, run_kind);
+                    }
+                    run_va = va;
+                    run_pa = pa;
+                    run_size = PAGE_SIZE;
+                    run_kind = kind;
+                }
+            }
+        }
+        if run_size > 0 {
+            f(run_va, run_pa, run_size, run_kind);
+        }
     }
 
     /// Gets the page table entry for a GPU virtual address (lock-free; C#

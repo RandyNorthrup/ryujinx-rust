@@ -193,6 +193,10 @@ impl Block {
 /// Returns `true` if the instruction is an unconditional branch.
 #[must_use]
 pub fn is_unconditional_branch(op: &InstOp) -> bool {
+    if op.is_ampere {
+        return op.props.contains(InstProps::BRA)
+            && super::decoder_ampere::is_unconditional_ampere(op);
+    }
     is_unconditional(op) && op.props.contains(InstProps::BRA)
 }
 

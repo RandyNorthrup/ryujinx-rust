@@ -19,8 +19,7 @@ mod texture_operation;
 
 pub use basic_block::BasicBlock;
 pub use function::IrFunction;
-pub use instruction::INSTRUCTION_MASK;
-pub use instruction::Instruction;
+pub use instruction::{INSTRUCTION_COUNT, INSTRUCTION_MASK, Instruction};
 pub use io_variable::IoVariable;
 pub use ir_node::{CommentNode, IrNode, PhiNode, PhiSource};
 pub use operand::{Operand, OperandType, Register, RegisterType, ir_consts, register_consts};

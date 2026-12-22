@@ -19,7 +19,7 @@ use super::hipc::HipcMessage;
 use super::memory::ServiceMemory;
 use super::service::{
     DispatchError, IpcService, RequestMemory, ServiceContext, ServiceReply, dispatch_parsed,
-    encode_reply,
+    encode_reply, encode_tipc_reply,
 };
 
 /// Factory producing an independent per-session [`IpcService`] instance for
@@ -70,7 +70,10 @@ fn resolve_objects<'a>(
 /// the dispatched service for the [`ServerManager`] to register and hand back.
 struct Pending {
     objects: Vec<Box<dyn IpcService>>,
+    sessions: Vec<Box<dyn IpcService>>,
+    copy_sessions: Vec<Box<dyn IpcService>>,
     events: Vec<ServiceEvent>,
+    move_events: Vec<ServiceEvent>,
     memories: Vec<ServiceMemory>,
 }
 
@@ -78,7 +81,10 @@ impl Pending {
     fn take_from(service: &mut dyn IpcService) -> Self {
         Self {
             objects: service.take_pending_objects(),
+            sessions: service.take_pending_sessions(),
+            copy_sessions: service.take_pending_copy_sessions(),
             events: service.take_pending_events(),
+            move_events: service.take_pending_move_events(),
             memories: service.take_pending_memories(),
         }
     }
@@ -285,6 +291,9 @@ pub struct ProcessReply {
     /// Optional guest-thread sleep duration (nanoseconds) requested by a blocking
     /// service command (`ServiceReply::defer_sleep_ns`). Zero for non-blocking IPC.
     pub defer_sleep_ns: u64,
+    /// Optional event the calling guest thread should park on off-core after
+    /// writing the reply (`ServiceReply::defer_wait_event`).
+    pub defer_wait_event: Option<ServiceEvent>,
 }
 
 impl ProcessReply {
@@ -297,6 +306,7 @@ impl ProcessReply {
             inline_recv_data: Vec::new(),
             guest_writes: Vec::new(),
             defer_sleep_ns: 0,
+            defer_wait_event: None,
         }
     }
 }
@@ -690,14 +700,21 @@ impl ServerManager {
             SessionRef::Domain(_) => unreachable!("handled above"),
         };
 
-        // Register each new sub-object (move handle) and event / memory region
-        // (copy handles), handing the assigned handles to the caller.
-        for object in pending.objects {
+        // Register each new sub-object/session (move handle), copied session,
+        // and event / memory region (copy handles), handing the assigned
+        // handles to the caller.
+        for object in pending.objects.into_iter().chain(pending.sessions) {
             let object_handle = self.register_object(object);
             reply.move_handles.push(object_handle);
         }
+        for session in pending.copy_sessions {
+            reply.copy_handles.push(self.register_object(session));
+        }
         for event in pending.events {
             reply.copy_handles.push(self.register_event(event));
+        }
+        for event in pending.move_events {
+            reply.move_handles.push(self.register_event(event));
         }
         for memory in pending.memories {
             reply.copy_handles.push(self.register_memory(memory));
@@ -706,14 +723,22 @@ impl ServerManager {
         let inline_recv_data = std::mem::take(&mut reply.inline_recv_data);
         let guest_writes = std::mem::take(&mut reply.guest_writes);
         let defer_sleep_ns = reply.defer_sleep_ns;
-        let mut encoded = encode_reply(kind, &reply);
-        attach_reply_statics(&mut encoded, &reply_statics);
+        let defer_wait_event = reply.defer_wait_event.take();
+        let mut encoded = if kind >= TIPC_COMMAND_BASE {
+            encode_tipc_reply(&reply)
+        } else {
+            encode_reply(kind, &reply)
+        };
+        if kind < TIPC_COMMAND_BASE {
+            attach_reply_statics(&mut encoded, &reply_statics);
+        }
         Ok(ProcessReply {
             reply: encoded,
             recv_data,
             inline_recv_data,
             guest_writes,
             defer_sleep_ns,
+            defer_wait_event,
         })
     }
 
@@ -987,6 +1012,7 @@ impl ServerManager {
                 &[],
                 &[],
                 &[],
+                &[],
             )));
         }
         let req_type = raw[0];
@@ -1012,6 +1038,7 @@ impl ServerManager {
                     &[],
                     &[],
                     &[],
+                    &[],
                 )))
             }
             domain_request::SEND_MESSAGE => self.dispatch_domain_message(
@@ -1025,6 +1052,7 @@ impl ServerManager {
             _ => Ok(ProcessReply::reply_only(domain_reply(
                 message.kind,
                 ResultModule::SF_INVALID_IN_HEADER,
+                &[],
                 &[],
                 &[],
                 &[],
@@ -1053,6 +1081,7 @@ impl ServerManager {
             return Ok(ProcessReply::reply_only(domain_reply(
                 message.kind,
                 ResultModule::SF_INVALID_HEADER_SIZE,
+                &[],
                 &[],
                 &[],
                 &[],
@@ -1086,6 +1115,7 @@ impl ServerManager {
                     &[],
                     &[],
                     &[],
+                    &[],
                 )));
             };
             in_ids.push(i32::from_le_bytes(bytes.try_into().expect("4 bytes")));
@@ -1095,6 +1125,7 @@ impl ServerManager {
             return Ok(ProcessReply::reply_only(domain_reply(
                 message.kind,
                 ResultModule::SF_TARGET_NOT_FOUND,
+                &[],
                 &[],
                 &[],
                 &[],
@@ -1133,8 +1164,9 @@ impl ServerManager {
         };
 
         // Out sub-objects become new refcounted domain objects (ids returned in
-        // the reply); events, memory regions, and direct copy_handles ride out as
-        // copy handles.
+        // the reply); standalone sessions (e.g. Switch 2 `GetGraphicsSupervisor`)
+        // ride out as moved session handles; events and memory regions ride out
+        // as copy handles.
         let out_ids: Vec<i32> = pending
             .objects
             .into_iter()
@@ -1143,7 +1175,17 @@ impl ServerManager {
                 domain.register(DomainObject::Object(slot_id))
             })
             .collect();
+        let mut move_handles = reply.move_handles;
+        for session in pending.sessions {
+            move_handles.push(self.register_object(session));
+        }
+        for event in pending.move_events {
+            move_handles.push(self.register_event(event));
+        }
         let mut copy_handles = reply.copy_handles;
+        for session in pending.copy_sessions {
+            copy_handles.push(self.register_object(session));
+        }
         for event in pending.events {
             copy_handles.push(self.register_event(event));
         }
@@ -1158,11 +1200,13 @@ impl ServerManager {
                 &reply.output,
                 &out_ids,
                 &copy_handles,
+                &move_handles,
             ),
             recv_data: reply.recv_data,
             inline_recv_data: reply.inline_recv_data,
             guest_writes: reply.guest_writes,
             defer_sleep_ns: reply.defer_sleep_ns,
+            defer_wait_event: reply.defer_wait_event,
         })
     }
 }
@@ -1235,6 +1279,7 @@ fn domain_reply(
     output: &[u8],
     out_ids: &[i32],
     copy_handles: &[u32],
+    move_handles: &[u32],
 ) -> Vec<u8> {
     let mut raw = Vec::with_capacity(DOMAIN_HEADER_SIZE + output.len() + out_ids.len() * 4);
     // CmifDomainOutHeader: the out-object count, then padding to 16 bytes.
@@ -1252,6 +1297,7 @@ fn domain_reply(
         kind,
         raw_data: raw,
         copy_handles: copy_handles.to_vec(),
+        move_handles: move_handles.to_vec(),
         ..HipcMessage::default()
     }
     .encode()

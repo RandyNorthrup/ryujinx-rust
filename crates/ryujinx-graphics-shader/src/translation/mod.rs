@@ -19,6 +19,7 @@ pub mod helper_function_manager;
 pub mod helper_function_name;
 pub mod host_capabilities;
 pub mod io_usage;
+pub mod mesh_emulation;
 pub mod optimizations;
 pub mod register_consts;
 pub mod register_usage;

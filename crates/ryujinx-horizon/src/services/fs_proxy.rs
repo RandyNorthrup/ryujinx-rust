@@ -1132,6 +1132,11 @@ impl IpcService for FileSystemProxy {
                 let data_id = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
                 let loader = self.system_data_loader.lock().clone();
                 let Some(storage) = loader.and_then(|f| f(storage_id, data_id)) else {
+                    if std::env::var_os("RYUJINX_IPC_TRACE").is_some() {
+                        eprintln!(
+                            "[fs-data-miss] OpenDataStorageByDataId storage_id={storage_id} data_id={data_id:#018x}"
+                        );
+                    }
                     return ServiceReply::err(fs_rc::TARGET_NOT_FOUND);
                 };
                 self.pending.push(Box::new(StorageObject::new(storage)));

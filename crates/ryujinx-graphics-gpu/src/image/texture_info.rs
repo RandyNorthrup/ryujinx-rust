@@ -33,6 +33,9 @@ pub struct TextureInfo {
     pub gob_blocks_in_z: i32,
     /// Number of GOB blocks per tile in the X direction, for block linear textures.
     pub gob_blocks_in_tile_x: i32,
+    /// Whether the texture uses Turing/Ampere (`Switch 2`) GOB intra-tile sector order
+    /// (bits 5 and 6 swapped relative to Tegra X1). Always `false` on Maxwell / Switch 1.
+    pub ampere_gob: bool,
     /// Texture target type.
     pub target: Target,
     /// Texture format information.
@@ -211,6 +214,7 @@ impl Default for TextureInfo {
             gob_blocks_in_y: 0,
             gob_blocks_in_z: 0,
             gob_blocks_in_tile_x: 0,
+            ampere_gob: false,
             target: Target::Texture2D,
             format_info: FormatInfo::default(),
             depth_stencil_mode: DepthStencilMode::Depth,

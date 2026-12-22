@@ -32,6 +32,7 @@ const MULTISTREAM_MAPPING_OFFSET: usize = 16;
 const MULTISTREAM_MAPPING_OFFSET_EX: usize = 24;
 
 use crate::services::UNKNOWN_COMMAND;
+use crate::sf::event::ServiceEvent;
 use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
 
 mod rc {
@@ -405,7 +406,7 @@ impl HardwareOpusDecoderManager {
 
 impl IpcService for HardwareOpusDecoderManager {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
-        match ctx.command_id {
+        let reply = match ctx.command_id {
             // OpenHardwareOpusDecoder / OpenHardwareOpusDecoderEx.
             0 | 4 => self.open_decoder(ctx),
             // GetWorkBufferSize.
@@ -420,12 +421,171 @@ impl IpcService for HardwareOpusDecoderManager {
             6 => self.open_multistream(ctx, true),
             // GetWorkBufferSizeForMultiStreamEx / *ExEx.
             7 | 9 => self.get_work_buffer_size_multistream(ctx, true),
+            // Switch 2 / HOS 16+ sub-session factory: returns a
+            // `HardwareOpusDecoderManagerV2` session over the same memory accessor.
+            100 => {
+                self.pending
+                    .push(Box::new(HardwareOpusDecoderManagerV2::new(Arc::clone(
+                        &self.memory,
+                    ))));
+                ServiceReply::ok(vec![])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
+        };
+        if reply.result != 0 {
+            tracing::warn!(
+                cmd = ctx.command_id,
+                result = format_args!("{:#x}", reply.result),
+                input_len = ctx.input.len(),
+                input = ?&ctx.input[..ctx.input.len().min(32)],
+                send_lens = ?ctx.request.send_data.iter().map(Vec::len).collect::<Vec<_>>(),
+                in_buf0 = ?ctx.request.in_buffer(0),
+                "hwopus manager command returned error"
+            );
+        }
+        reply
+    }
+
+    fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Switch 2 (`hwopus::100`) hardware Opus decoder manager V2 sub-interface.
+///
+/// Accepts the newer unified `0x120`-byte parameter descriptor (cmd `0`),
+/// single-u32 channel/stream work-buffer query (cmd `1`), and async batch
+/// session creation (cmd `10`/`11`).
+pub struct HardwareOpusDecoderManagerV2 {
+    memory: Arc<dyn AudioMemoryManager>,
+    pending: Vec<Box<dyn IpcService>>,
+    pending_events: Vec<ServiceEvent>,
+}
+
+impl HardwareOpusDecoderManagerV2 {
+    fn new(memory: Arc<dyn AudioMemoryManager>) -> Self {
+        Self {
+            memory,
+            pending: Vec::new(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    fn work_buffer_size_v2(&self, ctx: &ServiceContext) -> ServiceReply {
+        // Unified V2 descriptor: `[mode: u64, sample_rate: u32, channels: u32, ...]`
+        // (via pointer/in-buffer or inline). Return a generous 64 KiB aligned
+        // work-buffer size so all single- and multi-stream decoders fit cleanly.
+        let mut size = 0x1_0000u32;
+        if let Some((addr, len)) = ctx.request.in_buffer(0) {
+            if len >= 16 {
+                let mut hdr = [0u8; 16];
+                self.memory.read(addr, &mut hdr);
+                let sr = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                let ch = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                if is_valid_sample_rate(sr) && is_valid_channel_count(ch) {
+                    size = u32::try_from(work_buffer_size_ex(sr, ch, true))
+                        .unwrap_or(0x1_0000)
+                        .max(0x1_0000);
+                }
+            }
+        }
+        ServiceReply::ok(size.to_le_bytes().to_vec())
+    }
+}
+
+impl IpcService for HardwareOpusDecoderManagerV2 {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        match ctx.command_id {
+            // 0: GetWorkBufferSize(in buf[0x120], bool) -> u32 size.
+            0 => self.work_buffer_size_v2(ctx),
+            // 1: GetWorkBufferSizeForAudio(u32 max_channels_or_flags, bool) -> u32 size.
+            1 => ServiceReply::ok(0x1_0000u32.to_le_bytes().to_vec()),
+            // 2 / 3 / 4: OpenHardwareOpusDecoderV2 -> HardwareOpusDecoder.
+            2..=4 => {
+                let (sr, ch) = read_parameter(ctx.input)
+                    .filter(|&(s, c)| is_valid_sample_rate(s) && is_valid_channel_count(c))
+                    .unwrap_or((48_000, 2));
+                match OpusDecoder::new(sr, ch) {
+                    Ok(decoder) => {
+                        self.pending.push(Box::new(HardwareOpusDecoder::new(
+                            DecoderKind::Single(decoder),
+                            Arc::clone(&self.memory),
+                        )));
+                        ServiceReply::ok(vec![])
+                    }
+                    Err(e) => ServiceReply::err(codec_result(e)),
+                }
+            }
+            // 10 / 11: OpenHardwareOpusDecoderAsyncSession(config[128/136], 2 tmem copy handles)
+            // -> (u32 session_id, copy_handle Event, sub-object HardwareOpusDecoderV2Session).
+            10 | 11 => {
+                let event = ServiceEvent::new();
+                self.pending_events.push(event.clone());
+                self.pending
+                    .push(Box::new(HardwareOpusDecoderV2Session::new(
+                        Arc::clone(&self.memory),
+                        event,
+                    )));
+                ServiceReply::ok(1u32.to_le_bytes().to_vec())
+            }
+            _ => {
+                tracing::warn!(
+                    cmd = ctx.command_id,
+                    input_len = ctx.input.len(),
+                    input = ?&ctx.input[..ctx.input.len().min(32)],
+                    "unimplemented hwopus manager V2 command"
+                );
+                ServiceReply::err(UNKNOWN_COMMAND)
+            }
         }
     }
 
     fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
         std::mem::take(&mut self.pending)
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// Switch 2 (`hwopus` V2 cmd `10`/`11`) async hardware Opus decoder session.
+pub struct HardwareOpusDecoderV2Session {
+    memory: Arc<dyn AudioMemoryManager>,
+    completion_event: ServiceEvent,
+}
+
+impl HardwareOpusDecoderV2Session {
+    fn new(memory: Arc<dyn AudioMemoryManager>, completion_event: ServiceEvent) -> Self {
+        Self {
+            memory,
+            completion_event,
+        }
+    }
+}
+
+impl IpcService for HardwareOpusDecoderV2Session {
+    fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        let _ = &self.memory;
+        match ctx.command_id {
+            // 0: InitializeDecoder(u32 slot_id, in buf[0x120] params).
+            // 1: FinalizeDecoder(u32 slot_id).
+            0 | 1 => ServiceReply::ok(vec![]),
+            // 10: SubmitRequests(in buf[N * 16] descriptors).
+            10 => {
+                self.completion_event.signal();
+                ServiceReply::ok(vec![])
+            }
+            _ => {
+                tracing::warn!(
+                    cmd = ctx.command_id,
+                    input_len = ctx.input.len(),
+                    input = ?&ctx.input[..ctx.input.len().min(32)],
+                    "unimplemented hwopus V2 session command"
+                );
+                ServiceReply::err(UNKNOWN_COMMAND)
+            }
+        }
     }
 }
 

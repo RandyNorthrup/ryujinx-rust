@@ -87,25 +87,25 @@ impl Macro {
     }
 
     /// If a matched HLE macro is pending execution, consumes its pending flag
-    /// and queued argument FIFO so the caller can invoke [`super::macro_hle::execute`].
-    pub fn take_pending_hle(
-        &mut self,
-    ) -> Option<(
-        MacroHleFunctionName,
-        i32,
-        std::collections::VecDeque<FifoWord>,
-    )> {
+    /// and invokes `f` with `(function, arg0, &mut fifo)`, clearing the FIFO in
+    /// place afterwards so its backing allocation is reused across draws.
+    pub fn execute_pending_hle<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(MacroHleFunctionName, i32, &mut std::collections::VecDeque<FifoWord>),
+    {
         if self.execution_pending && self.hle_function != MacroHleFunctionName::None {
             self.execution_pending = false;
-            let fifo = self
-                .execution_engine
-                .as_mut()
-                .map_or_else(std::collections::VecDeque::new, |engine| {
-                    std::mem::take(engine.fifo_mut())
-                });
-            return Some((self.hle_function, self.argument, fifo));
+            if let Some(engine) = self.execution_engine.as_mut() {
+                let fifo = engine.fifo_mut();
+                f(self.hle_function, self.argument, fifo);
+                fifo.clear();
+            } else {
+                let mut empty = std::collections::VecDeque::new();
+                f(self.hle_function, self.argument, &mut empty);
+            }
+            return true;
         }
-        None
+        false
     }
 
     /// Executes the pending macro program.
@@ -116,6 +116,34 @@ impl Macro {
             self.execution_pending = false;
             if let Some(engine) = &mut self.execution_engine {
                 engine.execute(&code[self.position..], state, self.argument);
+            }
+        }
+    }
+
+    /// Executes the pending macro program using the Turing/Ampere `MMEv2`
+    /// 96-bit VLIW interpreter, where `position` is an instruction index
+    /// (3 words per instruction).
+    pub fn execute_mme2(
+        &mut self,
+        code: &[i32],
+        shared: &mut super::Mme2SharedState,
+        state: &mut dyn super::Mme2Target,
+        memory: Option<&crate::memory::MemoryManager>,
+        sync: Option<&crate::synchronization::SynchronizationManager>,
+    ) {
+        if self.execution_pending {
+            self.execution_pending = false;
+            if let Some(engine) = &mut self.execution_engine {
+                super::execute_mme2(
+                    code,
+                    self.position,
+                    self.argument,
+                    engine.fifo_mut(),
+                    shared,
+                    state,
+                    memory,
+                    sync,
+                );
             }
         }
     }

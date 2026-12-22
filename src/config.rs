@@ -186,6 +186,10 @@ pub struct EmulatorConfig {
     /// Mouse-to-Stick Panning (`F7`) right-stick sensitivity (`0.1..=4.0`).
     #[serde(default = "default_mouse_panning_sensitivity")]
     pub mouse_panning_sensitivity: f32,
+    /// Enable Switch 2 Joy-Con 2 Optical Mouse Mode (`F12` toggles at runtime),
+    /// scaling cursor/relative motion to Switch 2 `Nmouse` `1920x1080` coordinates.
+    #[serde(default)]
+    pub joycon2_mouse_mode: bool,
     /// Enable Cemuhook / DSU UDP motion server client.
     #[serde(default)]
     pub dsu_enabled: bool,
@@ -308,6 +312,7 @@ impl Default for EmulatorConfig {
             gyro_sensitivity: default_gyro_sensitivity(),
             rumble_strength: default_rumble_strength(),
             mouse_panning_sensitivity: default_mouse_panning_sensitivity(),
+            joycon2_mouse_mode: false,
             dsu_enabled: false,
             dsu_host: default_dsu_host(),
             dsu_port: default_dsu_port(),

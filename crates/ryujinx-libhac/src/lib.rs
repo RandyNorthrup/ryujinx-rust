@@ -34,3 +34,4 @@ pub mod nso;
 pub mod package;
 pub mod romfs;
 pub mod ticket;
+pub mod zbic;

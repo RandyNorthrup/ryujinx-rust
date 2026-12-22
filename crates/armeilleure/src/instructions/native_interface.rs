@@ -428,12 +428,13 @@ pub const CTR_EL0: u64 = 0x8444_c004;
 /// `DCZID_EL0` -- Data Cache Zero ID Register.
 pub const DCZID_EL0: u64 = 0x0000_0004;
 
-/// The Switch system counter frequency: 19.2 MHz.
-pub const CNTFRQ_HZ: u64 = 19_200_000;
+/// The Switch 1 system counter frequency: 19.2 MHz.
+pub const CNTFRQ_HZ: u64 = ryujinx_common::performance_counter::SWITCH_CNTFRQ_HZ;
 
-/// Read `CNTFRQ_EL0` (counter frequency) -- the fixed 19.2 MHz system rate.
-pub const extern "C" fn get_cntfrq_el0() -> u64 {
-    CNTFRQ_HZ
+/// Read `CNTFRQ_EL0` (counter frequency) — `19.2 MHz` for Switch 1 titles or
+/// `31.25 MHz` for Switch 2 titles, matching `nn::os::GetSystemTickFrequency()`.
+pub extern "C" fn get_cntfrq_el0() -> u64 {
+    ryujinx_common::performance_counter::PerformanceCounter::system_tick_frequency()
 }
 
 /// Read `CNTPCT_EL0` (physical counter): a monotonically-increasing count at

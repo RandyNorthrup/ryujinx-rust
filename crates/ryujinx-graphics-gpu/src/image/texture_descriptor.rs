@@ -30,29 +30,43 @@ pub struct TextureDescriptor {
 }
 
 impl TextureDescriptor {
+    /// Decodes a 3-bit Maxwell/Ampere swizzle component without UB on reserved value `1`.
+    #[inline]
+    const fn decode_swizzle(bits: u32) -> TextureComponent {
+        match bits {
+            0 => TextureComponent::Zero,
+            2 => TextureComponent::Red,
+            3 => TextureComponent::Green,
+            4 => TextureComponent::Blue,
+            5 => TextureComponent::Alpha,
+            6 => TextureComponent::OneSI,
+            7 => TextureComponent::OneF,
+            _ => TextureComponent::Zero,
+        }
+    }
+
     /// Unpacks the texture red channel swizzle.
     #[must_use]
     pub const fn unpack_swizzle_r(&self) -> TextureComponent {
-        // Safety: TextureComponent repr(u32) covers 0..=7, mask is 3 bits.
-        unsafe { core::mem::transmute((self.word0 >> 19) & 7) }
+        Self::decode_swizzle((self.word0 >> 19) & 7)
     }
 
     /// Unpacks the texture green channel swizzle.
     #[must_use]
     pub const fn unpack_swizzle_g(&self) -> TextureComponent {
-        unsafe { core::mem::transmute((self.word0 >> 22) & 7) }
+        Self::decode_swizzle((self.word0 >> 22) & 7)
     }
 
     /// Unpacks the texture blue channel swizzle.
     #[must_use]
     pub const fn unpack_swizzle_b(&self) -> TextureComponent {
-        unsafe { core::mem::transmute((self.word0 >> 25) & 7) }
+        Self::decode_swizzle((self.word0 >> 25) & 7)
     }
 
     /// Unpacks the texture alpha channel swizzle.
     #[must_use]
     pub const fn unpack_swizzle_a(&self) -> TextureComponent {
-        unsafe { core::mem::transmute((self.word0 >> 28) & 7) }
+        Self::decode_swizzle((self.word0 >> 28) & 7)
     }
 
     /// Unpacks the 40-bit GPU virtual address.
@@ -64,7 +78,22 @@ impl TextureDescriptor {
     /// Unpacks the texture descriptor type (defines layout).
     #[must_use]
     pub const fn unpack_texture_descriptor_type(&self) -> TextureDescriptorType {
-        unsafe { core::mem::transmute(((self.word2 >> 21) & 7) as u8) }
+        match (self.word2 >> 21) & 7 {
+            0 => TextureDescriptorType::Buffer,
+            1 => TextureDescriptorType::LinearColorKey,
+            2 => TextureDescriptorType::Linear,
+            3 => TextureDescriptorType::BlockLinear,
+            4 => TextureDescriptorType::BlockLinearColorKey,
+            _ => TextureDescriptorType::BlockLinear,
+        }
+    }
+
+    /// On Ampere (`Switch 2` / `GA10B`), TIC word 2 bit 24 selects legacy
+    /// Tegra X1 GOB sector order (`1`) instead of Ampere's default bit-5/6-swapped
+    /// GOB order (`0`).
+    #[must_use]
+    pub const fn unpack_tegra_x1_gob(&self) -> bool {
+        (self.word2 & (1 << 24)) != 0
     }
 
     /// Unpacks the stride (bytes per line) for linear textures. Always 32-byte aligned.
@@ -139,10 +168,17 @@ impl TextureDescriptor {
         ((self.word7 >> 4) & 0xf) as i32
     }
 
-    /// Unpacks the multisampled texture mode.
+    /// Unpacks the multisampled texture mode without UB on reserved/uninitialized values.
     #[must_use]
     pub const fn unpack_texture_msaa_mode(&self) -> TextureMsaaMode {
-        unsafe { core::mem::transmute((self.word7 >> 8) & 0xf) }
+        match (self.word7 >> 8) & 0xf {
+            0 => TextureMsaaMode::Ms1x1,
+            2 => TextureMsaaMode::Ms2x2,
+            4 => TextureMsaaMode::Ms4x2,
+            5 => TextureMsaaMode::Ms2x1,
+            6 => TextureMsaaMode::Ms4x4,
+            _ => TextureMsaaMode::Ms1x1,
+        }
     }
 }
 

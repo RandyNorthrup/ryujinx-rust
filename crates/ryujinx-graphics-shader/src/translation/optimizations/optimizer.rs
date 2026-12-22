@@ -53,6 +53,7 @@ pub fn run_pass(ctx: &mut TransformContext<'_>) {
         ctx.resource_manager,
         ctx.gpu_accessor,
         ctx.target_language,
+        ctx.is_ampere,
     );
 
     let host_supports_float64 = ctx.gpu_accessor.query_host_supports_shader_float64();

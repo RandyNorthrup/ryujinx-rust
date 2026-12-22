@@ -85,6 +85,8 @@
 pub mod constants;
 /// GPU engine subsystem.
 pub mod engine;
+/// Temporary single-frame render-target and compute-image dumper.
+pub mod frame_dump;
 /// GPU channel.
 pub mod gpu_channel;
 /// GPU emulation context -- central hub.

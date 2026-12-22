@@ -46,6 +46,10 @@ pub fn get_glsl_variable(
             "gl_WorkGroupID".to_owned(),
             AggregateType::VECTOR3 | AggregateType::U32,
         ),
+        IoVariable::NumWorkgroups => (
+            "gl_NumWorkGroups".to_owned(),
+            AggregateType::VECTOR3 | AggregateType::U32,
+        ),
         IoVariable::DrawIndex => ("gl_DrawIDARB".to_owned(), AggregateType::S32),
         IoVariable::FogCoord => ("gl_FogFragCoord".to_owned(), AggregateType::FP32),
         IoVariable::FragmentCoord => (

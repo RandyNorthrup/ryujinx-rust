@@ -523,6 +523,17 @@ impl<R: Renderer> TextureGroup<R> {
             .any(super::texture_group_handle::TextureGroupHandle::modified)
     }
 
+    /// Register a CPU read-fault flush callback on every tracking handle in this group.
+    pub(crate) fn register_read_action_all(&self, action: &Arc<dyn Fn(u64, u64) + Send + Sync>) {
+        let handles = self.handles.lock();
+        for group in handles.iter() {
+            for handle in group.handles() {
+                let cb = Arc::clone(action);
+                handle.register_action(Box::new(move |addr, sz| cb(addr, sz)));
+            }
+        }
+    }
+
     /// Reprotect all dirty CPU tracking handles in the group without uploading.
     pub(crate) fn reprotect_all(&self) {
         self.any_dirty.store(false, Ordering::Release);
@@ -989,6 +1000,7 @@ mod tests {
             gob_blocks_in_y: 1,
             gob_blocks_in_z: 1,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
             target: Target::Texture2DArray,
             format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
             depth_stencil_mode: DepthStencilMode::Depth,
@@ -1384,6 +1396,7 @@ mod tests {
             gob_blocks_in_y: 1,
             gob_blocks_in_z: 1,
             gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
             target: Target::Texture3D,
             format_info: FormatInfo::DEFAULT,
             depth_stencil_mode: DepthStencilMode::Depth,

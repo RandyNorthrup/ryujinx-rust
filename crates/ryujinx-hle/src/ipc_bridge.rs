@@ -319,13 +319,16 @@ pub fn dispatch_send_sync_request<M: MemoryManager>(
 }
 
 /// Outcome of a dispatched guest `svcSendSyncRequest`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendSyncRequestOutcome {
     /// Horizon SVC result code (`0` on success, `0xF601` if unrouted).
     pub result: u32,
     /// Optional non-zero sleep duration (nanoseconds) requested by a blocking
     /// service command (`ProcessReply::defer_sleep_ns`).
     pub defer_sleep_ns: u64,
+    /// Optional event the calling guest thread should park on off-core after
+    /// writing the reply (`ProcessReply::defer_wait_event`).
+    pub defer_wait_event: Option<ryujinx_horizon::sf::event::ServiceEvent>,
 }
 
 /// Variant of [`dispatch_send_sync_request`] that also updates
@@ -422,6 +425,7 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
         return SendSyncRequestOutcome {
             result: 0xF601,
             defer_sleep_ns: 0,
+            defer_wait_event: None,
         };
     };
     if ipc_trace_enabled() {
@@ -484,6 +488,7 @@ pub fn dispatch_send_sync_request_ex<'a, M: MemoryManager>(
     SendSyncRequestOutcome {
         result: 0,
         defer_sleep_ns: out.defer_sleep_ns,
+        defer_wait_event: out.defer_wait_event,
     }
 }
 
@@ -509,7 +514,11 @@ fn bridge_event_handles(
     let (obj, cmd) =
         HipcMessage::parse(request).map_or((None, 0xFFFF_FFFF), |m| cmif_in_command(&m.raw_data));
     let mut rewrote = false;
-    for handle in &mut message.copy_handles {
+    for handle in message
+        .copy_handles
+        .iter_mut()
+        .chain(message.move_handles.iter_mut())
+    {
         let Some(readable) = server.event_readable(*handle) else {
             continue;
         };
@@ -517,7 +526,7 @@ fn bridge_event_handles(
         if let Ok(kernel_handle) = kernel.register_service_event(pid, readable) {
             if ipc_trace_enabled() {
                 eprintln!(
-                    "[bridge] event from obj={obj:?} cmd={cmd:#x}: copy handle {:#x} -> kernel handle {kernel_handle:#x} signaled={sig}",
+                    "[bridge] event from obj={obj:?} cmd={cmd:#x}: handle {:#x} -> kernel handle {kernel_handle:#x} signaled={sig}",
                     *handle
                 );
             }
@@ -547,13 +556,23 @@ fn ipc_trace(handle: u32, request: &[u8], reply: &[u8]) {
         return;
     }
     let (kind, object, cmd) = HipcMessage::parse(request).map_or((0, None, 0xFFFF_FFFF), |m| {
-        let (object, cmd) = cmif_in_command(&m.raw_data);
-        (m.kind, object, cmd)
+        if m.kind >= 16 {
+            (m.kind, None, u32::from(m.kind - 16))
+        } else {
+            let (object, cmd) = cmif_in_command(&m.raw_data);
+            (m.kind, object, cmd)
+        }
     });
     let reply_msg = HipcMessage::parse(reply).ok();
-    let result = reply_msg
-        .as_ref()
-        .map_or(0xFFFF_FFFF, |m| cmif_out_result(&m.raw_data));
+    let result = reply_msg.as_ref().map_or(0xFFFF_FFFF, |m| {
+        if kind >= 16 && m.kind == 0 {
+            m.raw_data.get(0..4).map_or(0xFFFF_FFFF, |b| {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            })
+        } else {
+            cmif_out_result(&m.raw_data)
+        }
+    });
     // Surface the reply's moved/copied handles -- a moved session handle of 0 (or a
     // command that should move an object but moves none) is how the guest ends up
     // with a null session it then aborts on.

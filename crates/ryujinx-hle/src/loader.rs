@@ -378,14 +378,48 @@ impl ProgramImage {
     ) -> Result<Self, LoaderError> {
         let exefs = PartitionFileSystem::read(exefs_bytes)
             .map_err(|e| LoaderError::ExeFs(e.to_string()))?;
+        Self::from_exefs_lookup(|name| exefs.open(exefs_bytes, name), base, ips_patches)
+    }
 
+    /// Build an image from loose `(name, bytes)` `ExeFS` entries (e.g. from a
+    /// Switch / Switch 2 `.nup` container).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`LoaderError`] if no `NSO` module is present or an `NSO`
+    /// fails to parse.
+    pub fn from_exefs_entries(
+        entries: &[(String, Vec<u8>)],
+        base: u64,
+        ips_patches: &[(&str, &[u8])],
+    ) -> Result<Self, LoaderError> {
+        Self::from_exefs_lookup(
+            |name| {
+                entries
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, bytes)| bytes.as_slice())
+            },
+            base,
+            ips_patches,
+        )
+    }
+
+    fn from_exefs_lookup<'a, F>(
+        open: F,
+        base: u64,
+        ips_patches: &[(&str, &[u8])],
+    ) -> Result<Self, LoaderError>
+    where
+        F: Fn(&str) -> Option<&'a [u8]>,
+    {
         let mut bytes = Vec::new();
         let mut segments = Vec::new();
         let mut loaded_modules = Vec::new();
         let mut modules = 0;
         let mut module_base = base;
         for name in EXEFS_MODULE_ORDER {
-            let Some(nso_bytes) = exefs.open(exefs_bytes, name) else {
+            let Some(nso_bytes) = open(name) else {
                 continue;
             };
             let nso = Nso::read(nso_bytes).map_err(|e| LoaderError::Nso(e.to_string()))?;
@@ -426,9 +460,13 @@ impl ProgramImage {
         if modules == 0 {
             return Err(LoaderError::NoModule);
         }
-        let npdm = exefs
-            .open(exefs_bytes, "main.npdm")
-            .and_then(|npdm_bytes| Npdm::read(npdm_bytes).ok());
+        let npdm = open("main.npdm").and_then(|npdm_bytes| match Npdm::read(npdm_bytes) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                tracing::warn!(error = ?err, len = npdm_bytes.len(), "failed to parse main.npdm");
+                None
+            }
+        });
         let main_thread_stack_size = npdm.as_ref().map_or(0, |n| n.main_thread_stack_size);
         let main_thread_priority = npdm.as_ref().map_or(0, |n| n.main_thread_priority);
         let main_thread_core = npdm.as_ref().map_or(0, |n| n.main_thread_core);

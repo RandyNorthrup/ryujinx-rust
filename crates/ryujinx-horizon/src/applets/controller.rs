@@ -13,6 +13,7 @@
 //! matching `ControllerSupportResultInfo`.
 
 use super::applet::{AppletStateChangedEvent, IApplet, RESULT_SUCCESS};
+use super::context::ControllerPlayersCallback;
 use super::session::AppletSession;
 
 /// `ControllerSupportMode::ShowControllerSupport` -- the only mode that returns a
@@ -58,6 +59,7 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
 pub struct ControllerApplet {
     state_changed: AppletStateChangedEvent,
     outcome: ControllerSupportOutcome,
+    on_players_configured: Option<ControllerPlayersCallback>,
 }
 
 impl ControllerApplet {
@@ -71,7 +73,19 @@ impl ControllerApplet {
         Self {
             state_changed,
             outcome,
+            on_players_configured: None,
         }
+    }
+
+    /// Attaches a host callback invoked when the applet commits `player_count`
+    /// active controllers (`1..=8`).
+    #[must_use]
+    pub fn with_on_players_configured(
+        mut self,
+        callback: Option<ControllerPlayersCallback>,
+    ) -> Self {
+        self.on_players_configured = callback;
+        self
     }
 
     /// Builds a `ControllerSupportResultInfo` (12 bytes: `PlayerCount` sbyte, 3
@@ -128,6 +142,10 @@ impl IApplet for ControllerApplet {
             (player_min, player_max)
         };
         let player_count = self.outcome.player_count.clamp(min.min(max), min.max(max));
+        if let Some(ref cb) = self.on_players_configured {
+            let count = u8::try_from(player_count.clamp(1, 8)).unwrap_or(1);
+            cb(count);
+        }
         // If the game specifically requests Handheld-only style (bit 1 = 0x2),
         // report `NpadIdType::Handheld` (`0x20`) instead of Player 1 (`0`).
         let selected_id = if npad_style_set == (1 << 1) && self.outcome.primary_npad_id == 0 {

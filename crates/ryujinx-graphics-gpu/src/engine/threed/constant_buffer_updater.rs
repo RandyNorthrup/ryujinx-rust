@@ -161,6 +161,16 @@ impl ConstantBufferUpdater {
     ) {
         let enable = (argument & 1) != 0;
         let index = ((argument >> 4) & 0x1f) as usize;
+        if index >= crate::constants::TOTAL_GP_UNIFORM_BUFFERS {
+            if std::env::var_os("RYUJINX_CB_TRACE").is_some() {
+                eprintln!(
+                    "[cb-hi] stage={shader_type:?} index={index} enable={enable} va={:#x} size={:#x}",
+                    uniform_buffer.address.pack(),
+                    uniform_buffer.size as u32
+                );
+            }
+            return;
+        }
 
         self.flush_ubo_dirty(memory_manager, buffer_cache);
 
@@ -210,10 +220,17 @@ impl ConstantBufferUpdater {
 
             let same_page = (start_gpu_va ^ self.ub_follow_up_address.saturating_sub(1)) < 0x1000;
             if same_page {
+                // Even when guest RAM already matches `data` (e.g. clearing a
+                // GPU-written SSBO histogram back to zero via inline UBO
+                // updates while guest RAM still holds the initial zeros), a
+                // GPU-modified buffer must be forced dirty so the host GPU
+                // buffer receives the new bytes and drops its stale GPU writes.
                 if self.ub_begin_cpu_address != PTE_UNMAPPED
-                    && memory_manager
+                    && (memory_manager
                         .physical()
                         .write_with_redundancy_check(self.ub_begin_cpu_address, data)
+                        || buffer_cache
+                            .is_range_modified(self.ub_begin_cpu_address, self.ub_byte_count))
                 {
                     buffer_cache.force_dirty_gpu_va(
                         memory_manager,
@@ -232,9 +249,10 @@ impl ConstantBufferUpdater {
                     let len = sub.size() as usize;
                     if sub.address() != PTE_UNMAPPED
                         && len > 0
-                        && memory_manager
-                            .physical()
-                            .write_with_redundancy_check(sub.address(), &data[offset..offset + len])
+                        && (memory_manager.physical().write_with_redundancy_check(
+                            sub.address(),
+                            &data[offset..offset + len],
+                        ) || buffer_cache.is_range_modified(sub.address(), sub.size()))
                     {
                         any_changed = true;
                     }

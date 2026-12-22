@@ -3855,6 +3855,280 @@ fn register_a64_simd(list: &mut Vec<InstInfo>) {
         InstName::Zip2_V,
         OpCodeSimdReg::create,
     );
+
+    // -----------------------------------------------------------------------
+    // Switch 2 (Cortex-A78C) ARMv8.1 / ARMv8.2 / ARMv8.3 extensions:
+    // FEAT_LSE, FEAT_LRCPC, FEAT_PAuth, FEAT_DotProd, and extended AdvSIMD.
+    // -----------------------------------------------------------------------
+    use opcode::{OpCodeAluBinary, OpCodeBReg, OpCodeMemEx, OpCodeMemImm, OpCodeSystem};
+
+    // FEAT_PAuth: authenticated returns & indirect branches (passthrough when PAC keys inactive)
+    set(
+        "110101100101111100001x1111111111",
+        list,
+        InstName::Ret,
+        OpCodeBReg::create_ret_auth,
+    );
+    set(
+        "110101100001111100001xxxxxx11111",
+        list,
+        InstName::Br,
+        OpCodeBReg::create_auth,
+    );
+    set(
+        "110101110001111100001xxxxxxxxxxx",
+        list,
+        InstName::Br,
+        OpCodeBReg::create_auth,
+    );
+    set(
+        "110101100011111100001xxxxxx11111",
+        list,
+        InstName::Blr,
+        OpCodeBReg::create_auth,
+    );
+    set(
+        "110101110011111100001xxxxxxxxxxx",
+        list,
+        InstName::Blr,
+        OpCodeBReg::create_auth,
+    );
+    // PACIA/PACIB/PACDA/PACDB/AUTIA/AUTIB/AUTDA/AUTDB (1-source) & XPACI/XPACD
+    set(
+        "1101101011000001000xxxxxxxxxxxxx",
+        list,
+        InstName::Nop,
+        OpCodeSystem::create,
+    );
+    set(
+        "110110101100000101000x11111xxxxx",
+        list,
+        InstName::Nop,
+        OpCodeSystem::create,
+    );
+    // PACGA Xd, Xn, Xm
+    set(
+        "10011010110xxxxx001100xxxxxxxxxx",
+        list,
+        InstName::Pacga,
+        OpCodeAluBinary::create,
+    );
+    // LDRAA / LDRAB Xt, [Xn|SP, #simm10*8]{!}
+    set(
+        "11111000x01xxxxxxxxxx1xxxxxxxxxx",
+        list,
+        InstName::Ldr,
+        OpCodeMemImm::create_ldra,
+    );
+
+    // FEAT_LRCPC: LDAPR / LDAPRB / LDAPRH
+    set(
+        "xx11100010111111110000xxxxxxxxxx",
+        list,
+        InstName::Ldar,
+        OpCodeMemEx::create,
+    );
+
+    // FEAT_LSE: CAS / CASA / CASL / CASAL (8/16/32/64-bit)
+    set(
+        "xx0010001x1xxxxxx11111xxxxxxxxxx",
+        list,
+        InstName::Cas,
+        OpCodeMemEx::create,
+    );
+    // FEAT_LSE: CASP / CASPA / CASPL / CASPAL (32/64-bit pair)
+    set(
+        "0x0010000x1xxxxxx11111xxxxxxxxxx",
+        list,
+        InstName::Casp,
+        OpCodeMemEx::create_casp,
+    );
+    // FEAT_LSE: SWP / SWPA / SWPL / SWPAL
+    set(
+        "xx111000xx1xxxxx100000xxxxxxxxxx",
+        list,
+        InstName::Swp,
+        OpCodeMemEx::create,
+    );
+    // FEAT_LSE: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN (+ A/L/AL + ST* aliases)
+    set(
+        "xx111000xx1xxxxx000000xxxxxxxxxx",
+        list,
+        InstName::Ldadd,
+        OpCodeMemEx::create,
+    );
+    set(
+        "xx111000xx1xxxxx000100xxxxxxxxxx",
+        list,
+        InstName::Ldclr,
+        OpCodeMemEx::create,
+    );
+    set(
+        "xx111000xx1xxxxx001000xxxxxxxxxx",
+        list,
+        InstName::Ldeor,
+        OpCodeMemEx::create,
+    );
+    set(
+        "xx111000xx1xxxxx001100xxxxxxxxxx",
+        list,
+        InstName::Ldset,
+        OpCodeMemEx::create,
+    );
+    set(
+        "xx111000xx1xxxxx010000xxxxxxxxxx",
+        list,
+        InstName::Ldsmax,
+        OpCodeMemEx::create,
+    );
+    set(
+        "xx111000xx1xxxxx010100xxxxxxxxxx",
+        list,
+        InstName::Ldsmin,
+        OpCodeMemEx::create,
+    );
+    set(
+        "xx111000xx1xxxxx011000xxxxxxxxxx",
+        list,
+        InstName::Ldumax,
+        OpCodeMemEx::create,
+    );
+    set(
+        "xx111000xx1xxxxx011100xxxxxxxxxx",
+        list,
+        InstName::Ldumin,
+        OpCodeMemEx::create,
+    );
+
+    // FEAT_DotProd: SDOT / UDOT (vector & by-element)
+    set(
+        "0x001110100xxxxx100101xxxxxxxxxx",
+        list,
+        InstName::Sdot_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x101110100xxxxx100101xxxxxxxxxx",
+        list,
+        InstName::Udot_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x00111110xxxxxx1110x0xxxxxxxxxx",
+        list,
+        InstName::Sdot_Ve,
+        OpCodeSimdRegElem::create,
+    );
+    set(
+        "0x10111110xxxxxx1110x0xxxxxxxxxx",
+        list,
+        InstName::Udot_Ve,
+        OpCodeSimdRegElem::create,
+    );
+
+    // AdvSIMD saturating doubling multiply-add/sub/mul long (vector & by-element, size 01/10)
+    set(
+        "0x001110011xxxxx100100xxxxxxxxxx",
+        list,
+        InstName::Sqdmlal_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x001110101xxxxx100100xxxxxxxxxx",
+        list,
+        InstName::Sqdmlal_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x001110011xxxxx101100xxxxxxxxxx",
+        list,
+        InstName::Sqdmlsl_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x001110101xxxxx101100xxxxxxxxxx",
+        list,
+        InstName::Sqdmlsl_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x001110011xxxxx110100xxxxxxxxxx",
+        list,
+        InstName::Sqdmull_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x001110101xxxxx110100xxxxxxxxxx",
+        list,
+        InstName::Sqdmull_V,
+        OpCodeSimdReg::create,
+    );
+    set(
+        "0x001111xxxxxxxx0011x0xxxxxxxxxx",
+        list,
+        InstName::Sqdmlal_Ve,
+        OpCodeSimdRegElem::create,
+    );
+    set(
+        "0x001111xxxxxxxx0111x0xxxxxxxxxx",
+        list,
+        InstName::Sqdmlsl_Ve,
+        OpCodeSimdRegElem::create,
+    );
+    set(
+        "0x001111xxxxxxxx1011x0xxxxxxxxxx",
+        list,
+        InstName::Sqdmull_Ve,
+        OpCodeSimdRegElem::create,
+    );
+
+    // AdvSIMD SQSHLU & UQSHL (immediate, scalar & vector)
+    set(
+        "0x1011110>>>>xxx011001xxxxxxxxxx",
+        list,
+        InstName::Sqshlu_Vi,
+        OpCodeSimdShImm::create,
+    );
+    set(
+        "011111110>>>>xxx011001xxxxxxxxxx",
+        list,
+        InstName::Sqshlu_Si,
+        OpCodeSimdShImm::create,
+    );
+    set(
+        "0x1011110>>>>xxx011101xxxxxxxxxx",
+        list,
+        InstName::Uqshl_Vi,
+        OpCodeSimdShImm::create,
+    );
+    set(
+        "011111110>>>>xxx011101xxxxxxxxxx",
+        list,
+        InstName::Uqshl_Si,
+        OpCodeSimdShImm::create,
+    );
+
+    // FEAT_MTE: STG (untagged passthrough when MTE inactive in userspace)
+    set(
+        "11011001001xxxxxxxxxx0xxxxxxxxxx",
+        list,
+        InstName::Nop,
+        OpCodeSystem::create,
+    );
+
+    // FEAT_FP16: FABS / FNEG (half-precision vector, 4H / 8H)
+    set(
+        "0x00111011111000111110xxxxxxxxxx",
+        list,
+        InstName::Fabs_V,
+        OpCodeSimd::create,
+    );
+    set(
+        "0x10111011111000111110xxxxxxxxxx",
+        list,
+        InstName::Fneg_V,
+        OpCodeSimd::create,
+    );
 }
 
 #[cfg(test)]

@@ -22,17 +22,22 @@ use crate::translation::attribute_usage::AttributeUsage;
 use crate::translation::feature_flags::FeatureFlags;
 use crate::translation::shader_definitions::ShaderDefinitions;
 
+/// Maximum number of basic blocks per decoded function (runaway guard).
+pub(super) const MAX_DECODED_BLOCKS: usize = 16_384;
+/// Maximum number of decoded instructions per basic block (runaway guard).
+pub(super) const MAX_BLOCK_OPS: usize = 65_536;
+
 /// Internal decoder context that accumulates side-band information.
-struct Context<'a> {
-    attribute_usage: AttributeUsage,
-    used_features: FeatureFlags,
-    clip_distances_written: u8,
-    cb1_data_size: i32,
+pub(super) struct Context<'a> {
+    pub(super) attribute_usage: AttributeUsage,
+    pub(super) used_features: FeatureFlags,
+    pub(super) clip_distances_written: u8,
+    pub(super) cb1_data_size: i32,
     gpu_accessor: &'a dyn GpuAccessor,
 }
 
 impl<'a> Context<'a> {
-    fn new(gpu_accessor: &'a dyn GpuAccessor) -> Self {
+    pub(super) fn new(gpu_accessor: &'a dyn GpuAccessor) -> Self {
         Self {
             attribute_usage: AttributeUsage::new(),
             used_features: FeatureFlags::NONE,
@@ -43,18 +48,18 @@ impl<'a> Context<'a> {
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn constant_buffer_1_read(&mut self, offset: i32) -> u32 {
+    pub(super) fn constant_buffer_1_read(&mut self, offset: i32) -> u32 {
         if self.cb1_data_size < offset + 4 {
             self.cb1_data_size = offset + 4;
         }
         self.gpu_accessor.constant_buffer_1_read(offset)
     }
 
-    const fn set_used_feature(&mut self, flags: FeatureFlags) {
+    pub(super) const fn set_used_feature(&mut self, flags: FeatureFlags) {
         self.used_features = self.used_features.union(flags);
     }
 
-    const fn set_clip_distance_written(&mut self, index: i32) {
+    pub(super) const fn set_clip_distance_written(&mut self, index: i32) {
         self.clip_distances_written |= 1u8 << index;
     }
 }
@@ -104,6 +109,11 @@ pub fn decode(
 
         loop {
             while let Some(curr) = work_queue.pop_front() {
+                if order.len() >= MAX_DECODED_BLOCKS {
+                    gpu_accessor.log("Shader decoder hit block limit; truncating decode.");
+                    work_queue.clear();
+                    break;
+                }
                 let curr_addr = arena[curr].address;
 
                 // Check if the current block is inside another block.
@@ -221,6 +231,8 @@ pub fn decode(
         let mut final_blocks: Vec<Block> = Vec::with_capacity(order.len());
         for &h in &order {
             let mut blk = std::mem::replace(&mut arena[h], Block::new(0));
+            retain_placed_handles(&mut blk.successors, &final_index);
+            retain_placed_handles(&mut blk.predecessors, &final_index);
             remap_handles(&mut blk.successors, &final_index);
             remap_handles(&mut blk.predecessors, &final_index);
             for info in &mut blk.push_op_codes {
@@ -265,7 +277,7 @@ pub fn decode(
 
 /// Returns the handle for the block at `blk_address`, creating and enqueuing
 /// a new one when it does not exist yet (the C# `GetBlock` local function).
-fn get_block(
+pub(super) fn get_block(
     arena: &mut Vec<Block>,
     work_queue: &mut VecDeque<usize>,
     visited: &mut HashMap<u64, usize>,
@@ -286,7 +298,7 @@ fn get_block(
 /// Returns `(found, index)` where `index` is the position of the last block
 /// examined (`0` for an empty list) -- the caller uses it as the insertion
 /// anchor exactly like the `out` parameter of the C# `BinarySearch`.
-const fn binary_search(arena: &[Block], order: &[usize], address: u64) -> (bool, usize) {
+pub(super) const fn binary_search(arena: &[Block], order: &[usize], address: u64) -> (bool, usize) {
     let mut index = 0usize;
     let mut left = 0usize;
     let mut right = order.len(); // exclusive
@@ -316,7 +328,7 @@ const fn binary_search(arena: &[Block], order: &[usize], address: u64) -> (bool,
 /// references: consumer entries keyed by the left block move to the right
 /// block, and sync targets referencing push ops that moved into the right
 /// block are updated to their new location.
-fn split_block(arena: &mut [Block], left: usize, right: usize) {
+pub(super) fn split_block(arena: &mut [Block], left: usize, right: usize) {
     let (lo, hi) = if left < right {
         let (a, b) = arena.split_at_mut(right);
         (&mut a[left], &mut b[0])
@@ -363,15 +375,19 @@ fn split_block(arena: &mut [Block], left: usize, right: usize) {
 }
 
 /// Rewrites a list of block handles into final sorted indices.
-fn remap_handles(handles: &mut [usize], final_index: &[usize]) {
+pub(super) fn remap_handles(handles: &mut [usize], final_index: &[usize]) {
     for handle in handles {
-        debug_assert_ne!(
-            final_index[*handle],
-            usize::MAX,
-            "edge references a block that was never placed"
-        );
-        *handle = final_index[*handle];
+        let mapped = final_index[*handle];
+        if mapped != usize::MAX {
+            *handle = mapped;
+        }
     }
+}
+
+/// Filters out edges pointing to blocks that were never placed (e.g. if a
+/// runaway guard truncated decoding).
+pub(super) fn retain_placed_handles(handles: &mut Vec<usize>, final_index: &[usize]) {
+    handles.retain(|&h| final_index.get(h).copied().unwrap_or(usize::MAX) != usize::MAX);
 }
 
 // ---------------------------------------------------------------------------
@@ -388,9 +404,10 @@ fn fill_block(
     start_address: u64,
 ) {
     let mut address = block.address;
+    let mut consecutive_zeros = 0u32;
 
     loop {
-        if address + 7 >= limit_address {
+        if address + 7 >= limit_address || block.op_codes.len() >= MAX_BLOCK_OPS {
             break;
         }
 
@@ -404,6 +421,15 @@ fn fill_block(
         let Some(&op_code) = buffer.first() else {
             break;
         };
+
+        if op_code == 0 {
+            consecutive_zeros += 1;
+            if consecutive_zeros >= 8 {
+                break;
+            }
+        } else {
+            consecutive_zeros = 0;
+        }
 
         let op = inst_table::get_op(address, op_code);
 
@@ -500,6 +526,32 @@ fn set_user_attribute_uses(
         indexed = op_ipa.idx();
     }
 
+    set_user_attribute_uses_raw(
+        definitions,
+        context,
+        offset,
+        count,
+        is_store,
+        indexed,
+        per_patch,
+    );
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::fn_params_excessive_bools
+)]
+pub(super) fn set_user_attribute_uses_raw(
+    definitions: &mut ShaderDefinitions,
+    context: &mut Context<'_>,
+    offset: i32,
+    count: i32,
+    is_store: bool,
+    indexed: bool,
+    per_patch: bool,
+) {
     if indexed {
         if is_store {
             context.attribute_usage.set_all_output_user_attributes();

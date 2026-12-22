@@ -41,9 +41,14 @@ pub struct ShaderInfoBuilder {
 impl ShaderInfoBuilder {
     // -- stage flag helpers --------------------------------------------------
 
-    /// Support buffer stages (Compute, Vertex, Fragment).
+    /// Support buffer stages (all graphics + compute stages so BDA page-table lookups work everywhere).
     fn support_buffer_stages() -> ResourceStages {
-        ResourceStages::COMPUTE | ResourceStages::VERTEX | ResourceStages::FRAGMENT
+        ResourceStages::COMPUTE
+            | ResourceStages::VERTEX
+            | ResourceStages::TESSELLATION_CONTROL
+            | ResourceStages::TESSELLATION_EVALUATION
+            | ResourceStages::GEOMETRY
+            | ResourceStages::FRAGMENT
     }
 
     /// VTG stages (Vertex, `TessCtrl`, `TessEval`, Geometry).
@@ -210,6 +215,29 @@ impl ShaderInfoBuilder {
             uniform_binding,
             uniforms_per_stage,
         );
+        if info
+            .c_buffers
+            .iter()
+            .any(|b| i32::from(b.slot) == crate::constants::AMPERE_ROOT_TABLE_SLOT)
+        {
+            let root_binding = crate::constants::ampere_root_table_binding(
+                self.capabilities.maximum_uniform_buffers_per_stage,
+            );
+            Self::ensure_sets(&mut self.resource_descriptors, uniform_set);
+            if let Some(existing) = self.resource_descriptors[uniform_set]
+                .iter_mut()
+                .find(|d| d.binding == root_binding)
+            {
+                existing.stages |= stages;
+            } else {
+                self.resource_descriptors[uniform_set].push(ResourceDescriptor {
+                    binding: root_binding,
+                    count: 1,
+                    resource_type: ResourceType::UniformBuffer,
+                    stages,
+                });
+            }
+        }
         self.add_descriptor(
             stages,
             ResourceType::StorageBuffer,

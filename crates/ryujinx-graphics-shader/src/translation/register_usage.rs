@@ -21,9 +21,11 @@ const _GPRS_COUNT: usize = 256;
 const GPR_MASKS: usize = 4;
 const PRED_MASKS: usize = 1;
 const FLAG_MASKS: usize = 1;
-const TOTAL_MASKS: usize = GPR_MASKS + PRED_MASKS + FLAG_MASKS;
+const UGPR_MASKS: usize = 1;
+const UPRED_MASKS: usize = 1;
+const TOTAL_MASKS: usize = GPR_MASKS + PRED_MASKS + FLAG_MASKS + UGPR_MASKS + UPRED_MASKS;
 
-/// 6-element register bitmask (4 x 64-bit GPR, 1 pred, 1 flag).
+/// 8-element register bitmask (4 x 64-bit GPR, 1 pred, 1 flag, 1 ugpr, 1 upred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RegisterMask {
     gpr0: i64,
@@ -32,6 +34,8 @@ struct RegisterMask {
     gpr3: i64,
     pred: i64,
     flag: i64,
+    ugpr: i64,
+    upred: i64,
 }
 
 impl RegisterMask {
@@ -42,6 +46,8 @@ impl RegisterMask {
         gpr3: 0,
         pred: 0,
         flag: 0,
+        ugpr: 0,
+        upred: 0,
     };
 
     const ALL_ONES: Self = Self {
@@ -51,6 +57,8 @@ impl RegisterMask {
         gpr3: -1,
         pred: -1,
         flag: -1,
+        ugpr: -1,
+        upred: -1,
     };
 
     #[allow(clippy::cast_sign_loss)]
@@ -62,6 +70,8 @@ impl RegisterMask {
             3 => self.gpr3,
             4 => self.pred,
             5 => self.flag,
+            6 => self.ugpr,
+            7 => self.upred,
             _ => 0,
         }
     }
@@ -77,6 +87,8 @@ impl std::ops::BitAnd for RegisterMask {
             gpr3: self.gpr3 & rhs.gpr3,
             pred: self.pred & rhs.pred,
             flag: self.flag & rhs.flag,
+            ugpr: self.ugpr & rhs.ugpr,
+            upred: self.upred & rhs.upred,
         }
     }
 }
@@ -97,6 +109,8 @@ impl std::ops::BitOr for RegisterMask {
             gpr3: self.gpr3 | rhs.gpr3,
             pred: self.pred | rhs.pred,
             flag: self.flag | rhs.flag,
+            ugpr: self.ugpr | rhs.ugpr,
+            upred: self.upred | rhs.upred,
         }
     }
 }
@@ -117,6 +131,8 @@ impl std::ops::Not for RegisterMask {
             gpr3: !self.gpr3,
             pred: !self.pred,
             flag: !self.flag,
+            ugpr: !self.ugpr,
+            upred: !self.upred,
         }
     }
 }
@@ -144,6 +160,9 @@ fn get_mask(reg: Register) -> RegisterMask {
         }
         RegisterType::Predicate => m.pred = 1i64 << i64::from(reg.index),
         RegisterType::Flag => m.flag = 1i64 << i64::from(reg.index),
+        RegisterType::Uniform => m.ugpr = 1i64 << i64::from(reg.index),
+        RegisterType::UniformPredicate => m.upred = 1i64 << i64::from(reg.index),
+        RegisterType::Shadow => {}
     }
     m
 }
@@ -163,8 +182,12 @@ const fn get_reg_type_and_base(i: usize) -> (RegisterType, i32) {
         (RegisterType::Gpr, base)
     } else if i == GPR_MASKS {
         (RegisterType::Predicate, 0)
-    } else {
+    } else if i == GPR_MASKS + PRED_MASKS {
         (RegisterType::Flag, 0)
+    } else if i == GPR_MASKS + PRED_MASKS + FLAG_MASKS {
+        (RegisterType::Uniform, 0)
+    } else {
+        (RegisterType::UniformPredicate, 0)
     }
 }
 

@@ -19,6 +19,8 @@ impl TranslationFlags {
     pub const COMPUTE: Self = Self(1 << 1);
     /// Debug / validation mode.
     pub const DEBUG_MODE: Self = Self(1 << 2);
+    /// Ampere SM86/SM87 128-bit ISA (Switch 2 / T239).
+    pub const AMPERE: Self = Self(1 << 3);
 }
 
 impl TranslationFlags {

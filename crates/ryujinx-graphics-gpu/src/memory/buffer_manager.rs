@@ -9,6 +9,48 @@
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferManager`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CBUF_PROF_COMMITS: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_SYNC_ALL: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_IB_NS: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_VB_NS: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_SSBO_NS: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_UBO_NS: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_SUP_NS: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_UBO_FAST_HIT: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_UBO_SYNC_HIT: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_UBO_CACHE_MISS: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_UBO_MULTI: AtomicU64 = AtomicU64::new(0);
+static CBUF_PROF_UBO_GAL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(commits, sync_all_cnt, ib_ns, vb_ns, ssbo_ns, ubo_ns, sup_ns)`
+/// recorded while `RYUJINX_PERF_PROFILE=1` is active.
+#[must_use]
+pub fn cbuf_sub_prof() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        CBUF_PROF_COMMITS.load(Ordering::Relaxed),
+        CBUF_PROF_SYNC_ALL.load(Ordering::Relaxed),
+        CBUF_PROF_IB_NS.load(Ordering::Relaxed),
+        CBUF_PROF_VB_NS.load(Ordering::Relaxed),
+        CBUF_PROF_SSBO_NS.load(Ordering::Relaxed),
+        CBUF_PROF_UBO_NS.load(Ordering::Relaxed),
+        CBUF_PROF_SUP_NS.load(Ordering::Relaxed),
+    )
+}
+
+/// Returns `(fast_hit, sync_hit, cache_miss, multi_range, gal_ns)` inside UBO
+/// binding commits while `RYUJINX_PERF_PROFILE=1` is active.
+#[must_use]
+pub fn cbuf_ubo_detail_prof() -> (u64, u64, u64, u64, u64) {
+    (
+        CBUF_PROF_UBO_FAST_HIT.load(Ordering::Relaxed),
+        CBUF_PROF_UBO_SYNC_HIT.load(Ordering::Relaxed),
+        CBUF_PROF_UBO_CACHE_MISS.load(Ordering::Relaxed),
+        CBUF_PROF_UBO_MULTI.load(Ordering::Relaxed),
+        CBUF_PROF_UBO_GAL_NS.load(Ordering::Relaxed),
+    )
+}
 
 use ryujinx_graphics_gal::enums::IndexType;
 use ryujinx_graphics_gal::types::{
@@ -21,7 +63,9 @@ use ryujinx_memory::range::{AddressRange, MemoryRange, MultiRange};
 
 use crate::constants;
 use crate::image::TextureBindingInfo;
-use crate::memory::buffer::Buffer;
+use crate::memory::buffer::{
+    BOUND_KIND_IB, BOUND_KIND_SSBO, BOUND_KIND_TF, BOUND_KIND_UBO, BOUND_KIND_VB, Buffer,
+};
 use crate::memory::buffer_cache::BufferCache;
 use crate::memory::{
     BufferBounds, BufferStage, BufferTextureArrayBinding, BufferTextureBinding, IndexBuffer,
@@ -35,28 +79,44 @@ use ryujinx_common::utilities::bit_utils;
 // Per-slot resolved buffer cache
 // ---------------------------------------------------------------------------
 
+/// Size of the channel-wide direct-mapped physical buffer cache.
+const PHYS_BUF_CACHE_LEN: usize = 256;
+
+#[inline]
+const fn phys_buf_hash(addr: u64) -> usize {
+    (((addr >> 14) ^ (addr >> 22)) as usize) & (PHYS_BUF_CACHE_LEN - 1)
+}
+
 /// Cached host [`BufferRange`] + owning [`Buffer`] for one single-subrange
 /// read-only binding slot (UBO, read-only SSBO, VB, or IB), avoiding repeated
 /// `RangeList` binary searches and `MultiRegionHandle` lock traffic across draws
 /// within the same sequence number when `Buffer::force_dirty_gen` is unchanged.
 #[derive(Default, Clone)]
 struct CachedSlot {
-    buf: Option<Arc<Buffer>>,
+    /// 4-way inline LRU of recent physical buffers bound to this slot (`bufs[0]`
+    /// is MRU), avoiding `BufferCache` lookups and `Arc` refcount churn when a
+    /// slot rotates across 3-4 scene/material/object UBO buffers per frame.
+    bufs: [Option<Arc<Buffer>>; 4],
     range: BufferRange,
     last_addr: u64,
     last_size: u64,
+    last_sync_size: u64,
     cache_gen: Option<u64>,
     sync_seq: i32,
     force_dirty_gen: u64,
+    granular_fdg: u64,
 }
 
 impl CachedSlot {
     #[inline]
     fn invalidate(&mut self) {
         self.cache_gen = None;
-        self.buf = None;
+        for slot in &mut self.bufs {
+            *slot = None;
+        }
         self.last_addr = u64::MAX;
         self.last_size = 0;
+        self.last_sync_size = 0;
     }
 
     /// Clear cached sub-range while keeping the underlying [`Arc<Buffer>`] warm
@@ -66,6 +126,45 @@ impl CachedSlot {
     const fn invalidate_range(&mut self) {
         self.last_addr = u64::MAX;
         self.last_size = 0;
+        self.last_sync_size = 0;
+    }
+
+    /// Promote any matching cached buffer in `bufs[1..4]` into `bufs[0]`,
+    /// returning `true` if `bufs[0]` now covers `[addr, addr + sz)`.
+    #[inline]
+    fn promote_matching(&mut self, addr: u64, sz: u64) -> bool {
+        if self.bufs[0]
+            .as_ref()
+            .is_some_and(|b| b.fully_contains(addr, sz))
+        {
+            return true;
+        }
+        for i in 1..self.bufs.len() {
+            if self.bufs[i]
+                .as_ref()
+                .is_some_and(|b| b.fully_contains(addr, sz))
+            {
+                self.bufs[..=i].rotate_right(1);
+                self.last_addr = u64::MAX;
+                self.last_size = 0;
+                self.last_sync_size = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when this slot holds a live cached buffer for `cache_gen`
+    /// whose pointer does NOT match `target_ptr` (allowing O(1) skip when only
+    /// `target_ptr` received a `force_dirty` inside the same sequence number).
+    #[inline]
+    fn is_clean_for_other_ptr(&self, cache_gen: u64, target_ptr: usize) -> bool {
+        if target_ptr == 0 || self.cache_gen != Some(cache_gen) || self.last_addr == u64::MAX {
+            return false;
+        }
+        self.bufs[0]
+            .as_ref()
+            .is_some_and(|b| (Arc::as_ptr(b) as usize) != target_ptr && !b.has_virtual_deps())
     }
 
     #[inline]
@@ -74,11 +173,14 @@ impl CachedSlot {
         &mut self,
         range: &MultiRange,
         buffer_cache: &BufferCache,
+        phys_buf_cache: &mut [Option<Arc<Buffer>>; PHYS_BUF_CACHE_LEN],
         stage: BufferStage,
         is_write: bool,
         aligned: bool,
+        bound_kind: u8,
         cache_gen: u64,
         cur_seq: i32,
+        sync_limit: u64,
     ) -> BufferRange {
         if range.count() == 1 && !is_write {
             let sub = range.get_sub_range(0);
@@ -87,54 +189,120 @@ impl CachedSlot {
                 return BufferRange::EMPTY;
             }
             let sz = sub.size();
-            if self.cache_gen == Some(cache_gen) {
-                if let Some(ref buf) = self.buf {
-                    if buf.fully_contains(addr, sz) {
-                        let fdg = buf.force_dirty_gen();
-                        if self.last_addr == addr
-                            && self.last_size == sz
-                            && self.sync_seq == cur_seq
-                            && self.force_dirty_gen == fdg
-                            && !buf.has_virtual_deps()
-                        {
-                            return self.range;
+            let sync_sz = sz.min(sync_limit);
+            if self.cache_gen == Some(cache_gen) && self.promote_matching(addr, sz) {
+                if let Some(ref buf) = self.bufs[0] {
+                    let fdg = buf.force_dirty_gen();
+                    let gfdg = buf.granular_fdg();
+                    let same_range = self.last_addr == addr
+                        && self.last_size == sz
+                        && self.sync_seq == cur_seq
+                        && !buf.has_virtual_deps();
+                    let sync_covered = same_range && self.last_sync_size >= sync_sz;
+                    if sync_covered && self.force_dirty_gen == fdg {
+                        if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                            CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
                         }
-                        buf.copy_from_dependant_virtual_buffers();
-                        if sz != 0 {
-                            buf.synchronize_memory(addr, sz);
+                        return self.range;
+                    }
+                    if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                        CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if sync_covered && self.granular_fdg == gfdg {
+                        if sync_sz != 0 {
+                            buf.sync_inline_dirty_only(addr, sync_sz);
                         }
-                        if self.last_addr != addr || self.last_size != sz {
-                            self.range = if aligned {
-                                buf.get_range_aligned(addr, sz, false)
-                            } else {
-                                buf.get_range(addr, sz, false)
-                            };
-                            self.last_addr = addr;
-                            self.last_size = sz;
-                        }
-                        self.sync_seq = cur_seq;
                         self.force_dirty_gen = buf.force_dirty_gen();
                         return self.range;
                     }
+                    buf.copy_from_dependant_virtual_buffers();
+                    if sync_sz != 0 {
+                        buf.synchronize_memory(addr, sync_sz);
+                    }
+                    if self.last_addr != addr || self.last_size != sz {
+                        self.range = if aligned {
+                            buf.get_range_aligned(addr, sz, false)
+                        } else {
+                            buf.get_range(addr, sz, false)
+                        };
+                        self.last_addr = addr;
+                        self.last_size = sz;
+                    }
+                    self.last_sync_size = if same_range {
+                        self.last_sync_size.max(sync_sz)
+                    } else {
+                        sync_sz
+                    };
+                    self.sync_seq = cur_seq;
+                    self.force_dirty_gen = buf.force_dirty_gen();
+                    self.granular_fdg = buf.granular_fdg();
+                    return self.range;
                 }
             }
-            let resolved = if aligned {
-                buffer_cache.get_buffer_range_aligned(addr, sz, stage, false)
-            } else {
-                buffer_cache.get_buffer_range(addr, sz, stage, false)
-            };
-            if let Some(buf) = buffer_cache.find_buffer_arc(addr, sz) {
-                self.force_dirty_gen = buf.force_dirty_gen();
-                self.buf = Some(buf);
-                self.range = resolved;
-                self.last_addr = addr;
-                self.last_size = sz;
-                self.cache_gen = Some(cache_gen);
-                self.sync_seq = cur_seq;
-            } else {
-                self.invalidate();
+            let h = phys_buf_hash(addr);
+            if let Some(ref buf) = phys_buf_cache[h] {
+                if buf.fully_contains(addr, sz) {
+                    if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                        CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    buf.mark_bound_kind(bound_kind);
+                    buf.copy_from_dependant_virtual_buffers();
+                    if sync_sz != 0 {
+                        buf.synchronize_memory(addr, sync_sz);
+                    }
+                    let resolved = if aligned {
+                        buf.get_range_aligned(addr, sz, false)
+                    } else {
+                        buf.get_range(addr, sz, false)
+                    };
+                    self.force_dirty_gen = buf.force_dirty_gen();
+                    self.granular_fdg = buf.granular_fdg();
+                    if self.cache_gen == Some(cache_gen) {
+                        self.bufs[3] = Some(Arc::clone(buf));
+                        self.bufs.rotate_right(1);
+                    } else {
+                        for slot in &mut self.bufs[1..] {
+                            *slot = None;
+                        }
+                        self.bufs[0] = Some(Arc::clone(buf));
+                    }
+                    self.range = resolved;
+                    self.last_addr = addr;
+                    self.last_size = sz;
+                    self.last_sync_size = sync_sz;
+                    self.cache_gen = Some(cache_gen);
+                    self.sync_seq = cur_seq;
+                    return resolved;
+                }
             }
+            if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                CBUF_PROF_UBO_CACHE_MISS.fetch_add(1, Ordering::Relaxed);
+            }
+            let (resolved, buf) = buffer_cache
+                .get_buffer_range_with_arc_sync(addr, sz, sync_sz, stage, false, aligned);
+            buf.mark_bound_kind(bound_kind);
+            phys_buf_cache[h] = Some(Arc::clone(&buf));
+            self.force_dirty_gen = buf.force_dirty_gen();
+            self.granular_fdg = buf.granular_fdg();
+            if self.cache_gen == Some(cache_gen) {
+                self.bufs[3] = Some(buf);
+                self.bufs.rotate_right(1);
+            } else {
+                for slot in &mut self.bufs[1..] {
+                    *slot = None;
+                }
+                self.bufs[0] = Some(buf);
+            }
+            self.range = resolved;
+            self.last_addr = addr;
+            self.last_size = sz;
+            self.last_sync_size = sync_sz;
+            self.cache_gen = Some(cache_gen);
+            self.sync_seq = cur_seq;
             return resolved;
+        }
+        if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+            CBUF_PROF_UBO_MULTI.fetch_add(1, Ordering::Relaxed);
         }
         self.invalidate();
         if aligned {
@@ -151,6 +319,7 @@ impl CachedSlot {
         buffer_cache: &BufferCache,
         cache_gen: u64,
         cur_seq: i32,
+        sync_limit: u64,
     ) {
         if range.count() == 1 && self.cache_gen == Some(cache_gen) {
             let sub = range.get_sub_range(0);
@@ -159,23 +328,38 @@ impl CachedSlot {
             if addr == PTE_UNMAPPED {
                 return;
             }
-            if let Some(ref buf) = self.buf {
-                if buf.fully_contains(addr, sz) {
+            let sync_sz = sz.min(sync_limit);
+            if self.promote_matching(addr, sz) {
+                if let Some(ref buf) = self.bufs[0] {
                     let fdg = buf.force_dirty_gen();
-                    if self.last_addr == addr
+                    let gfdg = buf.granular_fdg();
+                    let same_range = self.last_addr == addr
                         && self.last_size == sz
                         && self.sync_seq == cur_seq
-                        && self.force_dirty_gen == fdg
-                        && !buf.has_virtual_deps()
-                    {
+                        && !buf.has_virtual_deps();
+                    let sync_covered = same_range && self.last_sync_size >= sync_sz;
+                    if sync_covered && self.force_dirty_gen == fdg {
                         return;
                     }
-                    if sz != 0 {
-                        buf.copy_from_dependant_virtual_buffers();
-                        buf.synchronize_memory(addr, sz);
+                    if sync_covered && self.granular_fdg == gfdg {
+                        if sync_sz != 0 {
+                            buf.sync_inline_dirty_only(addr, sync_sz);
+                        }
+                        self.force_dirty_gen = buf.force_dirty_gen();
+                        return;
                     }
+                    if sync_sz != 0 {
+                        buf.copy_from_dependant_virtual_buffers();
+                        buf.synchronize_memory(addr, sync_sz);
+                    }
+                    self.last_sync_size = if same_range {
+                        self.last_sync_size.max(sync_sz)
+                    } else {
+                        sync_sz
+                    };
                     self.sync_seq = cur_seq;
                     self.force_dirty_gen = buf.force_dirty_gen();
+                    self.granular_fdg = buf.granular_fdg();
                     return;
                 }
             }
@@ -192,6 +376,8 @@ impl CachedSlot {
 struct BuffersPerStage {
     /// Shader buffer descriptors.
     bindings: Vec<BufferDescriptor>,
+    /// Per-binding tight static synchronization byte limit (`u64::MAX` = full).
+    sync_limits: Vec<u64>,
     /// Buffer bounds for each slot.
     buffers: Vec<BufferBounds>,
     /// Per-slot resolved host buffer cache.
@@ -204,6 +390,8 @@ struct BuffersPerStage {
     last_bound_host: Vec<(i32, BufferRange)>,
     /// Bitmask of mapped (non-unmapped) slots for O(1) use-mask queries.
     use_mask: u32,
+    /// Bitmask of slots whose bounds or flags changed since the last graphics bind.
+    dirty_slots: u32,
     /// Whether each binding is unaligned.
     unaligned: Vec<bool>,
     /// Number of active bindings.
@@ -214,6 +402,7 @@ impl BuffersPerStage {
     fn new(count: usize) -> Self {
         Self {
             bindings: vec![BufferDescriptor::new(0, 0, 0); count],
+            sync_limits: vec![u64::MAX; count],
             buffers: vec![
                 BufferBounds::new(
                     MultiRange::single(PTE_UNMAPPED, 0),
@@ -225,6 +414,7 @@ impl BuffersPerStage {
             last_ubo_va: vec![(u64::MAX, 0, u64::MAX, u64::MAX); count],
             last_bound_host: vec![(-1, BufferRange::EMPTY); count],
             use_mask: 0,
+            dirty_slots: u32::MAX,
             unaligned: vec![false; count],
             count: 0,
         }
@@ -243,6 +433,9 @@ impl BuffersPerStage {
             } else {
                 self.use_mask &= !(1u32 << index);
             }
+            self.dirty_slots |= 1u32 << index;
+        } else {
+            self.dirty_slots = u32::MAX;
         }
         self.cached[index].invalidate_range();
         true
@@ -253,18 +446,64 @@ impl BuffersPerStage {
             slot.invalidate();
         }
         self.last_bound_host.fill((-1, BufferRange::EMPTY));
+        self.dirty_slots = u32::MAX;
     }
 
     fn clear_last_bound_host(&mut self) {
         self.last_bound_host.fill((-1, BufferRange::EMPTY));
+        self.dirty_slots = u32::MAX;
     }
 
-    fn set_bindings(&mut self, descriptors: &[BufferDescriptor]) {
-        self.count = descriptors.len();
-        if self.count != 0 {
-            self.bindings[..self.count].copy_from_slice(descriptors);
+    fn set_bindings(&mut self, descriptors: &[BufferDescriptor]) -> bool {
+        self.set_bindings_with_sizes(descriptors, None)
+    }
+
+    fn set_bindings_with_sizes(
+        &mut self,
+        descriptors: &[BufferDescriptor],
+        ubo_used_sizes: Option<&[u32]>,
+    ) -> bool {
+        let new_count = descriptors.len();
+        let old_count = self.count;
+        let mut any_dirty = false;
+        let common = old_count.min(new_count);
+        for i in 0..new_count {
+            let desc = descriptors[i];
+            let new_limit = ubo_used_sizes
+                .and_then(|sizes| {
+                    usize::try_from(desc.binding)
+                        .ok()
+                        .and_then(|b| sizes.get(b).copied())
+                })
+                .filter(|&sz| sz > 0 && sz < 65536)
+                .map_or(u64::MAX, u64::from);
+            let desc_changed = i >= common
+                || self.bindings[i].binding != desc.binding
+                || self.bindings[i].slot != desc.slot;
+            let limit_grew = i >= common || new_limit > self.sync_limits[i];
+            self.bindings[i] = desc;
+            self.sync_limits[i] = new_limit;
+            if desc_changed {
+                self.last_bound_host[i] = (-1, BufferRange::EMPTY);
+            }
+            if desc_changed || limit_grew {
+                let slot_idx = desc.slot as usize;
+                if slot_idx < 32 {
+                    self.dirty_slots |= 1u32 << slot_idx;
+                } else {
+                    self.dirty_slots = u32::MAX;
+                }
+                any_dirty = true;
+            }
         }
-        self.clear_last_bound_host();
+        if new_count < old_count {
+            for i in new_count..old_count {
+                self.last_bound_host[i] = (-1, BufferRange::EMPTY);
+                self.sync_limits[i] = u64::MAX;
+            }
+        }
+        self.count = new_count;
+        any_dirty
     }
 }
 
@@ -336,6 +575,8 @@ pub struct BufferManager {
     // -- Dirty flags --
     gp_storage_buffers_dirty: bool,
     gp_uniform_buffers_dirty: bool,
+    gp_storage_dirty_stages: u8,
+    gp_uniform_dirty_stages: u8,
     index_buffer_dirty: bool,
     vertex_buffers_dirty: bool,
     vertex_buffers_enable_mask: u32,
@@ -344,6 +585,19 @@ pub struct BufferManager {
     /// Last observed [`BufferCache::generation`] so buffer merges/replacements
     /// automatically force a full rebind across all stages.
     last_cache_generation: u64,
+    /// Channel-wide 256-entry direct-mapped cache of live physical `Arc<Buffer>`s
+    /// for the current `last_cache_generation`, avoiding `BufferCache` locks and
+    /// `NonOverlappingRangeList` binary searches when a slot cycles >4 buffers.
+    phys_buf_cache: Box<[Option<Arc<Buffer>>; PHYS_BUF_CACHE_LEN]>,
+    /// Last sequence numbers and per-kind force-dirty generations synchronized,
+    /// enabling O(1) skip of unaffected buffer kinds on inline UBO updates.
+    last_synced_seq: i32,
+    last_synced_seq_ib: i32,
+    last_synced_fdg_ib: u64,
+    last_synced_fdg_vb: u64,
+    last_synced_fdg_ssbo: u64,
+    last_synced_fdg_ubo: u64,
+    last_synced_fdg_tf: u64,
 }
 
 impl BufferManager {
@@ -403,12 +657,22 @@ impl BufferManager {
             gp_uniform_buffers: gp_uniform,
             gp_storage_buffers_dirty: false,
             gp_uniform_buffers_dirty: false,
+            gp_storage_dirty_stages: 0,
+            gp_uniform_dirty_stages: 0,
             index_buffer_dirty: false,
             vertex_buffers_dirty: false,
             vertex_buffers_enable_mask: 0,
             transform_feedback_buffers_dirty: false,
             rebind: false,
             last_cache_generation: 0,
+            phys_buf_cache: Box::new([const { None }; PHYS_BUF_CACHE_LEN]),
+            last_synced_seq: i32::MIN,
+            last_synced_seq_ib: i32::MIN,
+            last_synced_fdg_ib: 0,
+            last_synced_fdg_vb: 0,
+            last_synced_fdg_ssbo: 0,
+            last_synced_fdg_ubo: 0,
+            last_synced_fdg_tf: 0,
         }
     }
 
@@ -592,6 +856,29 @@ impl BufferManager {
     // Compute buffers
     // -----------------------------------------------------------------------
 
+    /// Temporary diagnostic helper to read back a compute storage buffer during `frame_dump`.
+    pub fn read_compute_storage_buffer_for_dump<R: Renderer>(
+        &self,
+        renderer: &R,
+        buffer_cache: &BufferCache,
+        index: usize,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let Some(bounds) = self.cp_storage_buffers.buffers.get(index) else {
+            return Vec::new();
+        };
+        if bounds.range.is_unmapped() {
+            return Vec::new();
+        }
+        let br =
+            buffer_cache.get_buffer_range_from_multi(&bounds.range, BufferStage::Compute, false);
+        if br.handle == ryujinx_graphics_gal::BufferHandle::NULL || br.size == 0 {
+            return Vec::new();
+        }
+        let len = (br.size as usize).min(max_bytes) as i32;
+        renderer.get_buffer_data(br.handle, br.offset, len)
+    }
+
     /// Set a compute storage buffer.
     #[allow(clippy::too_many_arguments)]
     pub fn set_compute_storage_buffer(
@@ -673,6 +960,12 @@ impl BufferManager {
             let bounds = &mut self.gp_storage_buffers[stage].buffers[index];
             if bounds.flags != flags {
                 bounds.flags = flags;
+                if index < 32 {
+                    self.gp_storage_buffers[stage].dirty_slots |= 1u32 << index;
+                } else {
+                    self.gp_storage_buffers[stage].dirty_slots = u32::MAX;
+                }
+                self.gp_storage_dirty_stages |= 1u8 << stage;
                 self.gp_storage_buffers_dirty = true;
             }
             return;
@@ -701,6 +994,7 @@ impl BufferManager {
             (raw_gpu_va, raw_size, remap_gen, buffer_cache.generation());
 
         if self.gp_storage_buffers[stage].set_bounds(index, range, flags) {
+            self.gp_storage_dirty_stages |= 1u8 << stage;
             self.gp_storage_buffers_dirty = true;
         }
     }
@@ -721,16 +1015,36 @@ impl BufferManager {
         if self.gp_uniform_buffers[stage].last_ubo_va[index] == key {
             return;
         }
-        let range = buffer_cache.translate_and_create_buffer(
-            memory_manager,
-            gpu_va,
-            size,
-            BufferStage::from_graphics_stage_index(stage),
-        );
+        let range = if gpu_va == 0 {
+            MultiRange::single(PTE_UNMAPPED, size)
+        } else if self.last_cache_generation == cache_gen
+            && usize::try_from(size).is_ok_and(|sz| memory_manager.is_contiguous(gpu_va, sz))
+        {
+            let pa = memory_manager.translate(gpu_va);
+            if pa == PTE_UNMAPPED {
+                MultiRange::single(PTE_UNMAPPED, size)
+            } else if self.phys_buf_cache[phys_buf_hash(pa)]
+                .as_ref()
+                .is_some_and(|b| b.fully_contains(pa, size))
+            {
+                MultiRange::single(pa, size)
+            } else {
+                buffer_cache.create_buffer(pa, size, BufferStage::from_graphics_stage_index(stage));
+                MultiRange::single(pa, size)
+            }
+        } else {
+            buffer_cache.translate_and_create_buffer(
+                memory_manager,
+                gpu_va,
+                size,
+                BufferStage::from_graphics_stage_index(stage),
+            )
+        };
         self.gp_uniform_buffers[stage].last_ubo_va[index] =
             (gpu_va, size, remap_gen, buffer_cache.generation());
 
         if self.gp_uniform_buffers[stage].set_bounds(index, range, BufferUsageFlags::empty()) {
+            self.gp_uniform_dirty_stages |= 1u8 << stage;
             self.gp_uniform_buffers_dirty = true;
         }
     }
@@ -754,9 +1068,13 @@ impl BufferManager {
     }
 
     /// Force transform feedback and storage buffers dirty.
-    pub const fn force_transform_feedback_and_storage_buffers_dirty(&mut self) {
+    pub fn force_transform_feedback_and_storage_buffers_dirty(&mut self) {
         self.transform_feedback_buffers_dirty = true;
         self.gp_storage_buffers_dirty = true;
+        self.gp_storage_dirty_stages = (1u8 << constants::SHADER_STAGES) - 1;
+        for stage in &mut self.gp_storage_buffers {
+            stage.dirty_slots = u32::MAX;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -773,13 +1091,37 @@ impl BufferManager {
 
     /// Set graphics buffer binding descriptors.
     pub fn set_graphics_buffer_bindings(&mut self, bindings: &CachedShaderBindings) {
+        self.set_graphics_buffer_bindings_with_sizes(bindings, None);
+    }
+
+    /// Set graphics buffer binding descriptors with optional per-binding static
+    /// uniform-buffer synchronization byte limits from SPIR-V analysis.
+    pub fn set_graphics_buffer_bindings_with_sizes(
+        &mut self,
+        bindings: &CachedShaderBindings,
+        ubo_used_sizes: Option<&[u32]>,
+    ) {
+        let mut s_mask = 0u8;
+        let mut u_mask = 0u8;
         for i in 0..constants::SHADER_STAGES {
-            self.gp_storage_buffers[i].set_bindings(&bindings.storage_buffer_bindings[i]);
-            self.gp_uniform_buffers[i].set_bindings(&bindings.constant_buffer_bindings[i]);
+            if self.gp_storage_buffers[i].set_bindings(&bindings.storage_buffer_bindings[i]) {
+                s_mask |= 1u8 << i;
+            }
+            if self.gp_uniform_buffers[i]
+                .set_bindings_with_sizes(&bindings.constant_buffer_bindings[i], ubo_used_sizes)
+            {
+                u_mask |= 1u8 << i;
+            }
         }
 
-        self.gp_storage_buffers_dirty = true;
-        self.gp_uniform_buffers_dirty = true;
+        if s_mask != 0 {
+            self.gp_storage_dirty_stages |= s_mask;
+            self.gp_storage_buffers_dirty = true;
+        }
+        if u_mask != 0 {
+            self.gp_uniform_dirty_stages |= u_mask;
+            self.gp_uniform_buffers_dirty = true;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -862,7 +1204,23 @@ impl BufferManager {
         buffer_cache: &BufferCache,
         support_buffer_updater: &mut super::support_buffer_updater::SupportBufferUpdater,
     ) {
-        self.last_cache_generation = buffer_cache.generation();
+        let cache_gen = buffer_cache.generation();
+        if self.last_cache_generation != cache_gen {
+            self.last_cache_generation = cache_gen;
+            for slot in &mut self.phys_buf_cache {
+                *slot = None;
+            }
+            self.index_buffer_cached.invalidate();
+            for slot in &mut self.vertex_buffers_cached {
+                slot.invalidate();
+            }
+            for stage in &mut self.gp_storage_buffers {
+                stage.invalidate_cache();
+            }
+            for stage in &mut self.gp_uniform_buffers {
+                stage.invalidate_cache();
+            }
+        }
         let pipeline = renderer.pipeline();
         Self::bind_buffers_single(
             &mut self.ranges,
@@ -903,6 +1261,9 @@ impl BufferManager {
         if self.last_cache_generation != cache_gen {
             self.rebind = true;
             self.last_cache_generation = cache_gen;
+            for slot in &mut self.phys_buf_cache {
+                *slot = None;
+            }
             self.index_buffer_cached.invalidate();
             for slot in &mut self.vertex_buffers_cached {
                 slot.invalidate();
@@ -926,6 +1287,30 @@ impl BufferManager {
             }
         }
         let cur_seq = buffer_cache.sequence_number();
+        let (fdg_ib, fdg_vb, fdg_ssbo, fdg_ubo, fdg_tf) =
+            super::buffer::global_buffer_fdg_by_kind();
+        let seq_changed = rebind || self.last_synced_seq != cur_seq;
+        let need_sync_ib =
+            rebind || self.last_synced_seq_ib != cur_seq || self.last_synced_fdg_ib != fdg_ib;
+        let need_sync_vb = seq_changed || self.last_synced_fdg_vb != fdg_vb;
+        let need_sync_ssbo = seq_changed || self.last_synced_fdg_ssbo != fdg_ssbo;
+        let need_sync_ubo = seq_changed || self.last_synced_fdg_ubo != fdg_ubo;
+        let need_sync_tf = seq_changed || self.last_synced_fdg_tf != fdg_tf;
+        // When only a single UBO buffer received `force_dirty` inside the same
+        // sequence number, skip syncing bound UBO slots belonging to other buffers.
+        let single_dirty_ubo_ptr =
+            if !seq_changed && fdg_ubo.wrapping_sub(self.last_synced_fdg_ubo) == 1 {
+                super::buffer::last_ubo_force_dirty_ptr()
+            } else {
+                0
+            };
+        let prof = ryujinx_common::performance_counter::perf_prof::enabled();
+        if prof {
+            CBUF_PROF_COMMITS.fetch_add(1, Ordering::Relaxed);
+            if seq_changed {
+                CBUF_PROF_SYNC_ALL.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let pipeline = renderer.pipeline();
         // -- Index buffer --
         if indexed {
@@ -936,11 +1321,14 @@ impl BufferManager {
                     let buffer = self.index_buffer_cached.resolve(
                         &self.index_buffer.range,
                         buffer_cache,
+                        &mut self.phys_buf_cache,
                         BufferStage::IndexBuffer,
                         false,
                         false,
+                        BOUND_KIND_IB,
                         cache_gen,
                         cur_seq,
+                        u64::MAX,
                     );
                     let key = Some((buffer, self.index_buffer.index_type));
                     if self.last_bound_ib != key {
@@ -948,14 +1336,17 @@ impl BufferManager {
                         pipeline.set_index_buffer(buffer, self.index_buffer.index_type);
                     }
                 }
-            } else if !self.index_buffer.range.is_unmapped() {
+            } else if need_sync_ib && !self.index_buffer.range.is_unmapped() {
                 self.index_buffer_cached.sync_only(
                     &self.index_buffer.range,
                     buffer_cache,
                     cache_gen,
                     cur_seq,
+                    u64::MAX,
                 );
             }
+            self.last_synced_seq_ib = cur_seq;
+            self.last_synced_fdg_ib = fdg_ib;
         } else if rebind {
             self.index_buffer_dirty = true;
         }
@@ -985,11 +1376,14 @@ impl BufferManager {
                 let buffer = self.vertex_buffers_cached[index].resolve(
                     &vb.range,
                     buffer_cache,
+                    &mut self.phys_buf_cache,
                     BufferStage::VertexBuffer,
                     false,
                     false,
+                    BOUND_KIND_VB,
                     cache_gen,
                     cur_seq,
+                    u64::MAX,
                 );
 
                 vb_descs[index] = VertexBufferDescriptor {
@@ -1004,7 +1398,7 @@ impl BufferManager {
                 self.last_bound_vbs_valid = true;
                 pipeline.set_vertex_buffers(&vb_descs);
             }
-        } else {
+        } else if need_sync_vb {
             for index in 0..constants::TOTAL_VERTEX_BUFFERS {
                 if (vb_mask >> index) == 0 {
                     break;
@@ -1018,6 +1412,7 @@ impl BufferManager {
                     buffer_cache,
                     cache_gen,
                     cur_seq,
+                    u64::MAX,
                 );
             }
         }
@@ -1033,6 +1428,12 @@ impl BufferManager {
                     let tfb = &self.transform_feedback_buffers[index];
                     if tfb.is_unmapped() {
                         continue;
+                    }
+                    if tfb.range.count() == 1 {
+                        let sub = tfb.range.get_sub_range(0);
+                        if let Some(b) = buffer_cache.find_buffer_arc(sub.address(), sub.size()) {
+                            b.mark_bound_kind(BOUND_KIND_TF);
+                        }
                     }
                     tfbs[index] = buffer_cache.get_buffer_range_from_multi(
                         &tfb.range,
@@ -1093,7 +1494,7 @@ impl BufferManager {
 
                 pipeline.set_storage_buffers(&buffers);
             }
-        } else {
+        } else if need_sync_tf {
             for index in 0..constants::TOTAL_TRANSFORM_FEEDBACK_BUFFERS {
                 let tfb = &self.transform_feedback_buffers[index];
                 if tfb.is_unmapped() {
@@ -1104,50 +1505,89 @@ impl BufferManager {
         }
 
         // -- Storage buffers --
-        if self.gp_storage_buffers_dirty || self.rebind {
+        if self.gp_storage_buffers_dirty || rebind {
+            let stage_mask = if rebind || need_sync_ssbo {
+                (1u8 << constants::SHADER_STAGES) - 1
+            } else {
+                self.gp_storage_dirty_stages
+            };
             self.gp_storage_buffers_dirty = false;
+            self.gp_storage_dirty_stages = 0;
             Self::bind_buffers_multi(
                 &mut self.ranges,
                 pipeline,
                 buffer_cache,
+                &mut self.phys_buf_cache,
                 &mut self.gp_storage_buffers,
                 true,
                 cache_gen,
                 cur_seq,
+                stage_mask,
+                need_sync_ssbo,
+                0,
             );
-        } else {
+        } else if need_sync_ssbo {
             Self::update_buffers(
                 buffer_cache,
                 &mut self.gp_storage_buffers,
                 cache_gen,
                 cur_seq,
+                0,
             );
         }
 
+        let t_ubo = prof.then(std::time::Instant::now);
         // -- Uniform buffers --
-        if self.gp_uniform_buffers_dirty || self.rebind {
+        if self.gp_uniform_buffers_dirty || rebind {
+            let stage_mask = if rebind || need_sync_ubo {
+                (1u8 << constants::SHADER_STAGES) - 1
+            } else {
+                self.gp_uniform_dirty_stages
+            };
             self.gp_uniform_buffers_dirty = false;
+            self.gp_uniform_dirty_stages = 0;
             Self::bind_buffers_multi(
                 &mut self.ranges,
                 pipeline,
                 buffer_cache,
+                &mut self.phys_buf_cache,
                 &mut self.gp_uniform_buffers,
                 false,
                 cache_gen,
                 cur_seq,
+                stage_mask,
+                need_sync_ubo,
+                single_dirty_ubo_ptr,
             );
-        } else {
+        } else if need_sync_ubo {
             Self::update_buffers(
                 buffer_cache,
                 &mut self.gp_uniform_buffers,
                 cache_gen,
                 cur_seq,
+                single_dirty_ubo_ptr,
             );
         }
 
-        self.commit_buffer_texture_bindings(buffer_cache);
+        if let Some(t) = t_ubo {
+            CBUF_PROF_UBO_NS.fetch_add(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+        }
+        if !self.buffer_textures.is_empty()
+            || !self.buffer_texture_arrays.is_empty()
+            || !self.buffer_image_arrays.is_empty()
+        {
+            self.commit_buffer_texture_bindings(buffer_cache);
+        }
         support_buffer_updater.commit(renderer);
 
+        self.last_synced_seq = cur_seq;
+        self.last_synced_fdg_vb = fdg_vb;
+        self.last_synced_fdg_ssbo = fdg_ssbo;
+        self.last_synced_fdg_ubo = fdg_ubo;
+        self.last_synced_fdg_tf = fdg_tf;
         self.rebind = false;
     }
 
@@ -1155,35 +1595,75 @@ impl BufferManager {
     // Internal: bind buffers (multi-stage)
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_buffers_multi<P: Pipeline>(
         ranges_buf: &mut [BufferAssignment],
         pipeline: &P,
         buffer_cache: &BufferCache,
+        phys_buf_cache: &mut [Option<Arc<Buffer>>; PHYS_BUF_CACHE_LEN],
         bindings: &mut [BuffersPerStage],
         is_storage: bool,
         cache_gen: u64,
         cur_seq: i32,
+        stage_mask: u8,
+        need_sync_all: bool,
+        only_dirty_ptr: usize,
     ) {
+        let bound_kind = if is_storage {
+            BOUND_KIND_SSBO
+        } else {
+            BOUND_KIND_UBO
+        };
         let mut ranges_count = 0usize;
-
-        for (stage_idx, buffers) in bindings.iter_mut().enumerate() {
+        let mut mask = stage_mask;
+        while mask != 0 {
+            let stage_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if stage_idx >= bindings.len() {
+                break;
+            }
+            let buffers = &mut bindings[stage_idx];
+            let raw_dirty = buffers.dirty_slots;
+            let dirty_slots = if need_sync_all { u32::MAX } else { raw_dirty };
+            buffers.dirty_slots = 0;
+            if buffers.count == 0 || dirty_slots == 0 {
+                continue;
+            }
             let stage = BufferStage::from_graphics_stage_index(stage_idx);
 
             for i in 0..buffers.count {
                 let binding_info = &buffers.bindings[i];
                 let slot_idx = binding_info.slot as usize;
+                if slot_idx >= buffers.buffers.len() {
+                    continue;
+                }
+                let is_slot_dirty = slot_idx >= 32 || (raw_dirty & (1u32 << slot_idx)) != 0;
+                if !need_sync_all && !is_slot_dirty {
+                    continue;
+                }
                 let bounds = &buffers.buffers[slot_idx];
 
                 if !bounds.is_unmapped() {
+                    if !is_slot_dirty
+                        && only_dirty_ptr != 0
+                        && buffers.cached[slot_idx]
+                            .is_clean_for_other_ptr(cache_gen, only_dirty_ptr)
+                    {
+                        continue;
+                    }
                     let is_write = bounds.flags.contains(BufferUsageFlags::WRITE);
+                    let sync_limit = buffers.sync_limits[i];
                     let range = buffers.cached[slot_idx].resolve(
                         &bounds.range,
                         buffer_cache,
+                        phys_buf_cache,
                         stage,
                         is_write,
                         is_storage,
+                        bound_kind,
                         cache_gen,
                         cur_seq,
+                        sync_limit,
                     );
 
                     let key = (binding_info.binding, range);
@@ -1221,7 +1701,11 @@ impl BufferManager {
 
         for i in 0..buffers.count {
             let binding_info = &buffers.bindings[i];
-            let bounds = &buffers.buffers[binding_info.slot as usize];
+            let slot_idx = binding_info.slot as usize;
+            if slot_idx >= buffers.buffers.len() {
+                continue;
+            }
+            let bounds = &buffers.buffers[slot_idx];
 
             if !bounds.is_unmapped() {
                 let is_write = bounds.flags.contains(BufferUsageFlags::WRITE);
@@ -1262,15 +1746,30 @@ impl BufferManager {
         bindings: &mut [BuffersPerStage],
         cache_gen: u64,
         cur_seq: i32,
+        only_dirty_ptr: usize,
     ) {
         for buffers in bindings {
             for i in 0..buffers.count {
                 let slot_idx = buffers.bindings[i].slot as usize;
+                if slot_idx >= buffers.buffers.len() {
+                    continue;
+                }
                 let bounds = &buffers.buffers[slot_idx];
                 if bounds.is_unmapped() {
                     continue;
                 }
-                buffers.cached[slot_idx].sync_only(&bounds.range, buffer_cache, cache_gen, cur_seq);
+                if only_dirty_ptr != 0
+                    && buffers.cached[slot_idx].is_clean_for_other_ptr(cache_gen, only_dirty_ptr)
+                {
+                    continue;
+                }
+                buffers.cached[slot_idx].sync_only(
+                    &bounds.range,
+                    buffer_cache,
+                    cache_gen,
+                    cur_seq,
+                    buffers.sync_limits[i],
+                );
             }
         }
     }
@@ -1466,7 +1965,7 @@ mod tests {
         let mut uniform = Vec::with_capacity(constants::SHADER_STAGES);
         for _ in 0..constants::SHADER_STAGES {
             storage.push(vec![BufferDescriptor::new(0, 0, 0)]);
-            uniform.push(vec![]);
+            uniform.push(vec![BufferDescriptor::new(0, 1, 0)]);
         }
 
         let bindings = CachedShaderBindings {
@@ -1482,6 +1981,13 @@ mod tests {
         bm.set_graphics_buffer_bindings(&bindings);
         assert!(bm.gp_storage_buffers_dirty);
         assert!(bm.gp_uniform_buffers_dirty);
+
+        // Identical bindings should not re-dirty already-matched stages.
+        bm.gp_storage_buffers_dirty = false;
+        bm.gp_uniform_buffers_dirty = false;
+        bm.set_graphics_buffer_bindings(&bindings);
+        assert!(!bm.gp_storage_buffers_dirty);
+        assert!(!bm.gp_uniform_buffers_dirty);
     }
 
     #[test]

@@ -129,8 +129,10 @@ pub use inst_emit_memory::{
     emit_adr, emit_adrp, emit_ldp, emit_ldr, emit_ldr_literal, emit_ldrs, emit_stp, emit_str,
 };
 pub use inst_emit_memory_ex::{
-    emit_clrex, emit_dmb, emit_dsb, emit_ldar, emit_ldaxp, emit_ldaxr, emit_ldxp, emit_ldxr,
-    emit_stlr, emit_stlxp, emit_stlxr, emit_stxp, emit_stxr,
+    emit_cas, emit_casp, emit_clrex, emit_dmb, emit_dsb, emit_ldadd, emit_ldar, emit_ldaxp,
+    emit_ldaxr, emit_ldclr, emit_ldeor, emit_ldset, emit_ldsmax, emit_ldsmin, emit_ldumax,
+    emit_ldumin, emit_ldxp, emit_ldxr, emit_pacga, emit_stlr, emit_stlxp, emit_stlxr, emit_stxp,
+    emit_stxr, emit_swp,
 };
 pub use inst_emit_move::{emit_movk, emit_movn, emit_movz};
 pub use inst_emit_mul::{
@@ -148,21 +150,23 @@ pub use inst_emit_simd_arithmetic::{
     emit_mla_v as emit_mla_v_simd, emit_mla_ve, emit_mls_v as emit_mls_v_simd, emit_mls_ve,
     emit_mul_v as emit_mul_v_simd, emit_mul_ve, emit_neg_s, emit_neg_v, emit_pmull_v,
     emit_raddhn_v, emit_rsubhn_v, emit_saba_v, emit_sabal_v, emit_sabd_v, emit_sabdl_v,
-    emit_sadalp_v, emit_saddl_v, emit_saddlp_v, emit_saddlv_v, emit_saddw_v, emit_shadd_v,
-    emit_shsub_v, emit_smax_v, emit_smaxp_v, emit_smaxv_v, emit_smin_v, emit_sminp_v, emit_sminv_v,
-    emit_smlal_v as emit_smlal_v_simd, emit_smlal_ve, emit_smlsl_v as emit_smlsl_v_simd,
-    emit_smlsl_ve, emit_smull_v as emit_smull_v_simd, emit_smull_ve, emit_sqabs_s, emit_sqabs_v,
-    emit_sqadd_s, emit_sqadd_v, emit_sqdmulh_s, emit_sqdmulh_v, emit_sqdmulh_ve, emit_sqneg_s,
-    emit_sqneg_v, emit_sqrdmulh_s, emit_sqrdmulh_v, emit_sqrdmulh_ve, emit_sqsub_s, emit_sqsub_v,
-    emit_sqxtn_s, emit_sqxtn_v, emit_sqxtun_s, emit_sqxtun_v, emit_srhadd_v, emit_ssubl_v,
-    emit_ssubw_v, emit_sub_s as emit_sub_s_simd, emit_sub_v as emit_sub_v_simd, emit_subhn_v,
-    emit_suqadd_s, emit_suqadd_v, emit_uaba_v, emit_uabal_v, emit_uabd_v, emit_uabdl_v,
-    emit_uadalp_v, emit_uaddl_v, emit_uaddlp_v, emit_uaddlv_v, emit_uaddw_v, emit_uhadd_v,
-    emit_uhsub_v, emit_umax_v, emit_umaxp_v, emit_umaxv_v, emit_umin_v, emit_uminp_v, emit_uminv_v,
-    emit_umlal_v as emit_umlal_v_simd, emit_umlal_ve, emit_umlsl_v as emit_umlsl_v_simd,
-    emit_umlsl_ve, emit_umull_v as emit_umull_v_simd, emit_umull_ve, emit_uqadd_s, emit_uqadd_v,
-    emit_uqsub_s, emit_uqsub_v, emit_uqxtn_s, emit_uqxtn_v, emit_urhadd_v, emit_usqadd_s,
-    emit_usqadd_v, emit_usubl_v, emit_usubw_v,
+    emit_sadalp_v, emit_saddl_v, emit_saddlp_v, emit_saddlv_v, emit_saddw_v, emit_sdot_v,
+    emit_sdot_ve, emit_shadd_v, emit_shsub_v, emit_smax_v, emit_smaxp_v, emit_smaxv_v, emit_smin_v,
+    emit_sminp_v, emit_sminv_v, emit_smlal_v as emit_smlal_v_simd, emit_smlal_ve,
+    emit_smlsl_v as emit_smlsl_v_simd, emit_smlsl_ve, emit_smull_v as emit_smull_v_simd,
+    emit_smull_ve, emit_sqabs_s, emit_sqabs_v, emit_sqadd_s, emit_sqadd_v, emit_sqdmlal_v,
+    emit_sqdmlal_ve, emit_sqdmlsl_v, emit_sqdmlsl_ve, emit_sqdmulh_s, emit_sqdmulh_v,
+    emit_sqdmulh_ve, emit_sqdmull_v, emit_sqdmull_ve, emit_sqneg_s, emit_sqneg_v, emit_sqrdmulh_s,
+    emit_sqrdmulh_v, emit_sqrdmulh_ve, emit_sqsub_s, emit_sqsub_v, emit_sqxtn_s, emit_sqxtn_v,
+    emit_sqxtun_s, emit_sqxtun_v, emit_srhadd_v, emit_ssubl_v, emit_ssubw_v,
+    emit_sub_s as emit_sub_s_simd, emit_sub_v as emit_sub_v_simd, emit_subhn_v, emit_suqadd_s,
+    emit_suqadd_v, emit_uaba_v, emit_uabal_v, emit_uabd_v, emit_uabdl_v, emit_uadalp_v,
+    emit_uaddl_v, emit_uaddlp_v, emit_uaddlv_v, emit_uaddw_v, emit_udot_v, emit_udot_ve,
+    emit_uhadd_v, emit_uhsub_v, emit_umax_v, emit_umaxp_v, emit_umaxv_v, emit_umin_v, emit_uminp_v,
+    emit_uminv_v, emit_umlal_v as emit_umlal_v_simd, emit_umlal_ve,
+    emit_umlsl_v as emit_umlsl_v_simd, emit_umlsl_ve, emit_umull_v as emit_umull_v_simd,
+    emit_umull_ve, emit_uqadd_s, emit_uqadd_v, emit_uqsub_s, emit_uqsub_v, emit_uqxtn_s,
+    emit_uqxtn_v, emit_urhadd_v, emit_usqadd_s, emit_usqadd_v, emit_usubl_v, emit_usubw_v,
 };
 pub use inst_emit_simd_arithmetic_fp::{
     emit_fabd_s, emit_fabd_v, emit_fabs_s, emit_fabs_v, emit_fadd_s, emit_fadd_v, emit_faddp_s,
@@ -218,12 +222,13 @@ pub use inst_emit_simd_move::{
 pub use inst_emit_simd_shift::{
     emit_rshrn_v, emit_shl_s, emit_shl_v, emit_shll_v, emit_shrn_v, emit_sli_s, emit_sli_v,
     emit_sqrshl_v, emit_sqrshrn_s, emit_sqrshrn_v, emit_sqrshrun_s, emit_sqrshrun_v, emit_sqshl_si,
-    emit_sqshl_v, emit_sqshl_vi, emit_sqshrn_s, emit_sqshrn_v, emit_sqshrun_s, emit_sqshrun_v,
-    emit_sri_s, emit_sri_v, emit_srshl_v, emit_srshr_s, emit_srshr_v, emit_srsra_s, emit_srsra_v,
-    emit_sshl_s, emit_sshl_v, emit_sshll_v, emit_sshr_s, emit_sshr_v, emit_ssra_s, emit_ssra_v,
-    emit_uqrshl_v, emit_uqrshrn_s, emit_uqrshrn_v, emit_uqshl_v, emit_uqshrn_s, emit_uqshrn_v,
-    emit_urshl_v, emit_urshr_s, emit_urshr_v, emit_ursra_s, emit_ursra_v, emit_ushl_s, emit_ushl_v,
-    emit_ushll_v, emit_ushr_s, emit_ushr_v, emit_usra_s, emit_usra_v,
+    emit_sqshl_v, emit_sqshl_vi, emit_sqshlu_si, emit_sqshlu_vi, emit_sqshrn_s, emit_sqshrn_v,
+    emit_sqshrun_s, emit_sqshrun_v, emit_sri_s, emit_sri_v, emit_srshl_v, emit_srshr_s,
+    emit_srshr_v, emit_srsra_s, emit_srsra_v, emit_sshl_s, emit_sshl_v, emit_sshll_v, emit_sshr_s,
+    emit_sshr_v, emit_ssra_s, emit_ssra_v, emit_uqrshl_v, emit_uqrshrn_s, emit_uqrshrn_v,
+    emit_uqshl_si, emit_uqshl_v, emit_uqshl_vi, emit_uqshrn_s, emit_uqshrn_v, emit_urshl_v,
+    emit_urshr_s, emit_urshr_v, emit_ursra_s, emit_ursra_v, emit_ushl_s, emit_ushl_v, emit_ushll_v,
+    emit_ushr_s, emit_ushr_v, emit_usra_s, emit_usra_v,
 };
 pub use inst_emit_system::{emit_mrs, emit_msr, emit_sys};
 

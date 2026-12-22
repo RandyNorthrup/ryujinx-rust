@@ -36,9 +36,22 @@ use ryujinx_libhac::romfs::RomFs;
 
 use crate::loader::{LoaderError, ProgramImage};
 
-/// Title id of the `SystemVersion` system-data title, whose `RomFS` carries the
-/// installed firmware version.
+/// Title id of the Switch 1 `SystemVersion` system-data title, whose `RomFS`
+/// carries the installed firmware version.
 pub const SYSTEM_VERSION_TITLE_ID: u64 = 0x0100_0000_0000_0809;
+
+/// Title id of the Switch 2 (`Ounce`) `SystemVersion` system-data title.
+pub const SYSTEM_VERSION_TITLE_ID_S2: u64 = 0x0400_0000_0000_0809;
+
+/// Returns the alternate console-family system-data title id (`0x0100...` <-> `0x0400...`),
+/// if `title_id` carries a Switch 1 or Switch 2 system prefix.
+const fn alternate_console_title_id(title_id: u64) -> Option<u64> {
+    match title_id >> 48 {
+        0x0400 => Some((title_id & 0x00FF_FFFF_FFFF_FFFF) | 0x0100_0000_0000_0000),
+        0x0100 => Some((title_id & 0x00FF_FFFF_FFFF_FFFF) | 0x0400_0000_0000_0000),
+        _ => None,
+    }
+}
 
 /// Standard `prod.keys` file name within a keys directory.
 const PROD_KEYS: &str = "prod.keys";
@@ -125,7 +138,10 @@ impl Firmware {
 
         let sysver = titles
             .iter()
-            .find(|t| t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID)
+            .find(|t| {
+                t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID
+                    || t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID_S2
+            })
             .ok_or(FirmwareError::NoSystemVersion)?;
 
         let entry = sysver
@@ -650,6 +666,149 @@ fn save_firmware_cache(
     }
 }
 
+/// Title id of the Switch 1 `MiiModel` system-data archive.
+const MII_MODEL_S1_TITLE_ID: u64 = 0x0100_0000_0000_0802;
+
+/// Title id of the Switch 2 (`Ounce`) `MiiModel` system-data archive.
+const MII_MODEL_S2_TITLE_ID: u64 = 0x0400_0000_0000_0849;
+
+/// Synthesizes a Switch 2 (`0x0400_0000_0000_0849`) `MiiModel` `RomFS` image
+/// from an installed Switch 1 `MiiModel` (`0x0100_0000_0000_0802`) `RomFS` by
+/// preserving all original files (`ShapeHigh.dat`, `ShapeMid.dat`,
+/// `NXTexture*.dat`, ...) and adding `OunceTexture{High,Mid,Low}{Linear,SRGB}.dat`
+/// aliases backed by the installed Switch 1 Mii texture resources.
+fn synthesize_s2_mii_model_romfs<'a>(s1_romfs_bytes: &'a [u8]) -> Option<Vec<u8>> {
+    let romfs = RomFs::read(s1_romfs_bytes).ok()?;
+    let mut entries: Vec<(String, &[u8])> = Vec::new();
+    for file in romfs.files() {
+        if let Some(bytes) = romfs.open(s1_romfs_bytes, &file.path) {
+            let name = file.path.trim_start_matches('/').to_owned();
+            entries.push((name, bytes));
+        }
+    }
+    let find_first = |items: &[(String, &'a [u8])], candidates: &[&str]| -> Option<&'a [u8]> {
+        for cand in candidates {
+            if let Some((_, bytes)) = items.iter().find(|(n, _)| n.eq_ignore_ascii_case(cand)) {
+                return Some(*bytes);
+            }
+        }
+        None
+    };
+
+    let alias_map: [(&str, &[&str]); 6] = [
+        (
+            "OunceTextureHighLinear.dat",
+            &[
+                "TextureHighLinear.dat",
+                "NXTextureMidLinear.dat",
+                "TextureMidLinear.dat",
+                "NXTextureLowLinear.dat",
+                "TextureLowLinear.dat",
+            ],
+        ),
+        (
+            "OunceTextureHighSRGB.dat",
+            &[
+                "TextureHighSRGB.dat",
+                "NXTextureMidSRGB.dat",
+                "TextureMidSRGB.dat",
+                "NXTextureLowSRGB.dat",
+                "TextureLowSRGB.dat",
+            ],
+        ),
+        (
+            "OunceTextureMidLinear.dat",
+            &[
+                "NXTextureMidLinear.dat",
+                "TextureMidLinear.dat",
+                "NXTextureLowLinear.dat",
+                "TextureLowLinear.dat",
+            ],
+        ),
+        (
+            "OunceTextureMidSRGB.dat",
+            &[
+                "NXTextureMidSRGB.dat",
+                "TextureMidSRGB.dat",
+                "NXTextureLowSRGB.dat",
+                "TextureLowSRGB.dat",
+            ],
+        ),
+        (
+            "OunceTextureLowLinear.dat",
+            &[
+                "NXTextureLowLinear.dat",
+                "TextureLowLinear.dat",
+                "NXTextureMidLinear.dat",
+                "TextureMidLinear.dat",
+            ],
+        ),
+        (
+            "OunceTextureLowSRGB.dat",
+            &[
+                "NXTextureLowSRGB.dat",
+                "TextureLowSRGB.dat",
+                "NXTextureMidSRGB.dat",
+                "TextureMidSRGB.dat",
+            ],
+        ),
+    ];
+    let mut extra: Vec<(String, &[u8])> = Vec::new();
+    for (alias_name, candidates) in alias_map {
+        if !entries
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(alias_name))
+        {
+            if let Some(bytes) = find_first(&entries, candidates) {
+                extra.push((alias_name.to_owned(), bytes));
+            }
+        }
+    }
+    entries.extend(extra);
+    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+    Some(RomFs::build_flat(&refs))
+}
+
+/// Resolves a system-data archive `data_id` against the installed firmware
+/// index, falling back symmetrically between Switch 1 (`0x0100...`) and
+/// Switch 2 (`0x0400...`) system-data archive IDs so Switch 2 titles work on
+/// Switch 1 firmware and Switch 1 titles work on Switch 2 firmware.
+fn resolve_system_data_nca(index: &HashMap<u64, PathBuf>, data_id: u64) -> Option<&PathBuf> {
+    if let Some(p) = index.get(&data_id) {
+        return Some(p);
+    }
+    if data_id == MII_MODEL_S2_TITLE_ID {
+        if let Some(p) = index.get(&MII_MODEL_S1_TITLE_ID) {
+            return Some(p);
+        }
+    }
+    if let Some(alt_id) = alternate_console_title_id(data_id) {
+        if let Some(p) = index.get(&alt_id) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_system_data_storage(
+    index: &HashMap<u64, PathBuf>,
+    keys: &KeySet,
+    data_id: u64,
+) -> Option<Arc<dyn DataStorage>> {
+    let direct_hit = index.contains_key(&data_id);
+    let nca_path = resolve_system_data_nca(index, data_id)?;
+    let nca_data = read_nca_entry(nca_path).ok()?;
+    let nca = Nca::read(&nca_data, keys).ok()?;
+    let section = nca.sections.iter().find(|s| s.fs_type == FsType::RomFs)?;
+    let mut romfs_bytes = nca.decrypt_section_fs(&nca_data, section.index).ok()?;
+    if !direct_hit && data_id == MII_MODEL_S2_TITLE_ID {
+        if let Some(bridged) = synthesize_s2_mii_model_romfs(&romfs_bytes) {
+            romfs_bytes = bridged;
+        }
+    }
+    Some(Arc::new(InMemoryStorage::new(romfs_bytes.into())))
+}
+
 fn build_system_data_loader_from_index(
     index: HashMap<u64, PathBuf>,
     key_set: &KeySet,
@@ -662,12 +821,7 @@ fn build_system_data_loader_from_index(
         if let Some(existing) = cache.lock().get(&data_id).cloned() {
             return Some(existing);
         }
-        let nca_path = index.get(&data_id)?;
-        let nca_data = read_nca_entry(nca_path).ok()?;
-        let nca = Nca::read(&nca_data, &keys).ok()?;
-        let section = nca.sections.iter().find(|s| s.fs_type == FsType::RomFs)?;
-        let romfs_bytes = nca.decrypt_section_fs(&nca_data, section.index).ok()?;
-        let storage: Arc<dyn DataStorage> = Arc::new(InMemoryStorage::new(romfs_bytes.into()));
+        let storage = load_system_data_storage(&index, &keys, data_id)?;
         cache.lock().insert(data_id, Arc::clone(&storage));
         Some(storage)
     })
@@ -701,7 +855,10 @@ pub fn load_firmware_assets(
 
     let sysver = titles
         .iter()
-        .find(|t| t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID)
+        .find(|t| {
+            t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID
+                || t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID_S2
+        })
         .ok_or(FirmwareError::NoSystemVersion)?;
     let entry = sysver
         .cnmt
@@ -827,9 +984,8 @@ pub fn build_system_data_loader(firmware_dir: &Path, key_set: &KeySet) -> System
         if let Some(existing) = cache.lock().get(&data_id).cloned() {
             return Some(existing);
         }
-        let nca_path = index
-            .lock()
-            .get_or_insert_with(|| {
+        let storage = load_system_data_storage(
+            index.lock().get_or_insert_with(|| {
                 let mut m = HashMap::new();
                 if let Ok(titles) = scan_titles(&fw_dir, &keys) {
                     for t in titles {
@@ -839,14 +995,10 @@ pub fn build_system_data_loader(firmware_dir: &Path, key_set: &KeySet) -> System
                     }
                 }
                 m
-            })
-            .get(&data_id)
-            .cloned()?;
-        let nca_data = read_nca_entry(&nca_path).ok()?;
-        let nca = Nca::read(&nca_data, &keys).ok()?;
-        let section = nca.sections.iter().find(|s| s.fs_type == FsType::RomFs)?;
-        let romfs_bytes = nca.decrypt_section_fs(&nca_data, section.index).ok()?;
-        let storage: Arc<dyn DataStorage> = Arc::new(InMemoryStorage::new(romfs_bytes.into()));
+            }),
+            &keys,
+            data_id,
+        )?;
         cache.lock().insert(data_id, Arc::clone(&storage));
         Some(storage)
     })
@@ -860,7 +1012,13 @@ fn open_system_data_romfs(
     titles: &[TitleMeta],
     title_id: u64,
 ) -> Option<(RomFs, Vec<u8>)> {
-    let title = titles.iter().find(|t| t.cnmt.title_id == title_id)?;
+    let title = titles
+        .iter()
+        .find(|t| t.cnmt.title_id == title_id)
+        .or_else(|| {
+            alternate_console_title_id(title_id)
+                .and_then(|alt| titles.iter().find(|t| t.cnmt.title_id == alt))
+        })?;
     let entry = title.cnmt.content_of(ContentType::Data)?;
     let nca_data = read_nca_entry(&firmware_dir.join(entry.nca_file_name())).ok()?;
     let nca = Nca::read(&nca_data, key_set).ok()?;
@@ -1047,6 +1205,70 @@ mod tests {
     #[test]
     fn system_version_title_id_is_canonical() {
         assert_eq!(SYSTEM_VERSION_TITLE_ID, 0x0100_0000_0000_0809);
+        assert_eq!(super::SYSTEM_VERSION_TITLE_ID_S2, 0x0400_0000_0000_0809);
+    }
+
+    #[test]
+    fn resolves_system_data_nca_symmetrically_across_s1_and_s2() {
+        let mut s1_index = std::collections::HashMap::new();
+        s1_index.insert(0x0100_0000_0000_080e, PathBuf::from("tz_s1.nca"));
+        assert_eq!(
+            super::resolve_system_data_nca(&s1_index, 0x0400_0000_0000_080e),
+            Some(&PathBuf::from("tz_s1.nca"))
+        );
+
+        let mut s2_index = std::collections::HashMap::new();
+        s2_index.insert(0x0400_0000_0000_0849, PathBuf::from("vt_s2.nca"));
+        s2_index.insert(0x0400_0000_0000_0811, PathBuf::from("font_s2.nca"));
+        assert_eq!(
+            super::resolve_system_data_nca(&s2_index, 0x0400_0000_0000_0849),
+            Some(&PathBuf::from("vt_s2.nca"))
+        );
+        assert_eq!(
+            super::resolve_system_data_nca(&s2_index, 0x0100_0000_0000_0811),
+            Some(&PathBuf::from("font_s2.nca"))
+        );
+        assert_eq!(
+            super::resolve_system_data_nca(&s2_index, 0x0400_0000_0000_0899),
+            None
+        );
+
+        let mut s1_mii_only = std::collections::HashMap::new();
+        s1_mii_only.insert(0x0100_0000_0000_0802, PathBuf::from("mii_s1.nca"));
+        assert_eq!(
+            super::resolve_system_data_nca(&s1_mii_only, 0x0400_0000_0000_0849),
+            Some(&PathBuf::from("mii_s1.nca"))
+        );
+    }
+
+    #[test]
+    fn synthesizes_s2_mii_model_romfs_aliases_from_s1() {
+        let s1_img = ryujinx_libhac::romfs::RomFs::build_flat(&[
+            ("ShapeHigh.dat", b"shape-hi"),
+            ("ShapeMid.dat", b"shape-mid"),
+            ("NXTextureMidSRGB.dat", b"nx-mid-srgb"),
+            ("NXTextureLowSRGB.dat", b"nx-low-srgb"),
+            ("NXTextureMidLinear.dat", b"nx-mid-lin"),
+            ("NXTextureLowLinear.dat", b"nx-low-lin"),
+        ]);
+        let s2_img = super::synthesize_s2_mii_model_romfs(&s1_img).expect("synthesize");
+        let parsed = ryujinx_libhac::romfs::RomFs::read(&s2_img).expect("parse");
+        assert_eq!(
+            parsed.open(&s2_img, "/ShapeHigh.dat"),
+            Some(&b"shape-hi"[..])
+        );
+        assert_eq!(
+            parsed.open(&s2_img, "/OunceTextureHighSRGB.dat"),
+            Some(&b"nx-mid-srgb"[..])
+        );
+        assert_eq!(
+            parsed.open(&s2_img, "/OunceTextureLowSRGB.dat"),
+            Some(&b"nx-low-srgb"[..])
+        );
+        assert_eq!(
+            parsed.open(&s2_img, "/OunceTextureMidLinear.dat"),
+            Some(&b"nx-mid-lin"[..])
+        );
     }
 
     /// When the real firmware is available, [`load_shared_font`] resolves all six

@@ -13,6 +13,10 @@
 
 /// The base of every revision magic: `"REV0"` little-endian.
 const BASE_REVISION_MAGIC: i32 = i32::from_le_bytes(*b"REV0");
+/// Switch 2 (`Ounce`) audio renderer revision prefix (`"REv"` in the low 24 bits).
+const SWITCH2_REVISION_PREFIX: i32 = 0x0076_4552;
+/// Switch 1 audio renderer revision prefix (`"REV"` in the low 24 bits).
+const SWITCH1_REVISION_PREFIX: i32 = 0x0056_4552;
 
 /// REV2: splitter support + the GC-ADPCM DSP-context fix (system update 2.0.0).
 const REVISION_2: i32 = 2 << 24;
@@ -76,16 +80,28 @@ impl BehaviourInfo {
         BASE_REVISION_MAGIC + (number << 24)
     }
 
+    /// Normalizes a Switch 2 `"REv<n>"` revision magic to its equivalent
+    /// Switch 1 `"REV<n>"` magic while leaving all other values unchanged.
+    #[must_use]
+    pub const fn normalize_revision(revision: i32) -> i32 {
+        if (revision & 0x00FF_FFFF) == SWITCH2_REVISION_PREFIX {
+            (revision & !0x00FF_FFFF) | SWITCH1_REVISION_PREFIX
+        } else {
+            revision
+        }
+    }
+
     /// The revision number encoded in a revision magic. Mirrors
-    /// `GetRevisionNumber`.
+    /// `GetRevisionNumber` (accepting both Switch 1 `"REV<n>"` and Switch 2
+    /// `"REv<n>"` magics).
     #[must_use]
     pub const fn revision_number(revision: i32) -> i32 {
-        (revision - BASE_REVISION_MAGIC) >> 24
+        (Self::normalize_revision(revision) - BASE_REVISION_MAGIC) >> 24
     }
 
     /// Sets the active (user) revision magic.
     pub const fn set_user_revision(&mut self, revision: i32) {
-        self.user_revision = revision;
+        self.user_revision = Self::normalize_revision(revision);
     }
 
     /// The active (user) revision magic.

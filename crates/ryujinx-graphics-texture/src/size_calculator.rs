@@ -129,7 +129,8 @@ pub fn get_block_linear_texture_size(
         depth_level_offset += d as usize;
     }
 
-    let total_size;
+    let total_size_u64: u64;
+    let layer_size_u64: u64;
 
     if layers > 1 {
         layer_size_aligned = align_layer_size(
@@ -142,28 +143,41 @@ pub fn get_block_linear_texture_size(
             gob_blocks_in_tile_x,
         );
 
+        let aligned_u64 = u64::try_from(layer_size_aligned).unwrap_or(0);
+        let gpu_layer_u64 = u64::try_from(gpu_layer_size).unwrap_or(0);
+        let layers_u64 = u64::try_from(layers).unwrap_or(0);
+
         if layer_size_aligned < gpu_layer_size {
-            total_size = (layers - 1) * gpu_layer_size + layer_size_aligned;
+            total_size_u64 = (layers_u64.saturating_sub(1))
+                .saturating_mul(gpu_layer_u64)
+                .saturating_add(aligned_u64);
             layer_size_aligned = gpu_layer_size;
+            layer_size_u64 = gpu_layer_u64;
         } else {
-            total_size = layer_size_aligned * layers;
+            total_size_u64 = aligned_u64.saturating_mul(layers_u64);
+            layer_size_u64 = aligned_u64;
         }
     } else {
-        total_size = layer_size;
+        layer_size_u64 = u64::try_from(layer_size).unwrap_or(0);
+        total_size_u64 = layer_size_u64;
     }
+
+    let total_size = total_size_u64.min(i32::MAX as u64) as i32;
 
     if !is_3d {
         for layer in 0..layers {
             let base_index = (layer * levels) as usize;
-            let base_offset = layer * layer_size_aligned;
+            let base_offset_u64 = (layer as u64).saturating_mul(layer_size_u64);
 
             for level in 0..levels as usize {
-                all_offsets[base_index + level] = base_offset + mip_offsets[level];
+                let off_u64 =
+                    base_offset_u64.saturating_add(u64::try_from(mip_offsets[level]).unwrap_or(0));
+                all_offsets[base_index + level] = off_u64.min(i32::MAX as u64) as i32;
             }
         }
     }
 
-    SizeInfo::new(
+    SizeInfo::new_with_u64(
         mip_offsets,
         all_offsets,
         slice_sizes,
@@ -172,6 +186,8 @@ pub fn get_block_linear_texture_size(
         levels,
         layer_size_aligned,
         total_size,
+        layer_size_u64,
+        total_size_u64,
         is_3d,
     )
 }
@@ -352,5 +368,23 @@ mod tests {
         let (y, z) = get_mip_gob_block_sizes(8, 1, 1, 4, 1, i32::MAX);
         assert_eq!(y, 1);
         assert_eq!(z, 1);
+    }
+
+    #[test]
+    fn block_linear_sparse_mega_texture_u64_no_overflow() {
+        // 8192x8192x68 ASTC 8x8 (16 B/blk), 12 mips, gob_y=8, gob_tile_x=16 -> 1.42 GiB
+        let astc = get_block_linear_texture_size(8192, 8192, 1, 12, 68, 8, 8, 16, 8, 1, 16, 0);
+        assert_eq!(astc.layer_size_u64, 0x156_0000);
+        assert_eq!(astc.total_size_u64, 68 * 0x156_0000);
+        assert_eq!(astc.total_size_u64, 0x5AD8_0000);
+        assert_eq!(astc.layer_level_offset_u64(67, 0), 67 * 0x156_0000);
+
+        // 8192x8192x68 BC6H (4x4, 16 B/blk), 12 mips, gob_y=8, gob_tile_x=16 -> 5.67 GiB (> i32::MAX!)
+        let bc6h = get_block_linear_texture_size(8192, 8192, 1, 12, 68, 4, 4, 16, 8, 1, 16, 0);
+        assert_eq!(bc6h.layer_size_u64, 0x556_0000);
+        assert_eq!(bc6h.total_size_u64, 68 * 0x556_0000);
+        assert_eq!(bc6h.total_size_u64, 0x1_6AD8_0000);
+        assert_eq!(bc6h.total_size, i32::MAX);
+        assert_eq!(bc6h.layer_level_offset_u64(67, 0), 67 * 0x556_0000);
     }
 }

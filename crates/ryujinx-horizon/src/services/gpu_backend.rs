@@ -161,4 +161,13 @@ pub trait GpuChannelBackend: Send + Sync + std::fmt::Debug {
     ) {
         self.submit_host1x_guest_buffer(cpu_va, words_count);
     }
+
+    /// Write `data` into guest CPU memory at `cpu_va` through the GPU's
+    /// tracked `PhysicalMemory` interface so any cached host textures or
+    /// buffers covering `[cpu_va, cpu_va + data.len())` are invalidated and
+    /// re-uploaded without taking per-page OS write-protection faults.
+    /// Returns `true` if the write was handled by the GPU memory backend.
+    fn write_tracked_memory(&self, _cpu_va: u64, _data: &[u8]) -> bool {
+        false
+    }
 }

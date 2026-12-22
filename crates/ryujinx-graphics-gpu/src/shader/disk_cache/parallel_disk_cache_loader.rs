@@ -120,6 +120,7 @@ pub struct ParallelDiskCacheLoader<R: Renderer> {
     compiled_count: Arc<AtomicI32>,
     total_count: i32,
     needs_host_regen: bool,
+    is_ampere: bool,
 
     /// Number of shaders that failed to compile.
     pub error_count: i32,
@@ -136,6 +137,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         host_storage: DiskCacheHostStorage,
         state_change_callback: Arc<StateChangeCallback>,
         cancelled: Arc<AtomicBool>,
+        is_ampere: bool,
     ) -> Self {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
 
@@ -155,6 +157,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             compiled_count: Arc::new(AtomicI32::new(0)),
             total_count: 0,
             needs_host_regen: false,
+            is_ampere,
             error_count: 0,
         }
     }
@@ -187,6 +190,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
         // Spawn worker threads.
         let mut workers = Vec::with_capacity(THREAD_COUNT);
+        let is_ampere = self.is_ampere;
         for index in 0..THREAD_COUNT {
             let rx = rx.clone();
             let cancelled = self.cancelled.clone();
@@ -196,7 +200,13 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             let handle = thread::Builder::new()
                 .name(format!("GPU.AsyncTranslation.{index}"))
                 .spawn(move || {
-                    Self::process_async_queue(rx, &cancelled, &capabilities, &compilation_queue);
+                    Self::process_async_queue(
+                        rx,
+                        &cancelled,
+                        &capabilities,
+                        &compilation_queue,
+                        is_ampere,
+                    );
                 })
                 .expect("failed to spawn translation thread");
             workers.push(handle);
@@ -473,6 +483,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                         compilation_queue: &self.compilation_queue,
                         compiled_count: &self.compiled_count,
                         total_count: self.total_count,
+                        is_ampere: self.is_ampere,
                     },
                     &guest_shaders,
                     &program.specialization_state,
@@ -622,6 +633,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         cancelled: &AtomicBool,
         capabilities: &Capabilities,
         compilation_queue: &Mutex<Vec<ProgramCompilation>>,
+        is_ampere: bool,
     ) {
         let compiled_count = Arc::new(AtomicI32::new(0));
         loop {
@@ -639,6 +651,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                     compilation_queue,
                     compiled_count: &compiled_count,
                     total_count: 0,
+                    is_ampere,
                 },
                 &task.guest_shaders,
                 &task.specialization_state,
@@ -661,9 +674,21 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         is_compute: bool,
     ) {
         let result = if is_compute {
-            Self::recompile_compute(ctx.capabilities, guest_shaders, spec_state, program_index)
+            Self::recompile_compute(
+                ctx.capabilities,
+                guest_shaders,
+                spec_state,
+                program_index,
+                ctx.is_ampere,
+            )
         } else {
-            Self::recompile_graphics(ctx.capabilities, guest_shaders, spec_state, program_index)
+            Self::recompile_graphics(
+                ctx.capabilities,
+                guest_shaders,
+                spec_state,
+                program_index,
+                ctx.is_ampere,
+            )
         };
 
         match result {
@@ -682,7 +707,13 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         guest_shaders: &[Option<GuestCodeAndCbData>],
         spec_state: &ShaderSpecializationState,
         program_index: usize,
+        is_ampere: bool,
     ) -> Result<ProgramCompilation, Box<dyn std::error::Error + Send + Sync>> {
+        let base_flags = if is_ampere {
+            DEFAULT_FLAGS | TranslationFlags::AMPERE
+        } else {
+            DEFAULT_FLAGS
+        };
         let new_spec_state = ShaderSpecializationState::new_graphics(
             &spec_state.graphics_state,
             spec_state.pipeline_state,
@@ -718,7 +749,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                 let error_slot = gpu_accessor.error_slot();
                 error_slots.push(Arc::clone(&error_slot));
 
-                let options = create_translation_options(api, DEFAULT_FLAGS);
+                let options = create_translation_options(api, base_flags);
                 let mut current = translator::create_context(0, Box::new(gpu_accessor), options);
                 if let Some(err) = error_slot.lock().take() {
                     return Err(Box::new(err));
@@ -748,7 +779,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                         error_slots.push(Arc::clone(&error_slot_a));
                         let options_a = create_translation_options(
                             api,
-                            DEFAULT_FLAGS | TranslationFlags::VERTEX_A,
+                            base_flags | TranslationFlags::VERTEX_A,
                         );
                         let ctx_a =
                             translator::create_context(0, Box::new(gpu_accessor_a), options_a);
@@ -862,7 +893,13 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         guest_shaders: &[Option<GuestCodeAndCbData>],
         spec_state: &ShaderSpecializationState,
         program_index: usize,
+        is_ampere: bool,
     ) -> Result<ProgramCompilation, Box<dyn std::error::Error + Send + Sync>> {
+        let base_flags = if is_ampere {
+            DEFAULT_FLAGS | TranslationFlags::AMPERE
+        } else {
+            DEFAULT_FLAGS
+        };
         let shader = guest_shaders
             .first()
             .and_then(|s| s.as_ref())
@@ -887,7 +924,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         let error_slot = gpu_accessor.error_slot();
 
         let options =
-            create_translation_options(capabilities.api, DEFAULT_FLAGS | TranslationFlags::COMPUTE);
+            create_translation_options(capabilities.api, base_flags | TranslationFlags::COMPUTE);
         let mut translator_context = translator::create_context(0, Box::new(gpu_accessor), options);
         if let Some(err) = error_slot.lock().take() {
             return Err(Box::new(err));
@@ -927,6 +964,7 @@ struct RecompileContext<'a> {
     compiled_count: &'a AtomicI32,
     #[allow(dead_code)]
     total_count: i32,
+    is_ampere: bool,
 }
 
 // ---------------------------------------------------------------------------

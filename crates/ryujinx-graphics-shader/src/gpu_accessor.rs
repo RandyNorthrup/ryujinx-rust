@@ -23,6 +23,21 @@ pub trait GpuAccessor {
         0
     }
 
+    /// Returns the byte size of constant buffer 1 (used for Ampere BRX jump table bounds).
+    fn query_constant_buffer_1_size(&self) -> i32 {
+        0x10000
+    }
+
+    /// Returns the Ampere NVN2 compute `c[0]` layout if available (`[ubos, ssbos, textures, size, push0, ...]`).
+    fn query_ampere_compute_c0_layout(&self) -> Option<&[i32]> {
+        None
+    }
+
+    /// Returns Ampere task/mesh stage memory offsets `[workgroup_id_off, in_off, attr_off, prim_off]` if in a task/mesh shader.
+    fn query_ampere_stage_memory(&self) -> Option<&[i32]> {
+        None
+    }
+
     /// Returns shader code starting at `address` with at least `minimum_size` bytes.
     fn get_code(&self, address: u64, minimum_size: i32) -> &[u64];
 
@@ -116,6 +131,10 @@ pub trait GpuAccessor {
     fn query_host_subgroup_size(&self) -> i32 {
         32
     }
+    /// Host maximum compute workgroup shared memory size in bytes.
+    fn query_host_maximum_compute_shared_memory_size(&self) -> i32 {
+        i32::MAX
+    }
     /// BGRA format support.
     fn query_host_supports_bgra_format(&self) -> bool {
         true
@@ -163,6 +182,14 @@ pub trait GpuAccessor {
     /// Barrier on divergent control flow support.
     fn query_host_supports_shader_barrier_divergence(&self) -> bool {
         true
+    }
+    /// Native Float16 (`shaderFloat16`) support.
+    fn query_host_supports_shader_float16(&self) -> bool {
+        false
+    }
+    /// Vulkan 1.2 `bufferDeviceAddress` (`PhysicalStorageBuffer64`) support.
+    fn query_host_supports_buffer_device_address(&self) -> bool {
+        false
     }
     /// Float64 (double) support.
     fn query_host_supports_shader_float64(&self) -> bool {

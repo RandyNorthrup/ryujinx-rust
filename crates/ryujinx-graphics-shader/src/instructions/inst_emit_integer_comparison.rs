@@ -434,7 +434,7 @@ fn get_int_comparison_extended(
     }
 }
 
-pub(super) fn get_int_comparison(
+pub(crate) fn get_int_comparison(
     context: &mut EmitterContext,
     cond: IComp,
     src_a: Operand,

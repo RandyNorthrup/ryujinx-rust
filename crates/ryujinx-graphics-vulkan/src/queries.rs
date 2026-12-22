@@ -26,6 +26,18 @@ const QUERY_CHUNK_SLOTS: u32 = 4096;
 /// Total query slots allocated per counter type (`16,384` slots = 4 chunks).
 const QUERY_POOL_SLOTS: u32 = QUERY_CHUNK_SLOTS * 4;
 
+/// Detached unread open segments blocking the next query-pool chunk reset:
+/// `(pool, segments, last_draw_sub_id, reset_epoch)`.
+type OpenQueryDrain = (Arc<VulkanQueryPool>, Vec<(u32, u32)>, u64, u64);
+
+/// Result of reserving one query slot: optional chunk reset, draw query handle,
+/// and rollback token.
+type TakeSlotResult = (
+    Option<(vk::QueryPool, u32, u32)>,
+    Option<DrawQuery>,
+    Option<QueryRollback>,
+);
+
 /// The Vulkan query type and pipeline-statistic flags that record `counter_type`.
 #[must_use]
 pub const fn query_type_for(
@@ -281,6 +293,19 @@ pub struct DrawQuery {
     pub indexed: bool,
 }
 
+/// Rollback metadata for one counter slot reserved by
+/// [`VulkanCounters::begin_batched_draw`] so [`VulkanCounters::cancel_batched_draw`]
+/// restores ring state bit-for-bit across chunk and wrap boundaries.
+#[derive(Clone, Copy, Default)]
+struct QueryRollback {
+    pool: vk::QueryPool,
+    prev_cursor: u32,
+    prev_span_start: u32,
+    prev_chunk_idx: usize,
+    prev_chunk_ready: bool,
+    pushed_open_segment: bool,
+}
+
 /// Stack-allocated per-draw query resets `(pool, first_slot, count)` and active
 /// [`DrawQuery`] handles (zero heap allocations on the draw hot path).
 #[derive(Clone, Copy, Default)]
@@ -289,6 +314,8 @@ pub struct BatchedDrawQueries {
     reset_len: usize,
     queries: [DrawQuery; 3],
     query_len: usize,
+    rollbacks: [QueryRollback; 3],
+    rollback_len: usize,
 }
 
 impl BatchedDrawQueries {
@@ -317,6 +344,13 @@ impl BatchedDrawQueries {
             self.query_len += 1;
         }
     }
+
+    const fn push_rollback(&mut self, rb: QueryRollback) {
+        if self.rollback_len < self.rollbacks.len() {
+            self.rollbacks[self.rollback_len] = rb;
+            self.rollback_len += 1;
+        }
+    }
 }
 
 /// Adds `count` scaled by `divisor` into `accumulated` (`ceil(count / divisor)`).
@@ -332,6 +366,7 @@ fn accumulate(accumulated: u64, count: u64, divisor: f64) -> u64 {
 pub(crate) struct AsyncCounterSpan {
     device: Option<Arc<VulkanDevice>>,
     pool: Option<Arc<VulkanQueryPool>>,
+    base_raw: u64,
     segments: Vec<(u32, u32)>,
     submission_id: u64,
     prev: Option<Arc<Self>>,
@@ -348,6 +383,7 @@ impl AsyncCounterSpan {
         Arc::new(Self {
             device: None,
             pool: None,
+            base_raw: 0,
             segments: Vec::new(),
             submission_id: 0,
             prev: None,
@@ -386,7 +422,8 @@ impl AsyncCounterSpan {
         if self.segments.is_empty() {
             let _guard = self.resolve_lock.lock().expect("span resolve lock");
             if !self.resolved.load(Ordering::Acquire) {
-                self.value.store(prev_val, Ordering::Relaxed);
+                let total = accumulate(prev_val, self.base_raw, self.divisor);
+                self.value.store(total, Ordering::Relaxed);
                 self.resolved.store(true, Ordering::Release);
             }
             return Some(self.value.load(Ordering::Relaxed));
@@ -413,7 +450,7 @@ impl AsyncCounterSpan {
         if !self.segments.is_empty() {
             if let Some(device) = &self.device {
                 if device.retired_submission_id_fast() < self.submission_id {
-                    let _ = device.wait_or_flush_submission(self.submission_id);
+                    let _ = device.wait_or_flush_submission_tagged(self.submission_id, 6);
                 }
             }
         }
@@ -425,7 +462,7 @@ impl AsyncCounterSpan {
         if self.resolved.load(Ordering::Acquire) {
             return self.value.load(Ordering::Relaxed);
         }
-        let mut raw_sum = 0u64;
+        let mut raw_sum = self.base_raw;
         if let Some(pool) = &self.pool {
             for &(first, count) in &self.segments {
                 if let Ok(sum) = pool.sum_range(first, count) {
@@ -444,7 +481,7 @@ impl AsyncCounterSpan {
     /// for direct GPU-side `vkCmdCopyQueryPoolResults` -> `VK_EXT_conditional_rendering`.
     #[must_use]
     pub(crate) fn single_occlusion_slot(&self) -> Option<(vk::QueryPool, u32)> {
-        if self.resolved.load(Ordering::Acquire) {
+        if self.resolved.load(Ordering::Acquire) || self.base_raw != 0 {
             return None;
         }
         let prev_zero = self
@@ -476,7 +513,11 @@ impl AsyncCounterSpan {
         } else {
             return None;
         };
-        if delta.segments.len() != 1 || delta.segments[0].1 != 1 {
+        if delta.resolved.load(Ordering::Acquire)
+            || delta.base_raw != 0
+            || delta.segments.len() != 1
+            || delta.segments[0].1 != 1
+        {
             return None;
         }
         let pool = delta.pool.as_ref()?;
@@ -492,8 +533,12 @@ impl AsyncCounterSpan {
     #[must_use]
     pub(crate) fn is_same_value(a: &Arc<Self>, b: &Arc<Self>) -> bool {
         Arc::ptr_eq(a, b)
-            || (b.segments.is_empty() && b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)))
-            || (a.segments.is_empty() && a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)))
+            || (b.segments.is_empty()
+                && b.base_raw == 0
+                && b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)))
+            || (a.segments.is_empty()
+                && a.base_raw == 0
+                && a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)))
     }
 
     /// Compact debug string describing this span's query shape (diagnostics only).
@@ -542,6 +587,13 @@ struct RegularCounter {
     last_draw_sub_id: u64,
     /// Earlier wrapped segments belonging to the current unreported span.
     open_segments: Vec<(u32, u32)>,
+    /// Pre-drained raw sum from open segments flushed before their ring chunk
+    /// was reset (prevents `vkCmdResetQueryPool` from wiping unread open slots
+    /// when a title records `>= QUERY_POOL_SLOTS` draws between reports).
+    open_accumulated: u64,
+    /// Monotonic reset counter so out-of-lock open-segment drains never apply
+    /// after an intervening `reset()`.
+    reset_epoch: u64,
     /// Whether each 4,096-slot chunk has already been reset for this pass.
     chunk_ready: [bool; QUERY_NUM_CHUNKS],
     /// Outstanding async spans referencing slots in this pool.
@@ -578,6 +630,51 @@ impl RegularCounter {
             .collect()
     }
 
+    /// If the next un-reset chunk overlaps any unread open slots (`open_segments`
+    /// or `span_start..write_cursor`), detach those segments so the caller can
+    /// flush and sum them into `open_accumulated` BEFORE `vkCmdResetQueryPool`
+    /// wipes the chunk.
+    fn take_open_segments_blocking_next_chunk(&mut self) -> Option<OpenQueryDrain> {
+        if !self.active {
+            return None;
+        }
+        let pool = self.pool.as_ref()?;
+        let next_cursor = if self.write_cursor >= QUERY_POOL_SLOTS {
+            0
+        } else {
+            self.write_cursor
+        };
+        let chunk = (next_cursor / QUERY_CHUNK_SLOTS) as usize;
+        if self.chunk_ready[chunk] {
+            return None;
+        }
+        let chunk_start = next_cursor - (next_cursor % QUERY_CHUNK_SLOTS);
+        let chunk_end = chunk_start + QUERY_CHUNK_SLOTS;
+        let open_seg_overlaps = self.open_segments.iter().any(|&(start, count)| {
+            count > 0 && start < chunk_end && start.saturating_add(count) > chunk_start
+        });
+        let active_span_overlaps = self.span_start < self.write_cursor
+            && self.span_start < chunk_end
+            && self.write_cursor > chunk_start;
+        if !open_seg_overlaps && !active_span_overlaps {
+            return None;
+        }
+        let mut segs = std::mem::take(&mut self.open_segments);
+        if self.write_cursor > self.span_start {
+            segs.push((self.span_start, self.write_cursor - self.span_start));
+            self.span_start = self.write_cursor;
+        }
+        if segs.is_empty() {
+            return None;
+        }
+        Some((
+            Arc::clone(pool),
+            segs,
+            self.last_draw_sub_id,
+            self.reset_epoch,
+        ))
+    }
+
     fn prune_resolved(&mut self) {
         while self.pending_spans.front().is_some_and(|s| s.is_resolved()) {
             self.pending_spans.pop_front();
@@ -596,23 +693,28 @@ impl RegularCounter {
     }
 
     /// Reserve one query slot and an optional 4,096-slot chunk reset.
-    fn take_slot(&mut self, sub_id: u64) -> (Option<(vk::QueryPool, u32, u32)>, Option<DrawQuery>) {
+    fn take_slot(&mut self, sub_id: u64) -> TakeSlotResult {
         if !self.active {
-            return (None, None);
+            return (None, None, None);
         }
         let Some(pool) = self.pool.as_ref() else {
-            return (None, None);
+            return (None, None, None);
         };
+        let prev_cursor = self.write_cursor;
+        let prev_span_start = self.span_start;
+        let mut pushed_open_segment = false;
         if self.write_cursor >= QUERY_POOL_SLOTS {
             if self.span_start < QUERY_POOL_SLOTS {
                 self.open_segments
                     .push((self.span_start, QUERY_POOL_SLOTS - self.span_start));
+                pushed_open_segment = true;
             }
             self.write_cursor = 0;
             self.span_start = 0;
         }
         let slot = self.write_cursor;
         let chunk = (slot / QUERY_CHUNK_SLOTS) as usize;
+        let prev_chunk_ready = self.chunk_ready[chunk];
         let reset = if self.chunk_ready[chunk] {
             None
         } else {
@@ -625,7 +727,15 @@ impl RegularCounter {
             // Chunk is now full; next wrap back into this chunk must drain & reset it.
             self.chunk_ready[chunk] = false;
         }
-        self.last_draw_sub_id = sub_id;
+        self.last_draw_sub_id = self.last_draw_sub_id.max(sub_id);
+        let rb = QueryRollback {
+            pool: pool.handle(),
+            prev_cursor,
+            prev_span_start,
+            prev_chunk_idx: chunk,
+            prev_chunk_ready,
+            pushed_open_segment,
+        };
         (
             reset,
             Some(DrawQuery {
@@ -634,6 +744,7 @@ impl RegularCounter {
                 precise: self.precise,
                 indexed: self.indexed,
             }),
+            Some(rb),
         )
     }
 
@@ -644,6 +755,7 @@ impl RegularCounter {
             segments.push((self.span_start, self.write_cursor - self.span_start));
         }
         self.span_start = self.write_cursor;
+        let base_raw = std::mem::take(&mut self.open_accumulated);
 
         let prev = if self.clear_pending {
             self.clear_pending = false;
@@ -653,7 +765,7 @@ impl RegularCounter {
             self.last_span.clone()
         };
 
-        if segments.is_empty() {
+        if segments.is_empty() && base_raw == 0 {
             let span = prev.unwrap_or_else(|| AsyncCounterSpan::resolved_immediate(0));
             self.last_span = Some(Arc::clone(&span));
             return span;
@@ -662,6 +774,7 @@ impl RegularCounter {
         let span = Arc::new(AsyncCounterSpan {
             device: Some(Arc::clone(device)),
             pool: self.pool.clone(),
+            base_raw,
             segments,
             submission_id: self.last_draw_sub_id,
             prev,
@@ -678,6 +791,8 @@ impl RegularCounter {
 
     fn reset(&mut self) {
         self.open_segments.clear();
+        self.open_accumulated = 0;
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
         self.span_start = self.write_cursor;
         self.clear_pending = true;
         self.last_span = None;
@@ -717,6 +832,8 @@ impl VulkanCounters {
                 span_start: 0,
                 last_draw_sub_id: 0,
                 open_segments: Vec::new(),
+                open_accumulated: 0,
+                reset_epoch: 0,
                 chunk_ready: [false; QUERY_NUM_CHUNKS],
                 pending_spans: VecDeque::new(),
                 last_span: None,
@@ -773,8 +890,9 @@ impl VulkanCounters {
             return BatchedDrawQueries::default();
         }
         // Check if entering an un-reset chunk requires resolving ancient spans
-        // overlapping that chunk (almost always already retired -> 0ms wait).
-        let blocking_spans = {
+        // or draining unread open segments overlapping that chunk BEFORE
+        // `vkCmdResetQueryPool` wipes those slots.
+        let (blocking_spans, open_occ, open_prim, open_tf) = {
             let mut inner = self.inner.lock().expect("counter lock");
             if tf_active
                 && !inner.transform_feedback.active
@@ -788,37 +906,92 @@ impl VulkanCounters {
             if tf_active {
                 spans.extend(inner.transform_feedback.spans_blocking_next_chunk());
             }
-            spans
+            let open_occ = inner.occlusion.take_open_segments_blocking_next_chunk();
+            let open_prim = inner.primitives.take_open_segments_blocking_next_chunk();
+            let open_tf = if tf_active {
+                inner
+                    .transform_feedback
+                    .take_open_segments_blocking_next_chunk()
+            } else {
+                None
+            };
+            (spans, open_occ, open_prim, open_tf)
         };
         for span in blocking_spans {
             if span.try_resolve().is_none() {
                 let _ = span.flush_and_resolve();
             }
         }
+        let drain_open = |open: Option<OpenQueryDrain>| -> Option<(u64, u64)> {
+            let (pool, segs, draw_sub_id, epoch) = open?;
+            if self.device.retired_submission_id_fast() < draw_sub_id {
+                let _ = self.device.wait_or_flush_submission_tagged(draw_sub_id, 6);
+            }
+            let mut sum = 0u64;
+            for (first, count) in segs {
+                if let Ok(s) = pool.sum_range(first, count) {
+                    sum = sum.saturating_add(s);
+                }
+            }
+            Some((sum, epoch))
+        };
+        let drained_occ = drain_open(open_occ);
+        let drained_prim = drain_open(open_prim);
+        let drained_tf = drain_open(open_tf);
 
+        let fresh_sub_id = self.device.current_submission_id_fast().max(sub_id);
         let mut out = BatchedDrawQueries::default();
         let mut inner = self.inner.lock().expect("counter lock");
-        let (r0, q0) = inner.occlusion.take_slot(sub_id);
+        if let Some((sum, epoch)) = drained_occ {
+            if inner.occlusion.reset_epoch == epoch {
+                inner.occlusion.open_accumulated =
+                    inner.occlusion.open_accumulated.saturating_add(sum);
+            }
+        }
+        if let Some((sum, epoch)) = drained_prim {
+            if inner.primitives.reset_epoch == epoch {
+                inner.primitives.open_accumulated =
+                    inner.primitives.open_accumulated.saturating_add(sum);
+            }
+        }
+        if let Some((sum, epoch)) = drained_tf {
+            if inner.transform_feedback.reset_epoch == epoch {
+                inner.transform_feedback.open_accumulated = inner
+                    .transform_feedback
+                    .open_accumulated
+                    .saturating_add(sum);
+            }
+        }
+        let (r0, q0, rb0) = inner.occlusion.take_slot(fresh_sub_id);
         if let Some(r) = r0 {
             out.push_reset(r);
         }
         if let Some(q) = q0 {
             out.push_query(q);
         }
-        let (r1, q1) = inner.primitives.take_slot(sub_id);
+        if let Some(rb) = rb0 {
+            out.push_rollback(rb);
+        }
+        let (r1, q1, rb1) = inner.primitives.take_slot(fresh_sub_id);
         if let Some(r) = r1 {
             out.push_reset(r);
         }
         if let Some(q) = q1 {
             out.push_query(q);
         }
+        if let Some(rb) = rb1 {
+            out.push_rollback(rb);
+        }
         if tf_active {
-            let (r2, q2) = inner.transform_feedback.take_slot(sub_id);
+            let (r2, q2, rb2) = inner.transform_feedback.take_slot(fresh_sub_id);
             if let Some(r) = r2 {
                 out.push_reset(r);
             }
             if let Some(q) = q2 {
                 out.push_query(q);
+            }
+            if let Some(rb) = rb2 {
+                out.push_rollback(rb);
             }
         }
         drop(inner);
@@ -832,7 +1005,7 @@ impl VulkanCounters {
     ///
     /// Panics if the counter lock is poisoned.
     pub fn cancel_batched_draw(&self, batched: &BatchedDrawQueries) {
-        if batched.query_len == 0 && batched.reset_len == 0 {
+        if batched.rollback_len == 0 {
             return;
         }
         let mut inner = self.inner.lock().expect("counter lock");
@@ -841,18 +1014,15 @@ impl VulkanCounters {
                 return;
             };
             let handle = pool.handle();
-            if batched.queries().iter().any(|q| q.pool == handle) && counter.write_cursor > 0 {
-                let rolled_chunk = ((counter.write_cursor - 1) / QUERY_CHUNK_SLOTS) as usize;
-                if counter.write_cursor % QUERY_CHUNK_SLOTS == 0 {
-                    counter.chunk_ready[rolled_chunk] = true;
-                }
-                counter.write_cursor -= 1;
-            }
-            for &(p, first, _) in batched.resets() {
-                if p == handle {
-                    let chunk = (first / QUERY_CHUNK_SLOTS) as usize;
-                    if chunk < QUERY_NUM_CHUNKS {
-                        counter.chunk_ready[chunk] = false;
+            for rb in &batched.rollbacks[..batched.rollback_len] {
+                if rb.pool == handle {
+                    counter.write_cursor = rb.prev_cursor;
+                    counter.span_start = rb.prev_span_start;
+                    if rb.prev_chunk_idx < QUERY_NUM_CHUNKS {
+                        counter.chunk_ready[rb.prev_chunk_idx] = rb.prev_chunk_ready;
+                    }
+                    if rb.pushed_open_segment {
+                        let _ = counter.open_segments.pop();
                     }
                 }
             }
@@ -1086,5 +1256,59 @@ mod tests {
             counters.reset(counter_type);
             assert_eq!(counters.report(counter_type, 1.0), 0);
         }
+    }
+
+    #[test]
+    fn query_ring_wrap_beyond_pool_capacity_drains_open_segments_cleanly() {
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::clone(renderer.device());
+        let counters = VulkanCounters::new(&device).expect("create counters");
+        counters.reset(CounterType::SamplesPassed);
+
+        let dev = device.device();
+        // Record > QUERY_POOL_SLOTS (16,384) consecutive draws without an
+        // intervening `report()` so the ring wraps back into chunk 0.
+        // Without draining open segments before `vkCmdResetQueryPool`,
+        // `report()` would wait on reset-but-unwritten slots and trigger a
+        // 3-second driver timeout -> VK_ERROR_DEVICE_LOST on Intel Iris Xe.
+        let total_draws = super::QUERY_POOL_SLOTS + 128;
+        for draw_idx in 0..total_draws {
+            let sub_id = device.current_submission_id_fast();
+            let batched = counters.begin_batched_draw(false, sub_id);
+            let mut rec = device.recorder();
+            let (_, cmd) = rec.ensure_recording(&device).expect("ensure recording");
+            for &(pool, first, count) in batched.resets() {
+                // SAFETY: `cmd` is recording outside a render pass.
+                unsafe { dev.cmd_reset_query_pool(cmd, pool, first, count) };
+            }
+            for q in batched.queries() {
+                // SAFETY: `cmd` is recording; slot was reset above.
+                unsafe {
+                    dev.cmd_begin_query(cmd, q.pool, q.slot, vk::QueryControlFlags::empty());
+                    dev.cmd_end_query(cmd, q.pool, q.slot);
+                }
+            }
+            let actual_sub_id = rec.current_submission_id();
+            counters.note_actual_sub_id(actual_sub_id);
+            if draw_idx % 256 == 255 {
+                rec.flush(&device).expect("flush batch");
+            }
+        }
+
+        // Also verify `cancel_batched_draw` cleanly rolls back a slot reservation
+        // without leaving unwritten slots in the open span.
+        let cancelled = counters.begin_batched_draw(false, device.current_submission_id_fast());
+        counters.cancel_batched_draw(&cancelled);
+
+        assert_eq!(
+            counters.report(CounterType::SamplesPassed, 1.0),
+            0,
+            "wrapped 16,512-draw span must drain and resolve cleanly without device lost"
+        );
+        // Confirm the Vulkan device is still 100% healthy.
+        device.flush_and_wait().expect("device must stay healthy");
     }
 }

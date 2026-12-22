@@ -20,7 +20,7 @@ use crate::device::{VulkanDevice, VulkanError};
 /// Maximum simultaneous color attachments (Switch / Maxwell supports 8 MRTs).
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
 
-/// Key uniquely identifying a compatible `VkRenderPass`.
+/// Key uniquely identifying a cached `VkRenderPass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RenderPassKey {
     /// Vulkan format for each color attachment slot (`0..color_count`).
@@ -32,6 +32,18 @@ pub struct RenderPassKey {
     pub depth_stencil_format: vk::Format,
     /// Attachment sample count (`TYPE_1`, `TYPE_2`, `TYPE_4`, ...).
     pub samples: vk::SampleCountFlags,
+    /// Bitmask of attachments cleared via `LOAD_OP_CLEAR` on render-pass begin:
+    /// bits `0..8` = color slot `i`, bit `8` = depth aspect, bit `9` = stencil aspect.
+    /// Does not affect Vulkan §8.2 render-pass compatibility; normalized to `0`
+    /// in `GraphicsPipelineKey` and `FramebufferKey`.
+    pub clear_mask: u16,
+    /// Bitmask of attachments kept in `vk::ImageLayout::GENERAL` during subpass 0
+    /// (bits `0..8` = color slot `i`, bit `8` = depth/stencil) to support
+    /// simultaneous sampling/storage feedback loops. All other attachments use
+    /// `COLOR_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` during
+    /// subpass 0 (unlocking Intel Gen12+ `CCS_E` color compression and `HiZ`), while
+    /// `initial_layout` and `final_layout` remain `GENERAL`.
+    pub general_subpass_mask: u16,
 }
 
 impl RenderPassKey {
@@ -49,6 +61,21 @@ impl RenderPassKey {
             color_count: 1,
             depth_stencil_format,
             samples,
+            clear_mask: 0,
+            general_subpass_mask: 0,
+        }
+    }
+
+    /// Normalize to the canonical Vulkan §8.2 render-pass compatibility key
+    /// (`clear_mask = 0`, `general_subpass_mask = 0`) for `VkFramebuffer` and
+    /// `VkPipeline` caching so clear/layout variants share zero-duplication
+    /// framebuffers and PSOs.
+    #[must_use]
+    pub const fn compatible_key(self) -> Self {
+        Self {
+            clear_mask: 0,
+            general_subpass_mask: 0,
+            ..self
         }
     }
 
@@ -93,6 +120,7 @@ impl RenderPassCache {
     /// # Errors
     ///
     /// Returns [`VulkanError`] if `vkCreateRenderPass` fails.
+    #[allow(clippy::too_many_lines)]
     pub fn get_or_create_render_pass(
         &mut self,
         device: &ash::Device,
@@ -117,41 +145,66 @@ impl RenderPassCache {
                 );
             } else {
                 let att_idx = u32::try_from(attachments.len()).unwrap_or(0);
+                let load_op = if (key.clear_mask & (1u16 << i)) != 0 {
+                    vk::AttachmentLoadOp::CLEAR
+                } else {
+                    vk::AttachmentLoadOp::LOAD
+                };
+                let subpass_layout = if (key.general_subpass_mask & (1u16 << i)) != 0 {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                };
                 attachments.push(
                     vk::AttachmentDescription::default()
                         .format(fmt)
                         .samples(key.samples)
-                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .load_op(load_op)
                         .store_op(vk::AttachmentStoreOp::STORE)
-                        .stencil_load_op(vk::AttachmentLoadOp::LOAD)
-                        .stencil_store_op(vk::AttachmentStoreOp::STORE)
+                        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                         .initial_layout(vk::ImageLayout::GENERAL)
                         .final_layout(vk::ImageLayout::GENERAL),
                 );
                 color_refs.push(
                     vk::AttachmentReference::default()
                         .attachment(att_idx)
-                        .layout(vk::ImageLayout::GENERAL),
+                        .layout(subpass_layout),
                 );
             }
         }
 
         let ds_ref = key.has_depth_stencil().then(|| {
             let att_idx = u32::try_from(attachments.len()).unwrap_or(0);
+            let depth_load_op = if (key.clear_mask & (1u16 << 8)) != 0 {
+                vk::AttachmentLoadOp::CLEAR
+            } else {
+                vk::AttachmentLoadOp::LOAD
+            };
+            let stencil_load_op = if (key.clear_mask & (1u16 << 9)) != 0 {
+                vk::AttachmentLoadOp::CLEAR
+            } else {
+                vk::AttachmentLoadOp::LOAD
+            };
+            let subpass_layout = if (key.general_subpass_mask & (1u16 << 8)) != 0 {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            };
             attachments.push(
                 vk::AttachmentDescription::default()
                     .format(key.depth_stencil_format)
                     .samples(key.samples)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .load_op(depth_load_op)
                     .store_op(vk::AttachmentStoreOp::STORE)
-                    .stencil_load_op(vk::AttachmentLoadOp::LOAD)
+                    .stencil_load_op(stencil_load_op)
                     .stencil_store_op(vk::AttachmentStoreOp::STORE)
                     .initial_layout(vk::ImageLayout::GENERAL)
                     .final_layout(vk::ImageLayout::GENERAL),
             );
             vk::AttachmentReference::default()
                 .attachment(att_idx)
-                .layout(vk::ImageLayout::GENERAL)
+                .layout(subpass_layout)
         });
 
         let mut subpass = vk::SubpassDescription::default()
@@ -162,17 +215,27 @@ impl RenderPassCache {
         }
         let subpasses = [subpass];
 
-        // External -> subpass 0: make prior graphics, compute (UE4 HZB / LightGrid /
-        // tile culling / skinning), and transfer writes visible to all graphics stages.
+        // External -> subpass 0: order prior attachment, shader, compute, and
+        // transfer writes before the automatic `GENERAL -> OPTIMAL` layout
+        // transition and subpass loads/clears.
         let dep_in = vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
             .dst_subpass(0)
             .src_stage_mask(
-                vk::PipelineStageFlags::ALL_GRAPHICS
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::VERTEX_SHADER
                     | vk::PipelineStageFlags::COMPUTE_SHADER
                     | vk::PipelineStageFlags::TRANSFER,
             )
-            .dst_stage_mask(vk::PipelineStageFlags::ALL_GRAPHICS)
+            .dst_stage_mask(
+                vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            )
             .src_access_mask(
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
@@ -185,22 +248,26 @@ impl RenderPassCache {
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
                     | vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::UNIFORM_READ
-                    | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
-                    | vk::AccessFlags::INDEX_READ
-                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
+                    | vk::AccessFlags::SHADER_WRITE,
             );
-        // Subpass 0 -> external: flush render-target and depth-stencil attachment writes
-        // to subsequent compute shaders, transfers, and render passes (critical for
-        // UE4 deferred passes followed immediately by HZB / TileLighting / EyeAdaptation
-        // compute dispatches).
+        // Subpass 0 -> external: make attachment and shader writes (and the
+        // `OPTIMAL -> GENERAL` resolve/transition) visible to subsequent render
+        // passes, compute shaders, and transfer copies.
         let dep_out = vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(vk::PipelineStageFlags::ALL_GRAPHICS)
+            .src_stage_mask(
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::VERTEX_SHADER,
+            )
             .dst_stage_mask(
-                vk::PipelineStageFlags::ALL_GRAPHICS
+                vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                     | vk::PipelineStageFlags::COMPUTE_SHADER
                     | vk::PipelineStageFlags::TRANSFER,
             )
@@ -212,14 +279,12 @@ impl RenderPassCache {
             .dst_access_mask(
                 vk::AccessFlags::SHADER_READ
                     | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::UNIFORM_READ
                     | vk::AccessFlags::COLOR_ATTACHMENT_READ
                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
                     | vk::AccessFlags::TRANSFER_READ
-                    | vk::AccessFlags::TRANSFER_WRITE
-                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
+                    | vk::AccessFlags::TRANSFER_WRITE,
             );
         // Subpass 0 -> subpass 0 self-dependency (mirrors C# `PipelineConverter.CreateSubpassDependency`),
         // enabling in-render-pass texture/memory barriers without invalid usage.
@@ -240,7 +305,10 @@ impl RenderPassCache {
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
                     | vk::AccessFlags::SHADER_READ
                     | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::UNIFORM_READ,
+                    | vk::AccessFlags::UNIFORM_READ
+                    | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                    | vk::AccessFlags::INDEX_READ
+                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
             );
         let dependencies = [dep_in, dep_out, dep_self];
 

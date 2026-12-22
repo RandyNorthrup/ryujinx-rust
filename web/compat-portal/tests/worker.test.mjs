@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+// Unit tests for SwitchEmu Compatibility Portal privacy sanitization & schema integrity.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+function sanitizeUserText(raw, maxLen) {
+    const lines = raw.replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let totalLen = 0;
+    for (const line of lines) {
+        const lower = line.toLowerCase();
+        let cleaned = line;
+        if (
+            (lower.includes("_key") || lower.includes("master_key") || lower.includes("titlekek")) &&
+            line.includes("=")
+        ) {
+            cleaned = "[REDACTED_KEY_LINE]";
+        } else {
+            cleaned = cleaned
+                .replace(/[A-Za-z]:\\Users\\[^\\\s"'<>|]+/g, "<HOME>")
+                .replace(/[A-Za-z]:\/Users\/[^\/\s"'<>|]+/g, "<HOME>")
+                .replace(/\/(home|Users)\/[^\/\s"'<>|]+/g, "/<HOME>")
+                .replace(/([=:]\s*)[0-9a-fA-F]{32,}/g, "$1[REDACTED_HEX]");
+        }
+        if (totalLen + cleaned.length + 1 > maxLen) {
+            out.push("...[truncated]");
+            break;
+        }
+        out.push(cleaned);
+        totalLen += cleaned.length + 1;
+    }
+    return out.join("\n").trim();
+}
+
+test("privacy sanitizer strips paths, usernames, and keys while preserving 16-hex Title IDs", () => {
+    const sample = [
+        "INFO loading C:\\Users\\Randy\\Roms\\nssr.nup",
+        "INFO mac /Users/alice/games/botw.xci",
+        "INFO linux /home/bob/saves/01007ef00011e000",
+        "master_key_00 = 0123456789abcdef0123456789abcdef",
+        "INFO title_id=04008e001f098000 secret=deadbeefdeadbeefdeadbeefdeadbeef",
+    ].join("\n");
+
+    const clean = sanitizeUserText(sample, 32768);
+    assert.ok(!clean.includes("Randy"));
+    assert.ok(!clean.includes("alice"));
+    assert.ok(!clean.includes("bob"));
+    assert.ok(!clean.includes("0123456789abcdef0123456789abcdef"));
+    assert.ok(!clean.includes("deadbeefdeadbeefdeadbeefdeadbeef"));
+    assert.ok(clean.includes("[REDACTED_KEY_LINE]"));
+    assert.ok(clean.includes("[REDACTED_HEX]"));
+    assert.ok(clean.includes("01007ef00011e000"));
+    assert.ok(clean.includes("04008e001f098000"));
+});
+
+test("wrangler.jsonc enables observability logs, traces, and current compatibility_date", () => {
+    const cfg = JSON.parse(fs.readFileSync(path.join(rootDir, "wrangler.jsonc"), "utf8"));
+    assert.equal(cfg.observability?.enabled, true);
+    assert.equal(cfg.observability?.traces?.enabled, true);
+    assert.match(cfg.compatibility_date, /^2026-\d{2}-\d{2}$/);
+    assert.equal(cfg.assets?.binding, "ASSETS");
+    assert.ok(Array.isArray(cfg.d1_databases) && cfg.d1_databases.length === 1);
+});
+
+test("SQL schema defines games, reports, rate_limits, and log expiration index", () => {
+    const sql = fs.readFileSync(path.join(rootDir, "migrations", "0001_init.sql"), "utf8");
+    assert.ok(sql.includes("CREATE TABLE IF NOT EXISTS games"));
+    assert.ok(sql.includes("CREATE TABLE IF NOT EXISTS reports"));
+    assert.ok(sql.includes("CREATE TABLE IF NOT EXISTS rate_limits"));
+    assert.ok(sql.includes("log_expires_at"));
+    assert.ok(sql.includes("idx_reports_log_expiry"));
+});

@@ -976,7 +976,9 @@ impl AudioRenderSystem {
     pub fn update(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), UpdateError> {
         let in_header =
             UpdateDataHeader::from_bytes(input).ok_or(UpdateError::InvalidUpdateInfo)?;
-        if in_header.revision != self.revision {
+        if BehaviourInfo::normalize_revision(in_header.revision)
+            != BehaviourInfo::normalize_revision(self.revision)
+        {
             return Err(UpdateError::InvalidUpdateInfo);
         }
 

@@ -336,6 +336,7 @@ fn get_instruction_info(inst: Instruction) -> InstInfo {
         Instruction::SHUFFLE_DOWN => InstInfo::call(2, "subgroupShuffleDown"),
         Instruction::SHUFFLE_UP => InstInfo::call(2, "subgroupShuffleUp"),
         Instruction::SHUFFLE_XOR => InstInfo::call(2, "subgroupShuffleXor"),
+        Instruction::SHUFFLE_QUAD_BROADCAST => InstInfo::call(2, "subgroupQuadBroadcast"),
         // -- Call (ternary) --
         Instruction::BITFIELD_EXTRACT_S32 | Instruction::BITFIELD_EXTRACT_U32 => {
             InstInfo::call(3, "bitfieldExtract")
@@ -347,6 +348,7 @@ fn get_instruction_info(inst: Instruction) -> InstInfo {
         Instruction::BITFIELD_INSERT => InstInfo::call(4, "bitfieldInsert"),
         // -- Call (nullary) --
         Instruction::BARRIER => InstInfo::call(0, "barrier"),
+        Instruction::SUBGROUP_BARRIER => InstInfo::call(0, "subgroupBarrier"),
         Instruction::EMIT_VERTEX => InstInfo::call(0, "EmitVertex"),
         Instruction::END_PRIMITIVE => InstInfo::call(0, "EndPrimitive"),
         Instruction::GROUP_MEMORY_BARRIER => InstInfo::call(0, "groupMemoryBarrier"),
@@ -500,11 +502,22 @@ fn dispatch_op(
 ) -> Option<String> {
     let op = info.op_name;
 
-    // Return may optionally have a return value.
+    // Return may optionally have a scalar or multi-component vector return value.
     if masked == Instruction::RETURN && sources_count != 0 {
         let ret_type = context
             .current_function
             .map_or(AggregateType::U32, |f| f.return_type);
+        if sources_count > 1 {
+            let elem_type = ret_type & !AggregateType::ELEMENT_COUNT_MASK;
+            let mut idx = 0;
+            let mut elems = Vec::with_capacity(sources_count);
+            for _ in 0..sources_count {
+                elems.push(get_src_typed(context, arena, sources, &mut idx, elem_type));
+            }
+            let ctor =
+                crate::codegen::glsl::declarations::get_var_type_name(context, ret_type, false);
+            return Some(format!("{op} {ctor}({})", elems.join(", ")));
+        }
         let mut idx = 0;
         let src = get_src_typed(context, arena, sources, &mut idx, ret_type);
         return Some(format!("{op} {src}"));
@@ -731,16 +744,22 @@ fn gen_call(
     // Extract function name and arg types before mutable borrow.
     let func = context.get_function(func_id);
     let func_name = func.name.clone();
-    let arg_types: Vec<AggregateType> = (0..sources_count.saturating_sub(1))
-        .map(|i| func.get_argument_type(i))
-        .collect();
+    let total_args =
+        (func.in_arguments.len() + func.out_arguments.len()).min(sources.len().saturating_sub(1));
+    let arg_types: Vec<AggregateType> =
+        (0..total_args).map(|i| func.get_argument_type(i)).collect();
+    let in_count = func.in_arguments.len();
     let mut args = Vec::new();
     for (i, &arg_type) in arg_types.iter().enumerate() {
         let raw = get_src(context, arena, sources[i + 1]);
-        let src_type = get_node_dest_type(context, arena, sources[i + 1]);
-        let cast =
-            type_conversion::reinterpret_cast(arena, &raw, sources[i + 1], src_type, arg_type);
-        args.push(cast);
+        if i >= in_count {
+            args.push(raw);
+        } else {
+            let src_type = get_node_dest_type(context, arena, sources[i + 1]);
+            let cast =
+                type_conversion::reinterpret_cast(arena, &raw, sources[i + 1], src_type, arg_type);
+            args.push(cast);
+        }
     }
     format!("{func_name}({})", args.join(", "))
 }

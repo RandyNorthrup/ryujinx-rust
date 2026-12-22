@@ -16,15 +16,16 @@
 
 use std::sync::Arc;
 
+use crate::decoders::ampere_op::AmpereOp;
 use crate::decoders::block::Block;
 use crate::decoders::decoded_program::DecodedProgram;
-use crate::decoders::decoder;
 use crate::decoders::inst_decoders::InstConditional;
 use crate::decoders::inst_name::InstName;
 use crate::decoders::inst_props::InstProps;
+use crate::decoders::{decoder, decoder_ampere};
 use crate::gpu_accessor::GpuAccessor;
-use crate::instructions::inst_emit;
-use crate::ir::{Instruction, IrNode, Operand, Operation, RegisterType, StorageKind};
+use crate::instructions::{ampere, inst_emit};
+use crate::ir::{Instruction, IrNode, Operand, OperandType, Operation, RegisterType, StorageKind};
 use crate::translation::attribute_consts;
 use crate::translation::attribute_usage::AttributeUsage;
 use crate::translation::emitter_context::{
@@ -43,8 +44,10 @@ use super::translator_context::TranslatorContext;
 
 /// Number of threads in a warp.
 const THREADS_PER_WARP: i32 = 32;
-/// Byte size of the shader binary header.
+/// Byte size of the Maxwell shader binary header (SPH v3).
 const HEADER_SIZE: u64 = 0x50;
+/// Byte size of the Ampere shader binary header (SPH v4, Switch 2 / T239).
+const AMPERE_HEADER_SIZE: u64 = 0x80;
 
 /// Intermediate function representation before CFG construction.
 pub struct FunctionCode {
@@ -83,24 +86,45 @@ pub fn create_context(
 fn decode_shader(
     address: u64,
     gpu_accessor: Box<dyn GpuAccessor>,
-    options: TranslationOptions,
+    mut options: TranslationOptions,
 ) -> TranslatorContext {
     let local_memory_size;
     let mut definitions;
+    let header_size: u64;
 
     let program = if options.flags.contains(TranslationFlags::COMPUTE) {
+        header_size = 0;
         definitions = create_compute_definitions(gpu_accessor.as_ref());
         local_memory_size = gpu_accessor.query_compute_local_memory_size();
-        decoder::decode(&mut definitions, gpu_accessor.as_ref(), address)
+        if options.flags.contains(TranslationFlags::AMPERE) {
+            decoder_ampere::decode_ampere(&mut definitions, gpu_accessor.as_ref(), address)
+        } else {
+            decoder::decode(&mut definitions, gpu_accessor.as_ref(), address)
+        }
     } else {
         let header = ShaderHeader::new(gpu_accessor.as_ref(), address);
+        let is_ampere = options.flags.contains(TranslationFlags::AMPERE) || header.version >= 4;
+        if is_ampere {
+            options.flags = options.flags | TranslationFlags::AMPERE;
+            header_size = AMPERE_HEADER_SIZE;
+        } else {
+            header_size = HEADER_SIZE;
+        }
         definitions = create_graphics_definitions(gpu_accessor.as_ref(), &header);
         local_memory_size = get_local_memory_size(&header);
-        decoder::decode(
-            &mut definitions,
-            gpu_accessor.as_ref(),
-            address + HEADER_SIZE,
-        )
+        if is_ampere {
+            decoder_ampere::decode_ampere(
+                &mut definitions,
+                gpu_accessor.as_ref(),
+                address + header_size,
+            )
+        } else {
+            decoder::decode(
+                &mut definitions,
+                gpu_accessor.as_ref(),
+                address + header_size,
+            )
+        }
     };
 
     let mut max_end_address: u64 = 0;
@@ -115,12 +139,7 @@ fn decode_shader(
         }
     }
 
-    let header_offset = if options.flags.contains(TranslationFlags::COMPUTE) {
-        0
-    } else {
-        HEADER_SIZE as i32
-    };
-    let size = max_end_address as i32 + header_offset;
+    let size = max_end_address as i32 + header_size as i32;
 
     TranslatorContext::new(
         address,
@@ -345,6 +364,138 @@ pub fn emit_shader(
     (functions, init_ops, resource_manager)
 }
 
+/// Emits IR for an Ampere Task or Mesh shader lowered to compute.
+///
+/// Prepends the stage prologue before block 0, redirects all guest `EXIT`s in
+/// `main` to a single convergent epilogue label, and appends the stage epilogue.
+///
+/// # Panics
+///
+/// Panics if the `ResourceManager` is missing after emission.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_ampere_mesh_shader(
+    params: &EmitShaderParams<'_>,
+    mut resource_manager: ResourceManager,
+    program: &mut DecodedProgram,
+    cfg: &crate::translation::mesh_emulation::AmpereMeshStageKind,
+    layout: &crate::translation::mesh_emulation::AmpereStageMemoryLayout,
+    record: Option<&crate::translation::mesh_emulation::MeshRecordLayout>,
+    loop_var_id: i32,
+) -> (Vec<FunctionCode>, ResourceManager) {
+    use crate::translation::mesh_emulation::{
+        AmpereMeshStageKind, emit_mesh_epilogue, emit_mesh_prologue, emit_task_epilogue,
+        emit_task_prologue,
+    };
+
+    function_match::run_pass(program);
+
+    let mut addrs: Vec<u64> = program
+        .functions()
+        .filter(|f| !f.is_compiler_generated())
+        .map(|f| f.address)
+        .collect();
+    addrs.sort_unstable();
+    for addr in addrs {
+        program.add_function_and_set_id(addr);
+    }
+
+    let call_targets: std::collections::HashMap<
+        u64,
+        (crate::decoders::decoded_program::FunctionType, i32),
+    > = program
+        .functions()
+        .map(|f| (f.address, (f.function_type, f.id)))
+        .collect();
+
+    let func_count = program.functions_with_id_count();
+    let mut functions = Vec::with_capacity(func_count);
+
+    for index in 0..func_count {
+        let mut context = EmitterContext::new();
+        context.definitions = params.definitions.clone();
+        context.options = *params.options;
+        context.attribute_usage = params.attribute_usage.clone();
+        context.vertex_as_compute = false;
+        context.is_non_main = index != 0;
+        context.set_gpu_accessor(Arc::clone(&params.gpu_accessor));
+        context.set_call_targets(call_targets.clone());
+        context.set_resource_manager(resource_manager);
+
+        let epilogue_lbl = if index == 0 {
+            match *cfg {
+                AmpereMeshStageKind::Task { .. } => {
+                    emit_task_prologue(&mut context, layout);
+                }
+                AmpereMeshStageKind::Mesh {
+                    has_task_shader,
+                    thread_count,
+                    ..
+                } => {
+                    emit_mesh_prologue(
+                        &mut context,
+                        layout,
+                        has_task_shader,
+                        thread_count,
+                        loop_var_id,
+                    );
+                }
+            }
+            let epi = label();
+            context.ampere_mesh_epilogue = Some(epi);
+            Some(epi)
+        } else {
+            None
+        };
+
+        let function = program.get_function_by_id(index);
+        if let Some(ref blocks) = function.blocks {
+            context.set_function_blocks(blocks.clone());
+            for (block_index, block) in blocks.iter().enumerate() {
+                context.curr_block = Some(block.clone());
+                context.curr_block_index = block_index;
+                context.enter_block(block.address);
+                emit_ops(&mut context, block, *params.options);
+            }
+        }
+
+        if let Some(epi) = epilogue_lbl {
+            context.mark_label(epi);
+            match *cfg {
+                AmpereMeshStageKind::Task { thread_count, .. } => {
+                    emit_task_epilogue(&mut context, layout, thread_count, loop_var_id);
+                }
+                AmpereMeshStageKind::Mesh {
+                    thread_count,
+                    max_vertices,
+                    max_primitives,
+                    indices_per_prim,
+                    ..
+                } => {
+                    let rec = record.expect("MeshRecordLayout required for Mesh epilogue");
+                    emit_mesh_epilogue(
+                        &mut context,
+                        layout,
+                        rec,
+                        thread_count,
+                        max_vertices,
+                        max_primitives,
+                        indices_per_prim,
+                        loop_var_id,
+                    );
+                }
+            }
+            context.return_void();
+        }
+
+        resource_manager = context
+            .take_resource_manager()
+            .expect("ResourceManager missing after emission");
+        functions.push(FunctionCode::new(context.get_operations()));
+    }
+
+    (functions, resource_manager)
+}
+
 // ---------------------------------------------------------------------------
 // Output initialization
 // ---------------------------------------------------------------------------
@@ -500,11 +651,212 @@ fn initialize_output_component(
 // Instruction emission
 // ---------------------------------------------------------------------------
 
+/// Pending scoreboard-deferred Ampere register write.
+struct DeferredAmpereWrite {
+    wr_bar: u8,
+    real_reg: Operand,
+    shadow_val: Operand,
+    /// Issue-time guard predicate `(shadow_guard_reg, pred_inv)` when the
+    /// deferred instruction was predicated; `None` when unpredicated.
+    guard: Option<(Operand, bool)>,
+}
+
+fn commit_deferred_ampere_write(context: &mut EmitterContext, dw: &DeferredAmpereWrite) {
+    if let Some((guard_reg, pred_inv)) = dw.guard {
+        let skip = label();
+        if pred_inv {
+            context.branch_if_true(skip, guard_reg);
+        } else {
+            context.branch_if_false(skip, guard_reg);
+        }
+        context.copy_to(dw.real_reg, dw.shadow_val);
+        context.mark_label(skip);
+    } else {
+        context.copy_to(dw.real_reg, dw.shadow_val);
+    }
+}
+
+fn flush_deferred_ampere_writes(
+    context: &mut EmitterContext,
+    pending: &mut Vec<DeferredAmpereWrite>,
+    wait_mask: u8,
+) {
+    if pending.is_empty() || wait_mask == 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < pending.len() {
+        if (wait_mask & (1u8 << pending[i].wr_bar)) != 0 {
+            let dw = pending.remove(i);
+            commit_deferred_ampere_write(context, &dw);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+const fn is_ampere_cf_or_barrier(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        ampere::ampere_opcodes::BRA
+            | ampere::ampere_opcodes::BRX
+            | ampere::ampere_opcodes::BRXU
+            | ampere::ampere_opcodes::EXIT
+            | ampere::ampere_opcodes::KILL
+            | ampere::ampere_opcodes::RET
+            | ampere::ampere_opcodes::CALL
+            | 0x91a // DEPBAR
+            | 0xb1d // BAR
+            | 0x992 // MEMBAR
+    )
+}
+
 fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOptions) {
     let op_count = block.op_codes.len();
+    let mut pending_ampere: Vec<DeferredAmpereWrite> = Vec::new();
+    let mut next_shadow: i32 = 0;
 
     for op_index in 0..op_count {
         let op = &block.op_codes[op_index];
+
+        if op.is_ampere {
+            let a = AmpereOp::from_inst(op);
+            let opcode = a.opcode();
+            let pred_idx = a.pred() as u32;
+            let pred_inv = a.pred_inv();
+            let no_pred =
+                op.props.contains(InstProps::NO_PRED) || opcode == ampere::ampere_opcodes::BRA;
+
+            // Ampere scheduling control bits in the upper 64-bit word (`hi`):
+            // - bits 110..113 (`hi[46..49]`): write barrier (`0..=5`, `7` = none)
+            // - bits 116..122 (`hi[52..58]`): 6-bit barrier wait mask
+            let wr_bar = ((a.hi >> 46) & 7) as u8;
+            let wait_mask = ((a.hi >> 52) & 0x3f) as u8;
+
+            // Wait masks execute before the instruction issues (even if predicated off).
+            if wait_mask != 0 && !pending_ampere.is_empty() {
+                flush_deferred_ampere_writes(context, &mut pending_ampere, wait_mask);
+            }
+
+            let is_cf_or_bar = is_ampere_cf_or_barrier(opcode);
+            if is_cf_or_bar && !pending_ampere.is_empty() {
+                flush_deferred_ampere_writes(context, &mut pending_ampere, 0x3f);
+            }
+
+            if !no_pred && pred_idx == register_consts::PREDICATE_TRUE_INDEX && pred_inv {
+                continue;
+            }
+
+            let defer = wr_bar < 6 && !is_cf_or_bar;
+            let has_guard = pred_idx != register_consts::PREDICATE_TRUE_INDEX && !no_pred;
+
+            let mut pred_skip_lbl: Option<Operand> = None;
+            let mut saved_guard: Option<(Operand, bool)> = None;
+            let mut guard_init_pos: usize = 0;
+
+            if has_guard {
+                let reg_type = if ampere::has_uniform_guard(opcode) {
+                    RegisterType::UniformPredicate
+                } else {
+                    RegisterType::Predicate
+                };
+                let pred = register(pred_idx as i32, reg_type);
+
+                let guard_src = if defer {
+                    let sg = register(next_shadow, RegisterType::Shadow);
+                    next_shadow += 1;
+                    context.copy_to(sg, pred);
+                    saved_guard = Some((sg, pred_inv));
+                    guard_init_pos = context.operations_count();
+                    sg
+                } else {
+                    pred
+                };
+
+                // Never jump straight to `succ_addr` while deferred writes remain
+                // pending (or this op itself creates one), or their commits at
+                // block end would be skipped.
+                let lbl = if op_index == op_count - 1
+                    && block.has_next()
+                    && !block.successors.is_empty()
+                    && pending_ampere.is_empty()
+                    && !defer
+                {
+                    let succ_addr = context.get_block_address(block.successors[0]);
+                    context.get_label(succ_addr)
+                } else {
+                    let l = label();
+                    pred_skip_lbl = Some(l);
+                    l
+                };
+
+                if pred_inv {
+                    context.branch_if_true(lbl, guard_src);
+                } else {
+                    context.branch_if_false(lbl, guard_src);
+                }
+            }
+
+            let body_start = context.operations_count();
+            context.curr_op = *op;
+            ampere::dispatch(context, op);
+            let body_end = context.operations_count();
+
+            if defer && body_end > body_start {
+                let mut per_inst_map: Vec<(Operand, Operand)> = Vec::new();
+                for node in context.operations_slice_mut(body_start..body_end) {
+                    if let Some(ir_op) = node.as_operation_mut() {
+                        for dest in &mut ir_op.dests {
+                            if dest.op_type == OperandType::Register
+                                && dest.register().reg_type != RegisterType::Shadow
+                            {
+                                let real_reg = *dest;
+                                let shadow_val = if let Some(&(_, existing)) =
+                                    per_inst_map.iter().find(|&&(r, _)| r == real_reg)
+                                {
+                                    existing
+                                } else {
+                                    let s = register(next_shadow, RegisterType::Shadow);
+                                    next_shadow += 1;
+                                    per_inst_map.push((real_reg, s));
+                                    s
+                                };
+                                *dest = shadow_val;
+                            }
+                        }
+                    }
+                }
+
+                // Initialize guarded shadow value registers before the guard
+                // branch so SSA phis never carry `OpUndef` into SPIR-V.
+                if has_guard && !per_inst_map.is_empty() {
+                    for (offset, &(_, shadow_val)) in per_inst_map.iter().enumerate() {
+                        context.insert_operation(
+                            guard_init_pos + offset,
+                            Operation::with_dest(
+                                Instruction::COPY,
+                                Some(shadow_val),
+                                vec![const_val(0)],
+                            ),
+                        );
+                    }
+                }
+
+                for (real_reg, shadow_val) in per_inst_map {
+                    pending_ampere.push(DeferredAmpereWrite {
+                        wr_bar,
+                        real_reg,
+                        shadow_val,
+                        guard: saved_guard,
+                    });
+                }
+            }
+
+            if let Some(skip_lbl) = pred_skip_lbl {
+                context.mark_label(skip_lbl);
+            }
+            continue;
+        }
 
         let op_cond = InstConditional::new(op.raw_op_code);
         let no_pred = op.props.contains(InstProps::NO_PRED);
@@ -552,6 +904,10 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
         if let Some(skip_lbl) = pred_skip_lbl {
             context.mark_label(skip_lbl);
         }
+    }
+
+    if !pending_ampere.is_empty() {
+        flush_deferred_ampere_writes(context, &mut pending_ampere, 0x3f);
     }
 }
 

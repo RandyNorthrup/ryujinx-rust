@@ -124,6 +124,9 @@ pub struct DeviceState<T> {
     read_callbacks: Vec<Option<fn() -> i32>>,
     /// Write callbacks indexed by int-aligned register index.
     write_callbacks: Vec<Option<fn(i32)>>,
+    /// Fast flags avoiding 28 KiB callback-array cache probes when unused.
+    has_read_callbacks: bool,
+    has_write_callbacks: bool,
     /// Number of 32-bit register slots.
     size: usize,
 }
@@ -155,6 +158,8 @@ impl<T> DeviceState<T> {
             state: MaybeUninit::zeroed(),
             read_callbacks: vec![None; size],
             write_callbacks: vec![None; size],
+            has_read_callbacks: false,
+            has_write_callbacks: false,
             size,
         }
     }
@@ -168,6 +173,12 @@ impl<T> DeviceState<T> {
         let mut s = Self::new();
         for (idx, cb) in callbacks {
             if idx < s.size {
+                if cb.read.is_some() {
+                    s.has_read_callbacks = true;
+                }
+                if cb.write.is_some() {
+                    s.has_write_callbacks = true;
+                }
                 s.read_callbacks[idx] = cb.read;
                 s.write_callbacks[idx] = cb.write;
             }
@@ -186,6 +197,12 @@ impl<T> DeviceState<T> {
         let RwCallback { read, write } = cb;
         let idx = byte_offset / 4;
         if idx < self.size {
+            if read.is_some() {
+                self.has_read_callbacks = true;
+            }
+            if write.is_some() {
+                self.has_write_callbacks = true;
+            }
             self.read_callbacks[idx] = read;
             self.write_callbacks[idx] = write;
         }
@@ -202,14 +219,17 @@ impl<T> DeviceState<T> {
     /// If a read callback is registered, it is invoked and its return
     /// value is returned. Otherwise, the raw value from the backing
     /// state is returned.
+    #[inline]
     #[must_use]
     pub fn read(&self, offset: i32) -> i32 {
         let idx = offset as usize / 4;
         if idx >= self.size {
             return 0;
         }
-        if let Some(cb) = self.read_callbacks[idx] {
-            return cb();
+        if self.has_read_callbacks {
+            if let Some(cb) = self.read_callbacks[idx] {
+                return cb();
+            }
         }
         // SAFETY: idx < self.size, so the i32 slot at `idx` lies fully within
         // the `size_of::<T>()`-byte allocation. `i32` is valid for every bit
@@ -225,6 +245,7 @@ impl<T> DeviceState<T> {
     ///
     /// The raw value is stored first, then the write callback (if any)
     /// is invoked with the new value.
+    #[inline]
     pub fn write(&mut self, offset: i32, data: i32) {
         let idx = offset as usize / 4;
         if idx >= self.size {
@@ -236,12 +257,15 @@ impl<T> DeviceState<T> {
             let ptr = self.state.as_mut_ptr().cast::<i32>();
             std::ptr::write(ptr.add(idx), data);
         }
-        if let Some(cb) = self.write_callbacks[idx] {
-            cb(data);
+        if self.has_write_callbacks {
+            if let Some(cb) = self.write_callbacks[idx] {
+                cb(data);
+            }
         }
     }
 
     /// Write `data` to register, returning whether the value changed.
+    #[inline]
     pub fn write_with_redundancy_check(&mut self, offset: i32, data: i32) -> bool {
         let idx = offset as usize / 4;
         if idx >= self.size {
@@ -255,8 +279,10 @@ impl<T> DeviceState<T> {
             std::ptr::write(ptr.add(idx), data);
             old != data
         };
-        if let Some(cb) = self.write_callbacks[idx] {
-            cb(data);
+        if self.has_write_callbacks {
+            if let Some(cb) = self.write_callbacks[idx] {
+                cb(data);
+            }
         }
         changed
     }
@@ -274,6 +300,7 @@ impl<T> DeviceState<T> {
     /// # Panics
     ///
     /// Panics if `byte_offset + size_of::<U>()` exceeds the state size.
+    #[inline]
     #[must_use]
     pub fn field<U: RegisterField>(&self, byte_offset: usize) -> U {
         let state_size = std::mem::size_of::<T>();
@@ -302,6 +329,7 @@ impl<T> DeviceState<T> {
     ///
     /// Panics if `byte_offset + size_of::<U>()` exceeds the state size, or if
     /// the offset is not correctly aligned for `U`.
+    #[inline]
     pub fn field_mut<U: RegisterField>(&mut self, byte_offset: usize) -> &mut U {
         let state_size = std::mem::size_of::<T>();
         assert!(

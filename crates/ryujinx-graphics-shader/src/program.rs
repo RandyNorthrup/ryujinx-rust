@@ -162,4 +162,6 @@ pub struct ShaderProgramInfo {
     pub clip_distances_written: u8,
     /// Fragment output map.
     pub fragment_output_map: i32,
+    /// Whether this stage uses `PhysicalStorageBuffer64` BDA page-table global memory ops.
+    pub uses_global_bda: bool,
 }

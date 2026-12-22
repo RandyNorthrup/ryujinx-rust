@@ -16,6 +16,7 @@ mod sampler_min_filter;
 mod sampler_mip_filter;
 pub mod sampler_pool;
 pub mod sampler_pool_cache;
+pub(crate) mod sparse_virtual_texture;
 /// GPU cached texture type.
 pub mod texture;
 mod texture_binding_info;

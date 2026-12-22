@@ -23,6 +23,9 @@ use crate::pipeline_cache::{PipelineLayoutEntry, PipelineLayoutKey};
 /// collisions if the driver reuses `VkShaderModule` handles after drop).
 static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum set-0 UBO binding index tracked for tight static-access clamping.
+pub(crate) const MAX_TRACKED_UBO_BINDINGS: usize = 128;
+
 /// A compiled shader program (one `vk::ShaderModule` per provided stage).
 pub struct VulkanProgram {
     id: u64,
@@ -32,6 +35,13 @@ pub struct VulkanProgram {
     /// or `None` when created without an explicit resource layout (unit tests
     /// using set-0 embedded SPIR-V).
     layout_entry: Option<Arc<PipelineLayoutEntry>>,
+    /// Tight per-binding maximum byte size accessed in set 0 for single-array
+    /// `Block`-decorated constant buffers (`0` or `>= 65536` means unbounded).
+    ubo_used_sizes: Arc<[u32; MAX_TRACKED_UBO_BINDINGS]>,
+    /// True if any stage declares `OpCapability PhysicalStorageBufferAddresses`
+    /// (`5347`), meaning draws/dispatches with this program can dereference raw
+    /// `VkDeviceAddress` pointers without explicit descriptor-set bindings.
+    uses_bda: bool,
     /// The SPIR-V each module was built from, retained for disk shader caching.
     spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
 }
@@ -117,6 +127,31 @@ pub(crate) fn deserialize_program_binary(blob: &[u8]) -> Vec<ShaderSource> {
     sources
 }
 
+/// Scan SPIR-V capability declarations for `PhysicalStorageBufferAddresses` (`5347`).
+const fn spirv_uses_bda(words: &[u32]) -> bool {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            break;
+        }
+        // OpCapability (17): capabilities appear before OpMemoryModel (14) / OpEntryPoint (15).
+        if op == 17 && wc >= 2 && words[pos + 1] == 5347 {
+            return true;
+        }
+        if op == 15 || op == 54 {
+            break;
+        }
+        pos += wc;
+    }
+    false
+}
+
 /// Scan SPIR-V words to extract the declared `VkImageViewType` for every
 /// image/sampled-image descriptor `(set, binding)` so unbound slots bind a
 /// matching dummy view type (`1D`/`2D`/`3D`/`CUBE`/`CUBE_ARRAY`, etc.).
@@ -197,6 +232,205 @@ fn extract_spirv_image_view_types(words: &[u32], out: &mut HashMap<(u32, u32), v
     }
 }
 
+/// Conservatively scan SPIR-V words to determine the maximum byte offset
+/// statically accessed in each set-0 constant buffer (`Block`-decorated struct
+/// with a single `ArrayStride`-decorated array member at offset 0).
+///
+/// Any dynamic indexing or non-access-chain use marks that binding unbounded
+/// (`u32::MAX`) so callers fall back to `MAX_UBO_RANGE` (64 KiB) with zero risk
+/// of under-sizing.
+#[allow(clippy::too_many_lines)]
+fn extract_spirv_ubo_used_sizes(words: &[u32], out: &mut [u32; MAX_TRACKED_UBO_BINDINGS]) {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return;
+    }
+    let mut int32_types: HashMap<u32, bool> = HashMap::new();
+    let mut int_consts: HashMap<u32, u32> = HashMap::new();
+    let mut array_strides: HashMap<u32, u32> = HashMap::new();
+    let mut array_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut block_structs: HashMap<u32, bool> = HashMap::new();
+    let mut member0_offset: HashMap<u32, u32> = HashMap::new();
+    let mut struct_single_field: HashMap<u32, u32> = HashMap::new();
+    let mut uniform_ptr_to_struct: HashMap<u32, u32> = HashMap::new();
+    let mut var_set: HashMap<u32, u32> = HashMap::new();
+    let mut var_binding: HashMap<u32, u32> = HashMap::new();
+    let mut raw_uniform_vars: Vec<(u32, u32)> = Vec::new();
+    let mut uniform_vars: HashMap<u32, (usize, u32)> = HashMap::new();
+    let mut stage_max: HashMap<usize, u32> = HashMap::new();
+    let mut in_functions = false;
+
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            break;
+        }
+        let inst = &words[pos..pos + wc];
+
+        if in_functions {
+            match op {
+                // OpAccessChain (65) / OpInBoundsAccessChain (66):
+                // [hdr, res_ty, res_id, base, idx0, idx1, ...]
+                65 | 66 if wc >= 4 => {
+                    if let Some(&(binding, stride)) = uniform_vars.get(&inst[3]) {
+                        let bounded = if wc >= 6
+                            && int_consts.get(&inst[4]).copied() == Some(0)
+                            && let Some(&elem_idx) = int_consts.get(&inst[5])
+                        {
+                            let end = elem_idx.saturating_add(1).saturating_mul(stride);
+                            if end > 0 && end <= 65_536 {
+                                Some(end)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let entry = stage_max.entry(binding).or_insert(0);
+                        if let Some(end) = bounded {
+                            if *entry != u32::MAX {
+                                *entry = (*entry).max(end);
+                            }
+                        } else {
+                            *entry = u32::MAX;
+                        }
+                    }
+                    for &w in &inst[4..] {
+                        if let Some(&(binding, _)) = uniform_vars.get(&w) {
+                            stage_max.insert(binding, u32::MAX);
+                        }
+                    }
+                }
+                // Debug line info carries no value references.
+                8 | 317 => {}
+                // Any other instruction referencing a UBO variable directly
+                // (e.g. OpLoad, OpFunctionCall, OpCopyObject) marks it unbounded.
+                _ => {
+                    for &w in &inst[1..] {
+                        if let Some(&(binding, _)) = uniform_vars.get(&w) {
+                            stage_max.insert(binding, u32::MAX);
+                        }
+                    }
+                }
+            }
+        } else {
+            match op {
+                // OpTypeInt: [hdr, res_id, width, signedness]
+                21 if wc >= 4 && inst[2] == 32 => {
+                    int32_types.insert(inst[1], inst[3] != 0);
+                }
+                // OpTypeArray: [hdr, res_id, elem_ty, len_id]
+                28 if wc >= 4 => {
+                    array_types.insert(inst[1]);
+                }
+                // OpTypeStruct: [hdr, res_id, member0, ...]
+                30 if wc == 3 => {
+                    struct_single_field.insert(inst[1], inst[2]);
+                }
+                // OpTypePointer: [hdr, res_id, storage_class, pointee_ty]
+                // StorageClass::Uniform == 2
+                32 if wc >= 4 && inst[2] == 2 => {
+                    uniform_ptr_to_struct.insert(inst[1], inst[3]);
+                }
+                // OpConstant: [hdr, type_id, res_id, value]
+                43 if wc == 4 && int32_types.contains_key(&inst[1]) => {
+                    int_consts.insert(inst[2], inst[3]);
+                }
+                // OpVariable: [hdr, type_id, var_id, storage_class, ...]
+                59 if wc >= 4 && inst[3] == 2 => {
+                    raw_uniform_vars.push((inst[2], inst[1]));
+                }
+                // OpDecorate: [hdr, target_id, decoration, literal...]
+                71 if wc >= 3 => {
+                    match inst[2] {
+                        // Block == 2, BufferBlock == 3
+                        2 => {
+                            block_structs.entry(inst[1]).or_insert(true);
+                        }
+                        3 => {
+                            block_structs.insert(inst[1], false);
+                        }
+                        // ArrayStride == 6
+                        6 if wc >= 4 => {
+                            array_strides.insert(inst[1], inst[3]);
+                        }
+                        // Binding == 33
+                        33 if wc >= 4 => {
+                            var_binding.insert(inst[1], inst[3]);
+                        }
+                        // DescriptorSet == 34
+                        34 if wc >= 4 => {
+                            var_set.insert(inst[1], inst[3]);
+                        }
+                        _ => {}
+                    }
+                }
+                // OpMemberDecorate: [hdr, struct_id, member, decoration, literal...]
+                // Offset == 35
+                72 if wc >= 5 && inst[2] == 0 && inst[3] == 35 => {
+                    member0_offset.insert(inst[1], inst[4]);
+                }
+                // OpFunction marks start of function bodies.
+                54 => {
+                    in_functions = true;
+                    for &(var_id, ptr_ty) in &raw_uniform_vars {
+                        let set = var_set.get(&var_id).copied().unwrap_or(0);
+                        if set != 0 {
+                            continue;
+                        }
+                        let Some(&binding_u32) = var_binding.get(&var_id) else {
+                            continue;
+                        };
+                        let Ok(binding) = usize::try_from(binding_u32) else {
+                            continue;
+                        };
+                        if binding >= MAX_TRACKED_UBO_BINDINGS {
+                            continue;
+                        }
+                        let Some(&struct_ty) = uniform_ptr_to_struct.get(&ptr_ty) else {
+                            continue;
+                        };
+                        if block_structs.get(&struct_ty).copied() != Some(true) {
+                            continue;
+                        }
+                        if member0_offset.get(&struct_ty).copied() != Some(0) {
+                            continue;
+                        }
+                        let Some(&field0_ty) = struct_single_field.get(&struct_ty) else {
+                            continue;
+                        };
+                        if !array_types.contains(&field0_ty) {
+                            continue;
+                        }
+                        let Some(&stride) = array_strides.get(&field0_ty) else {
+                            continue;
+                        };
+                        if stride > 0 {
+                            uniform_vars.insert(var_id, (binding, stride));
+                        }
+                    }
+                    if uniform_vars.is_empty() {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos += wc;
+    }
+
+    for (binding, end) in stage_max {
+        if end == 0 || end == u32::MAX || end > 65_536 {
+            out[binding] = u32::MAX;
+        } else if out[binding] != u32::MAX {
+            let aligned = end.saturating_add(15) & !15;
+            out[binding] = out[binding].max(aligned.max(64));
+        }
+    }
+}
+
 impl VulkanProgram {
     /// Create a program by compiling each shader's SPIR-V into a module (no
     /// explicit resource layout; pipeline derives set-0 layout from bindings).
@@ -223,6 +457,8 @@ impl VulkanProgram {
         let mut modules = Vec::new();
         let mut spirv = Vec::new();
         let mut image_view_types: HashMap<(u32, u32), vk::ImageViewType> = HashMap::new();
+        let mut ubo_used_sizes = [0u32; MAX_TRACKED_UBO_BINDINGS];
+        let mut uses_bda = false;
         for shader in shaders {
             let Some(bytes) = shader.binary_code.as_ref() else {
                 continue;
@@ -231,7 +467,9 @@ impl VulkanProgram {
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
+            uses_bda |= spirv_uses_bda(&words);
             extract_spirv_image_view_types(&words, &mut image_view_types);
+            extract_spirv_ubo_used_sizes(&words, &mut ubo_used_sizes);
             match device.create_shader_module(&words) {
                 Ok(module) => {
                     modules.push((shader.stage, module));
@@ -268,6 +506,7 @@ impl VulkanProgram {
                     key,
                     device.descriptor_update_after_bind_supported(),
                     device.descriptor_partially_bound_supported(),
+                    device.descriptor_variable_count_supported(),
                     device.max_push_descriptors(),
                 )?)
             }
@@ -281,6 +520,8 @@ impl VulkanProgram {
             device,
             modules,
             layout_entry,
+            ubo_used_sizes: Arc::new(ubo_used_sizes),
+            uses_bda,
             spirv: Arc::new(spirv),
         })
     }
@@ -289,6 +530,12 @@ impl VulkanProgram {
     #[must_use]
     pub const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// True if any stage in this program uses `PhysicalStorageBufferAddresses`.
+    #[must_use]
+    pub const fn uses_bda(&self) -> bool {
+        self.uses_bda
     }
 
     /// The compiled shader modules, keyed by stage.
@@ -311,6 +558,12 @@ impl VulkanProgram {
     pub(crate) fn layout_entry(&self) -> Option<Arc<PipelineLayoutEntry>> {
         self.layout_entry.clone()
     }
+
+    /// Tight static per-binding set-0 UBO byte limits (`0` or `>= 65536` = unbounded).
+    #[must_use]
+    pub(crate) fn ubo_used_sizes(&self) -> Arc<[u32; MAX_TRACKED_UBO_BINDINGS]> {
+        Arc::clone(&self.ubo_used_sizes)
+    }
 }
 
 impl Program for VulkanProgram {
@@ -324,6 +577,10 @@ impl Program for VulkanProgram {
 
     fn get_binary(&self) -> Vec<u8> {
         serialize_program_binary(&self.spirv)
+    }
+
+    fn ubo_used_sizes(&self) -> Option<&[u32]> {
+        Some(&self.ubo_used_sizes[..])
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -436,5 +693,130 @@ mod tests {
             reloaded.check_program_link(true),
             ProgramLinkStatus::Success
         );
+    }
+
+    #[test]
+    fn extracts_static_and_unbounded_ubo_used_sizes_from_spirv() {
+        use super::{MAX_TRACKED_UBO_BINDINGS, extract_spirv_ubo_used_sizes};
+
+        const fn op(opcode: u32, wc: u32) -> u32 {
+            (wc << 16) | opcode
+        }
+
+        // Minimal valid SPIR-V stream with:
+        // - binding 1 (var 10): static access to vec4 index 11 -> (11+1)*16 = 192 bytes
+        // - binding 2 (var 11): dynamic index (id 99 not OpConstant) -> u32::MAX (unbounded)
+        let words: Vec<u32> = vec![
+            0x0723_0203,
+            0x0001_0000,
+            0,
+            100,
+            0,
+            // Decorate: ArrayStride 16 on arr_ty (5)
+            op(71, 4),
+            5,
+            6,
+            16,
+            // Decorate: Block on struct_ty (6)
+            op(71, 3),
+            6,
+            2,
+            // MemberDecorate: struct_ty (6) member 0 Offset 0
+            op(72, 5),
+            6,
+            0,
+            35,
+            0,
+            // Decorate var 10: DescriptorSet 0, Binding 1
+            op(71, 4),
+            10,
+            34,
+            0,
+            op(71, 4),
+            10,
+            33,
+            1,
+            // Decorate var 11: DescriptorSet 0, Binding 2
+            op(71, 4),
+            11,
+            34,
+            0,
+            op(71, 4),
+            11,
+            33,
+            2,
+            // OpTypeInt %1 32 0
+            op(21, 4),
+            1,
+            32,
+            0,
+            // OpConstant %1 %2 0
+            op(43, 4),
+            1,
+            2,
+            0,
+            // OpConstant %1 %3 11
+            op(43, 4),
+            1,
+            3,
+            11,
+            // OpConstant %1 %4 4096
+            op(43, 4),
+            1,
+            4,
+            4096,
+            // OpTypeArray %5 elem(99) len(%4)
+            op(28, 4),
+            5,
+            99,
+            4,
+            // OpTypeStruct %6 %5
+            op(30, 3),
+            6,
+            5,
+            // OpTypePointer %7 Uniform(2) %6
+            op(32, 4),
+            7,
+            2,
+            6,
+            // OpVariable %7 %10 Uniform(2)
+            op(59, 4),
+            7,
+            10,
+            2,
+            // OpVariable %7 %11 Uniform(2)
+            op(59, 4),
+            7,
+            11,
+            2,
+            // OpFunction
+            op(54, 5),
+            1,
+            20,
+            0,
+            1,
+            // OpAccessChain %8 %21 %10 %2(0) %3(11) -> 192 bytes
+            op(65, 6),
+            8,
+            21,
+            10,
+            2,
+            3,
+            // OpAccessChain %8 %22 %11 %2(0) %50(non-const) -> unbounded
+            op(65, 6),
+            8,
+            22,
+            11,
+            2,
+            50,
+            // OpFunctionEnd
+            op(56, 1),
+        ];
+
+        let mut sizes = [0u32; MAX_TRACKED_UBO_BINDINGS];
+        extract_spirv_ubo_used_sizes(&words, &mut sizes);
+        assert_eq!(sizes[1], 192);
+        assert_eq!(sizes[2], u32::MAX);
+        assert_eq!(sizes[3], 0);
     }
 }

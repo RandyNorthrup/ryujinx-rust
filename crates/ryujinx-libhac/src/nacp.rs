@@ -394,6 +394,101 @@ impl Nacp {
     pub fn first_named_title(&self) -> Option<&NacpTitle> {
         self.titles.iter().find(|t| !t.name.is_empty())
     }
+
+    /// Returns `true` if `data` looks like a plaintext `control.nacp` rather
+    /// than an encrypted/opaque Switch 2 control blob: the leading title
+    /// strings must decode as clean UTF-8 without control characters, and
+    /// `StartupUserAccount` must be a known policy byte (`0..=2`).
+    #[must_use]
+    pub fn looks_plaintext(data: &[u8]) -> bool {
+        if data.len() < NACP_SIZE {
+            return false;
+        }
+        if data[OFF_STARTUP_USER_ACCOUNT] > 4 {
+            return false;
+        }
+        let mut any_valid_title = false;
+        for i in 0..TITLE_COUNT {
+            let base = i * TITLE_SIZE;
+            let field = &data[base..base + TITLE_NAME_SIZE];
+            let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+            if end == 0 {
+                continue;
+            }
+            let Ok(s) = std::str::from_utf8(&field[..end]) else {
+                return false;
+            };
+            if s.chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+            {
+                return false;
+            }
+            any_valid_title = true;
+        }
+        let ver_field = &data[OFF_DISPLAY_VERSION..OFF_DISPLAY_VERSION + DISPLAY_VERSION_SIZE];
+        let ver_end = ver_field
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(ver_field.len());
+        let Ok(ver) = std::str::from_utf8(&ver_field[..ver_end]) else {
+            return false;
+        };
+        if ver.chars().any(char::is_control) {
+            return false;
+        }
+        any_valid_title || !ver.is_empty()
+    }
+
+    /// Synthesizes a minimal [`Nacp`] populated from container metadata strings
+    /// (used when a Switch 2 `.nup` carries an encrypted/opaque NACP blob plus
+    /// plaintext TLV title/publisher/version strings).
+    #[must_use]
+    pub fn from_metadata(
+        title_name: Option<&str>,
+        publisher: Option<&str>,
+        display_version: Option<&str>,
+    ) -> Self {
+        let mut titles = vec![
+            NacpTitle {
+                name: String::new(),
+                publisher: String::new(),
+            };
+            TITLE_COUNT
+        ];
+        if let Some(name) = title_name {
+            name.clone_into(&mut titles[0].name);
+        }
+        if let Some(pub_name) = publisher {
+            pub_name.clone_into(&mut titles[0].publisher);
+        }
+        Self {
+            titles,
+            display_version: display_version.unwrap_or_default().to_owned(),
+            user_account_switch_lock: false,
+            startup_user_account: 1,
+            supported_language_flag: 1,
+            save_data_owner_id: 0,
+            user_account_save_data_size: 0,
+            user_account_save_data_journal_size: 0,
+            device_save_data_size: 0,
+            device_save_data_journal_size: 0,
+            bcat_delivery_cache_storage_size: 0,
+            temporary_storage_size: 0,
+            cache_storage_size: 0,
+            cache_storage_journal_size: 0,
+            cache_storage_data_and_journal_size_max: 0,
+            cache_storage_index_max: 0,
+            add_on_content_base_id: 0,
+            presence_group_id: 0,
+            seed_for_pseudo_device_id: 0,
+            bcat_passphrase: String::new(),
+            startup_user_account_option: 0,
+            user_account_save_data_size_max: 0,
+            user_account_save_data_journal_size_max: 0,
+            device_save_data_size_max: 0,
+            device_save_data_journal_size_max: 0,
+        }
+    }
 }
 
 #[cfg(test)]

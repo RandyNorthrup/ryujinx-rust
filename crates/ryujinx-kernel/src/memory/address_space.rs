@@ -337,6 +337,30 @@ pub fn program_address_space_layout_with_dram(
     .expect("program address-space layout fits any real image size")
 }
 
+/// Builds the Switch 2 (`Ounce`) 64-bit user address-space layout with 12 GiB
+/// DRAM virtual heap sizing (`0x3_0000_0000`) and extra alias region
+/// (`128 GiB` total alias region).
+///
+/// # Panics
+///
+/// Panics only if `code_size` is so large the code region cannot fit the
+/// mappable regions.
+#[must_use]
+pub fn program_address_space_layout_switch2(code_size: u64) -> AddressSpaceLayout {
+    create_user_address_space(&AddressSpaceConfig {
+        as_type: AddressSpaceType::Addr64Bit,
+        addr_space_start: 0,
+        addr_space_end: PROGRAM_ADDRESS_SPACE_END,
+        code_address: PROGRAM_CODE_BASE,
+        code_size,
+        memory_12gib: true,
+        reserved_address_space_size: u64::MAX,
+        enable_alias_region_extra_size: true,
+        aslr_offsets: [0; 4],
+    })
+    .expect("Switch 2 address-space layout fits any real image size")
+}
+
 /// Builds the 36-bit ("64-bit deprecated", NPDM `address_space_type == 1`)
 /// user address-space layout for early 64-bit titles.
 ///

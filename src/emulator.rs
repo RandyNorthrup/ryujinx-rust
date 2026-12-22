@@ -9,6 +9,8 @@
 
 #![deny(unsafe_code)]
 
+use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,9 +21,10 @@ use ryujinx_audio::integration::HardwareDeviceDriver;
 use ryujinx_graphics_gal::Window as GalWindow;
 use ryujinx_graphics_vulkan::{VulkanRenderer, VulkanWindow};
 use ryujinx_hle::application::{
-    ApplicationImage, BktrRomFsStorage, NcaRomFsStorage, NczRomFsStorage, SliceRomFsStorage,
-    TitleMetadata, apply_ips_mod_patches, load_application_from_nro, load_application_from_nso,
-    load_application_from_nsp_at_index, load_application_from_nsz_at_index,
+    ApplicationImage, BktrRomFsStorage, NcaRomFsStorage, NczRomFsStorage, NupRomFsStorage,
+    SliceRomFsStorage, TitleMetadata, apply_ips_mod_patches, load_application_from_nro,
+    load_application_from_nso, load_application_from_nsp_at_index,
+    load_application_from_nsz_at_index, load_application_from_nup,
     load_application_from_xci_at_index, load_application_with_update_at_index, load_dlc_from_nsp,
     scan_package_metadata,
 };
@@ -48,6 +51,7 @@ use ryujinx_horizon::services::gpu_backend::GpuChannelBackend;
 use ryujinx_horizon::services::hid::service::HidState;
 use ryujinx_input::backends::gilrs::GilrsGamepadDriver;
 use ryujinx_libhac::keys::KeySet;
+use sha2::{Digest as _, Sha256};
 
 use crate::config::{
     EmulatorConfig, VramUsageModeConfig, sanitize_dram_size_gib, sanitize_res_scale,
@@ -58,8 +62,8 @@ use crate::test_harness::{
     TestRunReport, compute_in_game_stats, spawn_monitor, write_frametime_csv, write_report_json,
 };
 
-/// Supported Switch ROM/homebrew file extensions.
-pub const ROM_EXTENSIONS: &[&str] = &["nsp", "xci", "nsz", "nro", "nso"];
+/// Supported Switch / Switch 2 ROM and homebrew file extensions.
+pub const ROM_EXTENSIONS: &[&str] = &["nsp", "xci", "nsz", "nup", "nro", "nso"];
 
 /// One discovered game entry in the library.
 #[derive(Debug, Clone)]
@@ -70,6 +74,196 @@ pub struct LibraryEntry {
     pub file_size: u64,
     /// Parsed title metadata (name, publisher, version, title ID, icon).
     pub meta: TitleMetadata,
+}
+
+/// Result of verifying a Switch / Switch 2 ROM package's container structure,
+/// magic bytes, metadata, optional `.nup` TOC SHA-256, and full-file SHA-256.
+#[derive(Debug, Clone)]
+pub struct RomIntegrityReport {
+    /// Verified ROM file path.
+    pub path: PathBuf,
+    /// File size on disk in bytes.
+    pub file_size: u64,
+    /// Detected container format label (`NSP`, `XCI`, `NSZ`, `NUP (S2)`, `NRO`, `NSO`).
+    pub format: String,
+    /// Whether the container header / magic structure passed validation.
+    pub magic_valid: bool,
+    /// For `.nup` containers: whether the TOC SHA-256 matches the superblock (`None` for other formats).
+    pub toc_hash_valid: Option<bool>,
+    /// Number of sub-packages inside `.nup` containers (`None` for non-NUP files).
+    pub nup_package_count: Option<usize>,
+    /// Extracted title metadata (Title ID, name, display version), if parseable with available keys.
+    pub metadata: Option<TitleMetadata>,
+    /// Lowercase hex SHA-256 digest of the entire file on disk.
+    pub sha256_hex: String,
+    /// Non-fatal diagnostics or failure reasons explaining any integrity issue.
+    pub issues: Vec<String>,
+}
+
+impl RomIntegrityReport {
+    /// Returns `true` when the file is non-empty, header magic matches, `.nup`
+    /// TOC hash (if applicable) passes, and zero structural issues were found.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.file_size > 0
+            && self.magic_valid
+            && self.toc_hash_valid != Some(false)
+            && self.issues.is_empty()
+    }
+}
+
+/// Verifies a Switch or Switch 2 ROM/homebrew package (`NSP`, `XCI`, `NSZ`,
+/// `NUP`, `NRO`, `NSO`) without decrypting multi-GB payloads, computing a
+/// streaming SHA-256 digest and validating container structure and `.nup` TOC
+/// integrity.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened or read from disk.
+pub fn verify_rom_package(path: &Path, keys_dir: Option<&Path>) -> Result<RomIntegrityReport> {
+    let file_meta =
+        std::fs::metadata(path).with_context(|| format!("stat ROM {}", path.display()))?;
+    let file_size = file_meta.len();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let mut issues = Vec::new();
+    if file_size == 0 {
+        issues.push("ROM file is empty (0 bytes)".to_owned());
+    }
+
+    // Stream full file through SHA-256 using a bounded 64 KiB buffer so even
+    // 32 GiB dumps verify with constant host RAM.
+    let mut reader =
+        std::fs::File::open(path).with_context(|| format!("open ROM {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("read ROM {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut sha256_hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(sha256_hex, "{byte:02x}");
+    }
+
+    let mapped = map_rom_file(path)?;
+    let bytes: &[u8] = (*mapped).as_ref();
+
+    let mut format = ext.to_ascii_uppercase();
+    let mut magic_valid = false;
+    let mut toc_hash_valid = None;
+    let mut nup_package_count = None;
+
+    if bytes.len() >= 4 {
+        match ext.as_str() {
+            "nsp" | "nsz" => {
+                magic_valid = &bytes[0..4] == b"PFS0";
+                if !magic_valid {
+                    issues.push(format!(
+                        "expected PFS0 magic at offset 0 for .{ext}, found {:02x?}",
+                        &bytes[0..4]
+                    ));
+                }
+            }
+            "xci" => {
+                let has_head = bytes.get(0x100..0x104) == Some(b"HEAD");
+                let has_hfs0 = &bytes[0..4] == b"HFS0"
+                    || bytes.get(0xF000..0xF004) == Some(b"HFS0")
+                    || bytes.get(0x10000..0x10004) == Some(b"HFS0");
+                magic_valid = has_head || has_hfs0;
+                if !magic_valid {
+                    issues.push("missing XCI HEAD (0x100) / HFS0 partition header".to_owned());
+                }
+            }
+            "nup" => {
+                "NUP (S2)".clone_into(&mut format);
+                magic_valid = &bytes[0..4] == ryujinx_libhac::package::NUP_MAGIC;
+                if magic_valid {
+                    match ryujinx_libhac::package::Nup::read(bytes) {
+                        Ok(nup) => {
+                            let declared = nup.superblock().file_size;
+                            if declared > file_size {
+                                issues.push(format!(
+                                    "truncated NUP container: declared {declared} bytes > on-disk {file_size} bytes"
+                                ));
+                            }
+                            let toc_ok = nup.verify_toc_hash(bytes);
+                            toc_hash_valid = Some(toc_ok);
+                            if !toc_ok {
+                                issues.push(
+                                    "NUP TOC SHA-256 mismatch (corrupted container)".to_owned(),
+                                );
+                            }
+                            nup_package_count = Some(nup.packages().len());
+                        }
+                        Err(err) => {
+                            issues.push(format!("failed to parse NUP TOC: {err}"));
+                        }
+                    }
+                } else {
+                    issues.push(format!(
+                        "expected NUP\\x01 magic at offset 0, found {:02x?}",
+                        &bytes[0..4]
+                    ));
+                }
+            }
+            "nro" => {
+                magic_valid = bytes.get(0x10..0x14) == Some(b"NRO0");
+                if !magic_valid {
+                    issues.push("missing NRO0 magic at offset 0x10".to_owned());
+                }
+            }
+            "nso" => {
+                magic_valid = &bytes[0..4] == b"NSO0";
+                if !magic_valid {
+                    issues.push("missing NSO0 magic at offset 0x0".to_owned());
+                }
+            }
+            _ => {
+                issues.push(format!("unrecognized ROM extension '.{ext}'"));
+            }
+        }
+    } else if file_size > 0 {
+        issues.push("ROM file is smaller than 4-byte container header".to_owned());
+    }
+
+    let mut keys = keys_dir
+        .and_then(|d| load_key_set(d).ok())
+        .unwrap_or_default();
+    let metadata = if file_size > 0 {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_package_metadata(path, bytes, &mut keys)
+        }))
+        .unwrap_or(None)
+    } else {
+        None
+    };
+
+    if let Some(ref meta) = metadata {
+        meta.format.clone_into(&mut format);
+    }
+
+    Ok(RomIntegrityReport {
+        path: path.to_path_buf(),
+        file_size,
+        format,
+        magic_valid,
+        toc_hash_valid,
+        nup_package_count,
+        metadata,
+        sha256_hex,
+        issues,
+    })
 }
 
 /// Memory-mapped or heap-owned read-only ROM backing buffer.
@@ -97,7 +291,7 @@ pub fn scan_game_library(dirs: &[PathBuf], keys_dir: Option<&Path>) -> Vec<Libra
 
     let mut candidates = Vec::new();
     for dir in dirs {
-        collect_rom_files(dir, 2, &mut candidates);
+        collect_rom_files(dir, 3, &mut candidates);
     }
     candidates.sort();
     candidates.dedup();
@@ -661,6 +855,8 @@ impl PreparedSession {
         boot_config.gpu_syncpoints = Some(gpu.syncpoints());
         boot_config.gpu_backend = Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
         boot_config.user_channel = Some(Arc::clone(&user_channel));
+        boot_config.gsv_video_decoder =
+            Some(ryujinx_hle::gsv_video::ffmpeg_gsv_video_decoder_factory());
 
         let host = ServiceHost::boot(boot_config);
         host.set_docked(config.docked_mode);
@@ -792,7 +988,7 @@ impl PreparedSession {
             host.set_program_data_storage(storage);
         }
 
-        let save_sizes = build_save_sizes(app.control.as_ref());
+        let save_sizes = build_save_sizes(app.control.as_ref(), title_id);
         let _ = host.bind_application(title_id, &save_sizes);
 
         // Attach Atmosphère Cheat Engine (`dmnt:cht`) when cheat definitions exist.
@@ -1246,9 +1442,12 @@ fn apply_vulkan_window_settings(vw: &VulkanWindow, config: &EmulatorConfig) {
     vw.set_scaling_filter_level(sharpness);
 }
 
-fn build_save_sizes(nacp: Option<&ryujinx_libhac::nacp::Nacp>) -> ApplicationSaveSizes {
+fn build_save_sizes(
+    nacp: Option<&ryujinx_libhac::nacp::Nacp>,
+    title_id: u64,
+) -> ApplicationSaveSizes {
     let to_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    nacp.map_or_else(ApplicationSaveSizes::default, |n| ApplicationSaveSizes {
+    let mut sizes = nacp.map_or_else(ApplicationSaveSizes::default, |n| ApplicationSaveSizes {
         save_data_owner_id: n.save_data_owner_id(),
         user_account_save_data_size: to_i64(n.user_account_save_data_size()),
         user_account_save_data_journal_size: to_i64(n.user_account_save_data_journal_size()),
@@ -1258,7 +1457,27 @@ fn build_save_sizes(nacp: Option<&ryujinx_libhac::nacp::Nacp>) -> ApplicationSav
         temporary_storage_size: to_i64(n.temporary_storage_size()),
         cache_storage_size: to_i64(n.cache_storage_size()),
         cache_storage_journal_size: to_i64(n.cache_storage_journal_size()),
-    })
+    });
+    // Switch 2 (`0x04...`) packages may omit or extend `control.nacp` fields;
+    // ensure temporary, device, and cache storage partitions exist up front.
+    if (title_id >> 56) == 0x04 {
+        if sizes.user_account_save_data_size == 0 {
+            sizes.user_account_save_data_size = 64 * 1024 * 1024;
+            sizes.user_account_save_data_journal_size = 32 * 1024 * 1024;
+        }
+        if sizes.temporary_storage_size == 0 {
+            sizes.temporary_storage_size = 64 * 1024 * 1024;
+        }
+        if sizes.device_save_data_size == 0 {
+            sizes.device_save_data_size = 16 * 1024 * 1024;
+            sizes.device_save_data_journal_size = 16 * 1024 * 1024;
+        }
+        if sizes.cache_storage_size == 0 {
+            sizes.cache_storage_size = 64 * 1024 * 1024;
+            sizes.cache_storage_journal_size = 16 * 1024 * 1024;
+        }
+    }
+    sizes
 }
 
 type LoadedRomBundle = (
@@ -1339,7 +1558,9 @@ fn load_rom_and_storage(
         }
     }
 
-    let sniffed = if base_bytes.get(0x100..0x104) == Some(b"HEAD") {
+    let sniffed = if base_bytes.get(0x0..0x4) == Some(b"NUP\x01") {
+        "nup"
+    } else if base_bytes.get(0x100..0x104) == Some(b"HEAD") {
         "xci"
     } else if base_bytes.get(0x10..0x14) == Some(b"NRO0") {
         "nro"
@@ -1352,6 +1573,7 @@ fn load_rom_and_storage(
     };
 
     let app = match sniffed {
+        "nup" => load_application_from_nup(base_bytes, 0)?,
         "nsp" => load_application_from_nsp_at_index(base_bytes, keys, 0, program_index).or_else(
             |nsp_err| {
                 load_application_from_nsz_at_index(base_bytes, keys, 0, program_index)
@@ -1369,6 +1591,8 @@ fn load_rom_and_storage(
         Some(Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&base_map))))
     } else if let Some(loc) = app.ncz_romfs.clone() {
         Some(Arc::new(NczRomFsStorage::new(loc, Arc::clone(&base_map))))
+    } else if let Some(loc) = app.nup_romfs.clone() {
+        Some(Arc::new(NupRomFsStorage::new(loc, Arc::clone(&base_map))))
     } else {
         app.slice_romfs.map(|(off, len)| {
             Arc::new(SliceRomFsStorage::new(off, len, Arc::clone(&base_map)))
@@ -1495,6 +1719,34 @@ mod tests {
         assert!((eff.res_scale - 1.5).abs() < 1e-5); // CLI beats per-game
         assert_eq!(backend, "vulkan"); // CLI beats per-game
         assert_eq!(audio, "cpal"); // global inherited
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_rom_package_validates_nso_magic_and_rejects_corrupt_header() {
+        let dir = std::env::temp_dir().join(format!("ryujinx_verify_rom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_nso = dir.join("homebrew.nso");
+        let mut nso_bytes = vec![0u8; 0x100];
+        nso_bytes[0..4].copy_from_slice(b"NSO0");
+        std::fs::write(&good_nso, &nso_bytes).unwrap();
+        let ok_rep = super::verify_rom_package(&good_nso, None).expect("verify nso");
+        assert!(
+            ok_rep.is_valid(),
+            "valid NSO header must pass: {:?}",
+            ok_rep.issues
+        );
+        assert_eq!(ok_rep.sha256_hex.len(), 64);
+
+        let bad_nup = dir.join("corrupt.nup");
+        std::fs::write(&bad_nup, b"BAD!0123456789abcdef").unwrap();
+        let bad_rep = super::verify_rom_package(&bad_nup, None).expect("verify corrupt nup");
+        assert!(!bad_rep.is_valid());
+        assert!(!bad_rep.magic_valid);
+        assert_ne!(bad_rep.issues, [] as [String; 0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
