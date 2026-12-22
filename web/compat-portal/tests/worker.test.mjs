@@ -76,4 +76,16 @@ test("SQL schema defines games, reports, rate_limits, and log expiration index",
     assert.ok(sql.includes("CREATE TABLE IF NOT EXISTS rate_limits"));
     assert.ok(sql.includes("log_expires_at"));
     assert.ok(sql.includes("idx_reports_log_expiry"));
+
+    const dumpSql = fs.readFileSync(
+        path.join(rootDir, "migrations", "0003_diagnostic_dumps.sql"),
+        "utf8"
+    );
+    assert.ok(dumpSql.includes("CREATE TABLE IF NOT EXISTS diagnostic_dumps"));
+    assert.ok(dumpSql.includes("panic_info"));
+    assert.ok(dumpSql.includes("idx_dumps_expires"));
+
+    const html = fs.readFileSync(path.join(rootDir, "public", "index.html"), "utf8");
+    assert.ok(html.includes("https://discord.gg/UJwzDaa5aY"));
+    assert.ok(html.includes('id="dumpModal"'));
 });

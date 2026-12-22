@@ -12,6 +12,7 @@
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases"><img src="https://img.shields.io/github/downloads/RandyNorthrup/ryujinx-rust/total?style=for-the-badge&logo=github&color=00D8FF" alt="Total Downloads" /></a>
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/releases/latest"><img src="https://img.shields.io/github/v/release/RandyNorthrup/ryujinx-rust?style=for-the-badge&color=00D8FF" alt="Latest Release" /></a>
   <a href="https://compat.switchemu.dev"><img src="https://img.shields.io/badge/Compat_DB-119%2F119_Verified-00E676?style=for-the-badge" alt="Live Compatibility Portal" /></a>
+  <a href="https://discord.gg/UJwzDaa5aY"><img src="https://img.shields.io/badge/Discord-Join_Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="SwitchEmu Discord Community" /></a>
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-1f6feb?style=for-the-badge" alt="MIT License" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.89%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.89+" /></a>
 </p>
@@ -25,6 +26,7 @@
 </p>
 
 <p align="center">
+  <a href="https://discord.gg/UJwzDaa5aY"><strong>Discord Community</strong></a> •
   <a href="https://compat.switchemu.dev"><strong>Compatibility Portal</strong></a> •
   <a href="https://switchemu.dev"><strong>Website</strong></a> •
   <a href="https://github.com/RandyNorthrup/ryujinx-rust/wiki"><strong>GitHub Wiki</strong></a> •
@@ -145,7 +147,7 @@ All screenshots below are captured directly inside active live 3D in-game stress
 - **CPU JIT (`armeilleure`)**: Full AArch64 + AArch32/Thumb decoders (including full ARM32/Thumb-2 VFP/NEON & `IT`-block exactness), SSA IR, two-tier Cranelift backend (compact Tier-0 for instant cold boot + optimizing Tier-1 background promotion), direct `CallConv::Tail` JIT-to-JIT chaining, lock-free `FastJitTable`, zero-cost default IEEE-754 FPCR sync, and ASLR-independent per-version **PPTC** disk caching (`RYUPPTC6`, merge-on-save & dirty skip).
 - **Maxwell & Ampere GPU & Shader Compiler (`ryujinx-graphics-*`)**: Maxwell/Ampere 3D/2D/Compute/DMA/I2M engines with lock-free 3D register batching, monomorphized `GPFifoProcessor`, batched multithreaded GAL command streaming, `O(log N)` zero-alloc interval lookups, 4-entry MRU buffer cache & sub-range UBO ring cache; **Vulkan** (`ash`, `VK_EXT_graphics_pipeline_library` parallel dual-stage fast-link, `VK_EXT_conditional_rendering` zero-stall occlusion predicates, `VK_KHR_push_descriptor`, `EDS1`/`EDS2`, cross-frame persistent Set 1/2/3 descriptor sets with exact per-handle reference tracking — **`0.33` allocs/frame**, per-submission `ResolvedBindings`, persistently-mapped `StagingRing`, `gpu-allocator`, persistent `vulkan_pso.bin`) and **OpenGL 4.6** GAL backends, Host1x, NVDEC (FFmpeg H.264/VP8/VP9/HEVC), hardware-accurate VIC, software ASTC/BCn decoders, and Maxwell-to-SPIR-V/GLSL compiler (**20,732 / 20,732 retail shaders, 100.00% pass**).
 - **Horizon OS & Kernel (`ryujinx-kernel`, `ryujinx-horizon`, `ryujinx-hle`)**: Preemptive 4-core scheduler with Horizon-exact `IDEAL_CORE_DONT_CARE` affinity masks, handle-validated `KAddressArbiter` condvar/mutex arbitration, `KPageTable`/`KTimeManager`/SVCs, **115+ registered HOS service ports** (up to Switch 1 Firmware **23.6.0** & Switch 2 Ounce Firmware), 7 HLE library applets, native `.nsp`, `.xci`, `.nsz`/`.ncz`, `.nup`, `.nro`, 2-level BucketTree BKTR/Sparse updates, DLC, Atmosphère ExeFS IPS / LayeredFS mods, live `F2`-reloadable cheats/PCHTXT, and built-in `--verify-rom` package integrity verification.
-- **Switch 2 Big Picture Mode, Desktop GUI & Compatibility Portal**: Controller-first **Switch 2 Big Picture Mode** (`--big-picture` / `F11`) alongside the classic `iced` 0.14 Desktop Library, 7-tab settings, per-title overrides, save ZIP backup & one-click external emulator migration (Ryujinx/Yuzu/Eden/Citron/Sudachi), Virtual Amiibo, all **20 locales (996 keys)**, live Vulkan performance HUD (`F3`), and built-in privacy-sanitized compatibility reporting directly to **[compat.switchemu.dev](https://compat.switchemu.dev)**.
+- **Switch 2 Big Picture Mode, Desktop GUI, Crash Dumps & Compatibility Portal**: Controller-first **Switch 2 Big Picture Mode** (`--big-picture` / `F11`) alongside the classic `iced` 0.14 Desktop Library, 7-tab settings, per-title overrides, save ZIP backup & one-click external emulator migration (Ryujinx/Yuzu/Eden/Citron/Sudachi), Virtual Amiibo, all **20 locales (996 keys)**, live Vulkan performance HUD (`F3`), automatic privacy-sanitized **crash & app diagnostic dumps** with one-click upload (`Support` tab / `--export-dump` / `--upload-dump`) + pre-filled GitHub Issue filing, and built-in community links to **[compat.switchemu.dev](https://compat.switchemu.dev)** and our **[Discord Community](https://discord.gg/UJwzDaa5aY)**.
 - **Audio, Input & Networking**: `cpal` native audio + WSOLA time-stretching + `libopus` (`hwopus`), `gilrs` P1–P8 gamepads + DSU/SDL3 motion + Joy-Con 2 Optical Mouse Mode (`F12`) + camera mouse-panning (`F7`), OS CSPRNG (`rustls`/`ring`), `rustls` TLS 1.2/1.3, and LAN LDN multiplayer.
 
 ---
@@ -247,6 +249,10 @@ cargo install --path . --locked
 # Verify ROM / NCA SHA-256 & container integrity before launching
 ./target/release/ryujinx-rust --verify-rom /path/to/game.nsp
 
+# Export or upload a privacy-sanitized crash / app diagnostic dump bundle
+./target/release/ryujinx-rust --export-dump
+./target/release/ryujinx-rust --upload-dump
+
 # Boot with explicit keys, firmware, and BKTR update NSP
 ./target/release/ryujinx-rust --keys /path/to/keys --firmware /path/to/firmware --update /path/to/update.nsp /path/to/game.nsp
 
@@ -283,7 +289,9 @@ Every commit, branch, release tag, and wiki edit is mirrored automatically acros
 
 ## Documentation & Community
 
-- **[Compatibility Portal](https://compat.switchemu.dev)** — Search all 119 Switch 1 & Switch 2 titles, inspect live screenshots, and submit community test results
+- **[Discord Community](https://discord.gg/UJwzDaa5aY)** — Live setup help (`#support`), Switch 2 discussion (`#switch-2-discussion`), compatibility chat, `#bug-reports`, `#crash-dumps`, and `#development`
+- **[Compatibility Portal](https://compat.switchemu.dev)** — Search all 119 Switch 1 & Switch 2 titles, inspect live screenshots, view uploaded diagnostic dumps, and submit community test results
+- **[Report a Bug or Crash Dump](https://github.com/RandyNorthrup/ryujinx-rust/issues/new/choose)** — Or click **Support** inside SwitchEmu (or `BUG` in Big Picture Mode) to upload a privacy-sanitized diagnostic bundle and open a pre-filled GitHub Issue
 - **[Wiki Home](https://github.com/RandyNorthrup/ryujinx-rust/wiki)** ([Self-Hosted Mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust/wiki)) — Setup, Controls, Tuning, Compatibility & Troubleshooting
 - **[Architecture](docs/ARCHITECTURE.md)** & **[Assurance Case](docs/ASSURANCE_CASE.md)** — Crate topology, trust boundaries, threat model & security review log
 - **[Contributing Guide](CONTRIBUTING.md)** — DCO 1.1 (`git commit -s`), testing, code review, SPDX headers & [`good first issue`](https://github.com/RandyNorthrup/ryujinx-rust/labels/good%20first%20issue) starter tasks

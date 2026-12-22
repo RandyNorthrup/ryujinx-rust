@@ -19,6 +19,7 @@ mod big_picture;
 mod cli;
 mod compat_report;
 mod config;
+mod crash_report;
 mod discord;
 mod emulator;
 mod gui;

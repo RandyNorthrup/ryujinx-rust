@@ -1,0 +1,44 @@
+name: Crash Dump / App Hang Report
+description: Submit a captured panic crash dump, hard crash, or application freeze with a diagnostic bundle
+labels: ["bug", "crash"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        SwitchEmu automatically captures privacy-sanitized crash dumps under `<data-dir>/crash_dumps/` whenever a panic occurs.
+        - **Fastest submission:** Open **SwitchEmu → Support → Upload Dump & Get Ref ID** (or run `ryujinx-rust --upload-dump`) and paste the `DUMP-...` reference below, or drag-and-drop your exported `switchemu_dump_*.zip`.
+        - **Live crash triage:** Share your Dump Reference ID in `#crash-dumps` on our [SwitchEmu Discord Community](https://discord.gg/UJwzDaa5aY).
+  - type: input
+    id: title_info
+    attributes:
+      label: Affected Game Title / Subsystem
+      placeholder: "e.g., Zelda: Ocarina of Time (Switch 2) (0400486024dec000) or Launcher"
+    validations:
+      required: true
+  - type: input
+    id: dump_id
+    attributes:
+      label: Diagnostic Dump Reference ID
+      description: From SwitchEmu → Support → Upload Dump & Get Ref ID (or `--upload-dump`).
+      placeholder: "e.g., DUMP-20261222-A1B2C3 (https://compat.switchemu.dev/?dump=DUMP-20261222-A1B2C3)"
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: What were you doing right before the crash?
+      description: Scene, action, or setting toggled right before the crash or freeze.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, CPU, GPU + driver, SwitchEmu version, and Switch 1 / Switch 2 console family.
+    validations:
+      required: true
+  - type: textarea
+    id: backtrace
+    attributes:
+      label: Captured Crash Backtrace / Attached Dump ZIP
+      description: Paste the sanitized panic message/backtrace or drag-and-drop `switchemu_dump_*.zip` (never attach keys, firmware, or ROMs).

@@ -51,6 +51,12 @@ use crate::config::{
     RES_SCALE_PRESETS, VramUsageModeConfig, install_firmware, install_keys, install_mod_zip,
     sanitize_dram_size_gib, sanitize_res_scale,
 };
+use crate::crash_report::{
+    CrashDumpRecord, DIAGNOSTIC_DUMP_API_URL, DISCORD_INVITE_URL, DiagnosticDumpBundle,
+    DiagnosticDumpKind, GITHUB_ISSUES_URL, GITHUB_REPO_URL, UploadedDumpReceipt, WEBSITE_URL,
+    WIKI_URL, clear_pending_crash_marker, crash_dumps_dir, list_local_dumps,
+    load_pending_crash_dump,
+};
 use crate::emulator::{LibraryEntry, scan_game_library, verify_rom_package};
 use crate::locale::{LocaleKey, LocaleManager, SUPPORTED_LOCALES};
 use crate::save_manager::{
@@ -79,6 +85,7 @@ enum Tab {
     Input,
     Content,
     Profiles,
+    Support,
 }
 
 /// Sub-tab inside the Settings panel.
@@ -650,6 +657,19 @@ enum Message {
     // Switch 2 Joy-Con 2 mouse, ROM integrity, compatibility portal & Big Picture Mode
     ToggleJoycon2Mouse(bool),
     OpenCompatPortal,
+    OpenExternalUrl(&'static str),
+    OpenUploadedDumpUrl,
+    OpenSupportForTitle(Option<usize>),
+    SupportKindSelected(DiagnosticDumpKind),
+    SupportTitleSelected(String),
+    SupportSummaryChanged(String),
+    SupportIncludeLogsToggled(bool),
+    SupportIncludeCrashToggled(bool),
+    UploadDiagnosticDump,
+    ExportDiagnosticDumpZip,
+    FileGitHubIssuePrefilled,
+    DismissPendingCrash,
+    RefreshLocalDumps,
     VerifyTitleRom(usize),
     SubmitCompatReport(usize),
     ExportCompatReport(usize),
@@ -662,6 +682,7 @@ enum Message {
     GlobalKeyEvent(iced::keyboard::Event),
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct RyujinxGui {
     data_dir: PathBuf,
     cli_keys: Option<PathBuf>,
@@ -688,6 +709,16 @@ struct RyujinxGui {
     gamepad_driver: Option<GilrsGamepadDriver>,
     gamepad_nav: GamepadNavigator,
     last_verify_summary: Option<String>,
+    // In-app Bug Report, Crash Dump & Community Support state
+    pending_crash: Option<(PathBuf, CrashDumpRecord)>,
+    support_kind: DiagnosticDumpKind,
+    support_title_label: String,
+    support_summary: String,
+    support_include_logs: bool,
+    support_include_crash: bool,
+    last_uploaded_dump: Option<UploadedDumpReceipt>,
+    last_exported_dump_path: Option<PathBuf>,
+    local_dumps: Vec<PathBuf>,
     status: String,
 }
 
@@ -712,6 +743,9 @@ impl RyujinxGui {
                 audio_output_devices.push(dev);
             }
         }
+        let pending_crash = load_pending_crash_dump(&data_dir);
+        let has_crash = pending_crash.is_some();
+        let local_dumps = list_local_dumps(&data_dir);
         let mut gui = Self {
             data_dir,
             cli_keys,
@@ -738,6 +772,19 @@ impl RyujinxGui {
             gamepad_driver: GilrsGamepadDriver::new().ok(),
             gamepad_nav: GamepadNavigator::default(),
             last_verify_summary: None,
+            pending_crash,
+            support_kind: if has_crash {
+                DiagnosticDumpKind::CrashDump
+            } else {
+                DiagnosticDumpKind::BugReport
+            },
+            support_title_label: "General / Application / Launcher".to_owned(),
+            support_summary: String::new(),
+            support_include_logs: true,
+            support_include_crash: has_crash,
+            last_uploaded_dump: None,
+            last_exported_dump_path: None,
+            local_dumps,
             status: "Ready".to_owned(),
         };
         gui.refresh_library();
@@ -1500,6 +1547,104 @@ impl RyujinxGui {
                 Ok(()) => self.status = format!("Opened {COMPAT_PORTAL_URL}"),
                 Err(err) => self.status = format!("Portal URL: {COMPAT_PORTAL_URL} ({err})"),
             },
+            Message::OpenExternalUrl(url) => match open_url_in_browser(url) {
+                Ok(()) => self.status = format!("Opened {url}"),
+                Err(err) => self.status = format!("URL: {url} ({err})"),
+            },
+            Message::OpenUploadedDumpUrl => {
+                if let Some(ref receipt) = self.last_uploaded_dump {
+                    match open_url_in_browser(&receipt.view_url) {
+                        Ok(()) => self.status = format!("Opened dump {}", receipt.dump_id),
+                        Err(err) => {
+                            self.status = format!("Dump URL: {} ({err})", receipt.view_url);
+                        }
+                    }
+                }
+            }
+            Message::OpenSupportForTitle(opt_idx) => {
+                self.big_picture_mode = false;
+                self.tab = Tab::Support;
+                self.local_dumps = list_local_dumps(&self.data_dir);
+                if let Some(idx) = opt_idx {
+                    if let Some(entry) = self.games.get(idx) {
+                        self.support_title_label =
+                            format!("{} ({:016x})", entry.meta.name, entry.meta.title_id);
+                    }
+                }
+            }
+            Message::SupportKindSelected(kind) => {
+                self.support_kind = kind;
+            }
+            Message::SupportTitleSelected(label) => {
+                self.support_title_label = label;
+            }
+            Message::SupportSummaryChanged(text) => {
+                self.support_summary = text;
+            }
+            Message::SupportIncludeLogsToggled(v) => {
+                self.support_include_logs = v;
+            }
+            Message::SupportIncludeCrashToggled(v) => {
+                self.support_include_crash = v;
+            }
+            Message::UploadDiagnosticDump => {
+                let bundle = self.build_active_diagnostic_bundle();
+                match bundle.upload_to_portal(DIAGNOSTIC_DUMP_API_URL) {
+                    Ok(receipt) => {
+                        let msg = format!(
+                            "Uploaded sanitized dump {} (valid until {})",
+                            receipt.dump_id, receipt.expires_at
+                        );
+                        self.last_uploaded_dump = Some(receipt);
+                        clear_pending_crash_marker(&self.data_dir);
+                        self.pending_crash = None;
+                        self.status = msg;
+                    }
+                    Err(err) => {
+                        self.status = format!(
+                            "Dump upload failed ({err}) — use Export Dump Bundle (.zip) to attach manually"
+                        );
+                    }
+                }
+            }
+            Message::ExportDiagnosticDumpZip => {
+                let bundle = self.build_active_diagnostic_bundle();
+                match bundle.export_zip(&self.data_dir, None) {
+                    Ok(path) => {
+                        self.status =
+                            format!("Exported sanitized diagnostic dump to {}", path.display());
+                        self.last_exported_dump_path = Some(path);
+                        self.local_dumps = list_local_dumps(&self.data_dir);
+                    }
+                    Err(err) => {
+                        self.status = format!("Failed to export dump bundle: {err}");
+                    }
+                }
+            }
+            Message::FileGitHubIssuePrefilled => {
+                let bundle = self.build_active_diagnostic_bundle();
+                let url = bundle.github_issue_url(self.last_uploaded_dump.as_ref());
+                match open_url_in_browser(&url) {
+                    Ok(()) => {
+                        "Opened pre-filled GitHub Issue form in browser"
+                            .clone_into(&mut self.status);
+                    }
+                    Err(err) => {
+                        self.status = format!("GitHub Issue URL failed ({err})");
+                    }
+                }
+            }
+            Message::DismissPendingCrash => {
+                clear_pending_crash_marker(&self.data_dir);
+                self.pending_crash = None;
+                self.support_include_crash = false;
+                "Cleared pending crash notification (dump remains in crash_dumps/)"
+                    .clone_into(&mut self.status);
+            }
+            Message::RefreshLocalDumps => {
+                self.local_dumps = list_local_dumps(&self.data_dir);
+                self.status = format!("Found {} local dump file(s)", self.local_dumps.len());
+            }
             Message::VerifyTitleRom(idx) => {
                 self.verify_title_by_index(idx);
             }
@@ -1711,6 +1856,24 @@ impl RyujinxGui {
                 let _ = open_url_in_browser(COMPAT_PORTAL_URL);
                 self.big_picture.banner = Some(format!("Opened {COMPAT_PORTAL_URL}"));
             }
+            BigPictureCommand::OpenBugReport(opt_idx) => {
+                self.big_picture_mode = false;
+                self.big_picture.overlay = BigPictureOverlay::None;
+                self.tab = Tab::Support;
+                self.local_dumps = list_local_dumps(&self.data_dir);
+                if let Some(idx) = opt_idx {
+                    if let Some(entry) = self.games.get(idx) {
+                        self.support_title_label =
+                            format!("{} ({:016x})", entry.meta.name, entry.meta.title_id);
+                    }
+                }
+                "Opened Bug Report & Crash Dump Center".clone_into(&mut self.status);
+            }
+            BigPictureCommand::OpenDiscordCommunity => {
+                let _ = open_url_in_browser(DISCORD_INVITE_URL);
+                self.big_picture.banner =
+                    Some(format!("Opened SwitchEmu Discord ({DISCORD_INVITE_URL})"));
+            }
             BigPictureCommand::ManageTitleDesktop(idx) => {
                 self.big_picture_mode = false;
                 if idx < self.games.len() {
@@ -1827,6 +1990,14 @@ impl RyujinxGui {
             self.nav_button("Input".to_owned(), Tab::Input),
             self.nav_button("Content".to_owned(), Tab::Content),
             self.nav_button("Profiles".to_owned(), Tab::Profiles),
+            self.nav_button(
+                if self.pending_crash.is_some() {
+                    "Support (!)".to_owned()
+                } else {
+                    "Support".to_owned()
+                },
+                Tab::Support,
+            ),
             container(row![]).width(Length::Fill),
             button(text("Big Picture").size(13))
                 .style(button::secondary)
@@ -1834,6 +2005,9 @@ impl RyujinxGui {
             button(text("Compat DB").size(13))
                 .style(button::secondary)
                 .on_press(Message::OpenCompatPortal),
+            button(text("Discord").size(13))
+                .style(button::secondary)
+                .on_press(Message::OpenExternalUrl(DISCORD_INVITE_URL)),
             button(text("Open ROM...").size(13))
                 .style(button::primary)
                 .on_press(Message::OpenSingleRom),
@@ -1867,6 +2041,7 @@ impl RyujinxGui {
             Tab::Input => self.view_input(),
             Tab::Content => self.view_content(),
             Tab::Profiles => self.view_profiles(),
+            Tab::Support => self.view_support(),
         };
 
         let keys_ok = self
@@ -1927,26 +2102,58 @@ impl RyujinxGui {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        container(
-            column![
-                container(nav)
-                    .padding([10, 14])
-                    .width(Length::Fill)
-                    .style(Self::bar_style),
+        let mut root_col = column![
+            container(nav)
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(Self::bar_style),
+        ]
+        .spacing(0);
+
+        if let Some((_, ref crash)) = self.pending_crash {
+            let crash_banner = container(
+                row![
+                    text(format!(
+                        "Previous crash dump captured ({}): {}",
+                        crash.created_at,
+                        crash.panic_message.chars().take(90).collect::<String>()
+                    ))
+                    .size(13)
+                    .width(Length::Fill),
+                    button(text("Review & Send Crash Dump").size(12))
+                        .style(button::primary)
+                        .on_press(Message::OpenSupportForTitle(None)),
+                    button(text("Dismiss").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::DismissPendingCrash),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .width(Length::Fill)
+            .style(Self::warn_badge_style);
+            root_col = root_col.push(crash_banner);
+        }
+
+        root_col = root_col
+            .push(
                 container(body)
                     .padding(14)
                     .width(Length::Fill)
                     .height(Length::Fill),
+            )
+            .push(
                 container(footer)
                     .padding([8, 14])
                     .width(Length::Fill)
                     .style(Self::bar_style),
-            ]
-            .spacing(0),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+            );
+
+        container(root_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
@@ -3098,6 +3305,9 @@ impl RyujinxGui {
                 button(text("Export Report JSON").size(12))
                     .style(button::secondary)
                     .on_press(Message::ExportCompatReport(idx)),
+                button(text("Report Bug / Dump").size(12))
+                    .style(button::danger)
+                    .on_press(Message::OpenSupportForTitle(Some(idx))),
                 button(text("Open Compat DB").size(12))
                     .style(button::secondary)
                     .on_press(Message::OpenCompatPortal),
@@ -3861,12 +4071,27 @@ impl RyujinxGui {
                 image(self.brand_logo.clone()).width(88).height(88),
                 column![
                     text(format!("SwitchEmu (ryujinx-rust) v{}", env!("CARGO_PKG_VERSION"))).size(18),
-                    text("High-performance Nintendo Switch emulator written in Rust -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell GPU + SPIR-V/GLSL shader translator, Vulkan (GPL fast-link) & OpenGL GAL backends, Horizon HOS kernel/services, Atmosphère cheats/PCHTXT, Virtual Amiibo, DSU/SDL3 motion, audio renderer (REV1-15), and native NSP/XCI/NSZ/NRO/BKTR loader.")
+                    text("High-performance Nintendo Switch & Switch 2 (Ounce) emulator written in Rust -- ARMeilleure AArch64/AArch32 JIT with PPTC, Maxwell & Ampere (T239) GPU + SPIR-V/GLSL shader translator, Vulkan (GPL fast-link & persistent descriptors) & OpenGL GAL backends, Switch 2 Big Picture UI, Horizon HOS kernel/services, Atmosphère cheats/PCHTXT, Virtual Amiibo, Joy-Con 2 Optical Mouse, and native NSP/XCI/NSZ/NUP/NRO/BKTR loader.")
                         .size(13)
                         .color(self.muted_text_color()),
-                    text("Website: https://switchemu.dev  |  Mirror: https://git.switchemu.dev/RandyNorthrup/ryujinx-rust  |  GitHub: https://github.com/RandyNorthrup/ryujinx-rust  |  License: MIT")
+                    text(format!("Website: {WEBSITE_URL}  |  Compat DB: {COMPAT_PORTAL_URL}  |  Discord: {DISCORD_INVITE_URL}  |  License: MIT"))
                         .size(12)
                         .color(self.muted_text_color()),
+                    row![
+                        button(text("Join Discord Community").size(12))
+                            .style(button::primary)
+                            .on_press(Message::OpenExternalUrl(DISCORD_INVITE_URL)),
+                        button(text("Report Bug / Crash Dump").size(12))
+                            .style(button::danger)
+                            .on_press(Message::OpenSupportForTitle(None)),
+                        button(text("Compatibility DB").size(12))
+                            .style(button::secondary)
+                            .on_press(Message::OpenCompatPortal),
+                        button(text("GitHub Repo").size(12))
+                            .style(button::secondary)
+                            .on_press(Message::OpenExternalUrl(GITHUB_REPO_URL)),
+                    ]
+                    .spacing(8),
                 ]
                 .spacing(6),
             ]
@@ -3887,6 +4112,252 @@ impl RyujinxGui {
             ]
             .spacing(12)
             .padding(iced::Padding::new(0.0).right(14.0)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn selected_support_entry(&self) -> Option<&LibraryEntry> {
+        self.games.iter().find(|entry| {
+            format!("{} ({:016x})", entry.meta.name, entry.meta.title_id)
+                == self.support_title_label
+        })
+    }
+
+    fn build_active_diagnostic_bundle(&self) -> DiagnosticDumpBundle {
+        let entry = self.selected_support_entry();
+        let crash = if self.support_include_crash {
+            self.pending_crash.as_ref().map(|(_, rec)| rec)
+        } else {
+            None
+        };
+        DiagnosticDumpBundle::build(
+            self.support_kind,
+            &self.config,
+            &self.data_dir,
+            entry,
+            &self.support_summary,
+            self.support_include_logs,
+            crash,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn view_support(&self) -> Element<'_, Message> {
+        let community_card = container(
+            column![
+                text("SwitchEmu Community & Official Support").size(18),
+                text("Join our official Discord community for live help, Switch 2 testing, compatibility discussions, and crash dump triage — or browse our live Compatibility Database and Wiki.")
+                    .size(13)
+                    .color(self.muted_text_color()),
+                row![
+                    button(text("Join Discord Community").size(13))
+                        .style(button::primary)
+                        .on_press(Message::OpenExternalUrl(DISCORD_INVITE_URL)),
+                    button(text("Compatibility Portal").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenCompatPortal),
+                    button(text("GitHub Issues").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenExternalUrl(GITHUB_ISSUES_URL)),
+                    button(text("Documentation Wiki").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenExternalUrl(WIKI_URL)),
+                    button(text("switchemu.dev").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::OpenExternalUrl(WEBSITE_URL)),
+                ]
+                .spacing(8),
+                text(format!("Permanent Discord Invite: {DISCORD_INVITE_URL}"))
+                    .size(12)
+                    .color(self.muted_text_color()),
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(Self::card_style);
+
+        let mut title_options = vec!["General / Application / Launcher".to_owned()];
+        for entry in &self.games {
+            title_options.push(format!(
+                "{} ({:016x})",
+                entry.meta.name, entry.meta.title_id
+            ));
+        }
+
+        let mut report_col = column![
+            text("File Bug Report & Send Crash / App Diagnostic Dump").size(18),
+            text("Automatically strips usernames, local paths, prod.keys/title.keys, firmware, ROMs, and saves before exporting or uploading. Uploaded dumps auto-expire after 30 days.")
+                .size(12)
+                .color(self.muted_text_color()),
+            row![
+                column![
+                    text("Report Category").size(13),
+                    pick_list(
+                        DiagnosticDumpKind::ALL,
+                        Some(self.support_kind),
+                        Message::SupportKindSelected,
+                    ),
+                ]
+                .spacing(4),
+                column![
+                    text("Affected Title (optional)").size(13),
+                    pick_list(
+                        title_options,
+                        Some(self.support_title_label.clone()),
+                        Message::SupportTitleSelected,
+                    ),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            text("What happened? (Steps to reproduce, glitch details, or crash context)").size(13),
+            text_input(
+                "Describe the bug, crash, or performance issue (no personal paths needed)...",
+                &self.support_summary,
+            )
+            .on_input(Message::SupportSummaryChanged)
+            .padding(8),
+            checkbox(self.support_include_logs)
+                .label("Include privacy-sanitized Config.json & recent session log tail")
+                .on_toggle(Message::SupportIncludeLogsToggled),
+        ]
+        .spacing(10);
+
+        if let Some((ref crash_path, ref crash)) = self.pending_crash {
+            report_col = report_col.push(
+                checkbox(self.support_include_crash)
+                    .label(format!(
+                        "Attach captured crash dump ({}: {})",
+                        crash.created_at,
+                        crash.panic_message.chars().take(80).collect::<String>()
+                    ))
+                    .on_toggle(Message::SupportIncludeCrashToggled),
+            );
+            report_col = report_col.push(
+                text(format!("Pending crash file: {}", crash_path.display()))
+                    .size(12)
+                    .color(self.muted_text_color()),
+            );
+        }
+
+        report_col = report_col.push(
+            row![
+                button(text("Upload Dump & Get Ref ID").size(13))
+                    .style(button::primary)
+                    .on_press(Message::UploadDiagnosticDump),
+                button(text("File Issue on GitHub (Pre-filled)").size(13))
+                    .style(button::danger)
+                    .on_press(Message::FileGitHubIssuePrefilled),
+                button(text("Export Dump Bundle (.zip)").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::ExportDiagnosticDumpZip),
+                button(text("Open Dumps Folder").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::OpenFolder(crash_dumps_dir(&self.data_dir))),
+            ]
+            .spacing(8),
+        );
+
+        if let Some(ref receipt) = self.last_uploaded_dump {
+            report_col = report_col.push(
+                container(
+                    row![
+                        column![
+                            text(format!("Uploaded Dump Reference ID: {}", receipt.dump_id)).size(14),
+                            text(format!(
+                                "Viewer: {}  |  Auto-expires: {}  (automatically attached when you click File Issue on GitHub)",
+                                receipt.view_url, receipt.expires_at
+                            ))
+                            .size(12)
+                            .color(self.muted_text_color()),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        button(text("Open in Portal").size(12))
+                            .style(button::primary)
+                            .on_press(Message::OpenUploadedDumpUrl),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(Self::ok_badge_style),
+            );
+        }
+
+        if let Some(ref zip_path) = self.last_exported_dump_path {
+            report_col = report_col.push(
+                text(format!(
+                    "Latest exported ZIP bundle: {} (attach directly to GitHub Issues or Discord #crash-dumps)",
+                    zip_path.display()
+                ))
+                .size(12)
+                .color(self.muted_text_color()),
+            );
+        }
+
+        let report_card = container(report_col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(Self::card_style);
+
+        let dumps_dir = crash_dumps_dir(&self.data_dir);
+        let mut local_col = column![
+            row![
+                text("Local Crash & Diagnostic Dumps")
+                    .size(16)
+                    .width(Length::Fill),
+                button(text("Refresh").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::RefreshLocalDumps),
+                button(text("Open Folder").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::OpenFolder(dumps_dir.clone())),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(dumps_dir.display().to_string())
+                .size(12)
+                .color(self.muted_text_color()),
+        ]
+        .spacing(6);
+
+        if self.local_dumps.is_empty() {
+            local_col = local_col.push(
+                text("No local crash dumps or exported diagnostic bundles yet — everything has run cleanly!")
+                    .size(13)
+                    .color(self.muted_text_color()),
+            );
+        } else {
+            for dump_path in &self.local_dumps {
+                let name = dump_path.file_name().map_or_else(
+                    || dump_path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let size = std::fs::metadata(dump_path).map_or(0, |m| m.len());
+                local_col = local_col.push(
+                    text(format!("• {name}  ({})", format_bytes(size)))
+                        .size(12)
+                        .color(self.muted_text_color()),
+                );
+            }
+        }
+
+        let local_card = container(local_col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(Self::card_style);
+
+        scrollable(
+            column![community_card, report_card, local_card]
+                .spacing(12)
+                .padding(iced::Padding::new(0.0).right(14.0)),
         )
         .width(Length::Fill)
         .height(Length::Fill)

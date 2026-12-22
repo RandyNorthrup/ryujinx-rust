@@ -433,6 +433,7 @@
             if (ev.key === "Escape") {
                 closeModal("detailModal");
                 closeModal("submitModal");
+                closeModal("dumpModal");
             }
         });
 
@@ -523,6 +524,54 @@
                 res_scale: qs.get("res_scale") || "1.0",
                 fps: qs.get("fps") || "",
             });
+        }
+
+        // Support deep-linked Diagnostic / Crash Dump viewer (?dump=DUMP-YYYYMMDD-XXXXXX)
+        const dumpParam = qs.get("dump");
+        if (dumpParam) {
+            openDumpViewer(dumpParam);
+        }
+    }
+
+    async function openDumpViewer(dumpId) {
+        $("dumpModalTitle").textContent = `Diagnostic Dump ${dumpId}`;
+        $("dumpModalSub").textContent = "Loading sanitized dump bundle…";
+        $("dumpModalBody").innerHTML = `<p class="muted">Fetching dump metadata…</p>`;
+        openModal("dumpModal");
+
+        try {
+            const res = await fetch(`/api/dumps/${encodeURIComponent(dumpId)}`);
+            const data = await res.json();
+            if (!res.ok || !data.dump) {
+                $("dumpModalSub").textContent = "Not found or expired";
+                $("dumpModalBody").innerHTML = `<p class="muted">${esc(data.error || "This diagnostic dump has expired or does not exist.")}</p>`;
+                return;
+            }
+            const d = data.dump;
+            $("dumpModalTitle").textContent = `${d.id} — ${d.kind.replace(/_/g, " ").toUpperCase()}`;
+            $("dumpModalSub").textContent = `SwitchEmu v${d.emulator_version} • ${d.os} (${d.cpu_arch || "x86_64"}) • ${d.gpu_model} • Created ${d.created_at} • Expires ${d.expires_at}`;
+
+            const issueUrl = `https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=${encodeURIComponent(d.kind === "crash_dump" ? "crash_dump.yml" : "bug_report.yml")}&dump_id=${encodeURIComponent(`${d.id} (${window.location.origin}/?dump=${d.id})`)}&title_info=${encodeURIComponent(d.title_name ? `${d.title_name} (${d.title_id})` : "SwitchEmu Application")}`;
+
+            $("dumpModalBody").innerHTML = `
+                <div class="telemetry-grid">
+                    <div class="tele-cell"><div class="tele-k">Console</div><div class="tele-v">${esc(d.console)}</div></div>
+                    <div class="tele-cell"><div class="tele-k">Title</div><div class="tele-v">${esc(d.title_name || "Application / Launcher")}</div></div>
+                    <div class="tele-cell"><div class="tele-k">Title ID</div><div class="tele-v">${esc(d.title_id || "—")}</div></div>
+                    <div class="tele-cell"><div class="tele-k">Backend</div><div class="tele-v">${esc(d.graphics_backend || "Vulkan")}</div></div>
+                </div>
+                ${d.summary ? `<p><strong>Summary:</strong> ${esc(d.summary)}</p>` : ""}
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;">
+                    <a class="btn btn-primary" href="${esc(issueUrl)}" target="_blank" rel="noopener">File GitHub Issue with This Dump</a>
+                    <a class="btn btn-ghost" href="https://discord.gg/UJwzDaa5aY" target="_blank" rel="noopener">Discuss in Discord (#crash-dumps)</a>
+                </div>
+                ${d.panic_info ? `<details open style="margin-top:10px;"><summary><strong>Captured Panic / Backtrace</strong></summary><pre class="log-preview">${esc(d.panic_info)}</pre></details>` : ""}
+                ${d.sanitized_config ? `<details style="margin-top:10px;"><summary><strong>Sanitized Config.json</strong></summary><pre class="log-preview">${esc(d.sanitized_config)}</pre></details>` : ""}
+                ${d.sanitized_log ? `<details style="margin-top:10px;"><summary><strong>Sanitized Session Log Tail</strong></summary><pre class="log-preview">${esc(d.sanitized_log)}</pre></details>` : ""}
+            `;
+        } catch (err) {
+            $("dumpModalSub").textContent = "Error loading dump";
+            $("dumpModalBody").innerHTML = `<p class="muted">Failed to fetch dump: ${esc(err)}</p>`;
         }
     }
 

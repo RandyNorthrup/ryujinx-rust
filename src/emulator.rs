@@ -723,6 +723,19 @@ impl PreparedSession {
                 },
                 |t| t.name.clone(),
             );
+        let rom_ext = opts
+            .rom_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        crate::crash_report::set_active_session_context(
+            Some(title_id),
+            Some(&title_name),
+            Some(crate::compat_report::ConsoleFamily::detect(
+                title_id, rom_ext,
+            )),
+            Some(&effective_backend),
+        );
 
         let dram_gib = sanitize_dram_size_gib(config.dram_size_gib);
         let rtc_offset_secs = if config.match_system_time {

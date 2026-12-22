@@ -387,7 +387,9 @@ fn redact_long_hex_secrets(line: &str) -> String {
     out
 }
 
-fn host_os_label() -> String {
+/// Returns a short display label for the host operating system.
+#[must_use]
+pub fn host_os_label() -> String {
     match std::env::consts::OS {
         "windows" => "Windows".to_owned(),
         "linux" => "Linux".to_owned(),
@@ -396,7 +398,9 @@ fn host_os_label() -> String {
     }
 }
 
-fn detect_host_gpu_label() -> String {
+/// Returns a best-effort host GPU description string.
+#[must_use]
+pub fn detect_host_gpu_label() -> String {
     if let Ok(env_gpu) = std::env::var("SWITCHEMU_GPU_NAME") {
         let trimmed = env_gpu.trim();
         if !trimmed.is_empty() {
@@ -442,10 +446,16 @@ pub fn percent_encode(input: &str) -> String {
 ///
 /// Returns an error if spawning the OS URL launcher fails.
 pub fn open_url_in_browser(url: &str) -> Result<()> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        anyhow::bail!("refusing to open non-HTTP(S) URL in browser");
+    }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        // Use rundll32 FileProtocolHandler rather than `cmd /C start` so query
+        // strings containing `&` (e.g., pre-filled GitHub Issue & Portal URLs)
+        // are never truncated by cmd.exe metacharacter parsing.
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .with_context(|| format!("launch browser for {url}"))?;
     }

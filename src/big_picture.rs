@@ -106,6 +106,10 @@ pub enum DockItem {
     CompatDb,
     /// Submit a privacy-sanitized compatibility report for the focused title.
     Report,
+    /// Open Bug Report & Crash / App Dump center for the focused title.
+    BugReport,
+    /// Open the official `SwitchEmu` Discord community in the browser.
+    Discord,
     /// Open Quick Settings overlay.
     Settings,
     /// Open Controllers overlay.
@@ -125,6 +129,8 @@ impl DockItem {
         Self::Favorites,
         Self::CompatDb,
         Self::Report,
+        Self::BugReport,
+        Self::Discord,
         Self::Settings,
         Self::Controllers,
         Self::Refresh,
@@ -141,6 +147,8 @@ impl DockItem {
             Self::Favorites => "FAV",
             Self::CompatDb => "DB",
             Self::Report => "RPT",
+            Self::BugReport => "BUG",
+            Self::Discord => "DSC",
             Self::Settings => "SET",
             Self::Controllers => "PAD",
             Self::Refresh => "UPD",
@@ -158,6 +166,8 @@ impl DockItem {
             Self::Favorites => "Favorites",
             Self::CompatDb => "Compatibility Database",
             Self::Report => "Submit Compat Report",
+            Self::BugReport => "Bug Report & Crash Dump",
+            Self::Discord => "Discord Community",
             Self::Settings => "Quick Settings",
             Self::Controllers => "Controllers",
             Self::Refresh => "Rescan Library",
@@ -175,6 +185,8 @@ impl DockItem {
             Self::Favorites => Color::from_rgb(0.98, 0.75, 0.14),
             Self::CompatDb => Color::from_rgb(0.18, 0.80, 0.56),
             Self::Report => Color::from_rgb(0.42, 0.56, 0.98),
+            Self::BugReport => Color::from_rgb(0.98, 0.45, 0.24),
+            Self::Discord => Color::from_rgb(0.35, 0.40, 0.95),
             Self::Settings => Color::from_rgb(0.62, 0.68, 0.78),
             Self::Controllers => Color::from_rgb(0.68, 0.44, 0.98),
             Self::DesktopMode => Color::from_rgb(0.32, 0.82, 0.92),
@@ -247,6 +259,10 @@ pub enum BigPictureCommand {
     ExportCompatReport(usize),
     /// Open the `SwitchEmu` Compatibility Database portal homepage.
     OpenCompatDb,
+    /// Open the Bug Report & Crash Dump center (optionally pre-selecting library index `Option<usize>`).
+    OpenBugReport(Option<usize>),
+    /// Open the official `SwitchEmu` Discord community invite URL in the browser.
+    OpenDiscordCommunity,
     /// Switch to Desktop Properties tab for library index `usize`.
     ManageTitleDesktop(usize),
     /// Toggle Docked vs Handheld console mode.
@@ -270,7 +286,7 @@ pub enum BigPictureCommand {
 }
 
 /// Number of selectable rows inside the Game Options overlay.
-const GAME_OPTIONS_COUNT: usize = 7;
+const GAME_OPTIONS_COUNT: usize = 8;
 /// Number of selectable rows inside the Quick Settings overlay.
 const QUICK_SETTINGS_COUNT: usize = 8;
 
@@ -508,6 +524,10 @@ impl BigPictureState {
                 .copied()
                 .map(BigPictureCommand::SubmitCompatReport)
                 .or(Some(BigPictureCommand::OpenCompatDb)),
+            DockItem::BugReport => Some(BigPictureCommand::OpenBugReport(
+                filtered.get(self.selected_card).copied(),
+            )),
+            DockItem::Discord => Some(BigPictureCommand::OpenDiscordCommunity),
             DockItem::Settings => {
                 self.overlay = BigPictureOverlay::QuickSettings;
                 self.overlay_index = 0;
@@ -596,6 +616,10 @@ impl BigPictureState {
                     3 => Some(BigPictureCommand::SubmitCompatReport(game_idx)),
                     4 => Some(BigPictureCommand::ExportCompatReport(game_idx)),
                     5 => {
+                        self.overlay = BigPictureOverlay::None;
+                        Some(BigPictureCommand::OpenBugReport(Some(game_idx)))
+                    }
+                    6 => {
                         self.overlay = BigPictureOverlay::None;
                         Some(BigPictureCommand::ManageTitleDesktop(game_idx))
                     }
@@ -1362,6 +1386,7 @@ fn render_game_options_overlay<'a, M: Clone + 'a>(
         "Verify ROM Integrity (Header + TOC + SHA-256)".to_owned(),
         "Submit Compatibility Report (compat.switchemu.dev)".to_owned(),
         "Export Privacy-Sanitized Report JSON".to_owned(),
+        "Report Bug / Send Crash or App Dump".to_owned(),
         "Open Desktop Properties (Updates / DLC / Mods / Cheats)".to_owned(),
         "Back to HOME".to_owned(),
     ];

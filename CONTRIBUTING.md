@@ -4,7 +4,9 @@ Thank you for your interest in contributing to **ryujinx-rust**, an open-source 
 
 ## Ways to Contribute
 
-- **Bug reports**: Open an issue using the [Bug Report template](https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=bug_report.yml) with game title/ID, OS/GPU driver details, and reproducible steps.
+- **Discord Community**: Join our official **[SwitchEmu Discord](https://discord.gg/UJwzDaa5aY)** for live development chat (`#development`), compatibility testing, and bug/crash dump triage (`#bug-reports`, `#crash-dumps`).
+- **Bug reports & Crash Dumps**: Open **SwitchEmu → Support → Upload Dump & Get Ref ID** (or run `ryujinx-rust --upload-dump`) to attach a privacy-sanitized diagnostic dump automatically, then file via the [Bug Report](https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=bug_report.yml) or [Crash Dump](https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=crash_dump.yml) form.
+- **Compatibility reports**: Submit verified Switch 1 / Switch 2 results at [compat.switchemu.dev](https://compat.switchemu.dev) or directly from the app.
 - **Feature requests & enhancements**: Open an issue using the [Feature Request template](https://github.com/RandyNorthrup/ryujinx-rust/issues/new?template=feature_request.yml) or start a thread in [GitHub Discussions](https://github.com/RandyNorthrup/ryujinx-rust/discussions).
 - **Good first issues (small tasks)**: New contributors looking for well-scoped starter tasks can browse issues labeled [`good first issue`](https://github.com/RandyNorthrup/ryujinx-rust/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/RandyNorthrup/ryujinx-rust/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
 - **Code, documentation, and test pull requests**: Fork the repository, create a feature branch, verify all quality gates locally, and open a pull request against `main`.

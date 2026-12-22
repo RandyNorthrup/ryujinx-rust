@@ -9,9 +9,16 @@
 use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliVramMode};
 use crate::config::{EmulatorConfig, VramUsageModeConfig, install_firmware, install_keys};
+use crate::crash_report::{
+    DIAGNOSTIC_DUMP_API_URL, DISCORD_INVITE_URL, DiagnosticDumpBundle, DiagnosticDumpKind,
+    RingLogLayer, clear_pending_crash_marker, configure_log_file, install_panic_hook,
+    load_pending_crash_dump, set_active_session_context,
+};
 use crate::emulator::{
     CliOverrides, LaunchOptions, run_headless, scan_game_library, verify_rom_package,
 };
@@ -28,15 +35,18 @@ use crate::window::run_windowed;
 /// execution fails.
 #[allow(clippy::too_many_lines)]
 pub fn run() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(RingLogLayer)
         .init();
 
     let args = CliArgs::parse();
     let (data_dir, mode) =
         EmulatorConfig::resolve_data_dir(args.root_data_dir.as_deref(), args.portable);
+    configure_log_file(&data_dir);
+    install_panic_hook(&data_dir);
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
     if let Some(ref prof) = args.profile {
         if !prof.trim().is_empty() {
@@ -139,7 +149,49 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
+    if args.export_dump.is_some() || args.upload_dump {
+        let pending = load_pending_crash_dump(&data_dir);
+        let kind = if pending.is_some() {
+            DiagnosticDumpKind::CrashDump
+        } else {
+            DiagnosticDumpKind::BugReport
+        };
+        let bundle = DiagnosticDumpBundle::build(
+            kind,
+            &config,
+            &data_dir,
+            None,
+            "CLI diagnostic dump export",
+            true,
+            pending.as_ref().map(|(_, rec)| rec),
+        );
+        if let Some(ref maybe_dest) = args.export_dump {
+            let explicit = maybe_dest.as_deref();
+            let zip_path = bundle.export_zip(&data_dir, explicit)?;
+            println!("Exported sanitized diagnostic dump: {}", zip_path.display());
+        }
+        if args.upload_dump {
+            let receipt = bundle.upload_to_portal(DIAGNOSTIC_DUMP_API_URL)?;
+            clear_pending_crash_marker(&data_dir);
+            println!("Uploaded Dump ID: {}", receipt.dump_id);
+            println!("Viewer URL:       {}", receipt.view_url);
+            println!("Expires At:       {}", receipt.expires_at);
+            println!(
+                "File Issue URL:   {}",
+                bundle.github_issue_url(Some(&receipt))
+            );
+            println!("Discord Support:  {DISCORD_INVITE_URL}");
+        }
+        return Ok(());
+    }
+
     if let Some(rom_path) = args.rom {
+        set_active_session_context(
+            None,
+            rom_path.file_stem().and_then(|s| s.to_str()),
+            None,
+            args.backend.map(crate::cli::CliBackend::as_str),
+        );
         let input_script_spec = args
             .input_script
             .or_else(|| std::env::var("RYUJINX_INPUT_SCRIPT").ok());

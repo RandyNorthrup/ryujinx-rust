@@ -17,8 +17,16 @@ const VALID_STATUSES = new Set([
 ]);
 const VALID_BACKENDS = new Set(["Vulkan", "OpenGL", "Null"]);
 const VALID_VSYNC = new Set(["Switch", "Unbounded", "Custom"]);
+const VALID_DUMP_KINDS = new Set([
+    "bug_report",
+    "crash_dump",
+    "performance_glitch",
+    "feature_request",
+]);
 const MAX_REPORT_BODY_BYTES = 64 * 1024;
+const MAX_DUMP_BODY_BYTES = 256 * 1024;
 const MAX_LOG_CHARS = 32 * 1024;
+const MAX_DUMP_LOG_CHARS = 64 * 1024;
 const RATE_LIMIT_MAX_PER_HOUR = 12;
 
 interface GameRow {
@@ -85,6 +93,45 @@ interface SubmitReportPayload {
     avg_fps?: number | null;
     notes?: string;
     sanitized_log?: string | null;
+}
+
+interface SubmitDumpPayload {
+    kind?: string;
+    emulator_version?: string;
+    console?: string;
+    title_id?: string;
+    title_name?: string;
+    game_version?: string;
+    os?: string;
+    cpu_arch?: string;
+    cpu_threads?: number;
+    gpu_model?: string;
+    graphics_backend?: string;
+    summary?: string;
+    panic_info?: string | null;
+    sanitized_config?: string | null;
+    sanitized_log?: string | null;
+}
+
+interface DiagnosticDumpRow {
+    id: string;
+    kind: string;
+    emulator_version: string;
+    console: string;
+    title_id: string;
+    title_name: string;
+    game_version: string;
+    os: string;
+    cpu_arch: string;
+    cpu_threads: number;
+    gpu_model: string;
+    graphics_backend: string;
+    summary: string;
+    panic_info: string | null;
+    sanitized_config: string | null;
+    sanitized_log: string | null;
+    expires_at: string;
+    created_at: string;
 }
 
 function securityHeaders(isApi: boolean): Headers {
@@ -524,6 +571,175 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
     );
 }
 
+function generateDumpId(): string {
+    const now = new Date();
+    const ymd = now.toISOString().slice(0, 10).replace(/-/g, "");
+    const bytes = new Uint8Array(4);
+    crypto.getRandomValues(bytes);
+    const suffix = Array.from(bytes)
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("")
+        .toUpperCase()
+        .slice(0, 6);
+    return `DUMP-${ymd}-${suffix}`;
+}
+
+async function handleSubmitDump(request: Request, env: AppEnv): Promise<Response> {
+    const contentLength = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_DUMP_BODY_BYTES) {
+        return jsonResponse({ error: "Diagnostic dump exceeds 256 KiB limit" }, 413);
+    }
+
+    const rawText = await readTextBounded(request, MAX_DUMP_BODY_BYTES);
+    if (rawText === null) {
+        return jsonResponse({ error: "Diagnostic dump exceeds 256 KiB limit" }, 413);
+    }
+
+    let payload: SubmitDumpPayload;
+    try {
+        payload = JSON.parse(rawText) as SubmitDumpPayload;
+    } catch {
+        return jsonResponse({ error: "Malformed JSON body" }, 400);
+    }
+
+    const kindRaw = String(payload.kind ?? "bug_report").trim().toLowerCase();
+    const kind = VALID_DUMP_KINDS.has(kindRaw) ? kindRaw : "bug_report";
+    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.3.0"), 32);
+    const consoleRaw = String(payload.console ?? "unknown").trim().toLowerCase();
+    const consoleFamily = VALID_CONSOLES.has(consoleRaw) ? consoleRaw : "unknown";
+    const titleIdRaw = String(payload.title_id ?? "").trim().toLowerCase();
+    const titleId = /^[0-9a-f]{16}$/.test(titleIdRaw) ? titleIdRaw : "";
+    const titleName = sanitizeUserText(String(payload.title_name ?? ""), 120);
+    const gameVersion = sanitizeUserText(String(payload.game_version ?? ""), 32);
+    const os = sanitizeUserText(String(payload.os ?? "Unknown"), 48);
+    const cpuArch = sanitizeUserText(String(payload.cpu_arch ?? ""), 32);
+    const cpuThreadsRaw = Number(payload.cpu_threads ?? 0);
+    const cpuThreads =
+        Number.isFinite(cpuThreadsRaw) && cpuThreadsRaw >= 0 && cpuThreadsRaw <= 512
+            ? Math.trunc(cpuThreadsRaw)
+            : 0;
+    const gpuModel = sanitizeUserText(String(payload.gpu_model ?? "Unknown GPU"), 96);
+    const backendRaw = String(payload.graphics_backend ?? "Vulkan").trim();
+    const graphicsBackend = VALID_BACKENDS.has(backendRaw) ? backendRaw : "Vulkan";
+    const summary = sanitizeUserText(String(payload.summary ?? ""), 4000);
+    const panicRaw = typeof payload.panic_info === "string" ? payload.panic_info.trim() : "";
+    const panicInfo = panicRaw.length > 0 ? sanitizeUserText(panicRaw, 32 * 1024) : null;
+    const cfgRaw =
+        typeof payload.sanitized_config === "string" ? payload.sanitized_config.trim() : "";
+    const sanitizedConfig = cfgRaw.length > 0 ? sanitizeUserText(cfgRaw, 32 * 1024) : null;
+    const logRaw = typeof payload.sanitized_log === "string" ? payload.sanitized_log.trim() : "";
+    const sanitizedLog = logRaw.length > 0 ? sanitizeUserText(logRaw, MAX_DUMP_LOG_CHARS) : null;
+
+    const clientIp =
+        request.headers.get("CF-Connecting-IP") ??
+        request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ??
+        "local";
+    const ipHash = await sha256Hex(`${env.REPORT_SALT ?? "switchemu-compat-v1"}:${clientIp}`);
+
+    const allowed = await checkRateLimit(env.DB, ipHash);
+    if (!allowed) {
+        return jsonResponse(
+            { error: "Rate limit exceeded (max 12 uploads per hour). Please try again later." },
+            429
+        );
+    }
+
+    const dumpId = generateDumpId();
+    const expiresAt = new Date(Date.now() + 30 * 86_400_000)
+        .toISOString()
+        .replace("T", " ")
+        .slice(0, 19);
+
+    await env.DB.prepare(
+        `INSERT INTO diagnostic_dumps (
+            id, kind, emulator_version, console, title_id, title_name, game_version,
+            os, cpu_arch, cpu_threads, gpu_model, graphics_backend, summary,
+            panic_info, sanitized_config, sanitized_log, uploader_hash, expires_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)`
+    )
+        .bind(
+            dumpId,
+            kind,
+            emuVersion,
+            consoleFamily,
+            titleId,
+            titleName,
+            gameVersion,
+            os,
+            cpuArch,
+            cpuThreads,
+            gpuModel,
+            graphicsBackend,
+            summary,
+            panicInfo,
+            sanitizedConfig,
+            sanitizedLog,
+            ipHash,
+            expiresAt
+        )
+        .run();
+
+    const origin = new URL(request.url).origin;
+    const viewUrl = `${origin}/?dump=${encodeURIComponent(dumpId)}`;
+
+    console.log(
+        JSON.stringify({
+            event: "diagnostic_dump_created",
+            dump_id: dumpId,
+            kind,
+            console: consoleFamily,
+            title_id: titleId,
+            has_panic: panicInfo !== null,
+            has_log: sanitizedLog !== null,
+        })
+    );
+
+    return jsonResponse(
+        {
+            ok: true,
+            dump_id: dumpId,
+            view_url: viewUrl,
+            expires_at: expiresAt,
+        },
+        201
+    );
+}
+
+async function handleGetDump(env: AppEnv, rawId: string): Promise<Response> {
+    const dumpId = rawId.trim().toUpperCase();
+    if (!/^DUMP-\d{8}-[0-9A-F]{6}$/.test(dumpId)) {
+        return jsonResponse({ error: "Invalid Diagnostic Dump ID format" }, 400);
+    }
+
+    const dump = await env.DB.prepare(
+        `SELECT id, kind, emulator_version, console, title_id, title_name, game_version,
+                os, cpu_arch, cpu_threads, gpu_model, graphics_backend, summary,
+                panic_info, sanitized_config, sanitized_log, expires_at, created_at
+         FROM diagnostic_dumps
+         WHERE id = ?1 AND expires_at >= datetime('now')`
+    )
+        .bind(dumpId)
+        .first<DiagnosticDumpRow>();
+
+    if (!dump) {
+        return jsonResponse({ error: "Diagnostic dump not found or expired" }, 404);
+    }
+
+    return jsonResponse({ dump });
+}
+
+async function handleRecentDumps(env: AppEnv): Promise<Response> {
+    const res = await env.DB.prepare(
+        `SELECT id, kind, emulator_version, console, title_id, title_name,
+                os, gpu_model, graphics_backend, summary, expires_at, created_at
+         FROM diagnostic_dumps
+         WHERE expires_at >= datetime('now')
+         ORDER BY created_at DESC
+         LIMIT 20`
+    ).all<DiagnosticDumpRow>();
+    return jsonResponse({ dumps: res.results });
+}
+
 export default {
     async fetch(request: Request, env: AppEnv): Promise<Response> {
         const url = new URL(request.url);
@@ -552,6 +768,16 @@ export default {
             }
             if (path === "/api/reports" && request.method === "POST") {
                 return await handleSubmitReport(request, env);
+            }
+            if (path === "/api/dumps/recent" && request.method === "GET") {
+                return await handleRecentDumps(env);
+            }
+            if (path === "/api/dumps" && request.method === "POST") {
+                return await handleSubmitDump(request, env);
+            }
+            if (path.startsWith("/api/dumps/") && request.method === "GET") {
+                const dumpId = decodeURIComponent(path.slice("/api/dumps/".length));
+                return await handleGetDump(env, dumpId);
             }
             if (path.startsWith("/api/")) {
                 return jsonResponse({ error: "API route not found" }, 404);
@@ -587,6 +813,9 @@ export default {
         const expired = await env.DB.prepare(
             "UPDATE reports SET sanitized_log = NULL WHERE log_expires_at IS NOT NULL AND log_expires_at < datetime('now') AND sanitized_log IS NOT NULL"
         ).run();
+        const expiredDumps = await env.DB.prepare(
+            "DELETE FROM diagnostic_dumps WHERE expires_at < datetime('now')"
+        ).run();
         const staleBucket = Math.floor(Date.now() / 3_600_000) - 2;
         await env.DB.prepare("DELETE FROM rate_limits WHERE window_bucket < ?1")
             .bind(staleBucket)
@@ -595,6 +824,7 @@ export default {
             JSON.stringify({
                 event: "scheduled_cleanup",
                 redacted_expired_logs: expired.meta.changes ?? 0,
+                deleted_expired_dumps: expiredDumps.meta.changes ?? 0,
             })
         );
     },

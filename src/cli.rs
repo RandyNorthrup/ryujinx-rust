@@ -283,6 +283,17 @@ pub struct CliArgs {
     /// Launch directly into the controller-first Switch 2-inspired Big Picture UI.
     #[arg(long)]
     pub big_picture: bool,
+
+    /// Export a privacy-sanitized diagnostic / crash dump `.zip` bundle and exit.
+    /// Optionally accepts an output file path; defaults to `<data-dir>/crash_dumps/`.
+    #[allow(clippy::option_option)]
+    #[arg(long, value_name = "PATH")]
+    pub export_dump: Option<Option<PathBuf>>,
+
+    /// Upload a privacy-sanitized diagnostic / crash dump to `compat.switchemu.dev`,
+    /// print the shareable Dump Reference ID & pre-filled GitHub Issue URL, and exit.
+    #[arg(long)]
+    pub upload_dump: bool,
 }
 
 #[cfg(test)]
@@ -365,5 +376,17 @@ mod tests {
         let bp = CliArgs::try_parse_from(["ryujinx", "--big-picture"]).expect("parse big-picture");
         assert!(bp.big_picture);
         assert!(bp.rom.is_none());
+
+        let dump = CliArgs::try_parse_from(["ryujinx", "--export-dump", "--upload-dump"])
+            .expect("parse dump flags");
+        assert_eq!(dump.export_dump, Some(None));
+        assert!(dump.upload_dump);
+
+        let dump_custom = CliArgs::try_parse_from(["ryujinx", "--export-dump=/tmp/out.zip"])
+            .expect("parse explicit export-dump path");
+        assert_eq!(
+            dump_custom.export_dump,
+            Some(Some(std::path::PathBuf::from("/tmp/out.zip")))
+        );
     }
 }
