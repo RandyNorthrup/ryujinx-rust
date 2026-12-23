@@ -63,4 +63,79 @@ mod tests {
     fn crate_loads() {
         // Placeholder: verifies the crate compiles and links.
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fdiv_honors_guest_fpcr_and_inline_msr_fpcr_rounding_modes() {
+        use armeilleure::state::{NativeContext, V128};
+        use armeilleure::translation::Translator;
+
+        const RET: u32 = 0xd65f_03c0;
+        const RMODE_MASK: u32 = 3 << 22;
+
+        // FDIV D0, D1, D2 = 0x1E621820 (1.0 / 3.0).
+        let fdiv_d = 0x1e62_1820u32;
+        let expected_d: [u64; 4] = [
+            0x3fd5_5555_5555_5555, // rmode=0 (RN)
+            0x3fd5_5555_5555_5556, // rmode=1 (+inf)
+            0x3fd5_5555_5555_5555, // rmode=2 (-inf)
+            0x3fd5_5555_5555_5555, // rmode=3 (RZ)
+        ];
+        for (rmode, &want) in expected_d.iter().enumerate() {
+            let fpcr = u32::try_from(rmode).unwrap() << 22;
+            let words = [fdiv_d, RET];
+            let ctx = NativeContext::new();
+            ctx.set_fp_state(fpcr, RMODE_MASK);
+            ctx.set_v(1, V128::from_u64(1.0_f64.to_bits(), 0));
+            ctx.set_v(2, V128::from_u64(3.0_f64.to_bits(), 0));
+            let t = Translator::new();
+            let f = t
+                .translate_function(0, true, |a| {
+                    usize::try_from(a / 4)
+                        .ok()
+                        .and_then(|i| words.get(i).copied())
+                })
+                .expect("translate FDIV D");
+            // SAFETY: self-contained register-only block ending in RET.
+            unsafe { f.execute(ctx.base_ptr()) };
+            assert_eq!(
+                ctx.get_v(0).extract_u64(0),
+                want,
+                "FDIV D 1/3 rmode={rmode}"
+            );
+        }
+
+        // Inline MSR FPCR, X0 (0xD51B4400) + FDIV S0, S1, S2 (0x1E221820).
+        let msr_fpcr_x0 = 0xd51b_4400u32;
+        let fdiv_s = 0x1e22_1820u32;
+        let expected_s: [u32; 4] = [
+            0x3eaa_aaab, // rmode=0 (RN)
+            0x3eaa_aaab, // rmode=1 (+inf)
+            0x3eaa_aaaa, // rmode=2 (-inf)
+            0x3eaa_aaaa, // rmode=3 (RZ)
+        ];
+        for (rmode, &want) in expected_s.iter().enumerate() {
+            let fpcr = u32::try_from(rmode).unwrap() << 22;
+            let words = [msr_fpcr_x0, fdiv_s, RET];
+            let ctx = NativeContext::new();
+            ctx.set_x(0, u64::from(fpcr));
+            ctx.set_v(1, V128::from_u64(u64::from(1.0_f32.to_bits()), 0));
+            ctx.set_v(2, V128::from_u64(u64::from(3.0_f32.to_bits()), 0));
+            let t = Translator::new();
+            let f = t
+                .translate_function(0, true, |a| {
+                    usize::try_from(a / 4)
+                        .ok()
+                        .and_then(|i| words.get(i).copied())
+                })
+                .expect("translate MSR FPCR + FDIV S");
+            // SAFETY: self-contained register-only block ending in RET.
+            unsafe { f.execute(ctx.base_ptr()) };
+            assert_eq!(
+                ctx.get_v(0).extract_u32(0),
+                want,
+                "inline MSR FPCR FDIV S 1/3 rmode={rmode}"
+            );
+        }
+    }
 }

@@ -384,6 +384,7 @@ pub fn process_resident_memory_mib() -> u64 {
 
 /// Prints a live breakdown of OS working set, commit charge, and top committed
 /// virtual-memory reservations grouped by `allocation_base` (`RYUJINX_DIAG_STATS=1`).
+#[allow(clippy::missing_const_for_fn)]
 pub fn dump_process_memory_diag() {
     #[cfg(windows)]
     {

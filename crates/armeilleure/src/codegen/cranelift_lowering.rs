@@ -3287,22 +3287,19 @@ fn lower_branch_if(
 }
 
 /// Returns `true` for constant `extern "C"` host helper functions that NEVER
-/// read or write `NativeContext` guest registers (so `lower_call` can keep all
-/// promoted guest registers live in host registers across the call).
+/// read or write `NativeContext` guest registers AND never alter CPU FP
+/// control state (`MXCSR`), so `lower_call` can keep promoted guest registers
+/// live across the call.
+///
+/// NOTE: `arm_fp_mode::{host_set_arm_fp_mode, host_reset_arm_fp_mode,
+/// host_set_mxcsr}` MUST NOT be listed here: Cranelift treats `fadd`/`fsub`/
+/// `fmul`/`fdiv`/`sqrt` as pure ops with no control/MXCSR dependency, so
+/// omitting the register flush/reload barrier around MXCSR transitions lets
+/// Cranelift's e-graph hoist or sink FP arithmetic outside the guest rounding
+/// mode bracket.
 fn is_pure_host_call(fn_addr: u64) -> bool {
     use crate::instructions::math_helper;
     let addr = fn_addr as usize;
-    #[cfg(target_arch = "x86_64")]
-    {
-        use crate::instructions::arm_fp_mode;
-        if addr == arm_fp_mode::host_set_arm_fp_mode as *const () as usize
-            || addr == arm_fp_mode::host_reset_arm_fp_mode as *const () as usize
-            || addr == arm_fp_mode::host_get_mxcsr as *const () as usize
-            || addr == arm_fp_mode::host_set_mxcsr as *const () as usize
-        {
-            return true;
-        }
-    }
     addr == math_helper::math_abs as *const () as usize
         || addr == math_helper::math_ceiling as *const () as usize
         || addr == math_helper::math_floor as *const () as usize
