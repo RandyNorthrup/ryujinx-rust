@@ -113,8 +113,10 @@ fn lookup_exact(opcode: u16) -> Option<AmpereEntry> {
         ampere_opcodes::CALL => entry_exact(InstName::Cal, a_call, B, false, false),
 
         // -- Convergence / scheduling / barrier no-ops --
+        // Includes `0x95c` (`NANOSLEEP` warp-sleep hint emitted by Switch 2 /
+        // Ampere SM86 shaders such as *Fire Emblem: Fortune's Weave*).
         0x348 | 0x918 | 0x91a | 0x945 | 0x941 | 0x942 | 0x946 | 0x948 | 0x355 | 0x356 | 0xf55
-        | 0xf56 | 0x357 | 0x957 | 0x9af | 0x9d4 => {
+        | 0xf56 | 0x357 | 0x957 | 0x95c | 0x9af | 0x9d4 => {
             entry_exact(InstName::Nop, a_nop, N, false, false)
         }
 
@@ -968,4 +970,17 @@ pub fn a_ret(context: &mut EmitterContext) {
 #[inline]
 pub(crate) const fn const_bool(v: bool) -> Operand {
     const_val(if v { IR_TRUE } else { IR_FALSE })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ampere_nanosleep_0x95c_decodes_as_nop() {
+        // Real Ampere SM86 `NANOSLEEP` word from *Fire Emblem: Fortune's Weave*.
+        let entry = lookup_exact(0x95c).expect("0x95c must decode cleanly");
+        assert_eq!(entry.name, InstName::Nop);
+        assert!(!entry.writes_rd);
+    }
 }

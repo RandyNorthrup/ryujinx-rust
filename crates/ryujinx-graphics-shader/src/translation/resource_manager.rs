@@ -99,6 +99,8 @@ pub struct ResourceManager {
     ttu_state_memory_id: i32,
     /// Whether this stage lowered any global memory op via BDA 2-level page table.
     pub uses_global_bda: bool,
+    /// Whether this stage lowered any global memory store/atomic via BDA 2-level page table.
+    pub uses_global_bda_write: bool,
 
     /// Shader properties (buffers, textures, images, memories).
     pub properties: ShaderProperties,
@@ -138,6 +140,7 @@ impl ResourceManager {
             local_geometry_output_index_count_memory_id: 0,
             ttu_state_memory_id: -1,
             uses_global_bda: false,
+            uses_global_bda_write: false,
             properties: ShaderProperties::new(),
             reservations,
         };

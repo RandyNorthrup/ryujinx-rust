@@ -67,13 +67,19 @@ impl DelayLine {
         self.sample_count
     }
 
-    /// Sets the current delay to `delay_time_ms` (clamped to the maximum),
-    /// resetting the read/write cursor.
+    /// Sets the current delay to `delay_time_ms` (clamped to the maximum).
+    /// Preserves the live circular cursor when the target sample length is
+    /// unchanged so per-frame parameter refreshes never reset delay/reverb phase.
     pub fn set_delay(&mut self, delay_time_ms: f32) {
         let target = sample_count_for(self.sample_rate_khz, delay_time_ms);
-        self.sample_count = target.min(self.sample_count_max());
-        self.current_index = 0;
-        self.last_index = self.sample_count.saturating_sub(1);
+        let clamped = target.min(self.sample_count_max());
+        if clamped != self.sample_count {
+            self.sample_count = clamped;
+            self.last_index = self.sample_count.saturating_sub(1);
+            if self.sample_count == 0 || self.current_index >= self.sample_count {
+                self.current_index = 0;
+            }
+        }
     }
 
     /// Reads the delayed sample currently at the cursor.
@@ -82,13 +88,18 @@ impl DelayLine {
         self.buffer[self.current_index]
     }
 
-    /// Writes `value` at the cursor and advances it (wrapping), returning the
-    /// sample that was there. Mirrors C# `DelayLine.Update`.
+    /// Writes `value` at the cursor and advances it across all `sample_count`
+    /// slots (wrapping at `sample_count`), returning the sample that was there.
+    /// Mirrors C# `DelayLine.Update` without leaving slot `sample_count - 1`
+    /// permanently unwritten.
     pub fn update(&mut self, value: f32) -> f32 {
+        if self.sample_count == 0 {
+            return value;
+        }
         let output = self.read();
         self.buffer[self.current_index] = value;
         self.current_index += 1;
-        if self.current_index >= self.last_index {
+        if self.current_index >= self.sample_count {
             self.current_index = 0;
         }
         output
@@ -208,30 +219,34 @@ mod tests {
         assert_eq!(sample_count_for(1, 5.0), 5);
     }
 
-    /// Push 10,20,30,40 into a 5-sample line, then verify the exact tap wrap
-    /// arithmetic against hand-computed buffer indices.
+    /// Push 10,20,30,40,50 into a 5-sample line, then verify the exact tap wrap
+    /// arithmetic against hand-computed buffer indices with zero unwritten slots.
     #[test]
     fn taps_read_the_expected_wrapped_indices() {
         let mut line = DelayLine::new(1, 5.0); // round(1*5) = 5 samples, buffer len 6
         assert_eq!(line.sample_count_max(), 5);
         assert_eq!(line.current_sample_count(), 5);
-        for v in [10.0, 20.0, 30.0, 40.0] {
+        for v in [10.0, 20.0, 30.0, 40.0, 50.0] {
             line.update(v);
         }
-        // Buffer is now [10,20,30,40,0,0] with the cursor wrapped back to 0.
+        // Buffer is now [10,20,30,40,50,0] with the cursor wrapped cleanly back to 0.
         approx(line.tap_unsafe(0, 0), 10.0); // index 0
-        approx(line.tap_unsafe(1, 0), 0.0); // -1 -> +5 = index 4
+        approx(line.tap_unsafe(1, 0), 50.0); // -1 -> +5 = index 4 (most recent sample, not 0!)
         approx(line.tap_unsafe(3, 0), 30.0); // -3 -> +5 = index 2
         approx(line.tap_unsafe(0, -1), 20.0); // +1 = index 1
         approx(line.tap(3), 40.0); // tap_unsafe(3,-1): -2 -> +5 = index 3
         approx(line.tap(10), 30.0); // clamped to 4, tap_unsafe(4,-1): -3 -> +5 = index 2
+        // Re-applying the same delay must NOT reset the circular cursor or inject clicks.
+        line.update(60.0); // cursor -> 1
+        line.set_delay(5.0);
+        approx(line.read(), 20.0); // still at cursor 1
     }
 
     /// The decaying all-pass update matches the upstream formula sample by
     /// sample.
     #[test]
     fn decay_delay_matches_the_allpass_formula() {
-        let mut decay = DecayDelay::new(DelayLine::new(1, 2.0)); // 2-sample line
+        let mut decay = DecayDelay::new(DelayLine::new(1, 1.0)); // 1-sample line
         decay.set_decay_rate(0.5);
         // update(100): delayed=0, processed=100, line returns old 0, +0.5*100 = 50.
         approx(decay.update(100.0), 50.0);
@@ -241,13 +256,15 @@ mod tests {
     }
 
     /// With a zero decay rate the all-pass degenerates to a plain delay line:
-    /// `update` returns the previously stored sample unchanged.
+    /// `update` returns the sample stored `sample_count` calls earlier.
     #[test]
     fn decay_delay_with_zero_rate_is_a_plain_delay() {
         let mut decay = DecayDelay::new(DelayLine::new(1, 2.0));
         decay.set_decay_rate(0.0);
         assert_eq!(decay.current_sample_count(), 2);
-        approx(decay.update(7.0), 0.0); // returns the old (zero) sample
-        approx(decay.update(9.0), 7.0); // returns the 7.0 stored last call
+        approx(decay.update(7.0), 0.0); // t=0: stores 7.0 at slot 0
+        approx(decay.update(9.0), 0.0); // t=1: stores 9.0 at slot 1
+        approx(decay.update(11.0), 7.0); // t=2: returns 7.0 (exact 2-sample delay)
+        approx(decay.update(13.0), 9.0); // t=3: returns 9.0
     }
 }

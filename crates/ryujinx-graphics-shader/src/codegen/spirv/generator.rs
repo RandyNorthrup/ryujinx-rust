@@ -485,15 +485,11 @@ fn scan_ast_for_spirv_hints(
         return;
     }
     match arena.get(node) {
-        AstNodeData::Block {
-            condition,
-            children,
-            ..
-        } => {
+        AstNodeData::Block { condition, .. } => {
             if let Some(c) = *condition {
                 scan_ast_for_spirv_hints(arena, c, call_counts, uses_quad_broadcast);
             }
-            for &child in children {
+            for child in arena.iter_block_children(node) {
                 scan_ast_for_spirv_hints(arena, child, call_counts, uses_quad_broadcast);
             }
         }
@@ -2530,6 +2526,13 @@ fn flush_hmma_batch(
 }
 
 fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
+    enum ChildKind {
+        Assign(NodeId, NodeId),
+        Op,
+        Noop,
+        Block(AstBlockType),
+    }
+
     let children = context.arena.block_children(block);
     let mut pending_func: Option<usize> = None;
     let mut pending_calls: Vec<PendingHmmaCall> = Vec::new();
@@ -2568,20 +2571,25 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
             continue;
         }
 
-        let data = context.arena.get(child).clone();
+        let kind = match context.arena.get(child) {
+            AstNodeData::Assignment {
+                destination,
+                source,
+            } => ChildKind::Assign(*destination, *source),
+            AstNodeData::Operation { .. } | AstNodeData::TextureOperation { .. } => ChildKind::Op,
+            AstNodeData::Operand(_) | AstNodeData::Comment(_) => ChildKind::Noop,
+            AstNodeData::Block { block_type, .. } => ChildKind::Block(*block_type),
+        };
         if !pending_calls.is_empty() {
-            let safe_to_defer = match &data {
-                AstNodeData::Assignment {
-                    destination,
-                    source,
-                } => {
-                    let dest_data = context.arena.operand(*destination);
+            let safe_to_defer = match kind {
+                ChildKind::Assign(destination, source) => {
+                    let dest_data = context.arena.operand(destination);
                     dest_data.op_type == OperandType::LocalVariable
-                        && !pending_dests.contains(destination)
-                        && !ast_conflicts_with_hmma_batch(context.arena, *source, &pending_dests)
+                        && !pending_dests.contains(&destination)
+                        && !ast_conflicts_with_hmma_batch(context.arena, source, &pending_dests)
                 }
-                AstNodeData::Operand(_) | AstNodeData::Comment(_) => true,
-                _ => false,
+                ChildKind::Noop => true,
+                ChildKind::Op | ChildKind::Block(_) => false,
             };
             if !safe_to_defer {
                 flush_hmma_batch(
@@ -2593,16 +2601,12 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
             }
         }
 
-        match &data {
-            AstNodeData::Assignment {
-                destination,
-                source,
-            } => {
-                let dest_id = *destination;
-                let src_id = *source;
+        match kind {
+            ChildKind::Assign(dest_id, src_id) => {
                 let dest_data = context.arena.operand(dest_id);
                 let var_type = dest_data.var_type;
                 let op_type = dest_data.op_type;
+                let dest_value = dest_data.value;
                 match op_type {
                     OperandType::LocalVariable => {
                         let src = context.get(var_type, src_id);
@@ -2610,21 +2614,20 @@ fn generate_block(context: &mut CodeGenContext<'_>, block: NodeId) {
                     }
                     OperandType::Argument => {
                         let src = context.get(var_type, src_id);
-                        let ptr = context.get_argument_pointer(dest_data.value as usize);
+                        let ptr = context.get_argument_pointer(dest_value as usize);
                         context.module.store(ptr, src, None).expect("store");
                     }
                     _ => panic!("unexpected assignment dest type {op_type:?}"),
                 }
             }
-            AstNodeData::Operation { .. } | AstNodeData::TextureOperation { .. } => {
+            ChildKind::Op => {
                 super::instructions::generate(context, child);
             }
-            AstNodeData::Operand(_) | AstNodeData::Comment(_) => {
+            ChildKind::Noop => {
                 // Operand/comment nodes need no codegen.
             }
-            AstNodeData::Block { .. } => {
+            ChildKind::Block(block_type) => {
                 // Nested block - handle if/dowhile/else
-                let block_type = context.arena.block_type(child);
                 match block_type {
                     AstBlockType::If => {
                         generate_if_block(context, child, block);
@@ -2665,26 +2668,14 @@ fn generate_if_block(context: &mut CodeGenContext<'_>, if_block: NodeId, merge_b
         .expect("if condition");
     let condition = context.get(AggregateType::BOOL, condition_node);
 
-    // Check for else block
-    let siblings = context.arena.block_children(merge_block);
-    let mut else_block = None;
-    let mut found_self = false;
-    for &sib in &siblings {
-        if sib == if_block {
-            found_self = true;
-            continue;
-        }
-        if found_self && context.arena.is_block(sib) {
-            let bt = context.arena.block_type(sib);
-            if matches!(bt, AstBlockType::Else | AstBlockType::ElseIf) {
-                else_block = Some(sib);
-            }
-            break;
-        }
-        if found_self {
-            break;
-        }
-    }
+    // Check for else block in O(1) via intrusive sibling link.
+    let else_block = context.arena.next_sibling(if_block).filter(|&sib| {
+        context.arena.is_block(sib)
+            && matches!(
+                context.arena.block_type(sib),
+                AstBlockType::Else | AstBlockType::ElseIf
+            )
+    });
 
     let merge_label = context.get_next_label(merge_block);
     let true_label = context.get_next_label(if_block);

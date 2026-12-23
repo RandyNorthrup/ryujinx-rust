@@ -321,6 +321,13 @@ pub enum RenderCmd<R: BackendRenderer + 'static> {
         dst_region: Extents2D,
         linear_filter: bool,
     },
+    TextureCopyToRegionSrgbToLinear {
+        src: Arc<R::Texture>,
+        dst: Arc<R::Texture>,
+        src_region: Extents2D,
+        dst_region: Extents2D,
+        linear_filter: bool,
+    },
     TextureCopyToBuffer {
         src: Arc<R::Texture>,
         range: BufferRange,
@@ -799,6 +806,13 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                     dst_region,
                     linear_filter,
                 } => src.copy_to_region(&dst, src_region, dst_region, linear_filter),
+                RenderCmd::TextureCopyToRegionSrgbToLinear {
+                    src,
+                    dst,
+                    src_region,
+                    dst_region,
+                    linear_filter,
+                } => src.copy_to_region_srgb_to_linear(&dst, src_region, dst_region, linear_filter),
                 RenderCmd::TextureCopyToBuffer {
                     src,
                     range,

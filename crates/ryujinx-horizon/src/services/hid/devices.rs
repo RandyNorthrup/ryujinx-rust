@@ -190,7 +190,7 @@ impl TouchPoint {
         out[24..28].copy_from_slice(&self.diameter_x.to_le_bytes());
         out[28..32].copy_from_slice(&self.diameter_y.to_le_bytes());
         out[32..36].copy_from_slice(&self.angle.to_le_bytes());
-        // out[36..40] reserved (zero).
+        out[36..40].fill(0);
     }
 }
 
@@ -219,11 +219,14 @@ impl SampledState for TouchScreenState {
     fn write_object(&self, out: &mut [u8]) {
         out[0..8].copy_from_slice(&self.sampling_number.to_le_bytes());
         out[8..12].copy_from_slice(&self.touches_count.to_le_bytes());
+        out[12..16].fill(0);
         let count = usize::try_from(self.touches_count).unwrap_or(0).min(16);
         for (i, pt) in self.touches.iter().take(count).enumerate() {
             let base = 16 + i * TouchPoint::SIZE;
             pt.write_into(&mut out[base..base + TouchPoint::SIZE]);
         }
+        let tail = 16 + count * TouchPoint::SIZE;
+        out[tail..Self::OBJECT_SIZE].fill(0);
     }
 }
 
@@ -246,7 +249,7 @@ impl SampledState for DebugPadState {
 
     fn write_object(&self, out: &mut [u8]) {
         out[0..8].copy_from_slice(&self.sampling_number.to_le_bytes());
-        // attributes/buttons/sticks stay zeroed (no debug-pad input).
+        out[8..Self::OBJECT_SIZE].fill(0);
     }
 }
 
@@ -446,13 +449,18 @@ pub fn keyboard_state(snapshot: &KeyboardStateSnapshot, sampling_number: u64) ->
     }
 }
 
-/// Builds a mouse state from a host snapshot with `sampling_number` and optional
-/// previous position `(prev_x, prev_y)` to compute per-sample cursor deltas.
+/// Builds a mouse state from a host snapshot with optional optical delta.
+///
+/// Accepts `sampling_number`, optional previous position `(prev_x, prev_y)`,
+/// and optional raw optical relative delta `(raw_dx, raw_dy)` (used by Switch 2
+/// Joy-Con 2 Optical Mouse so edge-clamping `(x, y)` never zeroes out
+/// continuous FPS turning deltas).
 #[must_use]
-pub fn mouse_state_with_prev(
+pub fn mouse_state_with_delta(
     snapshot: &MouseStateSnapshot,
     sampling_number: u64,
     prev_pos: Option<(i32, i32)>,
+    extra_delta: Option<(i32, i32)>,
 ) -> MouseState {
     // C# `NpadManager` casts the host position/scroll with `(int)`, which
     // TRUNCATES toward zero rather than rounding.
@@ -467,10 +475,18 @@ pub fn mouse_state_with_prev(
     if snapshot.is_pressed(HostMouseButton::Button3) {
         buttons |= MouseButton::MIDDLE;
     }
+    if snapshot.is_pressed(HostMouseButton::Button4) {
+        buttons |= MouseButton::BACK;
+    }
+    if snapshot.is_pressed(HostMouseButton::Button5) {
+        buttons |= MouseButton::FORWARD;
+    }
     let x = to_int(snapshot.position.0);
     let y = to_int(snapshot.position.1);
-    let (delta_x, delta_y) = prev_pos.map_or((0, 0), |(px, py)| {
-        (x.saturating_sub(px), y.saturating_sub(py))
+    let (delta_x, delta_y) = extra_delta.unwrap_or_else(|| {
+        prev_pos.map_or((0, 0), |(px, py)| {
+            (x.saturating_sub(px), y.saturating_sub(py))
+        })
     });
     MouseState {
         sampling_number,
@@ -483,6 +499,17 @@ pub fn mouse_state_with_prev(
         buttons,
         attributes: MouseAttribute::TRANSFERABLE | MouseAttribute::IS_CONNECTED,
     }
+}
+
+/// Builds a mouse state from a host snapshot with `sampling_number` and optional
+/// previous position `(prev_x, prev_y)` to compute per-sample cursor deltas.
+#[must_use]
+pub fn mouse_state_with_prev(
+    snapshot: &MouseStateSnapshot,
+    sampling_number: u64,
+    prev_pos: Option<(i32, i32)>,
+) -> MouseState {
+    mouse_state_with_delta(snapshot, sampling_number, prev_pos, None)
 }
 
 /// Builds a mouse state from a host snapshot with `sampling_number`.

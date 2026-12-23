@@ -21,12 +21,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
+use ryujinx_audio::backends::DummyHardwareDeviceDriver;
 use ryujinx_audio::common::{AudioBuffer, SampleFormat};
 use ryujinx_audio::integration::{
     AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
 };
 use ryujinx_audio::renderer::interleave_pcm16;
-use ryujinx_audio::renderer::parameter::AudioRendererConfiguration;
+use ryujinx_audio::renderer::parameter::{AudioRendererConfiguration, ExecutionMode};
 use ryujinx_audio::renderer::server::AudioRenderSystem;
 use ryujinx_audio::renderer::server::behaviour::BehaviourInfo;
 
@@ -84,6 +85,7 @@ pub struct AudioRenderer {
     /// `QuerySystemEvent` before issuing its first `RequestUpdate`.
     active_flag: Arc<AtomicBool>,
     pending_events: Vec<ServiceEvent>,
+    execution_mode: ExecutionMode,
     rendering_time_limit: u32,
     voice_drop_parameter: f32,
 }
@@ -113,7 +115,13 @@ impl AudioRenderer {
 
         match self.system.update(input, &mut output) {
             Ok(()) => {
-                self.render_frame();
+                // Only render automatically when started AND in Auto execution mode
+                // (Manual mode renders explicitly via cmd 11 `ExecuteAudioRenderer`;
+                // rendering unconditionally caused double-speed audio in Manual mode
+                // and stray renders while Stopped).
+                if self.system.is_active() && self.execution_mode == ExecutionMode::Auto {
+                    self.render_frame();
+                }
                 // The reply blob goes back through the bridge into the guest's
                 // receive buffer. The system event is driven on `Start` and on
                 // each 5 ms renderer tick so guest audio threads pace properly
@@ -199,8 +207,11 @@ impl AudioRenderer {
         self.push_output(&mix);
     }
 
-    /// Interleaves the final mix's first two buffers to PCM16 and queues them on
-    /// the output session (a no-op until the session is opened on `Start`).
+    /// Interleaves the final mix buffers to stereo PCM16 (duplicating mono to
+    /// both channels and downmixing quad/5.1 cleanly so center/surround channels
+    /// are never dropped), applies a transparent `-0.5 dBFS` `C^1` soft-knee
+    /// peak safety limiter so loud multi-channel transients never hard-clip,
+    /// and queues them on the output session.
     fn push_output(&mut self, mix: &[Vec<f32>]) {
         let Some(session) = self.session.clone() else {
             return;
@@ -208,12 +219,47 @@ impl AudioRenderer {
         if mix.is_empty() {
             return;
         }
-        let inputs: Vec<&[f32]> = mix
+        let mut downmixed_l: Vec<f32>;
+        let mut downmixed_r: Vec<f32>;
+        let inputs: Vec<&[f32]> = match mix.len() {
+            1 => vec![mix[0].as_slice(), mix[0].as_slice()],
+            4 => {
+                // Quad (FL, FR, RL, RR) -> stereo with -3 dB surround fold.
+                let n = mix.iter().map(Vec::len).min().unwrap_or(0);
+                let s = core::f32::consts::FRAC_1_SQRT_2;
+                downmixed_l = Vec::with_capacity(n);
+                downmixed_r = Vec::with_capacity(n);
+                for i in 0..n {
+                    downmixed_l.push(mix[2][i].mul_add(s, mix[0][i]));
+                    downmixed_r.push(mix[3][i].mul_add(s, mix[1][i]));
+                }
+                vec![downmixed_l.as_slice(), downmixed_r.as_slice()]
+            }
+            6.. => {
+                // 5.1 (FL, FR, FC, LFE, RL, RR) -> ITU-R BS.775 stereo downmix.
+                let n = mix.iter().take(6).map(Vec::len).min().unwrap_or(0);
+                let s = core::f32::consts::FRAC_1_SQRT_2;
+                downmixed_l = Vec::with_capacity(n);
+                downmixed_r = Vec::with_capacity(n);
+                for i in 0..n {
+                    let fc = mix[2][i] * s;
+                    downmixed_l.push(mix[4][i].mul_add(s, mix[0][i] + fc));
+                    downmixed_r.push(mix[5][i].mul_add(s, mix[1][i] + fc));
+                }
+                vec![downmixed_l.as_slice(), downmixed_r.as_slice()]
+            }
+            _ => mix
+                .iter()
+                .take(OUTPUT_CHANNEL_COUNT)
+                .map(Vec::as_slice)
+                .collect(),
+        };
+        let limited: Vec<Vec<f32>> = inputs
             .iter()
-            .take(OUTPUT_CHANNEL_COUNT)
-            .map(Vec::as_slice)
+            .map(|ch| ch.iter().copied().map(soft_limit_mix_sample).collect())
             .collect();
-        let interleaved = interleave_pcm16(&inputs, OUTPUT_CHANNEL_COUNT);
+        let limited_refs: Vec<&[f32]> = limited.iter().map(Vec::as_slice).collect();
+        let interleaved = interleave_pcm16(&limited_refs, OUTPUT_CHANNEL_COUNT);
         let mut data = Vec::with_capacity(interleaved.len() * 2);
         for sample in interleaved {
             data.extend_from_slice(&sample.to_le_bytes());
@@ -240,7 +286,11 @@ impl AudioRenderer {
     fn start(&mut self) {
         self.system.set_active(true);
         self.active_flag.store(true, Ordering::Release);
-        if self.session.is_none() {
+        if let Some(session) = &self.session {
+            // Restarting after a prior `Stop` must call `session.start()` again;
+            // skipping this branch permanently silenced audio after any Stop->Start.
+            session.start();
+        } else {
             let channels = u32::try_from(OUTPUT_CHANNEL_COUNT).unwrap_or(2);
             let output_rate = if matches!(self.system.sample_count(), 40 | 80 | 160) {
                 ryujinx_audio::constants::TARGET_SAMPLE_RATE
@@ -365,6 +415,7 @@ impl VirtualDeviceEntry {
 /// notification event queries. Mirrors C# `AudioDevice`.
 pub struct AudioDevice {
     devices: [VirtualDeviceEntry; 5],
+    driver: Option<Arc<dyn HardwareDeviceDriver>>,
     is_usb_device_supported: bool,
     auto_tune_enabled: bool,
     /// System / input / output device-change events handed to the guest.
@@ -379,7 +430,7 @@ impl AudioDevice {
     /// `VirtualDeviceSessionRegistry.ActiveDevice`).
     const ACTIVE_DEVICE_NAME: &'static str = "AudioTvOutput";
 
-    fn new(revision: i32) -> Self {
+    fn new(revision: i32, driver: Option<Arc<dyn HardwareDeviceDriver>>) -> Self {
         let mut info = BehaviourInfo::new();
         info.set_user_revision(revision);
         Self {
@@ -415,6 +466,7 @@ impl AudioDevice {
                     volume: 1.0,
                 },
             ],
+            driver,
             is_usb_device_supported: info.is_audio_usb_device_output_supported(),
             auto_tune_enabled: false,
             audio_event: ServiceEvent::new(),
@@ -483,6 +535,11 @@ impl AudioDevice {
                         idx = 0;
                     }
                     self.devices[idx].volume = volume;
+                    if self.devices[idx].name == Self::ACTIVE_DEVICE_NAME {
+                        if let Some(ref drv) = self.driver {
+                            drv.set_volume(volume);
+                        }
+                    }
                 }
             }
         }
@@ -641,6 +698,7 @@ impl AudioRendererManager {
             system_event,
             active_flag,
             pending_events: Vec::new(),
+            execution_mode: config.execution_mode,
             rendering_time_limit: 100,
             voice_drop_parameter: 1.0,
         }));
@@ -665,13 +723,22 @@ impl AudioRendererManager {
         } else {
             BehaviourInfo::revision_magic(1)
         };
-        self.pending.push(Box::new(AudioDevice::new(revision)));
+        self.pending.push(Box::new(AudioDevice::new(
+            revision,
+            Some(Arc::clone(&self.driver)),
+        )));
         ServiceReply::ok(vec![])
     }
 }
 
 impl IpcService for AudioRendererManager {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        tracing::debug!(
+            cmd = ctx.command_id,
+            in_len = ctx.input.len(),
+            in_hex = format_args!("{:02x?}", &ctx.input[..ctx.input.len().min(32)]),
+            "AudioRendererManager dispatch"
+        );
         match ctx.command_id {
             0 | 3 => self.open_audio_renderer(ctx),
             1 => Self::get_work_buffer_size(ctx),
@@ -718,11 +785,23 @@ impl AudioUserService {
 
 impl IpcService for AudioUserService {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
+        tracing::debug!(
+            cmd = ctx.command_id,
+            in_len = ctx.input.len(),
+            in_hex = format_args!("{:02x?}", &ctx.input[..ctx.input.len().min(32)]),
+            "aud:u dispatch"
+        );
         match ctx.command_id {
             0 => {
+                let in_driver: Arc<dyn HardwareDeviceDriver> =
+                    if self.driver.supports_direction(Direction::Input) {
+                        Arc::clone(&self.driver)
+                    } else {
+                        Arc::new(DummyHardwareDeviceDriver::new_paced())
+                    };
                 self.pending
                     .push(Box::new(crate::services::audio_in::AudioInManager::new(
-                        Arc::clone(&self.driver),
+                        in_driver,
                         Arc::clone(&self.memory),
                     )));
                 ServiceReply::ok(vec![])
@@ -751,6 +830,28 @@ impl IpcService for AudioUserService {
     fn take_pending_objects(&mut self) -> Vec<Box<dyn IpcService>> {
         std::mem::take(&mut self.pending)
     }
+}
+
+/// Transparent `-0.5 dBFS` `C^1`-continuous soft-knee safety limiter for
+/// `i16`-scaled `AudioRenderer` mix-buffer samples.
+///
+/// Leaves all normal audio within `[-30900, 30900]` (`94.3%` full scale)
+/// bit-exact untouched while smoothly curving louder transients and 5.1-to-stereo
+/// downmix peaks asymptotically into `[-32700, 32700]` so digital hard-clipping
+/// never occurs at the PCM16 output rail.
+#[inline]
+fn soft_limit_mix_sample(sample: f32) -> f32 {
+    const KNEE: f32 = 30_900.0;
+    const HEADROOM: f32 = 1_800.0;
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= KNEE {
+        return sample;
+    }
+    let limited = HEADROOM.mul_add(((abs - KNEE) / HEADROOM).tanh(), KNEE);
+    limited.min(KNEE + HEADROOM).copysign(sample)
 }
 
 #[cfg(test)]
@@ -1283,5 +1384,26 @@ mod tests {
         assert!(server.clear_event(ev));
         server.tick();
         assert_eq!(server.event_is_signaled(ev), Some(false));
+    }
+
+    #[test]
+    fn soft_limiter_preserves_normal_audio_and_prevents_hard_clipping() {
+        // Below the -0.5 dBFS knee (30900), audio is bit-exact untouched.
+        for s in [-30_900.0f32, -16_384.0, -1.0, 0.0, 1.0, 16_384.0, 30_900.0] {
+            assert_eq!(super::soft_limit_mix_sample(s), s);
+        }
+        // Non-finite samples sanitize cleanly to 0.
+        assert_eq!(super::soft_limit_mix_sample(f32::NAN), 0.0);
+        assert_eq!(super::soft_limit_mix_sample(f32::INFINITY), 0.0);
+        assert_eq!(super::soft_limit_mix_sample(f32::NEG_INFINITY), 0.0);
+        // Loud transients / 5.1 downmix peaks compress smoothly without hitting i16 rails.
+        let mut prev = 30_900.0f32;
+        for peak in [31_500.0f32, 32_768.0, 48_000.0, 100_000.0, 1_000_000.0] {
+            let out = super::soft_limit_mix_sample(peak);
+            assert!(out >= prev && out <= 32_700.0, "peak={peak} -> out={out}");
+            let neg = super::soft_limit_mix_sample(-peak);
+            assert_eq!(neg, -out);
+            prev = out;
+        }
     }
 }

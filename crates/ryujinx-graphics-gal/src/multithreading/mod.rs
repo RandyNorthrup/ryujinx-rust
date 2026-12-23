@@ -18,7 +18,9 @@ pub mod threaded_resources;
 
 pub use render_thread::RenderThread;
 pub use threaded_pipeline::ThreadedPipeline;
-pub use threaded_renderer::{DirectBackendHooks, ThreadedRenderer, ThreadedWindow};
+pub use threaded_renderer::{
+    DirectBackendHooks, DirectResourceHooks, ThreadedRenderer, ThreadedWindow,
+};
 pub use threaded_resources::{
     ThreadedCounterEvent, ThreadedImageArray, ThreadedProgram, ThreadedSampler, ThreadedTexture,
     ThreadedTextureArray,

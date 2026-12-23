@@ -37,28 +37,41 @@ pub fn to_f32_samples(format: SampleFormat, data: &[u8]) -> Vec<f32> {
     match format {
         SampleFormat::PcmInt8 => data
             .iter()
-            .map(|&b| f32::from(i8::from_le_bytes([b])) / f32::from(i8::MAX))
+            .map(|&b| (f32::from(i8::from_le_bytes([b])) / 128.0).clamp(-1.0, 1.0))
             .collect(),
         SampleFormat::PcmInt16 => data
             .chunks_exact(2)
-            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / f32::from(i16::MAX))
+            .map(|c| (f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0).clamp(-1.0, 1.0))
+            .collect(),
+        SampleFormat::PcmInt24 => data
+            .chunks_exact(3)
+            .map(|c| {
+                let raw = (i32::from(c[0]) | (i32::from(c[1]) << 8) | (i32::from(c[2]) << 16)) << 8;
+                let signed = raw >> 8;
+                let normalized = (f64::from(signed) / 8_388_608.0).clamp(-1.0, 1.0);
+                num_traits::cast::<f64, f32>(normalized).unwrap_or(0.0)
+            })
             .collect(),
         SampleFormat::PcmInt32 => data
             .chunks_exact(4)
             .map(|c| {
                 let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                // i32 PCM normalized to [-1, 1]; the f64 divide keeps full i32
-                // precision and `NumCast` narrows the [-1, 1] result to f32
-                // (the small mantissa loss is intended and inaudible).
-                let normalized = f64::from(v) / f64::from(i32::MAX);
+                let normalized = (f64::from(v) / 2_147_483_648.0).clamp(-1.0, 1.0);
                 num_traits::cast::<f64, f32>(normalized).unwrap_or(0.0)
             })
             .collect(),
         SampleFormat::PcmFloat => data
             .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .map(|c| {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .collect(),
-        SampleFormat::Invalid | SampleFormat::PcmInt24 | SampleFormat::Adpcm => Vec::new(),
+        SampleFormat::Invalid | SampleFormat::Adpcm => Vec::new(),
     }
 }
 

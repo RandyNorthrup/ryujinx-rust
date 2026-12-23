@@ -22,6 +22,10 @@ pub struct EffectServerState {
     pub effect_type: EffectType,
     /// Whether the effect is enabled.
     pub is_enabled: bool,
+    /// Whether the guest marked this effect newly created on the last update.
+    pub is_new: bool,
+    /// Whether parameters changed since the DSP instance last applied them.
+    pub params_dirty: bool,
     /// The target mix id (`-1` = none).
     pub mix_id: i32,
     /// Position in the processing order.
@@ -39,6 +43,8 @@ impl Default for EffectServerState {
         Self {
             effect_type: EffectType::Invalid,
             is_enabled: false,
+            is_new: false,
+            params_dirty: true,
             mix_id: -1,
             processing_order: 0,
             buffer_base: 0,
@@ -50,10 +56,19 @@ impl Default for EffectServerState {
 
 impl EffectServerState {
     /// Folds a guest update parameter into this effect state. Mirrors
-    /// `StateUpdater.UpdateEffects`.
-    pub const fn update(&mut self, parameter: &EffectInParameter) {
+    /// `StateUpdater.UpdateEffects`, setting `params_dirty` only when the
+    /// effect is new, changed type/enabled state, or updated its specific data.
+    pub fn update(&mut self, parameter: &EffectInParameter) {
+        let changed = parameter.is_new
+            || self.effect_type != parameter.effect_type
+            || self.is_enabled != parameter.is_enabled
+            || self.specific_data != parameter.specific_data;
         self.effect_type = parameter.effect_type;
         self.is_enabled = parameter.is_enabled;
+        self.is_new = parameter.is_new;
+        if changed {
+            self.params_dirty = true;
+        }
         self.mix_id = parameter.mix_id;
         self.processing_order = parameter.processing_order;
         self.buffer_base = parameter.buffer_base;

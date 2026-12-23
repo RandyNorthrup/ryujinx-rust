@@ -212,6 +212,17 @@ impl GPFifoDevice {
         cvar.notify_one();
     }
 
+    /// Drops all queued, pending, and blocked channel processors on shutdown so
+    /// every channel's `Arc<dyn FifoProcessor>` releases cleanly before GPU exit.
+    pub fn clear_on_stop(&self) {
+        while self.command_buffer_queue.pop().is_some() {}
+        self.pending_ready.lock().clear();
+        self.has_ready.store(false, Ordering::Release);
+        self.blocked_channels.lock().clear();
+        self.has_blocked.store(false, Ordering::Release);
+        *self.prev_channel_processor.lock() = None;
+    }
+
     /// Pushes a host-originated command buffer (already in host memory).
     pub fn push_host_command_buffer(
         &self,

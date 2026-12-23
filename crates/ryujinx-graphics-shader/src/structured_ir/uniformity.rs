@@ -245,17 +245,12 @@ impl UniformityInfo {
             return;
         }
         match arena.get(node) {
-            AstNodeData::Block {
-                condition,
-                children,
-                ..
-            } => {
+            AstNodeData::Block { condition, .. } => {
                 let condition = *condition;
-                let children: Vec<NodeId> = children.clone();
                 if let Some(c) = condition {
                     self.collect_defs_and_globals(arena, c, is_main);
                 }
-                for ch in children {
+                for ch in arena.iter_block_children(node) {
                     self.collect_defs_and_globals(arena, ch, is_main);
                 }
             }
@@ -364,13 +359,8 @@ impl UniformityInfo {
             return;
         }
         match arena.get(node) {
-            AstNodeData::Block {
-                condition,
-                children,
-                ..
-            } => {
+            AstNodeData::Block { condition, .. } => {
                 let condition = *condition;
-                let children: Vec<NodeId> = children.clone();
                 if let Some(c) = condition {
                     self.scan_memory_accesses(
                         arena,
@@ -381,7 +371,7 @@ impl UniformityInfo {
                         raw_smem_atomics,
                     );
                 }
-                for ch in children {
+                for ch in arena.iter_block_children(node) {
                     self.scan_memory_accesses(
                         arena,
                         ch,
@@ -927,9 +917,47 @@ struct PropagationState {
 struct AliasState {
     local_eq: HashMap<NodeId, NodeId>,
     spill_eq: HashMap<SpillSlot, NodeId>,
+    /// Reference counts of canonical targets in `local_eq` for O(1) `invalidate_local`.
+    local_val_counts: HashMap<NodeId, u32>,
+    /// Reference counts of canonical targets in `spill_eq` for O(1) `invalidate_local`.
+    spill_val_counts: HashMap<NodeId, u32>,
 }
 
 impl AliasState {
+    #[inline]
+    fn dec_count(counts: &mut HashMap<NodeId, u32>, canon: NodeId) {
+        if let Some(c) = counts.get_mut(&canon) {
+            if *c <= 1 {
+                counts.remove(&canon);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn set_local_eq(&mut self, dst: NodeId, canon: NodeId) {
+        if let Some(old) = self.local_eq.insert(dst, canon) {
+            Self::dec_count(&mut self.local_val_counts, old);
+        }
+        *self.local_val_counts.entry(canon).or_insert(0) += 1;
+    }
+
+    #[inline]
+    fn set_spill_eq(&mut self, slot: SpillSlot, canon: NodeId) {
+        if let Some(old) = self.spill_eq.insert(slot, canon) {
+            Self::dec_count(&mut self.spill_val_counts, old);
+        }
+        *self.spill_val_counts.entry(canon).or_insert(0) += 1;
+    }
+
+    #[inline]
+    fn remove_spill_eq(&mut self, slot: &SpillSlot) {
+        if let Some(old) = self.spill_eq.remove(slot) {
+            Self::dec_count(&mut self.spill_val_counts, old);
+        }
+    }
+
     fn canonical_local(&self, local: NodeId) -> NodeId {
         self.local_eq.get(&local).copied().unwrap_or(local)
     }
@@ -984,21 +1012,60 @@ impl AliasState {
     }
 
     fn invalidate_local(&mut self, local: NodeId) {
-        self.local_eq.remove(&local);
-        self.local_eq.retain(|_, val| *val != local);
-        self.spill_eq.retain(|_, val| *val != local);
+        if let Some(old) = self.local_eq.remove(&local) {
+            Self::dec_count(&mut self.local_val_counts, old);
+        }
+        if self.local_val_counts.remove(&local).is_some() {
+            self.local_eq.retain(|_, val| *val != local);
+        }
+        if self.spill_val_counts.remove(&local).is_some() {
+            self.spill_eq.retain(|_, val| *val != local);
+        }
     }
 
     fn intersect_with(&mut self, other: &Self) {
-        self.local_eq
-            .retain(|k, v| other.local_eq.get(k) == Some(v));
-        self.spill_eq
-            .retain(|k, v| other.spill_eq.get(k) == Some(v));
+        if !self.local_eq.is_empty() {
+            let counts = &mut self.local_val_counts;
+            self.local_eq.retain(|k, v| {
+                let keep = other.local_eq.get(k) == Some(v);
+                if !keep {
+                    Self::dec_count(counts, *v);
+                }
+                keep
+            });
+        }
+        if !self.spill_eq.is_empty() {
+            let counts = &mut self.spill_val_counts;
+            self.spill_eq.retain(|k, v| {
+                let keep = other.spill_eq.get(k) == Some(v);
+                if !keep {
+                    Self::dec_count(counts, *v);
+                }
+                keep
+            });
+        }
     }
 
     fn entry_count(&self) -> usize {
         self.local_eq.len() + self.spill_eq.len()
     }
+}
+
+fn block_contains_barrier(arena: &AstArena, block_id: NodeId) -> bool {
+    for child in arena.iter_block_children(block_id) {
+        match arena.get(child) {
+            AstNodeData::Operation { inst, .. }
+                if inst.opcode() == Instruction::BARRIER.opcode() =>
+            {
+                return true;
+            }
+            AstNodeData::Block { .. } if block_contains_barrier(arena, child) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_local_operand(arena: &AstArena, node: NodeId) -> bool {
@@ -1031,6 +1098,9 @@ pub fn analyze_uniform_barriers_with_functions(
     main_block: NodeId,
     functions: &[StructuredFunction],
 ) -> HashSet<NodeId> {
+    if !block_contains_barrier(arena, main_block) {
+        return HashSet::new();
+    }
     let info = UniformityInfo::analyze(arena, main_block, functions);
     let mut state = PropagationState::default();
 
@@ -1185,8 +1255,7 @@ fn walk_block(
     let mut effects = WalkEffects::default();
     let mut if_chain: Option<IfChainState> = None;
 
-    let children = arena.block_children(block_id);
-    for child in children {
+    for child in arena.iter_block_children(block_id) {
         let cur_uniform = enclosing_uniform && !divergently_exited;
         match arena.get(child) {
             AstNodeData::Block {
@@ -1451,8 +1520,8 @@ fn walk_block(
                     if is_local_operand(arena, dst) {
                         aliases.invalidate_local(dst);
                         if let Some(canon) = rhs_canonical {
-                            if canon != dst {
-                                aliases.local_eq.insert(dst, canon);
+                            if canon != dst && !state.non_uniform_locals.contains(&canon) {
+                                aliases.set_local_eq(dst, canon);
                             }
                         }
                     }
@@ -1552,13 +1621,17 @@ fn walk_block(
                                 tainted_spills.remove(&slot);
                             }
                             if info.atomic_spill_slots.contains(&slot) {
-                                aliases.spill_eq.remove(&slot);
+                                aliases.remove_spill_eq(&slot);
                             } else if let Some(canon) =
                                 aliases.resolve_rhs_local(arena, val_node, info)
                             {
-                                aliases.spill_eq.insert(slot, canon);
+                                if state.non_uniform_locals.contains(&canon) {
+                                    aliases.remove_spill_eq(&slot);
+                                } else {
+                                    aliases.set_spill_eq(slot, canon);
+                                }
                             } else {
-                                aliases.spill_eq.remove(&slot);
+                                aliases.remove_spill_eq(&slot);
                             }
                         }
                     }

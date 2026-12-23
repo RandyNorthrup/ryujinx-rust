@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -34,7 +34,9 @@ use super::time_stretcher::AdaptiveTimeStretcher;
 pub struct CpalHardwareDeviceDriver {
     update_event: Arc<ResetEvent>,
     pause_event: Arc<ResetEvent>,
-    volume: Mutex<f32>,
+    /// Shared master volume (`f32::to_bits`) so live driver volume changes reach
+    /// every open session lock-free on the real-time audio callback thread.
+    volume_bits: Arc<AtomicU32>,
     preferred_device: Option<String>,
     time_stretching: Arc<AtomicBool>,
 }
@@ -54,7 +56,7 @@ impl CpalHardwareDeviceDriver {
         Self {
             update_event: Arc::new(ResetEvent::new(false)),
             pause_event: Arc::new(ResetEvent::new(true)),
-            volume: Mutex::new(1.0),
+            volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             preferred_device: preferred_device.filter(|s| !s.trim().is_empty()),
             time_stretching: Arc::new(AtomicBool::new(time_stretching)),
         }
@@ -126,7 +128,8 @@ impl HardwareDeviceDriver for CpalHardwareDeviceDriver {
             played_frames: Arc::new(AtomicU64::new(0)),
             written_frames: AtomicU64::new(0),
             queued_buffers: Mutex::new(VecDeque::new()),
-            volume: Arc::new(Mutex::new(*self.volume.lock())),
+            driver_volume_bits: Arc::clone(&self.volume_bits),
+            session_volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             preferred_device: self.preferred_device.clone(),
             time_stretching: Arc::clone(&self.time_stretching),
             owner: Mutex::new(None),
@@ -154,6 +157,7 @@ impl HardwareDeviceDriver for CpalHardwareDeviceDriver {
             sample_format,
             SampleFormat::PcmInt8
                 | SampleFormat::PcmInt16
+                | SampleFormat::PcmInt24
                 | SampleFormat::PcmInt32
                 | SampleFormat::PcmFloat
         )
@@ -164,11 +168,16 @@ impl HardwareDeviceDriver for CpalHardwareDeviceDriver {
     }
 
     fn volume(&self) -> f32 {
-        *self.volume.lock()
+        f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
 
     fn set_volume(&self, volume: f32) {
-        *self.volume.lock() = volume;
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -184,7 +193,8 @@ struct StreamControl {
 struct StreamShared {
     ring_buffer: Arc<DynamicRingBuffer>,
     played_frames: Arc<AtomicU64>,
-    volume: Arc<Mutex<f32>>,
+    driver_volume_bits: Arc<AtomicU32>,
+    session_volume_bits: Arc<AtomicU32>,
     time_stretching: Arc<AtomicBool>,
     update_event: Arc<ResetEvent>,
     control: Arc<(Mutex<StreamControl>, Condvar)>,
@@ -209,7 +219,8 @@ struct CpalSession {
     written_frames: AtomicU64,
     /// Pending queued buffers as `(buffer_tag, end_frame)` pairs in FIFO order.
     queued_buffers: Mutex<VecDeque<(u64, u64)>>,
-    volume: Arc<Mutex<f32>>,
+    driver_volume_bits: Arc<AtomicU32>,
+    session_volume_bits: Arc<AtomicU32>,
     preferred_device: Option<String>,
     time_stretching: Arc<AtomicBool>,
     owner: Mutex<Option<StreamOwner>>,
@@ -226,7 +237,8 @@ impl CpalSession {
         let shared = StreamShared {
             ring_buffer: Arc::clone(&self.ring_buffer),
             played_frames: Arc::clone(&self.played_frames),
-            volume: Arc::clone(&self.volume),
+            driver_volume_bits: Arc::clone(&self.driver_volume_bits),
+            session_volume_bits: Arc::clone(&self.session_volume_bits),
             time_stretching: Arc::clone(&self.time_stretching),
             update_event: Arc::clone(&self.update_event),
             control: Arc::clone(&control),
@@ -398,11 +410,17 @@ impl HardwareDeviceSession for CpalSession {
     }
 
     fn set_volume(&self, volume: f32) {
-        *self.volume.lock() = volume;
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.session_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
     }
 
     fn get_volume(&self) -> f32 {
-        *self.volume.lock()
+        f32::from_bits(self.session_volume_bits.load(Ordering::Relaxed))
     }
 
     fn get_played_sample_count(&self) -> u64 {
@@ -429,6 +447,7 @@ impl HardwareDeviceSession for CpalSession {
             }
             let _ = handle.join();
         }
+        self.ring_buffer.clear();
     }
 
     fn prepare_to_close(&self) {
@@ -488,7 +507,8 @@ fn build_stream_with_config(
     let StreamShared {
         ring_buffer,
         played_frames,
-        volume,
+        driver_volume_bits,
+        session_volume_bits,
         time_stretching,
         update_event,
         control,
@@ -543,19 +563,33 @@ fn build_stream_with_config(
         let consumed_frames =
             stretcher.process(&mut stretched_out[..guest_out_samples], stretch_on);
 
-        let gain = *volume.lock();
+        let driver_gain = f32::from_bits(driver_volume_bits.load(Ordering::Relaxed));
+        let session_gain = f32::from_bits(session_volume_bits.load(Ordering::Relaxed));
+        let gain = (driver_gain * session_gain).clamp(0.0, 2.0);
         if guest_channels == out_channels {
             for (dst, &src) in out
                 .iter_mut()
                 .zip(stretched_out[..guest_out_samples].iter())
             {
-                *dst = src * gain;
+                let s = src * gain;
+                *dst = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
             }
         } else {
             for frame in 0..frames_requested {
                 let src = &stretched_out[frame * guest_channels..(frame + 1) * guest_channels];
                 let dst = &mut out[frame * out_channels..(frame + 1) * out_channels];
                 remix_frame(src, dst, gain);
+                for s in dst.iter_mut() {
+                    *s = if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
 
@@ -742,7 +776,8 @@ mod tests {
             played_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             written_frames: std::sync::atomic::AtomicU64::new(0),
             queued_buffers: Mutex::new(std::collections::VecDeque::new()),
-            volume: Arc::new(Mutex::new(1.0)),
+            driver_volume_bits: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
+            session_volume_bits: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             preferred_device: None,
             time_stretching: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             owner: Mutex::new(None),

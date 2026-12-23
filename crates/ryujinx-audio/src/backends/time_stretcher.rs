@@ -15,9 +15,10 @@ use std::collections::VecDeque;
 
 /// Target buffered latency in milliseconds (healthy operating point).
 const TARGET_LATENCY_MS: f32 = 40.0;
-/// Lower bound of the unity-speed deadband (ms): above this and below
-/// `DEADBAND_HIGH_MS` with matching sample rates, audio passes through 1:1.
-const DEADBAND_LOW_MS: f32 = 18.0;
+/// Lower bound of the unity-speed deadband (ms): kept comfortably above a full
+/// WSOLA synthesis window (`2 * WSOLA_HOP_MS = 12 ms`) so slow-down stretching
+/// activates while ample frames remain for seamless overlap-add.
+const DEADBAND_LOW_MS: f32 = 24.0;
 /// Upper bound of the unity-speed deadband (ms).
 const DEADBAND_HIGH_MS: f32 = 85.0;
 /// Maximum retained input backlog (ms); excess samples beyond this are dropped
@@ -29,8 +30,8 @@ const MIN_RATIO: f32 = 0.50;
 const MAX_RATIO: f32 = 2.00;
 /// Exponential smoothing coefficient for speed ratio adjustments per callback.
 const RATIO_SMOOTH_ALPHA: f32 = 0.12;
-/// WSOLA synthesis hop size in milliseconds.
-const WSOLA_HOP_MS: f32 = 8.0;
+/// WSOLA synthesis hop size in milliseconds (`win = 2 * hop = 12 ms`).
+const WSOLA_HOP_MS: f32 = 6.0;
 /// WSOLA search half-window in milliseconds for phase-coherent overlap matching.
 const WSOLA_SEARCH_MS: f32 = 4.0;
 
@@ -61,6 +62,9 @@ pub struct AdaptiveTimeStretcher {
     last_frame: [f32; 8],
     /// Pre-allocated linear working slice for WSOLA search (zero callback allocations).
     work_in: Vec<f32>,
+    /// True while `prev_tail` holds valid overlap-add state from WSOLA mode so
+    /// transitions between unity passthrough and WSOLA crossfade seamlessly.
+    wsola_active: bool,
 }
 
 impl AdaptiveTimeStretcher {
@@ -102,6 +106,7 @@ impl AdaptiveTimeStretcher {
             resample_phase: 0.0,
             last_frame: [0.0; 8],
             work_in: Vec::with_capacity((win_frames + search_frames * 3) * channels),
+            wsola_active: false,
         }
     }
 
@@ -191,8 +196,9 @@ impl AdaptiveTimeStretcher {
         let rate_match = self.guest_rate == self.host_rate;
         let unity_stretch = !stretching_enabled || (self.smoothed_ratio - 1.0).abs() < 1e-4;
 
-        // Fast 1:1 passthrough path when rates match and ratio is unity.
-        if rate_match && unity_stretch && self.ola_out.is_empty() {
+        // Fast 1:1 passthrough path when rates match, ratio is unity, and WSOLA
+        // has no active tail to crossfade out.
+        if rate_match && unity_stretch && self.ola_out.is_empty() && !self.wsola_active {
             let avail_frames = self.input.len() / ch;
             let take_frames = out_frames.min(avail_frames);
             for frame in 0..take_frames {
@@ -212,11 +218,29 @@ impl AdaptiveTimeStretcher {
         let needed_guest_frames = if rate_match {
             out_frames
         } else {
-            ((out_frames as f64).mul_add(rate_step, self.resample_phase) + 2.0).ceil() as usize
+            ((out_frames as f64).mul_add(rate_step, self.resample_phase) + 4.0).ceil() as usize
         };
 
         let mut consumed_guest_frames = 0usize;
         if unity_stretch {
+            if self.wsola_active {
+                // Crossfade out of WSOLA using the stored `prev_tail` so exiting
+                // time-stretch back to 1:1 never jumps phase.
+                let hop = self.hop_frames;
+                let avail = (self.input.len() / ch).min(hop);
+                for j in 0..avail {
+                    let w_in = self.hann[j];
+                    let w_prev = 1.0 - w_in;
+                    let tail_base = j * ch;
+                    for c in 0..ch {
+                        let s_in = self.input.pop_front().unwrap_or(0.0);
+                        let s = s_in.mul_add(w_in, self.prev_tail[tail_base + c] * w_prev);
+                        self.ola_out.push_back(s);
+                    }
+                }
+                consumed_guest_frames += avail;
+                self.wsola_active = false;
+            }
             while self.ola_out.len() / ch < needed_guest_frames {
                 if self.input.len() < ch {
                     break;
@@ -232,7 +256,8 @@ impl AdaptiveTimeStretcher {
             consumed_guest_frames += self.synthesize_wsola_until(needed_guest_frames);
         }
 
-        // Emit to `out` (either direct pop if `rate_match`, or linear interpolation resampling).
+        // Emit to `out` (direct pop if `rate_match`, or 4-point Catmull-Rom cubic
+        // resampling for `guest_rate != host_rate` to avoid linear aliasing).
         if rate_match {
             let avail = self.ola_out.len() / ch;
             let take = out_frames.min(avail);
@@ -248,24 +273,35 @@ impl AdaptiveTimeStretcher {
         } else {
             let mut produced = 0usize;
             for frame in 0..out_frames {
-                let idx0 = self.resample_phase.floor() as usize;
-                let frac = (self.resample_phase - (idx0 as f64)) as f32;
+                let idx1 = self.resample_phase.floor() as usize;
+                let t = (self.resample_phase - (idx1 as f64)) as f32;
                 let avail_frames = self.ola_out.len() / ch;
-                if idx0 + 1 >= avail_frames {
+                if idx1 + 1 >= avail_frames {
                     break;
                 }
+                let idx0 = idx1.saturating_sub(1);
+                let idx2 = (idx1 + 1).min(avail_frames - 1);
+                let idx3 = (idx1 + 2).min(avail_frames - 1);
                 let base = frame * ch;
                 for c in 0..ch {
-                    let s0 = self.ola_out[idx0 * ch + c];
-                    let s1 = self.ola_out[(idx0 + 1) * ch + c];
-                    let s = (s1 - s0).mul_add(frac, s0);
+                    let y0 = self.ola_out[idx0 * ch + c];
+                    let y1 = self.ola_out[idx1 * ch + c];
+                    let y2 = self.ola_out[idx2 * ch + c];
+                    let y3 = self.ola_out[idx3 * ch + c];
+                    // Catmull-Rom cubic spline (C1 continuous, unity DC gain).
+                    let a0 = 0.5f32.mul_add(y3, 1.5f32.mul_add(-y2, 1.5f32.mul_add(y1, -0.5 * y0)));
+                    let a1 = 0.5f32.mul_add(-y3, 2.0f32.mul_add(y2, 2.5f32.mul_add(-y1, y0)));
+                    let a2 = 0.5f32.mul_add(y2, -0.5 * y0);
+                    let s = a0.mul_add(t, a1).mul_add(t, a2).mul_add(t, y1);
                     out[base + c] = s;
                     self.last_frame[c] = s;
                 }
                 self.resample_phase += rate_step;
                 produced += 1;
             }
-            let drop_frames = (self.resample_phase.floor() as usize).min(self.ola_out.len() / ch);
+            let drop_frames = (self.resample_phase.floor() as usize)
+                .saturating_sub(1)
+                .min(self.ola_out.len() / ch);
             if drop_frames > 0 {
                 self.ola_out.drain(..drop_frames * ch);
                 self.resample_phase -= drop_frames as f64;
@@ -294,16 +330,52 @@ impl AdaptiveTimeStretcher {
         while self.ola_out.len() / ch < target_frames {
             let avail_frames = self.input.len() / ch;
             if avail_frames < win {
-                // Not enough frames for a full WSOLA window; drain remaining smoothly.
+                // Not enough frames for a full WSOLA window; crossfade `prev_tail`
+                // smoothly into whatever frames remain so there is never a hard jump.
                 if avail_frames > 0 && self.ola_out.is_empty() {
-                    for _ in 0..(avail_frames * ch) {
-                        if let Some(s) = self.input.pop_front() {
-                            self.ola_out.push_back(s);
+                    if self.wsola_active {
+                        let fade = avail_frames.min(hop);
+                        for j in 0..fade {
+                            let weight_in = self.hann[j];
+                            let weight_prev = 1.0 - weight_in;
+                            let tail_base = j * ch;
+                            for c in 0..ch {
+                                let s_in = self.input.pop_front().unwrap_or(0.0);
+                                self.ola_out.push_back(s_in.mul_add(
+                                    weight_in,
+                                    self.prev_tail[tail_base + c] * weight_prev,
+                                ));
+                            }
+                        }
+                        for _ in fade..avail_frames {
+                            for _ in 0..ch {
+                                if let Some(s) = self.input.pop_front() {
+                                    self.ola_out.push_back(s);
+                                }
+                            }
+                        }
+                        self.wsola_active = false;
+                    } else {
+                        for _ in 0..(avail_frames * ch) {
+                            if let Some(s) = self.input.pop_front() {
+                                self.ola_out.push_back(s);
+                            }
                         }
                     }
                     total_consumed += avail_frames;
                 }
                 break;
+            }
+
+            // On fresh entry from unity passthrough, prime `prev_tail` from the
+            // leading `hop` input frames rather than overlapping stale/zero history.
+            if !self.wsola_active {
+                for j in 0..hop {
+                    for c in 0..ch {
+                        self.prev_tail[j * ch + c] = self.input[j * ch + c];
+                    }
+                }
+                self.wsola_active = true;
             }
 
             let max_search = self.search_frames.min(avail_frames.saturating_sub(win));
@@ -314,7 +386,8 @@ impl AdaptiveTimeStretcher {
             }
 
             // Pick the offset in `0..=max_search` maximizing normalized waveform
-            // similarity against `prev_tail` (using channel 0 stride-2 for speed).
+            // similarity against `prev_tail` using a mono downmix across ALL
+            // channels (so right-panned audio and center-channel speech match accurately).
             let mut best_off = 0usize;
             if max_search > 0 {
                 let mut best_score = f32::NEG_INFINITY;
@@ -322,8 +395,14 @@ impl AdaptiveTimeStretcher {
                     let mut corr = 0.0f32;
                     let mut energy = 1e-6f32;
                     for j in (0..hop).step_by(2) {
-                        let a = self.prev_tail[j * ch];
-                        let b = self.work_in[(off + j) * ch];
+                        let mut a = 0.0f32;
+                        let mut b = 0.0f32;
+                        let tb = j * ch;
+                        let wb = (off + j) * ch;
+                        for c in 0..ch {
+                            a += self.prev_tail[tb + c];
+                            b += self.work_in[wb + c];
+                        }
                         corr = a.mul_add(b, corr);
                         energy = b.mul_add(b, energy);
                     }
@@ -357,8 +436,14 @@ impl AdaptiveTimeStretcher {
                 }
             }
 
-            // Advance input queue by `analysis_hop`.
-            let advance = analysis_hop.min(avail_frames);
+            // Advance input queue forward relative to the matched phase so slow-down
+            // hops never re-match the same pitch cycle into a metallic stutter.
+            let target_advance = if self.smoothed_ratio < 1.0 {
+                analysis_hop.max(best_off / 2 + analysis_hop / 2)
+            } else {
+                analysis_hop
+            };
+            let advance = target_advance.min(avail_frames);
             self.input.drain(..advance * ch);
             total_consumed += advance;
         }

@@ -100,6 +100,8 @@ pub enum MacroHleFunctionName {
     ClearColor,
     /// Clear depth-stencil target.
     ClearDepthStencil,
+    /// Ampere conditional render counter comparison (`slot=0x16`).
+    ConditionalRenderCompare,
     /// Draw arrays instanced.
     DrawArraysInstanced,
     /// Draw elements.
@@ -110,6 +112,12 @@ pub enum MacroHleFunctionName {
     DrawElementsIndirect,
     /// Multi draw elements indirect count.
     MultiDrawElementsIndirectCount,
+    /// Ampere NVN2 no-op marker macro (`slot=0x46`).
+    NoOp,
+    /// Ampere NVN2 `SetComputeIndirectGrid` (`slot=0x3a`): stores 3 grid
+    /// dimensions `(x, y, z)` from a 12-byte indirect buffer into MME2 DRAM
+    /// `0x20..=0x22` with `SkipFlush(1)` to unlock GPU-driven `vkCmdDispatchIndirect`.
+    SetComputeIndirectGrid,
     /// Update blend state.
     UpdateBlendState,
     /// Update color masks.

@@ -266,25 +266,27 @@ fn find_definition_for_curr(
     Operand::undefined()
 }
 
-fn find_definition(
-    global_defs: &mut Vec<DefMap>,
-    blocks: &mut [BasicBlock],
+/// Walks `immediate_dominator` starting at `start` for `reg`.
+/// Returns `Ok(def)` if an existing definition or undefined root is reached,
+/// or `Err(phi_block_idx)` if a new phi node must be materialized at `phi_block_idx`.
+fn resolve_without_phi(
+    global_defs: &[DefMap],
+    blocks: &[BasicBlock],
     start: usize,
     reg: Register,
-) -> Definition {
+) -> Result<Definition, usize> {
     let mut block_idx = start;
 
     loop {
         if let Some(last_def) = global_defs[block_idx].get_operand(reg).copied() {
-            return Definition {
+            return Ok(Definition {
                 block_idx,
                 local: last_def,
-            };
+            });
         }
 
         if global_defs[block_idx].has_phi(reg) {
-            let local = insert_phi(global_defs, blocks, block_idx, reg);
-            return Definition { block_idx, local };
+            return Err(block_idx);
         }
 
         match blocks[block_idx].immediate_dominator {
@@ -293,34 +295,90 @@ fn find_definition(
         }
     }
 
-    Definition {
+    Ok(Definition {
         block_idx: start,
         local: Operand::undefined(),
+    })
+}
+
+fn find_definition(
+    global_defs: &mut Vec<DefMap>,
+    blocks: &mut [BasicBlock],
+    start: usize,
+    reg: Register,
+) -> Definition {
+    match resolve_without_phi(global_defs, blocks, start, reg) {
+        Ok(def) => def,
+        Err(phi_block) => {
+            let local = insert_phi(global_defs, blocks, phi_block, reg);
+            Definition {
+                block_idx: phi_block,
+                local,
+            }
+        }
     }
 }
 
+/// Iteratively materializes the phi node at `root_block_idx` and any transitively
+/// required predecessor phi nodes using an explicit heap stack so deeply nested
+/// Switch 2 / Ampere uber-shaders (thousands of blocks) never overflow the call stack.
 fn insert_phi(
     global_defs: &mut Vec<DefMap>,
     blocks: &mut [BasicBlock],
-    block_idx: usize,
+    root_block_idx: usize,
     reg: Register,
 ) -> Operand {
-    let local = crate::translation::emitter_context::local();
-
-    let mut phi = PhiNode::new(local);
-
-    // Record in global defs before recursing (breaks cycles).
-    global_defs[block_idx].try_add_operand(reg, local);
-
-    let preds: Vec<usize> = blocks[block_idx].predecessors.clone();
-    for pred in preds {
-        let def = find_definition(global_defs, blocks, pred, reg);
-        phi.add_source(def.block_idx, def.local);
+    struct PhiFrame {
+        block_idx: usize,
+        phi: PhiNode,
+        preds: Vec<usize>,
+        pred_pos: usize,
     }
 
-    add_phi_to_block(&mut blocks[block_idx], phi);
+    let push_frame = |global_defs: &mut Vec<DefMap>,
+                      blocks: &[BasicBlock],
+                      stack: &mut Vec<PhiFrame>,
+                      block_idx: usize|
+     -> Operand {
+        let local = crate::translation::emitter_context::local();
+        // Record in global defs before resolving predecessors (breaks cycles).
+        global_defs[block_idx].try_add_operand(reg, local);
+        let preds = blocks[block_idx].predecessors.clone();
+        stack.push(PhiFrame {
+            block_idx,
+            phi: PhiNode::new(local),
+            preds,
+            pred_pos: 0,
+        });
+        local
+    };
 
-    local
+    let mut stack: Vec<PhiFrame> = Vec::new();
+    let root_local = push_frame(global_defs, blocks, &mut stack, root_block_idx);
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.pred_pos < frame.preds.len() {
+            let pred = frame.preds[frame.pred_pos];
+            match resolve_without_phi(global_defs, blocks, pred, reg) {
+                Ok(def) => {
+                    frame.phi.add_source(def.block_idx, def.local);
+                    frame.pred_pos += 1;
+                }
+                Err(child_phi_block) => {
+                    frame.pred_pos += 1;
+                    let child_local = push_frame(global_defs, blocks, &mut stack, child_phi_block);
+                    let parent_idx = stack.len() - 2;
+                    stack[parent_idx]
+                        .phi
+                        .add_source(child_phi_block, child_local);
+                }
+            }
+        } else if let Some(done) = stack.pop() {
+            add_phi_to_block(&mut blocks[done.block_idx], done.phi);
+        }
+    }
+
+    root_local
 }
 
 /// Inserts a phi node into the block, after any existing phi nodes.

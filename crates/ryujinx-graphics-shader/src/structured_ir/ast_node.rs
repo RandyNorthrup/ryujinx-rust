@@ -118,14 +118,19 @@ pub struct AstTextureOperationData {
 /// Payload for each node in the AST arena.
 #[derive(Debug, Clone)]
 pub enum AstNodeData {
-    /// A structured control-flow block containing child statements.
+    /// A structured control-flow block containing child statements stored as an
+    /// O(1) intrusive doubly-linked list through `AstEntry` sibling links.
     Block {
         /// Kind of block.
         block_type: AstBlockType,
         /// Condition expression (operand or operation node).
         condition: Option<NodeId>,
-        /// Ordered child nodes.
-        children: Vec<NodeId>,
+        /// First child statement in this block, if any.
+        first_child: Option<NodeId>,
+        /// Last child statement in this block, if any.
+        last_child: Option<NodeId>,
+        /// Number of direct children in this block.
+        child_count: usize,
     },
     /// A single IR operation.
     Operation {
@@ -181,8 +186,29 @@ pub enum AstNodeData {
 struct AstEntry {
     /// Parent block (if this node is a child of a block).
     parent: Option<NodeId>,
+    /// Previous sibling in the parent block's intrusive child list.
+    prev_sibling: Option<NodeId>,
+    /// Next sibling in the parent block's intrusive child list.
+    next_sibling: Option<NodeId>,
     /// Node payload.
     data: AstNodeData,
+}
+
+/// Zero-allocation iterator over a block's direct children.
+pub struct BlockChildrenIter<'a> {
+    arena: &'a AstArena,
+    current: Option<NodeId>,
+}
+
+impl Iterator for BlockChildrenIter<'_> {
+    type Item = NodeId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let cur = self.current?;
+        self.current = self.arena.entries[cur.0 as usize].next_sibling;
+        Some(cur)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +239,12 @@ impl AstArena {
     /// Allocates a new node and returns its handle.
     pub fn alloc(&mut self, data: AstNodeData) -> NodeId {
         let id = NodeId(self.entries.len() as u32);
-        self.entries.push(AstEntry { parent: None, data });
+        self.entries.push(AstEntry {
+            parent: None,
+            prev_sibling: None,
+            next_sibling: None,
+            data,
+        });
         id
     }
 
@@ -222,7 +253,9 @@ impl AstArena {
         let id = self.alloc(AstNodeData::Block {
             block_type,
             condition,
-            children: Vec::new(),
+            first_child: None,
+            last_child: None,
+            child_count: 0,
         });
         // A block is a use of its condition operand (mirrors the C#
         // `AstBlock` constructor / `Condition` setter use tracking).
@@ -415,74 +448,196 @@ impl AstArena {
 
     // -- block child list manipulation (mirrors C# AstBlock) ----------------
 
-    /// Appends a child to a block.
+    /// Appends a child to a block in O(1).
     pub fn block_add(&mut self, block: NodeId, child: NodeId) {
-        self.set_parent(child, Some(block));
-        if let AstNodeData::Block { children, .. } = &mut self.entries[block.0 as usize].data {
-            children.push(child);
-        } else {
-            panic!("node {block:?} is not a block");
+        let old_last = match &self.entries[block.0 as usize].data {
+            AstNodeData::Block { last_child, .. } => *last_child,
+            _ => panic!("node {block:?} is not a block"),
+        };
+        let entry = &mut self.entries[child.0 as usize];
+        entry.parent = Some(block);
+        entry.prev_sibling = old_last;
+        entry.next_sibling = None;
+        if let Some(last) = old_last {
+            self.entries[last.0 as usize].next_sibling = Some(child);
+        }
+        if let AstNodeData::Block {
+            first_child,
+            last_child,
+            child_count,
+            ..
+        } = &mut self.entries[block.0 as usize].data
+        {
+            if first_child.is_none() {
+                *first_child = Some(child);
+            }
+            *last_child = Some(child);
+            *child_count += 1;
         }
     }
 
-    /// Prepends a child to a block.
+    /// Prepends a child to a block in O(1).
     pub fn block_add_first(&mut self, block: NodeId, child: NodeId) {
-        self.set_parent(child, Some(block));
-        if let AstNodeData::Block { children, .. } = &mut self.entries[block.0 as usize].data {
-            children.insert(0, child);
-        } else {
-            panic!("node {block:?} is not a block");
+        let old_first = match &self.entries[block.0 as usize].data {
+            AstNodeData::Block { first_child, .. } => *first_child,
+            _ => panic!("node {block:?} is not a block"),
+        };
+        let entry = &mut self.entries[child.0 as usize];
+        entry.parent = Some(block);
+        entry.prev_sibling = None;
+        entry.next_sibling = old_first;
+        if let Some(first) = old_first {
+            self.entries[first.0 as usize].prev_sibling = Some(child);
+        }
+        if let AstNodeData::Block {
+            first_child,
+            last_child,
+            child_count,
+            ..
+        } = &mut self.entries[block.0 as usize].data
+        {
+            *first_child = Some(child);
+            if last_child.is_none() {
+                *last_child = Some(child);
+            }
+            *child_count += 1;
         }
     }
 
-    /// Inserts `new_child` before `reference` in a block's child list.
+    /// Inserts `new_child` before `reference` in a block's child list in O(1).
     pub fn block_add_before(&mut self, block: NodeId, reference: NodeId, new_child: NodeId) {
-        self.set_parent(new_child, Some(block));
-        if let AstNodeData::Block { children, .. } = &mut self.entries[block.0 as usize].data {
-            if let Some(pos) = children.iter().position(|&c| c == reference) {
-                children.insert(pos, new_child);
+        assert!(self.is_block(block), "node {block:?} is not a block");
+        if self.entries[reference.0 as usize].parent != Some(block) {
+            self.entries[new_child.0 as usize].parent = Some(block);
+            return;
+        }
+        let prev = self.entries[reference.0 as usize].prev_sibling;
+        {
+            let entry = &mut self.entries[new_child.0 as usize];
+            entry.parent = Some(block);
+            entry.prev_sibling = prev;
+            entry.next_sibling = Some(reference);
+        }
+        self.entries[reference.0 as usize].prev_sibling = Some(new_child);
+        if let Some(p) = prev {
+            self.entries[p.0 as usize].next_sibling = Some(new_child);
+        }
+        if let AstNodeData::Block {
+            first_child,
+            child_count,
+            ..
+        } = &mut self.entries[block.0 as usize].data
+        {
+            if prev.is_none() {
+                *first_child = Some(new_child);
             }
-        } else {
-            panic!("node {block:?} is not a block");
+            *child_count += 1;
         }
     }
 
-    /// Inserts `new_child` after `reference` in a block's child list.
+    /// Inserts `new_child` after `reference` in a block's child list in O(1).
     pub fn block_add_after(&mut self, block: NodeId, reference: NodeId, new_child: NodeId) {
-        self.set_parent(new_child, Some(block));
-        if let AstNodeData::Block { children, .. } = &mut self.entries[block.0 as usize].data {
-            if let Some(pos) = children.iter().position(|&c| c == reference) {
-                children.insert(pos + 1, new_child);
+        assert!(self.is_block(block), "node {block:?} is not a block");
+        if self.entries[reference.0 as usize].parent != Some(block) {
+            self.entries[new_child.0 as usize].parent = Some(block);
+            return;
+        }
+        let next = self.entries[reference.0 as usize].next_sibling;
+        {
+            let entry = &mut self.entries[new_child.0 as usize];
+            entry.parent = Some(block);
+            entry.prev_sibling = Some(reference);
+            entry.next_sibling = next;
+        }
+        self.entries[reference.0 as usize].next_sibling = Some(new_child);
+        if let Some(n) = next {
+            self.entries[n.0 as usize].prev_sibling = Some(new_child);
+        }
+        if let AstNodeData::Block {
+            last_child,
+            child_count,
+            ..
+        } = &mut self.entries[block.0 as usize].data
+        {
+            if next.is_none() {
+                *last_child = Some(new_child);
             }
-        } else {
-            panic!("node {block:?} is not a block");
+            *child_count += 1;
         }
     }
 
-    /// Removes a child from a block.
+    /// Removes a child from a block in O(1).
     pub fn block_remove(&mut self, block: NodeId, child: NodeId) {
-        self.set_parent(child, None);
-        if let AstNodeData::Block { children, .. } = &mut self.entries[block.0 as usize].data {
-            children.retain(|&c| c != child);
-        } else {
-            panic!("node {block:?} is not a block");
+        assert!(self.is_block(block), "node {block:?} is not a block");
+        if self.entries[child.0 as usize].parent != Some(block) {
+            self.entries[child.0 as usize].parent = None;
+            return;
+        }
+        let (prev, next) = {
+            let entry = &mut self.entries[child.0 as usize];
+            entry.parent = None;
+            (entry.prev_sibling.take(), entry.next_sibling.take())
+        };
+        if let Some(p) = prev {
+            self.entries[p.0 as usize].next_sibling = next;
+        }
+        if let Some(n) = next {
+            self.entries[n.0 as usize].prev_sibling = prev;
+        }
+        if let AstNodeData::Block {
+            first_child,
+            last_child,
+            child_count,
+            ..
+        } = &mut self.entries[block.0 as usize].data
+        {
+            if prev.is_none() {
+                *first_child = next;
+            }
+            if next.is_none() {
+                *last_child = prev;
+            }
+            *child_count -= 1;
         }
     }
 
-    /// Returns the children of a block (cloned list).
+    /// Iterates direct children of a block with zero allocation.
+    #[must_use]
+    pub fn iter_block_children(&self, block: NodeId) -> BlockChildrenIter<'_> {
+        let current = match &self.entries[block.0 as usize].data {
+            AstNodeData::Block { first_child, .. } => *first_child,
+            _ => panic!("node {block:?} is not a block"),
+        };
+        BlockChildrenIter {
+            arena: self,
+            current,
+        }
+    }
+
+    /// Returns the children of a block (collected list).
     #[must_use]
     pub fn block_children(&self, block: NodeId) -> Vec<NodeId> {
-        match &self.entries[block.0 as usize].data {
-            AstNodeData::Block { children, .. } => children.clone(),
+        let (mut cur, cap) = match &self.entries[block.0 as usize].data {
+            AstNodeData::Block {
+                first_child,
+                child_count,
+                ..
+            } => (*first_child, *child_count),
             _ => panic!("node {block:?} is not a block"),
+        };
+        let mut out = Vec::with_capacity(cap);
+        while let Some(id) = cur {
+            out.push(id);
+            cur = self.entries[id.0 as usize].next_sibling;
         }
+        out
     }
 
     /// Returns the number of children in a block.
     #[must_use]
     pub fn block_child_count(&self, block: NodeId) -> usize {
         match &self.entries[block.0 as usize].data {
-            AstNodeData::Block { children, .. } => children.len(),
+            AstNodeData::Block { child_count, .. } => *child_count,
             _ => 0,
         }
     }
@@ -688,48 +843,36 @@ impl AstArena {
 
     // -- next/previous sibling helpers (mirrors C# AstHelper) ---------------
 
-    /// Returns the next sibling after `id` within its parent block.
+    /// Returns the next sibling after `id` within its parent block in O(1).
     #[must_use]
+    #[inline]
     pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let parent = self.parent(id)?;
-        if let AstNodeData::Block { children, .. } = &self.entries[parent.0 as usize].data {
-            let pos = children.iter().position(|&c| c == id)?;
-            children.get(pos + 1).copied()
-        } else {
-            None
-        }
+        self.entries[id.0 as usize].next_sibling
     }
 
-    /// Returns the previous sibling before `id` within its parent block.
+    /// Returns the previous sibling before `id` within its parent block in O(1).
     #[must_use]
+    #[inline]
     pub fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let parent = self.parent(id)?;
-        if let AstNodeData::Block { children, .. } = &self.entries[parent.0 as usize].data {
-            let pos = children.iter().position(|&c| c == id)?;
-            if pos > 0 {
-                Some(children[pos - 1])
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        self.entries[id.0 as usize].prev_sibling
     }
 
-    /// Returns the first child of a block.
+    /// Returns the first child of a block in O(1).
     #[must_use]
+    #[inline]
     pub fn block_first_child(&self, block: NodeId) -> Option<NodeId> {
         match &self.entries[block.0 as usize].data {
-            AstNodeData::Block { children, .. } => children.first().copied(),
+            AstNodeData::Block { first_child, .. } => *first_child,
             _ => None,
         }
     }
 
-    /// Returns the last child of a block.
+    /// Returns the last child of a block in O(1).
     #[must_use]
+    #[inline]
     pub fn block_last_child(&self, block: NodeId) -> Option<NodeId> {
         match &self.entries[block.0 as usize].data {
-            AstNodeData::Block { children, .. } => children.last().copied(),
+            AstNodeData::Block { last_child, .. } => *last_child,
             _ => None,
         }
     }

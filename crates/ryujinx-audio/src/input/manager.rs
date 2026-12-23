@@ -110,14 +110,20 @@ impl AudioInputManager {
         channel_count: u32,
     ) -> Result<(Arc<AudioInputSystem>, AudioInputConfiguration), AudioSessionResult> {
         buffer_event.clear();
+        let resolved_channels = if channel_count == 6 { 6 } else { 2 };
+        let resolved_rate = if sample_rate == 0 {
+            crate::constants::TARGET_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
         let hardware = self
             .driver
             .open_device_session(
                 Direction::Input,
                 memory_manager,
                 sample_format,
-                sample_rate,
-                channel_count,
+                resolved_rate,
+                resolved_channels,
             )
             .map_err(|_| AudioSessionResult::DeviceNotFound)?;
 

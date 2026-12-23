@@ -47,8 +47,9 @@ use crate::compat_report::{
     COMPAT_PORTAL_URL, CompatibilityReport, CompatibilityTier, open_url_in_browser,
 };
 use crate::config::{
-    DRAM_SIZE_OPTIONS, EmulatorConfig, GameConfigOverride, MAX_RES_SCALE, MIN_RES_SCALE,
-    RES_SCALE_PRESETS, VramUsageModeConfig, install_firmware, install_keys, install_mod_zip,
+    CHEAT_ARCHIVE_URL, DRAM_SIZE_OPTIONS, EmulatorConfig, GameConfigOverride, MAX_RES_SCALE,
+    MIN_RES_SCALE, RES_SCALE_PRESETS, VramUsageModeConfig, download_and_install_cheat_archive,
+    install_cheat_archive_zip, install_firmware, install_keys, install_mod_zip,
     sanitize_dram_size_gib, sanitize_res_scale,
 };
 use crate::crash_report::{
@@ -63,6 +64,7 @@ use crate::save_manager::{
     ExternalEmulatorInstall, backup_title_save_to_zip, delete_title_save,
     detect_external_emulators, find_external_title_save, import_keys_and_firmware,
     import_title_save_from_external, restore_title_save_from_zip, save_backups_dir, save_dir_stats,
+    title_save_payload_dir,
 };
 
 /// Embedded transparent `SwitchEmu` retro "SE" emblem PNG (256x256) used for
@@ -633,7 +635,14 @@ enum Message {
     CreateModsFolder(u64),
     InstallModZip(u64, String),
     ToggleCheat(String, String, bool),
+    SetAllCheats(String, u64, bool),
     CreateCheatsFolder(u64),
+    ImportCheatArchive(Option<u64>),
+    DownloadCheatArchive,
+    NewCheatNameChanged(String),
+    NewCheatBidChanged(String),
+    NewCheatCodeChanged(String),
+    SaveCustomCheat(u64),
     PurgeTitlePptc(u64),
     PurgeTitleShaders(u64),
     // Per-game custom config overrides
@@ -719,6 +728,10 @@ struct RyujinxGui {
     last_uploaded_dump: Option<UploadedDumpReceipt>,
     last_exported_dump_path: Option<PathBuf>,
     local_dumps: Vec<PathBuf>,
+    // Switch 2 & Switch 1 Custom Cheat Builder inputs
+    new_cheat_name: String,
+    new_cheat_bid: String,
+    new_cheat_code: String,
     status: String,
 }
 
@@ -785,6 +798,9 @@ impl RyujinxGui {
             last_uploaded_dump: None,
             last_exported_dump_path: None,
             local_dumps,
+            new_cheat_name: String::new(),
+            new_cheat_bid: "DEFAULT".to_owned(),
+            new_cheat_code: String::new(),
             status: "Ready".to_owned(),
         };
         gui.refresh_library();
@@ -1461,11 +1477,112 @@ impl RyujinxGui {
                 }
                 let _ = self.config.save(&self.data_dir);
             }
+            Message::SetAllCheats(tid_hex, tid, enable) => {
+                let count = {
+                    let list = self.config.enabled_cheats.entry(tid_hex).or_default();
+                    list.clear();
+                    if enable {
+                        for def in
+                            ryujinx_hle::cheats::discover_title_cheats(&self.data_dir, tid, None)
+                        {
+                            if !def.master && !list.contains(&def.name) {
+                                list.push(def.name);
+                            }
+                        }
+                    }
+                    list.len()
+                };
+                let _ = self.config.save(&self.data_dir);
+                self.status = if enable {
+                    format!("Enabled {count} cheat(s) for {tid:016x}")
+                } else {
+                    format!("Disabled all cheats for {tid:016x}")
+                };
+            }
             Message::CreateCheatsFolder(tid) => {
                 let dir = EmulatorConfig::title_cheats_dir(&self.data_dir, tid);
                 match std::fs::create_dir_all(&dir) {
                     Ok(()) => self.status = format!("Cheats directory ready: {}", dir.display()),
                     Err(err) => self.status = format!("Failed to create cheats dir: {err}"),
+                }
+            }
+            Message::ImportCheatArchive(fallback_tid) => {
+                if let Some(zip_path) = rfd::FileDialog::new()
+                    .set_title("Import Switch 2 / Switch 1 Cheat Archive (.zip)")
+                    .add_filter("Cheat Archive ZIP", &["zip"])
+                    .pick_file()
+                {
+                    match install_cheat_archive_zip(&zip_path, &self.data_dir, fallback_tid) {
+                        Ok(rep) => {
+                            let msg = format!(
+                                "Imported {} cheat file(s) ({} Switch 2, {} Switch 1 titles) + {} .pchtxt patch(es)",
+                                rep.cheat_files_installed,
+                                rep.switch2_titles,
+                                rep.switch1_titles,
+                                rep.patch_files_installed
+                            );
+                            self.big_picture.banner = Some(msg.clone());
+                            self.status = msg;
+                            self.refresh_big_picture_cheats();
+                        }
+                        Err(err) => {
+                            let msg = format!("Cheat archive import failed: {err}");
+                            self.big_picture.banner = Some(msg.clone());
+                            self.status = msg;
+                        }
+                    }
+                }
+            }
+            Message::DownloadCheatArchive => {
+                match download_and_install_cheat_archive(CHEAT_ARCHIVE_URL, &self.data_dir) {
+                    Ok(rep) => {
+                        let msg = format!(
+                            "Downloaded SwitchEmu Cheat Archive: {} cheat file(s) ({} Switch 2, {} Switch 1 titles) + {} .pchtxt patch(es)",
+                            rep.cheat_files_installed,
+                            rep.switch2_titles,
+                            rep.switch1_titles,
+                            rep.patch_files_installed
+                        );
+                        self.big_picture.banner = Some(msg.clone());
+                        self.status = msg;
+                        self.refresh_big_picture_cheats();
+                    }
+                    Err(err) => {
+                        let msg = format!("Cheat archive download failed: {err}");
+                        self.big_picture.banner = Some(msg.clone());
+                        self.status = msg;
+                    }
+                }
+            }
+            Message::NewCheatNameChanged(s) => self.new_cheat_name = s,
+            Message::NewCheatBidChanged(s) => self.new_cheat_bid = s,
+            Message::NewCheatCodeChanged(s) => self.new_cheat_code = s,
+            Message::SaveCustomCheat(tid) => {
+                match ryujinx_hle::cheats::save_title_cheat_block(
+                    &self.data_dir,
+                    tid,
+                    &self.new_cheat_bid,
+                    &self.new_cheat_name,
+                    &self.new_cheat_code,
+                    false,
+                ) {
+                    Ok(path) => {
+                        let name = self.new_cheat_name.trim().to_owned();
+                        let tid_hex = format!("{tid:016x}");
+                        let list = self.config.enabled_cheats.entry(tid_hex).or_default();
+                        if !list.contains(&name) {
+                            list.push(name.clone());
+                        }
+                        let _ = self.config.save(&self.data_dir);
+                        self.new_cheat_name.clear();
+                        self.new_cheat_code.clear();
+                        self.status =
+                            format!("Saved & enabled cheat '{name}' -> {}", path.display());
+                        self.refresh_big_picture_cheats();
+                    }
+                    Err(err) => {
+                        self.status = format!("Could not save cheat: {err}");
+                    }
                 }
             }
             Message::PurgeTitlePptc(tid) => {
@@ -1667,6 +1784,7 @@ impl RyujinxGui {
                 let cmd = self
                     .big_picture
                     .handle_nav(action, &self.games, &self.config.favorites);
+                self.refresh_big_picture_cheats();
                 if let Some(cmd) = cmd {
                     self.execute_big_picture_cmd(cmd);
                 }
@@ -1697,6 +1815,7 @@ impl RyujinxGui {
                     &self.games,
                     &self.config.favorites,
                 );
+                self.refresh_big_picture_cheats();
                 if let Some(cmd) = cmd {
                     self.execute_big_picture_cmd(cmd);
                 }
@@ -1710,6 +1829,7 @@ impl RyujinxGui {
                             &self.games,
                             &self.config.favorites,
                         );
+                        self.refresh_big_picture_cheats();
                         if let Some(cmd) = cmd {
                             self.execute_big_picture_cmd(cmd);
                         }
@@ -1833,6 +1953,31 @@ impl RyujinxGui {
         }
     }
 
+    fn refresh_big_picture_cheats(&mut self) {
+        if self.big_picture.overlay != BigPictureOverlay::Cheats {
+            return;
+        }
+        let filtered = self
+            .big_picture
+            .filtered_indices(&self.games, &self.config.favorites);
+        let selected = self
+            .big_picture
+            .selected_card
+            .min(filtered.len().saturating_sub(1));
+        if let Some(&idx) = filtered.get(selected) {
+            let tid = self.games[idx].meta.title_id;
+            let cheats: Vec<String> =
+                ryujinx_hle::cheats::discover_title_cheats(&self.data_dir, tid, None)
+                    .into_iter()
+                    .filter(|c| !c.master)
+                    .map(|c| c.name)
+                    .collect();
+            self.big_picture.overlay_cheats = cheats;
+        } else {
+            self.big_picture.overlay_cheats.clear();
+        }
+    }
+
     fn execute_big_picture_cmd(&mut self, cmd: BigPictureCommand) {
         match cmd {
             BigPictureCommand::LaunchRom(path) => {
@@ -1883,6 +2028,27 @@ impl RyujinxGui {
                         GameConfigOverride::load(&self.data_dir, tid).unwrap_or_default();
                     self.tab = Tab::Content;
                 }
+            }
+            BigPictureCommand::ToggleCheat(tid_hex, cheat_name) => {
+                let list = self.config.enabled_cheats.entry(tid_hex).or_default();
+                let now_on = if let Some(pos) = list.iter().position(|c| c == &cheat_name) {
+                    list.remove(pos);
+                    false
+                } else {
+                    list.push(cheat_name.clone());
+                    true
+                };
+                let _ = self.config.save(&self.data_dir);
+                self.big_picture.banner = Some(format!(
+                    "Cheat '{cheat_name}': {}",
+                    if now_on { "ENABLED" } else { "DISABLED" }
+                ));
+            }
+            BigPictureCommand::ImportCheatArchive(fallback_tid) => {
+                self.update(Message::ImportCheatArchive(fallback_tid));
+            }
+            BigPictureCommand::DownloadCheatArchive => {
+                self.update(Message::DownloadCheatArchive);
             }
             BigPictureCommand::ToggleDocked => {
                 self.config.docked_mode = !self.config.docked_mode;
@@ -3443,7 +3609,7 @@ impl RyujinxGui {
             .width(Length::Fill)
             .style(Self::card_style);
 
-        let saves_dir = EmulatorConfig::title_saves_dir(&self.data_dir, tid);
+        let saves_dir = title_save_payload_dir(&self.data_dir, tid);
         let backups_dir = save_backups_dir(&self.data_dir);
         let (save_files, save_bytes) = save_dir_stats(&self.data_dir, tid);
         let pptc_file = self
@@ -3517,44 +3683,127 @@ impl RyujinxGui {
         .style(Self::card_style);
 
         let cheats_dir = EmulatorConfig::title_cheats_dir(&self.data_dir, tid);
-        let discovered_cheats =
-            ryujinx_hle::cheats::discover_title_cheats(&self.data_dir, tid, None);
+        let cheat_files =
+            ryujinx_hle::cheats::discover_title_cheat_files(&self.data_dir, tid, None);
+        let discovered_cheats: Vec<_> = cheat_files
+            .iter()
+            .flat_map(|f| f.cheats.iter().cloned())
+            .collect();
         let enabled_cheats = self.config.enabled_cheats.get(&tid_hex);
+        let is_s2 = tid >= 0x0400_0000_0000_0000;
+        let master_count = discovered_cheats.iter().filter(|c| c.master).count();
+        let regular_cheats: Vec<_> = discovered_cheats.iter().filter(|c| !c.master).collect();
         let mut cheats_col = column![
-            text("Cheats (Atmosphère cheats/<build_id>.txt)").size(16),
-            text(cheats_dir.display().to_string())
-                .size(12)
-                .color(self.muted_text_color()),
             row![
-                button(text("Ensure Cheats Folder").size(13))
+                text(if is_s2 {
+                    "Switch 2 (Ounce) Cheats (Atmosphère dmnt:cht + Live JIT Patching)"
+                } else {
+                    "Switch 1 Cheats (Atmosphère dmnt:cht + Live JIT Patching)"
+                })
+                .size(16),
+                container(row![]).width(Length::Fill),
+                container(
+                    text(if is_s2 { "SWITCH 2" } else { "SWITCH 1" }).size(11)
+                )
+                .padding([2, 8])
+                .style(if is_s2 {
+                    Self::ok_badge_style
+                } else {
+                    Self::badge_style
+                }),
+            ]
+            .align_y(Alignment::Center),
+            text(format!(
+                "{}  •  {} file(s), {} cheat(s), {} master code(s)  •  Press F2 in-game to hot-reload",
+                cheats_dir.display(),
+                cheat_files.len(),
+                regular_cheats.len(),
+                master_count
+            ))
+            .size(12)
+            .color(self.muted_text_color()),
+            row![
+                button(text("Download SwitchEmu Cheat Archive").size(13))
+                    .style(button::primary)
+                    .on_press(Message::DownloadCheatArchive),
+                button(text("Import Cheat Archive (.zip)").size(13))
                     .style(button::secondary)
-                    .on_press(Message::CreateCheatsFolder(tid)),
-                button(text("Open Cheats Folder").size(13))
+                    .on_press(Message::ImportCheatArchive(Some(tid))),
+                button(text("Enable All").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::SetAllCheats(tid_hex.clone(), tid, true)),
+                button(text("Disable All").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::SetAllCheats(tid_hex.clone(), tid, false)),
+                button(text("Open Folder").size(13))
                     .style(button::secondary)
                     .on_press(Message::OpenFolder(cheats_dir)),
+                button(text("Ensure Folder").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::CreateCheatsFolder(tid)),
             ]
             .spacing(8),
         ]
         .spacing(6);
 
-        let regular_cheats: Vec<_> = discovered_cheats.iter().filter(|c| !c.master).collect();
         if regular_cheats.is_empty() {
             cheats_col = cheats_col.push(
-                text("No Atmosphère cheat .txt files found for this title.")
+                text("No Atmosphère cheat .txt files installed for this title yet. Click 'Download SwitchEmu Cheat Archive', import a .zip pack, or add a custom code below.")
                     .size(12)
                     .color(self.muted_text_color()),
             );
         } else {
-            for def in regular_cheats {
-                let is_on = enabled_cheats.is_some_and(|v| v.contains(&def.name));
-                let tid_c = tid_hex.clone();
-                let cheat_c = def.name.clone();
-                cheats_col =
-                    cheats_col.push(checkbox(is_on).label(def.name.clone()).on_toggle(move |v| {
-                        Message::ToggleCheat(tid_c.clone(), cheat_c.clone(), v)
-                    }));
+            for cf in &cheat_files {
+                let file_regular: Vec<_> = cf.cheats.iter().filter(|c| !c.master).collect();
+                if file_regular.is_empty() {
+                    continue;
+                }
+                cheats_col = cheats_col.push(
+                    text(format!("Build ID / Target: {}.txt", cf.build_id_stem))
+                        .size(12)
+                        .color(self.muted_text_color()),
+                );
+                for def in file_regular {
+                    let is_on = enabled_cheats.is_some_and(|v| v.contains(&def.name));
+                    let tid_c = tid_hex.clone();
+                    let cheat_c = def.name.clone();
+                    cheats_col =
+                        cheats_col.push(checkbox(is_on).label(def.name.clone()).on_toggle(
+                            move |v| Message::ToggleCheat(tid_c.clone(), cheat_c.clone(), v),
+                        ));
+                }
             }
         }
+        cheats_col = cheats_col.push(
+            column![
+                text("Add Custom Atmosphère Cheat (Switch 2 & Switch 1)").size(14),
+                row![
+                    text_input(
+                        "Cheat Name (e.g. 60 FPS / Infinite Health)",
+                        &self.new_cheat_name
+                    )
+                    .on_input(Message::NewCheatNameChanged)
+                    .width(Length::FillPortion(2)),
+                    text_input("Build ID or DEFAULT", &self.new_cheat_bid)
+                        .on_input(Message::NewCheatBidChanged)
+                        .width(Length::FillPortion(1)),
+                ]
+                .spacing(8),
+                row![
+                    text_input(
+                        "Hex code words (e.g. 04000000 00000010 D503201F)",
+                        &self.new_cheat_code
+                    )
+                    .on_input(Message::NewCheatCodeChanged)
+                    .width(Length::Fill),
+                    button(text("Save & Enable").size(13))
+                        .style(button::primary)
+                        .on_press(Message::SaveCustomCheat(tid)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(6),
+        );
         let cheats_card = container(cheats_col)
             .padding(14)
             .width(Length::Fill)

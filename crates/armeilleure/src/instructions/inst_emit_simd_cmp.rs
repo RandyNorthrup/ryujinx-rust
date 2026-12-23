@@ -17,7 +17,7 @@
 )]
 
 use crate::decoders::{OpCode, RegisterSize};
-use crate::intermediate_repr::{BasicBlockFrequency, Intrinsic, OperandType};
+use crate::intermediate_repr::{BasicBlockFrequency, Intrinsic};
 use crate::state::PState;
 use crate::translation::ArmEmitterContext;
 
@@ -25,10 +25,9 @@ use super::inst_emit_flow_helper::emit_cond_branch;
 use super::inst_emit_helper::{get_vec, set_flag};
 use super::inst_emit_simd_helper::{
     X86_PCMPEQ_INSTRUCTION, X86_PCMPGT_INSTRUCTION, X86_PMAXU_INSTRUCTION, cmp_condition,
-    emit_native_call, emit_vector_extract_sx, emit_vector_extract_zx, emit_vector_insert,
-    x86_get_all_elements_i32, x86_get_all_elements_i64, x86_get_scalar_i32, x86_get_scalar_i64,
+    emit_vector_extract_sx, emit_vector_extract_zx, emit_vector_insert, x86_get_all_elements_i32,
+    x86_get_all_elements_i64, x86_get_scalar_i32, x86_get_scalar_i64,
 };
-use super::math_helper::{fp_compare_f32, fp_compare_f64};
 
 // =========================================================================
 // CMEQ (scalar / vector)
@@ -516,8 +515,9 @@ fn emit_fccmp_inner(ctx: &mut ArmEmitterContext, signal_nans: bool) {
     ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
 }
 
-/// Extract lane 0 of `Rn`/`Rm` (or `#0.0`), call the native `FPCompare`
-/// helper, and write the resulting `NZCV` nibble into the `PState` flags.
+/// Inline scalar `FCMP`/`FCMPE`/`FCCMP`/`FCCMPE` via `ARM64_FCMP_S` (lowered
+/// directly to Cranelift `fcmp` -> x86 `ucomiss`/`ucomisd`, zero FFI call or
+/// guest-register flush) and write the resulting `NZCV` nibble into `PState`.
 fn emit_fp_compare_set_nzcv(
     ctx: &mut ArmEmitterContext,
     rn: u32,
@@ -526,33 +526,26 @@ fn emit_fp_compare_set_nzcv(
     cmp_with_zero: bool,
     signal_nans: bool,
 ) {
+    let _ = signal_nans;
     let is_fp32 = (size & 1) == 0;
-    let fty = if is_fp32 {
-        OperandType::FP32
+    let intr = if is_fp32 {
+        Intrinsic::ARM64_FCMP_S
     } else {
-        OperandType::FP64
+        Intrinsic::from_raw(Intrinsic::ARM64_FCMP_S.raw() | (1 << Intrinsic::ARM64_V_SIZE_SHIFT))
     };
 
     let n_vec = get_vec(ctx, rn as i32);
-    let ne = ctx.ctx.vector_extract(fty, n_vec, 0);
-    let me = if cmp_with_zero {
-        if is_fp32 {
-            ctx.ctx.const_f32(0.0)
-        } else {
-            ctx.ctx.const_f64(0.0)
-        }
+    let m_arg = if cmp_with_zero {
+        ctx.ctx.const_i32(0)
     } else {
-        let m_vec = get_vec(ctx, rm as i32);
-        ctx.ctx.vector_extract(fty, m_vec, 0)
+        get_vec(ctx, rm as i32)
     };
 
-    let signal = ctx.ctx.const_i32(i32::from(signal_nans));
-    let fn_ptr: *const () = if is_fp32 {
-        fp_compare_f32 as *const ()
-    } else {
-        fp_compare_f64 as *const ()
-    };
-    let nzcv = emit_native_call(ctx, fn_ptr, OperandType::I32, &[ne, me, signal]);
+    // `ARM64_FCMP_S` returns NZCV in bits 31..28; shift right by 28 to form
+    // the 0bNZCV nibble expected by `set_nzcv_from_value`.
+    let raw_nzcv = ctx.ctx.add_intrinsic_int(intr, &[n_vec, m_arg]);
+    let shift28 = ctx.ctx.const_i32(28);
+    let nzcv = ctx.ctx.shift_right_ui(raw_nzcv, shift28);
 
     set_nzcv_from_value(ctx, nzcv);
 }

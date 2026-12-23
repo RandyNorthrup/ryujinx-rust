@@ -288,35 +288,36 @@ impl AudioDeviceSession {
         }
     }
 
-    /// Flushes all in-flight buffers back to the released queue (the game
-    /// reclaims them). Returns `true` if any buffers were flushed. Mirrors C#
-    /// `AudioDeviceSession.FlushBuffers`.
+    /// Flushes all in-flight buffers back to the released queue so the game can
+    /// reclaim every tag via `GetReleasedAudioOutBuffer` / `GetReleasedAudioInBuffer`.
+    /// Returns `true` if any buffers were flushed. Mirrors C# `AudioDeviceSession.FlushBuffers`.
     pub fn flush_buffers(&mut self) -> bool {
         if self.state == AudioDeviceState::Stopped {
             return false;
         }
-        let buffer_count = self.buffer_count();
-
-        while let Some(buffer) = self.try_pop_released_buffer() {
-            self.hardware.unregister_buffer(&buffer);
-        }
-        while let Some(buffer) = self.try_pop_playing_buffer() {
-            self.hardware.unregister_buffer(&buffer);
-        }
-
-        if self.registered_count == 0 || (self.released_count + self.appended_count) > BUFFER_COUNT
-        {
+        let in_flight = self.registered_count + self.appended_count;
+        if in_flight == 0 {
             return false;
         }
 
-        self.released_count += self.appended_count;
-        self.released_index = (self.released_index + self.appended_count) % BUFFER_COUNT;
-        self.appended_count = 0;
-        self.hardware_index = self.server_index;
-
-        if buffer_count > 0 {
-            self.buffer_event.signal();
+        // Unregister all currently playing buffers and move them to the released queue
+        // without dropping their `AudioBuffer` metadata so tags stay reclaimable.
+        while let Some(index) = self.playing_buffer_index() {
+            if let Some(buffer) = self.buffers[index as usize].as_ref() {
+                self.hardware.unregister_buffer(buffer);
+            }
+            self.release_buffer(index);
         }
+
+        // Also release any appended-but-not-yet-flushed buffers.
+        if self.appended_count > 0 && (self.released_count + self.appended_count) <= BUFFER_COUNT {
+            self.released_count += self.appended_count;
+            self.released_index = (self.released_index + self.appended_count) % BUFFER_COUNT;
+            self.appended_count = 0;
+            self.hardware_index = self.server_index;
+        }
+
+        self.buffer_event.signal();
         true
     }
 }

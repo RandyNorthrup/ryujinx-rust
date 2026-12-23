@@ -31,8 +31,10 @@ const L0_ENTRIES: usize = 1 << 14;
 const L1_ENTRIES: usize = 1 << 14;
 /// Byte size of one L1 or L2 table buffer (`16,384 * 8 = 128 KiB`).
 const TABLE_BYTES: i32 = (L1_ENTRIES * 8) as i32;
-/// Granularity of zero-copy `VK_EXT_external_memory_host` DRAM slabs (16 MiB).
-const HOST_SLAB_BYTES: usize = 16 * 1024 * 1024;
+/// Granularity of zero-copy `VK_EXT_external_memory_host` DRAM slabs (4 MiB).
+/// Finer than 16 MiB so Windows WDDM `MmProbeAndLockPages` does not pin huge
+/// untouched surrounding regions for sparse Switch 2 allocations.
+const HOST_SLAB_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum size of one fallback auto-created backing chunk when host import is unavailable.
 const AUTO_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 /// Safety ceiling on fallback auto-created backing bytes when host import is unavailable (1 GiB).
@@ -41,10 +43,14 @@ const AUTO_TOTAL_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 const AMPERE_GENERIC_KIND: u8 = 0x06;
 /// Switch 2 `gsv-kuser` sparse heap mapping kind.
 const SWITCH2_GSV_SPARSE_KIND: u8 = 0x01;
-/// Host-slab threshold above which periodic `TextureCache` block-linear eviction runs.
-const TEX_EVICT_SLAB_THRESHOLD: usize = 224;
-/// Minimum `tex_gen` delta between periodic block-linear slab eviction sweeps.
-const TEX_EVICT_GEN_INTERVAL: u64 = 16;
+/// Host-slab threshold above which periodic `TextureCache` block-linear eviction runs
+/// (`192 * 4 MiB = 768 MiB` pinned slab cap instead of 3.58 GiB).
+const TEX_EVICT_SLAB_THRESHOLD: usize = 192;
+/// Initial `tex_gen` delta between periodic block-linear slab eviction sweeps
+/// (backs off exponentially up to 4096 when a sweep frees 0 slabs).
+const TEX_EVICT_GEN_INTERVAL: u64 = 64;
+/// Maximum backed-off `tex_gen` delta between eviction sweeps when none free slabs.
+const TEX_EVICT_GEN_MAX_INTERVAL: u64 = 4096;
 
 struct L2Table {
     handle: BufferHandle,
@@ -78,6 +84,7 @@ pub struct BdaPageTable {
     last_remap_gen: u64,
     last_buf_gen: u64,
     last_tex_gen: u64,
+    tex_evict_interval: u64,
     last_sync_seq: i32,
     last_fdg: u64,
     auto_backed_bytes: u64,
@@ -111,6 +118,7 @@ impl BdaPageTable {
             last_remap_gen: u64::MAX,
             last_buf_gen: u64::MAX,
             last_tex_gen: 0,
+            tex_evict_interval: TEX_EVICT_GEN_INTERVAL,
             last_sync_seq: i32::MIN,
             last_fdg: u64::MAX,
             auto_backed_bytes: 0,
@@ -160,7 +168,7 @@ impl BdaPageTable {
         let tex_evict = self.initialized
             && self.host_import_supported
             && self.host_slabs.len() >= TEX_EVICT_SLAB_THRESHOLD
-            && tex_gen.wrapping_sub(self.last_tex_gen) >= TEX_EVICT_GEN_INTERVAL;
+            && tex_gen.wrapping_sub(self.last_tex_gen) >= self.tex_evict_interval;
 
         if remap_changed || buf_changed || tex_evict {
             let t0 = std::time::Instant::now();
@@ -178,14 +186,6 @@ impl BdaPageTable {
                         dirty_l0.push(l0);
                     }
                 }
-            }
-            if tex_evict {
-                for &l0 in self.l2_tables.keys() {
-                    if !dirty_l0.contains(&l0) {
-                        dirty_l0.push(l0);
-                    }
-                }
-                dirty_l0.sort_unstable();
             }
 
             // Probe zero-copy `VK_EXT_external_memory_host` once on the first mapped page.
@@ -219,11 +219,28 @@ impl BdaPageTable {
             }
 
             let use_zero_copy = self.host_import_supported && host_backing.is_some();
-            let large_bl_ranges = if use_zero_copy && !dirty_l0.is_empty() {
+            let large_bl_ranges = if use_zero_copy && (!dirty_l0.is_empty() || tex_evict) {
                 collect_large_bl()
             } else {
                 Vec::new()
             };
+            if tex_evict && !large_bl_ranges.is_empty() {
+                // Only revisit L0 tables whose PA bounding box actually overlaps
+                // a block-linear texture range (avoids rebuilding all 200+ L2 tables).
+                for (&l0, table) in &self.l2_tables {
+                    if table.min_pa >= table.max_pa || table.used_slabs.is_empty() {
+                        continue;
+                    }
+                    let idx = large_bl_ranges.partition_point(|&(_, e)| e <= table.min_pa);
+                    if idx < large_bl_ranges.len()
+                        && large_bl_ranges[idx].0 < table.max_pa
+                        && !dirty_l0.contains(&l0)
+                    {
+                        dirty_l0.push(l0);
+                    }
+                }
+                dirty_l0.sort_unstable();
+            }
 
             let mut l1_min_dirty = usize::MAX;
             let mut l1_max_dirty = 0usize;
@@ -472,7 +489,8 @@ impl BdaPageTable {
                 });
             }
 
-            if std::env::var_os("RYUJINX_GTS_TRACE").is_some() {
+            static GTS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *GTS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GTS_TRACE").is_some()) {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let dt_us = t0.elapsed().as_micros();
@@ -500,6 +518,19 @@ impl BdaPageTable {
             self.last_buf_gen = buffer_cache.generation();
             if !self.initialized || tex_evict {
                 self.last_tex_gen = tex_gen;
+                if tex_evict {
+                    if freed_slabs > 0 {
+                        self.tex_evict_interval = TEX_EVICT_GEN_INTERVAL;
+                    } else {
+                        self.tex_evict_interval = self
+                            .tex_evict_interval
+                            .saturating_mul(2)
+                            .min(TEX_EVICT_GEN_MAX_INTERVAL);
+                    }
+                }
+            }
+            if remap_changed && freed_slabs == 0 && !dirty_set.is_empty() {
+                self.tex_evict_interval = TEX_EVICT_GEN_INTERVAL;
             }
             self.initialized = true;
         }
@@ -588,7 +619,7 @@ fn stamp_buffer_overlays<R: Renderer>(
             if ov_pa_start >= ov_pa_end {
                 continue;
             }
-            let host_bda = renderer.get_buffer_device_address(buf.handle());
+            let host_bda = buf.cached_host_bda(renderer);
             if host_bda == 0 {
                 continue;
             }

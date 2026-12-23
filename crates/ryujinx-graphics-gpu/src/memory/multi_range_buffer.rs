@@ -54,6 +54,10 @@ pub struct MultiRangeBuffer {
     renderer: Arc<dyn BufferRendererOps>,
     /// Monotonic LRU access stamp updated on every cache hit.
     last_use_seq: AtomicU64,
+    /// Whether this virtual buffer is backed by native host sparse memory
+    /// bindings (aliased directly to physical buffers) rather than a stitched
+    /// copy buffer that requires explicit two-way copy synchronization.
+    is_sparse: bool,
 }
 
 impl MultiRangeBuffer {
@@ -71,6 +75,7 @@ impl MultiRangeBuffer {
             modified_ranges: RwLock::new(None),
             renderer,
             last_use_seq: AtomicU64::new(0),
+            is_sparse: false,
         })
     }
 
@@ -90,7 +95,15 @@ impl MultiRangeBuffer {
             modified_ranges: RwLock::new(None),
             renderer,
             last_use_seq: AtomicU64::new(0),
+            is_sparse: true,
         })
+    }
+
+    /// Whether this virtual buffer uses native host sparse bindings.
+    #[inline]
+    #[must_use]
+    pub const fn is_sparse(&self) -> bool {
+        self.is_sparse
     }
 
     /// Update this virtual buffer's LRU access timestamp.

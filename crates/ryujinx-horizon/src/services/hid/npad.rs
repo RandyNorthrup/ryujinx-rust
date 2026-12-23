@@ -183,6 +183,24 @@ bitflags! {
         const SL_RIGHT = 1 << 26;
         /// Single-Joy-Con right SR.
         const SR_RIGHT = 1 << 27;
+        /// Palma / Poké Ball Plus verification bit.
+        const VERIFICATION = 1 << 29;
+        /// Handheld left B bit.
+        const HANDHELD_LEFT_B = 1 << 30;
+        /// N64 C-Left button.
+        const LAGON_C_LEFT = 1 << 31;
+        /// N64 C-Up button.
+        const LAGON_C_UP = 1 << 32;
+        /// N64 C-Right button.
+        const LAGON_C_RIGHT = 1 << 33;
+        /// N64 C-Down button.
+        const LAGON_C_DOWN = 1 << 34;
+        /// Switch 2 Joy-Con 2 / Pro 2 `C` (GameChat) button.
+        const C = 1 << 36;
+        /// Switch 2 Pro Controller 2 / Grip rear left (`GL`) button.
+        const GL = 1 << 37;
+        /// Switch 2 Pro Controller 2 / Grip rear right (`GR`) button.
+        const GR = 1 << 38;
     }
 }
 
@@ -262,7 +280,7 @@ impl SampledState for NpadCommonState {
         self.analog_stick_l.write_into(&mut out[16..24]);
         self.analog_stick_r.write_into(&mut out[24..32]);
         out[32..36].copy_from_slice(&self.attributes.bits().to_le_bytes());
-        // out[36..40] reserved (already zeroed).
+        out[36..40].fill(0);
     }
 }
 
@@ -317,7 +335,7 @@ impl SampledState for SixAxisSensorState {
             offset += 4;
         }
         out[offset..offset + 4].copy_from_slice(&self.attributes.bits().to_le_bytes());
-        // final 4 bytes reserved (already zeroed).
+        out[offset + 4..Self::OBJECT_SIZE].fill(0);
     }
 }
 

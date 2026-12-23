@@ -186,6 +186,12 @@ pub struct MemoryManager {
     /// `map`/`unmap` so [`super::bda_page_table::BdaPageTable`] only rebuilds
     /// the L2 table(s) whose mappings actually changed.
     l0_generations: Box<[AtomicU64]>,
+    /// 64 KiB NVN memory-pool base keys (`pa >> 16`) written by GPU report
+    /// semaphores / counter writebacks (used by `sync_mme_dma_read` to skip
+    /// false full-queue `wait_sync` drains on CPU/GPU-thread report pools).
+    report_pools_64k: parking_lot::RwLock<std::collections::HashSet<u64>>,
+    /// Lock-free fast-path flag indicating `report_pools_64k` is non-empty.
+    has_report_pools: std::sync::atomic::AtomicBool,
 }
 
 /// A GPU counter result waiting to be written back to guest memory.
@@ -221,7 +227,46 @@ impl MemoryManager {
             counter_writebacks: parking_lot::Mutex::new(Vec::new()),
             remap_generation: AtomicU64::new(0),
             l0_generations,
+            report_pools_64k: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            has_report_pools: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Records the 64 KiB physical pool containing `gpu_va` as an NVN report /
+    /// query semaphore pool so `MME_DMA_READ` does not stall the GPU queue on
+    /// unrelated global-BDA epochs when reading conditional-render reports.
+    pub fn mark_report_page(&self, gpu_va: u64) {
+        let pa = self.translate(gpu_va);
+        if pa == super::PTE_UNMAPPED {
+            return;
+        }
+        let key = pa >> 16;
+        if self
+            .has_report_pools
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.report_pools_64k.read().contains(&key)
+        {
+            return;
+        }
+        let mut set = self.report_pools_64k.write();
+        if set.len() < 2048 && set.insert(key) {
+            self.has_report_pools
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Returns `true` if physical address `pa` belongs to a known 64 KiB NVN
+    /// report-semaphore / counter pool.
+    #[inline]
+    #[must_use]
+    pub fn is_report_page(&self, pa: u64) -> bool {
+        if !self
+            .has_report_pools
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        self.report_pools_64k.read().contains(&(pa >> 16))
     }
 
     /// Monotonic counter bumped on every [`map`](Self::map) and [`unmap`](Self::unmap)
@@ -599,81 +644,167 @@ impl MemoryManager {
     // Address translation & queries
     // -----------------------------------------------------------------------
 
+    /// Snapshots the GPU page-table mapping generation for `[va, va + size)`.
+    ///
+    /// Call **before** reading PTEs (`get_physical_regions`) so any concurrent
+    /// `map`/`unmap` causes [`is_va_mapping_unchanged`](Self::is_va_mapping_unchanged)
+    /// to conservatively return `false`.
+    #[inline]
+    #[must_use]
+    pub fn snapshot_va_mapping_stamp(&self, va: u64, size: u64) -> (u64, u64, u64) {
+        let remap_gen = self.remap_generation();
+        if size == 0 {
+            return (remap_gen, 0, 0);
+        }
+        let start_l0 = ((va >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+        let end_l0 = (((va.saturating_add(size - 1)) >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+        (
+            remap_gen,
+            self.l0_generation(start_l0),
+            self.l0_generation(end_l0),
+        )
+    }
+
+    /// Returns `true` if no GPU page-table `map`/`unmap` could have altered
+    /// `[va, va + size)` since `stamp` was captured.
+    #[inline]
+    #[must_use]
+    pub fn is_va_mapping_unchanged(&self, va: u64, size: u64, stamp: (u64, u64, u64)) -> bool {
+        if self.remap_generation() == stamp.0 {
+            return true;
+        }
+        if size == 0 {
+            return true;
+        }
+        let start_l0 = ((va >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+        let end_l0 = (((va.saturating_add(size - 1)) >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+        end_l0.saturating_sub(start_l0) <= 1
+            && self.l0_generation(start_l0) == stamp.1
+            && self.l0_generation(end_l0) == stamp.2
+    }
+
     /// Checks if a virtual memory region is physically contiguous.
     #[inline]
     #[must_use]
     pub fn is_contiguous(&self, va: u64, size: usize) -> bool {
-        if !self.validate_address(va) || self.get_pte(va) == PTE_UNMAPPED {
+        if !self.validate_address(va) {
             return false;
         }
-
-        let end_va = (va + size as u64 + PAGE_MASK) & !PAGE_MASK;
-        let mut cur = va & !PAGE_MASK;
-        let pages = ((end_va - cur) / PAGE_SIZE) as usize;
-
-        for _ in 0..pages.saturating_sub(1) {
-            if !self.validate_address(cur + PAGE_SIZE)
-                || self.get_pte(cur + PAGE_SIZE) == PTE_UNMAPPED
-            {
-                return false;
-            }
-            let curr_pa = self.translate(cur);
-            let next_pa = self.translate(cur + PAGE_SIZE);
-            if curr_pa == PTE_UNMAPPED
-                || next_pa == PTE_UNMAPPED
-                || curr_pa.checked_add(PAGE_SIZE) != Some(next_pa)
-            {
-                return false;
-            }
-            cur += PAGE_SIZE;
+        let first_pte = self.get_pte(va);
+        if first_pte == PTE_UNMAPPED {
+            return false;
         }
-
+        if size == 0 {
+            return true;
+        }
+        let end_va = va.saturating_add(size as u64);
+        if end_va > (1u64 << ADDRESS_SPACE_BITS) {
+            return false;
+        }
+        let mut expected_pa = unpack_pa_from_pte(first_pte);
+        let mut cur = (va & !PAGE_MASK).saturating_add(PAGE_SIZE);
+        while cur < end_va {
+            let l0 = ((cur >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            let Some(table) = self.page_table[l0].get() else {
+                return false;
+            };
+            let start_l1 = ((cur >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize;
+            let l0_end = ((l0 as u64) + 1) << PT_LVL0_BIT;
+            let chunk_end = end_va.min(l0_end);
+            let pages = ((chunk_end - cur + PAGE_MASK) >> PT_LVL1_BIT) as usize;
+            for entry in &table[start_l1..start_l1 + pages] {
+                let pte = entry.load(std::sync::atomic::Ordering::Acquire);
+                expected_pa = expected_pa.wrapping_add(PAGE_SIZE);
+                if pte == PTE_UNMAPPED || unpack_pa_from_pte(pte) != expected_pa {
+                    return false;
+                }
+            }
+            cur = chunk_end;
+        }
         true
     }
 
-    /// Gets the physical regions that make up the given virtual address region.
+    /// Gets the physical regions that make up the given virtual address region
+    /// in a single direct L1-table pass (zero heap allocations when contiguous).
     #[must_use]
     pub fn get_physical_regions(&self, va: u64, size: u64) -> MultiRange {
-        if self.is_contiguous(va, size as usize) {
-            return MultiRange::single(self.translate(va), size);
+        if size == 0 {
+            return MultiRange::single(self.translate(va), 0);
         }
 
         let end_va = va.saturating_add(size);
+        let addr_limit = 1u64 << ADDRESS_SPACE_BITS;
         let l0_span = (PT_LVL1_SIZE as u64) * PAGE_SIZE;
         let mut cur = va;
-        let mut region_start = self.translate(cur);
+        let mut region_start = PTE_UNMAPPED;
         let mut region_size = 0u64;
         let mut regions: Vec<MemoryRange> = Vec::new();
 
         while cur < end_va {
-            let l0 = ((cur >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
-            let (curr_pa, step) = if !self.validate_address(cur) {
-                (PTE_UNMAPPED, end_va - cur)
-            } else if self.page_table[l0].get().is_none() {
-                let next_l0 = (cur & !(l0_span - 1)).saturating_add(l0_span);
-                (PTE_UNMAPPED, (next_l0.min(end_va)) - cur)
-            } else {
-                let page_rem = PAGE_SIZE - (cur & PAGE_MASK);
-                (self.translate(cur), page_rem.min(end_va - cur))
-            };
-
-            if region_size == 0 {
-                region_start = curr_pa;
-                region_size = step;
-            } else {
-                let contiguous = (region_start == PTE_UNMAPPED && curr_pa == PTE_UNMAPPED)
-                    || (region_start != PTE_UNMAPPED
-                        && curr_pa != PTE_UNMAPPED
-                        && region_start.checked_add(region_size) == Some(curr_pa));
-                if contiguous {
+            if cur >= addr_limit {
+                let step = end_va - cur;
+                if region_size == 0 {
+                    region_start = PTE_UNMAPPED;
+                    region_size = step;
+                } else if region_start == PTE_UNMAPPED {
                     region_size += step;
                 } else {
                     regions.push(MemoryRange::new(region_start, region_size));
-                    region_start = curr_pa;
+                    region_start = PTE_UNMAPPED;
                     region_size = step;
                 }
+                break;
             }
-            cur += step;
+
+            let l0 = ((cur >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            let l0_end = (cur & !(l0_span - 1)).saturating_add(l0_span);
+            let chunk_end = end_va.min(l0_end).min(addr_limit);
+
+            let Some(table) = self.page_table[l0].get() else {
+                let step = chunk_end - cur;
+                if region_size == 0 {
+                    region_start = PTE_UNMAPPED;
+                    region_size = step;
+                } else if region_start == PTE_UNMAPPED {
+                    region_size += step;
+                } else {
+                    regions.push(MemoryRange::new(region_start, region_size));
+                    region_start = PTE_UNMAPPED;
+                    region_size = step;
+                }
+                cur = chunk_end;
+                continue;
+            };
+
+            while cur < chunk_end {
+                let l1 = ((cur >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize;
+                let page_off = cur & PAGE_MASK;
+                let step = (PAGE_SIZE - page_off).min(chunk_end - cur);
+                let pte = table[l1].load(std::sync::atomic::Ordering::Acquire);
+                let curr_pa = if pte == PTE_UNMAPPED {
+                    PTE_UNMAPPED
+                } else {
+                    unpack_pa_from_pte(pte) + page_off
+                };
+
+                if region_size == 0 {
+                    region_start = curr_pa;
+                    region_size = step;
+                } else {
+                    let contiguous = (region_start == PTE_UNMAPPED && curr_pa == PTE_UNMAPPED)
+                        || (region_start != PTE_UNMAPPED
+                            && curr_pa != PTE_UNMAPPED
+                            && region_start.checked_add(region_size) == Some(curr_pa));
+                    if contiguous {
+                        region_size += step;
+                    } else {
+                        regions.push(MemoryRange::new(region_start, region_size));
+                        region_start = curr_pa;
+                        region_size = step;
+                    }
+                }
+                cur += step;
+            }
         }
 
         if regions.is_empty() {
@@ -795,6 +926,43 @@ impl MemoryManager {
                 break;
             }
             pte = self.get_pte(cur);
+        }
+
+        max_size.min(cur.saturating_sub(start_va))
+    }
+
+    /// Returns the number of physically contiguous mapped bytes starting at
+    /// `va` (capped at `max_size`), stopping at the first unmapped page or
+    /// physical-address discontinuity.
+    ///
+    /// Used for unknown-size compute pointers so a raw pointer inside one
+    /// `NVNmemoryPool` never sweeps an unrelated adjacent memory pool into a
+    /// stitched `MultiRangeBuffer` or falsely taints its CPU tracking.
+    #[must_use]
+    pub fn get_contiguous_mapped_size(&self, va: u64, max_size: u64) -> u64 {
+        if !self.validate_address(va) || max_size == 0 {
+            return 0;
+        }
+
+        let start_va = va;
+        let end_va = va.wrapping_add(max_size).min(1u64 << ADDRESS_SPACE_BITS);
+        let mut cur = va;
+        let mut pte = self.get_pte(cur);
+        if pte == PTE_UNMAPPED || cur >= end_va {
+            return 0;
+        }
+
+        let mut expected_pa = unpack_pa_from_pte(pte);
+        loop {
+            cur += PAGE_SIZE - (cur & PAGE_MASK);
+            if cur >= end_va || !self.validate_address(cur) {
+                break;
+            }
+            pte = self.get_pte(cur);
+            expected_pa = expected_pa.wrapping_add(PAGE_SIZE);
+            if pte == PTE_UNMAPPED || unpack_pa_from_pte(pte) != expected_pa {
+                break;
+            }
         }
 
         max_size.min(cur.saturating_sub(start_va))

@@ -6,7 +6,7 @@ use ryujinx_graphics_gal::Target;
 use ryujinx_graphics_shader::enums::TextureUsageFlags;
 
 /// Texture binding information for shader access.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextureBindingInfo {
     /// Shader sampler target type.
     pub target: Target,

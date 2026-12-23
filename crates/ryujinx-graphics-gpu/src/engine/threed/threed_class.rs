@@ -82,6 +82,8 @@ pub struct ThreeDClass<R: Renderer + 'static> {
 // Register byte offsets with a write callback (the C# RwCallback table)
 // ---------------------------------------------------------------------------
 
+const BLEND_ENABLE_COMMON: usize = offset_of!(ThreedClassState, blend_enable_common);
+const BLEND_ENABLE_BASE: usize = offset_of!(ThreedClassState, blend_enable);
 const LAUNCH_DMA: usize = offset_of!(ThreedClassState, launch_dma);
 const LOAD_INLINE_DATA: usize = offset_of!(ThreedClassState, load_inline_data);
 /// Ampere 3D report semaphore payload/address/execute registers (`clc797.h`).
@@ -354,6 +356,15 @@ where
                 let argument = self.state.read(offset);
                 self.launch_dma(argument);
             }
+            BLEND_ENABLE_COMMON => {
+                let argument = self.state.read(offset);
+                for rt in 0..8usize {
+                    let dst = (BLEND_ENABLE_BASE + rt * 4) as i32;
+                    if self.state.write_with_redundancy_check(dst, argument) {
+                        self.state_updater.set_dirty(dst);
+                    }
+                }
+            }
             INVALIDATE_SAMPLER_CACHE => self.invalidate_sampler_cache_no_wfi(),
             INVALIDATE_TEXTURE_HEADER_CACHE => self.invalidate_texture_header_cache_no_wfi(),
             TEXTURE_BARRIER => self.texture_barrier(),
@@ -459,6 +470,14 @@ where
                     .load_root_table_word(data as u32);
             }
             LAUNCH_DMA => self.launch_dma(argument),
+            BLEND_ENABLE_COMMON => {
+                for rt in 0..8usize {
+                    let dst = (BLEND_ENABLE_BASE + rt * 4) as i32;
+                    if self.state.write_with_redundancy_check(dst, argument) {
+                        self.state_updater.set_dirty(dst);
+                    }
+                }
+            }
             // The single-register inline-data path pushes exactly one word
             // (mirrors C# `LoadInlineData(int)` -> `_i2mClass.LoadInlineData`).
             LOAD_INLINE_DATA => self.i2m.load_inline_data_with_caches(
@@ -1105,6 +1124,12 @@ where
     /// program addresses at `0x2014`/`0x2018`, etc.).
     pub fn set_ampere_mode(&mut self, enabled: bool) {
         self.state_updater.set_ampere_mode(enabled);
+    }
+
+    /// Whether this 3D engine instance is operating in Ampere (`0xC797`) mode.
+    #[must_use]
+    pub const fn is_ampere(&self) -> bool {
+        self.state_updater.is_ampere()
     }
 
     /// Executes an Ampere `NVC797_REPORT_SEMAPHORE_EXECUTE` (`0x0168`) write.

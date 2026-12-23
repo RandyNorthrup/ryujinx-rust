@@ -87,7 +87,9 @@ pub(crate) fn emit_synchronization(ctx: &mut ArmEmitterContext) {
 }
 
 /// Upper bound on instructions decoded into one Tier-1 (`high_cq = true`) unit.
-const MAX_BLOCK_INSTRUCTIONS: usize = 256;
+/// 1024 instructions keeps complete hot physics/AI/simulation functions in a
+/// single Cranelift CFG with cross-loop guest register promotion.
+const MAX_BLOCK_INSTRUCTIONS: usize = 1024;
 /// Upper bound on instructions decoded into one Tier-0 (`high_cq = false`) unit.
 /// Now that distant tail-call `B` branches are bounded in the decoder, 128
 /// instructions covers most complete functions in a single Tier-0 unit without

@@ -189,6 +189,37 @@ pub struct CliArgs {
     #[arg(long)]
     pub enable_cheats: bool,
 
+    /// Import a Switch 1 / Switch 2 Atmosphère cheat & `.pchtxt` `.zip` archive into `<data-dir>/mods/` and exit.
+    #[arg(long)]
+    pub import_cheats: Option<PathBuf>,
+
+    /// List all indexed user save-data slots in Horizon's `SaveDataStore` and exit.
+    #[arg(long)]
+    pub list_saves: bool,
+
+    /// Import a Switch 1 / Switch 2 save `.zip` archive or folder (JKSV, Checkpoint,
+    /// `EdiZon`, Ryujinx, Yuzu/Eden, BAI-Gaming, `GBAtemp`) into Horizon's `SaveDataStore` and exit.
+    /// Specify the target Title ID via `--save-title <HEX_OR_ROM>` (or positional `ROM`).
+    #[arg(long)]
+    pub import_save: Option<PathBuf>,
+
+    /// Export a title's live committed save data to a `.zip` archive and exit.
+    #[allow(clippy::option_option)]
+    #[arg(long, value_name = "OUT_ZIP")]
+    pub export_save: Option<Option<PathBuf>>,
+
+    /// Inspect a title's live save files (format/magic, sizes, SHA-256) for verification and cheat design, then exit.
+    #[arg(long)]
+    pub inspect_save: bool,
+
+    /// Target 16-hex Title ID (e.g. `040015100B514001`) or ROM path for `--import-save` / `--export-save` / `--inspect-save`.
+    #[arg(long)]
+    pub save_title: Option<String>,
+
+    /// Target a device save slot (e.g. *Animal Crossing: New Horizons*) instead of an account save slot.
+    #[arg(long)]
+    pub device_save: bool,
+
     /// Optional title update package (.nsp) to layer via BKTR over the base ROM.
     #[arg(long)]
     pub update: Option<PathBuf>,

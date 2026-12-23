@@ -108,10 +108,12 @@ pub struct ShaderCache<R: Renderer> {
     /// Shader code dumper.
     #[allow(dead_code)]
     dumper: ShaderDumper,
-    /// Compute shader programs keyed by GPU virtual address.
-    cp_programs: HashMap<u64, Arc<CachedShaderProgram>>,
-    /// Graphics shader programs keyed by shader addresses.
-    gp_programs: HashMap<ShaderAddresses, Arc<CachedShaderProgram>>,
+    /// Compute shader programs keyed by GPU virtual address (multi-variant to
+    /// prevent specialization ping-pong across bindless/state permutations).
+    cp_programs: HashMap<u64, Vec<Arc<CachedShaderProgram>>>,
+    /// Graphics shader programs keyed by shader addresses (multi-variant to
+    /// prevent specialization ping-pong across pipeline/attribute/texture permutations).
+    gp_programs: HashMap<ShaderAddresses, Vec<Arc<CachedShaderProgram>>>,
     /// Ampere Task+Mesh shader programs keyed by stage VAs and mesh config registers.
     mesh_programs: HashMap<AmpereMeshKey, Vec<Arc<CachedShaderProgram>>>,
     /// Queue of programs awaiting disk cache save.
@@ -419,16 +421,27 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         } else {
             DEFAULT_FLAGS
         };
-        for stage_index in 0..SHADER_STAGES {
-            let va = addrs[stage_index + 1];
-            if !Self::should_dump_va(&vas, va) {
-                continue;
-            }
-            if !DUMPED
+        let mut to_dump = [false; SHADER_STAGES];
+        {
+            let mut dumped = DUMPED
                 .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-                .lock()
-                .insert(va)
-            {
+                .lock();
+            for stage_index in 0..SHADER_STAGES {
+                let va = addrs[stage_index + 1];
+                if Self::should_dump_va(&vas, va) && dumped.insert(va) {
+                    to_dump[stage_index] = true;
+                }
+            }
+        }
+        if !to_dump.iter().any(|&b| b) {
+            return;
+        }
+        let mut contexts: Vec<Option<TranslatorContext>> =
+            (0..SHADER_STAGES).map(|_| None).collect();
+        let mut next_stage_ref: Option<usize> = None;
+        for stage_index in (0..SHADER_STAGES).rev() {
+            let va = addrs[stage_index + 1];
+            if va == 0 {
                 continue;
             }
             let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_graphics(
@@ -460,11 +473,26 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             );
             let mut tc =
                 Self::decode_graphics_shader(Box::new(acc), TargetApi::OpenGl, base_flags, va);
-            let prog = tc.translate(false);
-            if let Some(code) = prog.code.as_deref() {
-                let path = format!("{dir}/gfx_s{stage_index}_{va:010x}.glsl");
-                let _ = std::fs::write(&path, code);
-                eprintln!("[dump-glsl] wrote {path} ({} bytes)", code.len());
+            if let Some(next_idx) = next_stage_ref {
+                if let Some(ref next) = contexts[next_idx] {
+                    tc.set_next_stage(next);
+                }
+            }
+            next_stage_ref = Some(stage_index);
+            contexts[stage_index] = Some(tc);
+        }
+        for stage_index in 0..SHADER_STAGES {
+            if !to_dump[stage_index] {
+                continue;
+            }
+            let va = addrs[stage_index + 1];
+            if let Some(mut tc) = contexts[stage_index].take() {
+                let prog = tc.translate(false);
+                if let Some(code) = prog.code.as_deref() {
+                    let path = format!("{dir}/gfx_s{stage_index}_{va:010x}.glsl");
+                    let _ = std::fs::write(&path, code);
+                    eprintln!("[dump-glsl] wrote {path} ({} bytes)", code.len());
+                }
             }
         }
     }
@@ -493,16 +521,21 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             memory_manager,
             is_ampere,
         );
-        // Fast path: check direct lookup.
-        if let Some(existing) = self.cp_programs.get(&gpu_va) {
-            if Self::is_compute_shader_equal(
-                code_accessor,
-                pool_state,
-                compute_state,
-                existing,
-                cb_use_mask_provider,
-            ) {
-                return Arc::clone(existing);
+        // Fast path: check direct multi-variant lookup (MRU-ordered).
+        if let Some(variants) = self.cp_programs.get_mut(&gpu_va) {
+            for idx in 0..variants.len() {
+                if Self::is_compute_shader_equal(
+                    code_accessor,
+                    pool_state,
+                    compute_state,
+                    &variants[idx],
+                    cb_use_mask_provider,
+                ) {
+                    if idx != 0 {
+                        variants.swap(0, idx);
+                    }
+                    return Arc::clone(&variants[0]);
+                }
             }
         }
 
@@ -515,7 +548,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 compute_state,
                 cb_use_mask_provider,
             ) {
-                self.cp_programs.insert(gpu_va, Arc::clone(&program));
+                Self::insert_unique_variant(
+                    self.cp_programs.entry(gpu_va).or_default(),
+                    Arc::clone(&program),
+                );
                 return program;
             }
         }
@@ -596,7 +632,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         }
 
         self.enqueue_program_to_save(&cp_shader, Arc::clone(&host_program), &shader_sources);
-        self.cp_programs.insert(gpu_va, Arc::clone(&cp_shader));
+        Self::insert_unique_variant(
+            self.cp_programs.entry(gpu_va).or_default(),
+            Arc::clone(&cp_shader),
+        );
 
         cp_shader
     }
@@ -638,17 +677,22 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         );
         let may_convert = Self::may_convert_vtg_to_compute(capabilities);
 
-        // Fast path: direct lookup.
-        if let Some(existing) = self.gp_programs.get(&addresses) {
-            if Self::is_graphics_shader_equal(
-                capabilities,
-                pool_state,
-                graphics_state,
-                existing,
-                may_convert,
-                cb_use_mask_provider,
-            ) {
-                return Arc::clone(existing);
+        // Fast path: direct multi-variant lookup (MRU-ordered).
+        if let Some(variants) = self.gp_programs.get_mut(&addresses) {
+            for idx in 0..variants.len() {
+                if Self::is_graphics_shader_equal(
+                    capabilities,
+                    pool_state,
+                    graphics_state,
+                    &variants[idx],
+                    may_convert,
+                    cb_use_mask_provider,
+                ) {
+                    if idx != 0 {
+                        variants.swap(0, idx);
+                    }
+                    return Arc::clone(&variants[0]);
+                }
             }
         }
 
@@ -678,7 +722,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 cb_use_mask_provider,
             );
             if let Some(program) = found {
-                self.gp_programs.insert(addresses, Arc::clone(&program));
+                Self::insert_unique_variant(
+                    self.gp_programs.entry(addresses).or_default(),
+                    Arc::clone(&program),
+                );
                 return program;
             }
         }
@@ -982,7 +1029,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             self.enqueue_program_to_save(&gp_shader, Arc::clone(&host_program), &shader_sources);
         }
 
-        self.gp_programs.insert(addresses, Arc::clone(&gp_shader));
+        Self::insert_unique_variant(
+            self.gp_programs.entry(addresses).or_default(),
+            Arc::clone(&gp_shader),
+        );
 
         gp_shader
     }
@@ -1587,6 +1637,25 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             may_convert_vtg_to_compute,
             cb_use_mask_provider,
         )
+    }
+
+    /// Inserts a variant at the front (MRU) of a per-address bucket if not
+    /// already present by pointer identity.
+    fn insert_unique_variant(
+        variants: &mut Vec<Arc<CachedShaderProgram>>,
+        program: Arc<CachedShaderProgram>,
+    ) {
+        if let Some(idx) = variants.iter().position(|p| Arc::ptr_eq(p, &program)) {
+            if idx != 0 {
+                variants.swap(0, idx);
+            }
+            return;
+        }
+        variants.push(program);
+        let last = variants.len() - 1;
+        if last != 0 {
+            variants.swap(0, last);
+        }
     }
 
     /// Checks if the code of a cached shader stage matches the code accessor.

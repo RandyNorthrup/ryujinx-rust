@@ -24,8 +24,8 @@ pub use disk_cache_common::{get_compression_algorithm, open_file};
 pub use disk_cache_gpu_accessor::DiskCacheGpuAccessor;
 pub use disk_cache_guest_storage::DiskCacheGuestStorage;
 pub use disk_cache_host_storage::{
-    DiskCacheHostStorage, HostCacheEntry, SharedCacheEntry, read_shader_program_info,
-    write_shader_program_info,
+    CODEGEN_VERSION, DiskCacheHostStorage, HostCacheEntry, SharedCacheEntry,
+    read_shader_program_info, write_shader_program_info,
 };
 pub use disk_cache_load_error::DiskCacheLoadError;
 pub use disk_cache_load_result::DiskCacheLoadResult;

@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 use sdl3::audio::{AudioCallback, AudioFormat, AudioSpec, AudioStream};
@@ -26,12 +26,13 @@ use crate::integration::{
 
 use super::ring_buffer::DynamicRingBuffer;
 use super::sample::{read_buffer_samples, to_f32_samples};
+use super::time_stretcher::AdaptiveTimeStretcher;
 
 /// The SDL3-backed hardware-device driver (output only).
 pub struct Sdl3HardwareDeviceDriver {
     update_event: Arc<ResetEvent>,
     pause_event: Arc<ResetEvent>,
-    volume: Mutex<f32>,
+    volume_bits: Arc<AtomicU32>,
 }
 
 impl Sdl3HardwareDeviceDriver {
@@ -41,7 +42,7 @@ impl Sdl3HardwareDeviceDriver {
         Self {
             update_event: Arc::new(ResetEvent::new(false)),
             pause_event: Arc::new(ResetEvent::new(true)),
-            volume: Mutex::new(1.0),
+            volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
         }
     }
 
@@ -87,7 +88,8 @@ impl HardwareDeviceDriver for Sdl3HardwareDeviceDriver {
             played_frames: Arc::new(AtomicU64::new(0)),
             written_frames: AtomicU64::new(0),
             queued_buffers: Mutex::new(VecDeque::new()),
-            volume: Arc::new(Mutex::new(*self.volume.lock())),
+            driver_volume_bits: Arc::clone(&self.volume_bits),
+            session_volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             owner: Mutex::new(None),
         }))
     }
@@ -113,6 +115,7 @@ impl HardwareDeviceDriver for Sdl3HardwareDeviceDriver {
             sample_format,
             SampleFormat::PcmInt8
                 | SampleFormat::PcmInt16
+                | SampleFormat::PcmInt24
                 | SampleFormat::PcmInt32
                 | SampleFormat::PcmFloat
         )
@@ -123,11 +126,16 @@ impl HardwareDeviceDriver for Sdl3HardwareDeviceDriver {
     }
 
     fn volume(&self) -> f32 {
-        *self.volume.lock()
+        f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
 
     fn set_volume(&self, volume: f32) {
-        *self.volume.lock() = volume;
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -150,7 +158,8 @@ struct Sdl3Session {
     written_frames: AtomicU64,
     /// Pending queued buffers as `(buffer_tag, end_frame)` pairs in FIFO order.
     queued_buffers: Mutex<VecDeque<(u64, u64)>>,
-    volume: Arc<Mutex<f32>>,
+    driver_volume_bits: Arc<AtomicU32>,
+    session_volume_bits: Arc<AtomicU32>,
     owner: Mutex<Option<StreamOwner>>,
 }
 
@@ -160,13 +169,19 @@ impl Sdl3Session {
     fn spawn_stream(&self) -> Result<StreamOwner, AudioError> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let ch = self.channel_count.max(1) as usize;
 
         let callback = Sdl3Callback {
             ring_buffer: Arc::clone(&self.ring_buffer),
             played_frames: Arc::clone(&self.played_frames),
-            volume: Arc::clone(&self.volume),
+            driver_volume_bits: Arc::clone(&self.driver_volume_bits),
+            session_volume_bits: Arc::clone(&self.session_volume_bits),
             update_event: Arc::clone(&self.update_event),
-            channel_count: self.channel_count.max(1) as usize,
+            channel_count: ch,
+            stretcher: AdaptiveTimeStretcher::new(self.sample_rate, self.sample_rate, ch),
+            scratch_bytes: vec![0u8; 4096 * ch * 4],
+            scratch_f32: Vec::with_capacity(4096 * ch),
+            samples_out: vec![0.0f32; 4096 * ch],
         };
         let channel_count = self.channel_count;
         let sample_rate = self.sample_rate;
@@ -250,11 +265,17 @@ impl HardwareDeviceSession for Sdl3Session {
     }
 
     fn set_volume(&self, volume: f32) {
-        *self.volume.lock() = volume;
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.session_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
     }
 
     fn get_volume(&self) -> f32 {
-        *self.volume.lock()
+        f32::from_bits(self.session_volume_bits.load(Ordering::Relaxed))
     }
 
     fn get_played_sample_count(&self) -> u64 {
@@ -281,6 +302,7 @@ impl HardwareDeviceSession for Sdl3Session {
             }
             let _ = handle.join();
         }
+        self.ring_buffer.clear();
     }
 
     fn prepare_to_close(&self) {
@@ -294,39 +316,83 @@ impl Drop for Sdl3Session {
     }
 }
 
-/// The SDL audio callback: drains the ring buffer into the device stream.
+/// The SDL audio callback: drains the ring buffer through the adaptive WSOLA
+/// time-stretcher into the device stream with pre-allocated scratch buffers
+/// (zero per-callback allocations, bounded latency, clamped DAC samples).
 struct Sdl3Callback {
     ring_buffer: Arc<DynamicRingBuffer>,
     played_frames: Arc<AtomicU64>,
-    volume: Arc<Mutex<f32>>,
+    driver_volume_bits: Arc<AtomicU32>,
+    session_volume_bits: Arc<AtomicU32>,
     update_event: Arc<ResetEvent>,
     channel_count: usize,
+    stretcher: AdaptiveTimeStretcher,
+    scratch_bytes: Vec<u8>,
+    scratch_f32: Vec<f32>,
+    samples_out: Vec<f32>,
 }
 
 impl AudioCallback<f32> for Sdl3Callback {
     fn callback(&mut self, stream: &mut AudioStream, requested: i32) {
         let len = usize::try_from(requested).unwrap_or(0); // f32 samples wanted
-        let mut bytes = vec![0u8; len * 4];
-        let read = self.ring_buffer.read(&mut bytes);
-        let filled_samples = read / 4;
-        let gain = *self.volume.lock();
-        let mut samples = vec![0f32; len];
-        for (i, slot) in samples.iter_mut().enumerate() {
-            if i < filled_samples {
-                let b = [
-                    bytes[i * 4],
-                    bytes[i * 4 + 1],
-                    bytes[i * 4 + 2],
-                    bytes[i * 4 + 3],
-                ];
-                *slot = f32::from_le_bytes(b) * gain;
-            }
+        if len == 0 {
+            return;
         }
-        let _ = stream.put_data_f32(&samples);
-        self.played_frames.fetch_add(
-            (filled_samples / self.channel_count.max(1)) as u64,
-            Ordering::AcqRel,
-        );
+        let ch = self.channel_count.max(1);
+        let frame_bytes = ch * 4;
+        let avail_bytes = self.ring_buffer.len();
+        if avail_bytes >= frame_bytes {
+            let to_read = (avail_bytes / frame_bytes) * frame_bytes;
+            if self.scratch_bytes.len() < to_read {
+                self.scratch_bytes.resize(to_read, 0);
+            }
+            let read = self.ring_buffer.read(&mut self.scratch_bytes[..to_read]);
+            let sample_count = (read / frame_bytes) * ch;
+            self.scratch_f32.clear();
+            for i in 0..sample_count {
+                let off = i * 4;
+                self.scratch_f32.push(f32::from_le_bytes([
+                    self.scratch_bytes[off],
+                    self.scratch_bytes[off + 1],
+                    self.scratch_bytes[off + 2],
+                    self.scratch_bytes[off + 3],
+                ]));
+            }
+            self.stretcher.push_input(&self.scratch_f32);
+        }
+
+        let dropped_frames = self.stretcher.trim_excess_backlog();
+        self.stretcher
+            .update_ratio(self.stretcher.buffered_input_frames(), true);
+
+        let aligned_len = (len / ch) * ch;
+        if self.samples_out.len() < len {
+            self.samples_out.resize(len, 0.0);
+        }
+        let consumed_frames = self
+            .stretcher
+            .process(&mut self.samples_out[..aligned_len], true);
+        if aligned_len < len {
+            self.samples_out[aligned_len..len].fill(0.0);
+        }
+
+        let driver_gain = f32::from_bits(self.driver_volume_bits.load(Ordering::Relaxed));
+        let session_gain = f32::from_bits(self.session_volume_bits.load(Ordering::Relaxed));
+        let gain = (driver_gain * session_gain).clamp(0.0, 2.0);
+        for slot in &mut self.samples_out[..len] {
+            let s = *slot * gain;
+            *slot = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        let _ = stream.put_data_f32(&self.samples_out[..len]);
+        let total_advanced = (consumed_frames + dropped_frames) as u64;
+        if total_advanced > 0 {
+            self.played_frames
+                .fetch_add(total_advanced, Ordering::AcqRel);
+        }
         // Ask the renderer to provide more data.
         self.update_event.set();
     }

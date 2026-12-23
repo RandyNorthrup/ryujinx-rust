@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>SwitchEmu Compatibility Database &amp; Community Reports — compat.switchemu.dev</title>
-    <meta name="description" content="Official SwitchEmu (ryujinx-rust) Switch 1 &amp; Switch 2 Compatibility Database with verified live 3D benchmarks, screenshots, and privacy-sanitized community reports." />
+    <meta name="description" content="Complete Nintendo Switch 1 &amp; Switch 2 Compatibility Database with official box art, honest Lichii-style compatibility tiers, live gameplay captures, and privacy-sanitized community reports for SwitchEmu (ryujinx-rust)." />
     <link rel="icon" type="image/png" href="/branding/logo-icon.png" />
     <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -15,10 +15,11 @@
                 <img src="/branding/logo-icon.png" alt="SwitchEmu SE emblem" class="brand-logo" width="42" height="42" />
                 <div>
                     <div class="brand-title">SWITCHEMU <span class="brand-accent">COMPAT DB</span></div>
-                    <div class="brand-sub">Switch 1 &amp; Switch 2 Verified Benchmarks • Rust Edition</div>
+                    <div class="brand-sub">Full Switch 1 &amp; Switch 2 Library • Honest Compatibility Tiers</div>
                 </div>
             </a>
             <nav class="topbar-actions">
+                <a class="nav-link" href="/downloads/switchemu-cheats-archive.zip" download>Cheat Archive</a>
                 <a class="nav-link" href="https://discord.gg/UJwzDaa5aY" target="_blank" rel="noopener">Discord</a>
                 <a class="nav-link" href="https://switchemu.dev" target="_blank" rel="noopener">switchemu.dev</a>
                 <a class="nav-link" href="https://github.com/RandyNorthrup/ryujinx-rust" target="_blank" rel="noopener">GitHub</a>
@@ -33,32 +34,33 @@
         <div class="hero-backdrop" aria-hidden="true"></div>
         <div class="container hero-grid">
             <div class="hero-copy">
-                <div class="hero-eyebrow">ZERO TITLE-SCREEN POLICY • 100% LIVE 3D VERIFIED</div>
+                <div class="hero-eyebrow">COMPLETE SWITCH 1 &amp; SWITCH 2 CATALOG • HONEST VERIFIED TIERS</div>
                 <h1>Switch 1 &amp; Switch 2 Compatibility Portal</h1>
                 <p>
-                    Real in-game benchmarks, frame-pacing telemetry (P50 / P99 / 1% Low / Jitter),
-                    live Vulkan screenshots, and privacy-sanitized community test reports for
-                    <strong>SwitchEmu (ryujinx-rust)</strong>.
+                    Browse the entire Nintendo Switch 1 &amp; Switch 2 catalog with official box art, honest
+                    compatibility tiers (zero unproven &ldquo;Perfect&rdquo; claims), measured live gameplay telemetry,
+                    known issues, and privacy-sanitized community test reports for <strong>SwitchEmu (ryujinx-rust)</strong>.
                 </p>
                 <div class="hero-cta">
                     <button id="heroSubmitBtn" class="btn btn-primary btn-lg" type="button">Submit Your Test Result</button>
-                    <button id="heroSwitch2Btn" class="btn btn-coral btn-lg" type="button">Browse Switch 2 (.nup)</button>
+                    <button id="heroSwitch2Btn" class="btn btn-coral btn-lg" type="button">Browse Switch 2 Library</button>
+                    <a class="btn btn-emerald btn-lg" href="/downloads/switchemu-cheats-archive.zip" download>Download Cheat Archive (.zip)</a>
                 </div>
             </div>
             <div class="hero-metrics" id="heroMetrics">
                 <div class="metric-card">
                     <div class="metric-value" id="statTotal">—</div>
-                    <div class="metric-label">Verified Titles</div>
+                    <div class="metric-label">Total Catalog Games</div>
+                </div>
+                <div class="metric-card metric-playable">
+                    <div class="metric-value" id="statTested">—</div>
+                    <div class="metric-label">Tested on SwitchEmu</div>
                 </div>
                 <div class="metric-card metric-coral">
                     <div class="metric-value" id="statSwitch2">—</div>
-                    <div class="metric-label">Switch 2 (Ounce)</div>
+                    <div class="metric-label">Switch 2 Catalog</div>
                 </div>
                 <div class="metric-card metric-cyan">
-                    <div class="metric-value" id="statSwitch1">—</div>
-                    <div class="metric-label">Switch 1 (NX)</div>
-                </div>
-                <div class="metric-card metric-emerald">
                     <div class="metric-value" id="statReports">—</div>
                     <div class="metric-label">Community Reports</div>
                 </div>
@@ -67,11 +69,20 @@
         <div class="container">
             <div class="dist-panel">
                 <div class="dist-header">
-                    <span>Compatibility Status Breakdown (click any tier to filter)</span>
+                    <span>Tested Compatibility Breakdown (click any tier to filter)</span>
                     <span id="distSummary" class="muted">Loading live metrics…</span>
                 </div>
-                <div class="dist-bar" id="distBar" role="group" aria-label="Compatibility distribution"></div>
+                <div class="dist-bar" id="distBar" role="group" aria-label="Tested compatibility distribution"></div>
                 <div class="dist-legend" id="distLegend"></div>
+                <div class="tier-guide">
+                    <div class="tier-def"><span class="dot" style="background:var(--playable)"></span><strong>Playable:</strong> Playable in live gameplay; may have minor glitches, performance dips, or untested late-game areas.</div>
+                    <div class="tier-def"><span class="dot" style="background:var(--ingame)"></span><strong>In-Game:</strong> Enters live gameplay but exhibits notable visual, audio, or progression bugs.</div>
+                    <div class="tier-def"><span class="dot" style="background:var(--menus)"></span><strong>Menus:</strong> Reaches title screen, menus, or loading screens without entering playable gameplay yet.</div>
+                    <div class="tier-def"><span class="dot" style="background:var(--boots)"></span><strong>Boots:</strong> Displays boot logos or crashes/hangs shortly after launch.</div>
+                    <div class="tier-def"><span class="dot" style="background:var(--nothing)"></span><strong>Nothing:</strong> Black screen or fails to boot.</div>
+                    <div class="tier-def"><span class="dot" style="background:var(--untested)"></span><strong>Untested:</strong> In the official library — not yet tested on SwitchEmu.</div>
+                    <div class="tier-def"><span class="dot" style="background:var(--perfect)"></span><strong>Perfect:</strong> Strictly reserved for games verified 100% start-to-finish with zero issues.</div>
+                </div>
             </div>
         </div>
     </section>
@@ -80,7 +91,11 @@
         <section class="controls-card" aria-label="Filter and search titles">
             <div class="controls-row">
                 <div class="search-wrap">
-                    <input id="searchInput" type="search" placeholder="Search by title name, publisher, or 16-hex Title ID (e.g. 04008e001f098000)..." autocomplete="off" />
+                    <input id="searchInput" type="search" placeholder="Search all 25,000+ games by title, publisher, Title ID (e.g. 0400c3f00006e000), or NSUID..." autocomplete="off" />
+                </div>
+                <div class="segmented" id="scopeTabs" role="tablist" aria-label="Catalog scope">
+                    <button type="button" class="seg-btn active" data-scope="all">All Catalog</button>
+                    <button type="button" class="seg-btn" data-scope="only">Tested Only</button>
                 </div>
                 <div class="segmented" id="consoleTabs" role="tablist" aria-label="Console family">
                     <button type="button" class="seg-btn active" data-console="all">All</button>
@@ -95,7 +110,8 @@
                     <option value="Apple">Apple Silicon</option>
                 </select>
                 <select id="sortSelect" aria-label="Sort titles">
-                    <option value="featured">Sort: Featured &amp; Benchmarked</option>
+                    <option value="featured">Sort: Tested &amp; Featured</option>
+                    <option value="release">Sort: Newest Releases</option>
                     <option value="fps">Sort: Highest Live 3D FPS</option>
                     <option value="name">Sort: Title A–Z</option>
                     <option value="console">Sort: Switch 2 First</option>
@@ -105,21 +121,47 @@
             </div>
             <div class="status-pills" id="statusPills">
                 <button type="button" class="pill active" data-status="all">All Statuses</button>
-                <button type="button" class="pill pill-perfect" data-status="perfect">Perfect</button>
                 <button type="button" class="pill pill-playable" data-status="playable">Playable</button>
                 <button type="button" class="pill pill-ingame" data-status="ingame">In-Game</button>
                 <button type="button" class="pill pill-menus" data-status="menus">Menus</button>
                 <button type="button" class="pill pill-boots" data-status="boots">Boots</button>
                 <button type="button" class="pill pill-nothing" data-status="nothing">Nothing</button>
+                <button type="button" class="pill pill-untested" data-status="untested">Untested</button>
+                <button type="button" class="pill pill-perfect" data-status="perfect">Perfect</button>
             </div>
         </section>
 
         <div class="results-bar">
-            <span id="resultsCount" class="muted">Loading titles…</span>
-            <span class="muted">Click any game card for live 3D screenshots, frame-pacing telemetry &amp; community reports</span>
+            <span id="resultsCount" class="muted">Loading full Switch 1 &amp; Switch 2 catalog…</span>
+            <div class="pager" id="pagerTop"></div>
         </div>
 
         <section id="gamesContainer" class="games-grid" aria-live="polite"></section>
+
+        <div class="results-bar results-bar-bottom">
+            <span id="resultsSummaryBottom" class="muted"></span>
+            <div class="pager" id="pagerBottom"></div>
+        </div>
+
+        <section class="archive-banner" aria-label="SwitchEmu Switch 2 and Switch 1 Cheat Archive">
+            <div class="archive-copy">
+                <div class="hero-eyebrow">OFFICIAL SWITCH 2 &amp; SWITCH 1 CHEAT &amp; PATCH ARCHIVE • MIT CLEAN-ROOM</div>
+                <h2>SwitchEmu Curated Cheat &amp; Patch Archive</h2>
+                <p>
+                    Ready-to-import Atmosphère cheat pack covering all <strong>17 tested Switch 2 (Ounce)</strong> titles and flagship
+                    <strong>Switch 1</strong> games, keyed to verified Title IDs and Build IDs with instant live JIT invalidation
+                    and clean byte restoration on toggle.
+                </p>
+                <div class="archive-meta">
+                    <span>Import via <strong>Desktop GUI → Cheats</strong>, <strong>Big Picture → Cheats</strong>, or CLI:</span>
+                    <code>ryujinx-rust --import-cheats switchemu-cheats-archive.zip</code>
+                </div>
+            </div>
+            <div class="archive-actions">
+                <a class="btn btn-emerald btn-lg" href="/downloads/switchemu-cheats-archive.zip" download>Download Cheat Archive (.zip)</a>
+                <span class="muted">Auto-imported by one-click "Download Official Archive" inside SwitchEmu</span>
+            </div>
+        </section>
 
         <section class="recent-section">
             <div class="section-head">
@@ -189,8 +231,8 @@
             <form id="reportForm" class="modal-body form-grid">
                 <div class="form-row-2">
                     <label>
-                        <span>16-Hex Title ID *</span>
-                        <input id="fTitleId" name="title_id" required pattern="[0-9a-fA-F]{16}" placeholder="04008e001f098000" />
+                        <span>16-Hex Title ID (or Catalog NSUID) *</span>
+                        <input id="fTitleId" name="title_id" required pattern="([0-9a-fA-F]{16}|nsuid-[0-9]{10,16})" placeholder="0400c3f00006e000" />
                     </label>
                     <label>
                         <span>Console Generation *</span>
@@ -203,17 +245,17 @@
                 <div class="form-row-2">
                     <label>
                         <span>Game Title Name *</span>
-                        <input id="fTitleName" name="title_name" required maxlength="120" placeholder="Nintendo Switch Sports Resort" />
+                        <input id="fTitleName" name="title_name" required maxlength="120" placeholder="Mario Kart World" />
                     </label>
                     <label>
                         <span>Compatibility Tier *</span>
                         <select id="fStatus" name="status" required>
-                            <option value="perfect">Perfect — Zero issues start-to-finish</option>
-                            <option value="playable" selected>Playable — Full gameplay, minor caveats</option>
-                            <option value="ingame">In-Game — Reaches gameplay with notable bugs</option>
-                            <option value="menus">Menus — Title / menus only</option>
-                            <option value="boots">Boots — Boots then crashes/hangs</option>
-                            <option value="nothing">Nothing — Does not boot</option>
+                            <option value="playable" selected>Playable — Live gameplay works (minor caveats ok)</option>
+                            <option value="ingame">In-Game — Enters gameplay with notable bugs</option>
+                            <option value="menus">Menus — Title / menus / loading only</option>
+                            <option value="boots">Boots — Boot logos then crashes/hangs</option>
+                            <option value="nothing">Nothing — Black screen / does not boot</option>
+                            <option value="perfect">Perfect — Completed 100% start-to-finish, zero issues</option>
                         </select>
                     </label>
                 </div>
@@ -274,21 +316,21 @@
                     </label>
                 </div>
                 <label>
-                    <span>Gameplay Notes &amp; Observations</span>
-                    <textarea id="fNotes" name="notes" rows="3" maxlength="2000" placeholder="Describe tested chapters/scenes, frame pacing, audio sync, or any rendering glitches..."></textarea>
+                    <span>Gameplay Notes, Known Issues &amp; Observations</span>
+                    <textarea id="fNotes" name="notes" rows="3" maxlength="2000" placeholder="Describe how far you played, visual/audio issues, frame pacing, save/load behavior..."></textarea>
                 </label>
                 <div class="log-box">
                     <div class="log-box-head">
-                        <span>Optional Log Excerpt (sanitized locally in browser • auto-deleted after 90 days)</span>
+                        <span>Optional SwitchEmu Log (Auto-Sanitized Locally)</span>
                         <input id="fLogFile" type="file" accept=".log,.txt" />
                     </div>
-                    <textarea id="fLog" name="sanitized_log" rows="4" placeholder="Drop or paste a SwitchEmu log excerpt here. Local usernames, home directories, and key assignments are automatically redacted before submission."></textarea>
-                    <div id="logPrivacyBadge" class="privacy-note">Privacy guard active: paths &amp; keys redacted client-side and server-side.</div>
+                    <textarea id="fLog" name="sanitized_log" rows="4" maxlength="32768" placeholder="Paste or attach a log snippet. Local home directories, usernames &amp; keys are stripped before upload."></textarea>
+                    <div id="logPrivacyBadge" class="privacy-note">Local sanitizer active — logs auto-expire after 90 days.</div>
                 </div>
                 <div id="submitFeedback" class="feedback hidden"></div>
                 <div class="form-actions">
                     <button type="button" class="btn btn-ghost" data-close="submitModal">Cancel</button>
-                    <button id="submitBtn" type="submit" class="btn btn-primary">Publish Compatibility Report</button>
+                    <button id="submitBtn" type="submit" class="btn btn-primary">Publish Report</button>
                 </div>
             </form>
         </div>

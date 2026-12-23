@@ -10,6 +10,7 @@
 //! Atmosphère Cheat VM code types (`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`,
 //! `9`, `A`, `C0`, `C1`, `C2`, `C3`, `FF0`, `FF1`, `FFF`).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,8 +43,12 @@ pub struct CheatDefinition {
     pub instructions: Vec<u32>,
 }
 
-/// Guest address-space base addresses used by Atmosphère memory-type selectors
-/// (`0 = Main`, `1 = Heap`, `2 = Alias`, `3 = ASLR`).
+/// Guest address-space base addresses and code bounds for the cheat VM.
+///
+/// Maps Atmosphère memory-type selectors (`0 = Main`, `1 = Heap`, `2 = Alias`,
+/// `3 = ASLR`), plus optional executable code bounds (`[code_start, code_end)`)
+/// for live JIT invalidation and original-byte restoration when toggling
+/// Switch 1 / Switch 2 cheats mid-game.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CheatMemoryRegions {
@@ -55,6 +60,10 @@ pub struct CheatMemoryRegions {
     pub alias_base: u64,
     /// Base virtual address of the process ASLR region.
     pub aslr_base: u64,
+    /// Start virtual address of guest executable code (for JIT invalidation).
+    pub code_start: u64,
+    /// Exclusive end virtual address of guest executable code.
+    pub code_end: u64,
 }
 
 impl CheatMemoryRegions {
@@ -68,6 +77,31 @@ impl CheatMemoryRegions {
             _ => None,
         }
     }
+
+    /// Returns `true` if `[addr, addr + len)` overlaps `[code_start, code_end)`.
+    #[must_use]
+    pub const fn overlaps_code(self, addr: u64, len: usize) -> bool {
+        if self.code_end <= self.code_start || len == 0 {
+            return false;
+        }
+        let end = addr.saturating_add(len as u64);
+        addr < self.code_end && end > self.code_start
+    }
+}
+
+/// Callback invoked when a cheat writes or restores bytes inside guest code
+/// memory so the JIT can invalidate stale translations immediately.
+pub type CodeInvalidationCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// Metadata for one discovered cheat `.txt` file on disk (Switch 1 or Switch 2).
+#[derive(Debug, Clone)]
+pub struct CheatFileSummary {
+    /// Absolute path to the `.txt` cheat file.
+    pub path: PathBuf,
+    /// File stem (Build ID hex or `"default"` / `"universal"`).
+    pub build_id_stem: String,
+    /// Parsed cheat blocks inside this file.
+    pub cheats: Vec<CheatDefinition>,
 }
 
 /// Abstract guest memory interface used by [`CheatVm`].
@@ -156,29 +190,45 @@ pub fn parse_cheat_file(text: &str) -> Vec<CheatDefinition> {
     cheats
 }
 
-/// Discovers Atmosphère `.txt` cheat files for `title_id` under
-/// `<data_dir>/mods/contents/<base_tid>/cheats/` and
-/// `<data_dir>/games/<base_tid>/cheats/`.
+/// Discovers Atmosphère `.txt` cheat files for `title_id` (both Switch 1
+/// `0100...` and Switch 2 `0400...`) under:
+/// - `<data_dir>/mods/contents/<tid>/cheats/` (lowercase & uppercase)
+/// - `<data_dir>/games/<tid>/cheats/` (lowercase & uppercase)
+/// - `<data_dir>/cheats/<tid>/` (lowercase & uppercase)
 ///
-/// When `build_id_hex` is `Some`, only files whose stem matches `build_id_hex`
-/// (case-insensitive prefix/full match) are loaded; when `None` (e.g. in the
-/// desktop GUI before launching the ROM), all `.txt` files in those folders are
-/// aggregated so the user can toggle cheats ahead of launch.
+/// When `build_id_hex` is `Some`, files matching `build_id_hex` (prefix/full
+/// hex match) AND wildcard files (`default.txt`, `universal.txt`, `all.txt`)
+/// are loaded; when `None`, all `.txt` files for the title are aggregated.
 #[must_use]
-pub fn discover_title_cheats(
+pub fn discover_title_cheat_files(
     data_dir: &Path,
     title_id: u64,
     build_id_hex: Option<&str>,
-) -> Vec<CheatDefinition> {
+) -> Vec<CheatFileSummary> {
     let base_tid = title_id & !0xF;
-    let search_dirs = [
-        data_dir.join(format!("mods/contents/{base_tid:016x}/cheats")),
-        data_dir.join(format!("mods/contents/{title_id:016x}/cheats")),
-        data_dir.join(format!("games/{base_tid:016x}/cheats")),
-        data_dir.join(format!("games/{title_id:016x}/cheats")),
+    let base_tid_s1 = title_id & !0xFFF;
+    let mut tid_variants = vec![
+        format!("{title_id:016x}"),
+        format!("{title_id:016X}"),
+        format!("{base_tid:016x}"),
+        format!("{base_tid:016X}"),
     ];
+    if base_tid_s1 != base_tid {
+        tid_variants.push(format!("{base_tid_s1:016x}"));
+        tid_variants.push(format!("{base_tid_s1:016X}"));
+    }
+    tid_variants.sort();
+    tid_variants.dedup();
+
+    let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(tid_variants.len() * 3);
+    for tv in &tid_variants {
+        search_dirs.push(data_dir.join(format!("mods/contents/{tv}/cheats")));
+        search_dirs.push(data_dir.join(format!("games/{tv}/cheats")));
+        search_dirs.push(data_dir.join(format!("cheats/{tv}")));
+    }
 
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     for dir in search_dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -190,17 +240,23 @@ pub fn discover_title_cheats(
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
             {
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .trim();
                 if let Some(bid) = build_id_hex {
-                    let stem = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .trim();
-                    if !stem_matches_build_id(stem, bid) {
+                    if !is_wildcard_stem(stem) && !stem_matches_build_id(stem, bid) {
                         continue;
                     }
                 }
-                if !files.contains(&p) {
+                let canonical = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                let dedup_key = if cfg!(windows) {
+                    canonical.to_string_lossy().to_ascii_lowercase()
+                } else {
+                    canonical.to_string_lossy().into_owned()
+                };
+                if seen_keys.insert(dedup_key) {
                     files.push(p);
                 }
             }
@@ -210,11 +266,108 @@ pub fn discover_title_cheats(
 
     let mut out = Vec::new();
     for path in files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         if let Ok(text) = std::fs::read_to_string(&path) {
-            out.extend(parse_cheat_file(&text));
+            let cheats = parse_cheat_file(&text);
+            if !cheats.is_empty() {
+                out.push(CheatFileSummary {
+                    path,
+                    build_id_stem: stem,
+                    cheats,
+                });
+            }
         }
     }
     out
+}
+
+/// Discovers Atmosphère `.txt` cheat definitions for `title_id` across both
+/// Switch 1 (`0100...`) and Switch 2 (`0400...`) cheat directories.
+#[must_use]
+pub fn discover_title_cheats(
+    data_dir: &Path,
+    title_id: u64,
+    build_id_hex: Option<&str>,
+) -> Vec<CheatDefinition> {
+    discover_title_cheat_files(data_dir, title_id, build_id_hex)
+        .into_iter()
+        .flat_map(|f| f.cheats)
+        .collect()
+}
+
+/// Appends or writes a named Atmosphère cheat block into
+/// `<data_dir>/mods/contents/<title_id>/cheats/<stem>.txt`, creating parent
+/// directories automatically. Returns the saved file path.
+///
+/// # Errors
+///
+/// Returns an I/O error if the directory cannot be created or the file cannot be
+/// written, or `InvalidInput` if `cheat_name` or `code_body` produces no valid
+/// 8-hex-digit Atmosphère instructions.
+pub fn save_title_cheat_block(
+    data_dir: &Path,
+    title_id: u64,
+    build_id_or_default: &str,
+    cheat_name: &str,
+    code_body: &str,
+    is_master: bool,
+) -> std::io::Result<PathBuf> {
+    let clean_name = cheat_name
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '{' | '}'));
+    if clean_name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cheat name cannot be empty",
+        ));
+    }
+    let header = if is_master {
+        format!("{{{clean_name}}}")
+    } else {
+        format!("[{clean_name}]")
+    };
+    let candidate = format!("{header}\n{}\n", code_body.trim());
+    let parsed = parse_cheat_file(&candidate);
+    if parsed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cheat body contains no valid 8-hex-digit Atmosphère instructions",
+        ));
+    }
+    let stem: String = build_id_or_default
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let stem = if stem.is_empty() {
+        "default".to_owned()
+    } else {
+        stem.to_ascii_uppercase()
+    };
+    let tid_dir = data_dir.join(format!("mods/contents/{title_id:016x}/cheats"));
+    std::fs::create_dir_all(&tid_dir)?;
+    let path = tid_dir.join(format!("{stem}.txt"));
+    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    if !existing.is_empty() {
+        existing.push('\n');
+    }
+    existing.push_str(&candidate);
+    std::fs::write(&path, existing)?;
+    Ok(path)
+}
+
+fn is_wildcard_stem(stem: &str) -> bool {
+    stem.eq_ignore_ascii_case("default")
+        || stem.eq_ignore_ascii_case("universal")
+        || stem.eq_ignore_ascii_case("all")
 }
 
 fn stem_matches_build_id(stem: &str, bid: &str) -> bool {
@@ -861,6 +1014,103 @@ pub struct CheatReloadSource {
     pub enable_all: bool,
 }
 
+/// Tracks original guest memory bytes patched by each named cheat so disabling
+/// a Switch 1 / Switch 2 cheat mid-game automatically restores original code
+/// and invalidates any overlapping JIT translations.
+#[derive(Default)]
+struct PatchBackupStore {
+    /// `cheat_name -> (guest_addr -> original_bytes_before_first_write)`.
+    backups: HashMap<String, HashMap<u64, Vec<u8>>>,
+}
+
+impl PatchBackupStore {
+    fn record_original(&mut self, cheat_name: &str, addr: u64, orig: Vec<u8>) {
+        self.backups
+            .entry(cheat_name.to_owned())
+            .or_default()
+            .entry(addr)
+            .or_insert(orig);
+    }
+
+    fn restore_cheat<M: CheatMemory>(
+        &mut self,
+        cheat_name: &str,
+        regions: CheatMemoryRegions,
+        mem: &mut M,
+        dirty_code: &mut Vec<(u64, u64)>,
+    ) {
+        let Some(entries) = self.backups.remove(cheat_name) else {
+            return;
+        };
+        for (addr, orig) in entries {
+            if mem.write_bytes(addr, &orig) && regions.overlaps_code(addr, orig.len()) {
+                dirty_code.push((addr, addr.saturating_add(orig.len() as u64)));
+            }
+        }
+    }
+}
+
+/// Memory wrapper passed to [`CheatVm::execute`] that records original bytes
+/// on first write and tracks modified guest code ranges for JIT invalidation.
+struct TrackingCheatMemory<'a, M: CheatMemory> {
+    inner: &'a mut M,
+    regions: CheatMemoryRegions,
+    cheat_name: &'a str,
+    backups: &'a mut PatchBackupStore,
+    dirty_code: &'a mut Vec<(u64, u64)>,
+}
+
+impl<M: CheatMemory> CheatMemory for TrackingCheatMemory<'_, M> {
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> bool {
+        self.inner.read_bytes(addr, buf)
+    }
+
+    fn write_bytes(&mut self, addr: u64, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let mut before = vec![0u8; data.len()];
+        let had_before = self.inner.read_bytes(addr, &mut before);
+        if had_before && before.as_slice() == data {
+            return true;
+        }
+        if had_before {
+            self.backups.record_original(self.cheat_name, addr, before);
+        }
+        let ok = self.inner.write_bytes(addr, data);
+        if ok && self.regions.overlaps_code(addr, data.len()) {
+            self.dirty_code
+                .push((addr, addr.saturating_add(data.len() as u64)));
+        }
+        ok
+    }
+}
+
+fn flush_dirty_code_ranges(
+    dirty_code: &mut Vec<(u64, u64)>,
+    on_code_write: Option<&CodeInvalidationCallback>,
+) {
+    if dirty_code.is_empty() {
+        return;
+    }
+    if let Some(cb) = on_code_write {
+        dirty_code.sort_unstable_by_key(|&(s, _)| s);
+        let mut cur_s = dirty_code[0].0;
+        let mut cur_e = dirty_code[0].1;
+        for &(s, e) in &dirty_code[1..] {
+            if s <= cur_e {
+                cur_e = cur_e.max(e);
+            } else {
+                cb(cur_s, cur_e);
+                cur_s = s;
+                cur_e = e;
+            }
+        }
+        cb(cur_s, cur_e);
+    }
+    dirty_code.clear();
+}
+
 /// Live 60 Hz background thread executing enabled Atmosphère cheats against
 /// guest memory, synchronized with the Horizon `dmnt:cht` service.
 pub struct CheatEngineHandle {
@@ -868,6 +1118,10 @@ pub struct CheatEngineHandle {
     cheats: Arc<Mutex<Vec<CheatDefinition>>>,
     cheat_manager: SharedCheatManager,
     reload_source: Option<CheatReloadSource>,
+    regions: CheatMemoryRegions,
+    memory: GuestMemoryView,
+    backups: Arc<Mutex<PatchBackupStore>>,
+    on_code_write: Option<CodeInvalidationCallback>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -882,7 +1136,15 @@ impl CheatEngineHandle {
         cheat_manager: SharedCheatManager,
         hid_state: Arc<Mutex<HidState>>,
     ) -> Self {
-        Self::start_with_reload(cheats, regions, memory, cheat_manager, hid_state, None)
+        Self::start_with_options(
+            cheats,
+            regions,
+            memory,
+            cheat_manager,
+            hid_state,
+            None,
+            None,
+        )
     }
 
     /// Spawns the background cheat execution loop with live disk hot-reload
@@ -891,55 +1153,130 @@ impl CheatEngineHandle {
     pub fn start_with_reload(
         cheats: Vec<CheatDefinition>,
         regions: CheatMemoryRegions,
-        mut memory: GuestMemoryView,
+        memory: GuestMemoryView,
         cheat_manager: SharedCheatManager,
         hid_state: Arc<Mutex<HidState>>,
         reload_source: Option<CheatReloadSource>,
     ) -> Self {
+        Self::start_with_options(
+            cheats,
+            regions,
+            memory,
+            cheat_manager,
+            hid_state,
+            reload_source,
+            None,
+        )
+    }
+
+    /// Spawns the background cheat execution loop with live disk hot-reload
+    /// AND optional JIT code-cache invalidation when cheats modify or restore
+    /// guest executable code (`[code_start, code_end)`).
+    #[must_use]
+    pub fn start_with_options(
+        cheats: Vec<CheatDefinition>,
+        regions: CheatMemoryRegions,
+        memory: GuestMemoryView,
+        cheat_manager: SharedCheatManager,
+        hid_state: Arc<Mutex<HidState>>,
+        reload_source: Option<CheatReloadSource>,
+        on_code_write: Option<CodeInvalidationCallback>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let shared_cheats = Arc::new(Mutex::new(cheats));
+        let backups = Arc::new(Mutex::new(PatchBackupStore::default()));
         if shared_cheats.lock().is_empty() && reload_source.is_none() {
             return Self {
                 stop,
                 cheats: shared_cheats,
                 cheat_manager,
                 reload_source,
+                regions,
+                memory,
+                backups,
+                on_code_write,
                 thread: None,
             };
         }
         let stop_bg = Arc::clone(&stop);
         let cheats_bg = Arc::clone(&shared_cheats);
         let mgr_bg = Arc::clone(&cheat_manager);
+        let backups_bg = Arc::clone(&backups);
+        let cb_bg = on_code_write.clone();
+        let mut mem_bg = memory.clone();
         let thread = std::thread::Builder::new()
             .name("Ryujinx.CheatEngine".to_owned())
             .spawn(move || {
                 let mut vm = CheatVm::new();
+                let mut dirty_code: Vec<(u64, u64)> = Vec::new();
                 while !stop_bg.load(Ordering::Acquire) {
-                    let (paused, enabled_flags): (bool, Vec<bool>) = {
+                    let (paused, enabled_map): (bool, HashMap<String, bool>) = {
                         let mgr = mgr_bg.lock();
                         (
                             mgr.is_paused(),
-                            mgr.cheats().iter().map(|c| c.enabled).collect(),
+                            mgr.cheats()
+                                .iter()
+                                .map(|c| (c.name.clone(), c.enabled))
+                                .collect(),
                         )
                     };
                     if !paused {
                         let active_cheats = cheats_bg.lock().clone();
+                        let master_names: HashSet<String> = active_cheats
+                            .iter()
+                            .filter(|c| c.master)
+                            .map(|c| c.name.clone())
+                            .collect();
+                        let still_enabled: HashSet<String> = enabled_map
+                            .iter()
+                            .filter(|(_, en)| **en)
+                            .map(|(name, _)| name.clone())
+                            .collect();
+                        let mut bstore = backups_bg.lock();
+                        // Restore original bytes for ANY backed-up non-master cheat that is no longer enabled
+                        // (covers cheats initially applied by `apply_once_sync()` as well as mid-game toggles).
+                        let to_restore: Vec<String> = bstore
+                            .backups
+                            .keys()
+                            .filter(|name| {
+                                !master_names.contains(*name) && !still_enabled.contains(*name)
+                            })
+                            .cloned()
+                            .collect();
+                        for name in to_restore {
+                            bstore.restore_cheat(&name, regions, &mut mem_bg, &mut dirty_code);
+                        }
+
                         if !active_cheats.is_empty() {
                             let keys_down = hid_state.lock().player1_buttons_mask();
                             vm.reset_tick_state();
                             // Run master codes first, then enabled regular cheats.
                             for def in active_cheats.iter().filter(|c| c.master) {
-                                vm.execute(&def.instructions, regions, keys_down, &mut memory);
+                                let mut tracked = TrackingCheatMemory {
+                                    inner: &mut mem_bg,
+                                    regions,
+                                    cheat_name: &def.name,
+                                    backups: &mut bstore,
+                                    dirty_code: &mut dirty_code,
+                                };
+                                vm.execute(&def.instructions, regions, keys_down, &mut tracked);
                             }
-                            for (reg_idx, def) in
-                                active_cheats.iter().filter(|c| !c.master).enumerate()
-                            {
-                                let is_on = enabled_flags.get(reg_idx).copied().unwrap_or(false);
+                            for def in active_cheats.iter().filter(|c| !c.master) {
+                                let is_on = enabled_map.get(&def.name).copied().unwrap_or(false);
                                 if is_on {
-                                    vm.execute(&def.instructions, regions, keys_down, &mut memory);
+                                    let mut tracked = TrackingCheatMemory {
+                                        inner: &mut mem_bg,
+                                        regions,
+                                        cheat_name: &def.name,
+                                        backups: &mut bstore,
+                                        dirty_code: &mut dirty_code,
+                                    };
+                                    vm.execute(&def.instructions, regions, keys_down, &mut tracked);
                                 }
                             }
                         }
+                        drop(bstore);
+                        flush_dirty_code_ranges(&mut dirty_code, cb_bg.as_ref());
                     }
                     std::thread::sleep(Duration::from_millis(16));
                 }
@@ -950,8 +1287,102 @@ impl CheatEngineHandle {
             cheats: shared_cheats,
             cheat_manager,
             reload_source,
+            regions,
+            memory,
+            backups,
+            on_code_write,
             thread,
         }
+    }
+
+    /// Synchronously executes one pass of master codes + enabled cheats right
+    /// away (ideal right before spawning guest CPU threads so `.text` cheats
+    /// take effect before the very first JIT block is compiled).
+    pub fn apply_once_sync(&self) {
+        let enabled_map: HashMap<String, bool> = {
+            let mgr = self.cheat_manager.lock();
+            if mgr.is_paused() {
+                return;
+            }
+            mgr.cheats()
+                .iter()
+                .map(|c| (c.name.clone(), c.enabled))
+                .collect()
+        };
+        let active_cheats = self.cheats.lock().clone();
+        if active_cheats.is_empty() {
+            return;
+        }
+        let mut vm = CheatVm::new();
+        let mut mem = self.memory.clone();
+        let mut dirty_code = Vec::new();
+        let mut bstore = self.backups.lock();
+        for def in active_cheats.iter().filter(|c| c.master) {
+            let mut tracked = TrackingCheatMemory {
+                inner: &mut mem,
+                regions: self.regions,
+                cheat_name: &def.name,
+                backups: &mut bstore,
+                dirty_code: &mut dirty_code,
+            };
+            vm.execute(&def.instructions, self.regions, 0, &mut tracked);
+        }
+        for def in active_cheats.iter().filter(|c| !c.master) {
+            if enabled_map.get(&def.name).copied().unwrap_or(false) {
+                let mut tracked = TrackingCheatMemory {
+                    inner: &mut mem,
+                    regions: self.regions,
+                    cheat_name: &def.name,
+                    backups: &mut bstore,
+                    dirty_code: &mut dirty_code,
+                };
+                vm.execute(&def.instructions, self.regions, 0, &mut tracked);
+            }
+        }
+        drop(bstore);
+        flush_dirty_code_ranges(&mut dirty_code, self.on_code_write.as_ref());
+    }
+
+    /// Live-toggles a named cheat ON or OFF while the title is running.
+    /// When toggled OFF, immediately restores original guest bytes and
+    /// invalidates any overlapping JIT code ranges.
+    /// Returns `true` if a cheat with `name` exists.
+    #[must_use]
+    pub fn set_cheat_enabled(&self, name: &str, enabled: bool) -> bool {
+        let mut mgr = self.cheat_manager.lock();
+        let mut entries = mgr.cheats().to_vec();
+        let mut found = false;
+        for entry in &mut entries {
+            if entry.name == name {
+                entry.enabled = enabled;
+                found = true;
+            }
+        }
+        if found {
+            mgr.replace_cheats(entries);
+        }
+        drop(mgr);
+        if found && !enabled {
+            let mut mem = self.memory.clone();
+            let mut dirty_code = Vec::new();
+            self.backups
+                .lock()
+                .restore_cheat(name, self.regions, &mut mem, &mut dirty_code);
+            flush_dirty_code_ranges(&mut dirty_code, self.on_code_write.as_ref());
+        }
+        found
+    }
+
+    /// Returns a snapshot of `(cheat_name, enabled)` currently attached to the
+    /// running session.
+    #[must_use]
+    pub fn cheat_entries(&self) -> Vec<(String, bool)> {
+        self.cheat_manager
+            .lock()
+            .cheats()
+            .iter()
+            .map(|c| (c.name.clone(), c.enabled))
+            .collect()
     }
 
     /// Hot-reloads Atmosphère `.txt` cheats from disk into the running cheat
@@ -1099,6 +1530,8 @@ mod tests {
             heap_base: 0x2000,
             alias_base: 0x3000,
             aslr_base: 0x1000,
+            code_start: 0x1000,
+            code_end: 0x2000,
         };
         let mut mem = VecMemory::new(0x1000, 0x3000);
         mem.write_u32(0x1040, 100); // guard value in main
@@ -1215,6 +1648,8 @@ mod tests {
             heap_base: base,
             alias_base: base,
             aslr_base: base,
+            code_start: base,
+            code_end: base + 0x1000,
         };
         let mut engine = CheatEngineHandle::start_with_reload(
             super::discover_title_cheats(&dir, tid, Some("0123456789ABCDEF")),
@@ -1236,6 +1671,105 @@ mod tests {
         let mut out = [0u8; 4];
         space.memory_view().read(base + 0x10, &mut out);
         assert_eq!(u32::from_le_bytes(out), 0x99);
+        engine.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch2_cheat_patches_code_invalidates_jit_and_restores_on_disable() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{CheatEngineHandle, CheatReloadSource, save_title_cheat_block};
+        use ryujinx_cpu::HostMappedAddressSpace;
+        use ryujinx_horizon::services::dmnt::{CheatEntry, CheatManager, CheatProcessMetadata};
+        use ryujinx_horizon::services::hid::service::HidState;
+        use ryujinx_kernel::memory::KMemoryPermission;
+
+        let dir = std::env::temp_dir().join(format!("ryujinx_s2_cheat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s2_tid = 0x0400_4860_24DE_C000_u64;
+        let saved = save_title_cheat_block(
+            &dir,
+            s2_tid,
+            "default",
+            "60 FPS Uncap",
+            "04000000 00000040 D503201F",
+            false,
+        )
+        .expect("save switch 2 cheat block");
+        assert!(saved.is_file());
+
+        let discovered = super::discover_title_cheats(&dir, s2_tid, Some("DEADBEEF12345678"));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "60 FPS Uncap");
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 1, KMemoryPermission::READ_AND_WRITE)
+            .unwrap();
+        // Original ARM64 instruction at main + 0x40 (e.g. `MOV W0, #1`).
+        let orig_insn: u32 = 0x5280_0020;
+        space
+            .memory_view()
+            .write(base + 0x40, &orig_insn.to_le_bytes());
+
+        let mgr = Arc::new(parking_lot::Mutex::new(CheatManager::new()));
+        mgr.lock().attach(
+            CheatProcessMetadata {
+                title_id: s2_tid,
+                process_id: 2,
+                build_id: [0; 32],
+                main_module_address: base,
+                main_module_size: 0x1000,
+            },
+            vec![CheatEntry {
+                name: "60 FPS Uncap".to_owned(),
+                enabled: true,
+            }],
+        );
+        let hid = Arc::new(parking_lot::Mutex::new(HidState::new()));
+        let inv_count = Arc::new(AtomicUsize::new(0));
+        let inv_cb_cnt = Arc::clone(&inv_count);
+        let regions = CheatMemoryRegions {
+            main_base: base,
+            heap_base: base,
+            alias_base: base,
+            aslr_base: base,
+            code_start: base,
+            code_end: base + 0x1000,
+        };
+        let mut engine = CheatEngineHandle::start_with_options(
+            discovered,
+            regions,
+            space.memory_view(),
+            Arc::clone(&mgr),
+            hid,
+            Some(CheatReloadSource {
+                data_dir: dir.clone(),
+                title_id: s2_tid,
+                build_id_hex: Some("DEADBEEF12345678".to_owned()),
+                enable_all: false,
+            }),
+            Some(Arc::new(move |start, end| {
+                assert!(end > start);
+                inv_cb_cnt.fetch_add(1, Ordering::Relaxed);
+            })),
+        );
+        engine.apply_once_sync();
+        let mut cur = [0u8; 4];
+        space.memory_view().read(base + 0x40, &mut cur);
+        assert_eq!(u32::from_le_bytes(cur), 0xD503_201F);
+        assert!(inv_count.load(Ordering::Relaxed) >= 1);
+
+        // Toggle OFF mid-game -> original ARM64 instruction must restore + invalidate JIT again!
+        assert!(engine.set_cheat_enabled("60 FPS Uncap", false));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        space.memory_view().read(base + 0x40, &mut cur);
+        assert_eq!(u32::from_le_bytes(cur), orig_insn);
+        assert!(inv_count.load(Ordering::Relaxed) >= 2);
+
         engine.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

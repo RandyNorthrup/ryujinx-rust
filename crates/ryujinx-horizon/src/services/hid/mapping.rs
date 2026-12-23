@@ -68,8 +68,8 @@ impl GamepadInput {
 }
 
 /// The default (identity) mapping from an abstract gamepad button to its npad
-/// button. Buttons with no npad equivalent (`Guide`, paddles, touchpad, ...) map
-/// to nothing.
+/// button, including Switch 2 `GameChat` (`C` <- `Misc1`) and Pro 2 / Grip rear
+/// buttons (`GL` <- `Paddle1`, `GR` <- `Paddle2`).
 const fn button_to_npad(button: GamepadButtonInputId) -> NpadButton {
     use GamepadButtonInputId as G;
     match button {
@@ -89,6 +89,9 @@ const fn button_to_npad(button: GamepadButtonInputId) -> NpadButton {
         G::DpadRight => NpadButton::DPAD_RIGHT,
         G::Minus => NpadButton::MINUS,
         G::Plus => NpadButton::PLUS,
+        G::Misc1 => NpadButton::C,
+        G::Paddle1 => NpadButton::GL,
+        G::Paddle2 => NpadButton::GR,
         G::SingleLeftTrigger0 => NpadButton::SL_LEFT,
         G::SingleRightTrigger0 => NpadButton::SR_LEFT,
         G::SingleLeftTrigger1 => NpadButton::SL_RIGHT,
@@ -229,5 +232,17 @@ mod tests {
                 .attributes
                 .contains(super::NpadAttribute::IS_CONNECTED)
         );
+    }
+
+    #[test]
+    fn maps_switch2_gamechat_and_grip_buttons() {
+        let mut snapshot = GamepadStateSnapshot::default();
+        snapshot.set_pressed(GamepadButtonInputId::Misc1, true);
+        snapshot.set_pressed(GamepadButtonInputId::Paddle1, true);
+        snapshot.set_pressed(GamepadButtonInputId::Paddle2, true);
+        let input = map_snapshot(&snapshot);
+        assert!(input.buttons.contains(NpadButton::C));
+        assert!(input.buttons.contains(NpadButton::GL));
+        assert!(input.buttons.contains(NpadButton::GR));
     }
 }

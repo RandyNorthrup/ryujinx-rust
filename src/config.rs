@@ -123,8 +123,9 @@ pub struct EmulatorConfig {
     /// are compiling in the background to eliminate first-seen shader stutter).
     #[serde(default)]
     pub skip_draw_while_compiling: bool,
-    /// Enable ASTC texture recompression (low-VRAM `BCn` mode for 4 GiB GPUs).
-    #[serde(default)]
+    /// Enable ASTC texture recompression (re-encodes software-decoded ASTC
+    /// textures to hardware BC7 for 4x lower VRAM and GPU texture bandwidth).
+    #[serde(default = "default_true")]
     pub enable_texture_recompression: bool,
     /// VRAM texture-cache eviction policy (`Conservative`, `Balanced`, `Aggressive`, `HighEnd`).
     #[serde(default)]
@@ -288,7 +289,7 @@ impl Default for EmulatorConfig {
             enable_shader_cache: true,
             enable_async_shader_compile: true,
             skip_draw_while_compiling: false,
-            enable_texture_recompression: false,
+            enable_texture_recompression: true,
             vram_usage_mode: VramUsageModeConfig::Balanced,
             enable_macro_hle: true,
             enable_ptc: true,
@@ -1084,6 +1085,230 @@ pub fn install_mod_zip(zip_path: &Path, data_dir: &Path, title_id: u64) -> Resul
     Ok((mod_name, extracted))
 }
 
+/// Summary produced after importing a Switch 1 / Switch 2 cheat & patch `.zip`
+/// archive via [`install_cheat_archive_zip`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheatArchiveInstallReport {
+    /// Distinct title IDs (16-char lowercase hex) that received cheat files.
+    pub titles_touched: Vec<String>,
+    /// Number of valid Atmosphère `.txt` cheat files installed.
+    pub cheat_files_installed: usize,
+    /// Number of valid `IPSwitch` `.pchtxt` `ExeFS` patch files installed.
+    pub patch_files_installed: usize,
+    /// Number of Switch 2 (`0400...`) titles included in `titles_touched`.
+    pub switch2_titles: usize,
+    /// Number of Switch 1 (`0100...`) titles included in `titles_touched`.
+    pub switch1_titles: usize,
+}
+
+fn is_hex_title_id(s: &str) -> bool {
+    s.len() == 16 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn sanitize_path_segment(seg: &str) -> Option<String> {
+    let clean: String = seg
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." || clean.contains("..") {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Safely extracts a Switch 1 / Switch 2 cheat & `ExeFS` patch `.zip` archive
+/// into `<data_dir>/mods/contents/<tid>/cheats/` and
+/// `<data_dir>/mods/exefs_patches/`, rejecting path-traversal entries via
+/// [`zip::read::ZipFile::enclosed_name`].
+///
+/// Supports standard community archive layouts:
+/// - `atmosphere/contents/<TID>/cheats/<BID>.txt`
+/// - `contents/<TID>/cheats/<BID>.txt`
+/// - `mods/contents/<TID>/cheats/<BID>.txt`
+/// - `cheats/<TID>/<BID>.txt` or `<TID>/cheats/<BID>.txt` or `<TID>/<BID>.txt`
+/// - `(atmosphere|mods)/exefs_patches/<folder>/<file>.pchtxt`
+/// - Single-title packs with loose `<BID>.txt` when `fallback_title_id` is `Some`.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be opened, fails I/O, or contains no
+/// valid Atmosphère `.txt` cheats or `.pchtxt` `ExeFS` patches.
+pub fn install_cheat_archive_zip(
+    zip_path: &Path,
+    data_dir: &Path,
+    fallback_title_id: Option<u64>,
+) -> Result<CheatArchiveInstallReport> {
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("open cheat archive {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("read cheat archive {}", zip_path.display()))?;
+    install_cheat_archive_from_zip(&mut archive, data_dir, fallback_title_id)
+        .with_context(|| format!("install cheat archive {}", zip_path.display()))
+}
+
+/// Extracts a Switch 1 / Switch 2 cheat & `ExeFS` patch `.zip` archive from raw
+/// in-memory bytes (used by the one-click `SwitchEmu` Cheat Archive downloader).
+///
+/// # Errors
+///
+/// Returns an error if the bytes are not a valid ZIP archive or contain no
+/// valid cheats or patches.
+pub fn install_cheat_archive_bytes(
+    bytes: &[u8],
+    data_dir: &Path,
+    fallback_title_id: Option<u64>,
+) -> Result<CheatArchiveInstallReport> {
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor).context("parse downloaded cheat archive zip")?;
+    install_cheat_archive_from_zip(&mut archive, data_dir, fallback_title_id)
+}
+
+/// Official `SwitchEmu` downloadable Switch 2 + Switch 1 cheat & patch archive URL.
+pub const CHEAT_ARCHIVE_URL: &str =
+    "https://compat.switchemu.dev/downloads/switchemu-cheats-archive.zip";
+
+/// Downloads a Switch 2 / Switch 1 cheat & patch `.zip` archive over HTTPS
+/// using the host's native `curl` binary (using the OS certificate store with
+/// zero extra crate dependencies) and installs it into `data_dir`.
+///
+/// # Errors
+///
+/// Returns an error if `url` is not `https://`, downloading fails, or the
+/// downloaded archive contains no valid Atmosphère `.txt` cheats or `.pchtxt`
+/// patches.
+pub fn download_and_install_cheat_archive(
+    url: &str,
+    data_dir: &Path,
+) -> Result<CheatArchiveInstallReport> {
+    anyhow::ensure!(
+        url.starts_with("https://"),
+        "cheat archive URL must use https://"
+    );
+    let user_agent = format!("SwitchEmu/{}", env!("CARGO_PKG_VERSION"));
+    let output = std::process::Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--location",
+            "--max-time",
+            "30",
+            "-H",
+            &format!("User-Agent: {user_agent}"),
+            url,
+        ])
+        .output()
+        .context("launch curl to download SwitchEmu Cheat Archive")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "cheat archive download failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    install_cheat_archive_bytes(&output.stdout, data_dir, None)
+}
+
+fn install_cheat_archive_from_zip<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    data_dir: &Path,
+    fallback_title_id: Option<u64>,
+) -> Result<CheatArchiveInstallReport> {
+    use std::collections::BTreeSet;
+    use std::io::Read as _;
+
+    let mut report = CheatArchiveInstallReport::default();
+    let mut titles: BTreeSet<String> = BTreeSet::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let file_name = &parts[parts.len() - 1];
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        if ext == "txt" {
+            let found_tid = parts
+                .iter()
+                .rev()
+                .skip(1)
+                .find(|seg| is_hex_title_id(seg))
+                .map(|seg| seg.to_ascii_lowercase())
+                .or_else(|| fallback_title_id.map(|t| format!("{t:016x}")));
+            let Some(tid_lower) = found_tid else {
+                continue;
+            };
+            let Some(clean_file) = sanitize_path_segment(file_name) else {
+                continue;
+            };
+            let mut body = String::new();
+            if entry.read_to_string(&mut body).is_err() {
+                continue;
+            }
+            if ryujinx_hle::cheats::parse_cheat_file(&body).is_empty() {
+                continue;
+            }
+            let out_dir = data_dir.join(format!("mods/contents/{tid_lower}/cheats"));
+            std::fs::create_dir_all(&out_dir)?;
+            std::fs::write(out_dir.join(clean_file), body)?;
+            titles.insert(tid_lower);
+            report.cheat_files_installed += 1;
+        } else if ext == "pchtxt" {
+            let Some(clean_file) = sanitize_path_segment(file_name) else {
+                continue;
+            };
+            let mut body = String::new();
+            if entry.read_to_string(&mut body).is_err() {
+                continue;
+            }
+            if ryujinx_hle::patches::parse_pchtxt(&body).is_none() {
+                continue;
+            }
+            let folder = parts
+                .len()
+                .checked_sub(2)
+                .and_then(|idx| sanitize_path_segment(&parts[idx]))
+                .unwrap_or_else(|| "switchemu_archive".to_owned());
+            let out_dir = data_dir.join("mods/exefs_patches").join(folder);
+            std::fs::create_dir_all(&out_dir)?;
+            std::fs::write(out_dir.join(clean_file), body)?;
+            report.patch_files_installed += 1;
+        }
+    }
+
+    anyhow::ensure!(
+        report.cheat_files_installed > 0 || report.patch_files_installed > 0,
+        "cheat archive contained no valid Atmosphère .txt cheat files or .pchtxt ExeFS patches"
+    );
+    for tid in titles {
+        if tid.starts_with("04") {
+            report.switch2_titles += 1;
+        } else {
+            report.switch1_titles += 1;
+        }
+        report.titles_touched.push(tid);
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use ryujinx_common::configuration::{GraphicsBackend, LaunchMode, ScalingFilter, VSyncMode};
@@ -1217,6 +1442,55 @@ mod tests {
                 .join("escape.txt")
                 .exists()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_cheat_archive_zip_handles_switch2_switch1_and_pchtxt() {
+        let dir = std::env::temp_dir().join(format!("ryujinx_cheat_zip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("switchemu_cheats.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(
+                "atmosphere/contents/0400486024DEC000/cheats/DEFAULT.txt",
+                opts,
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut zw, b"[60 FPS Uncap]\n04000000 00000010 D503201F\n")
+                .unwrap();
+            zw.start_file("cheats/01007EF00011E000/ABCDEF0123456789.txt", opts)
+                .unwrap();
+            std::io::Write::write_all(&mut zw, b"[Infinite Stamina]\n04000000 00000020 D503201F\n")
+                .unwrap();
+            zw.start_file("exefs_patches/s2_fps/1.0.0.pchtxt", opts)
+                .unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                b"@nsobid-ABCDEF0123456789\n@enabled\n00000100 1F2003D5\n",
+            )
+            .unwrap();
+            zw.start_file("../../evil.txt", opts).unwrap();
+            std::io::Write::write_all(&mut zw, b"[Evil]\n04000000 00000010 00000001\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let rep = super::install_cheat_archive_zip(&zip_path, &dir, None).expect("install");
+        assert_eq!(rep.cheat_files_installed, 2);
+        assert_eq!(rep.patch_files_installed, 1);
+        assert_eq!(rep.switch2_titles, 1);
+        assert_eq!(rep.switch1_titles, 1);
+        assert!(
+            dir.join("mods/contents/0400486024dec000/cheats/DEFAULT.txt")
+                .is_file()
+        );
+        assert!(
+            dir.join("mods/contents/01007ef00011e000/cheats/ABCDEF0123456789.txt")
+                .is_file()
+        );
+        assert!(dir.join("mods/exefs_patches/s2_fps/1.0.0.pchtxt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

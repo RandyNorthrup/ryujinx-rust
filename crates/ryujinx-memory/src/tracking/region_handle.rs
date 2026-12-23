@@ -57,8 +57,9 @@ pub struct UnlockedPreAction {
 
 impl UnlockedPreAction {
     /// Execute the popped `pre_action` (with panic-safe in-flight completion)
-    /// or wait until the thread running it finishes.
-    pub fn run(self) {
+    /// or wait until the thread running it finishes, returning the owning
+    /// handle so the caller can guarantee forward progress on guest page faults.
+    pub fn run(self) -> Arc<RegionHandleState> {
         if let Some((action, addr, sz)) = self.action {
             struct FlightGuard(Arc<RegionHandleState>);
             impl Drop for FlightGuard {
@@ -79,6 +80,7 @@ impl UnlockedPreAction {
                 self.handle.pre_action_done.1.wait(&mut count);
             }
         }
+        self.handle
     }
 }
 
@@ -225,6 +227,57 @@ impl RegionHandleState {
     pub fn has_pending_or_inflight_pre_action(&self) -> bool {
         self.has_pre_action.load(Ordering::Acquire)
             || self.pre_action_in_flight.load(Ordering::Acquire) != 0
+    }
+
+    /// Clear a `pre_action` that was concurrently re-armed by `GPU.MainThread`
+    /// while this handle's unlocked `pre_action` was already executing, so the
+    /// faulting guest page is guaranteed to lift from `MemoryPermission::NONE`
+    /// and allow the faulting instruction to retire without livelocking.
+    ///
+    /// Must only be called under `tracking_lock` after an unlocked `pre_action`
+    /// on this handle has completed.
+    #[inline]
+    pub fn clear_rearmed_pre_action_if_idle(&self) {
+        if self.pre_action_in_flight.load(Ordering::Acquire) == 0
+            && self.has_pre_action.load(Ordering::Acquire)
+        {
+            let _ = self.take_pre_action();
+        }
+    }
+
+    /// Clear this handle's pending `pre_action` if no `pre_action` is currently
+    /// in flight and `should_clear()` returns `true` (checked while holding
+    /// `self.pre_action` so a concurrent `register_action_shared` after a newer
+    /// GPU modification can never be lost), then restore page protection on all
+    /// covered regions.
+    pub fn clear_pre_action_if_idle(&self, should_clear: &dyn Fn() -> bool) -> bool {
+        if !self.has_pre_action.load(Ordering::Acquire)
+            || self.pre_action_in_flight.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let cleared = {
+            let mut guard = self.pre_action.lock();
+            if guard.is_some()
+                && self.pre_action_in_flight.load(Ordering::Acquire) == 0
+                && should_clear()
+            {
+                *guard = None;
+                drop(guard);
+                self.has_pre_action.store(false, Ordering::Release);
+                true
+            } else {
+                drop(guard);
+                false
+            }
+        };
+        if cleared {
+            let _lock = self.tracking.tracking_lock.lock();
+            for region in self.regions.lock().iter() {
+                region.update_protection(&self.tracking);
+            }
+        }
+        cleared
     }
 
     /// Runs `precise_action` if present (under `tracking_lock`), returning
@@ -862,6 +915,11 @@ impl RegionHandle {
     pub fn range_equals(&self, other: &Self) -> bool {
         self.state.real_address == other.state.real_address
             && self.state.real_size == other.state.real_size
+    }
+
+    /// Clear this handle's pending `pre_action` if idle and `should_clear()` holds.
+    pub fn clear_pre_action_if_idle(&self, should_clear: &dyn Fn() -> bool) -> bool {
+        self.state.clear_pre_action_if_idle(should_clear)
     }
 
     /// Replace the bitmap and bit index used to track dirty state.

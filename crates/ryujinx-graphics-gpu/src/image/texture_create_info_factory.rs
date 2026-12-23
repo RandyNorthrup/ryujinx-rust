@@ -12,10 +12,24 @@ use super::TextureInfo;
 use super::texture_compatibility;
 
 /// Builds a host-side `TextureCreateInfo` from a guest [`TextureInfo`],
-/// applying host compatibility fixups and scaling.
+/// applying host compatibility fixups and scaling without BC7 recompression.
 #[must_use]
 pub fn get_create_info(info: &TextureInfo, caps: &Capabilities, scale: f32) -> TextureCreateInfo {
-    let mut format_info = texture_compatibility::to_host_compatible_format(info, caps, false);
+    get_create_info_with_recompression(info, caps, scale, false)
+}
+
+/// Builds a host-side `TextureCreateInfo` from a guest [`TextureInfo`],
+/// applying host compatibility fixups (including optional ASTC -> BC7
+/// recompression) and scaling.
+#[must_use]
+pub fn get_create_info_with_recompression(
+    info: &TextureInfo,
+    caps: &Capabilities,
+    scale: f32,
+    enable_texture_recompression: bool,
+) -> TextureCreateInfo {
+    let mut format_info =
+        texture_compatibility::to_host_compatible_format(info, caps, enable_texture_recompression);
 
     // If the host does not support signed normalized buffer texture formats,
     // substitute signed integer formats. The shader compensates with conversion code.

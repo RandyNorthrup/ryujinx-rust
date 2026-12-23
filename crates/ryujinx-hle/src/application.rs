@@ -30,7 +30,7 @@ use ryujinx_libhac::nro::Nro;
 use ryujinx_libhac::nso::Nso;
 use ryujinx_libhac::package::{
     NUP_MAGIC, Ncz, NczCompression, Nsp, Nsz, Nup, NupCodec, VirtualRomFsLayout, Xci,
-    copy_nup_extent_to_writer, read_nup_extent,
+    copy_nup_extent_from_reader, copy_nup_extent_to_writer, read_nup_extent,
 };
 use ryujinx_libhac::romfs::RomFs;
 use ryujinx_libhac::ticket::Ticket;
@@ -699,6 +699,89 @@ impl DiskCachedExtent {
         })
     }
 
+    fn create_from_backing(
+        backing: &NupPackageBacking,
+        extent_offset: u64,
+        extent_size: u64,
+        uncompressed_size: u64,
+        codec: NupCodec,
+    ) -> Option<Self> {
+        match backing {
+            NupPackageBacking::Memory(pkg) => Self::create_from_extent(
+                (**pkg).as_ref(),
+                extent_offset,
+                extent_size,
+                uncompressed_size,
+                codec,
+            ),
+            NupPackageBacking::File { file, len } => {
+                if extent_offset.saturating_add(extent_size) > *len {
+                    return None;
+                }
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true).write(true).create_new(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+                    opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+                }
+                let pid = std::process::id();
+                let mut opened: Option<(std::fs::File, PathBuf)> = None;
+                for _ in 0..16 {
+                    let id = NEXT_NUP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+                    let path = std::env::temp_dir().join(format!("switchemu_nup_{pid}_{id}.bin"));
+                    match opts.open(&path) {
+                        Ok(f) => {
+                            opened = Some((f, path));
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(_) => return None,
+                    }
+                }
+                let (mut dst_file, path) = opened?;
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+                let _ = dst_file.set_len(uncompressed_size);
+                if dst_file.seek(SeekFrom::Start(0)).is_err() {
+                    drop(dst_file);
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                let reader = FileSliceReader {
+                    file,
+                    offset: extent_offset,
+                    remaining: extent_size,
+                };
+                let write_ok = {
+                    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, &dst_file);
+                    copy_nup_extent_from_reader(
+                        reader,
+                        extent_size,
+                        uncompressed_size,
+                        codec,
+                        &mut writer,
+                    )
+                    .is_ok()
+                        && writer.flush().is_ok()
+                };
+                if !write_ok {
+                    drop(dst_file);
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                Some(Self {
+                    file: Some(dst_file),
+                    len: uncompressed_size,
+                    path,
+                })
+            }
+        }
+    }
+
     fn read_at(&self, mut offset: u64, mut dst: &mut [u8]) -> bool {
         #[cfg(unix)]
         use std::os::unix::fs::FileExt;
@@ -866,27 +949,168 @@ impl NupExtentCache {
     }
 }
 
-/// On-demand virtual `RomFS` storage over a memory-mapped `.nup` container.
+/// Positioned slice reader over an OS [`std::fs::File`] (`seek_read`/`read_at`).
+struct FileSliceReader<'a> {
+    file: &'a std::fs::File,
+    offset: u64,
+    remaining: u64,
+}
+
+impl std::io::Read for FileSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileExt;
+
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_len = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let dst = &mut buf[..max_len];
+        #[cfg(windows)]
+        let n = self.file.seek_read(dst, self.offset)?;
+        #[cfg(unix)]
+        let n = self.file.read_at(dst, self.offset)?;
+        #[cfg(not(any(windows, unix)))]
+        let n = return Err(std::io::Error::other("unsupported"));
+
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        self.offset = self.offset.saturating_add(n_u64);
+        self.remaining = self.remaining.saturating_sub(n_u64);
+        Ok(n)
+    }
+}
+
+/// Backing store for a `.nup` container: either an in-memory/mmap slice or a
+/// positioned OS file handle (keeping 15-30 GiB Switch 2 ROMs out of process
+/// working-set RAM while retaining OS page-cache speed).
+enum NupPackageBacking {
+    Memory(Arc<dyn AsRef<[u8]> + Send + Sync>),
+    File { file: std::fs::File, len: u64 },
+}
+
+impl NupPackageBacking {
+    fn read_exact_at(&self, mut offset: u64, mut dst: &mut [u8]) -> bool {
+        match self {
+            Self::Memory(pkg) => {
+                let whole: &[u8] = (**pkg).as_ref();
+                let Ok(start) = usize::try_from(offset) else {
+                    return false;
+                };
+                let Some(end) = start.checked_add(dst.len()) else {
+                    return false;
+                };
+                let Some(src) = whole.get(start..end) else {
+                    return false;
+                };
+                dst.copy_from_slice(src);
+            }
+            Self::File { file, len } => {
+                #[cfg(unix)]
+                use std::os::unix::fs::FileExt;
+                #[cfg(windows)]
+                use std::os::windows::fs::FileExt;
+
+                let end = offset.saturating_add(u64::try_from(dst.len()).unwrap_or(u64::MAX));
+                if end > *len {
+                    return false;
+                }
+                while !dst.is_empty() {
+                    #[cfg(windows)]
+                    let res = file.seek_read(dst, offset);
+                    #[cfg(unix)]
+                    let res = file.read_at(dst, offset);
+                    #[cfg(not(any(windows, unix)))]
+                    let res: std::io::Result<usize> = Err(std::io::Error::other("unsupported"));
+                    match res {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => {
+                            offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                            dst = &mut dst[n..];
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn decompress_extent(
+        &self,
+        extent_offset: u64,
+        extent_size: u64,
+        uncompressed_size: u64,
+        codec: NupCodec,
+    ) -> Option<Vec<u8>> {
+        match self {
+            Self::Memory(pkg) => read_nup_extent(
+                (**pkg).as_ref(),
+                extent_offset,
+                extent_size,
+                uncompressed_size,
+                codec,
+            )
+            .ok(),
+            Self::File { .. } => {
+                let stored_len = usize::try_from(extent_size).ok()?;
+                let mut raw = vec![0u8; stored_len];
+                if !self.read_exact_at(extent_offset, &mut raw) {
+                    return None;
+                }
+                read_nup_extent(&raw, 0, extent_size, uncompressed_size, codec).ok()
+            }
+        }
+    }
+}
+
+/// On-demand virtual `RomFS` storage over a `.nup` container.
 ///
 /// Serves the synthesized `RomFS` header/hash/metadata tables directly from
-/// RAM, raw uncompressed file extents zero-copy from the mapped `.nup` bytes,
-/// small/medium Zstd/LZ4 extents through a bounded RAM LRU cache, and large
-/// compressed archives (`> 128 MiB`) through ephemeral memory-mapped temp files.
+/// RAM, raw uncompressed file extents via positioned file reads (or borrowed
+/// memory slices in tests), small/medium Zstd/LZ4 extents through a bounded
+/// RAM LRU cache, and large compressed archives (`> 128 MiB`) through
+/// ephemeral OS-cached temp files.
 pub struct NupRomFsStorage {
     location: NupRomFsLocation,
-    package: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    backing: NupPackageBacking,
     cache: parking_lot::Mutex<NupExtentCache>,
 }
 
 impl NupRomFsStorage {
-    /// Build on-demand virtual `RomFS` storage for a `.nup` package.
+    /// Build on-demand virtual `RomFS` storage for a `.nup` package backed by
+    /// an in-memory or memory-mapped buffer.
     #[must_use]
     pub fn new(location: NupRomFsLocation, package: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
         let total_ram =
             usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
                 .unwrap_or(16 * 1024 * 1024 * 1024);
-        let max_bytes = (total_ram / 8).clamp(512 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+        let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
         Self::with_cache_limits(location, package, max_bytes, NUP_DISK_CACHE_THRESHOLD_BYTES)
+    }
+
+    /// Build on-demand virtual `RomFS` storage backed directly by an OS file
+    /// handle via positioned `seek_read` / `read_at` (avoids mapping 15-30 GiB
+    /// Switch 2 `.nup` files into the process working set).
+    #[must_use]
+    pub fn from_file(location: NupRomFsLocation, file: std::fs::File, file_len: u64) -> Self {
+        let total_ram =
+            usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
+                .unwrap_or(16 * 1024 * 1024 * 1024);
+        let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
+        Self {
+            location,
+            backing: NupPackageBacking::File {
+                file,
+                len: file_len,
+            },
+            cache: parking_lot::Mutex::new(NupExtentCache::new(
+                max_bytes,
+                NUP_DISK_CACHE_THRESHOLD_BYTES,
+            )),
+        }
     }
 
     /// Build on-demand virtual `RomFS` storage with explicit RAM LRU budget and
@@ -900,7 +1124,7 @@ impl NupRomFsStorage {
     ) -> Self {
         Self {
             location,
-            package,
+            backing: NupPackageBacking::Memory(package),
             cache: parking_lot::Mutex::new(NupExtentCache::new(max_ram_bytes, disk_threshold)),
         }
     }
@@ -917,7 +1141,6 @@ impl DataStorage for NupRomFsStorage {
         if offset.saturating_add(len) > layout.total_size {
             return false;
         }
-        let whole: &[u8] = (*self.package).as_ref();
         let mut cur = offset;
         let mut dst_pos = 0usize;
 
@@ -945,16 +1168,18 @@ impl DataStorage for NupRomFsStorage {
                 let ext_end = ext.virt_offset.saturating_add(ext.size);
                 if cur < ext_end {
                     let take = usize::try_from((ext_end - cur).min(rem as u64)).unwrap_or(0);
-                    let rel = usize::try_from(cur - ext.virt_offset).unwrap_or(0);
+                    let rel = cur - ext.virt_offset;
                     match ext.codec {
                         NupCodec::Raw => {
-                            let Ok(base_off) = usize::try_from(ext.extent_offset) else {
+                            let Some(abs_off) = ext.extent_offset.checked_add(rel) else {
                                 return false;
                             };
-                            let Some(src) = whole.get(base_off + rel..base_off + rel + take) else {
+                            if !self
+                                .backing
+                                .read_exact_at(abs_off, &mut buf[dst_pos..dst_pos + take])
+                            {
                                 return false;
-                            };
-                            buf[dst_pos..dst_pos + take].copy_from_slice(src);
+                            }
                         }
                         NupCodec::Zstd | NupCodec::Lz4Block => {
                             let (hit_or_slot, disk_threshold) = {
@@ -975,8 +1200,8 @@ impl DataStorage for NupRomFsStorage {
                                     } else {
                                         let cached = if ext.size > disk_threshold {
                                             if let Some(mapped) =
-                                                DiskCachedExtent::create_from_extent(
-                                                    whole,
+                                                DiskCachedExtent::create_from_backing(
+                                                    &self.backing,
                                                     ext.extent_offset,
                                                     ext.extent_size,
                                                     ext.size,
@@ -985,8 +1210,7 @@ impl DataStorage for NupRomFsStorage {
                                             {
                                                 CachedNupExtent::Disk(mapped)
                                             } else {
-                                                let Ok(dec) = read_nup_extent(
-                                                    whole,
+                                                let Some(dec) = self.backing.decompress_extent(
                                                     ext.extent_offset,
                                                     ext.extent_size,
                                                     ext.size,
@@ -998,8 +1222,7 @@ impl DataStorage for NupRomFsStorage {
                                                 CachedNupExtent::Ram(dec)
                                             }
                                         } else {
-                                            let Ok(dec) = read_nup_extent(
-                                                whole,
+                                            let Some(dec) = self.backing.decompress_extent(
                                                 ext.extent_offset,
                                                 ext.extent_size,
                                                 ext.size,
@@ -1084,6 +1307,68 @@ pub fn load_application_from_nsp_at_index(
     base: u64,
     program_index: u8,
 ) -> Result<ApplicationImage, AppLoadError> {
+    let (nsp, cnmts, base_app) =
+        load_application_from_nsp_base_at_index(nsp_data, key_set, base, program_index)?;
+    let Some(patch_cnmt) = select_bundled_patch_cnmt(&cnmts, base_app.title_id) else {
+        return Ok(base_app);
+    };
+    let (upd_control, upd_icon) = patch_cnmt
+        .content_of_index(ContentType::Control, program_index)
+        .or_else(|| patch_cnmt.content_of(ContentType::Control))
+        .and_then(|entry| nsp.open(nsp_data, &entry.nca_file_name()))
+        .map_or((None, None), |data| {
+            read_control_nacp_and_icon(data, key_set)
+        });
+    let Some(patch_prog_entry) = patch_cnmt
+        .content_of_index(ContentType::Program, program_index)
+        .or_else(|| {
+            (program_index == 0)
+                .then(|| patch_cnmt.content_of(ContentType::Program))
+                .flatten()
+        })
+    else {
+        return Ok(ApplicationImage {
+            control: upd_control.or(base_app.control),
+            icon_jpeg: upd_icon.or(base_app.icon_jpeg),
+            ..base_app
+        });
+    };
+    let patch_prog_name = patch_prog_entry.nca_file_name();
+    let patch_prog_data = nsp
+        .open(nsp_data, &patch_prog_name)
+        .ok_or_else(|| AppLoadError::ProgramNcaMissing(patch_prog_name.clone()))?;
+    apply_patch_program_to_base(
+        base_app,
+        nsp_data,
+        nsp_data,
+        patch_prog_data,
+        false,
+        upd_control,
+        upd_icon,
+        key_set,
+        base,
+    )
+}
+
+fn select_bundled_patch_cnmt(
+    cnmts: &[ryujinx_libhac::cnmt::Cnmt],
+    base_title_id: u64,
+) -> Option<&ryujinx_libhac::cnmt::Cnmt> {
+    cnmts
+        .iter()
+        .filter(|c| {
+            c.meta_type == ContentMetaType::Patch
+                && (c.title_id & !0xFFF) == (base_title_id & !0xFFF)
+        })
+        .max_by_key(|c| c.version)
+}
+
+fn load_application_from_nsp_base_at_index(
+    nsp_data: &[u8],
+    key_set: &mut KeySet,
+    base: u64,
+    program_index: u8,
+) -> Result<(Nsp, Vec<ryujinx_libhac::cnmt::Cnmt>, ApplicationImage), AppLoadError> {
     let nsp = Nsp::read(nsp_data).map_err(|e| AppLoadError::Nsp(e.to_string()))?;
 
     // 1. Import each ticket's common title key (keyed by rights id), so the
@@ -1101,13 +1386,16 @@ pub fn load_application_from_nsp_at_index(
         }
     }
 
-    // 2. The Application content-meta (ignore Patch/AddOnContent metas a package
-    //    may also carry).
-    let cnmt = nsp
+    // 2. Parse all CNMTs so callers can both load the Application and layer any
+    //    bundled Patch CNMT (e.g. Super-NSPs).
+    let cnmts: Vec<_> = nsp
         .nca_entries()
         .filter(|e| e.name.ends_with(".cnmt.nca"))
         .filter_map(|e| nsp.open(nsp_data, &e.name))
         .filter_map(|data| parse_meta_nca(data, key_set))
+        .collect();
+    let cnmt = cnmts
+        .iter()
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Application)
         .ok_or(AppLoadError::NoApplicationMeta)?;
 
@@ -1149,7 +1437,7 @@ pub fn load_application_from_nsp_at_index(
             read_control_nacp_and_icon(data, key_set)
         });
 
-    Ok(ApplicationImage {
+    let base_app = ApplicationImage {
         program,
         title_id,
         romfs,
@@ -1160,7 +1448,8 @@ pub fn load_application_from_nsp_at_index(
         nup_romfs: None,
         control,
         icon_jpeg,
-    })
+    };
+    Ok((nsp, cnmts, base_app))
 }
 
 /// Load an application from an XCI gamecard image's bytes (typically memory-mapped),
@@ -1189,10 +1478,63 @@ pub fn load_application_from_xci_at_index(
     base: u64,
     program_index: u8,
 ) -> Result<ApplicationImage, AppLoadError> {
+    let (xci, cnmts, base_app) =
+        load_application_from_xci_base_at_index(xci_data, key_set, base, program_index)?;
+    // Revised retail Switch cartridges (Rev 1..Rev N) and Super-XCIs bundle a
+    // matching `Patch` CNMT + BKTR update NCA directly inside the `secure`
+    // partition alongside the base `Application` NCA. Layer the highest-version
+    // bundled patch automatically unless an explicit external update overrides it.
+    let Some(patch_cnmt) = select_bundled_patch_cnmt(&cnmts, base_app.title_id) else {
+        return Ok(base_app);
+    };
+    let (upd_control, upd_icon) = patch_cnmt
+        .content_of_index(ContentType::Control, program_index)
+        .or_else(|| patch_cnmt.content_of(ContentType::Control))
+        .and_then(|entry| xci.open(xci_data, &entry.nca_file_name()))
+        .map_or((None, None), |data| {
+            read_control_nacp_and_icon(data, key_set)
+        });
+    let Some(patch_prog_entry) = patch_cnmt
+        .content_of_index(ContentType::Program, program_index)
+        .or_else(|| {
+            (program_index == 0)
+                .then(|| patch_cnmt.content_of(ContentType::Program))
+                .flatten()
+        })
+    else {
+        return Ok(ApplicationImage {
+            control: upd_control.or(base_app.control),
+            icon_jpeg: upd_icon.or(base_app.icon_jpeg),
+            ..base_app
+        });
+    };
+    let patch_prog_name = patch_prog_entry.nca_file_name();
+    let patch_prog_data = xci
+        .open(xci_data, &patch_prog_name)
+        .ok_or_else(|| AppLoadError::ProgramNcaMissing(patch_prog_name.clone()))?;
+    apply_patch_program_to_base(
+        base_app,
+        xci_data,
+        xci_data,
+        patch_prog_data,
+        false,
+        upd_control,
+        upd_icon,
+        key_set,
+        base,
+    )
+}
+
+fn load_application_from_xci_base_at_index(
+    xci_data: &[u8],
+    key_set: &mut KeySet,
+    base: u64,
+    program_index: u8,
+) -> Result<(Xci, Vec<ryujinx_libhac::cnmt::Cnmt>, ApplicationImage), AppLoadError> {
     let xci = Xci::read(xci_data).map_err(|e| AppLoadError::Xci(e.to_string()))?;
 
-    // Import any tickets bundled inside the secure partition (rare on cart dumps,
-    // present on custom XCIs).
+    // Import any tickets bundled inside the secure partition (present on
+    // revised cartridges with bundled updates and custom Super-XCIs).
     for entry in xci.entries() {
         if Path::new(&entry.name)
             .extension()
@@ -1208,11 +1550,14 @@ pub fn load_application_from_xci_at_index(
         }
     }
 
-    let cnmt = xci
+    let cnmts: Vec<_> = xci
         .nca_entries()
         .filter(|e| e.name.ends_with(".cnmt.nca"))
         .filter_map(|e| xci.open(xci_data, &e.name))
         .filter_map(|data| parse_meta_nca(data, key_set))
+        .collect();
+    let cnmt = cnmts
+        .iter()
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Application)
         .ok_or(AppLoadError::NoApplicationMeta)?;
 
@@ -1248,7 +1593,7 @@ pub fn load_application_from_xci_at_index(
             read_control_nacp_and_icon(data, key_set)
         });
 
-    Ok(ApplicationImage {
+    let base_app = ApplicationImage {
         program,
         title_id,
         romfs,
@@ -1259,7 +1604,8 @@ pub fn load_application_from_xci_at_index(
         nup_romfs: None,
         control,
         icon_jpeg,
-    })
+    };
+    Ok((xci, cnmts, base_app))
 }
 
 /// Load an application from a Zstd-compressed `.nsz` package's bytes.
@@ -1291,6 +1637,50 @@ pub fn load_application_from_nsz_at_index(
     base: u64,
     program_index: u8,
 ) -> Result<ApplicationImage, AppLoadError> {
+    let (nsz, cnmts, base_app) =
+        load_application_from_nsz_base_at_index(nsz_data, key_set, base, program_index)?;
+    let Some(patch_cnmt) = select_bundled_patch_cnmt(&cnmts, base_app.title_id) else {
+        return Ok(base_app);
+    };
+    let (upd_control, upd_icon) =
+        read_nsz_control_at_index(&nsz, nsz_data, key_set, patch_cnmt, program_index);
+    let Some(patch_prog_entry) = patch_cnmt
+        .content_of_index(ContentType::Program, program_index)
+        .or_else(|| {
+            (program_index == 0)
+                .then(|| patch_cnmt.content_of(ContentType::Program))
+                .flatten()
+        })
+    else {
+        return Ok(ApplicationImage {
+            control: upd_control.or(base_app.control),
+            icon_jpeg: upd_icon.or(base_app.icon_jpeg),
+            ..base_app
+        });
+    };
+    let patch_prog_name = patch_prog_entry.nca_file_name();
+    let (patch_is_ncz, patch_prog_data) = nsz
+        .open_nca_or_ncz(nsz_data, &patch_prog_name)
+        .ok_or_else(|| AppLoadError::ProgramNcaMissing(patch_prog_name.clone()))?;
+    apply_patch_program_to_base(
+        base_app,
+        nsz_data,
+        nsz_data,
+        patch_prog_data,
+        patch_is_ncz,
+        upd_control,
+        upd_icon,
+        key_set,
+        base,
+    )
+}
+
+fn load_application_from_nsz_base_at_index(
+    nsz_data: &[u8],
+    key_set: &mut KeySet,
+    base: u64,
+    program_index: u8,
+) -> Result<(Nsz, Vec<ryujinx_libhac::cnmt::Cnmt>, ApplicationImage), AppLoadError> {
     let nsz = Nsz::read(nsz_data).map_err(|e| AppLoadError::Nsz(e.to_string()))?;
 
     for entry in nsz.ticket_entries() {
@@ -1303,11 +1693,14 @@ pub fn load_application_from_nsz_at_index(
         }
     }
 
-    let cnmt = nsz
+    let cnmts: Vec<_> = nsz
         .nca_entries()
         .filter(|e| e.name.ends_with(".cnmt.nca"))
         .filter_map(|e| nsz.open(nsz_data, &e.name))
         .filter_map(|data| parse_meta_nca(data, key_set))
+        .collect();
+    let cnmt = cnmts
+        .iter()
         .find(|cnmt| cnmt.meta_type == ContentMetaType::Application)
         .ok_or(AppLoadError::NoApplicationMeta)?;
 
@@ -1325,7 +1718,7 @@ pub fn load_application_from_nsz_at_index(
         .ok_or_else(|| AppLoadError::ProgramNcaMissing(program_nca_name.clone()))?;
 
     let (control, icon_jpeg) =
-        read_nsz_control_at_index(&nsz, nsz_data, key_set, &cnmt, program_index);
+        read_nsz_control_at_index(&nsz, nsz_data, key_set, cnmt, program_index);
 
     if !is_ncz {
         let program_nca =
@@ -1337,7 +1730,7 @@ pub fn load_application_from_nsz_at_index(
         };
         let program = ProgramImage::from_program_nca(&program_nca, program_raw, base)?;
         let romfs = build_romfs_location(&program_nca, program_raw, nsz_data);
-        return Ok(ApplicationImage {
+        let base_app = ApplicationImage {
             program,
             title_id,
             romfs,
@@ -1348,7 +1741,8 @@ pub fn load_application_from_nsz_at_index(
             nup_romfs: None,
             control,
             icon_jpeg,
-        });
+        };
+        return Ok((nsz, cnmts, base_app));
     }
 
     // NCZ: first 0x4000 bytes are the raw uncompressed NCA header.
@@ -1386,7 +1780,7 @@ pub fn load_application_from_nsz_at_index(
         })
     });
 
-    Ok(ApplicationImage {
+    let base_app = ApplicationImage {
         program,
         title_id,
         romfs: None,
@@ -1397,7 +1791,8 @@ pub fn load_application_from_nsz_at_index(
         nup_romfs: None,
         control,
         icon_jpeg,
-    })
+    };
+    Ok((nsz, cnmts, base_app))
 }
 
 /// Load a standalone homebrew `.nro` executable (plus optional `ASET` NACP,
@@ -1581,12 +1976,13 @@ pub fn load_application_with_update_at_index(
     base: u64,
     program_index: u8,
 ) -> Result<ApplicationImage, AppLoadError> {
-    // 1. Load base application first (populates base tickets + base Program NCA/NCZ RomFS).
+    // 1. Load unpatched base application first (populates base tickets + base Program NCA/NCZ RomFS).
+    //    External updates always delta directly against the base `Application` NCA, never a bundled patch.
     let base_app = if base_is_xci {
-        load_application_from_xci_at_index(base_data, key_set, base, program_index)?
+        load_application_from_xci_base_at_index(base_data, key_set, base, program_index)?.2
     } else {
-        // `load_application_from_nsz_at_index` handles both plain `.nca` (NSP) and `.ncz` (NSZ)!
-        load_application_from_nsz_at_index(base_data, key_set, base, program_index)?
+        // `load_application_from_nsz_base_at_index` handles both plain `.nca` (NSP) and `.ncz` (NSZ)!
+        load_application_from_nsz_base_at_index(base_data, key_set, base, program_index)?.2
     };
 
     // 2. Open update NSP/NSZ, import update tickets, and find its Patch CNMT.
@@ -1636,6 +2032,32 @@ pub fn load_application_with_update_at_index(
     let (patch_is_ncz, patch_prog_data) = upd_nsz
         .open_nca_or_ncz(update_nsp_data, &patch_prog_name)
         .ok_or_else(|| AppLoadError::ProgramNcaMissing(patch_prog_name.clone()))?;
+
+    apply_patch_program_to_base(
+        base_app,
+        base_data,
+        update_nsp_data,
+        patch_prog_data,
+        patch_is_ncz,
+        upd_control,
+        upd_icon,
+        key_set,
+        base,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_patch_program_to_base(
+    base_app: ApplicationImage,
+    base_data: &[u8],
+    update_nsp_data: &[u8],
+    patch_prog_data: &[u8],
+    patch_is_ncz: bool,
+    upd_control: Option<Nacp>,
+    upd_icon: Option<Vec<u8>>,
+    key_set: &KeySet,
+    base: u64,
+) -> Result<ApplicationImage, AppLoadError> {
     let patch_prog_nca =
         Nca::read(patch_prog_data, key_set).map_err(|e| AppLoadError::Nca(e.to_string()))?;
     let patch_ncz_ref = if patch_is_ncz {
@@ -1824,6 +2246,7 @@ pub fn load_application_with_update_at_index(
 /// Lightweight metadata scanner for the game library (never decrypts `ExeFS` or
 /// `RomFS` -- only reads CNMT + small Control NCA or NRO `ASET`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn scan_package_metadata(
     path: &Path,
     data: &[u8],
@@ -1926,16 +2349,41 @@ pub fn scan_package_metadata(
         }
         "xci" => {
             let xci = Xci::read(data).ok()?;
-            let cnmt = xci
+            for entry in xci.entries() {
+                if Path::new(&entry.name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tik"))
+                {
+                    if let Some(bytes) = xci.open(data, &entry.name) {
+                        if let Ok(ticket) = Ticket::read(bytes) {
+                            if let Some(key) = ticket.common_title_key() {
+                                key_set.add_title_key(ticket.rights_id, key);
+                            }
+                        }
+                    }
+                }
+            }
+            let cnmts: Vec<_> = xci
                 .nca_entries()
                 .filter(|e| e.name.ends_with(".cnmt.nca"))
                 .filter_map(|e| xci.open(data, &e.name))
                 .filter_map(|b| parse_meta_nca(b, key_set))
+                .collect();
+            let cnmt = cnmts
+                .iter()
                 .find(|c| c.meta_type == ContentMetaType::Application)?;
-            let (nacp, icon_jpeg) = cnmt
+            let patch_ctrl = select_bundled_patch_cnmt(&cnmts, cnmt.title_id)
+                .and_then(|p| p.content_of(ContentType::Control))
+                .and_then(|e| xci.open(data, &e.nca_file_name()))
+                .map(|b| read_control_nacp_and_icon(b, key_set));
+            let (base_nacp, base_icon) = cnmt
                 .content_of(ContentType::Control)
                 .and_then(|e| xci.open(data, &e.nca_file_name()))
                 .map_or((None, None), |b| read_control_nacp_and_icon(b, key_set));
+            let (nacp, icon_jpeg) = match patch_ctrl {
+                Some((p_nacp, p_icon)) => (p_nacp.or(base_nacp), p_icon.or(base_icon)),
+                None => (base_nacp, base_icon),
+            };
             Some(metadata_from_control(
                 cnmt.title_id,
                 nacp.as_ref(),
@@ -1956,26 +2404,22 @@ pub fn scan_package_metadata(
                     }
                 }
             }
-            let cnmt = nsz
+            let cnmts: Vec<_> = nsz
                 .nca_entries()
                 .filter(|e| e.name.ends_with(".cnmt.nca"))
                 .filter_map(|e| nsz.open(data, &e.name))
                 .filter_map(|b| parse_meta_nca(b, key_set))
+                .collect();
+            let cnmt = cnmts
+                .iter()
                 .find(|c| c.meta_type == ContentMetaType::Application)?;
-            let (nacp, icon_jpeg) = cnmt
-                .content_of(ContentType::Control)
-                .and_then(|e| nsz.open_nca_or_ncz(data, &e.nca_file_name()))
-                .and_then(|(is_ncz, b)| {
-                    if is_ncz {
-                        let ncz = Ncz::parse(b).ok()?;
-                        let len = usize::try_from(ncz.uncompressed_size).ok()?;
-                        let raw = ncz.reconstruct_nca_prefix(b, len).ok()?;
-                        Some(read_control_nacp_and_icon(&raw, key_set))
-                    } else {
-                        Some(read_control_nacp_and_icon(b, key_set))
-                    }
-                })
-                .unwrap_or((None, None));
+            let patch_ctrl = select_bundled_patch_cnmt(&cnmts, cnmt.title_id)
+                .map(|p| read_nsz_control_at_index(&nsz, data, key_set, p, 0));
+            let (base_nacp, base_icon) = read_nsz_control_at_index(&nsz, data, key_set, cnmt, 0);
+            let (nacp, icon_jpeg) = match patch_ctrl {
+                Some((p_nacp, p_icon)) => (p_nacp.or(base_nacp), p_icon.or(base_icon)),
+                None => (base_nacp, base_icon),
+            };
             Some(metadata_from_control(
                 cnmt.title_id,
                 nacp.as_ref(),
@@ -2883,5 +3327,51 @@ mod tests {
             "ephemeral disk-backed NUP cache file {} was not cleaned up on drop",
             temp_path.display()
         );
+    }
+
+    #[test]
+    fn select_bundled_patch_cnmt_picks_highest_matching_version() {
+        use ryujinx_libhac::cnmt::{Cnmt, ContentMetaType};
+
+        let base_tid = 0x0100_6F80_0232_6000_u64;
+        let cnmts = vec![
+            Cnmt {
+                title_id: base_tid,
+                version: 0,
+                meta_type: ContentMetaType::Application,
+                contents: Vec::new(),
+            },
+            Cnmt {
+                title_id: base_tid | 0x800,
+                version: 65_536,
+                meta_type: ContentMetaType::Patch,
+                contents: Vec::new(),
+            },
+            Cnmt {
+                title_id: 0x0100_9999_0000_0800,
+                version: 9_999_999,
+                meta_type: ContentMetaType::Patch,
+                contents: Vec::new(),
+            },
+            Cnmt {
+                title_id: base_tid | 0x800,
+                version: 1_835_008,
+                meta_type: ContentMetaType::Patch,
+                contents: Vec::new(),
+            },
+            Cnmt {
+                title_id: base_tid | 0x001,
+                version: 9_999_999,
+                meta_type: ContentMetaType::AddOnContent,
+                contents: Vec::new(),
+            },
+        ];
+
+        let picked =
+            super::select_bundled_patch_cnmt(&cnmts, base_tid).expect("matching bundled patch");
+        assert_eq!(picked.title_id, base_tid | 0x800);
+        assert_eq!(picked.version, 1_835_008);
+
+        assert!(super::select_bundled_patch_cnmt(&cnmts, 0x0100_1111_2222_0000).is_none());
     }
 }

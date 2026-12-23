@@ -5,20 +5,56 @@
     "use strict";
 
     const STATUS_META = {
-        perfect: { label: "Perfect", color: "#10b981" },
-        playable: { label: "Playable", color: "#00c3e3" },
-        ingame: { label: "In-Game", color: "#f59e0b" },
-        menus: { label: "Menus", color: "#a855f7" },
-        boots: { label: "Boots", color: "#f97316" },
-        nothing: { label: "Nothing", color: "#ef4444" },
+        playable: {
+            label: "Playable",
+            color: "#22c55e",
+            desc: "Playable in live gameplay; may have minor glitches, performance dips, or untested late-game sections.",
+        },
+        ingame: {
+            label: "In-Game",
+            color: "#f59e0b",
+            desc: "Enters live gameplay, but exhibits notable visual, audio, performance, or progression bugs.",
+        },
+        menus: {
+            label: "Menus",
+            color: "#f97316",
+            desc: "Boots to title screen, menus, or loading screens without reaching playable gameplay yet.",
+        },
+        boots: {
+            label: "Boots",
+            color: "#ef4444",
+            desc: "Displays boot logos or crashes/hangs shortly after launch.",
+        },
+        nothing: {
+            label: "Nothing",
+            color: "#b91c1c",
+            desc: "Black screen, immediate crash, or fails to boot.",
+        },
+        perfect: {
+            label: "Perfect",
+            color: "#06b6d4",
+            desc: "Strictly reserved for titles proven 100% start-to-finish with zero visual, audio, save, or stability issues.",
+        },
+        untested: {
+            label: "Untested",
+            color: "#64748b",
+            desc: "Listed in the official Switch 1 & Switch 2 library — not yet tested on SwitchEmu.",
+        },
     };
+
+    const TESTED_ORDER = ["perfect", "playable", "ingame", "menus", "boots", "nothing"];
 
     const state = {
         console: "all",
         status: "all",
+        testedOnly: false,
         gpu: "all",
         sort: "featured",
         q: "",
+        page: 1,
+        limit: 48,
+        total: 0,
+        totalPages: 1,
         tableView: false,
         games: [],
     };
@@ -32,6 +68,10 @@
             .replace(/>/g, "&gt;")
             .replace(/"/g, "&quot;")
             .replace(/'/g, "&#39;");
+    }
+
+    function fmtNum(n) {
+        return Number(n ?? 0).toLocaleString("en-US");
     }
 
     /** Client-side privacy sanitizer matching SwitchEmu Rust + Worker guard. */
@@ -68,36 +108,45 @@
         const res = await fetch("/api/stats");
         if (!res.ok) return;
         const data = await res.json();
-        $("statTotal").textContent = String(data.total_games);
-        $("statSwitch2").textContent = String(data.consoles.switch2 ?? 0);
-        $("statSwitch1").textContent = String(data.consoles.switch1 ?? 0);
-        $("statReports").textContent = String(data.total_reports ?? 0);
+        $("statTotal").textContent = fmtNum(data.total_games);
+        $("statTested").textContent = fmtNum(data.tested_games);
+        $("statSwitch2").textContent = fmtNum(data.consoles?.switch2 ?? 0);
+        $("statReports").textContent = fmtNum(data.total_reports ?? 0);
 
-        const total = Math.max(1, data.total_games);
-        const playableOrBetter = (data.statuses.perfect ?? 0) + (data.statuses.playable ?? 0);
-        const pct = ((playableOrBetter / total) * 100).toFixed(1);
-        $("distSummary").textContent = `${playableOrBetter} / ${data.total_games} (${pct}%) Perfect or Playable`;
+        const testedTotal = Math.max(1, data.tested_games ?? 0);
+        const playableOrBetter = (data.statuses?.perfect ?? 0) + (data.statuses?.playable ?? 0);
+        const pct = ((playableOrBetter / testedTotal) * 100).toFixed(1);
+        const untestedCount = data.statuses?.untested ?? 0;
+        $("distSummary").textContent =
+            `${fmtNum(playableOrBetter)} / ${fmtNum(data.tested_games)} tested (${pct}%) Playable • ${fmtNum(untestedCount)} catalog games untested`;
 
         const bar = $("distBar");
         const legend = $("distLegend");
         bar.innerHTML = "";
         legend.innerHTML = "";
 
-        for (const [key, meta] of Object.entries(STATUS_META)) {
-            const count = data.statuses[key] ?? 0;
+        // Show honest breakdown bar across TESTED games so Untested doesn't hide real progress
+        for (const key of TESTED_ORDER) {
+            const meta = STATUS_META[key];
+            const count = data.statuses?.[key] ?? 0;
             if (count > 0) {
                 const seg = document.createElement("button");
                 seg.type = "button";
                 seg.className = "dist-seg";
-                seg.style.width = `${(count / total) * 100}%`;
+                seg.style.width = `${(count / testedTotal) * 100}%`;
                 seg.style.background = meta.color;
-                seg.title = `${meta.label}: ${count} titles`;
+                seg.title = `${meta.label}: ${fmtNum(count)} tested titles`;
                 seg.addEventListener("click", () => selectStatus(key));
                 bar.appendChild(seg);
             }
+        }
+
+        for (const key of [...TESTED_ORDER, "untested"]) {
+            const meta = STATUS_META[key];
+            const count = data.statuses?.[key] ?? 0;
             const item = document.createElement("span");
             item.className = "dist-legend-item";
-            item.innerHTML = `<span class="dot" style="background:${meta.color}"></span><strong>${meta.label}</strong> ${count}`;
+            item.innerHTML = `<span class="dot" style="background:${meta.color}"></span><strong>${meta.label}</strong> ${fmtNum(count)}`;
             item.addEventListener("click", () => selectStatus(key));
             legend.appendChild(item);
         }
@@ -108,8 +157,11 @@
         if (state.q) params.set("q", state.q);
         if (state.console !== "all") params.set("console", state.console);
         if (state.status !== "all") params.set("status", state.status);
+        if (state.testedOnly && state.status === "all") params.set("tested", "only");
         if (state.gpu !== "all") params.set("gpu", state.gpu);
         params.set("sort", state.sort);
+        params.set("page", String(state.page));
+        params.set("limit", String(state.limit));
 
         const res = await fetch(`/api/games?${params.toString()}`);
         if (!res.ok) {
@@ -118,8 +170,44 @@
         }
         const data = await res.json();
         state.games = data.games ?? [];
-        $("resultsCount").textContent = `Showing ${state.games.length} title${state.games.length === 1 ? "" : "s"}`;
+        state.total = data.total ?? state.games.length;
+        state.page = data.page ?? 1;
+        state.totalPages = data.total_pages ?? 1;
+
+        const startIdx = state.total === 0 ? 0 : (state.page - 1) * state.limit + 1;
+        const endIdx = (state.page - 1) * state.limit + state.games.length;
+        const summary = `Showing ${fmtNum(startIdx)}–${fmtNum(endIdx)} of ${fmtNum(state.total)} title${state.total === 1 ? "" : "s"}`;
+        $("resultsCount").textContent = summary;
+        $("resultsSummaryBottom").textContent = summary;
+
+        renderPager($("pagerTop"));
+        renderPager($("pagerBottom"));
         renderGames();
+    }
+
+    function renderPager(el) {
+        if (!el) return;
+        if (state.totalPages <= 1) {
+            el.innerHTML = "";
+            return;
+        }
+        el.innerHTML = `
+            <button type="button" class="btn btn-ghost btn-sm" data-page="1" ${state.page <= 1 ? "disabled" : ""}>« First</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-page="${state.page - 1}" ${state.page <= 1 ? "disabled" : ""}>‹ Prev</button>
+            <span class="pager-info">Page ${fmtNum(state.page)} / ${fmtNum(state.totalPages)}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-page="${state.page + 1}" ${state.page >= state.totalPages ? "disabled" : ""}>Next ›</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-page="${state.totalPages}" ${state.page >= state.totalPages ? "disabled" : ""}>Last »</button>
+        `;
+        el.querySelectorAll("button[data-page]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const next = Number(btn.dataset.page);
+                if (next >= 1 && next <= state.totalPages && next !== state.page) {
+                    state.page = next;
+                    fetchGames();
+                    $("gamesContainer").scrollIntoView({ behavior: "smooth", block: "start" });
+                }
+            });
+        });
     }
 
     function consoleBadgeHtml(consoleKey) {
@@ -133,13 +221,29 @@
         return `<span class="badge badge-${esc(status)}">${esc(meta.label)}</span>`;
     }
 
+    function attachBoxArtFallbacks(root) {
+        root.querySelectorAll("img[data-fallback]").forEach((img) => {
+            img.addEventListener("error", () => {
+                const fb = img.dataset.fallback;
+                if (fb && img.src !== fb) {
+                    img.dataset.fallback = "/branding/logo-icon.png";
+                    img.src = fb;
+                } else if (!img.src.endsWith("/branding/logo-icon.png")) {
+                    img.src = "/branding/logo-icon.png";
+                    img.style.objectFit = "contain";
+                    img.style.padding = "24px";
+                }
+            });
+        });
+    }
+
     function renderGames() {
         const container = $("gamesContainer");
         if (state.games.length === 0) {
             container.className = "";
             container.innerHTML = `<div class="controls-card" style="text-align:center;padding:36px;">
                 <strong>No titles match your current filters.</strong>
-                <p class="muted">Try clearing the search query or submit a new community report for your game!</p>
+                <p class="muted">Try clearing the search query, switching to All Catalog, or submitting a new community report.</p>
             </div>`;
             return;
         }
@@ -148,17 +252,29 @@
             container.className = "games-table-wrap";
             const rows = state.games
                 .map((g) => {
+                    const artUrl = g.box_art_url || g.banner_url || g.screenshot_url || "/branding/logo-icon.png";
+                    const fallback = g.banner_url || "/branding/logo-icon.png";
                     const fpsText =
                         g.verified_fps_unbounded != null
-                            ? `${g.verified_fps_unbounded.toFixed(1)} FPS Unb`
+                            ? `${g.verified_fps_unbounded.toFixed(1)} FPS`
                             : g.verified_fps_switch != null
-                              ? `${g.verified_fps_switch.toFixed(1)} FPS Sw`
-                              : "Verified";
+                              ? `${g.verified_fps_switch.toFixed(1)} FPS`
+                              : g.status === "untested"
+                                ? "—"
+                                : "Tested";
                     return `<tr data-tid="${esc(g.title_id)}">
-                        <td><strong>${esc(g.name)}</strong><div class="card-meta">${esc(g.title_id)}</div></td>
+                        <td>
+                            <div class="table-title-cell">
+                                <img class="table-thumb" src="${esc(artUrl)}" data-fallback="${esc(fallback)}" alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                <div>
+                                    <strong>${esc(g.name)}</strong>
+                                    <div class="card-meta">${esc(g.title_id)}${g.publisher ? ` • ${esc(g.publisher)}` : ""}</div>
+                                </div>
+                            </div>
+                        </td>
                         <td>${consoleBadgeHtml(g.console)}</td>
                         <td>${statusBadgeHtml(g.status)}</td>
-                        <td>${esc(g.verified_resolution || "1920x1080")}</td>
+                        <td>${esc(g.release_date || "—")}</td>
                         <td>${esc(fpsText)}</td>
                         <td>${esc(g.report_count ?? 0)}</td>
                     </tr>`;
@@ -166,10 +282,11 @@
                 .join("");
             container.innerHTML = `<table class="games-table">
                 <thead>
-                    <tr><th>Title</th><th>Console</th><th>Status</th><th>Resolution</th><th>Live 3D FPS</th><th>Reports</th></tr>
+                    <tr><th>Title</th><th>Console</th><th>Status</th><th>Release</th><th>Live FPS</th><th>Reports</th></tr>
                 </thead>
                 <tbody>${rows}</tbody>
             </table>`;
+            attachBoxArtFallbacks(container);
             container.querySelectorAll("tbody tr").forEach((tr) => {
                 tr.addEventListener("click", () => openGameDetail(tr.dataset.tid));
             });
@@ -179,42 +296,55 @@
         container.className = "games-grid";
         container.innerHTML = state.games
             .map((g) => {
-                const thumb = g.screenshot_url
-                    ? `<img src="${esc(g.screenshot_url)}" alt="${esc(g.name)} live 3D capture" loading="lazy" />`
-                    : `<div class="card-placeholder"><img src="/branding/logo-icon.png" alt="" /><span>${esc(g.verified_resolution || "1920x1080")} Live 3D</span></div>`;
+                const artUrl = g.box_art_url || g.banner_url || g.screenshot_url || "";
+                const fallback = g.banner_url || g.screenshot_url || "/branding/logo-icon.png";
+                const thumb = artUrl
+                    ? `<img class="boxart-img" src="${esc(artUrl)}" data-fallback="${esc(fallback)}" alt="${esc(g.name)} official box art" loading="lazy" referrerpolicy="no-referrer" />`
+                    : `<div class="card-placeholder"><img src="/branding/logo-icon.png" alt="" /><span>${esc(g.name)}</span></div>`;
 
                 const metrics = [];
                 if (g.verified_fps_unbounded != null) {
-                    const mult = g.switch_hw_target_hz > 0 ? (g.verified_fps_unbounded / g.switch_hw_target_hz).toFixed(2) : null;
-                    metrics.push(`<span class="badge badge-metric">${g.verified_fps_unbounded.toFixed(1)} FPS${mult ? ` (${mult}× HW)` : ""}</span>`);
+                    metrics.push(`<span class="badge badge-metric">${g.verified_fps_unbounded.toFixed(1)} FPS</span>`);
                 } else if (g.verified_fps_switch != null) {
                     metrics.push(`<span class="badge badge-metric">${g.verified_fps_switch.toFixed(1)} FPS</span>`);
                 }
-                if (g.verified_resolution) {
-                    metrics.push(`<span class="badge badge-metric">${esc(g.verified_resolution)}</span>`);
+                if (g.release_date) {
+                    metrics.push(`<span class="badge badge-metric">${esc(g.release_date.slice(0, 4))}</span>`);
                 }
                 if ((g.report_count ?? 0) > 0) {
                     metrics.push(`<span class="badge badge-metric">${g.report_count} report${g.report_count === 1 ? "" : "s"}</span>`);
                 }
 
+                const bottomBadges = g.screenshot_url
+                    ? `<div class="thumb-badges-bottom"><span class="badge badge-live-shot">Live Capture</span></div>`
+                    : "";
+
+                const subtitle =
+                    g.status === "untested"
+                        ? g.genres || "Awaiting community test report"
+                        : g.verified_scene || g.notes || STATUS_META[g.status]?.desc || "";
+
                 return `<article class="game-card console-${esc(g.console)}" data-tid="${esc(g.title_id)}">
-                    <div class="card-thumb">
+                    <div class="card-boxart">
                         ${thumb}
                         <div class="thumb-badges">
                             ${consoleBadgeHtml(g.console)}
                             ${statusBadgeHtml(g.status)}
                         </div>
+                        ${bottomBadges}
                     </div>
                     <div class="card-body">
-                        <div class="card-title">${esc(g.name)}</div>
-                        <div class="card-meta">${esc(g.title_id)} • ${esc(g.format)} • v${esc(g.display_version || "1.0.0")}</div>
-                        <div class="muted">${esc(g.verified_scene || g.notes || "Visually verified in live 3D gameplay.")}</div>
+                        <div class="card-title" title="${esc(g.name)}">${esc(g.name)}</div>
+                        <div class="card-pub">${esc(g.publisher || (g.console === "switch2" ? "Nintendo Switch 2 Software" : "Nintendo Switch Software"))}</div>
+                        <div class="card-meta">${esc(g.title_id)}</div>
+                        ${subtitle ? `<div class="card-note-clip">${esc(subtitle)}</div>` : ""}
                         <div class="card-fps-row">${metrics.join("")}</div>
                     </div>
                 </article>`;
             })
             .join("");
 
+        attachBoxArtFallbacks(container);
         container.querySelectorAll(".game-card").forEach((card) => {
             card.addEventListener("click", () => openGameDetail(card.dataset.tid));
         });
@@ -241,7 +371,7 @@
                         ${consoleBadgeHtml(r.console)}
                         &nbsp;${esc(r.gpu_model)} • ${esc(r.os)} • v${esc(r.emulator_version)}${r.avg_fps != null ? ` • ${r.avg_fps} FPS` : ""}
                     </div>
-                    <div class="report-item-notes">${esc(r.notes || "Verified gameplay report.")}</div>
+                    <div class="report-item-notes">${esc(r.notes || "Community gameplay report.")}</div>
                 </div>`
             )
             .join("");
@@ -252,29 +382,66 @@
         if (!res.ok) return;
         const { game, reports } = await res.json();
 
-        $("detailBadges").innerHTML = `${consoleBadgeHtml(game.console)} ${statusBadgeHtml(game.status)} <span class="badge badge-metric">${esc(game.format)}</span> <span class="badge badge-metric">v${esc(game.verified_version)}</span>`;
-        $("detailTitle").textContent = game.name;
-        $("detailSub").textContent = `Title ID: ${game.title_id} • ${game.publisher || "Nintendo Switch Software"} • Game v${game.display_version}`;
-
-        const shotHtml = game.screenshot_url
-            ? `<img class="detail-shot" src="${esc(game.screenshot_url)}" alt="${esc(game.name)} verified live 3D screenshot" />`
+        const tierInfo = STATUS_META[game.status] ?? { label: game.status, desc: "" };
+        const verBadge = game.verified_version
+            ? `<span class="badge badge-metric">Tested on v${esc(game.verified_version)}</span>`
             : "";
 
-        const tele = [
-            ["Resolution", game.verified_resolution || "1920x1080"],
-            ["Switch HW Target", `${game.switch_hw_target_hz} Hz`],
-            ["Switch VSync FPS", game.verified_fps_switch != null ? `${game.verified_fps_switch.toFixed(2)} FPS` : "Verified"],
-            ["Unbounded FPS", game.verified_fps_unbounded != null ? `${game.verified_fps_unbounded.toFixed(2)} FPS` : "—"],
-            ["Frame P50 / P99", game.verified_p50_ms != null ? `${game.verified_p50_ms} / ${game.verified_p99_ms} ms` : "—"],
-            ["1% Low / Jitter", game.verified_low1_fps != null ? `${game.verified_low1_fps} FPS / ${game.verified_jitter_ms} ms` : "—"],
-            ["Peak RAM", game.verified_peak_ram_mb != null ? `${game.verified_peak_ram_mb} MB` : "—"],
-        ]
-            .map(([k, v]) => `<div class="tele-cell"><div class="tele-k">${esc(k)}</div><div class="tele-v">${esc(v)}</div></div>`)
-            .join("");
+        $("detailBadges").innerHTML = `${consoleBadgeHtml(game.console)} ${statusBadgeHtml(game.status)} <span class="badge badge-metric">${esc(game.format)}</span> ${verBadge}`;
+        $("detailTitle").textContent = game.name;
+        const subParts = [
+            `ID: ${game.title_id}`,
+            game.publisher || "Nintendo Switch Software",
+            game.release_date ? `Released ${game.release_date}` : "",
+            game.genres || "",
+        ].filter(Boolean);
+        $("detailSub").textContent = subParts.join(" • ");
+
+        const artUrl = game.box_art_url || game.banner_url || "/branding/logo-icon.png";
+        const artFallback = game.banner_url || "/branding/logo-icon.png";
+
+        const heroHtml = `
+            <div class="detail-hero">
+                <img class="detail-boxart" src="${esc(artUrl)}" data-fallback="${esc(artFallback)}" alt="${esc(game.name)} official box art" referrerpolicy="no-referrer" />
+                <div class="detail-meta-list">
+                    <div><strong>Compatibility Tier (${esc(tierInfo.label)}):</strong> <span class="muted">${esc(tierInfo.desc)}</span></div>
+                    ${game.verified_scene ? `<div><strong>Tested Gameplay Scene:</strong> ${esc(game.verified_scene)}</div>` : ""}
+                    ${game.notes && game.notes !== game.verified_scene ? `<div class="muted">${esc(game.notes)}</div>` : ""}
+                    ${game.known_issues ? `<div class="known-issues-box"><strong>Known Issues / Caveats:</strong> ${esc(game.known_issues)}</div>` : ""}
+                    ${game.status === "untested" ? `<div class="muted">This title is in the official catalog and has not yet been tested on SwitchEmu. Own it? Click <strong>Submit Report</strong> below to publish your test result!</div>` : ""}
+                </div>
+            </div>
+        `;
+
+        const shotHtml = game.screenshot_url
+            ? `<div class="detail-shot-wrap">
+                <div class="detail-shot-label">SwitchEmu Live 3D Gameplay Capture</div>
+                <img class="detail-shot" src="${esc(game.screenshot_url)}" alt="${esc(game.name)} SwitchEmu live 3D capture" />
+               </div>`
+            : "";
+
+        const hasTelemetry =
+            game.verified_fps_unbounded != null ||
+            game.verified_fps_switch != null ||
+            game.verified_p50_ms != null ||
+            game.verified_resolution;
+        const teleHtml = hasTelemetry
+            ? `<div class="telemetry-grid">${[
+                  ["Resolution", game.verified_resolution || "—"],
+                  ["HW Target", `${game.switch_hw_target_hz} Hz`],
+                  ["Switch VSync FPS", game.verified_fps_switch != null ? `${game.verified_fps_switch.toFixed(2)} FPS` : "—"],
+                  ["Unbounded / Steady FPS", game.verified_fps_unbounded != null ? `${game.verified_fps_unbounded.toFixed(2)} FPS` : "—"],
+                  ["Frame P50 / P99", game.verified_p50_ms != null ? `${game.verified_p50_ms}${game.verified_p99_ms != null ? ` / ${game.verified_p99_ms}` : ""} ms` : "—"],
+                  ["1% Low / Jitter", game.verified_low1_fps != null ? `${game.verified_low1_fps} FPS${game.verified_jitter_ms != null ? ` / ${game.verified_jitter_ms} ms` : ""}` : "—"],
+                  ["Peak RAM", game.verified_peak_ram_mb != null ? `${game.verified_peak_ram_mb} MB` : "—"],
+              ]
+                  .map(([k, v]) => `<div class="tele-cell"><div class="tele-k">${esc(k)}</div><div class="tele-v">${esc(v)}</div></div>`)
+                  .join("")}</div>`
+            : "";
 
         const reportsHtml =
             reports.length === 0
-                ? `<p class="muted">No community reports yet for this title. Be the first to share your GPU/OS benchmark!</p>`
+                ? `<p class="muted">No community reports yet for this title. Be the first to share your GPU/OS test result!</p>`
                 : reports
                       .map(
                           (r) => `<div class="report-item" style="margin-bottom:10px;">
@@ -292,26 +459,26 @@
                       .join("");
 
         $("detailBody").innerHTML = `
+            ${heroHtml}
             ${shotHtml}
-            <div class="telemetry-grid">${tele}</div>
-            <p><strong>Verified Live 3D Scene:</strong> ${esc(game.verified_scene || game.notes)}</p>
-            ${game.notes && game.notes !== game.verified_scene ? `<p class="muted">${esc(game.notes)}</p>` : ""}
+            ${teleHtml}
             <div style="display:flex;justify-content:space-between;align-items:center;margin:18px 0 12px;gap:10px;flex-wrap:wrap;">
                 <h3 style="margin:0;">Community Reports (${reports.length})</h3>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <button id="copyTidBtn" type="button" class="btn btn-ghost">Copy Title ID</button>
+                    <button id="copyTidBtn" type="button" class="btn btn-ghost">Copy ID</button>
                     <button id="detailReportBtn" type="button" class="btn btn-primary">+ Submit Report for This Game</button>
                 </div>
             </div>
             <div>${reportsHtml}</div>
         `;
+        attachBoxArtFallbacks($("detailBody"));
 
         $("copyTidBtn").addEventListener("click", async () => {
             try {
                 await navigator.clipboard.writeText(game.title_id);
                 $("copyTidBtn").textContent = "Copied!";
                 setTimeout(() => {
-                    $("copyTidBtn").textContent = "Copy Title ID";
+                    $("copyTidBtn").textContent = "Copy ID";
                 }, 1500);
             } catch {
                 $("copyTidBtn").textContent = game.title_id;
@@ -324,7 +491,7 @@
                 title_name: game.name,
                 console: game.console,
                 game_version: game.display_version,
-                status: game.status,
+                status: game.status === "untested" ? "playable" : game.status,
             });
         });
         openModal("detailModal");
@@ -343,7 +510,7 @@
         if (prefill.title_id) $("fTitleId").value = prefill.title_id;
         if (prefill.title_name) $("fTitleName").value = prefill.title_name;
         if (prefill.console) $("fConsole").value = prefill.console;
-        if (prefill.status) $("fStatus").value = prefill.status;
+        if (prefill.status && prefill.status !== "untested") $("fStatus").value = prefill.status;
         if (prefill.emu_version) $("fEmuVer").value = prefill.emu_version;
         if (prefill.game_version) $("fGameVer").value = prefill.game_version;
         if (prefill.os) $("fOs").value = prefill.os;
@@ -358,6 +525,7 @@
 
     function selectStatus(status) {
         state.status = state.status === status ? "all" : status;
+        state.page = 1;
         document.querySelectorAll("#statusPills .pill").forEach((p) => {
             p.classList.toggle("active", p.dataset.status === state.status);
         });
@@ -366,8 +534,18 @@
 
     function selectConsole(consoleKey) {
         state.console = consoleKey;
+        state.page = 1;
         document.querySelectorAll("#consoleTabs .seg-btn").forEach((b) => {
             b.classList.toggle("active", b.dataset.console === consoleKey);
+        });
+        fetchGames();
+    }
+
+    function selectScope(scopeKey) {
+        state.testedOnly = scopeKey === "only";
+        state.page = 1;
+        document.querySelectorAll("#scopeTabs .seg-btn").forEach((b) => {
+            b.classList.toggle("active", b.dataset.scope === scopeKey);
         });
         fetchGames();
     }
@@ -391,8 +569,13 @@
         let searchTimer = null;
         $("searchInput").addEventListener("input", (ev) => {
             state.q = ev.target.value.trim();
+            state.page = 1;
             clearTimeout(searchTimer);
-            searchTimer = setTimeout(fetchGames, 140);
+            searchTimer = setTimeout(fetchGames, 180);
+        });
+
+        document.querySelectorAll("#scopeTabs .seg-btn").forEach((btn) => {
+            btn.addEventListener("click", () => selectScope(btn.dataset.scope));
         });
 
         document.querySelectorAll("#consoleTabs .seg-btn").forEach((btn) => {
@@ -402,6 +585,7 @@
         document.querySelectorAll("#statusPills .pill").forEach((pill) => {
             pill.addEventListener("click", () => {
                 state.status = pill.dataset.status;
+                state.page = 1;
                 document.querySelectorAll("#statusPills .pill").forEach((p) => {
                     p.classList.toggle("active", p.dataset.status === state.status);
                 });
@@ -411,17 +595,19 @@
 
         $("gpuFilter").addEventListener("change", (ev) => {
             state.gpu = ev.target.value;
+            state.page = 1;
             fetchGames();
         });
 
         $("sortSelect").addEventListener("change", (ev) => {
             state.sort = ev.target.value;
+            state.page = 1;
             fetchGames();
         });
 
         $("viewToggle").addEventListener("click", () => {
             state.tableView = !state.tableView;
-            $("viewToggle").textContent = state.tableView ? "Card View" : "Table View";
+            $("viewToggle").textContent = state.tableView ? "Box Art Grid" : "Table View";
             renderGames();
         });
 

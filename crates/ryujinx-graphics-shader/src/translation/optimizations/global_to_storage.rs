@@ -1136,9 +1136,13 @@ fn try_generate_bda_global_op(
     let is_const_load = operation.inst == Instruction::LOAD
         && operation.storage_kind == StorageKind::GlobalMemory
         && operation.index == 1;
+    let is_write = operation.inst == Instruction::STORE || operation.inst.is_atomic();
     let key = (operation.inst, operation.storage_kind, is_const_load);
     if let Some(&fid) = gts_ctx.bda_entries.get(&key) {
         resource_manager.uses_global_bda = true;
+        if is_write {
+            resource_manager.uses_global_bda_write = true;
+        }
         return Some(fid);
     }
 
@@ -1216,6 +1220,9 @@ fn try_generate_bda_global_op(
     let fid = hfm.add_function(function);
     gts_ctx.bda_entries.insert(key, fid);
     resource_manager.uses_global_bda = true;
+    if is_write {
+        resource_manager.uses_global_bda_write = true;
+    }
     Some(fid)
 }
 

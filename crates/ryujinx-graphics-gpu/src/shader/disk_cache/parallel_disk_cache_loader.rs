@@ -199,6 +199,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
             let handle = thread::Builder::new()
                 .name(format!("GPU.AsyncTranslation.{index}"))
+                .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     Self::process_async_queue(
                         rx,
@@ -227,6 +228,70 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
         if self.needs_host_regen && self.active() {
             self.rebuild_cache();
+        }
+
+        // Pre-warm all non-HMMA cached compute `VkPipeline`s in parallel across
+        // worker threads before gameplay begins (skipping HMMA DLSS tensor
+        // shaders that HLE replaces), then persist `vulkan_pso.bin` so future
+        // sessions load them in milliseconds with zero runtime compute PSO stalls.
+        if self.active() && self.capabilities.api == TargetApi::Vulkan {
+            let compute_programs: Vec<Arc<dyn Program>> = self
+                .program_list
+                .values()
+                .filter_map(|(prog, host_bin)| {
+                    let small_enough = host_bin.is_empty() || host_bin.len() <= 65_536;
+                    (prog.shaders.len() == 1 && !prog.uses_hmma && small_enough)
+                        .then(|| Arc::clone(&prog.host_program))
+                })
+                .collect();
+            if !compute_programs.is_empty() {
+                let prewarm_t0 = std::time::Instant::now();
+                let total_comp = compute_programs.len();
+                let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let progs = Arc::new(compute_programs);
+                let num_threads = std::thread::available_parallelism()
+                    .map_or(4, |n| (n.get() / 2).clamp(2, 8))
+                    .min(total_comp);
+                let deadline = prewarm_t0 + std::time::Duration::from_secs(3);
+                let warmed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut prewarm_workers = Vec::with_capacity(num_threads);
+                for w in 0..num_threads {
+                    let progs = Arc::clone(&progs);
+                    let next_idx = Arc::clone(&next_idx);
+                    let cancelled = Arc::clone(&self.cancelled);
+                    let warmed = Arc::clone(&warmed);
+                    if let Ok(h) = thread::Builder::new()
+                        .name(format!("GPU.CompPrewarm.{w}"))
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            while !cancelled.load(Ordering::Relaxed)
+                                && std::time::Instant::now() < deadline
+                            {
+                                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if i >= progs.len() {
+                                    break;
+                                }
+                                progs[i].prewarm_compute_pipeline();
+                                warmed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        })
+                    {
+                        prewarm_workers.push(h);
+                    }
+                }
+                for h in prewarm_workers {
+                    let _ = h.join();
+                }
+                let warmed_count = warmed.load(Ordering::Relaxed);
+                self.renderer.flush_caches();
+                info!(
+                    "Pre-warmed {}/{} compute pipelines across {} threads in {:.1}ms.",
+                    warmed_count,
+                    total_comp,
+                    num_threads,
+                    prewarm_t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
 
         info!("Shader cache loaded.");
@@ -570,8 +635,14 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
     /// Increments the compiled count and fires the callback.
     fn signal_compiled(&self) {
-        let prev = self.compiled_count.fetch_add(1, Ordering::Relaxed);
-        (self.state_change_callback)(ShaderCacheState::Loading, prev + 1, self.total_count);
+        let done = self.compiled_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if done % 250 == 0 && done < self.total_count {
+            info!(
+                "Shader cache progress: {}/{} shaders loaded...",
+                done, self.total_count
+            );
+        }
+        (self.state_change_callback)(ShaderCacheState::Loading, done, self.total_count);
     }
 
     // -------------------------------------------------------------------
@@ -673,6 +744,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         program_index: usize,
         is_compute: bool,
     ) {
+        let t0 = std::time::Instant::now();
         let result = if is_compute {
             Self::recompile_compute(
                 ctx.capabilities,
@@ -690,6 +762,15 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                 ctx.is_ampere,
             )
         };
+
+        let elapsed_ms = t0.elapsed().as_millis();
+        if elapsed_ms >= 2_000 {
+            let total_bytes: usize = guest_shaders.iter().flatten().map(|s| s.code.len()).sum();
+            warn!(
+                "Slow disk-cache shader recompile: program_index={} compute={} bytes={} elapsed={}ms",
+                program_index, is_compute, total_bytes, elapsed_ms
+            );
+        }
 
         match result {
             Ok(compilation) => {
@@ -731,6 +812,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         // Decode stages in reverse order, chaining next stage.
         let mut translator_contexts: Vec<Option<TranslatorContext>> =
             (0..=SHADER_STAGES).map(|_| None).collect();
+        let mut next_stage_ref: Option<usize> = None;
         let mut error_slots = Vec::new();
 
         for stage_index in (0..SHADER_STAGES).rev() {
@@ -755,11 +837,10 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                     return Err(Box::new(err));
                 }
 
-                if let Some(Some(next)) = translator_contexts
-                    .get(stage_index + 2)
-                    .and_then(|o| o.as_ref().map(Some))
-                {
-                    current.set_next_stage(next);
+                if let Some(next_idx) = next_stage_ref {
+                    if let Some(ref next) = translator_contexts[next_idx] {
+                        current.set_next_stage(next);
+                    }
                 }
 
                 // Handle vertex A (dual vertex).
@@ -790,6 +871,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                     }
                 }
 
+                next_stage_ref = Some(shader_slot);
                 translator_contexts[shader_slot] = Some(current);
             }
         }

@@ -8,8 +8,15 @@
 //! Handles FIFO register writes for semaphore operations, syncpoint
 //! operations, MME macro loading and execution, and barrier commands.
 
+use ryujinx_common::hash::Hash128;
 use ryujinx_graphics_device::DeviceState;
 use ryujinx_graphics_gal::Capabilities;
+
+/// Whether per-macro Ampere `MMEv2` diagnostics are enabled (`RYUJINX_DIAG_STATS=1`).
+fn diag_mme2_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
 
 use crate::class_id::ClassId;
 use crate::engine::gpfifo::gpfifo_class_state::GpFifoClassState;
@@ -133,6 +140,103 @@ pub struct GPFifoClass {
     macros: Vec<Macro>,
     /// Macro code memory.
     macro_code: Vec<i32>,
+    /// Per-slot Ampere `MMEv2` call counts when `RYUJINX_DIAG_STATS=1`.
+    diag_mme2_calls: [u64; MACROS_COUNT],
+    /// Per-slot Ampere `MMEv2` cumulative execution time (ns) when `RYUJINX_DIAG_STATS=1`.
+    diag_mme2_ns: [u64; MACROS_COUNT],
+    /// Per-slot Ampere `MMEv2` total pushed FIFO arguments when `RYUJINX_DIAG_STATS=1`.
+    diag_mme2_args: [u64; MACROS_COUNT],
+    /// Per-slot highest loaded macro instruction count (uploaded word count / 3).
+    diag_mme2_loaded_insts: usize,
+}
+
+impl Drop for GPFifoClass {
+    fn drop(&mut self) {
+        if !self.is_ampere || !diag_mme2_enabled() {
+            return;
+        }
+        let total_calls: u64 = self.diag_mme2_calls.iter().sum();
+        if total_calls == 0 {
+            return;
+        }
+        let mut starts: Vec<usize> = self
+            .macros
+            .iter()
+            .map(Macro::position)
+            .filter(|&p| p > 0)
+            .collect();
+        starts.push(0);
+        if self.diag_mme2_loaded_insts > 0 {
+            starts.push(self.diag_mme2_loaded_insts);
+        }
+        starts.sort_unstable();
+        starts.dedup();
+
+        let mut hot: Vec<(usize, u64, u64, u64)> = (0..MACROS_COUNT)
+            .filter_map(|i| {
+                let c = self.diag_mme2_calls[i];
+                (c > 0).then_some((i, c, self.diag_mme2_ns[i], self.diag_mme2_args[i]))
+            })
+            .collect();
+        hot.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+
+        let total_ms = self.diag_mme2_ns.iter().sum::<u64>() as f64 / 1e6;
+        eprintln!(
+            "[diag-mme2] total_calls={total_calls} total={total_ms:.1}ms unique_slots={} loaded_insts={}",
+            hot.len(),
+            self.diag_mme2_loaded_insts,
+        );
+        let total_insts = self.macro_code.len() / 3;
+        for &(slot, calls, ns, args) in hot.iter().take(20) {
+            let pos = self.macros[slot].position();
+            let next_pos = starts
+                .iter()
+                .copied()
+                .find(|&p| p > pos)
+                .unwrap_or_else(|| (pos + 64).min(total_insts));
+            let inst_len = next_pos.saturating_sub(pos).min(256);
+            let w_start = pos.saturating_mul(3).min(self.macro_code.len());
+            let w_end = (w_start + inst_len.saturating_mul(3)).min(self.macro_code.len());
+            let slice = &self.macro_code[w_start..w_end];
+            // SAFETY: `i32` is POD; hashing raw little-endian bytes for macro identification.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    slice.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(slice),
+                )
+            };
+            let hash = Hash128::compute(bytes);
+            let mut preview = [0u32; 6];
+            for (i, w) in slice.iter().take(6).enumerate() {
+                preview[i] = *w as u32;
+            }
+            let avg_args = args as f64 / calls.max(1) as f64;
+            eprintln!(
+                "[diag-mme2]   slot={slot:#04x} pos={pos} insts={inst_len} bytes={} calls={calls} avg_args={avg_args:.1} time={:.1}ms hash=({:#018x},{:#018x}) w0..5=[{:#010x},{:#010x},{:#010x},{:#010x},{:#010x},{:#010x}]",
+                bytes.len(),
+                ns as f64 / 1e6,
+                hash.low,
+                hash.high,
+                preview[0],
+                preview[1],
+                preview[2],
+                preview[3],
+                preview[4],
+                preview[5],
+            );
+            if std::env::var_os("RYUJINX_DIAG_MME2_DUMP").is_some()
+                && calls >= 100
+                && inst_len <= 64
+            {
+                let mut words_s = String::new();
+                for w in slice {
+                    use core::fmt::Write as _;
+                    let _ = write!(words_s, "{:#010x},", *w as u32);
+                }
+                eprintln!("[diag-mme2-code] slot={slot:#04x} insts={inst_len} words=[{words_s}]");
+            }
+        }
+    }
 }
 
 impl GPFifoClass {
@@ -147,6 +251,10 @@ impl GPFifoClass {
             mme2_shared: Mme2SharedState::new(),
             macros: (0..MACROS_COUNT).map(|_| Macro::new(0)).collect(),
             macro_code: vec![0; MACRO_CODE_SIZE],
+            diag_mme2_calls: [0; MACROS_COUNT],
+            diag_mme2_ns: [0; MACROS_COUNT],
+            diag_mme2_args: [0; MACROS_COUNT],
+            diag_mme2_loaded_insts: 0,
         }
     }
 
@@ -154,6 +262,12 @@ impl GPFifoClass {
     #[must_use]
     pub const fn is_ampere(&self) -> bool {
         self.is_ampere
+    }
+
+    /// Shared reference to channel-shared `MMEv2` Data RAM and DMA state.
+    #[must_use]
+    pub const fn mme2_shared(&self) -> &Mme2SharedState {
+        &self.mme2_shared
     }
 
     /// Mutable reference to channel-shared `MMEv2` Data RAM and DMA state.
@@ -388,6 +502,7 @@ impl GPFifoClass {
                 if let Some(syncpt_id) = try_decode_syncpt_shim(address) {
                     return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
                 }
+                memory.mark_report_page(address);
                 // SAFETY: Writing payload (and optional 16-byte timestamp) to GPU-mapped memory.
                 unsafe {
                     if is_sixteen_bytes {
@@ -401,6 +516,7 @@ impl GPFifoClass {
                 if let Some(syncpt_id) = try_decode_syncpt_shim(address) {
                     return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
                 }
+                memory.mark_report_page(address);
                 let signed = self.semaphored_format() == SemaphoredFormat::Signed;
                 // SAFETY: Reading the current semaphore value from GPU-mapped memory.
                 let mem: i32 = unsafe { memory.read_val(address, false) };
@@ -543,6 +659,7 @@ impl GPFifoClass {
                     return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
                 }
                 if memory.is_mapped(address) {
+                    memory.mark_report_page(address);
                     // SAFETY: Verified mapped GPU semaphore address.
                     unsafe {
                         if with_timestamp {
@@ -565,6 +682,7 @@ impl GPFifoClass {
                     return SemaphoreOutcome::IncrementSyncpt(syncpt_id);
                 }
                 if memory.is_mapped(address) {
+                    memory.mark_report_page(address);
                     // SAFETY: Verified mapped GPU semaphore address.
                     unsafe {
                         if is_64bit {
@@ -771,8 +889,11 @@ impl GPFifoClass {
                 self.macro_code[word_ptr] = data;
             }
             self.mme2_write_word_ptr = word_ptr.wrapping_add(1);
-            self.state.state_mut().load_mme_instruction_ram_pointer =
-                (self.mme2_write_word_ptr / 3) as u32;
+            let loaded_insts = self.mme2_write_word_ptr / 3;
+            if loaded_insts > self.diag_mme2_loaded_insts {
+                self.diag_mme2_loaded_insts = loaded_insts;
+            }
+            self.state.state_mut().load_mme_instruction_ram_pointer = loaded_insts as u32;
             return;
         }
         let ptr = self.state.state().load_mme_instruction_ram_pointer as usize;
@@ -806,6 +927,30 @@ impl GPFifoClass {
     pub fn mme_push_argument(&mut self, index: usize, gpu_va: u64, argument: i32) {
         if let Some(m) = self.macros.get_mut(index) {
             m.push_argument(gpu_va, argument);
+            if self.is_ampere && diag_mme2_enabled() && index < MACROS_COUNT {
+                self.diag_mme2_args[index] += 1;
+            }
+        }
+    }
+
+    /// Peeks a macro's `SkipFlush` hint before the next GPFIFO entry carrying
+    /// its arguments is read (needed for Ampere `SetComputeIndirectGrid` where
+    /// `arg0` itself lives inside a 12-byte GPU-written indirect buffer).
+    pub fn peek_macro_skip_flush(
+        &mut self,
+        index: usize,
+        capabilities: &Capabilities,
+        enable_macro_hle: bool,
+    ) -> MacroStartResult {
+        if let Some(m) = self.macros.get_mut(index) {
+            m.peek_skip_flush_with_arch(
+                capabilities,
+                enable_macro_hle,
+                self.is_ampere,
+                &self.macro_code,
+            )
+        } else {
+            MacroStartResult::None
         }
     }
 
@@ -817,13 +962,54 @@ impl GPFifoClass {
         enable_macro_hle: bool,
         argument: i32,
     ) -> MacroStartResult {
-        // Maxwell MMEv1 HLE hashes must not be matched against 96-bit Ampere MMEv2 code.
-        let use_hle = enable_macro_hle && !self.is_ampere;
+        self.mme_start_with_va(index, capabilities, enable_macro_hle, u64::MAX, argument)
+    }
+
+    /// Like [`Self::mme_start`], also recording `gpu_va` of the first argument.
+    pub fn mme_start_with_va(
+        &mut self,
+        index: usize,
+        capabilities: &Capabilities,
+        enable_macro_hle: bool,
+        gpu_va: u64,
+        argument: i32,
+    ) -> MacroStartResult {
         if let Some(m) = self.macros.get_mut(index) {
-            m.start_execution(capabilities, use_hle, &self.macro_code, argument)
+            m.start_execution_with_arch_va(
+                capabilities,
+                enable_macro_hle,
+                self.is_ampere,
+                &self.macro_code,
+                gpu_va,
+                argument,
+            )
         } else {
             MacroStartResult::None
         }
+    }
+
+    /// Returns `true` if `index` is the Ampere NVN2 compute indirect-UBO
+    /// uploader macro (`slot=0x3d`, 11 insts = 132 bytes) that writes
+    /// `DRAM[0x20..=0x22]` (`grid_x, grid_y, grid_z`) to `OFFSET_OUT + 4`.
+    #[must_use]
+    pub fn is_ampere_compute_indirect_ubo_macro(&self, index: usize) -> bool {
+        if !self.is_ampere {
+            return false;
+        }
+        let Some(m) = self.macros.get(index) else {
+            return false;
+        };
+        const EXPECTED: Hash128 = Hash128::new(0x73c7_d080_3d3d_eb89, 0x8f61_eaca_9025_bc73);
+        const LEN_WORDS: usize = 33; // 11 insts * 3 words = 132 bytes
+        let w_start = m.position().saturating_mul(3);
+        let Some(slice) = self.macro_code.get(w_start..w_start + LEN_WORDS) else {
+            return false;
+        };
+        // SAFETY: `i32` is POD; hashing raw little-endian bytes for macro identification.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        };
+        Hash128::compute(bytes) == EXPECTED
     }
 
     /// Executes a pending macro via the MME interpreter (Maxwell `MMEv1` or Ampere `MMEv2`).
@@ -842,7 +1028,33 @@ impl GPFifoClass {
     ) {
         if let Some(m) = self.macros.get_mut(index) {
             if self.is_ampere {
+                let t0 = diag_mme2_enabled().then(std::time::Instant::now);
                 m.execute_mme2(&self.macro_code, &mut self.mme2_shared, state, memory, sync);
+                if let Some(t0) = t0 {
+                    let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+                    if index < MACROS_COUNT {
+                        self.diag_mme2_calls[index] += 1;
+                        self.diag_mme2_ns[index] += elapsed_ns;
+                    }
+                    if elapsed_ns > 50_000_000 {
+                        static SLOW_MME2_CNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if SLOW_MME2_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                            let pos = m.position();
+                            let w_start = pos.saturating_mul(3).min(self.macro_code.len());
+                            let w_end = (w_start + 36).min(self.macro_code.len());
+                            let words: Vec<String> = self.macro_code[w_start..w_end]
+                                .iter()
+                                .map(|w| format!("{:#010x}", *w as u32))
+                                .collect();
+                            eprintln!(
+                                "[diag-mme2-slow] slot={index:#04x} pos={pos} ms={:.1} w0..=[{}]",
+                                elapsed_ns as f64 / 1e6,
+                                words.join(","),
+                            );
+                        }
+                    }
+                }
             } else {
                 m.execute(&self.macro_code, state);
             }
@@ -863,6 +1075,21 @@ impl GPFifoClass {
         self.macros
             .get_mut(index)
             .is_some_and(|m| m.execute_pending_hle(f))
+    }
+
+    /// Like [`Self::execute_pending_hle`], also supplying `arg0`'s GPU VA.
+    pub fn execute_pending_hle_with_va<F>(&mut self, index: usize, f: F) -> bool
+    where
+        F: FnOnce(
+            crate::engine::mme::MacroHleFunctionName,
+            i32,
+            u64,
+            &mut std::collections::VecDeque<crate::engine::mme::FifoWord>,
+        ),
+    {
+        self.macros
+            .get_mut(index)
+            .is_some_and(|m| m.execute_pending_hle_with_va(f))
     }
 
     /// A macro slot's start position and the first `words` code words at it

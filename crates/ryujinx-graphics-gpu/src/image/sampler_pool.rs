@@ -5,7 +5,8 @@
 //!
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Image.SamplerPool`.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use ryujinx_graphics_gal::Renderer;
 
@@ -15,6 +16,36 @@ use super::pool_cache::IPool;
 use super::sampler::Sampler;
 use crate::gpu_context::GpuContext;
 use crate::memory::physical_memory::PhysicalMemory;
+
+fn sp_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+static SP_GET_SYNC_CNT: AtomicU64 = AtomicU64::new(0);
+static SP_GET_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+static SP_GET_CREATE_CNT: AtomicU64 = AtomicU64::new(0);
+static SP_GET_CREATE_NS: AtomicU64 = AtomicU64::new(0);
+static SP_GET_HIT_CNT: AtomicU64 = AtomicU64::new(0);
+
+/// Emit `SamplerPool::get` diagnostic breakdown when `RYUJINX_DIAG_STATS=1`.
+pub(crate) fn dump_sp_diag() {
+    if !sp_diag_enabled() {
+        return;
+    }
+    let sc = SP_GET_SYNC_CNT.swap(0, AtomicOrdering::Relaxed);
+    let sn = SP_GET_SYNC_NS.swap(0, AtomicOrdering::Relaxed);
+    let cc = SP_GET_CREATE_CNT.swap(0, AtomicOrdering::Relaxed);
+    let cn = SP_GET_CREATE_NS.swap(0, AtomicOrdering::Relaxed);
+    let hc = SP_GET_HIT_CNT.swap(0, AtomicOrdering::Relaxed);
+    if sc + cc + hc > 0 {
+        eprintln!(
+            "[diag-sp] hit={hc} sync={sc}({:.1}ms) create={cc}({:.1}ms)",
+            sn as f64 / 1e6,
+            cn as f64 / 1e6,
+        );
+    }
+}
 
 /// Sampler pool -- maps descriptor IDs to host sampler objects.
 pub struct SamplerPool<R: Renderer> {
@@ -60,9 +91,11 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             return None;
         }
 
+        let diag = sp_diag_enabled();
         let ctx_seq = self.pool.context().sequence_number();
 
         if self.pool.sequence_number() != ctx_seq {
+            let t0 = diag.then(std::time::Instant::now);
             let current_aniso = self.pool.context().config().max_anisotropy;
             if (self.forced_anisotropy - current_aniso).abs() > f32::EPSILON {
                 self.forced_anisotropy = current_aniso;
@@ -81,15 +114,48 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             self.pool.set_sequence_number(ctx_seq);
 
             self.pool.synchronize_memory(&Self::invalidate_range_impl);
+            if let Some(t0) = t0 {
+                SP_GET_SYNC_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                SP_GET_SYNC_NS.fetch_add(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    AtomicOrdering::Relaxed,
+                );
+            }
         }
 
         let idx = id as usize;
 
         if self.pool.items()[idx].is_none() {
+            let t0 = diag.then(std::time::Instant::now);
             let descriptor = self.pool.get_descriptor(id);
             let sampler = Sampler::new(self.pool.context(), &descriptor);
             self.pool.items_mut()[idx] = Some(sampler);
             self.pool.descriptor_cache_mut()[idx] = descriptor;
+            if let Some(t0) = t0 {
+                let n = SP_GET_CREATE_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                SP_GET_CREATE_NS.fetch_add(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    AtomicOrdering::Relaxed,
+                );
+                if n < 8 {
+                    eprintln!(
+                        "[diag-sp-new] #{n} id={id} w=[{:#x},{:#x},{:#x},{:#x}] border=({:x},{:x},{:x},{:x}) u={:?} v={:?} p={:?}",
+                        descriptor.word0,
+                        descriptor.word1,
+                        descriptor.word2,
+                        descriptor.word3,
+                        descriptor.border_color_r.to_bits(),
+                        descriptor.border_color_g.to_bits(),
+                        descriptor.border_color_b.to_bits(),
+                        descriptor.border_color_a.to_bits(),
+                        descriptor.unpack_address_u(),
+                        descriptor.unpack_address_v(),
+                        descriptor.unpack_address_p(),
+                    );
+                }
+            }
+        } else if diag {
+            SP_GET_HIT_CNT.fetch_add(1, AtomicOrdering::Relaxed);
         }
 
         self.pool.items()[idx].as_ref()

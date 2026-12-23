@@ -333,13 +333,16 @@ impl AmiiboTag {
     }
 
     /// Encodes `nn::nfp::ModelInfo` (`0x40` bytes).
+    ///
+    /// Note: on Nintendo Switch `nn::nfp::ModelInfo`, `model_number` at offset
+    /// `4..6` preserves the raw big-endian Amiibo ID bytes from NTAG215 page 22.
     #[must_use]
     pub fn encode_model_info(&self) -> [u8; 0x40] {
         let mut out = [0u8; 0x40];
         out[0..2].copy_from_slice(&self.character_id.to_le_bytes());
         out[2] = self.character_variant;
         out[3] = self.amiibo_type;
-        out[4..6].copy_from_slice(&self.model_number.to_le_bytes());
+        out[4..6].copy_from_slice(&self.model_number.to_be_bytes());
         out[6] = self.series;
         out
     }
@@ -371,25 +374,37 @@ impl AmiiboTag {
             let off = 0x10 + i * 2;
             out[off..off + 2].copy_from_slice(&unit.to_le_bytes());
         }
-        out[0x29] = 64; // height
-        out[0x2A] = 64; // build
-        out[0x2C] = 1; // hair_type
-        out[0x2F] = 1; // eye_type
-        out[0x33] = 4; // eye_scale
-        out[0x34] = 3; // eye_aspect
-        out[0x35] = 4; // eye_rotate
-        out[0x36] = 2; // eye_x
-        out[0x37] = 12; // eye_y
-        out[0x3C] = 4; // eyebrow_scale
-        out[0x3D] = 3; // eyebrow_aspect
-        out[0x3E] = 6; // eyebrow_rotate
-        out[0x3F] = 2; // eyebrow_x
-        out[0x40] = 10; // eyebrow_y
-        out[0x42] = 4; // nose_scale
-        out[0x43] = 9; // nose_y
-        out[0x45] = 4; // mouth_scale
-        out[0x46] = 3; // mouth_aspect
-        out[0x47] = 13; // mouth_y
+        // Valid default Mii owner CharInfo body at [0x26..0x58] matching
+        // `nn::mii::CharInfo::Verify()` ranges (`extra.rs:validate_char_info`).
+        out[0x26] = 0; // font_region (0..=3)
+        out[0x27] = 0; // favorite_color (0..=11)
+        out[0x28] = 0; // gender (0..=1)
+        out[0x29] = 64; // height (0..=127)
+        out[0x2A] = 64; // build (0..=127)
+        out[0x2B] = 0; // type (0..=1)
+        out[0x2C] = 0; // region_move (0..=3)
+        out[0x36] = 4; // eye_scale (0..=7)
+        out[0x37] = 3; // eye_aspect (0..=6)
+        out[0x38] = 4; // eye_rotate (0..=7)
+        out[0x39] = 2; // eye_x (0..=12)
+        out[0x3A] = 12; // eye_y (0..=18)
+        out[0x3D] = 4; // eyebrow_scale (0..=8)
+        out[0x3E] = 3; // eyebrow_aspect (0..=6)
+        out[0x3F] = 6; // eyebrow_rotate (0..=11)
+        out[0x40] = 2; // eyebrow_x (0..=12)
+        out[0x41] = 10; // eyebrow_y (3..=18)
+        out[0x43] = 4; // nose_scale (0..=8)
+        out[0x44] = 9; // nose_y (0..=18)
+        out[0x47] = 4; // mouth_scale (0..=8)
+        out[0x48] = 3; // mouth_aspect (0..=6)
+        out[0x49] = 13; // mouth_y (0..=18)
+        out[0x4D] = 4; // mustache_scale (0..=8)
+        out[0x4E] = 10; // mustache_y (0..=16)
+        out[0x51] = 4; // glass_scale (0..=7)
+        out[0x52] = 10; // glass_y (0..=20)
+        out[0x54] = 4; // mole_scale (0..=8)
+        out[0x55] = 2; // mole_x (0..=16)
+        out[0x56] = 20; // mole_y (0..31)
         out[0x58..0x5A].copy_from_slice(&self.last_write_date.0.to_le_bytes());
         out[0x5A] = self.last_write_date.1;
         out[0x5B] = self.last_write_date.2;
@@ -521,7 +536,7 @@ mod tests {
         assert_eq!(tag_info[0x0A], 7);
 
         let model_info = tag.encode_model_info();
-        assert_eq!(u16::from_le_bytes([model_info[4], model_info[5]]), 0x0417);
+        assert_eq!(u16::from_be_bytes([model_info[4], model_info[5]]), 0x0417);
         assert_eq!(model_info[6], 0x09);
 
         let common_info = tag.encode_common_info();
@@ -532,6 +547,10 @@ mod tests {
 
         let reg_info = tag.encode_register_info();
         assert!(reg_info[0x5C..].starts_with(b"Link TotK\0"));
+        // Verify embedded Mii CharInfo satisfies `nn::mii::CharInfo::Verify()` invariants.
+        assert!(reg_info[0x37] <= 6); // EyeAspect
+        assert!((3..=18).contains(&reg_info[0x41])); // EyebrowY
+        assert!(reg_info[0x47] <= 8); // MouthScale
     }
 
     #[test]

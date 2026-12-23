@@ -302,7 +302,11 @@ fn run_owner_thread(
                             .is_ok()
                     {
                         features |= GamepadFeaturesFlag::MOTION;
-                        accel = sanitize_sensor_vec(accel, 1.0 / STANDARD_GRAVITY, MAX_ACCEL_G);
+                        accel = remap_sdl3_accel_to_switch(sanitize_sensor_vec(
+                            accel,
+                            1.0 / STANDARD_GRAVITY,
+                            MAX_ACCEL_G,
+                        ));
                     }
                     if gamepad.sensor_enabled(SensorType::Gyroscope)
                         && gamepad
@@ -310,7 +314,11 @@ fn run_owner_thread(
                             .is_ok()
                     {
                         features |= GamepadFeaturesFlag::MOTION;
-                        gyro = sanitize_sensor_vec(gyro, RAD_TO_DEG, MAX_GYRO_DEG_PER_SEC);
+                        gyro = remap_sdl3_gyro_to_switch(sanitize_sensor_vec(
+                            gyro,
+                            RAD_TO_DEG,
+                            MAX_GYRO_DEG_PER_SEC,
+                        ));
                     }
                     CachedGamepad {
                         id: format!("{}", id.0),
@@ -333,6 +341,21 @@ fn run_owner_thread(
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// Remaps SDL3 Android-frame accelerometer `(X=right, Y=up, Z=toward-user)` in `g`
+/// (rest gravity `[0, +1, 0]`) to Switch Pro Controller HID coordinates
+/// `(X=right, Y=forward, Z=up)` where rest gravity is `[0, 0, -1]`.
+#[must_use]
+pub const fn remap_sdl3_accel_to_switch(sdl_g: [f32; 3]) -> [f32; 3] {
+    [sdl_g[0], -sdl_g[2], -sdl_g[1]]
+}
+
+/// Remaps SDL3 Android-frame gyroscope `(pitch=X, yaw=Y, roll=Z)` in `deg/s`
+/// to Switch Pro Controller HID coordinates `(pitch=X, roll=Y, yaw=Z)`.
+#[must_use]
+pub const fn remap_sdl3_gyro_to_switch(sdl_deg_s: [f32; 3]) -> [f32; 3] {
+    [sdl_deg_s[0], -sdl_deg_s[2], sdl_deg_s[1]]
 }
 
 /// Scales an SDL stick axis (`i16`) to `-1.0..=1.0`.
@@ -362,6 +385,12 @@ fn snapshot_of(gamepad: &sdl3::gamepad::Gamepad) -> GamepadStateSnapshot {
         (G::Minus, Button::Back),
         (G::Plus, Button::Start),
         (G::Guide, Button::Guide),
+        (G::Misc1, Button::Misc1),
+        (G::Paddle1, Button::RightPaddle1),
+        (G::Paddle2, Button::LeftPaddle1),
+        (G::Paddle3, Button::RightPaddle2),
+        (G::Paddle4, Button::LeftPaddle2),
+        (G::Touchpad, Button::Touchpad),
     ];
     for (ours, theirs) in buttons {
         snapshot.set_pressed(ours, gamepad.button(theirs));

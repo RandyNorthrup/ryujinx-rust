@@ -26,6 +26,9 @@ const COLOR_STRUCT_SIZE: i32 = 0x40;
 const ZETA_LAYER_COUNT_OFFSET: i32 = 0x1230;
 const UNIFORM_BUFFER_BIND_VERTEX_OFFSET: i32 = 0x2410;
 const FIRST_VERTEX_OFFSET: i32 = 0x1434;
+const RENDER_ENABLE_ADDRESS_HIGH_OFFSET: i32 = 0x1550;
+const RENDER_ENABLE_ADDRESS_LOW_OFFSET: i32 = 0x1554;
+const RENDER_ENABLE_CONDITION_OFFSET: i32 = 0x1558;
 
 const INDIRECT_INDEXED_DATA_ENTRY_SIZE: u64 = 0x14;
 
@@ -53,6 +56,9 @@ pub fn execute<R: Renderer + 'static>(
         }
         MacroHleFunctionName::ClearColor => clear_color(arg0, threed, deps),
         MacroHleFunctionName::ClearDepthStencil => clear_depth_stencil(arg0, threed, deps),
+        MacroHleFunctionName::ConditionalRenderCompare => {
+            conditional_render_compare(arg0, fifo, threed, deps);
+        }
         MacroHleFunctionName::DrawArraysInstanced => {
             draw_arrays_instanced(arg0, fifo, threed, deps);
         }
@@ -79,6 +85,7 @@ pub fn execute<R: Renderer + 'static>(
         MacroHleFunctionName::UpdateUniformBufferStateCbuV2 => {
             update_uniform_buffer_state_cbu(arg0, threed, 28672);
         }
+        MacroHleFunctionName::NoOp | MacroHleFunctionName::SetComputeIndirectGrid => {}
         MacroHleFunctionName::None => {}
     }
 }
@@ -91,7 +98,7 @@ fn fetch_param(fifo: &mut VecDeque<FifoWord>) -> FifoWord {
 }
 
 fn topology_from_arg(raw: i32) -> PrimitiveTopology {
-    match raw {
+    match raw & 0xFFFF {
         0 => PrimitiveTopology::Points,
         1 => PrimitiveTopology::Lines,
         2 => PrimitiveTopology::LineLoop,
@@ -112,7 +119,13 @@ fn topology_from_arg(raw: i32) -> PrimitiveTopology {
 }
 
 fn should_skip_draw<R: Renderer + 'static>(threed: &ThreeDClass<R>, instance_count: i32) -> bool {
-    (threed.read(0xD1B * 4) & instance_count) == 0
+    if threed.is_ampere() {
+        // Ampere NVN2 MMEv2 macros check `instance_count == 0` directly and
+        // do not initialize Maxwell scratch register `0xD1B * 4`.
+        instance_count == 0
+    } else {
+        (threed.read(0xD1B * 4) & instance_count) == 0
+    }
 }
 
 fn bind_shader_program<R: Renderer + 'static>(
@@ -221,8 +234,10 @@ fn clear_color<R: Renderer + 'static>(
     R::Program: 'static,
 {
     let index = (arg0 >> 6) & 0xF;
-    let layer_count = threed.read(COLOR_LAYER_COUNT_OFFSET + index * COLOR_STRUCT_SIZE);
-    threed.clear(arg0, layer_count, None, deps);
+    let layer_count = threed.read(COLOR_LAYER_COUNT_OFFSET + index * COLOR_STRUCT_SIZE) & 0xFFFF;
+    if layer_count > 0 {
+        threed.clear(arg0, layer_count, None, deps);
+    }
 }
 
 fn clear_depth_stencil<R: Renderer + 'static>(
@@ -232,8 +247,37 @@ fn clear_depth_stencil<R: Renderer + 'static>(
 ) where
     R::Program: 'static,
 {
-    let layer_count = threed.read(ZETA_LAYER_COUNT_OFFSET);
-    threed.clear(arg0, layer_count, None, deps);
+    let layer_count = threed.read(ZETA_LAYER_COUNT_OFFSET) & 0xFFFF;
+    if layer_count > 0 {
+        threed.clear(arg0, layer_count, None, deps);
+    }
+}
+
+/// HLE for Ampere NVN2 `slot=0x16`: replaces MME2 `MME_DMA_READ_FIFOED` + CPU
+/// occlusion-query stall with hardware `SET_RENDER_ENABLE_A/B/C` (`Equal`/`NotEqual`)
+/// so `conditional_rendering` can arm zero-stall `VK_EXT_conditional_rendering`.
+fn conditional_render_compare<R: Renderer + 'static>(
+    arg0: i32,
+    fifo: &mut VecDeque<FifoWord>,
+    threed: &mut ThreeDClass<R>,
+    deps: &mut StateUpdaterDeps<'_, R>,
+) where
+    R::Program: 'static,
+{
+    let addr_hi = fetch_param(fifo).word;
+    let addr_lo = fetch_param(fifo).word;
+    let condition = match arg0 {
+        // `mme2_interpreter::load_pred` suppresses 'T' when `val != 0`, so Inst 7
+        // `[FFUU(R1)] R2 = XOR(R2, 1)` flips `R2` iff `R1 != 0` (`report0 != report1`):
+        // - `arg0 == 0` -> R2 becomes 1 (`Always`) when not equal (`Condition::NotEqual = 4`),
+        // - `arg0 == 1` -> R2 stays 1 (`Always`) when equal (`Condition::Equal = 3`).
+        0 => 4,
+        1 => 3,
+        other => other,
+    };
+    threed.write(RENDER_ENABLE_ADDRESS_HIGH_OFFSET, addr_hi, None, deps);
+    threed.write(RENDER_ENABLE_ADDRESS_LOW_OFFSET, addr_lo, None, deps);
+    threed.write(RENDER_ENABLE_CONDITION_OFFSET, condition, None, deps);
 }
 
 fn draw_arrays_instanced<R: Renderer + 'static>(

@@ -92,25 +92,32 @@ impl<T: SampledState> RingLifo<T> {
         RING_LIFO_HEADER_SIZE + RING_LIFO_ENTRIES * (SAMPLING_NUMBER_SIZE + T::OBJECT_SIZE)
     }
 
-    /// Serializes the ring (header + entries) into the start of `out`, which must
-    /// be at least [`Self::byte_size`] bytes.
+    /// Serializes the ring (entries first, then header) into the start of `out`,
+    /// which must be at least [`Self::byte_size`] bytes.
+    ///
+    /// Writing entries before publishing the updated `index`/`count` header
+    /// (separated by a release fence) ensures a concurrent guest CPU thread
+    /// reading live `MAP_SHARED` HID memory via `LDAR` never observes a zeroed
+    /// header (`count == 0`) or a partially-written sample.
     pub fn write_into(&self, out: &mut [u8]) {
-        let buffer_count = u64::try_from(RING_LIFO_ENTRIES).unwrap_or(0);
-        out[0..8].copy_from_slice(&0u64.to_le_bytes()); // unused
-        out[8..16].copy_from_slice(&buffer_count.to_le_bytes());
-        out[16..24].copy_from_slice(&u64::try_from(self.index).unwrap_or(0).to_le_bytes());
-        out[24..32].copy_from_slice(&u64::try_from(self.count).unwrap_or(0).to_le_bytes());
-
         let entry_size = SAMPLING_NUMBER_SIZE + T::OBJECT_SIZE;
         for (i, entry) in self.entries.iter().enumerate() {
             let base = RING_LIFO_HEADER_SIZE + i * entry_size;
+            entry.write_object(&mut out[base + 8..base + entry_size]);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             // The atomic header sampling number is the object's sampling number
             // SHIFTED LEFT BY ONE (C# `ISampledDataStruct.GetSamplingNumber`
             // returns `value << 1` since the SDK20/REV15 support commit); the
             // object then carries its own raw sampling number.
             out[base..base + 8].copy_from_slice(&(entry.sampling_number() << 1).to_le_bytes());
-            entry.write_object(&mut out[base + 8..base + entry_size]);
         }
+
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let buffer_count = u64::try_from(RING_LIFO_ENTRIES).unwrap_or(0);
+        out[0..8].copy_from_slice(&0u64.to_le_bytes()); // unused
+        out[8..16].copy_from_slice(&buffer_count.to_le_bytes());
+        out[16..24].copy_from_slice(&u64::try_from(self.index).unwrap_or(0).to_le_bytes());
+        out[24..32].copy_from_slice(&u64::try_from(self.count).unwrap_or(0).to_le_bytes());
     }
 }
 

@@ -20,7 +20,7 @@ const LOW_PASS_SCALE: f32 = 0.95;
 
 /// Delay-effect parameters (linear gains in `[0, 1]`, times in ms). Mirrors the
 /// float form of C# `DelayParameter`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DelayParameters {
     /// Channel count (1 = mono, 2 = stereo).
     pub channel_count: usize,
@@ -72,6 +72,7 @@ pub struct DelayEffect {
     feedback_cross_gain: f32,
     low_pass_feedback_gain: f32,
     low_pass_base_gain: f32,
+    use_new_channel_mapping: bool,
 }
 
 impl DelayEffect {
@@ -100,6 +101,7 @@ impl DelayEffect {
             feedback_cross_gain: 0.0,
             low_pass_feedback_gain: 0.0,
             low_pass_base_gain: 0.0,
+            use_new_channel_mapping: true,
         };
         effect.update_gains();
         effect
@@ -111,12 +113,23 @@ impl DelayEffect {
         self.params.channel_count
     }
 
+    /// Configures whether 5.1 surround uses REV11+ channel ordering
+    /// (`FL, FR, FC, LFE, RL, RR`) vs legacy pre-REV11 ordering (`FL, FR, RL, RR, FC, LFE`).
+    pub const fn set_new_channel_mapping(&mut self, use_new: bool) {
+        self.use_new_channel_mapping = use_new;
+    }
+
     /// Dynamically updates delay parameters (time, gains, spread, low-pass)
-    /// without clearing delay-line contents. Mirrors C# `DelayState.UpdateParameter`.
+    /// without clearing delay-line contents or resetting cursor phase unless
+    /// the delay length actually changes. Mirrors C# `DelayState.UpdateParameter`.
     pub fn update_parameter(&mut self, params: DelayParameters) {
+        let delay_changed = (params.delay_time_ms - self.params.delay_time_ms).abs() > f32::EPSILON
+            || params.sample_rate_khz != self.params.sample_rate_khz;
         self.params = params;
-        for line in &mut self.lines {
-            line.set_delay(params.delay_time_ms);
+        if delay_changed {
+            for line in &mut self.lines {
+                line.set_delay(params.delay_time_ms);
+            }
         }
         self.update_gains();
     }
@@ -225,31 +238,35 @@ impl DelayEffect {
                 input[ch] = channels[ch][i] * INTERNAL_GAIN;
                 delayed[ch] = self.lines[ch].read();
             }
-            // 5.1 (FL=0, FR=1, FC=2, LFE=3, RL=4, RR=5):
-            // FL/FR/RL/RR cross-spread with FC; LFE uses isolated mono feedback.
-            let pre = [
-                input[0].mul_add(
-                    in_gain,
-                    base.mul_add(delayed[0], cross * (delayed[2] + delayed[4])),
-                ),
-                input[1].mul_add(
-                    in_gain,
-                    base.mul_add(delayed[1], cross * (delayed[2] + delayed[5])),
-                ),
-                input[2].mul_add(
-                    in_gain,
-                    base.mul_add(delayed[2], cross * (delayed[0] + delayed[1])),
-                ),
-                input[3].mul_add(in_gain, raw_fb * delayed[3]),
-                input[4].mul_add(
-                    in_gain,
-                    base.mul_add(delayed[4], cross * (delayed[0] + delayed[5])),
-                ),
-                input[5].mul_add(
-                    in_gain,
-                    base.mul_add(delayed[5], cross * (delayed[1] + delayed[4])),
-                ),
-            ];
+            // 5.1 channel indices depend on REV11+ (`FL, FR, FC, LFE, RL, RR`) vs
+            // pre-REV11 (`FL, FR, RL, RR, FC, LFE`).
+            let (fc, lfe, rl, rr) = if self.use_new_channel_mapping {
+                (2, 3, 4, 5)
+            } else {
+                (4, 5, 2, 3)
+            };
+            let mut pre = [0.0f32; 6];
+            pre[0] = input[0].mul_add(
+                in_gain,
+                base.mul_add(delayed[0], cross * (delayed[fc] + delayed[rl])),
+            );
+            pre[1] = input[1].mul_add(
+                in_gain,
+                base.mul_add(delayed[1], cross * (delayed[fc] + delayed[rr])),
+            );
+            pre[fc] = input[fc].mul_add(
+                in_gain,
+                base.mul_add(delayed[fc], cross * (delayed[0] + delayed[1])),
+            );
+            pre[lfe] = input[lfe].mul_add(in_gain, raw_fb * delayed[lfe]);
+            pre[rl] = input[rl].mul_add(
+                in_gain,
+                base.mul_add(delayed[rl], cross * (delayed[0] + delayed[rr])),
+            );
+            pre[rr] = input[rr].mul_add(
+                in_gain,
+                base.mul_add(delayed[rr], cross * (delayed[1] + delayed[rl])),
+            );
             for ch in 0..6 {
                 self.low_pass_store(ch, pre[ch]);
                 channels[ch][i] =

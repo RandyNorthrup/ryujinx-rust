@@ -231,6 +231,29 @@ pub trait Mme2Target: IDeviceState {
     fn notify_dma_write(&mut self, _gpu_va: u64, _byte_len: u64) {}
 }
 
+/// Lazily populated per-PC decoded `MMEv2` instruction slot verified against
+/// the raw 96-bit word triple in O(1) without hashing the full 256 KiB macro RAM.
+#[derive(Clone, Copy)]
+struct DecodedMme2Slot {
+    valid: bool,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    inst: Mme2Inst,
+}
+
+impl Default for DecodedMme2Slot {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            w0: 0,
+            w1: 0,
+            w2: 0,
+            inst: Mme2Inst::decode(0, 0, 0),
+        }
+    }
+}
+
 /// Per-channel persistent `MMEv2` state shared across all macros on a GPU channel
 /// (both 3D subchannel 0 and Compute subchannel 1).
 pub struct Mme2SharedState {
@@ -246,10 +269,24 @@ pub struct Mme2SharedState {
     pub dma_read_fifo_count: u32,
     /// Last `GpuContext::gpu_write_epoch()` already synchronized for MME DMA reads.
     pub synced_gpu_write_epoch: u64,
+    /// Last `GpuContext::bda_write_epoch()` already synchronized for un-cached BDA DMA reads.
+    pub synced_bda_write_epoch: u64,
     /// Physical address ranges `[start, end)` already read back from `BufferCache`
     /// during `synced_gpu_write_epoch` (avoids redundant GPU readbacks across
     /// back-to-back per-draw MME visibility reads).
     pub flushed_pa_ranges: Vec<(u64, u64)>,
+    /// Lazily populated per-PC `Mme2Inst` decode cache indexed directly by `ip`
+    /// (O(1) verification against the 3 raw words, zero full-RAM hashing).
+    decoded_slots: Vec<DecodedMme2Slot>,
+    /// Reusable parameter load FIFO avoiding per-macro heap allocations.
+    scratch_load_queue: VecDeque<u32>,
+    /// Reusable scratch buffer for contiguous bulk DMA word reads.
+    scratch_dma_bytes: Vec<u8>,
+    /// Active GPU VA of a 12-byte GPU-written indirect compute dispatch grid
+    /// (`[grid_x, grid_y, grid_z]`) installed by NVN2 `slot=0x3a`
+    /// (`SetComputeIndirectGrid`), cleared automatically whenever MME2 DRAM
+    /// `0x20..=0x22` is overwritten by another macro.
+    indirect_grid_gpu_va: Option<u64>,
 }
 
 impl Default for Mme2SharedState {
@@ -269,7 +306,22 @@ impl Mme2SharedState {
             mem_addr_lo: 0,
             dma_read_fifo_count: 0,
             synced_gpu_write_epoch: 0,
+            synced_bda_write_epoch: 0,
             flushed_pa_ranges: Vec::new(),
+            decoded_slots: Vec::new(),
+            scratch_load_queue: VecDeque::with_capacity(64),
+            scratch_dma_bytes: Vec::new(),
+            indirect_grid_gpu_va: None,
+        }
+    }
+
+    /// Ensures `self.decoded_slots` has capacity for `total_insts` entries in O(1)
+    /// on steady-state calls.
+    #[inline]
+    fn ensure_decoded_slots(&mut self, total_insts: usize) {
+        if self.decoded_slots.len() < total_insts {
+            self.decoded_slots
+                .resize(total_insts, DecodedMme2Slot::default());
         }
     }
 
@@ -290,9 +342,36 @@ impl Mme2SharedState {
     /// Writes a word to MME Data RAM (ignores out-of-range indices).
     #[inline]
     pub fn dram_write(&mut self, idx: u32, val: u32) {
+        if matches!(idx, 0x20..=0x22) {
+            self.indirect_grid_gpu_va = None;
+        }
         if let Some(slot) = self.dram.get_mut(idx as usize) {
             *slot = val;
         }
+    }
+
+    /// Sets the indirect compute dispatch grid GPU VA (or `None` for CPU-written
+    /// grids) and stores the 3 fallback grid words in MME Data RAM `0x20..=0x22`.
+    #[inline]
+    pub fn set_indirect_grid(&mut self, gpu_va: Option<u64>, grid: [u32; 3]) {
+        self.dram[0x20] = grid[0];
+        self.dram[0x21] = grid[1];
+        self.dram[0x22] = grid[2];
+        self.indirect_grid_gpu_va = gpu_va;
+    }
+
+    /// Active 12-byte GPU-written indirect compute grid GPU VA, if any.
+    #[inline]
+    #[must_use]
+    pub const fn indirect_grid_gpu_va(&self) -> Option<u64> {
+        self.indirect_grid_gpu_va
+    }
+
+    /// Clears any pending GPU-written indirect compute dispatch grid VA after
+    /// the corresponding compute dispatch consumes it.
+    #[inline]
+    pub const fn clear_indirect_grid(&mut self) {
+        self.indirect_grid_gpu_va = None;
     }
 
     /// Handles `MMEv2` DMA method writes (`0x0550..=0x0574`).
@@ -327,22 +406,39 @@ impl Mme2SharedState {
                     target.sync_dma_read(base_va, (count as u64) * 4, self);
                 }
                 if let Some(mm) = memory {
-                    for i in 0..count {
-                        let dst = (self.dram_addr as usize).wrapping_add(i);
-                        if dst >= MME2_DRAM_COUNT {
-                            break;
+                    let start = self.dram_addr as usize;
+                    let max_words = count.min(MME2_DRAM_COUNT.saturating_sub(start));
+                    if max_words > 0 {
+                        let byte_len = max_words * 4;
+                        if self.scratch_dma_bytes.len() < byte_len {
+                            self.scratch_dma_bytes.resize(byte_len, 0);
                         }
-                        let va = base_va.wrapping_add((i as u64) * 4);
-                        let word = if mm.is_mapped(va) {
-                            // SAFETY: Verified mapped 32-bit word in GPU memory.
-                            unsafe { mm.read_val::<u32>(va, false) }
+                        let dst_bytes = &mut self.scratch_dma_bytes[..byte_len];
+                        // Fast path: if the entire span fits in a single mapped 4 KiB
+                        // page or contiguous range, read in bulk via `read_bytes_into`
+                        // instead of per-word `is_mapped` + `read_val`.
+                        let same_page =
+                            (base_va >> 12) == (base_va.wrapping_add(byte_len as u64 - 1) >> 12);
+                        if same_page && mm.is_mapped(base_va) {
+                            mm.read_bytes_into(base_va, dst_bytes, false);
+                            for (i, chunk) in dst_bytes.chunks_exact(4).enumerate() {
+                                self.dram[start + i] =
+                                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            }
                         } else {
-                            0
-                        };
-                        self.dram[dst] = word;
+                            for i in 0..max_words {
+                                let va = base_va.wrapping_add((i as u64) * 4);
+                                let word = if mm.is_mapped(va) {
+                                    // SAFETY: Verified mapped 32-bit word in GPU memory.
+                                    unsafe { mm.read_val::<u32>(va, false) }
+                                } else {
+                                    0
+                                };
+                                self.dram[start + i] = word;
+                            }
+                        }
                     }
                     if crate::frame_dump::is_active() {
-                        let start = self.dram_addr as usize;
                         let n = count.min(4).min(MME2_DRAM_COUNT.saturating_sub(start));
                         eprintln!(
                             "[frame-dump] MME_DMA_READ va={base_va:#x} dram={:#x} cnt={count} words={:#x?}",
@@ -664,8 +760,12 @@ pub fn execute_mme2(
         return;
     }
 
-    // Build parameter load queue: CALL_MME_MACRO arg0 first, followed by CALL_MME_DATA words.
-    let mut load_queue: VecDeque<u32> = VecDeque::with_capacity(fifo.len() + 1);
+    // Ensure per-PC decode slot table is sized once and reuse
+    // `shared.scratch_load_queue` across invocations (zero per-macro heap
+    // allocations and O(1) lazy instruction decoding with zero full-RAM hashing).
+    shared.ensure_decoded_slots(total_insts);
+    let mut load_queue = std::mem::take(&mut shared.scratch_load_queue);
+    load_queue.clear();
     load_queue.push_back(arg0 as u32);
     while let Some(word) = fifo.pop_front() {
         load_queue.push_back(word.word as u32);
@@ -682,11 +782,18 @@ pub fn execute_mme2(
         steps += 1;
 
         let base = exec.ip * 3;
-        let inst = Mme2Inst::decode(
-            code[base] as u32,
-            code[base + 1] as u32,
-            code[base + 2] as u32,
-        );
+        let w0 = code[base] as u32;
+        let w1 = code[base + 1] as u32;
+        let w2 = code[base + 2] as u32;
+        let slot = &mut shared.decoded_slots[exec.ip];
+        if !slot.valid || slot.w0 != w0 || slot.w1 != w1 || slot.w2 != w2 {
+            slot.w0 = w0;
+            slot.w1 = w1;
+            slot.w2 = w2;
+            slot.inst = Mme2Inst::decode(w0, w1, w2);
+            slot.valid = true;
+        }
+        let inst = slot.inst;
         exec.next_ip = exec.ip + 1;
 
         // Fetch LOAD0 / LOAD1 if referenced by any predicate, ALU, or output slot.
@@ -823,12 +930,16 @@ pub fn execute_mme2(
                     res = state.read(reg_byte_off) as u32;
                 }
                 alu_op::LOOP => {
+                    // Hardware Turing/Ampere MMEv2 uses a 16-bit loop counter (`x & 0xFFFF`);
+                    // e.g. NVN2 `ClearDepthStencil` feeds `STATE(0x48c)` (`Size3D` depth[15:0]
+                    // | non_layered[16]) directly into `LOOP` without masking bit 16.
+                    let count = x & 0xFFFF;
                     let span = usize::from(inst.imm[alu_idx]);
-                    if x == 0 {
+                    if count == 0 {
                         // Zero iterations: skip the loop body.
                         exec.next_ip = exec.ip.wrapping_add(span);
                     } else {
-                        exec.loop_count = x - 1;
+                        exec.loop_count = count - 1;
                         exec.loop_start = exec.ip;
                         exec.loop_end = exec.ip.saturating_add(span).saturating_sub(1);
                     }
@@ -918,6 +1029,9 @@ pub fn execute_mme2(
 
         exec.ip = exec.next_ip;
     }
+
+    load_queue.clear();
+    shared.scratch_load_queue = load_queue;
 }
 
 #[cfg(test)]

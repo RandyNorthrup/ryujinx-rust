@@ -114,12 +114,22 @@ pub fn start_with_prepared_vulkan(
             renderer.set_skip_draw_while_compiling(config.skip_draw_while_compiling);
             if config.enable_shader_cache {
                 if let (Some(cache_dir), Some(title_id)) = (&config.cache_dir, &config.title_id) {
-                    let pso_path = cache_dir
+                    let shader_dir = cache_dir
                         .join("games")
                         .join(title_id)
                         .join("cache")
-                        .join("shader")
-                        .join("vulkan_pso.bin");
+                        .join("shader");
+                    let pso_path = shader_dir.join("vulkan_pso.bin");
+                    let ver_path = shader_dir.join("vulkan_pso.ver");
+                    let expected_ver =
+                        ryujinx_graphics_gpu::shader::disk_cache::CODEGEN_VERSION.to_le_bytes();
+                    let ver_matches =
+                        std::fs::read(&ver_path).is_ok_and(|b| b.as_slice() == expected_ver);
+                    if !ver_matches {
+                        let _ = std::fs::remove_file(&pso_path);
+                        let _ = std::fs::create_dir_all(&shader_dir);
+                        let _ = std::fs::write(&ver_path, expected_ver);
+                    }
                     renderer.set_pipeline_cache_path(pso_path);
                 }
             }
@@ -138,7 +148,12 @@ pub fn start_with_prepared_vulkan(
             );
             let exec: Arc<dyn GpuExecutorHandle> = if backend_threading {
                 let hooks = renderer.direct_threading_hooks();
-                let threaded = ThreadedRenderer::from_existing_with_hooks(renderer, Some(hooks));
+                let res_hooks = renderer.direct_resource_hooks();
+                let threaded = ThreadedRenderer::from_existing_with_direct(
+                    renderer,
+                    Some(hooks),
+                    Some(res_hooks),
+                );
                 GpuExecutor::start_with_config(threaded, view, config)
             } else {
                 GpuExecutor::start_with_config(renderer, view, config)
@@ -481,6 +496,10 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             rep_ns as f64 / 1e6,
                         );
                     }
+                    if std::env::var_os("RYUJINX_DIAG_STATS").is_some() {
+                        context.dump_diag_stats();
+                        ryujinx_common::system_interop::dump_process_memory_diag();
+                    }
                 })
                 .expect("spawn GPU.MainThread")
         };
@@ -534,8 +553,9 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
             let _ = thread.join();
         }
         self.host1x.stop();
-        // Release channel contexts and process caches so `ShaderCache::drop`
-        // flushes all pending SPIR-V binaries through `BackgroundDiskCacheWriter`.
+        // Release channel processors held in GPFifoDevice queues + channel map so
+        // every channel drops cleanly and flushes diagnostics / shader caches.
+        self.device.clear_on_stop();
         self.channels.lock().clear();
         self.context.dispose();
     }

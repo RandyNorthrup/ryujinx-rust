@@ -175,18 +175,101 @@ impl SparseImageState {
     }
 }
 
+type BlitScratchEntry = (
+    u32,
+    u32,
+    vk::Format,
+    vk::Image,
+    gpu_allocator::vulkan::Allocation,
+);
+
 /// Shared ownership of a backing `VkImage` + allocation so child texture views
 /// (`create_view`) keep the underlying image alive even if the parent drops.
 struct ImageBacking {
     device: Arc<VulkanDevice>,
     image: vk::Image,
+    image_vk_format: vk::Format,
     allocation: Option<gpu_allocator::vulkan::Allocation>,
     sparse: Option<parking_lot::Mutex<SparseImageState>>,
     byte_weight: u64,
+    /// Cached scratch image for format-reinterpreted source views
+    /// (`image_vk_format != view.vk_format`) in `copy_to_region`, because
+    /// `vkCmdBlitImage` uses the backing `VkImage` format rather than the
+    /// `VkImageView` format (e.g. `A2B10G10R10_UNORM` view over a
+    /// `B10G11R11_UFLOAT` backing image).
+    src_blit_scratch: Mutex<Option<BlitScratchEntry>>,
+    /// Cached scratch image for format-reinterpreted destination views
+    /// (`image_vk_format != view.vk_format`) in `copy_to_region` (e.g. `UNORM`
+    /// over `SRGB` or `A2B10G10R10_UNORM` over `B10G11R11_UFLOAT`).
+    dst_blit_scratch: Mutex<Option<BlitScratchEntry>>,
+}
+
+impl ImageBacking {
+    fn get_or_alloc_blit_scratch(
+        &self,
+        is_dst: bool,
+        w: u32,
+        h: u32,
+        fmt: vk::Format,
+    ) -> Option<vk::Image> {
+        let slot = if is_dst {
+            &self.dst_blit_scratch
+        } else {
+            &self.src_blit_scratch
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needs_alloc = guard
+            .as_ref()
+            .is_none_or(|(ew, eh, ef, _, _)| *ew != w || *eh != h || *ef != fmt);
+        if needs_alloc {
+            if let Some((ow, oh, ofmt, oimg, oalloc)) = guard.take() {
+                let (_, _, obpb) = vk_format_block_info(ofmt);
+                self.device.defer_drop(
+                    DeferredResource::Image(oimg, Some(oalloc)),
+                    u64::from(ow) * u64::from(oh) * u64::from(obpb),
+                );
+            }
+            if let Ok((img, alloc)) = self.device.create_image_2d(
+                w,
+                h,
+                1,
+                vk::ImageType::TYPE_2D,
+                fmt,
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+                1,
+                1,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageCreateFlags::empty(),
+            ) {
+                let _ = self.device.transition_image_to_general(
+                    img,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageAspectFlags::COLOR,
+                    1,
+                    1,
+                );
+                *guard = Some((w, h, fmt, img, alloc));
+            }
+        }
+        guard.as_ref().map(|(_, _, _, img, _)| *img)
+    }
 }
 
 impl Drop for ImageBacking {
     fn drop(&mut self) {
+        for slot in [&self.src_blit_scratch, &self.dst_blit_scratch] {
+            if let Ok(mut scratch) = slot.lock() {
+                if let Some((w, h, fmt, img, alloc)) = scratch.take() {
+                    let (_, _, bpb) = vk_format_block_info(fmt);
+                    self.device.defer_drop(
+                        DeferredResource::Image(img, Some(alloc)),
+                        u64::from(w) * u64::from(h) * u64::from(bpb),
+                    );
+                }
+            }
+        }
         if self.image != vk::Image::null() {
             if let Some(sparse_mtx) = self.sparse.take() {
                 let state = sparse_mtx.into_inner();
@@ -768,9 +851,12 @@ impl VulkanTexture {
         let backing = Arc::new(ImageBacking {
             device: Arc::clone(&device),
             image,
+            image_vk_format: vk_format,
             allocation: None,
             sparse: Some(parking_lot::Mutex::new(sparse_state)),
             byte_weight: 0,
+            src_blit_scratch: Mutex::new(None),
+            dst_blit_scratch: Mutex::new(None),
         });
         Ok(Self {
             device,
@@ -946,9 +1032,12 @@ impl VulkanTexture {
         let backing = Arc::new(ImageBacking {
             device: Arc::clone(&device),
             image,
+            image_vk_format: vk_format,
             allocation: Some(allocation),
             sparse: None,
             byte_weight,
+            src_blit_scratch: Mutex::new(None),
+            dst_blit_scratch: Mutex::new(None),
         });
         Ok(Self {
             device,
@@ -1397,6 +1486,62 @@ impl VulkanTexture {
             Format::S8UintD24Unorm | Format::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
             _ => self.vk_format,
         };
+        // Fast batched multi-mip / multi-layer upload: emits ONE leading
+        // `old_layout -> TRANSFER_DST_OPTIMAL` barrier, ONE chunked staging copy,
+        // and ONE trailing `TRANSFER_DST_OPTIMAL -> GENERAL` barrier instead of
+        // `2 * levels * layers` full `ALL_COMMANDS` GPU stalls.
+        let needs_d24s8_split = matches!(
+            self.gal_format,
+            Format::S8UintD24Unorm | Format::D24UnormS8Uint
+        ) && self.vk_format == vk::Format::D32_SFLOAT_S8_UINT;
+        if !needs_d24s8_split {
+            type UploadSlice<'a> = (u32, u32, i32, u32, u32, u32, &'a [u8]);
+            let mut slices: Vec<UploadSlice<'_>> =
+                Vec::with_capacity((self.levels * self.layers) as usize);
+            let mut offset = 0usize;
+            for level in 0..self.levels {
+                let w = (self.width >> level).max(1);
+                let h = (self.height >> level).max(1);
+                let d = (self.depth >> level).max(1);
+                let slice_len =
+                    vk_format_aligned_image_byte_size(guest_vk_fmt, w, h) * (d as usize);
+                for layer in 0..self.layers {
+                    if offset + slice_len > pixels.len() {
+                        break;
+                    }
+                    let arr_layer = if self.is_3d_image {
+                        0
+                    } else {
+                        self.base_layer + layer
+                    };
+                    slices.push((
+                        self.base_level + level,
+                        arr_layer,
+                        base_z_off,
+                        w,
+                        h,
+                        d,
+                        &pixels[offset..offset + slice_len],
+                    ));
+                    offset += slice_len;
+                }
+            }
+            if !slices.is_empty() {
+                let final_layout = self.device.upload_image_subresources_batch(
+                    self.image,
+                    initial_layout,
+                    self.aspect,
+                    self.vk_format,
+                    self.base_level,
+                    self.levels,
+                    if self.is_3d_image { 0 } else { self.base_layer },
+                    if self.is_3d_image { 1 } else { self.layers },
+                    &slices,
+                )?;
+                *self.layout.lock().expect("layout lock") = final_layout;
+                return Ok(());
+            }
+        }
         let mut final_layout = initial_layout;
         let mut offset = 0usize;
         for level in 0..self.levels {
@@ -1918,8 +2063,20 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         }
 
         // Exact 1:1 non-flipped same-format copies can use `vkCmdCopyImage`,
-        // which works for MSAA-to-MSAA, compressed, integer, and depth/stencil.
-        if is_one_to_one && self.vk_format == dest.vk_format {
+        // which works for MSAA-to-MSAA, compressed, integer, depth/stencil,
+        // and same-texel-size format-reinterpreted views.
+        let src_img_fmt = self
+            .backing
+            .as_ref()
+            .map_or(self.vk_format, |b| b.image_vk_format);
+        let dst_img_fmt = dest
+            .backing
+            .as_ref()
+            .map_or(dest.vk_format, |b| b.image_vk_format);
+        if is_one_to_one
+            && self.vk_format == dest.vk_format
+            && vk_format_block_info(src_img_fmt) == vk_format_block_info(dst_img_fmt)
+        {
             let w = u32::try_from(src_ext[2] - src_ext[0]).unwrap_or(1);
             let h = u32::try_from(src_ext[3] - src_ext[1]).unwrap_or(1);
             self.device
@@ -1987,8 +2144,96 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             && src_props
                 .optimal_tiling_features
                 .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
-        self.device
-            .blit_image(
+        // `vkCmdBlitImage` always uses each `VkImage`'s creation format rather
+        // than the `VkImageView` format. Whenever `src` or `dest` is a
+        // format-reinterpreted view (e.g. `A2B10G10R10_UNORM` over a
+        // `B10G11R11_UFLOAT` backing image, or `UNORM` over `SRGB`), stage the
+        // raw bits through a cached scratch `VkImage` created with the view's
+        // format via `vkCmdCopyImage` so `vkCmdBlitImage` filters and converts
+        // using the exact guest view format.
+        let src_reinterpreted = self.aspect == vk::ImageAspectFlags::COLOR
+            && self.backing.as_ref().is_some_and(|b| {
+                b.image_vk_format != self.vk_format
+                    && vk_format_block_info(b.image_vk_format)
+                        == vk_format_block_info(self.vk_format)
+            });
+        let dst_reinterpreted = dest.aspect == vk::ImageAspectFlags::COLOR
+            && dest.backing.as_ref().is_some_and(|b| {
+                b.image_vk_format != dest.vk_format
+                    && vk_format_block_info(b.image_vk_format)
+                        == vk_format_block_info(dest.vk_format)
+            });
+
+        let (blit_src, blit_src_ext) = if src_reinterpreted {
+            let sx = src_ext[0].min(src_ext[2]);
+            let sy = src_ext[1].min(src_ext[3]);
+            let sw = (src_ext[2] - src_ext[0]).unsigned_abs().max(1);
+            let sh = (src_ext[3] - src_ext[1]).unsigned_abs().max(1);
+            self.backing
+                .as_ref()
+                .and_then(|b| b.get_or_alloc_blit_scratch(false, sw, sh, self.vk_format))
+                .map_or_else(
+                    || {
+                        (
+                            (
+                                self.image,
+                                self.current_layout(),
+                                self.aspect,
+                                self.base_level,
+                                s_arr,
+                                s_z,
+                            ),
+                            src_ext,
+                        )
+                    },
+                    |scratch_img| {
+                        self.device
+                            .copy_image_region(
+                                (
+                                    self.image,
+                                    self.current_layout(),
+                                    self.aspect,
+                                    self.base_level,
+                                    s_arr,
+                                    sx,
+                                    sy,
+                                    s_z,
+                                ),
+                                (
+                                    scratch_img,
+                                    vk::ImageLayout::GENERAL,
+                                    vk::ImageAspectFlags::COLOR,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                ),
+                                sw,
+                                sh,
+                                1,
+                            )
+                            .expect("VulkanTexture::copy_to_region src reinterpret copy");
+                        (
+                            (
+                                scratch_img,
+                                vk::ImageLayout::GENERAL,
+                                vk::ImageAspectFlags::COLOR,
+                                0,
+                                0,
+                                0,
+                            ),
+                            [
+                                src_ext[0] - sx,
+                                src_ext[1] - sy,
+                                src_ext[2] - sx,
+                                src_ext[3] - sy,
+                            ],
+                        )
+                    },
+                )
+        } else {
+            (
                 (
                     self.image,
                     self.current_layout(),
@@ -1997,6 +2242,87 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                     s_arr,
                     s_z,
                 ),
+                src_ext,
+            )
+        };
+
+        if dst_reinterpreted {
+            let bw = (dst_ext[2] - dst_ext[0]).unsigned_abs().max(1);
+            let bh = (dst_ext[3] - dst_ext[1]).unsigned_abs().max(1);
+            let dx = dst_ext[0].min(dst_ext[2]);
+            let dy = dst_ext[1].min(dst_ext[3]);
+            if let Some(scratch_img) = dest
+                .backing
+                .as_ref()
+                .and_then(|b| b.get_or_alloc_blit_scratch(true, bw, bh, dest.vk_format))
+            {
+                let width_i = i32::try_from(bw).unwrap_or(i32::MAX);
+                let height_i = i32::try_from(bh).unwrap_or(i32::MAX);
+                let scratch_ext = [
+                    if dst_ext[0] <= dst_ext[2] { 0 } else { width_i },
+                    if dst_ext[1] <= dst_ext[3] {
+                        0
+                    } else {
+                        height_i
+                    },
+                    if dst_ext[0] <= dst_ext[2] { width_i } else { 0 },
+                    if dst_ext[1] <= dst_ext[3] {
+                        height_i
+                    } else {
+                        0
+                    },
+                ];
+                self.device
+                    .blit_image(
+                        blit_src,
+                        (
+                            scratch_img,
+                            vk::ImageLayout::GENERAL,
+                            vk::ImageAspectFlags::COLOR,
+                            0,
+                            0,
+                            0,
+                        ),
+                        blit_src_ext,
+                        scratch_ext,
+                        allow_linear,
+                    )
+                    .expect("VulkanTexture::copy_to_region dst reinterpret blit");
+                self.device
+                    .copy_image_region(
+                        (
+                            scratch_img,
+                            vk::ImageLayout::GENERAL,
+                            vk::ImageAspectFlags::COLOR,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ),
+                        (
+                            dest.image,
+                            dest.current_layout(),
+                            dest.aspect,
+                            dest.base_level,
+                            d_arr,
+                            dx,
+                            dy,
+                            d_z,
+                        ),
+                        bw,
+                        bh,
+                        1,
+                    )
+                    .expect("VulkanTexture::copy_to_region dst reinterpret copy");
+                self.set_layout(vk::ImageLayout::GENERAL);
+                dest.set_layout(vk::ImageLayout::GENERAL);
+                return;
+            }
+        }
+        self.device
+            .blit_image(
+                blit_src,
                 (
                     dest.image,
                     dest.current_layout(),
@@ -2005,13 +2331,81 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                     d_arr,
                     d_z,
                 ),
-                src_ext,
+                blit_src_ext,
                 dst_ext,
                 allow_linear,
             )
             .expect("VulkanTexture::copy_to_region");
         self.set_layout(vk::ImageLayout::GENERAL);
         dest.set_layout(vk::ImageLayout::GENERAL);
+    }
+
+    fn copy_to_region_srgb_to_linear(
+        &self,
+        dest: &Self,
+        src_region: ryujinx_graphics_gal::types::Extents2D,
+        dst_region: ryujinx_graphics_gal::types::Extents2D,
+        linear_filter: bool,
+    ) {
+        let src_w = i32::try_from(self.width).unwrap_or(i32::MAX);
+        let src_h = i32::try_from(self.height).unwrap_or(i32::MAX);
+        let dst_w = i32::try_from(dest.width).unwrap_or(i32::MAX);
+        let dst_h = i32::try_from(dest.height).unwrap_or(i32::MAX);
+        let full_non_flipped = src_region.x1 == 0
+            && src_region.y1 == 0
+            && src_region.x2 == src_w
+            && src_region.y2 == src_h
+            && dst_region.x1 == 0
+            && dst_region.y1 == 0
+            && dst_region.x2 == dst_w
+            && dst_region.y2 == dst_h;
+        let dst_feats = self.device.optimal_tiling_features(dest.vk_format);
+        let can_compute = self.image != vk::Image::null()
+            && dest.image != vk::Image::null()
+            && full_non_flipped
+            && self.aspect == vk::ImageAspectFlags::COLOR
+            && dest.aspect == vk::ImageAspectFlags::COLOR
+            && self.samples == vk::SampleCountFlags::TYPE_1
+            && dest.samples == vk::SampleCountFlags::TYPE_1
+            && self.view_type == vk::ImageViewType::TYPE_2D
+            && dest.view_type == vk::ImageViewType::TYPE_2D
+            && dest.image_usage.contains(vk::ImageUsageFlags::STORAGE)
+            && dst_feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+            && self
+                .device
+                .shader_storage_image_write_without_format_supported();
+        if !can_compute {
+            self.copy_to_region(dest, src_region, dst_region, linear_filter);
+            return;
+        }
+        let (s_arr, _) = self.resolve_slice_layer_z(0, 0);
+        let (d_arr, _) = dest.resolve_slice_layer_z(0, 0);
+        let src_view = self.sampled_view();
+        let dst_view = dest.storage_view();
+        if crate::msaa_copy::blit_srgb_to_linear(
+            &self.device,
+            self.image,
+            self.current_layout(),
+            src_view,
+            self.base_level,
+            s_arr,
+            self.is_3d_image,
+            dest.image,
+            dest.current_layout(),
+            dst_view,
+            dest.base_level,
+            d_arr,
+            dest.is_3d_image,
+            dest.width,
+            dest.height,
+        )
+        .is_ok()
+        {
+            self.set_layout(vk::ImageLayout::GENERAL);
+            dest.set_layout(vk::ImageLayout::GENERAL);
+        } else {
+            self.copy_to_region(dest, src_region, dst_region, linear_filter);
+        }
     }
 
     fn copy_to_buffer(
@@ -3360,5 +3754,101 @@ mod tests {
                 "depth pixel {i}: expected {exp_f}, got {got_f}"
             );
         }
+    }
+
+    #[test]
+    fn copy_to_region_preserves_reinterpreted_view_and_srgb_to_linear() {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, Texture, TextureCreateInfo,
+            types::Extents2D,
+        };
+        let Ok(device) = VulkanDevice::new() else {
+            return;
+        };
+        let device = Arc::new(device);
+
+        // Backing image created as R11G11B10Float (like Splatoon Raiders PASS #22),
+        // then reinterpreted through an R10G10B10A2Unorm view (like PASS #71).
+        let backing_info = TextureCreateInfo {
+            width: 8,
+            height: 8,
+            depth: 1,
+            levels: 1,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::R11G11B10Float,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2D,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        let view_info = TextureCreateInfo {
+            format: Format::R10G10B10A2Unorm,
+            ..backing_info
+        };
+        let dst_info = TextureCreateInfo {
+            width: 12,
+            height: 12,
+            format: Format::R10G10B10A2Unorm,
+            ..backing_info
+        };
+
+        let src_backing = VulkanTexture::from_create_info(Arc::clone(&device), &backing_info)
+            .expect("create R11G11B10Float backing");
+        let src_view = src_backing.create_view(view_info, 0, 0);
+        let dst_blit = VulkanTexture::from_create_info(Arc::clone(&device), &dst_info)
+            .expect("create dst_blit");
+        let dst_srgb = VulkanTexture::from_create_info(Arc::clone(&device), &dst_info)
+            .expect("create dst_srgb");
+
+        // Pack A2B10G10R10 pixel: R=0.50 (512), G=0.03 (31), B=0.25 (256), A=1.0 (3).
+        let packed: u32 = (3 << 30) | (256 << 20) | (31 << 10) | 512;
+        let mut raw = Vec::with_capacity(8 * 8 * 4);
+        for _ in 0..64 {
+            raw.extend_from_slice(&packed.to_le_bytes());
+        }
+        src_view.set_data(raw);
+
+        // 1) Scaled `copy_to_region` must interpret `src_view` as R10G10B10A2Unorm,
+        // NOT as the backing R11G11B10Float (which would solarize R/B to 1.0!).
+        src_view.copy_to_region(
+            &dst_blit,
+            Extents2D::new(0, 0, 8, 8),
+            Extents2D::new(0, 0, 12, 12),
+            true,
+        );
+        let blit_bytes = dst_blit.get_data();
+        assert_eq!(blit_bytes.len(), 12 * 12 * 4);
+        let bw = u32::from_le_bytes(blit_bytes[0..4].try_into().unwrap());
+        let br = f32::from(u16::try_from(bw & 0x3ff).unwrap()) / 1023.0;
+        let bg = f32::from(u16::try_from((bw >> 10) & 0x3ff).unwrap()) / 1023.0;
+        let bb = f32::from(u16::try_from((bw >> 20) & 0x3ff).unwrap()) / 1023.0;
+        assert!((br - 512.0 / 1023.0).abs() < 0.01, "blit R={br}");
+        assert!((bg - 31.0 / 1023.0).abs() < 0.01, "blit G={bg}");
+        assert!((bb - 256.0 / 1023.0).abs() < 0.01, "blit B={bb}");
+
+        // 2) Scaled `copy_to_region_srgb_to_linear` must decode IEEE sRGB -> Linear:
+        //    R=0.5005 -> ((0.5005+0.055)/1.055)^2.4 = 0.2145
+        //    G=0.0303 -> 0.0303 / 12.92 = 0.00234
+        //    B=0.2502 -> ((0.2502+0.055)/1.055)^2.4 = 0.0509
+        src_view.copy_to_region_srgb_to_linear(
+            &dst_srgb,
+            Extents2D::new(0, 0, 8, 8),
+            Extents2D::new(0, 0, 12, 12),
+            true,
+        );
+        let lin_bytes = dst_srgb.get_data();
+        assert_eq!(lin_bytes.len(), 12 * 12 * 4);
+        let lw = u32::from_le_bytes(lin_bytes[0..4].try_into().unwrap());
+        let lr = f32::from(u16::try_from(lw & 0x3ff).unwrap()) / 1023.0;
+        let lg = f32::from(u16::try_from((lw >> 10) & 0x3ff).unwrap()) / 1023.0;
+        let lb = f32::from(u16::try_from((lw >> 20) & 0x3ff).unwrap()) / 1023.0;
+        assert!((lr - 0.2145).abs() < 0.005, "srgb->lin R={lr}");
+        assert!((lg - 0.00234).abs() < 0.005, "srgb->lin G={lg}");
+        assert!((lb - 0.0509).abs() < 0.005, "srgb->lin B={lb}");
     }
 }

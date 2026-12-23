@@ -281,6 +281,34 @@ impl BufferCache {
         self.buffers_modified_callback = Some(cb);
     }
 
+    /// Print a live `BufferCache` breakdown to stderr (`RYUJINX_DIAG_STATS=1`).
+    pub fn dump_diag_stats(&self) {
+        let all = self.buffers.find_overlaps(0, u64::MAX);
+        let mut total_bytes = 0u64;
+        let mut largest: Vec<(u64, u64)> = Vec::new();
+        for b in &all {
+            let sz = b.size();
+            total_bytes = total_bytes.saturating_add(sz);
+            if sz >= 4 * 1024 * 1024 {
+                largest.push((sz, b.address()));
+            }
+        }
+        largest.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let top: Vec<String> = largest
+            .iter()
+            .take(10)
+            .map(|(sz, addr)| format!("{addr:#x}:{}MiB", sz / (1024 * 1024)))
+            .collect();
+        eprintln!(
+            "[diag-buf] phys_bufs={} total={}MiB | multi_range={}({}MiB) | top=[{}]",
+            all.len(),
+            total_bytes / (1024 * 1024),
+            self.multi_range_entries.len(),
+            self.multi_range_total_bytes / (1024 * 1024),
+            top.join(", "),
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Unmap handler
     // -----------------------------------------------------------------------
@@ -381,7 +409,35 @@ impl BufferCache {
         }
 
         // TODO: use VirtualRangeCache when wired into MemoryManager.
-        let range = memory_manager.get_physical_regions(gpu_va, size);
+        let mut range = memory_manager.get_physical_regions(gpu_va, size);
+
+        // Trim trailing `PTE_UNMAPPED` sub-ranges (common on Maxwell/Ampere
+        // 64 MiB unknown-size SSBO bindings). Keeping a trailing unmapped tail
+        // prevents sparse binding whenever the last mapped page ends on a 4 KiB
+        // boundary and forces 64 MiB stitched buffer allocations + copies;
+        // Vulkan `robustBufferAccess` already returns 0 for OOB reads and drops
+        // OOB writes identically to hardware.
+        if range.count() > 1 {
+            let mut mapped_len = range.count();
+            while mapped_len > 0 && range.get_sub_range(mapped_len - 1).address() == PTE_UNMAPPED {
+                mapped_len -= 1;
+            }
+            if mapped_len == 0 {
+                return MultiRange::single(PTE_UNMAPPED, size);
+            }
+            if mapped_len < range.count() {
+                range = if mapped_len == 1 {
+                    let sub = range.get_sub_range(0);
+                    MultiRange::single(sub.address(), sub.size())
+                } else {
+                    let mut subs = Vec::with_capacity(mapped_len);
+                    for i in 0..mapped_len {
+                        subs.push(range.get_sub_range(i));
+                    }
+                    MultiRange::new(subs)
+                };
+            }
+        }
 
         self.create_buffer_from_range(&range, stage);
 
@@ -490,7 +546,11 @@ impl BufferCache {
 
         let seq = self.multi_range_use_seq.fetch_add(1, Ordering::Relaxed);
 
-        if !can_use_sparse && range.total_size() >= 16 * 1024 * 1024 {
+        static MRB_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !can_use_sparse
+            && range.total_size() >= 16 * 1024 * 1024
+            && *MRB_TRACE.get_or_init(|| std::env::var_os("RYUJINX_MRB_TRACE").is_some())
+        {
             static FALLBACK_LOG: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
             let n = FALLBACK_LOG.fetch_add(1, Ordering::Relaxed) + 1;
@@ -506,8 +566,12 @@ impl BufferCache {
                     };
                     (!ok).then_some((i, s.address(), s.size()))
                 });
+                let sub1 = (range.count() > 1).then(|| {
+                    let s = range.get_sub_range(1);
+                    (s.address() == PTE_UNMAPPED, s.address(), s.size())
+                });
                 eprintln!(
-                    "[mrb-fallback] #{n} stage={stage:?} supports_sparse={} total={}MiB count={} bad={bad:?}",
+                    "[mrb-fallback] #{n} stage={stage:?} supports_sparse={} total={}MiB count={} bad={bad:?} sub1={sub1:?}",
                     self.context.supports_sparse_buffer(),
                     range.total_size() / (1024 * 1024),
                     range.count()
@@ -744,7 +808,7 @@ impl BufferCache {
             .map(MultiRangeBufferRef::into_inner)?;
         found.touch(self.multi_range_use_seq.fetch_add(1, Ordering::Relaxed));
 
-        if write && !self.context.supports_sparse_buffer() {
+        if write && !found.is_sparse() {
             let seq = self
                 .virtual_modified_sequence
                 .fetch_add(1, Ordering::AcqRel)
@@ -1419,6 +1483,40 @@ impl BufferCache {
     // Copy / clear
     // -----------------------------------------------------------------------
 
+    /// Resolve or allocate a contiguous host buffer covering `[dst_va, dst_va + size)`
+    /// as the target of a GPU-side transfer (e.g. batched `vkCmdCopyImageToBuffer`
+    /// from `DmaClass`), returning `(physical_address, owning_buffer, host_range)`.
+    /// Returns `None` if `dst_va` is unmapped or spans multiple non-contiguous
+    /// physical pages.
+    pub fn prepare_copy_dst_buffer_gpu_va(
+        &mut self,
+        memory_manager: &MemoryManager,
+        dst_va: u64,
+        size: u64,
+    ) -> Option<(u64, Arc<Buffer>, BufferRange)> {
+        if size == 0 || size > i32::MAX as u64 {
+            return None;
+        }
+        let dst_range = self.translate_and_create_multi_buffers_physical_only(
+            memory_manager,
+            dst_va,
+            size,
+            BufferStage::Copy,
+        );
+        if dst_range.count() != 1 {
+            return None;
+        }
+        let sub = dst_range.get_sub_range(0);
+        let dst_addr = sub.address();
+        if dst_addr == PTE_UNMAPPED || sub.size() < size {
+            return None;
+        }
+        let dst_buf = self.get_buffer(dst_addr, size, BufferStage::Copy, false);
+        let dst_offset = dst_addr.checked_sub(dst_buf.address())?;
+        let range = BufferRange::new(dst_buf.handle(), dst_offset as i32, size as i32);
+        Some((dst_addr, dst_buf, range))
+    }
+
     /// GPU-side copy between two GPU virtual address ranges (handles both
     /// contiguous and multi-range physical mappings).
     ///
@@ -1564,21 +1662,23 @@ impl BufferCache {
                 .clear_buffer(buf.handle(), offset, sub.size() as i32, value);
             buf.clear_modified(sub.address(), sub.size());
 
-            // Mirror C# `FillTrackedResource(..., ResourceKind.Buffer)` by filling guest RAM.
+            // Mirror C# `FillTrackedResource(..., ResourceKind.Buffer)` by filling guest RAM
+            // using a stack 16 KiB chunk buffer (zero heap allocations for multi-MiB clears).
+            const CHUNK_BYTES: usize = 16_384;
             let len = sub.size() as usize;
-            if len <= 16_384 {
-                let mut stack_buf = [0u8; 16_384];
-                for chunk in stack_buf[..len].chunks_exact_mut(4) {
+            let mut stack_buf = [0u8; CHUNK_BYTES];
+            let chunk_init = len.min(CHUNK_BYTES);
+            if value != 0 {
+                for chunk in stack_buf[..chunk_init].chunks_exact_mut(4) {
                     chunk.copy_from_slice(&fill_bytes);
                 }
+            }
+            let mut written = 0usize;
+            while written < len {
+                let n = (len - written).min(CHUNK_BYTES);
                 self.physical_memory
-                    .write_untracked(sub.address(), &stack_buf[..len]);
-            } else {
-                let mut filled = vec![0u8; len];
-                for chunk in filled.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&fill_bytes);
-                }
-                self.physical_memory.write_untracked(sub.address(), &filled);
+                    .write_untracked(sub.address() + written as u64, &stack_buf[..n]);
+                written += n;
             }
             buf.copy_to_dependant_virtual_buffers(sub.address(), sub.size());
         }
@@ -1641,11 +1741,18 @@ impl BufferCache {
             .collect()
     }
 
-    /// Synchronizes CPU-dirty pages across all cached physical buffers (O(1) per
-    /// clean buffer) so `PhysicalStorageBuffer64` BDA reads observe up-to-date data.
+    /// Synchronizes CPU-dirty pages across all cached physical buffers (zero
+    /// heap allocations when clean) so `PhysicalStorageBuffer64` BDA reads
+    /// observe up-to-date data.
     pub fn synchronize_dirty_buffers(&self) {
-        for buf_ref in self.buffers.to_vec() {
+        let mut dirty: Vec<Arc<Buffer>> = Vec::new();
+        self.buffers.for_each(|buf_ref| {
             let buf = buf_ref.inner();
+            if buf.has_pending_cpu_sync() {
+                dirty.push(Arc::clone(buf));
+            }
+        });
+        for buf in dirty {
             buf.synchronize_memory(buf.address(), buf.size());
         }
     }

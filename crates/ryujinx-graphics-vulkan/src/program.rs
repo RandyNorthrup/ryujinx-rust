@@ -508,6 +508,7 @@ impl VulkanProgram {
                     device.descriptor_partially_bound_supported(),
                     device.descriptor_variable_count_supported(),
                     device.max_push_descriptors(),
+                    device.non_uab_descriptor_limits(),
                 )?)
             }
         } else {
@@ -581,6 +582,17 @@ impl Program for VulkanProgram {
 
     fn ubo_used_sizes(&self) -> Option<&[u32]> {
         Some(&self.ubo_used_sizes[..])
+    }
+
+    fn prewarm_compute_pipeline(&self) {
+        let Some(comp_mod) = self.module_for(ShaderStage::Compute) else {
+            return;
+        };
+        let Some(ref layout_entry) = self.layout_entry else {
+            return;
+        };
+        self.device
+            .prewarm_compute_pipeline(self.id, comp_mod, layout_entry.pipeline_layout);
     }
 
     fn as_any(&self) -> &dyn core::any::Any {

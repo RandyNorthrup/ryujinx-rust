@@ -1882,7 +1882,7 @@ impl EmitterContext {
             let omap_targets = self.definitions.omap_targets;
 
             if self.definitions.omap_depth {
-                let depth_reg = (omap_targets as u32).count_ones() as i32 + 1;
+                let depth_reg = super::translator_context::depth_output_register(omap_targets);
                 let src = register(depth_reg, RegisterType::Gpr);
                 self.store_io(
                     StorageKind::Output,

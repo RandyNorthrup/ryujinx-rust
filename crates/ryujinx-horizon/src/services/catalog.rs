@@ -515,6 +515,8 @@ pub mod prepo_command {
     pub const SAVE_REPORT_V21: u32 = 10106;
     /// `SaveReportWithUser` (21.0.0+).
     pub const SAVE_REPORT_WITH_USER_V21: u32 = 10107;
+    /// Switch 2 (`Ounce`) `SaveReportWithBuffer` (`22.0.0+`).
+    pub const SAVE_REPORT_V22: u32 = 10500;
     /// Backwards-compatible alias for [`SAVE_REPORT_WITH_USER_OLD`].
     pub const SAVE_REPORT: u32 = 10101;
     /// Backwards-compatible alias for [`SAVE_REPORT_V6`].
@@ -576,6 +578,7 @@ impl IpcService for Prepo {
             | prepo_command::SAVE_REPORT_WITH_USER_V10
             | prepo_command::SAVE_REPORT_V21
             | prepo_command::SAVE_REPORT_WITH_USER_V21
+            | prepo_command::SAVE_REPORT_V22
             | prepo_command::SAVE_SYSTEM_REPORT
             | prepo_command::SAVE_SYSTEM_REPORT_WITH_USER => {
                 self.reports += 1;

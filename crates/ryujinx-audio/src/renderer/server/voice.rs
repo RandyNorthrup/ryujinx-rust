@@ -40,6 +40,10 @@ pub struct VoiceServerState {
     pub pitch: f32,
     /// Output volume.
     pub volume: f32,
+    /// Previous frame's output volume (for click-free sample-by-sample ramping).
+    pub prev_volume: f32,
+    /// Whether `prev_volume` has been initialized for this voice playback.
+    pub prev_volume_initialized: bool,
     /// Target mix id (`-1` = none).
     pub mix_id: i32,
     /// Target splitter id (`u32::MAX` = none).
@@ -76,6 +80,14 @@ pub struct VoiceServerState {
     /// across 5 ms render frames so only the current frame's samples are read
     /// and decoded from guest memory.
     pub adpcm_contexts: [AdpcmLoopContext; CHANNEL_COUNT_MAX],
+    /// Trailing 4 decoded source samples per channel carried across 5 ms render
+    /// frames as lookbehind history for 4-tap / 8-tap polyphase SRC (eliminates
+    /// 200 Hz frame-boundary clicks on resampled voices).
+    pub resampler_history: [[i16; 4]; CHANNEL_COUNT_MAX],
+    /// Last rendered post-volume sample per channel for zero-pop stop/underrun depop.
+    pub last_output_sample: [f32; CHANNEL_COUNT_MAX],
+    /// Pending depop impulse amplitude per channel injected into target mix on stop/starve.
+    pub pending_depop: [f32; CHANNEL_COUNT_MAX],
 }
 
 impl VoiceServerState {
@@ -86,6 +98,7 @@ impl VoiceServerState {
     /// Mirrors `VoiceInfo.UpdateParameters` + `UpdateWaveBuffers`.
     pub fn update(&mut self, parameter: &VoiceInParameter) {
         let prev_play_state = self.play_state;
+        let had_valid_buffers = self.wave_buffer_valid.iter().any(|&v| v);
         if parameter.is_new {
             self.played_sample_count = 0;
             self.played_wave_buffers_count = 0;
@@ -100,9 +113,36 @@ impl VoiceServerState {
             }
             self.biquad_states = [[BiquadState::default(); 2]; CHANNEL_COUNT_MAX];
             self.adpcm_contexts = [AdpcmLoopContext::default(); CHANNEL_COUNT_MAX];
+            self.resampler_history = [[0; 4]; CHANNEL_COUNT_MAX];
+            self.last_output_sample = [0.0; CHANNEL_COUNT_MAX];
+            self.pending_depop = [0.0; CHANNEL_COUNT_MAX];
+            self.prev_volume = parameter.volume;
+            self.prev_volume_initialized = true;
         }
         if parameter.reset_voice_drop_flag {
             self.voice_drop_flag = false;
+        }
+
+        // Restarting a previously stopped voice without `is_new` must resync
+        // the ring read cursor to the guest's `wave_buffers_index` when no
+        // prior buffers remain active, otherwise playback stays stuck on a
+        // consumed slot.
+        if !parameter.is_new
+            && prev_play_state == PlayState::Stop
+            && parameter.play_state == PlayState::Start
+            && !had_valid_buffers
+        {
+            let start_idx =
+                usize::try_from(parameter.wave_buffers_index).unwrap_or(0) % WAVE_BUFFER_COUNT;
+            for pb in &mut self.playback {
+                pb.buffer_index = start_idx;
+                pb.offset = 0;
+                pb.loops_done = 0;
+                pb.fraction = 0.0;
+            }
+            self.resampler_history = [[0; 4]; CHANNEL_COUNT_MAX];
+            self.prev_volume = parameter.volume;
+            self.prev_volume_initialized = true;
         }
 
         self.in_use = parameter.in_use;
@@ -112,6 +152,10 @@ impl VoiceServerState {
         self.channel_count = parameter.channel_count;
         self.pitch = parameter.pitch;
         self.volume = parameter.volume;
+        if !self.prev_volume_initialized {
+            self.prev_volume = parameter.volume;
+            self.prev_volume_initialized = true;
+        }
         self.mix_id = parameter.mix_id;
         self.splitter_id = parameter.splitter_id;
         self.biquad_filters = parameter.effective_biquad_filters();
@@ -122,13 +166,12 @@ impl VoiceServerState {
         self.src_quality = parameter.src_quality;
 
         // Latch newly submitted wave buffers (guest clears `sent_to_server`
-        // when pushing a new or refilled slot into the 4-entry ring).
+        // when pushing a new or refilled slot into the 4-entry ring). Also
+        // accept zero-size `is_end_of_stream` sentinel buffers so games
+        // waiting on `played_wave_buffers_count` never stall.
         for (i, in_wb) in parameter.wave_buffers.iter().enumerate() {
-            if !in_wb.sent_to_server
-                && !self.wave_buffer_valid[i]
-                && in_wb.address != 0
-                && in_wb.size != 0
-            {
+            let valid_payload = (in_wb.address != 0 && in_wb.size != 0) || in_wb.is_end_of_stream;
+            if !in_wb.sent_to_server && !self.wave_buffer_valid[i] && valid_payload {
                 self.wave_buffers[i] = *in_wb;
                 self.wave_buffer_valid[i] = true;
             }
@@ -148,14 +191,24 @@ impl VoiceServerState {
                         pb.loops_done = 0;
                     }
                     self.adpcm_contexts = [AdpcmLoopContext::default(); CHANNEL_COUNT_MAX];
+                    self.resampler_history = [[0; 4]; CHANNEL_COUNT_MAX];
                 }
                 idx = (idx + 1) % WAVE_BUFFER_COUNT;
             }
             self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
         }
 
-        // Transitioning into `PlayState::Stop` flushes all queued wave buffers
-        // and resets playback cursors (mirrors C# `PlayState.Stopping`).
+        // Transitioning into `PlayState::Stop` (or Pause) captures the last
+        // output sample for smooth depop decay; `Stop` also flushes queued
+        // wave buffers and resets playback cursors (mirrors `PlayState.Stopping`).
+        if self.play_state != PlayState::Start && prev_play_state == PlayState::Start {
+            for ch in 0..CHANNEL_COUNT_MAX {
+                if self.last_output_sample[ch].abs() > 1.0e-3 {
+                    self.pending_depop[ch] += self.last_output_sample[ch];
+                    self.last_output_sample[ch] = 0.0;
+                }
+            }
+        }
         if self.play_state == PlayState::Stop && prev_play_state != PlayState::Stop {
             for i in 0..WAVE_BUFFER_COUNT {
                 if self.wave_buffer_valid[i] {
@@ -173,6 +226,7 @@ impl VoiceServerState {
                 pb.fraction = 0.0;
             }
             self.adpcm_contexts = [AdpcmLoopContext::default(); CHANNEL_COUNT_MAX];
+            self.resampler_history = [[0; 4]; CHANNEL_COUNT_MAX];
             self.played_sample_count = 0;
             self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
         }

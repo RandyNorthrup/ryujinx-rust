@@ -266,6 +266,26 @@ pub fn verify_rom_package(path: &Path, keys_dir: Option<&Path>) -> Result<RomInt
     })
 }
 
+/// Quickly extracts the Title ID from a Switch or Switch 2 ROM package via
+/// memory-mapped header/CNMT/NACP inspection without hashing multi-GB payloads.
+///
+/// # Errors
+///
+/// Returns an error if the ROM cannot be opened or contains no valid metadata.
+pub fn quick_rom_title_id(path: &Path, keys_dir: Option<&Path>) -> Result<u64> {
+    let mapped = map_rom_file(path)?;
+    let bytes: &[u8] = (*mapped).as_ref();
+    let mut keys = keys_dir
+        .and_then(|d| load_key_set(d).ok())
+        .unwrap_or_default();
+    let meta = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan_package_metadata(path, bytes, &mut keys)
+    }))
+    .unwrap_or(None)
+    .with_context(|| format!("extract Title ID metadata from {}", path.display()))?;
+    Ok(meta.title_id)
+}
+
 /// Memory-mapped or heap-owned read-only ROM backing buffer.
 #[allow(unsafe_code)]
 fn map_rom_file(path: &Path) -> Result<Arc<dyn AsRef<[u8]> + Send + Sync>> {
@@ -743,10 +763,12 @@ impl PreparedSession {
         } else {
             config.custom_rtc_offset_secs
         };
+        let display_version = app.control.as_ref().map_or("", |n| n.display_version());
         tracing::info!(
             title_id = format_args!("{title_id:016x}"),
             program_index,
             title = %title_name,
+            version = %display_version,
             docked = config.docked_mode,
             res_scale = config.res_scale,
             aspect_ratio = ?config.aspect_ratio,
@@ -1004,7 +1026,9 @@ impl PreparedSession {
         let save_sizes = build_save_sizes(app.control.as_ref(), title_id);
         let _ = host.bind_application(title_id, &save_sizes);
 
-        // Attach Atmosphère Cheat Engine (`dmnt:cht`) when cheat definitions exist.
+        // Always attach Atmosphère Cheat Engine (`dmnt:cht`) for both Switch 1 &
+        // Switch 2 titles so live `F2` hot-reload, GUI/Big Picture toggles, and
+        // mid-game `.text` patching + JIT invalidation work seamlessly.
         let main_mod = app.program.main_module();
         let main_build_id = main_mod.map_or([0u8; 32], |m| m.build_id);
         let main_bid_hex = main_mod.map(ryujinx_hle::loader::LoadedModule::build_id_short_hex);
@@ -1013,27 +1037,25 @@ impl PreparedSession {
         let main_size = main_mod.map_or_else(|| app.program.size(), |m| m.size as u64);
         let main_base = layout.code_region_start.saturating_add(main_offset);
         let discovered_cheats = discover_title_cheats(data_dir, title_id, main_bid_hex.as_deref());
-        let cheat_engine = if discovered_cheats.is_empty() {
-            None
-        } else {
-            let enabled_names = config
-                .enabled_cheats
-                .get(&tid_hex)
-                .or_else(|| config.enabled_cheats.get(&base_tid_hex));
-            let entries: Vec<CheatEntry> = discovered_cheats
-                .iter()
-                .filter(|c| !c.master)
-                .map(|c| {
-                    let enabled = opts.cli_overrides.enable_all_cheats
-                        || enabled_names.is_some_and(|list| list.iter().any(|n| n == &c.name));
-                    CheatEntry {
-                        name: c.name.clone(),
-                        enabled,
-                    }
-                })
-                .collect();
-            let active_count = entries.iter().filter(|e| e.enabled).count();
-            let master_count = discovered_cheats.iter().filter(|c| c.master).count();
+        let enabled_names = config
+            .enabled_cheats
+            .get(&tid_hex)
+            .or_else(|| config.enabled_cheats.get(&base_tid_hex));
+        let entries: Vec<CheatEntry> = discovered_cheats
+            .iter()
+            .filter(|c| !c.master)
+            .map(|c| {
+                let enabled = opts.cli_overrides.enable_all_cheats
+                    || enabled_names.is_some_and(|list| list.iter().any(|n| n == &c.name));
+                CheatEntry {
+                    name: c.name.clone(),
+                    enabled,
+                }
+            })
+            .collect();
+        let active_count = entries.iter().filter(|e| e.enabled).count();
+        let master_count = discovered_cheats.iter().filter(|c| c.master).count();
+        if !discovered_cheats.is_empty() {
             tracing::info!(
                 title_id = %tid_hex,
                 build_id = main_bid_hex.as_deref().unwrap_or(""),
@@ -1042,37 +1064,44 @@ impl PreparedSession {
                 master_codes = master_count,
                 "attached Atmosphère cheat engine (dmnt:cht)"
             );
-            let cheat_mgr = host.cheat_manager();
-            cheat_mgr.lock().attach(
-                CheatProcessMetadata {
-                    title_id,
-                    process_id: exec.pid(),
-                    build_id: main_build_id,
-                    main_module_address: main_base,
-                    main_module_size: main_size,
-                },
-                entries,
-            );
-            let regions = CheatMemoryRegions {
-                main_base,
-                heap_base: layout.heap_region_start,
-                alias_base: layout.alias_region_start,
-                aslr_base: layout.aslr_region_start,
-            };
-            Some(Arc::new(CheatEngineHandle::start_with_reload(
-                discovered_cheats,
-                regions,
-                exec.space().memory_view(),
-                cheat_mgr,
-                Arc::clone(&hid_state),
-                Some(CheatReloadSource {
-                    data_dir: data_dir.to_path_buf(),
-                    title_id,
-                    build_id_hex: main_bid_hex,
-                    enable_all: opts.cli_overrides.enable_all_cheats,
-                }),
-            )))
+        }
+        let cheat_mgr = host.cheat_manager();
+        cheat_mgr.lock().attach(
+            CheatProcessMetadata {
+                title_id,
+                process_id: exec.pid(),
+                build_id: main_build_id,
+                main_module_address: main_base,
+                main_module_size: main_size,
+            },
+            entries,
+        );
+        let regions = CheatMemoryRegions {
+            main_base,
+            heap_base: layout.heap_region_start,
+            alias_base: layout.alias_region_start,
+            aslr_base: layout.aslr_region_start,
+            code_start: exec.image_base(),
+            code_end: exec.image_end(),
         };
+        let cheat_handle = Arc::new(CheatEngineHandle::start_with_options(
+            discovered_cheats,
+            regions,
+            exec.space().memory_view(),
+            cheat_mgr,
+            Arc::clone(&hid_state),
+            Some(CheatReloadSource {
+                data_dir: data_dir.to_path_buf(),
+                title_id,
+                build_id_hex: main_bid_hex,
+                enable_all: opts.cli_overrides.enable_all_cheats,
+            }),
+            Some(exec.jit_invalidator_handle()),
+        ));
+        // Execute master codes + enabled cheats synchronously before guest CPU
+        // threads start so `.text` patches apply prior to initial JIT translation.
+        cheat_handle.apply_once_sync();
+        let cheat_engine = Some(cheat_handle);
 
         let gdb_server = if config.enable_gdb_stub {
             let target: Arc<dyn DebugTarget> = Arc::new(LiveProcessDebugTarget::new(
@@ -1363,6 +1392,32 @@ pub fn run_headless(
         total_audio.bytes_queued = total_audio
             .bytes_queued
             .saturating_add(iter_report.audio.bytes_queued);
+        total_audio.total_samples = total_audio
+            .total_samples
+            .saturating_add(iter_report.audio.total_samples);
+        total_audio.clipped_samples = total_audio
+            .clipped_samples
+            .saturating_add(iter_report.audio.clipped_samples);
+        total_audio.nan_or_inf_samples = total_audio
+            .nan_or_inf_samples
+            .saturating_add(iter_report.audio.nan_or_inf_samples);
+        total_audio.peak_abs = total_audio.peak_abs.max(iter_report.audio.peak_abs);
+        total_audio.max_dc_offset = total_audio
+            .max_dc_offset
+            .max(iter_report.audio.max_dc_offset);
+        total_audio.max_gap_ms = total_audio.max_gap_ms.max(iter_report.audio.max_gap_ms);
+        total_audio.underrun_gaps = total_audio
+            .underrun_gaps
+            .saturating_add(iter_report.audio.underrun_gaps);
+        if iter_report.audio.sample_rate != 0 {
+            total_audio.sample_rate = iter_report.audio.sample_rate;
+        }
+        if iter_report.audio.channel_count != 0 {
+            total_audio.channel_count = iter_report.audio.channel_count;
+        }
+        if iter_report.audio.non_silent_buffers > 0 || total_audio.rms_db == 0.0 {
+            total_audio.rms_db = iter_report.audio.rms_db;
+        }
         total_screenshots.extend(iter_report.harness.screenshots);
         total_input_ticks =
             total_input_ticks.saturating_add(iter_report.harness.input_active_ticks);
@@ -1600,12 +1655,33 @@ fn load_rom_and_storage(
         other => anyhow::bail!("unsupported ROM format '.{other}'"),
     };
 
-    let storage: Option<Arc<dyn DataStorage>> = if let Some(loc) = app.romfs.clone() {
+    let mut retain_base_map = true;
+    let storage: Option<Arc<dyn DataStorage>> = if let Some(bktr) = app.bktr_romfs.clone() {
+        // Bundled Patch CNMT inside a revised retail XCI (Rev 1..Rev N) or
+        // Super-XCI/Super-NSP layers its BKTR update NCA over the base NCA
+        // within the same mapped package.
+        Some(Arc::new(BktrRomFsStorage::new(
+            bktr,
+            Arc::clone(&base_map),
+            Arc::clone(&base_map),
+        )))
+    } else if let Some(loc) = app.romfs.clone() {
         Some(Arc::new(NcaRomFsStorage::new(loc, Arc::clone(&base_map))))
     } else if let Some(loc) = app.ncz_romfs.clone() {
         Some(Arc::new(NczRomFsStorage::new(loc, Arc::clone(&base_map))))
     } else if let Some(loc) = app.nup_romfs.clone() {
-        Some(Arc::new(NupRomFsStorage::new(loc, Arc::clone(&base_map))))
+        // Serve `.nup` RomFS via positioned file I/O and drop the multi-GB mmap
+        // immediately so 15-30 GiB Switch 2 ROMs never bloat process WorkingSet.
+        if let Ok(file) = std::fs::File::open(rom_path) {
+            if let Ok(meta) = file.metadata() {
+                retain_base_map = false;
+                Some(Arc::new(NupRomFsStorage::from_file(loc, file, meta.len())))
+            } else {
+                Some(Arc::new(NupRomFsStorage::new(loc, Arc::clone(&base_map))))
+            }
+        } else {
+            Some(Arc::new(NupRomFsStorage::new(loc, Arc::clone(&base_map))))
+        }
     } else {
         app.slice_romfs.map(|(off, len)| {
             Arc::new(SliceRomFsStorage::new(off, len, Arc::clone(&base_map)))
@@ -1613,7 +1689,13 @@ fn load_rom_and_storage(
         })
     };
 
-    Ok((app, vec![base_map], storage))
+    let retained = if retain_base_map {
+        vec![base_map]
+    } else {
+        drop(base_map);
+        Vec::new()
+    };
+    Ok((app, retained, storage))
 }
 
 /// Parses `RYUJINX_SCREENSHOT` as either `<path>` (captures frame 1) or

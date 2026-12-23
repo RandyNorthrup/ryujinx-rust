@@ -281,6 +281,10 @@ pub trait BackendRenderer {
     /// Flush any buffered commands in a threaded command stream to the backend
     /// render thread without blocking. Default implementation is a no-op.
     fn flush_commands(&self) {}
+
+    /// Emit backend memory/resource diagnostic summary to stderr (enabled when
+    /// `RYUJINX_DIAG_STATS=1`). Default implementation is a no-op.
+    fn dump_diag_stats(&self) {}
 }
 
 /// A [`BackendRenderer`] that is also `Send + Sync`.
@@ -566,6 +570,20 @@ pub trait Texture: Send + Sync {
         dst_region: crate::types::Extents2D,
         linear_filter: bool,
     );
+    /// Copy with region blit, decoding sRGB-encoded source RGB values to linear
+    /// light before writing to a linear destination image (used by accelerated
+    /// Switch 2 neural upscalers that fuse sRGB -> Linear EOTF on `R10G10B10A2Unorm`
+    /// outputs). Backends without a dedicated EOTF pass fall back to
+    /// [`Self::copy_to_region`].
+    fn copy_to_region_srgb_to_linear(
+        &self,
+        dest: &Self,
+        src_region: crate::types::Extents2D,
+        dst_region: crate::types::Extents2D,
+        linear_filter: bool,
+    ) {
+        self.copy_to_region(dest, src_region, dst_region, linear_filter);
+    }
     /// Copy to a buffer.
     fn copy_to_buffer(&self, range: BufferRange, layer: i32, level: i32, stride: i32);
     /// Create a view of this texture.
@@ -614,6 +632,11 @@ pub trait Program: Send + Sync {
     fn ubo_used_sizes(&self) -> Option<&[u32]> {
         None
     }
+    /// Pre-compile the backend compute pipeline (`VkPipeline`) during disk
+    /// shader cache loading so first runtime dispatch incurs zero PSO stall.
+    /// Default implementation is a no-op for graphics programs and backends
+    /// that do not lazily compile compute pipelines.
+    fn prewarm_compute_pipeline(&self) {}
     /// Access the concrete type for downcasting. The shader cache stores host
     /// programs type-erased as `dyn Program`; the draw path downcasts back to the
     /// renderer's concrete `Program` to bind it on the pipeline. Implementors

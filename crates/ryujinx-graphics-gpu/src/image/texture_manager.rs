@@ -97,6 +97,10 @@ pub struct TextureManager<R: Renderer + 'static> {
     dump_gfx_mesh_draws: u32,
     dump_gfx_shaders: Vec<(u64, u64, bool)>,
     dump_gfx_state: String,
+    /// Most recently bound 2D display/scene color render target (`rt0`, `>= 480x270`),
+    /// used to disambiguate live scene color from temporal history in Switch 2
+    /// multi-pass `HMMA` DLSS/DLAA pipelines.
+    last_gfx_color_rt: Option<Arc<Texture<R>>>,
 }
 
 impl<R: Renderer + 'static> Default for TextureManager<R> {
@@ -128,6 +132,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             dump_gfx_mesh_draws: 0,
             dump_gfx_shaders: Vec::new(),
             dump_gfx_state: String::new(),
+            last_gfx_color_rt: None,
         }
     }
 
@@ -146,6 +151,27 @@ impl<R: Renderer + 'static> TextureManager<R> {
         let key = (vs_or_mesh_va, fs_va, is_mesh);
         if self.dump_gfx_shaders.len() < 16 && !self.dump_gfx_shaders.contains(&key) {
             self.dump_gfx_shaders.push(key);
+        }
+    }
+
+    /// Probes RT0 during `RYUJINX_FRAME_DUMP` on `960x540 R11G11B10Float` passes
+    /// to pinpoint the exact clear/draw that introduces NaNs.
+    pub fn frame_dump_probe_rt0(&self, tag: &str) {
+        if !crate::frame_dump::is_active() {
+            return;
+        }
+        if tag == "after-draw" && self.dump_gfx_draws > 6 {
+            return;
+        }
+        let Some(rt0) = self.rt_colors[0].as_ref() else {
+            return;
+        };
+        let info = rt0.info();
+        if info.width == 960
+            && info.height == 540
+            && info.format_info.format == ryujinx_graphics_gal::Format::R11G11B10Float
+        {
+            crate::frame_dump::dump_texture(990 + u64::from(self.dump_gfx_draws), tag, rt0, false);
         }
     }
 
@@ -280,6 +306,330 @@ impl<R: Renderer + 'static> TextureManager<R> {
         }
     }
 
+    #[inline]
+    fn is_hmma_color_fmt(fmt: ryujinx_graphics_gal::Format) -> bool {
+        use ryujinx_graphics_gal::Format;
+        matches!(
+            fmt,
+            Format::R8G8B8A8Unorm
+                | Format::R8G8B8A8Srgb
+                | Format::B8G8R8A8Unorm
+                | Format::B8G8R8A8Srgb
+                | Format::R16G16B16A16Float
+                | Format::R16G16B16A16Unorm
+                | Format::R10G10B10A2Unorm
+                | Format::R11G11B10Float
+                | Format::R32G32B32A32Float
+        )
+    }
+
+    /// Returns the best 2D display-sized (`>= 480x270`) color texture bound as a
+    /// read-only input on the last compute commit (excluding any `IMAGE_STORE`
+    /// output images), preferring the most recently drawn 3D color render target.
+    #[must_use]
+    pub fn best_compute_color_input(&self) -> Option<Arc<Texture<R>>> {
+        use ryujinx_graphics_gal::Target;
+        let dst_imgs = self.compute.last_written_images();
+        let ro_imgs = self.compute.last_read_images();
+        let cs_texs = self.compute.bound_single_textures(0);
+        let mut best: Option<(bool, i64, &Arc<Texture<R>>)> = None;
+        for cand in cs_texs.iter().chain(ro_imgs.iter()) {
+            if dst_imgs.iter().any(|d| Arc::ptr_eq(cand, d)) {
+                continue;
+            }
+            let ci = cand.info();
+            if ci.target != Target::Texture2D
+                || ci.format_info.is_compressed()
+                || !Self::is_hmma_color_fmt(ci.format_info.format)
+                || ci.width < 480
+                || ci.height < 270
+            {
+                continue;
+            }
+            let is_last_rt = self
+                .last_gfx_color_rt
+                .as_ref()
+                .is_some_and(|rt| Arc::ptr_eq(cand, rt));
+            let area = i64::from(ci.width) * i64::from(ci.height);
+            if best.is_none_or(|(b_rt, b_area, _)| (is_last_rt, area) > (b_rt, b_area)) {
+                best = Some((is_last_rt, area, cand));
+            }
+        }
+        best.map(|(_, _, t)| Arc::clone(t))
+    }
+
+    /// Accelerates single-pass and multi-pass Switch 2 Ampere `HMMA` Tensor-Core
+    /// DLSS/DLAA upscaler & reconstruction compute shaders via native host GPU
+    /// linear scaling when the host GPU lacks hardware Tensor Cores
+    /// (`VK_KHR_cooperative_matrix`).
+    ///
+    /// Returns `true` if the pass was accelerated on the GPU and the caller
+    /// should skip dispatching the software-emulated `HMMA` shader.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn try_accelerate_hmma_upscaler(
+        &self,
+        shader_va: u64,
+        grid: (i32, i32, i32),
+        uses_global_bda: bool,
+        has_writable_ssbo: bool,
+        in_hmma_chain: bool,
+        srgb_to_linear: bool,
+        chain_src_color: Option<&Arc<Texture<R>>>,
+        pre_chain_src_color: Option<&Arc<Texture<R>>>,
+        allow_replace: bool,
+        trace: bool,
+    ) -> bool {
+        use ryujinx_graphics_gal::{Format, Target, Texture as GalTexture, types::Extents2D};
+
+        let dst_imgs = self.compute.last_written_images();
+        let ro_imgs = self.compute.last_read_images();
+        let cs_texs = self.compute.bound_single_textures(0);
+
+        // Collect candidate upscaled color output images:
+        // - Single-pass HMMA requires exactly 1 color destination image >= 1280x720.
+        // - Multi-pass DLSS UNet chains (`in_hmma_chain`) may additionally write
+        //   internal auxiliary history/guide/luma images alongside the primary
+        //   upscaled color output (e.g. 4 total RW images where 1 is 1920x1080
+        //   R11G11B10Float color and 3 are history/luma/guide); pick the largest
+        //   matching >= 1280x720 color output image(s).
+        let upscale_dsts: Vec<&Arc<Texture<R>>> = if !uses_global_bda
+            && (in_hmma_chain || !has_writable_ssbo)
+            && !dst_imgs.is_empty()
+            && dst_imgs.len() <= if in_hmma_chain { 8 } else { 1 }
+        {
+            let mut max_area = 0i64;
+            let mut color_cands: Vec<&Arc<Texture<R>>> = Vec::new();
+            for d in dst_imgs {
+                let di = d.info();
+                if di.target == Target::Texture2D
+                    && !di.format_info.is_compressed()
+                    && Self::is_hmma_color_fmt(di.format_info.format)
+                    && di.width >= 1280
+                    && di.height >= 720
+                {
+                    let area = i64::from(di.width) * i64::from(di.height);
+                    if area > max_area {
+                        max_area = area;
+                    }
+                    color_cands.push(d);
+                }
+            }
+            let largest: Vec<&Arc<Texture<R>>> = color_cands
+                .into_iter()
+                .filter(|d| i64::from(d.info().width) * i64::from(d.info().height) == max_area)
+                .collect();
+            if !largest.is_empty()
+                && largest.len() <= if in_hmma_chain { 2 } else { 1 }
+                && largest.iter().skip(1).all(|d| {
+                    d.info().width == largest[0].info().width
+                        && d.info().height == largest[0].info().height
+                })
+            {
+                largest
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let matched_src: Option<Arc<Texture<R>>> = if upscale_dsts.is_empty() {
+            None
+        } else {
+            let di = upscale_dsts[0].info();
+            let dst_aspect = f64::from(di.width) / f64::from(di.height.max(1));
+            let min_scale = if in_hmma_chain { 1.0 } else { 1.15 };
+            let pick_best = |cands: &[&Arc<Texture<R>>]| -> Option<Arc<Texture<R>>> {
+                let mut best: Option<(bool, bool, bool, i64, &Arc<Texture<R>>)> = None;
+                for &cand in cands {
+                    if dst_imgs.iter().any(|d| Arc::ptr_eq(cand, d)) {
+                        continue;
+                    }
+                    let ci = cand.info();
+                    if ci.target != Target::Texture2D
+                        || ci.format_info.is_compressed()
+                        || !Self::is_hmma_color_fmt(ci.format_info.format)
+                        || ci.width < 480
+                        || ci.height < 270
+                        || ci.width > di.width
+                        || ci.height > di.height
+                    {
+                        continue;
+                    }
+                    let scale_x = f64::from(di.width) / f64::from(ci.width);
+                    let scale_y = f64::from(di.height) / f64::from(ci.height);
+                    if !(min_scale..=4.0).contains(&scale_x)
+                        || !(min_scale..=4.0).contains(&scale_y)
+                    {
+                        continue;
+                    }
+                    if !in_hmma_chain && (ci.width == di.width && ci.height == di.height) {
+                        continue;
+                    }
+                    let cand_aspect = f64::from(ci.width) / f64::from(ci.height.max(1));
+                    let aspect_err = (cand_aspect - dst_aspect).abs() / dst_aspect;
+                    if aspect_err > 0.12 {
+                        continue;
+                    }
+                    let is_last_rt = self
+                        .last_gfx_color_rt
+                        .as_ref()
+                        .is_some_and(|rt| Arc::ptr_eq(cand, rt));
+                    // Prefer candidates matching the output aspect ratio exactly
+                    // (avoiding padded DLSS latent feature textures like 960x544
+                    // over the real 960x540 16:9 color render target) and matching
+                    // the destination color format.
+                    let exact_aspect = aspect_err < 0.005;
+                    let same_fmt = ci.format_info.format == di.format_info.format;
+                    let area = i64::from(ci.width) * i64::from(ci.height);
+                    let key = (is_last_rt, exact_aspect, same_fmt, area);
+                    if best.is_none_or(|(b_rt, b_asp, b_fmt, b_area, _)| {
+                        key > (b_rt, b_asp, b_fmt, b_area)
+                    }) {
+                        best = Some((is_last_rt, exact_aspect, same_fmt, area, cand));
+                    }
+                }
+                best.map(|(_, _, _, _, t)| Arc::clone(t))
+            };
+
+            let direct: Vec<&Arc<Texture<R>>> = cs_texs.iter().chain(ro_imgs.iter()).collect();
+            let direct_hit = pick_best(&direct);
+            if direct_hit.is_some() {
+                direct_hit
+            } else if in_hmma_chain {
+                let mut fallbacks: Vec<&Arc<Texture<R>>> = Vec::with_capacity(3);
+                if let Some(t) = chain_src_color {
+                    fallbacks.push(t);
+                }
+                if let Some(t) = pre_chain_src_color {
+                    fallbacks.push(t);
+                }
+                if let Some(ref t) = self.last_gfx_color_rt {
+                    fallbacks.push(t);
+                }
+                pick_best(&fallbacks)
+            } else {
+                None
+            }
+        };
+
+        if trace {
+            static SEEN: std::sync::OnceLock<
+                parking_lot::Mutex<std::collections::HashSet<(u64, bool, i32, i32)>>,
+            > = std::sync::OnceLock::new();
+            let (dw, dh) = dst_imgs
+                .first()
+                .map_or((0, 0), |d| (d.info().width, d.info().height));
+            let key = (shader_va, in_hmma_chain, dw, dh);
+            let is_new = SEEN
+                .get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .insert(key);
+            if is_new {
+                let fmt_list = |list: &[Arc<Texture<R>>]| -> String {
+                    list.iter()
+                        .map(|t| {
+                            let i = t.info();
+                            format!(
+                                "{}x{}({:?},{:?},va={:#x})",
+                                i.width, i.height, i.target, i.format_info.format, i.gpu_address
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let src_desc = matched_src.as_ref().map_or_else(
+                    || "none".to_string(),
+                    |s| {
+                        let i = s.info();
+                        format!(
+                            "{}x{}({:?},va={:#x})",
+                            i.width, i.height, i.format_info.format, i.gpu_address
+                        )
+                    },
+                );
+                eprintln!(
+                    "[hmma-cs] sh={shader_va:#x} grid=({},{},{}) bda={uses_global_bda} w_ssbo={has_writable_ssbo} chain={in_hmma_chain} srgb2lin={srgb_to_linear} matched={} src={src_desc} tex=[{}] ro_img=[{}] rw_img=[{}]",
+                    grid.0,
+                    grid.1,
+                    grid.2,
+                    matched_src.is_some(),
+                    fmt_list(&cs_texs),
+                    fmt_list(ro_imgs),
+                    fmt_list(dst_imgs),
+                );
+            }
+        }
+
+        if !allow_replace {
+            return false;
+        }
+        let Some(src) = matched_src else {
+            return false;
+        };
+
+        let src_fmt = src.info().format_info.format;
+        let src_is_srgb = matches!(src_fmt, Format::R8G8B8A8Srgb | Format::B8G8R8A8Srgb);
+        let mut any_blitted = false;
+        for dst in &upscale_dsts {
+            let dst_fmt = dst.info().format_info.format;
+            let dst_is_srgb = matches!(dst_fmt, Format::R8G8B8A8Srgb | Format::B8G8R8A8Srgb);
+            let apply_srgb_to_linear = srgb_to_linear && !src_is_srgb && !dst_is_srgb;
+            // Compute `imageStore` writes raw un-encoded values to the `Unorm`
+            // alias of `*Srgb` storage targets. When the source is non-sRGB
+            // (e.g. `R16G16B16A16Float` already holding gamma-encoded color),
+            // blit through a `Unorm` view on `dst` so Vulkan does not apply a
+            // second linear->sRGB gamma curve.
+            let dst_fmt_override = if src_is_srgb {
+                None
+            } else {
+                match dst_fmt {
+                    Format::R8G8B8A8Srgb => Some(Format::R8G8B8A8Unorm),
+                    Format::B8G8R8A8Srgb => Some(Format::B8G8R8A8Unorm),
+                    _ => None,
+                }
+            };
+            let blitted = src.with_host_texture(|src_host| {
+                let Some(src_host) = src_host else {
+                    return false;
+                };
+                dst.with_target_and_format_host_texture(
+                    Target::Texture2D,
+                    dst_fmt_override,
+                    |dst_host| {
+                        let Some(dst_host) = dst_host else {
+                            return false;
+                        };
+                        let src_rect = Extents2D {
+                            x1: 0,
+                            y1: 0,
+                            x2: src_host.width(),
+                            y2: src_host.height(),
+                        };
+                        let dst_rect = Extents2D {
+                            x1: 0,
+                            y1: 0,
+                            x2: dst_host.width(),
+                            y2: dst_host.height(),
+                        };
+                        if apply_srgb_to_linear {
+                            src_host
+                                .copy_to_region_srgb_to_linear(dst_host, src_rect, dst_rect, true);
+                        } else {
+                            src_host.copy_to_region(dst_host, src_rect, dst_rect, true);
+                        }
+                        true
+                    },
+                )
+            });
+            if blitted {
+                dst.signal_modified();
+                any_blitted = true;
+            }
+        }
+        any_blitted
+    }
+
     /// Shared atomic flag that non-GPU threads (e.g. `MemoryManager::unmap`)
     /// can raise to request pool re-resolution on the next GPU commit.
     #[must_use]
@@ -303,17 +653,13 @@ impl<R: Renderer + 'static> TextureManager<R> {
     pub fn set_compute_bindings(&mut self, bindings: &CachedShaderBindings) {
         // Compute cached bindings hold a single stage, routed to the binding
         // manager's compute slot (stage 0).
-        self.compute.set_texture_bindings(
+        self.compute.set_texture_bindings_slice(
             0,
-            bindings
-                .texture_bindings
-                .first()
-                .cloned()
-                .unwrap_or_default(),
+            bindings.texture_bindings.first().map_or(&[], Vec::as_slice),
         );
-        self.compute.set_image_bindings(
+        self.compute.set_image_bindings_slice(
             0,
-            bindings.image_bindings.first().cloned().unwrap_or_default(),
+            bindings.image_bindings.first().map_or(&[], Vec::as_slice),
         );
     }
 
@@ -324,11 +670,11 @@ impl<R: Renderer + 'static> TextureManager<R> {
         // binding manager reserves stage 0 for compute, so shift by one.
         for (stage_index, stage_bindings) in bindings.texture_bindings.iter().enumerate() {
             self.graphics
-                .set_texture_bindings(stage_index + 1, stage_bindings.clone());
+                .set_texture_bindings_slice(stage_index + 1, stage_bindings);
         }
         for (stage_index, stage_bindings) in bindings.image_bindings.iter().enumerate() {
             self.graphics
-                .set_image_bindings(stage_index + 1, stage_bindings.clone());
+                .set_image_bindings_slice(stage_index + 1, stage_bindings);
         }
     }
 
@@ -474,6 +820,17 @@ impl<R: Renderer + 'static> TextureManager<R> {
             if let Some(color) = &color {
                 color.synchronize_memory();
                 color.signal_modifying(true);
+                if index == 0 {
+                    let ci = color.info();
+                    if ci.target == ryujinx_graphics_gal::Target::Texture2D
+                        && !ci.format_info.is_compressed()
+                        && Self::is_hmma_color_fmt(ci.format_info.format)
+                        && ci.width >= 480
+                        && ci.height >= 270
+                    {
+                        self.last_gfx_color_rt = Some(Arc::clone(color));
+                    }
+                }
             }
 
             self.rt_colors[index] = color.clone();
@@ -724,9 +1081,8 @@ impl<R: Renderer + 'static> TextureManager<R> {
         self.check_reload_pools();
         texture_pool_cache.tick();
         sampler_pool_cache.tick();
-        self.compute.invalidate_binding_cache();
 
-        let commit = self.compute.commit_bindings(
+        self.compute.commit_bindings(
             renderer,
             read_cbuf_word,
             memory_manager,
@@ -737,9 +1093,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
             buffer_cache,
             spec_state,
             support_buffer_updater,
-        );
-        self.graphics.invalidate_binding_cache();
-        commit
+        )
     }
 
     /// Commits bindings on the graphics pipeline. Mirrors C#
@@ -1006,6 +1360,7 @@ impl<R: Renderer + 'static> TextureManager<R> {
         }
 
         self.rt_depth_stencil = None;
+        self.last_gfx_color_rt = None;
     }
 }
 

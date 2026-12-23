@@ -199,6 +199,8 @@ pub struct ILibraryAppletAccessor {
     state_changed: AppletStateChangedEvent,
     pop_out_event: ServiceEvent,
     pop_interactive_out_event: ServiceEvent,
+    /// `[22.0.0+]` cmd `170` waitable event copy handle.
+    unknown_170_event: ServiceEvent,
     normal_session: AppletSession,
     interactive_session: AppletSession,
     pending: Vec<Box<dyn IpcService>>,
@@ -217,6 +219,7 @@ impl ILibraryAppletAccessor {
             state_changed,
             pop_out_event: ServiceEvent::new(),
             pop_interactive_out_event: ServiceEvent::new(),
+            unknown_170_event: ServiceEvent::new(),
             normal_session: AppletSession::new(),
             interactive_session: AppletSession::new(),
             pending: Vec::new(),
@@ -345,6 +348,9 @@ impl IpcService for ILibraryAppletAccessor {
             // GetIndirectLayerConsumerHandle() -> u64: a synthetic non-zero consumer
             // handle (the indirect-layer compositor path is not modelled here).
             160 => ServiceReply::ok(1u64.to_le_bytes().to_vec()),
+            // [22.0.0+] Unknown170() -> copy_handle (KReadableEvent).
+            // Required by Switch 2 SDK 22+ titles (e.g. Nintendo Switch Sports Resort).
+            170 => self.event_reply(self.unknown_170_event.clone()),
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }
@@ -510,6 +516,10 @@ mod tests {
         // GetIndirectLayerConsumerHandle(160) -> a non-zero u64 handle.
         let handle = accessor.dispatch(&ctx(160, &[], &request)).output;
         assert_ne!(u64::from_le_bytes(handle[0..8].try_into().unwrap()), 0);
+
+        // [22.0.0+] Unknown170(170) -> 1 copy handle (waitable event).
+        assert_eq!(accessor.dispatch(&ctx(170, &[], &request)).result, 0);
+        assert_eq!(accessor.take_pending_events().len(), 1);
     }
 
     #[test]

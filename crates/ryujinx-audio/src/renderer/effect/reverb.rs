@@ -277,7 +277,7 @@ impl ReverbState {
         for i in 0..EARLY_MODE_COUNT {
             let tap_time = EARLY_DELAY_TIMES[early_index][i] + pre_delay_time_ms;
             self.early_delay_time[i] =
-                sample_count_for(sample_rate, tap_time).min(pre_delay_max) + 1;
+                sample_count_for(sample_rate, tap_time).min(pre_delay_max.saturating_sub(1)) + 1;
             self.early_gain[i] = EARLY_GAIN_BASE[early_index][i] * parameter.early_gain;
         }
 
@@ -294,8 +294,17 @@ impl ReverbState {
         let fdn_delay_times = FDN_DELAY_TIMES[late_index];
         let decay_delay_times = DECAY_DELAY_TIMES[late_index];
 
-        let high_frequency_decay_ratio = parameter.high_frequency_decay_ratio;
-        let high_frequency_unknown_value = cos_degrees(1280.0 / sample_rate_f);
+        let decay_time = if parameter.decay_time.is_finite() {
+            parameter.decay_time.max(0.01)
+        } else {
+            1.0
+        };
+        let high_frequency_decay_ratio = if parameter.high_frequency_decay_ratio.is_finite() {
+            parameter.high_frequency_decay_ratio.clamp(1.0e-4, 1.0)
+        } else {
+            1.0
+        };
+        let high_frequency_unknown_value = cos_degrees(1280.0 / sample_rate_f.max(1.0));
 
         for i in 0..FDN_LINE_COUNT {
             self.fdn_delay_lines[i].set_delay(fdn_delay_times[i]);
@@ -305,7 +314,7 @@ impl ReverbState {
                 + self.fdn_delay_lines[i].current_sample_count();
             let samples_f = num_traits::cast::<usize, f32>(samples).unwrap_or(0.0);
             let temp_a = -3.0 * samples_f;
-            let temp_b = temp_a / (parameter.decay_time * sample_rate_f);
+            let temp_b = temp_a / (decay_time * sample_rate_f.max(1.0));
 
             let (temp_c, temp_d) =
                 if high_frequency_decay_ratio < HIGH_FREQUENCY_DECAY_DISABLED_THRESHOLD {
@@ -313,23 +322,37 @@ impl ReverbState {
                         * (temp_b / 10.0);
                     let temp_e = pow10(exponent);
                     let temp_f = 1.0 - temp_e;
-                    let temp_g = (temp_e * 2.0).mul_add(-high_frequency_unknown_value, 2.0);
-                    let temp_h = (temp_f * temp_f * 4.0)
-                        .mul_add(-1.0, temp_g * temp_g)
-                        .sqrt();
-                    let c = (temp_g - temp_h) / (temp_f * 2.0);
-                    (c, 1.0 - c)
+                    if temp_f.abs() < 1.0e-6 {
+                        (0.0, 1.0)
+                    } else {
+                        let temp_g = (temp_e * 2.0).mul_add(-high_frequency_unknown_value, 2.0);
+                        let disc = (temp_f * temp_f * 4.0)
+                            .mul_add(-1.0, temp_g * temp_g)
+                            .max(0.0);
+                        let temp_h = disc.sqrt();
+                        let c = ((temp_g - temp_h) / (temp_f * 2.0)).clamp(-0.9999, 0.9999);
+                        (c, 1.0 - c)
+                    }
                 } else {
                     // No high-frequency decay.
                     (0.0, 1.0)
                 };
 
+            let direct = pow10(temp_b / 1000.0) * temp_d * HIGH_FREQUENCY_DECAY_GAIN_SCALE;
             self.high_frequency_decay_direct_gain[i] =
-                pow10(temp_b / 1000.0) * temp_d * HIGH_FREQUENCY_DECAY_GAIN_SCALE;
-            self.high_frequency_decay_previous_gain[i] = temp_c;
-            self.previous_feedback_output[i] = 0.0;
+                if direct.is_finite() { direct } else { 0.0 };
+            self.high_frequency_decay_previous_gain[i] =
+                if temp_c.is_finite() { temp_c } else { 0.0 };
+            if !self.previous_feedback_output[i].is_finite() {
+                self.previous_feedback_output[i] = 0.0;
+            }
 
-            self.decay_delays[i].set_decay_rate(0.6 * (1.0 - parameter.coloration));
+            let coloration = if parameter.coloration.is_finite() {
+                parameter.coloration.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            self.decay_delays[i].set_decay_rate(0.6 * (1.0 - coloration));
         }
     }
 
@@ -378,9 +401,10 @@ struct Routing {
     output_channels: &'static [usize],
 }
 
-/// Selects the routing tables for `channel_count` (1, 2, 4, or 6). Mirrors the
-/// `ProcessReverb{Mono,Stereo,Quadraphonic,Surround}` table sets.
-const fn routing(channel_count: usize) -> Routing {
+/// Selects the routing tables for `channel_count` (1, 2, 4, or 6) and REV11+
+/// channel-mapping flag (`true` = `FL, FR, FC, LFE, BL, BR`; `false` = legacy
+/// pre-REV11 `FL, FR, BL, BR, FC, LFE`). Mirrors `ProcessReverb{Mono,Stereo,Quadraphonic,Surround}`.
+const fn routing(channel_count: usize, use_new_channel_mapping: bool) -> Routing {
     match channel_count {
         1 => Routing {
             early_output_channels: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -400,7 +424,14 @@ const fn routing(channel_count: usize) -> Routing {
             feedback_sources: &[0, 1, 2, 3],
             output_channels: &[0, 1, 2, 3],
         },
-        // 6 (surround).
+        // 6 (surround): REV11+ uses FL=0, FR=1, FC=2, LFE=3, BL=4, BR=5.
+        _ if use_new_channel_mapping => Routing {
+            early_output_channels: &[0, 3, 0, 3, 1, 3, 1, 3, 2, 3, 2, 3, 4, 3, 4, 3, 5, 3, 5, 3],
+            early_taps: &[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9],
+            feedback_sources: &[0, 1, -1, 3, 2, 3],
+            output_channels: &[0, 1, 2, 3, 4, 5],
+        },
+        // Legacy pre-REV11 5.1: FL=0, FR=1, BL=2, BR=3, FC=4, LFE=5.
         _ => Routing {
             early_output_channels: &[0, 5, 0, 5, 1, 5, 1, 5, 4, 5, 4, 5, 2, 5, 2, 5, 3, 5, 3, 5],
             early_taps: &[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9],
@@ -420,6 +451,7 @@ pub struct ReverbEffect {
     late_gain: f32,
     out_gain: f32,
     dry_gain: f32,
+    use_new_channel_mapping: bool,
 }
 
 impl ReverbEffect {
@@ -433,7 +465,14 @@ impl ReverbEffect {
             late_gain: parameter.late_gain,
             out_gain: parameter.out_gain,
             dry_gain: parameter.dry_gain,
+            use_new_channel_mapping: true,
         }
+    }
+
+    /// Configures whether 5.1 surround uses REV11+ (`FL, FR, FC, LFE, BL, BR`)
+    /// or legacy pre-REV11 (`FL, FR, BL, BR, FC, LFE`) channel ordering.
+    pub const fn set_new_channel_mapping(&mut self, use_new: bool) {
+        self.use_new_channel_mapping = use_new;
     }
 
     /// Re-derives the state and process gains from `parameter`.
@@ -468,8 +507,13 @@ impl ReverbEffect {
             "reverb supports 1, 2, 4, or 6 channels"
         );
 
-        let routing = routing(self.channel_count);
+        let routing = routing(self.channel_count, self.use_new_channel_mapping);
         let is_surround = self.channel_count == 6;
+        let (fc_ch, lfe_ch) = if self.use_new_channel_mapping {
+            (2usize, 3usize)
+        } else {
+            (4usize, 5usize)
+        };
         let sample_count = inputs.first().map_or(0, |b| b.len());
 
         let mut channel_input = [0.0f32; 6];
@@ -491,7 +535,7 @@ impl ReverbEffect {
             }
 
             if is_surround {
-                output_values[5] *= 0.2;
+                output_values[lfe_ch] *= 0.2;
             }
 
             // Feed the (scaled) channel inputs into the pre-delay line.
@@ -548,7 +592,7 @@ impl ReverbEffect {
 
             if is_surround {
                 let front_center = (feedback_output[2] - feedback_output[3]) * 0.5;
-                output_values[4] += self.state.front_center_delay_line.update(front_center);
+                output_values[fc_ch] += self.state.front_center_delay_line.update(front_center);
             }
 
             // Mix wet (out gain) and dry (dry gain) back down to the output.

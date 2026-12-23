@@ -26,7 +26,7 @@ use ryujinx_input::{KeyboardStateSnapshot, MouseStateSnapshot};
 
 use super::devices::{
     DebugPadState, KeyboardState, MouseState, TouchPoint, TouchScreenState, keyboard_state,
-    mouse_state_with_prev,
+    mouse_state_with_delta,
 };
 use super::npad::{
     DeviceType, NpadCommonState, NpadGcTriggerState, NpadSystemProperties, SixAxisSensorState,
@@ -281,6 +281,8 @@ pub struct HidSharedMemory {
     mouse: RingLifo<MouseState>,
     mouse_sampling: u64,
     last_mouse_pos: Option<(i32, i32)>,
+    /// Live `NpadJoyHoldType` mirrored into `NpadCondition` (`0x3E200`): `0` = Vertical, `1` = Horizontal.
+    pub joy_hold_type: u32,
 }
 
 impl Default for HidSharedMemory {
@@ -302,6 +304,7 @@ impl HidSharedMemory {
             mouse: RingLifo::new(),
             mouse_sampling: 0,
             last_mouse_pos: None,
+            joy_hold_type: 1,
         }
     }
 
@@ -352,18 +355,46 @@ impl HidSharedMemory {
     /// Writes a new mouse sample from a host snapshot, computing per-sample
     /// cursor deltas from the previously sampled coordinates.
     pub fn update_mouse(&mut self, snapshot: &MouseStateSnapshot) {
+        self.update_mouse_with_delta(snapshot, None);
+    }
+
+    /// Writes a new mouse sample from a host snapshot, optionally supplying an
+    /// explicit relative `(delta_x, delta_y)` impulse (used by Switch 2 Joy-Con 2
+    /// Optical Mouse so border-clamped `(x, y)` never suppresses turning deltas).
+    pub fn update_mouse_with_delta(
+        &mut self,
+        snapshot: &MouseStateSnapshot,
+        extra_delta: Option<(i32, i32)>,
+    ) {
         self.mouse_sampling += 1;
-        let state = mouse_state_with_prev(snapshot, self.mouse_sampling, self.last_mouse_pos);
+        let state = mouse_state_with_delta(
+            snapshot,
+            self.mouse_sampling,
+            self.last_mouse_pos,
+            extra_delta,
+        );
         self.last_mouse_pos = Some((state.x, state.y));
         self.mouse.write(state);
     }
 
-    /// Serializes the full `0x40000`-byte block: every section at its C#
-    /// `SharedMemory` offset, with `Create()`d (empty, `bufferCount = 17`)
-    /// rings for the sections nothing drives.
+    /// Returns the most recently written mouse sample.
     #[must_use]
-    pub fn serialize(&self) -> Vec<u8> {
-        let mut block = vec![0u8; SHARED_MEMORY_SIZE];
+    pub const fn latest_mouse(&self) -> MouseState {
+        self.mouse.latest()
+    }
+
+    /// Serializes the full `0x40000`-byte block directly into `block` in place
+    /// (zero heap allocation when called via `MemorySource::copy_into`).
+    ///
+    /// Never pre-zeros `block`: `block` is live `MAP_SHARED` guest memory read
+    /// concurrently by guest threads via `LDAR`, so clearing it would transiently
+    /// expose `count == 0` / zeroed ring headers (causing Switch 2 `nn::hid`
+    /// readers like `GetTouchScreenState` to skip populating caller buffers).
+    pub fn serialize_into(&self, block: &mut [u8]) {
+        let len = block.len().min(SHARED_MEMORY_SIZE);
+        if len < SHARED_MEMORY_SIZE {
+            return;
+        }
         let debug_pad_size = RingLifo::<DebugPadState>::byte_size();
         self.debug_pad.write_into(
             &mut block[DEBUG_PAD_SECTION_OFFSET..DEBUG_PAD_SECTION_OFFSET + debug_pad_size],
@@ -386,11 +417,20 @@ impl HidSharedMemory {
         RingLifo::<MouseState>::new().write_into(
             &mut block[DEBUG_MOUSE_SECTION_OFFSET..DEBUG_MOUSE_SECTION_OFFSET + mouse_size],
         );
-        // NpadCondition.Create() = { 0, 1, holdType = Horizontal (1), 1 }.
-        for (i, word) in [0u32, 1, 1, 1].into_iter().enumerate() {
+        // NpadCondition = { 0, 1, holdType (0=Vertical, 1=Horizontal), 1 }.
+        for (i, word) in [0u32, 1, self.joy_hold_type, 1].into_iter().enumerate() {
             let base = CONDITION_SECTION_OFFSET + i * 4;
             block[base..base + 4].copy_from_slice(&word.to_le_bytes());
         }
+    }
+
+    /// Serializes the full `0x40000`-byte block: every section at its C#
+    /// `SharedMemory` offset, with `Create()`d (empty, `bufferCount = 17`)
+    /// rings for the sections nothing drives.
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut block = vec![0u8; SHARED_MEMORY_SIZE];
+        self.serialize_into(&mut block);
         block
     }
 }

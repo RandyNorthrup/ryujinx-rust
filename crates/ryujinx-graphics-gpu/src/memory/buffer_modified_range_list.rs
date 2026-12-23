@@ -389,43 +389,128 @@ impl BufferModifiedRangeList {
 
     /// Waits for and flushes modified ranges within the given region.
     ///
-    /// `wait_sync_fn` is called to wait for GPU sync when needed.
+    /// `wait_sync_fn` is called to wait for GPU sync when needed. Returns
+    /// `true` if any overlapping range still carries a newer sync number
+    /// (`sync_number > wait_sync`, or `>= current_sync` when nothing past was
+    /// ready), signalling the caller to keep a sync action armed so page
+    /// protection is re-established at the next syncpoint.
     pub fn wait_for_and_flush_ranges(
         &self,
         address: u64,
         size: u64,
         current_sync: u64,
         wait_sync_fn: &dyn Fn(u64),
-    ) {
+    ) -> bool {
+        self.wait_for_and_flush_ranges_coalesced(address, size, 0, current_sync, wait_sync_fn)
+            .1
+    }
+
+    /// Coalescing variant of [`Self::wait_for_and_flush_ranges`].
+    ///
+    /// When `coalesce_max_bytes > size`, expands the flush window to include
+    /// full enclosing and adjacent completed ranges whose `sync_number <= wait_sync`
+    /// (zero additional GPU wait time) up to `coalesce_max_bytes`, flushes
+    /// contiguous runs in a single readback each, and returns `(removed_spans,
+    /// has_newer_remaining)` so the caller can lift page protection on all
+    /// coalesced sibling pages at once.
+    pub fn wait_for_and_flush_ranges_coalesced(
+        &self,
+        address: u64,
+        size: u64,
+        coalesce_max_bytes: u64,
+        current_sync: u64,
+        wait_sync_fn: &dyn Fn(u64),
+    ) -> (Vec<(u64, u64)>, bool) {
         // Check migration target -- forward if needed (drop lock first).
         if let Some(target_ptr) = *self.migration_target.read() {
             // Safety: target outlives this list.
             let target_ref = unsafe { &*target_ptr };
-            target_ref.wait_for_and_flush_ranges(address, size, current_sync, wait_sync_fn);
-            return;
+            return target_ref.wait_for_and_flush_ranges_coalesced(
+                address,
+                size,
+                coalesce_max_bytes,
+                current_sync,
+                wait_sync_fn,
+            );
         }
 
         let end_address = address.saturating_add(size);
 
-        // Phase 1: find the most recent past sync number without blocking
-        // other threads (or GPU.MainThread) while waiting for the GPU sync.
-        let highest_diff = {
+        // Phase 1: find the most recent past sync number overlapping the
+        // requested range without holding any lock across `wait_sync_fn`, and
+        // optionally widen `[eff_start, eff_end)` to cover enclosing/adjacent
+        // ranges at `diff <= highest` (up to `coalesce_max_bytes`).
+        let (highest_diff, has_current_or_future, eff_start, eff_end) = {
             let ranges = self.ranges.read();
             let mut highest = i64::MIN;
-            for r in ranges.iter() {
+            let mut has_future = false;
+            let mut first_hit: Option<usize> = None;
+            let mut last_hit: usize = 0;
+            for (idx, r) in ranges.iter().enumerate() {
                 if !r.overlaps_with(address, end_address) {
                     continue;
                 }
                 let diff = r.sync_number as i64 - current_sync as i64;
-                if diff < 0 && diff > highest {
-                    highest = diff;
+                if diff < 0 {
+                    if first_hit.is_none() {
+                        first_hit = Some(idx);
+                    }
+                    last_hit = idx;
+                    if diff > highest {
+                        highest = diff;
+                    }
+                } else {
+                    has_future = true;
                 }
             }
-            highest
+            let mut eff_start = address;
+            let mut eff_end = end_address;
+            if highest != i64::MIN && coalesce_max_bytes > size {
+                if let Some(first_idx) = first_hit {
+                    // Expand to include the full enclosing hit range(s) clamped to `coalesce_max_bytes`.
+                    let mut min_s = ranges[first_idx].address.min(eff_start);
+                    let mut max_e = ranges[last_hit].end_address().max(eff_end);
+                    if max_e.saturating_sub(min_s) <= coalesce_max_bytes {
+                        eff_start = min_s;
+                        eff_end = max_e;
+                        // Pull in adjacent ranges with `sync_number <= wait_sync` rightward and leftward.
+                        for r in &ranges[last_hit + 1..] {
+                            let d = r.sync_number as i64 - current_sync as i64;
+                            if d > highest {
+                                break;
+                            }
+                            let cand_e = r.end_address().max(eff_end);
+                            if cand_e.saturating_sub(eff_start) > coalesce_max_bytes {
+                                break;
+                            }
+                            eff_end = cand_e;
+                        }
+                        for r in ranges[..first_idx].iter().rev() {
+                            let d = r.sync_number as i64 - current_sync as i64;
+                            if d > highest {
+                                break;
+                            }
+                            let cand_s = r.address.min(eff_start);
+                            if eff_end.saturating_sub(cand_s) > coalesce_max_bytes {
+                                break;
+                            }
+                            eff_start = cand_s;
+                        }
+                    } else {
+                        // Single modified range exceeds `coalesce_max_bytes`: flush a `coalesce_max_bytes`
+                        // window starting at `address` (clamped inside `[min_s, max_e)`).
+                        min_s = address.max(min_s);
+                        max_e = min_s.saturating_add(coalesce_max_bytes).min(max_e);
+                        eff_start = eff_start.min(min_s);
+                        eff_end = eff_end.max(max_e);
+                    }
+                }
+            }
+            (highest, has_future, eff_start, eff_end)
         };
 
         if highest_diff == i64::MIN {
-            return;
+            return (Vec::new(), has_current_or_future);
         }
 
         // Phase 2: wait for GPU sync with NO locks held so GPU.MainThread can
@@ -433,36 +518,69 @@ impl BufferModifiedRangeList {
         let wait_sync = current_sync.wrapping_add(highest_diff as u64);
         wait_sync_fn(wait_sync);
 
-        // Phase 3: trim/remove flushed ranges in reverse index order under the
-        // write lock, collecting the clamped flush spans to execute unlocked.
-        let mut to_flush: Vec<(u64, u64)> = {
+        // Phase 3: trim/remove ranges completed at `wait_sync` in reverse index
+        // order under the write lock, collecting all overlapping clamped spans
+        // to flush unlocked. If GPU.MainThread concurrently bumped an
+        // overlapping range's `sync_number` beyond `wait_sync` during Phase 2,
+        // still flush the completed `wait_sync` GPU data back to guest RAM while
+        // preserving the newer range entry in `self.ranges`.
+        let (mut to_flush, mut removed_spans, has_newer_remaining): (
+            Vec<(u64, u64)>,
+            Vec<(u64, u64)>,
+            bool,
+        ) = {
             let mut ranges = self.ranges.write();
             let mut spans = Vec::new();
+            let mut removed = Vec::new();
+            let mut newer = false;
             for idx in (0..ranges.len()).rev() {
                 let r_addr = ranges[idx].address;
                 let r_size = ranges[idx].size;
                 let r_end = r_addr + r_size;
-                if !(r_addr < end_address && address < r_end) {
+                if !(r_addr < eff_end && eff_start < r_end) {
                     continue;
                 }
+                let clamp_addr = eff_start.max(r_addr);
+                let clamp_end = eff_end.min(r_end);
                 let diff = ranges[idx].sync_number as i64 - current_sync as i64;
                 if diff <= highest_diff {
-                    let clamp_addr = address.max(r_addr);
-                    let clamp_end = end_address.min(r_end);
                     if clamp_addr == r_addr && clamp_end == r_end {
                         ranges.remove(idx);
                     } else {
                         Self::clear_part_inner(&mut ranges, idx, clamp_addr, clamp_end);
                     }
-                    spans.push((clamp_addr, clamp_end - clamp_addr));
+                    let span = (clamp_addr, clamp_end - clamp_addr);
+                    spans.push(span);
+                    removed.push(span);
+                } else {
+                    // Only flush newer ranges that overlap the originally faulted window
+                    // so we never touch unrelated newer spans pulled in by coalescing.
+                    let orig_addr = address.max(r_addr);
+                    let orig_end = end_address.min(r_end);
+                    if orig_addr < orig_end {
+                        spans.push((orig_addr, orig_end - orig_addr));
+                        newer = true;
+                    }
                 }
             }
-            spans
+            (spans, removed, newer)
         };
 
-        // Phase 4: run flush actions in ascending address order with NO locks held.
+        // Phase 4: coalesce contiguous spans in ascending address order and run
+        // flush actions with NO locks held.
         to_flush.reverse();
-        for (clamp_addr, clamp_size) in to_flush {
+        removed_spans.reverse();
+        let mut merged_flush: Vec<(u64, u64)> = Vec::with_capacity(to_flush.len());
+        for (addr, len) in to_flush {
+            if let Some(last) = merged_flush.last_mut() {
+                if last.0.saturating_add(last.1) == addr {
+                    last.1 = last.1.saturating_add(len);
+                    continue;
+                }
+            }
+            merged_flush.push((addr, len));
+        }
+        for (clamp_addr, clamp_size) in merged_flush {
             self.range_action_with_migration(
                 clamp_addr,
                 clamp_size,
@@ -470,6 +588,8 @@ impl BufferModifiedRangeList {
                 &*self.flush_action,
             );
         }
+
+        (removed_spans, has_newer_remaining)
     }
 
     // -----------------------------------------------------------------------

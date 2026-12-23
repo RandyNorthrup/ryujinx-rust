@@ -1167,6 +1167,9 @@ where
             first_instance,
             indexed,
         );
+        if crate::frame_dump::is_active() {
+            deps.texture_manager.frame_dump_probe_rt0("after-draw");
+        }
 
         if indexed {
             *engine
@@ -1605,8 +1608,21 @@ where
                     {
                         crate::shader::ShaderCache::<R>::add_dump_glsl_va(v_va);
                         crate::shader::ShaderCache::<R>::add_dump_glsl_va(f_va);
+                        let sc0 =
+                            engine
+                                .state
+                                .field::<super::state_structs::ScissorState>(offset_of!(
+                                    ThreedClassState,
+                                    scissor_state
+                                ));
+                        let ss = engine
+                            .state
+                            .field::<super::state_structs::ScreenScissorState>(offset_of!(
+                                ThreedClassState,
+                                screen_scissor_state
+                            ));
                         eprintln!(
-                            "[draw-diag] pass={pass} V:{v_va:#x} F:{f_va:#x} idx={indexed} cnt={count} inst={instance_count} topo={:?} cwm0={:#x} att0={:?} ds={:?} dmode={:?} depth=({},{},{:?}) clamp={} cull=({},{:?},{:?}) st=({},{:?},ref={},fmask={:#x},wmask={:#x}) blend0=({},{:?},{:?},{:?})",
+                            "[draw-diag] pass={pass} V:{v_va:#x} F:{f_va:#x} idx={indexed} cnt={count} inst={instance_count} topo={:?} cwm0={:#x} att0={:?} ds={:?} dmode={:?} depth=({},{},{:?}) clamp={} cull=({},{:?},{:?}) st=({},{:?},ref={},fmask={:#x},wmask={:#x}) blend0=({},{:?},{:?},{:?}) sc0=({},{},{},{},en={}) ss=({},{},{}x{})",
                             ps.topology,
                             ps.color_write_mask[0],
                             ps.attachment_formats[0],
@@ -1628,6 +1644,15 @@ where
                             ps.blend_descriptors[0].color_op,
                             ps.blend_descriptors[0].color_src_factor,
                             ps.blend_descriptors[0].color_dst_factor,
+                            sc0.x1,
+                            sc0.y1,
+                            sc0.x2,
+                            sc0.y2,
+                            bool::from(sc0.enable),
+                            ss.x,
+                            ss.y,
+                            ss.width,
+                            ss.height,
                         );
                         if pass >= 115 && (12..=120).contains(&count) && !indexed {
                             for vi in 0..3usize {
@@ -2182,11 +2207,32 @@ where
                 .state
                 .field::<crate::engine::types::GpuVa>(offset_of!(ThreedClassState, rt_color_state))
                 .pack();
+            let ss = engine
+                .state
+                .field::<ScreenScissorState>(offset_of!(ThreedClassState, screen_scissor_state));
+            let sc0 = engine
+                .state
+                .field::<ScissorState>(offset_of!(ThreedClassState, scissor_state));
+            let cf = engine
+                .state
+                .field::<u32>(offset_of!(ThreedClassState, clear_flags));
+            let cc = engine
+                .state
+                .field::<[f32; 4]>(offset_of!(ThreedClassState, clear_colors));
             eprintln!(
-                "[frame-dump] CLEAR arg={argument:#x} mask={:#x} depth={} stencil={} rt0={rt0_addr:#x}",
+                "[frame-dump] CLEAR arg={argument:#x} mask={:#x} depth={} stencil={} rt0={rt0_addr:#x} ss=({},{},{}x{}) sc0=({},{},{},{},en={}) cf={cf:#x} rgba={cc:?}",
                 (argument >> 2) & 0xf,
                 (argument & 1) != 0,
-                (argument & 2) != 0
+                (argument & 2) != 0,
+                ss.x,
+                ss.y,
+                ss.width,
+                ss.height,
+                sc0.x1,
+                sc0.y1,
+                sc0.x2,
+                sc0.y2,
+                bool::from(sc0.enable),
             );
         }
 
@@ -2245,10 +2291,12 @@ where
                 .field::<ScissorState>(offset_of!(ThreedClassState, scissor_state));
 
             if clear_affected_by_scissor && bool::from(scissor0.enable) {
+                let x2 = (scissor_x + scissor_w).min(i32::from(scissor0.x2));
+                let y2 = (scissor_y + scissor_h).min(i32::from(scissor0.y2));
                 scissor_x = scissor_x.max(i32::from(scissor0.x1));
                 scissor_y = scissor_y.max(i32::from(scissor0.y1));
-                scissor_w = scissor_w.min(i32::from(scissor0.x2) - i32::from(scissor0.x1));
-                scissor_h = scissor_h.min(i32::from(scissor0.y2) - i32::from(scissor0.y1));
+                scissor_w = (x2 - scissor_x).max(0);
+                scissor_h = (y2 - scissor_y).max(0);
             }
 
             let scale = deps.texture_manager.render_target_scale();
@@ -2309,6 +2357,9 @@ where
                 .renderer()
                 .pipeline()
                 .clear_render_target_color(index, layer, layer_count, component_mask, color);
+            if crate::frame_dump::is_active() {
+                deps.texture_manager.frame_dump_probe_rt0("after-clear");
+            }
         }
 
         if clear_depth || clear_stencil {

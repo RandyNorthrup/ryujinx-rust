@@ -23,20 +23,41 @@ use ryujinx_audio::integration::{
 use ryujinx_graphics_vulkan::VulkanWindow;
 use ryujinx_hle::gpu_executor::GpuExecutorHandle;
 use ryujinx_horizon::services::hid::devices::TouchPoint;
+use ryujinx_horizon::services::hid::npad_devices::MotionInput;
 use ryujinx_horizon::services::hid::service::HidState;
-use ryujinx_input::{GamepadButtonInputId, GamepadStateSnapshot, StickInputId};
+use ryujinx_input::{GamepadButtonInputId, GamepadStateSnapshot, MouseButton, StickInputId};
 use serde::Serialize;
 
 use crate::emulator::save_screenshot_png;
 
-/// Atomic counters collected by [`MetricsAudioDriver`] across all opened audio
-/// sessions during a run.
+/// Detailed DSP quality accumulators collected across all output buffers
+/// (runs identically on both CPAL and `--audio-backend dummy` so muted CI/deep
+/// playtests verify audio fidelity mathematically).
+#[derive(Debug, Default)]
+struct AudioQualityStats {
+    total_samples: u64,
+    non_silent_samples: u64,
+    clipped_samples: u64,
+    nan_or_inf_samples: u64,
+    sum_squares: f64,
+    peak_abs: f32,
+    max_dc_offset: f32,
+    sample_rate: u32,
+    channel_count: u32,
+    last_queue_at: Option<Instant>,
+    max_gap_ms: u64,
+    underrun_gaps: u64,
+}
+
+/// Atomic counters + DSP quality telemetry collected by [`MetricsAudioDriver`]
+/// across all opened audio sessions during a run.
 #[derive(Debug, Default)]
 pub struct AudioMetrics {
     sessions_opened: AtomicU64,
     buffers_queued: AtomicU64,
     non_silent_buffers: AtomicU64,
     bytes_queued: AtomicU64,
+    quality: Mutex<AudioQualityStats>,
 }
 
 /// Serializable snapshot of [`AudioMetrics`].
@@ -50,17 +71,170 @@ pub struct AudioMetricsSnapshot {
     pub non_silent_buffers: u64,
     /// Total PCM bytes queued to the host audio driver.
     pub bytes_queued: u64,
+    /// Total individual PCM channel samples analyzed.
+    pub total_samples: u64,
+    /// Number of samples saturating full scale (`|x| >= 0.9999` or `i16::MIN/MAX`).
+    pub clipped_samples: u64,
+    /// Number of NaN or infinite float samples (always `0` for healthy DSP).
+    pub nan_or_inf_samples: u64,
+    /// Peak normalized sample amplitude (`0.0..=1.0+`).
+    pub peak_abs: f32,
+    /// RMS loudness in dBFS across non-silent buffers (`-120.0` if silent).
+    pub rms_db: f32,
+    /// Worst per-buffer DC offset normalized `0.0..=1.0` (catches ADPCM drift).
+    pub max_dc_offset: f32,
+    /// Longest gap between consecutive queued buffers in milliseconds.
+    pub max_gap_ms: u64,
+    /// Count of inter-buffer gaps exceeding 120 ms while streaming audio.
+    pub underrun_gaps: u64,
+    /// Last opened output session sample rate (Hz).
+    pub sample_rate: u32,
+    /// Last opened output session channel count.
+    pub channel_count: u32,
 }
 
 impl AudioMetrics {
-    /// Captures a point-in-time snapshot of all audio counters.
+    /// Captures a point-in-time snapshot of all audio counters and DSP quality
+    /// metrics.
     #[must_use]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn snapshot(&self) -> AudioMetricsSnapshot {
+        let q = self.quality.lock();
+        let rms_db = if q.non_silent_samples > 0 && q.sum_squares > 0.0 {
+            let rms = (q.sum_squares / q.non_silent_samples as f64).sqrt();
+            (20.0 * rms.max(1e-6).log10()) as f32
+        } else {
+            -120.0
+        };
         AudioMetricsSnapshot {
             sessions_opened: self.sessions_opened.load(Ordering::Relaxed),
             buffers_queued: self.buffers_queued.load(Ordering::Relaxed),
             non_silent_buffers: self.non_silent_buffers.load(Ordering::Relaxed),
             bytes_queued: self.bytes_queued.load(Ordering::Relaxed),
+            total_samples: q.total_samples,
+            clipped_samples: q.clipped_samples,
+            nan_or_inf_samples: q.nan_or_inf_samples,
+            peak_abs: q.peak_abs,
+            rms_db,
+            max_dc_offset: q.max_dc_offset,
+            max_gap_ms: q.max_gap_ms,
+            underrun_gaps: q.underrun_gaps,
+            sample_rate: q.sample_rate,
+            channel_count: q.channel_count,
+        }
+    }
+
+    fn record_output_buffer(&self, fmt: SampleFormat, data: &[u8]) {
+        let mut count = 0u64;
+        let mut clipped = 0u64;
+        let mut nan_inf = 0u64;
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f32;
+        let mut any_nonzero = false;
+
+        match fmt {
+            SampleFormat::PcmInt16 => {
+                for chunk in data.chunks_exact(2) {
+                    let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+                    if s != 0 {
+                        any_nonzero = true;
+                    }
+                    if s == i16::MAX || s == i16::MIN {
+                        clipped += 1;
+                    }
+                    let norm = f32::from(s) / 32768.0;
+                    let a = norm.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    let nf = f64::from(norm);
+                    sum += nf;
+                    sum_sq = nf.mul_add(nf, sum_sq);
+                    count += 1;
+                }
+            }
+            SampleFormat::PcmFloat => {
+                for chunk in data.chunks_exact(4) {
+                    let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if !s.is_finite() {
+                        nan_inf += 1;
+                        count += 1;
+                        continue;
+                    }
+                    if s != 0.0 {
+                        any_nonzero = true;
+                    }
+                    let a = s.abs();
+                    if a >= 0.9999 {
+                        clipped += 1;
+                    }
+                    if a > peak {
+                        peak = a;
+                    }
+                    let nf = f64::from(s);
+                    sum += nf;
+                    sum_sq = nf.mul_add(nf, sum_sq);
+                    count += 1;
+                }
+            }
+            SampleFormat::PcmInt32 => {
+                for chunk in data.chunks_exact(4) {
+                    let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if s != 0 {
+                        any_nonzero = true;
+                    }
+                    if s >= i32::MAX - 256 || s <= i32::MIN + 256 {
+                        clipped += 1;
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    let norm = (f64::from(s) / 2_147_483_648.0) as f32;
+                    let a = norm.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    let nf = f64::from(norm);
+                    sum += nf;
+                    sum_sq = nf.mul_add(nf, sum_sq);
+                    count += 1;
+                }
+            }
+            _ => {
+                any_nonzero = data.iter().any(|&b| b != 0);
+            }
+        }
+
+        if any_nonzero {
+            self.non_silent_buffers.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let now = Instant::now();
+        let mut q = self.quality.lock();
+        if let Some(prev) = q.last_queue_at {
+            let gap_ms =
+                u64::try_from(now.saturating_duration_since(prev).as_millis()).unwrap_or(u64::MAX);
+            if gap_ms > q.max_gap_ms {
+                q.max_gap_ms = gap_ms;
+            }
+            if gap_ms > 120 {
+                q.underrun_gaps += 1;
+            }
+        }
+        q.last_queue_at = Some(now);
+        q.total_samples = q.total_samples.saturating_add(count);
+        q.clipped_samples = q.clipped_samples.saturating_add(clipped);
+        q.nan_or_inf_samples = q.nan_or_inf_samples.saturating_add(nan_inf);
+        if peak > q.peak_abs {
+            q.peak_abs = peak;
+        }
+        if any_nonzero && count > 0 {
+            q.non_silent_samples = q.non_silent_samples.saturating_add(count);
+            q.sum_squares += sum_sq;
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let dc = (sum / count as f64).abs() as f32;
+            if dc > q.max_dc_offset {
+                q.max_dc_offset = dc;
+            }
         }
     }
 }
@@ -97,17 +271,30 @@ impl HardwareDeviceDriver for MetricsAudioDriver {
         sample_rate: u32,
         channel_count: u32,
     ) -> Result<Arc<dyn HardwareDeviceSession>, AudioError> {
+        let effective_rate = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        };
+        let effective_ch = if channel_count == 0 { 2 } else { channel_count };
         let session = self.inner.open_device_session(
             direction,
-            memory_manager,
+            Arc::clone(&memory_manager),
             sample_format,
             sample_rate,
             channel_count,
         )?;
         self.metrics.sessions_opened.fetch_add(1, Ordering::Relaxed);
+        if direction == Direction::Output {
+            let mut q = self.metrics.quality.lock();
+            q.sample_rate = effective_rate;
+            q.channel_count = effective_ch;
+        }
         Ok(Arc::new(MetricsAudioSession {
             inner: session,
+            memory_manager,
             direction,
+            sample_format,
             metrics: Arc::clone(&self.metrics),
         }))
     }
@@ -147,7 +334,9 @@ impl HardwareDeviceDriver for MetricsAudioDriver {
 
 struct MetricsAudioSession {
     inner: Arc<dyn HardwareDeviceSession>,
+    memory_manager: Arc<dyn AudioMemoryManager>,
     direction: Direction,
+    sample_format: SampleFormat,
     metrics: Arc<AudioMetrics>,
 }
 
@@ -166,10 +355,18 @@ impl HardwareDeviceSession for MetricsAudioSession {
             self.metrics
                 .bytes_queued
                 .fetch_add(buffer.data_size, Ordering::Relaxed);
-            if buffer.data.iter().any(|&b| b != 0) {
+            if !buffer.data.is_empty() {
                 self.metrics
-                    .non_silent_buffers
-                    .fetch_add(1, Ordering::Relaxed);
+                    .record_output_buffer(self.sample_format, &buffer.data);
+            } else if buffer.data_pointer != 0 && buffer.data_size > 0 {
+                let len = usize::try_from(buffer.data_size)
+                    .unwrap_or(0)
+                    .min(4 * 1024 * 1024);
+                if len > 0 {
+                    let mut tmp = vec![0u8; len];
+                    self.memory_manager.read(buffer.data_pointer, &mut tmp);
+                    self.metrics.record_output_buffer(self.sample_format, &tmp);
+                }
             }
         }
         self.inner.queue_buffer(buffer);
@@ -224,6 +421,24 @@ pub enum InputAction {
         x: u32,
         /// Screen Y coordinate (`0..=720`).
         y: u32,
+    },
+    /// Drive Switch 2 Joy-Con 2 Optical Mouse delta `(dx, dy)` and optional buttons.
+    Mouse {
+        /// Relative optical X delta per tick.
+        dx: f32,
+        /// Relative optical Y delta per tick.
+        dy: f32,
+        /// Left click held (`true` = pressed).
+        left: bool,
+        /// Right click held (`true` = pressed).
+        right: bool,
+    },
+    /// Drive six-axis accelerometer (`G`) and angular velocity (`rev/s`).
+    Motion {
+        /// Acceleration `(x, y, z)` in `G` (rest = `(0, 0, -1)`).
+        accel: [f32; 3],
+        /// Gyroscope angular velocity `(x, y, z)` in `rev/s`.
+        gyro: [f32; 3],
     },
 }
 
@@ -419,17 +634,40 @@ impl InputScript {
 
     /// Evaluates active inputs at `(frame, elapsed_ms)` across all 8 players.
     /// Returns `(per_player_snapshots, touches, active_count)`.
+    #[cfg(test)]
     #[must_use]
     pub fn evaluate_players(
         &self,
         frame: u64,
         elapsed_ms: u64,
     ) -> ([Option<GamepadStateSnapshot>; 8], Vec<TouchPoint>, u64) {
+        let (snaps, touches, _, _, active) = self.evaluate_full(frame, elapsed_ms);
+        (snaps, touches, active)
+    }
+
+    /// Evaluates all active control methods at `(frame, elapsed_ms)`:
+    /// per-player gamepads (Pro / Joy-Con / Joy-Con 2 C, GL, GR), touch contacts,
+    /// Switch 2 Joy-Con 2 Optical Mouse deltas/clicks, and 6-axis IMU motion.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn evaluate_full(
+        &self,
+        frame: u64,
+        elapsed_ms: u64,
+    ) -> (
+        [Option<GamepadStateSnapshot>; 8],
+        Vec<TouchPoint>,
+        Option<(f32, f32, bool, bool)>,
+        [Option<MotionInput>; 8],
+        u64,
+    ) {
         if frame < self.min_frame {
-            return ([None; 8], Vec::new(), 0);
+            return ([None; 8], Vec::new(), None, [None; 8], 0);
         }
         let mut snaps: [Option<GamepadStateSnapshot>; 8] = [None; 8];
         let mut touches = Vec::new();
+        let mut mouse: Option<(f32, f32, bool, bool)> = None;
+        let mut motions: [Option<MotionInput>; 8] = [None; 8];
         let mut active = 0u64;
 
         for ev in &self.events {
@@ -461,9 +699,26 @@ impl InputScript {
                         angle: 0,
                     });
                 }
+                InputAction::Mouse {
+                    dx,
+                    dy,
+                    left,
+                    right,
+                } => {
+                    let (mdx, mdy, ml, mr) = mouse.unwrap_or((0.0, 0.0, false, false));
+                    mouse = Some((mdx + dx, mdy + dy, ml || *left, mr || *right));
+                }
+                InputAction::Motion { accel, gyro } => {
+                    motions[p_idx] = Some(MotionInput {
+                        acceleration: *accel,
+                        angular_velocity: *gyro,
+                        angle: [0.0; 3],
+                        direction: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    });
+                }
             }
         }
-        (snaps, touches, active)
+        (snaps, touches, mouse, motions, active)
     }
 }
 
@@ -603,6 +858,36 @@ fn parse_action(tok: &str) -> Result<InputAction> {
             let y = ys.trim().parse::<u32>().context("parse touch y")?;
             Ok(InputAction::Touch { x, y })
         }
+        "mouse" => {
+            let (coords, btns) = rest.split_once(':').map_or((rest, ""), |(c, b)| (c, b));
+            let (xs, ys) = coords
+                .split_once(',')
+                .ok_or_else(|| anyhow::anyhow!("expected 'mouse:<dx>,<dy>[:L|R]' in '{tok}'"))?;
+            let dx = xs.trim().parse::<f32>().context("parse mouse dx")?;
+            let dy = ys.trim().parse::<f32>().context("parse mouse dy")?;
+            let upper = btns.to_ascii_uppercase();
+            let left = upper.contains('L');
+            let right = upper.contains('R');
+            Ok(InputAction::Mouse {
+                dx,
+                dy,
+                left,
+                right,
+            })
+        }
+        "motion" | "gyro" => {
+            let vals: Vec<f32> = rest
+                .split(',')
+                .map(|s| s.trim().parse::<f32>().context("parse motion float"))
+                .collect::<Result<Vec<_>>>()?;
+            if vals.len() != 6 {
+                anyhow::bail!("expected 'motion:<ax>,<ay>,<az>,<gx>,<gy>,<gz>' in '{tok}'");
+            }
+            Ok(InputAction::Motion {
+                accel: [vals[0], vals[1], vals[2]],
+                gyro: [vals[3], vals[4], vals[5]],
+            })
+        }
         other => anyhow::bail!("unknown input action '{other}' in '{tok}'"),
     }
 }
@@ -625,8 +910,13 @@ fn parse_button(name: &str) -> Result<GamepadButtonInputId> {
         "RIGHT" | "DPADRIGHT" => Ok(GamepadButtonInputId::DpadRight),
         "LS" | "L3" | "LEFTSTICK" => Ok(GamepadButtonInputId::LeftStick),
         "RS" | "R3" | "RIGHTSTICK" => Ok(GamepadButtonInputId::RightStick),
-        "SL" => Ok(GamepadButtonInputId::SingleLeftTrigger0),
-        "SR" => Ok(GamepadButtonInputId::SingleRightTrigger0),
+        "SL" | "SLL" => Ok(GamepadButtonInputId::SingleLeftTrigger0),
+        "SR" | "SRL" => Ok(GamepadButtonInputId::SingleRightTrigger0),
+        "SLR" => Ok(GamepadButtonInputId::SingleLeftTrigger1),
+        "SRR" => Ok(GamepadButtonInputId::SingleRightTrigger1),
+        "C" | "GAMECHAT" | "CHAT" => Ok(GamepadButtonInputId::Misc1),
+        "GL" | "PADDLE1" => Ok(GamepadButtonInputId::Paddle1),
+        "GR" | "PADDLE2" => Ok(GamepadButtonInputId::Paddle2),
         other => anyhow::bail!("unknown gamepad button '{other}'"),
     }
 }
@@ -1007,7 +1297,8 @@ pub fn spawn_monitor(
             // 1. Apply scripted inputs while running.
             if !is_done {
                 if let Some(ref script) = cfg.input_script {
-                    let (snaps, touches, active) = script.evaluate_players(frame, elapsed_ms);
+                    let (snaps, touches, mouse, motions, active) =
+                        script.evaluate_full(frame, elapsed_ms);
                     if active > 0 {
                         outcome.input_active_ticks += 1;
                         {
@@ -1019,6 +1310,20 @@ pub fn spawn_monitor(
                                 }
                             }
                             hid.touches = touches;
+                            if let Some((dx, dy, left, right)) = mouse {
+                                hid.mouse.position.0 =
+                                    (hid.mouse.position.0 + dx).clamp(0.0, 1280.0);
+                                hid.mouse.position.1 =
+                                    (hid.mouse.position.1 + dy).clamp(0.0, 720.0);
+                                hid.mouse.set_pressed(MouseButton::Button1, left);
+                                hid.mouse.set_pressed(MouseButton::Button2, right);
+                                hid.apply_mouse_optical_delta(dx, dy);
+                            }
+                            for (i, &m) in motions.iter().enumerate() {
+                                if i < hid.motion.len() {
+                                    hid.motion[i] = m;
+                                }
+                            }
                         }
                         script_was_active = true;
                     } else if script_was_active {
@@ -1027,6 +1332,9 @@ pub fn spawn_monitor(
                             hid.scripted_gamepad = None;
                             hid.scripted_gamepads.fill(None);
                             hid.touches.clear();
+                            hid.mouse.set_pressed(MouseButton::Button1, false);
+                            hid.mouse.set_pressed(MouseButton::Button2, false);
+                            hid.motion.fill(None);
                         }
                         script_was_active = false;
                     }
@@ -1252,5 +1560,23 @@ mod tests {
             GamepadButtonInputId::LeftTrigger
         );
         assert_eq!(parse_button("start").unwrap(), GamepadButtonInputId::Plus);
+        assert_eq!(parse_button("C").unwrap(), GamepadButtonInputId::Misc1);
+        assert_eq!(parse_button("GL").unwrap(), GamepadButtonInputId::Paddle1);
+        assert_eq!(parse_button("GR").unwrap(), GamepadButtonInputId::Paddle2);
+
+        let s2 = InputScript::parse_spec(
+            "f5+3:btn:C+GL+GR; f5+3:mouse:12,-8:L; f5+3:motion:0,0,-1,0.2,0.0,-0.1",
+        )
+        .expect("switch2 controls");
+        let (snaps, _, mouse, motions, active) = s2.evaluate_full(6, 0);
+        assert_eq!(active, 3);
+        let p1 = snaps[0].expect("p1");
+        assert!(p1.is_pressed(GamepadButtonInputId::Misc1));
+        assert!(p1.is_pressed(GamepadButtonInputId::Paddle1));
+        assert!(p1.is_pressed(GamepadButtonInputId::Paddle2));
+        assert_eq!(mouse, Some((12.0, -8.0, true, false)));
+        let m = motions[0].expect("motion");
+        assert_eq!(m.acceleration, [0.0, 0.0, -1.0]);
+        assert_eq!(m.angular_velocity, [0.2, 0.0, -0.1]);
     }
 }

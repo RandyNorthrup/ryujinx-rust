@@ -21,7 +21,10 @@ impl FfmpegGsvVideoDecoder {
                 width: f.width,
                 height: f.height,
                 nv12: f.data,
-                pts_us: u64::try_from(f.pts).unwrap_or(0),
+                // Preserve full signed 64-bit PTS bit-pattern across the ABI
+                // boundary so MP4 edit-list negative pre-roll PTS values never
+                // clamp to 0 and break A/V lip-sync.
+                pts_us: u64::from_ne_bytes(f.pts.to_ne_bytes()),
                 is_keyframe: f.is_keyframe,
             })
             .collect()
@@ -30,7 +33,7 @@ impl FfmpegGsvVideoDecoder {
 
 impl GsvVideoDecoderBackend for FfmpegGsvVideoDecoder {
     fn decode(&mut self, data: &[u8], pts_us: u64) -> Vec<GsvDecodedFrame> {
-        let pts = i64::try_from(pts_us).unwrap_or(i64::MAX);
+        let pts = i64::from_ne_bytes(pts_us.to_ne_bytes());
         Self::convert_frames(self.0.decode_packet(data, pts))
     }
 

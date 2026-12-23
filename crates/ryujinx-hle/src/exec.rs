@@ -251,6 +251,10 @@ pub struct SysmoduleExecutor {
     image_fingerprint: u64,
     /// Optional on-disk path for the Persistent Translation Cache (`pptc.bin`).
     pptc_cache_path: Option<std::path::PathBuf>,
+    /// Live JIT range invalidation callback bound once `run_threaded` starts
+    /// so external callers (e.g. Atmosphère cheat engine toggling `.text` patches
+    /// mid-game on Switch 1 or Switch 2) evict stale translations immediately.
+    external_jit_invalidator: Arc<Mutex<Option<crate::cheats::CodeInvalidationCallback>>>,
 }
 
 impl SysmoduleExecutor {
@@ -494,6 +498,7 @@ impl SysmoduleExecutor {
             pause: Arc::new(AtomicBool::new(false)),
             image_fingerprint,
             pptc_cache_path: None,
+            external_jit_invalidator: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -517,6 +522,27 @@ impl SysmoduleExecutor {
     #[must_use]
     pub fn pause_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.pause)
+    }
+
+    /// Returns a live JIT range-invalidation callback that safely evicts stale
+    /// L1/L2/fast-table translations whenever guest code memory is patched at
+    /// runtime (e.g. toggling Switch 1 / Switch 2 Atmosphère `.text` cheats).
+    #[must_use]
+    pub fn jit_invalidator_handle(&self) -> crate::cheats::CodeInvalidationCallback {
+        let slot = Arc::clone(&self.external_jit_invalidator);
+        Arc::new(move |start, end| {
+            if let Ok(guard) = slot.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb(start, end);
+                }
+            }
+        })
+    }
+
+    /// Exclusive guest end address of the mapped program image.
+    #[must_use]
+    pub const fn image_end(&self) -> u64 {
+        self.image_end
     }
 
     /// Read-only access to the kernel servicing this process (for tests/setup).
@@ -1117,11 +1143,13 @@ const L1_CACHE_MASK: usize = L1_CACHE_SLOTS - 1;
 const L1_EMPTY_KEY: u64 = u64::MAX;
 /// Number of executions of a Tier-0 function before requesting background Tier-1
 /// optimizing recompilation (`opt_level = "speed"` + full SSA register promotion).
-const TIER1_PROMOTE_HITS: u32 = 384;
+/// Sized so genuinely hot inner gameplay loops promote quickly while warm
+/// menu/loading code avoids saturating CPU+iGPU shared TDP budgets.
+const TIER1_PROMOTE_HITS: u32 = 1024;
 /// Exact-tag hit threshold for per-thread Tier-0 counters on the flat fast-table path.
-const TIER1_PROMOTE_HITS_U16: u16 = 384;
+const TIER1_PROMOTE_HITS_U16: u16 = 1024;
 /// How often a Tier-0 L1 entry peeks L2 for a completed Tier-1 upgrade.
-const TIER1_REFRESH_MASK: u32 = 0xFF;
+const TIER1_REFRESH_MASK: u32 = 0x3F;
 
 /// Maximum executable image size (512 MiB) backed by [`FastJitTable`].
 const FAST_JIT_TABLE_MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -1531,6 +1559,32 @@ fn reconcile_schedule_locked(kernel: &mut KernelContext, notify: &SchedNotify) {
 /// Shared L2 JIT function table (Tier-0 entries upgraded in-place to Tier-1).
 type JitL2Cache = Arc<RwLock<HashMap<(u64, bool), Arc<TranslatedFunction>>>>;
 
+/// Synchronization gate for an in-flight Tier-0 compilation of one `(pc, is_thumb)` key.
+type Tier0InflightGate = Arc<(Mutex<bool>, Condvar)>;
+
+/// Per-PC table of active Tier-0 compilations for cross-core deduplication.
+type Tier0InflightMap = Mutex<HashMap<(u64, bool), Tier0InflightGate>>;
+
+/// RAII guard that removes a `(pc, is_thumb)` entry from [`Tier0InflightMap`]
+/// and wakes waiting sibling guest cores once Tier-0 translation finishes.
+struct Tier0InflightGuard<'a> {
+    map: &'a Tier0InflightMap,
+    key: (u64, bool),
+    gate: Tier0InflightGate,
+}
+
+impl Drop for Tier0InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.map.lock() {
+            g.remove(&self.key);
+        }
+        if let Ok(mut done) = self.gate.0.lock() {
+            *done = true;
+        }
+        self.gate.1.notify_all();
+    }
+}
+
 /// Shared state for a host-thread (`run_threaded`) execution: one OS thread per
 /// guest thread, with the kernel, service host, and address space behind locks
 /// (lock order: kernel -> server -> space -> exit; `kernel` is always taken first).
@@ -1570,6 +1624,10 @@ struct ThreadedShared {
     tier1_tx: mpsc::SyncSender<(u64, bool)>,
     /// Deduplication set for pending/completed Tier-1 promotion requests.
     tier1_queued: Arc<Mutex<HashSet<(u64, bool)>>>,
+    /// Per-PC in-flight Tier-0 compilation gates so concurrent guest cores
+    /// hitting the same cold PC compile it once instead of racing and leaking
+    /// duplicate `JitCache` allocations.
+    tier0_inflight: Arc<Tier0InflightMap>,
     /// Scheduler core selection + per-thread activity/unpark notification.
     sched_notify: SchedNotify,
     /// Cooperative pause & register snapshots per guest thread (`svcSetThreadActivity`).
@@ -1764,6 +1822,7 @@ impl SysmoduleExecutor {
             pause,
             image_fingerprint,
             pptc_cache_path,
+            external_jit_invalidator,
         } = self;
         let memory_base = space.native_memory_base();
         let addr_space_size = space.address_space_size();
@@ -1844,6 +1903,7 @@ impl SysmoduleExecutor {
             fast_table,
             tier1_tx,
             tier1_queued,
+            tier0_inflight: Arc::new(Mutex::new(HashMap::new())),
             thread_activity: Arc::clone(&sched_notify.thread_activity),
             registry: Arc::clone(&sched_notify.registry),
             sched_notify,
@@ -1864,6 +1924,14 @@ impl SysmoduleExecutor {
             dynamic_code_ranges: Arc::clone(&dynamic_code_ranges),
             worker_resources: Arc::new(Mutex::new(HashMap::new())),
         };
+        {
+            let inv_shared = shared.clone();
+            if let Ok(mut slot) = external_jit_invalidator.lock() {
+                *slot = Some(Arc::new(move |start, end| {
+                    invalidate_jit_range(&inv_shared, start, end);
+                }));
+            }
+        }
 
         let read = make_image_instruction_reader(
             memory_base,
@@ -1920,6 +1988,9 @@ impl SysmoduleExecutor {
         }
 
         // Stop everyone and wake any parked/waiting threads so they observe the stop.
+        if let Ok(mut slot) = external_jit_invalidator.lock() {
+            *slot = None;
+        }
         shared.stop.store(true, Ordering::Release);
         shared.sched_notify.notify_all_core_slots();
         for handle in shared.registry.lock().expect("registry").values() {
@@ -2329,7 +2400,7 @@ fn save_pptc_native_cache(
 fn lower_tier1_thread_priority() {
     #[cfg(windows)]
     {
-        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        const THREAD_PRIORITY_LOWEST: i32 = -2;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetCurrentThread() -> isize;
@@ -2337,7 +2408,7 @@ fn lower_tier1_thread_priority() {
         }
         // SAFETY: `GetCurrentThread` returns a pseudo-handle for the calling thread.
         unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         }
     }
 }
@@ -2349,8 +2420,10 @@ fn spawn_tier1_workers(
     rx: mpsc::Receiver<(u64, bool)>,
 ) -> Vec<JoinHandle<()>> {
     let rx = Arc::new(Mutex::new(rx));
+    // Cap at 2 low-priority background optimizing workers so foreground guest
+    // cores and integrated/discrete GPU drivers retain full boost TDP & L3 cache.
     let worker_count =
-        std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 4));
+        std::thread::available_parallelism().map_or(1, |n| (n.get() / 6).clamp(1, 2));
     (0..worker_count)
         .filter_map(|idx| {
             let rx = Arc::clone(&rx);
@@ -3534,6 +3607,65 @@ fn lookup_l2_or_compile(
     {
         release_held_core(&shared.sched_notify, tid, activity);
     }
+
+    // Per-PC in-flight compile deduplication: if a sibling guest core is
+    // already translating `(pc, is_thumb)`, wait for it and reuse its L2 entry
+    // instead of duplicating Cranelift work and leaking `JitCache` space.
+    let _inflight_guard = loop {
+        let existing_gate = {
+            let mut map = shared.tier0_inflight.lock().expect("tier0_inflight");
+            if let Some(gate) = map.get(&(pc, is_thumb)) {
+                let cloned = Arc::clone(gate);
+                drop(map);
+                Some(cloned)
+            } else {
+                // Re-check L2 under coordination before claiming compilation.
+                let l2_hit = shared
+                    .jit_l2
+                    .read()
+                    .expect("jit_l2")
+                    .get(&(pc, is_thumb))
+                    .cloned();
+                if let Some(found) = l2_hit {
+                    drop(map);
+                    if let Some(ref ft) = shared.fast_table {
+                        if !is_thumb {
+                            ft.insert(pc, found.func(), found.high_cq());
+                        }
+                    }
+                    slot.key = key;
+                    slot.func = Some(found.func());
+                    slot.guest_size = found.guest_size();
+                    slot.high_cq = found.high_cq();
+                    slot.hits = 0;
+                    return Some((found.func(), found.guest_size()));
+                }
+                let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                map.insert((pc, is_thumb), Arc::clone(&gate));
+                drop(map);
+                break Tier0InflightGuard {
+                    map: &shared.tier0_inflight,
+                    key: (pc, is_thumb),
+                    gate,
+                };
+            }
+        };
+        if let Some(gate) = existing_gate {
+            let mut done = gate.0.lock().expect("tier0_gate");
+            while !*done && !shared.stop.load(Ordering::Acquire) {
+                let (next, _) = gate
+                    .1
+                    .wait_timeout(done, Duration::from_millis(5))
+                    .expect("tier0_gate_wait");
+                done = next;
+            }
+            drop(done);
+            if shared.stop.load(Ordering::Acquire) {
+                return None;
+            }
+        }
+    };
+
     let compiled = {
         let _jit_guard =
             ryujinx_common::performance_counter::PerformanceCounter::enter_jit_compile();
@@ -4522,6 +4654,17 @@ fn service_threaded_svc(
     if schedule_timeout {
         shared.time_manager.unschedule_future_invocation(tid);
     }
+    // If the run stopped while this thread was blocked/parked in an SVC (e.g.
+    // `--exec-cap-ms` or GUI stop), retire immediately without writing a bogus
+    // wait result or returning to guest JIT code (which would observe an
+    // unsatisfied condvar/sync predicate and dereference null during teardown).
+    if shared.stop.load(Ordering::Acquire) {
+        if let Some(ref act) = my_activity {
+            release_held_core(&shared.sched_notify, tid, act);
+        }
+        ctx.stop_running();
+        return;
+    }
     if is_condvar_wait && did_block {
         let result = shared.kernel.lock().take_condvar_result(tid);
         ctx.set_x(0, u64::from(result));
@@ -4587,8 +4730,11 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
                 ctx.set_x(0, u64::from(code));
                 zero_a32_tail_regs(ctx, shared.is_64bit, 1);
                 if let Some(ref act) = caller_act {
-                    if !shared.stop.load(Ordering::Acquire) {
-                        let _ = wait_until_selected_or_stop(act, tid, ctx.get_x(30), ctx, shared);
+                    if shared.stop.load(Ordering::Acquire)
+                        || !wait_until_selected_or_stop(act, tid, ctx.get_x(30), ctx, shared)
+                    {
+                        release_held_core(&shared.sched_notify, tid, act);
+                        ctx.stop_running();
                     }
                 }
                 return;
@@ -4628,8 +4774,11 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
     ctx.set_x(0, 0);
     zero_a32_tail_regs(ctx, shared.is_64bit, 1);
     if let Some(ref act) = caller_act {
-        if !shared.stop.load(Ordering::Acquire) {
-            let _ = wait_until_selected_or_stop(act, tid, ctx.get_x(30), ctx, shared);
+        if shared.stop.load(Ordering::Acquire)
+            || !wait_until_selected_or_stop(act, tid, ctx.get_x(30), ctx, shared)
+        {
+            release_held_core(&shared.sched_notify, tid, act);
+            ctx.stop_running();
         }
     }
 }
@@ -5311,6 +5460,47 @@ fn trace_guest_break_chain(ctx: &NativeContext, space: &HostMappedAddressSpace) 
         targets.extend(game_frames);
         targets.extend(boundary);
         dump_stuck_disasm(memory_base, &targets, &|a| space.is_mapped(a));
+        dump_disasm_at_targets(memory_base, &|a| space.is_mapped(a));
+        // Scan the crashing thread's active stack window for formatted UTF-16LE
+        // diagnostic messages (e.g. UE5 `FMsg::Logf` / `FDebug::AssertFailed`).
+        let sp = ctx.get_x(31) & !1;
+        if sp >= 0x1000 && space.is_mapped(sp) {
+            let mut cur = String::new();
+            let mut cur_start = 0u64;
+            let mut off = 0u64;
+            let mut printed = 0usize;
+            while off < 0x8000 && printed < 12 {
+                let a = sp.wrapping_add(off);
+                if !space.is_mapped(a) || !space.is_mapped(a + 1) {
+                    if cur.len() >= 20 {
+                        eprintln!("[break-u16] @{cur_start:#x}: {cur}");
+                        printed += 1;
+                    }
+                    cur.clear();
+                    off += 2;
+                    continue;
+                }
+                let ch = u16::from_le_bytes([space.read_u8(a), space.read_u8(a + 1)]);
+                if matches!(ch, 0x20..=0x7e | 0x0a | 0x0d | 0x09) {
+                    if cur.is_empty() {
+                        cur_start = a;
+                    }
+                    if let Ok(b) = u8::try_from(ch) {
+                        cur.push(char::from(b));
+                    }
+                } else {
+                    if cur.len() >= 20 {
+                        eprintln!("[break-u16] @{cur_start:#x}: {cur}");
+                        printed += 1;
+                    }
+                    cur.clear();
+                }
+                off += 2;
+            }
+            if cur.len() >= 20 && printed < 12 {
+                eprintln!("[break-u16] @{cur_start:#x}: {cur}");
+            }
+        }
     }
 }
 

@@ -43,6 +43,10 @@ impl MemorySource for Mutex<HidState> {
     fn read(&self) -> Vec<u8> {
         self.lock().shared_memory.serialize()
     }
+
+    fn copy_into(&self, dst: &mut [u8]) {
+        self.lock().shared_memory.serialize_into(dst);
+    }
 }
 
 /// The six-axis (motion) sensor configuration a guest sets through `IHidServer`
@@ -69,6 +73,8 @@ struct SixAxisState {
     gyroscope_zero_drift_mode: i32,
     /// C# `_isSixAxisSensorUnalteredPassthroughEnabled`: set by (84), read by (85).
     unaltered_passthrough_enabled: bool,
+    /// Optional stored `SixAxisSensorCalibrationParameter` (`0x744` bytes) from cmd 86.
+    calibration_parameter: Option<Vec<u8>>,
 }
 
 impl Default for SixAxisState {
@@ -82,8 +88,48 @@ impl Default for SixAxisState {
             accelerometer_play_mode: 0,
             gyroscope_zero_drift_mode: 1, // Standard
             unaltered_passthrough_enabled: false,
+            calibration_parameter: None,
         }
     }
+}
+
+/// Byte size of Horizon `nn::hid::SixAxisSensorCalibrationParameter` (cmds 86/87).
+const SIX_AXIS_CALIBRATION_PARAM_SIZE: usize = 0x744;
+
+/// Builds a realistic `0xC8`-byte `SixAxisSensorIcInformation` payload modeling
+/// the Nintendo Switch `STMicroelectronics` LSM6DS3H 6-axis IMU (±2000 dps gyro,
+/// ±8 G accelerometer).
+///
+/// The structure consists of two symmetric `0x64`-byte (25 `f32`) blocks:
+/// - `+0x00..+0x64`: gyroscope (`angular_rate = 2000.0` dps, noise density,
+///   zero-rate offset bounds, sensitivity, and sensitivity tolerance bounds)
+/// - `+0x64..+0xC8`: accelerometer (`acceleration_range = 8.0` G, noise
+///   density, zero-G offset bounds, sensitivity, and sensitivity tolerance)
+///
+/// Switch / Switch 2 titles such as *Nintendo Switch Sports Resort* validate
+/// `angular_rate > 0.0` and `acceleration_range / 100.0 > 0.0` during IMU
+/// fusion filter setup and abort via `nn::diag::Abort` if all zeros are
+/// returned.
+fn default_six_axis_ic_information() -> Vec<u8> {
+    let mut floats = [0.0f32; 50];
+    // Gyroscope half (+0x00..+0x64): LSM6DS3H ±2000 dps.
+    floats[0] = 2000.0; // +0x00: angular_rate (dps)
+    floats[1..4].fill(0.007); // +0x04..+0x10: rate noise density (dps/sqrt(Hz))
+    floats[4..13].fill(0.05); // +0x10..+0x34: zero-rate offset / drift bounds
+    floats[13..16].fill(0.07); // +0x34..+0x40: sensitivity (dps/LSB)
+    floats[16..25].fill(0.03); // +0x40..+0x64: sensitivity tolerance bounds
+    // Accelerometer half (+0x64..+0xC8): LSM6DS3H ±8 G.
+    floats[25] = 8.0; // +0x64: acceleration_range (G)
+    floats[26..29].fill(0.00018); // +0x68..+0x74: accel noise density (G/sqrt(Hz))
+    floats[29..38].fill(0.04); // +0x74..+0x98: zero-G offset / drift bounds
+    floats[38..41].fill(0.000_244); // +0x98..+0xA4: sensitivity (G/LSB)
+    floats[41..50].fill(0.03); // +0xA4..+0xC8: sensitivity tolerance bounds
+
+    let mut out = Vec::with_capacity(floats.len() * 4);
+    for value in floats {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
 }
 
 /// Switch HD-rumble vibration parameters (`VibrationValue`, 16 bytes).
@@ -479,7 +525,7 @@ impl SixAxisIntegrator {
             // Rotate world rest gravity `(0, 0, -1)` into sensor frame via q^-1.
             let gx = -2.0 * qx.mul_add(qz, -(qw * qy));
             let gy = -2.0 * qy.mul_add(qz, qw * qx);
-            let gz = -2.0f32.mul_add(qx.mul_add(qx, qy * qy), -1.0);
+            let gz = 2.0f32.mul_add(qx.mul_add(qx, qy * qy), -1.0);
             // Cross product `measured x expected` corrects pitch/roll gyro drift.
             let kp = 0.05;
             omega[0] = ay.mul_add(gz, -(az * gy)).mul_add(kp, omega[0]);
@@ -600,16 +646,26 @@ pub struct HidState {
     pub touches: Vec<TouchPoint>,
     /// Optional per-player live six-axis motion overrides.
     pub motion: [Option<MotionInput>; MAX_CONTROLLERS],
+    /// Most recent effective six-axis motion published per player (manual, DSU, or host IMU).
+    last_motion: [Option<MotionInput>; MAX_CONTROLLERS],
     /// Per-player `SixAxis` orientation & angle integrators for live host/DSU motion.
     motion_integrators: [SixAxisIntegrator; MAX_CONTROLLERS],
+    /// Pending Switch 2 Joy-Con 2 Optical Mouse raw relative `(dx, dy)` delta.
+    pending_mouse_delta: (f32, f32),
+    /// Timestamp of the last mouse-panning stick decay step for cadence-independent decay.
+    last_pan_decay_at: Option<std::time::Instant>,
     /// Wire `NpadIdType` (`0..=7`, `32` Handheld, or `16` Unknown) of the most recently active controller.
     last_active_npad: u32,
     /// Whether host keyboard keys also drive Player 1's Pro Controller.
     pub keyboard_as_player1: bool,
     /// Configurable keyboard-to-Pro-Controller keymap for Player 1.
     pub keymap: KeyboardProKeymap,
-    /// Most recent vibration value sent per player slot.
+    /// Most recent combined vibration value sent per player slot.
     pub vibration_values: [VibrationValue; MAX_CONTROLLERS],
+    /// Independent Left (`[0]`) and Right (`[1]`) LRA actuator vibration values per player.
+    vibration_actuators: [[VibrationValue; 2]; MAX_CONTROLLERS],
+    /// Total vibration commands applied (telemetry for automated control tests).
+    pub rumble_events_count: u64,
     npad_joy_hold_type: u64,
     /// The npad handheld-activation mode (`NpadHandheldActivationMode`: 0=Dual,
     /// 1=Single, 2=None). C# `IHidServer` defaults it to `Dual`.
@@ -665,11 +721,16 @@ impl HidState {
             mouse: MouseStateSnapshot::default(),
             touches: Vec::new(),
             motion: [None; MAX_CONTROLLERS],
+            last_motion: [None; MAX_CONTROLLERS],
             motion_integrators: [SixAxisIntegrator::default(); MAX_CONTROLLERS],
+            pending_mouse_delta: (0.0, 0.0),
+            last_pan_decay_at: None,
             last_active_npad: 16, // NpadIdType::Unknown until a pad activates/reports input
             keyboard_as_player1: true,
             keymap: KeyboardProKeymap::default(),
             vibration_values: [VibrationValue::default(); MAX_CONTROLLERS],
+            vibration_actuators: [[VibrationValue::default(); 2]; MAX_CONTROLLERS],
+            rumble_events_count: 0,
             npad_joy_hold_type: 0,
             npad_handheld_activation_mode: 0, // Dual
             flags: HidFlags::default(),
@@ -684,18 +745,46 @@ impl HidState {
         self.gamepad_driver = Some(driver);
     }
 
+    /// Updates Docked vs Handheld mode and configures Handheld slot 8 (`0x20`)
+    /// when undocked (and disconnects it via `npads.docked = true` when docked).
+    pub const fn set_docked(&mut self, docked: bool) {
+        self.npads.docked = docked;
+        if docked {
+            if !self.npads.is_configured(0) {
+                self.npads
+                    .configure(0, crate::services::hid::controller_type::PRO_CONTROLLER);
+            }
+        } else {
+            self.npads
+                .configure(8, crate::services::hid::controller_type::HANDHELD);
+        }
+    }
+
+    /// Accumulates raw relative Switch 2 Joy-Con 2 Optical Mouse motion `(dx, dy)`
+    /// so border-clamped cursor coordinates still report continuous turning deltas.
+    pub fn apply_mouse_optical_delta(&mut self, dx: f32, dy: f32) {
+        if dx.is_finite() {
+            self.pending_mouse_delta.0 = (self.pending_mouse_delta.0 + dx).clamp(-4096.0, 4096.0);
+        }
+        if dy.is_finite() {
+            self.pending_mouse_delta.1 = (self.pending_mouse_delta.1 + dy).clamp(-4096.0, 4096.0);
+        }
+    }
+
     /// Returns the combined Player 1 + Handheld Switch button bitmask from the
     /// latest HID shared-memory snapshot (used by the Atmosphère Cheat VM
-    /// keypad conditional opcode `0x8`).
+    /// keypad conditional opcode `0x8`). Reads `system_ext` so Pro, Handheld,
+    /// Dual Joy-Con, Single Joy-Con L/R, GC, and Palma are all covered.
     #[must_use]
     pub fn player1_buttons_mask(&self) -> u64 {
-        let p1 = self
-            .shared_memory
-            .npads
-            .first()
-            .map_or(0, |n| n.full_key.latest().buttons.bits());
+        let p1 = self.shared_memory.npads.first().map_or(0, |n| {
+            (n.system_ext.latest().buttons | n.full_key.latest().buttons).bits()
+        });
         let hh = self.shared_memory.npads.get(8).map_or(0, |n| {
-            (n.handheld.latest().buttons | n.full_key.latest().buttons).bits()
+            (n.system_ext.latest().buttons
+                | n.handheld.latest().buttons
+                | n.full_key.latest().buttons)
+                .bits()
         });
         p1 | hh
     }
@@ -749,41 +838,79 @@ impl HidState {
         self.mouse.scroll.1 = (self.mouse.scroll.1 + sy).clamp(-MAX_SCROLL_STEP, MAX_SCROLL_STEP);
     }
 
-    /// Apply a guest vibration value to `player` and forward rumble to any
-    /// mapped host gamepad when vibration is permitted.
-    fn apply_vibration(&mut self, player: usize, value: VibrationValue) {
+    /// Apply a guest vibration value to `player` actuator `position` (`0` = Left,
+    /// `1` = Right) and forward combined L/R rumble to any mapped host gamepad
+    /// when vibration is permitted.
+    fn apply_vibration_pos(&mut self, player: usize, position: usize, value: VibrationValue) {
         if player >= MAX_CONTROLLERS {
             return;
         }
-        self.vibration_values[player] = value;
+        let pos = position.min(1);
+        self.vibration_actuators[player][pos] = value;
+        self.rumble_events_count = self.rumble_events_count.saturating_add(1);
+        let left = self.vibration_actuators[player][0];
+        let right = self.vibration_actuators[player][1];
+        let combined = VibrationValue {
+            amplitude_low: left.amplitude_low.max(right.amplitude_low),
+            frequency_low: if left.amplitude_low >= right.amplitude_low {
+                left.frequency_low
+            } else {
+                right.frequency_low
+            },
+            amplitude_high: left.amplitude_high.max(right.amplitude_high),
+            frequency_high: if left.amplitude_high >= right.amplitude_high {
+                left.frequency_high
+            } else {
+                right.frequency_high
+            },
+        };
+        self.vibration_values[player] = combined;
         let strength = if self.rumble_strength.is_finite() {
             self.rumble_strength.clamp(0.0, 1.0)
         } else {
             1.0
         };
-        if self.flags.vibration_permitted && strength > 0.0 {
-            if let Some(pad) = self.player_gamepad(player) {
+        if let Some(pad) = self.player_gamepad(player) {
+            if self.flags.vibration_permitted && strength > 0.0 {
                 pad.rumble(
-                    (value.amplitude_low.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
-                    (value.amplitude_high.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
+                    (combined.amplitude_low.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
+                    (combined.amplitude_high.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
                     50,
                 );
+            } else {
+                pad.rumble(0.0, 0.0, 0);
+            }
+        }
+    }
+
+    /// Stops all active host gamepad vibration motors (e.g. `PermitVibration(false)`).
+    fn stop_all_vibration(&mut self) {
+        for player in 0..MAX_CONTROLLERS {
+            self.vibration_values[player] = VibrationValue::default();
+            self.vibration_actuators[player] = [VibrationValue::default(); 2];
+            if let Some(pad) = self.player_gamepad(player) {
+                pad.rumble(0.0, 0.0, 0);
             }
         }
     }
 
     /// One host input tick (C# `AppHost.UpdateFrame`): read live host gamepads,
     /// keyboard, mouse, touch, and six-axis motion into the HID shared memory.
+    #[allow(clippy::too_many_lines)]
     pub fn tick_input(&mut self) {
         let mut inputs: Vec<(usize, GamepadInput)> = Vec::new();
         let mut motions: Vec<(usize, MotionInput)> = Vec::new();
 
         for player in 0..MAX_CONTROLLERS {
             if !self.npads.is_configured(player) {
-                if self
+                if player == 8 && !self.npads.docked {
+                    self.npads
+                        .configure(8, crate::services::hid::controller_type::HANDHELD);
+                } else if self
                     .scripted_gamepads
                     .get(player)
                     .is_some_and(Option::is_some)
+                    || (player < 8 && self.player_gamepad(player).is_some())
                 {
                     self.npads.configure(
                         player,
@@ -912,23 +1039,65 @@ impl HidState {
             inputs.push((player, mapped));
         }
 
+        self.last_motion = [None; MAX_CONTROLLERS];
+        for &(p, m) in &motions {
+            if p < MAX_CONTROLLERS {
+                self.last_motion[p] = Some(m);
+            }
+        }
         self.npads
             .update_with_motion(&mut self.shared_memory, &inputs, &motions);
         if self.touches.is_empty() {
             self.shared_memory.update_empty_touch();
         } else {
             self.shared_memory.update_touch(&self.touches);
+            // Advance per-finger touch attributes after publishing one sample:
+            // `End` (bit 1) fingers are removed; `Start` (bit 0) fingers transition to `Held` (0).
+            self.touches.retain_mut(|pt| {
+                if (pt.attributes & 2) != 0 {
+                    false
+                } else {
+                    pt.attributes &= !1;
+                    true
+                }
+            });
         }
         self.shared_memory.update_keyboard(&self.keyboard);
-        self.shared_memory.update_mouse(&self.mouse);
+        let raw_opt_delta =
+            if self.pending_mouse_delta.0.abs() >= 0.5 || self.pending_mouse_delta.1.abs() >= 0.5 {
+                #[allow(clippy::cast_possible_truncation)]
+                let dx = self.pending_mouse_delta.0.trunc() as i32;
+                #[allow(clippy::cast_possible_truncation)]
+                let dy = self.pending_mouse_delta.1.trunc() as i32;
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    self.pending_mouse_delta.0 -= dx as f32;
+                    self.pending_mouse_delta.1 -= dy as f32;
+                }
+                Some((dx, dy))
+            } else {
+                None
+            };
+        self.shared_memory
+            .update_mouse_with_delta(&self.mouse, raw_opt_delta);
         // Mouse wheel delta is a per-sample impulse on Switch HID; clear after
         // publishing so a single wheel notch does not keep scrolling forever.
         self.mouse.scroll = (0.0, 0.0);
-        // Smoothly decay mouse-panning right-stick velocity back to neutral so
-        // camera panning tracks motion immediately and centers cleanly at rest.
+        // Smoothly decay mouse-panning right-stick velocity using wall-clock dt
+        // so 60 Hz and 200 Hz tick cadences produce identical camera velocity.
+        let now = std::time::Instant::now();
+        let decay_dt = self
+            .last_pan_decay_at
+            .replace(now)
+            .map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev)
+                    .as_secs_f32()
+                    .clamp(0.0005, 0.05)
+            });
         if self.mouse_panning_enabled {
-            self.mouse_panning_stick.0 *= 0.35;
-            self.mouse_panning_stick.1 *= 0.35;
+            let decay = 0.35f32.powf(decay_dt * 60.0);
+            self.mouse_panning_stick.0 *= decay;
+            self.mouse_panning_stick.1 *= decay;
             if self.mouse_panning_stick.0.abs() < 0.005 {
                 self.mouse_panning_stick.0 = 0.0;
             }
@@ -1126,7 +1295,42 @@ impl IpcService for HidServer {
                 }));
                 ServiceReply::ok(vec![])
             }
-            // Activate{DebugPad/TouchScreen/Mouse/DebugMouse/Keyboard},
+            // ActivateDebugPad(1): prime the debug-pad ring so guest readers
+            // immediately observe `count >= 1` before the next periodic tick.
+            1 => {
+                self.state.lock().shared_memory.update_debug_pad();
+                ServiceReply::ok(vec![])
+            }
+            // ActivateTouchScreen(11): prime the touch-screen ring with an
+            // initial empty sample so `nn::hid::GetTouchScreenState` never
+            // observes `count == 0` right after activation (preventing
+            // uninitialized stack reads in games such as *Orbitals*).
+            11 => {
+                let mut st = self.state.lock();
+                if st.shared_memory.latest_touch().sampling_number == 0 {
+                    st.shared_memory.update_empty_touch();
+                }
+                drop(st);
+                ServiceReply::ok(vec![])
+            }
+            // ActivateMouse(21) / ActivateDebugMouse(26): prime mouse ring.
+            21 | 26 => {
+                let mut st = self.state.lock();
+                if st.shared_memory.latest_mouse().sampling_number == 0 {
+                    st.shared_memory
+                        .update_mouse(&MouseStateSnapshot::default());
+                }
+                drop(st);
+                ServiceReply::ok(vec![])
+            }
+            // ActivateKeyboard(31): prime keyboard ring.
+            31 => {
+                self.state
+                    .lock()
+                    .shared_memory
+                    .update_keyboard(&KeyboardStateSnapshot::default());
+                ServiceReply::ok(vec![])
+            }
             // DeactivateNpad (104), DisconnectNpad (107, a C# log-only stub),
             // MergeSingleJoyAsDualJoy(125), Start/StopLrAssignmentMode(126/127),
             // SwapNpadAssignment(130), SetNpadUseAnalogStickUseCenterClamp(134),
@@ -1134,12 +1338,7 @@ impl IpcService for HidServer {
             // C# reads the args and acks Success with no observable HLE state.
             // (The six-axis/vibration/console/palma/comms families are handled by
             // the range-delegating arms below, each in its own helper.)
-            1
-            | 11
-            | 21
-            | 26
-            | 31
-            | 104
+            104
             | 107
             | 125..=127
             | 130
@@ -1229,6 +1428,7 @@ impl IpcService for HidServer {
                     let mut st = self.state.lock();
                     st.npad_joy_hold_type = value;
                     st.npads.joy_hold_type = value;
+                    st.shared_memory.joy_hold_type = u32::try_from(value).unwrap_or(1);
                 }
                 ServiceReply::ok(vec![])
             }
@@ -1288,10 +1488,65 @@ impl HidServer {
     fn six_axis(&self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
             // Log-and-ack no-ops: Activate/Deactivate(Joy)SixAxisSensor(60/61/63/64),
-            // Start/StopSixAxisSensor(66/67), LoadSixAxisSensorCalibrationParameter(87),
-            // GetSixAxisSensorIcInformation(88, a C# TODO that never writes its `-> u64`),
+            // Start/StopSixAxisSensor(66/67), ResetIsSixAxisSensorDeviceNewlyAssigned(89),
             // ActivateGesture(91)/SetGestureOutputRanges(92).
-            60 | 61 | 63 | 64 | 66 | 67 | 87 | 88 | 91 | 92 => ServiceReply::ok(vec![]),
+            60 | 61 | 63 | 64 | 66 | 67 | 89 | 91 | 92 => ServiceReply::ok(vec![]),
+            // StoreSixAxisSensorCalibrationParameter(86): persist incoming
+            // `SixAxisSensorCalibrationParameter` (`0x744` bytes) from send buffer 0.
+            86 => {
+                if let Some(buf) = ctx.request.send_data.first() {
+                    if !buf.is_empty() {
+                        self.state.lock().six_axis.calibration_parameter = Some(buf.clone());
+                    }
+                }
+                ServiceReply::ok(vec![])
+            }
+            // LoadSixAxisSensorCalibrationParameter(87): return the previously
+            // stored `0x744`-byte calibration blob (or clean zeroed defaults)
+            // into out buffer 0 when provided.
+            87 => {
+                if let Some((addr, size)) = ctx.request.out_buffer(0) {
+                    if addr != 0 && size > 0 {
+                        let out_len = usize::try_from(size)
+                            .unwrap_or(SIX_AXIS_CALIBRATION_PARAM_SIZE)
+                            .min(SIX_AXIS_CALIBRATION_PARAM_SIZE);
+                        let mut data = self
+                            .state
+                            .lock()
+                            .six_axis
+                            .calibration_parameter
+                            .clone()
+                            .unwrap_or_else(|| vec![0u8; SIX_AXIS_CALIBRATION_PARAM_SIZE]);
+                        data.resize(out_len, 0);
+                        return ServiceReply {
+                            recv_data: data,
+                            ..ServiceReply::ok(vec![])
+                        };
+                    }
+                }
+                ServiceReply::ok(vec![])
+            }
+            // GetSixAxisSensorIcInformation(88): returns the `0xC8`-byte
+            // `SixAxisSensorIcInformation` describing the IMU's full-scale
+            // angular rate (±2000 dps), acceleration range (±8 G), and noise/
+            // sensitivity bounds. Delivered via `recv_data` when the caller
+            // supplies an `OutPointer`/`OutBuffer` descriptor, or inline in
+            // CMIF `output` otherwise.
+            88 => {
+                let ic_info = default_six_axis_ic_information();
+                if ctx
+                    .request
+                    .out_buffer(0)
+                    .is_some_and(|(addr, size)| addr != 0 && size > 0)
+                {
+                    ServiceReply {
+                        recv_data: ic_info,
+                        ..ServiceReply::ok(vec![])
+                    }
+                } else {
+                    ServiceReply::ok(ic_info)
+                }
+            }
             // GetSixAxisSensorLifoHandle(62)/GetJoySixAxisSensorLifoHandle(65): C# sets
             // HandleDesc = MakeCopy(0), a null (0) copy handle.
             62 | 65 => ServiceReply {
@@ -1421,11 +1676,16 @@ impl HidServer {
         }
     }
 
-    /// Returns `true` when the player's six-axis sensor angular velocity is near zero.
+    /// Returns `true` when the player's six-axis sensor angular velocity is near zero
+    /// (checks live DSU/host IMU motion in `last_motion` as well as manual `motion` overrides).
     fn is_six_axis_at_rest(&self, ctx: &ServiceContext) -> bool {
         let handle = read_u32(ctx.input, 0);
         let player = npad_id_to_index((handle >> 8) & 0xFF).min(MAX_CONTROLLERS - 1);
-        self.state.lock().motion[player].is_none_or(|m| {
+        let active = {
+            let st = self.state.lock();
+            st.motion[player].or(st.last_motion[player])
+        };
+        active.is_none_or(|m| {
             let speed_sq = m.angular_velocity[0].mul_add(
                 m.angular_velocity[0],
                 m.angular_velocity[1].mul_add(
@@ -1474,44 +1734,61 @@ impl HidServer {
                 out.extend_from_slice(&pos.to_le_bytes());
                 ServiceReply::ok(out)
             }
-            // SendVibrationValue(201): VibrationDeviceHandle(u32)@0 + VibrationValue(16B)@4.
-            201 => {
+            // SendVibrationValue(201) / SendVibrationValueInMode(213) [17.0+/S2]:
+            // VibrationDeviceHandle(u32)@0 + VibrationValue(16B)@4.
+            201 | 213 => {
                 let player_id = u32::from(ctx.input.get(1).copied().unwrap_or(0));
+                let pos = usize::from(ctx.input.get(2).copied().unwrap_or(0) & 1);
                 let player = npad_id_to_index(player_id);
                 if let Some(val) = ctx.input.get(4..20).and_then(VibrationValue::from_bytes) {
-                    self.state.lock().apply_vibration(player, val);
+                    self.state.lock().apply_vibration_pos(player, pos, val);
                 }
                 ServiceReply::ok(vec![])
             }
-            // SendVibrationValues(206): send_data[0] = handles (u32[]), send_data[1] = values (16B[]).
-            206 => {
+            // SendVibrationValues(206) / SendVibrationValuesInMode(214) [17.0+/S2]:
+            // send_data[0] = handles (u32[]), send_data[1] = values (16B[]).
+            206 | 214 => {
                 let handles = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
                 let values = ctx.request.send_data.get(1).map_or(&[][..], Vec::as_slice);
                 let mut state = self.state.lock();
                 for (h_chunk, v_chunk) in handles.chunks_exact(4).zip(values.chunks_exact(16)) {
                     let player = npad_id_to_index(u32::from(h_chunk[1]));
+                    let pos = usize::from(h_chunk[2] & 1);
                     if let Some(val) = VibrationValue::from_bytes(v_chunk) {
-                        state.apply_vibration(player, val);
+                        state.apply_vibration_pos(player, pos, val);
                     }
                 }
                 drop(state);
                 ServiceReply::ok(vec![])
             }
-            // SendVibrationGcErmCommand(207), Begin/End PermitVibrationSession(209/210),
-            // SendVibrationValueInBool(212) [11.0+], SendVibrationValueInMode(213) [17.0+],
-            // SendVibrationValuesInMode(214) [17.0+].
-            207 | 209 | 210 | 212..=214 => ServiceReply::ok(vec![]),
-            // GetActualVibrationValue(202) -> VibrationValue (4 f32).
+            // SendVibrationValueInBool(212) [11.0+]: VibrationDeviceHandle@0, bool@4.
+            212 => {
+                let player_id = u32::from(ctx.input.get(1).copied().unwrap_or(0));
+                let pos = usize::from(ctx.input.get(2).copied().unwrap_or(0) & 1);
+                let on = ctx.input.get(4).is_some_and(|&b| b != 0);
+                let player = npad_id_to_index(player_id);
+                let amp = if on { 0.65 } else { 0.0 };
+                let val = VibrationValue {
+                    amplitude_low: amp,
+                    amplitude_high: amp,
+                    ..VibrationValue::default()
+                };
+                self.state.lock().apply_vibration_pos(player, pos, val);
+                ServiceReply::ok(vec![])
+            }
+            // SendVibrationGcErmCommand(207), Begin/End PermitVibrationSession(209/210).
+            207 | 209 | 210 => ServiceReply::ok(vec![]),
+            // GetActualVibrationValue(202) -> VibrationValue (4 f32) for handle's L/R actuator.
             202 => {
                 let player_id = u32::from(ctx.input.get(1).copied().unwrap_or(0));
+                let pos = usize::from(ctx.input.get(2).copied().unwrap_or(0) & 1);
                 let player = npad_id_to_index(player_id);
                 let val = self
                     .state
                     .lock()
-                    .vibration_values
+                    .vibration_actuators
                     .get(player)
-                    .copied()
-                    .unwrap_or_default();
+                    .map_or_else(VibrationValue::default, |pair| pair[pos]);
                 ServiceReply::ok(val.to_bytes().to_vec())
             }
             // CreateActiveVibrationDeviceList(203) -> IActiveVibrationDeviceList.
@@ -1521,8 +1798,13 @@ impl HidServer {
             }
             // PermitVibration(204): bool @ 0.
             204 => {
-                self.state.lock().flags.vibration_permitted =
-                    ctx.input.first().is_some_and(|&b| b != 0);
+                let permitted = ctx.input.first().is_some_and(|&b| b != 0);
+                let mut st = self.state.lock();
+                st.flags.vibration_permitted = permitted;
+                if !permitted {
+                    st.stop_all_vibration();
+                }
+                drop(st);
                 ServiceReply::ok(vec![])
             }
             // IsVibrationPermitted(205) -> bool.
@@ -2409,7 +2691,15 @@ mod tests {
             out_result(&server.process(hid, &req(201, &vib_args)).unwrap()),
             0
         );
-        assert_eq!(pad.rumble_log.lock().len(), 2);
+        {
+            let (len, last) = {
+                let log = pad.rumble_log.lock();
+                (log.len(), log[2])
+            };
+            assert_eq!(len, 3);
+            assert!(last.0.abs() < 1e-6);
+            assert!(last.1.abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -2444,12 +2734,244 @@ mod tests {
             "wheel delta must clear after tick"
         );
 
-        // After several neutral ticks, mouse-panning stick must smoothly return to center.
+        // After 10 simulated 16 ms ticks, mouse-panning stick must smoothly return to center.
         for _ in 0..10 {
+            st.last_pan_decay_at =
+                std::time::Instant::now().checked_sub(std::time::Duration::from_millis(16));
             st.tick_input();
         }
         let rested = st.shared_memory.npads[0].full_key.latest().analog_stick_r;
         assert_eq!(rested.x, 0);
         assert_eq!(rested.y, 0);
+    }
+
+    #[test]
+    fn full_switch1_and_switch2_control_methods_end_to_end() {
+        use super::{SixAxisIntegrator, VibrationValue};
+        use crate::services::hid::devices::{MouseButton, TouchPoint};
+        use crate::services::hid::npad::NpadButton;
+        use crate::services::hid::npad_devices::controller_type;
+        use ryujinx_input::{
+            GamepadButtonInputId, GamepadStateSnapshot, Key, MouseButton as HostMouseButton,
+            StickInputId,
+        };
+
+        let mut st = HidState::new();
+        st.npads.active = true;
+        st.npads.supported_style_sets = (NpadStyleTag::FULL_KEY
+            | NpadStyleTag::HANDHELD
+            | NpadStyleTag::JOY_DUAL
+            | NpadStyleTag::JOY_LEFT
+            | NpadStyleTag::JOY_RIGHT
+            | NpadStyleTag::GC)
+            .bits();
+
+        // 1. Handheld mode connects slot 8 when undocked and disconnects when docked.
+        st.set_docked(false);
+        st.keyboard.set_pressed(Key::Z, true); // A button
+        st.tick_input();
+        assert_eq!(st.shared_memory.npads[8].style_set, NpadStyleTag::HANDHELD);
+        assert!(
+            st.shared_memory.npads[8]
+                .handheld
+                .latest()
+                .buttons
+                .contains(NpadButton::A)
+        );
+        assert_ne!(st.player1_buttons_mask() & NpadButton::A.bits(), 0);
+        st.set_docked(true);
+        st.tick_input();
+        assert!(st.shared_memory.npads[8].style_set.is_empty());
+        assert_eq!(st.shared_memory.npads[0].style_set, NpadStyleTag::FULL_KEY);
+        st.keyboard.set_pressed(Key::Z, false);
+
+        // 2. Multi-player P1..P4 independent scripted inputs.
+        for (p, slot) in st.scripted_gamepads.iter_mut().enumerate().take(4) {
+            let mut snap = GamepadStateSnapshot::default();
+            snap.set_pressed(GamepadButtonInputId::B, p % 2 == 0);
+            snap.set_pressed(GamepadButtonInputId::X, p % 2 == 1);
+            *slot = Some(snap);
+        }
+        st.tick_input();
+        for (p, npad) in st.shared_memory.npads.iter().enumerate().take(4) {
+            let btns = npad.full_key.latest().buttons;
+            assert_eq!(btns.contains(NpadButton::B), p % 2 == 0);
+            assert_eq!(btns.contains(NpadButton::X), p % 2 == 1);
+        }
+        st.scripted_gamepads.fill(None);
+
+        // 3. Single Joy-Con Left horizontal rotates stick + L_STICK_* + ABXY -> DPAD.
+        st.npads.supported_style_sets = NpadStyleTag::JOY_LEFT.bits();
+        st.npads.joy_hold_type = 1;
+        st.shared_memory.joy_hold_type = 1;
+        let mut s_left = GamepadStateSnapshot::default();
+        s_left.set_pressed(GamepadButtonInputId::A, true);
+        s_left.set_stick(StickInputId::Left, 0.0, 1.0);
+        st.scripted_gamepads[0] = Some(s_left);
+        st.tick_input();
+        let jl = st.shared_memory.npads[0].joy_left.latest();
+        assert!(jl.buttons.contains(NpadButton::DPAD_DOWN));
+        assert!(jl.buttons.contains(NpadButton::L_STICK_RIGHT));
+        assert!(jl.analog_stick_l.x > 20_000);
+        st.scripted_gamepads[0] = None;
+
+        // 4. SixAxis quaternion stays upright over 100 rest ticks (no 180-deg gravity flip).
+        let mut integ = SixAxisIntegrator::default();
+        for _ in 0..100 {
+            integ.last_tick =
+                std::time::Instant::now().checked_sub(std::time::Duration::from_millis(16));
+            let m = integ.integrate([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], 1.0);
+            assert!(
+                (m.direction[8] - 1.0).abs() < 1e-4,
+                "rest gravity must not flip orientation, got dir[8]={}",
+                m.direction[8]
+            );
+        }
+
+        // 5. Touchscreen Start(1) -> Held(0) -> End(2) -> Empty lifecycle.
+        st.touches.push(TouchPoint {
+            delta_time: 0,
+            attributes: 1,
+            finger_id: 0,
+            x: 640,
+            y: 360,
+            diameter_x: 20,
+            diameter_y: 20,
+            angle: 0,
+        });
+        st.tick_input();
+        assert_eq!(st.shared_memory.latest_touch().touches_count, 1);
+        assert_eq!(st.shared_memory.latest_touch().touches[0].attributes, 1);
+        st.tick_input();
+        assert_eq!(st.shared_memory.latest_touch().touches_count, 1);
+        assert_eq!(st.shared_memory.latest_touch().touches[0].attributes, 0);
+        st.touches[0].attributes = 2;
+        st.tick_input();
+        assert_eq!(st.shared_memory.latest_touch().touches_count, 1);
+        assert_eq!(st.shared_memory.latest_touch().touches[0].attributes, 2);
+        st.tick_input();
+        assert_eq!(st.shared_memory.latest_touch().touches_count, 0);
+
+        // 6. Switch 2 Joy-Con 2 Optical Mouse preserves continuous delta at clamped border
+        //    plus Forward/Back USB mouse buttons.
+        st.mouse.position = (1919.0, 540.0);
+        st.mouse.set_pressed(HostMouseButton::Button4, true);
+        st.mouse.set_pressed(HostMouseButton::Button5, true);
+        st.apply_mouse_optical_delta(42.0, -15.0);
+        st.tick_input();
+        let m = st.shared_memory.latest_mouse();
+        assert_eq!(m.x, 1919);
+        assert_eq!(m.delta_x, 42);
+        assert_eq!(m.delta_y, -15);
+        assert!(m.buttons.contains(MouseButton::BACK | MouseButton::FORWARD));
+
+        // 7. Zero-alloc serialize_into matches serialize() byte-for-byte.
+        let mut buf = vec![0u8; crate::services::hid::shared_memory::SHARED_MEMORY_SIZE];
+        st.shared_memory.serialize_into(&mut buf);
+        assert_eq!(buf, st.shared_memory.serialize());
+
+        // 8. Independent Left/Right LRA vibration actuators do not overwrite each other.
+        st.npads.supported_style_sets = NpadStyleTag::FULL_KEY.bits();
+        st.npads.configure(0, controller_type::PRO_CONTROLLER);
+        st.apply_vibration_pos(
+            0,
+            0,
+            VibrationValue {
+                amplitude_low: 0.9,
+                amplitude_high: 0.2,
+                ..VibrationValue::default()
+            },
+        );
+        st.apply_vibration_pos(
+            0,
+            1,
+            VibrationValue {
+                amplitude_low: 0.0,
+                amplitude_high: 0.8,
+                ..VibrationValue::default()
+            },
+        );
+        assert!((st.vibration_actuators[0][0].amplitude_low - 0.9).abs() < 1e-5);
+        assert!((st.vibration_actuators[0][1].amplitude_high - 0.8).abs() < 1e-5);
+        assert!((st.vibration_values[0].amplitude_low - 0.9).abs() < 1e-5);
+        assert!((st.vibration_values[0].amplitude_high - 0.8).abs() < 1e-5);
+    }
+
+    /// `GetSixAxisSensorIcInformation` (cmd 88) must return valid positive
+    /// `0xC8`-byte LSM6DS3H IMU parameters (both inline and via out-pointer),
+    /// and `ActivateTouchScreen` (cmd 11) must immediately prime the touch ring
+    /// while `serialize_into` updates live shared memory in place without ever
+    /// zeroing active ring counts.
+    #[test]
+    fn six_axis_ic_information_and_touch_activation_priming() {
+        let (state, mut server, hid) = hid_server();
+
+        // Inline CMIF reply path for cmd 88.
+        let reply = server.process(hid, &req(88, &[0u8; 16])).unwrap();
+        assert_eq!(out_result(&reply), 0);
+        let ic_raw = out_data(&reply);
+        assert!(ic_raw.len() >= 0xC8);
+        let ic = &ic_raw[..0xC8];
+        let angular_rate = f32::from_le_bytes(ic[0x00..0x04].try_into().unwrap());
+        let accel_range = f32::from_le_bytes(ic[0x64..0x68].try_into().unwrap());
+        assert!((angular_rate - 2000.0).abs() < 1e-3);
+        assert!((accel_range - 8.0).abs() < 1e-3);
+        for chunk in ic.chunks_exact(4) {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            assert!(
+                v.is_finite() && v > 0.0,
+                "expected positive finite IMU param, got {v}"
+            );
+        }
+
+        // Out-pointer (`C` recv-list) reply path for cmd 88 and cmd 87/86 round-trip.
+        let mut ptr_req = HipcMessage::parse(&req(88, &[0u8; 16])).unwrap();
+        ptr_req.recv_list = vec![crate::sf::hipc::HipcRecvListDescriptor {
+            address: 0x1000_0000,
+            size: 0xC8,
+        }];
+        let out88 = server
+            .process_with_send_buffers(hid, &ptr_req.encode(), vec![], None)
+            .unwrap();
+        assert_eq!(out88.recv_data, ic);
+
+        // Store (86) + Load (87) calibration parameter round-trip + cmd 89 ack.
+        let cal = vec![0x5Au8; 0x744];
+        let out86 = server
+            .process_with_send_buffers(hid, &req(86, &[0u8; 16]), vec![cal.clone()], None)
+            .unwrap();
+        assert_eq!(out_result(&out86.reply), 0);
+        let mut load_req = HipcMessage::parse(&req(87, &[0u8; 16])).unwrap();
+        load_req.recv_list = vec![crate::sf::hipc::HipcRecvListDescriptor {
+            address: 0x2000_0000,
+            size: 0x744,
+        }];
+        let out87 = server
+            .process_with_send_buffers(hid, &load_req.encode(), vec![], None)
+            .unwrap();
+        assert_eq!(out87.recv_data, cal);
+        assert_eq!(
+            out_result(&server.process(hid, &req(89, &[0u8; 16])).unwrap()),
+            0
+        );
+
+        // ActivateTouchScreen (11) immediately primes touch_screen so count >= 1.
+        assert_eq!(state.lock().shared_memory.latest_touch().sampling_number, 0);
+        assert_eq!(
+            out_result(&server.process(hid, &req(11, &[0u8; 8])).unwrap()),
+            0
+        );
+        assert_eq!(state.lock().shared_memory.latest_touch().sampling_number, 1);
+
+        // Serializing directly into a pre-filled live shared-memory buffer must
+        // preserve `touch_screen.count >= 1` and write exact zeroed touch slots.
+        let mut live_shm = vec![0xEEu8; crate::services::hid::shared_memory::SHARED_MEMORY_SIZE];
+        state.lock().shared_memory.serialize_into(&mut live_shm);
+        let touch_count = u64::from_le_bytes(live_shm[0x418..0x420].try_into().unwrap());
+        assert_eq!(touch_count, 1);
+        let touches_count = i32::from_le_bytes(live_shm[0x430..0x434].try_into().unwrap());
+        assert_eq!(touches_count, 0);
+        // Reserved tail bytes inside the first touch entry must be zeroed (no stale 0xEE).
+        assert_eq!(&live_shm[0x434..0x438], &[0u8; 4]);
     }
 }

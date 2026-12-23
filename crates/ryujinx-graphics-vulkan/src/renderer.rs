@@ -130,6 +130,7 @@ impl VulkanRenderer {
         let dev_cur = Arc::clone(&self.device);
         let dev_bg = Arc::clone(&self.device);
         let bufs_read = Arc::clone(&self.buffers);
+        let bufs_bda = Arc::clone(&self.buffers);
         ryujinx_graphics_gal::multithreading::DirectBackendHooks {
             wait_sync: Arc::new(move |id| {
                 dev_wait.wait_sync(id);
@@ -146,6 +147,74 @@ impl VulkanRenderer {
                 let offset = usize::try_from(offset).unwrap_or(0);
                 let size = usize::try_from(size).unwrap_or(0);
                 bufs_read.get_data_synced(handle, offset, size)
+            }),
+            get_buffer_device_address: Arc::new(move |handle| bufs_bda.get_device_address(handle)),
+        }
+    }
+
+    /// Direct thread-safe resource-creation hooks for
+    /// [`ryujinx_graphics_gal::multithreading::ThreadedRenderer`] so creating
+    /// Vulkan samplers, textures, views, buffers, programs, and descriptor
+    /// arrays executes on the calling thread with zero render-thread queue
+    /// drains.
+    ///
+    /// # Panics
+    ///
+    /// Invoked hooks panic if underlying Vulkan resource creation fails.
+    #[must_use]
+    pub fn direct_resource_hooks(
+        &self,
+    ) -> ryujinx_graphics_gal::multithreading::DirectResourceHooks<Self> {
+        let tex_device = Arc::clone(&self.device);
+        let tex_registry = Arc::clone(&self.buffers);
+        let sparse_device = Arc::clone(&self.device);
+        let sparse_registry = Arc::clone(&self.buffers);
+        let sampler_device = Arc::clone(&self.device);
+        let shader_device = Arc::clone(&self.device);
+        let binary_device = Arc::clone(&self.device);
+        let alloc_device = Arc::clone(&self.device);
+        let alloc_registry = Arc::clone(&self.buffers);
+        let host_device = Arc::clone(&self.device);
+        let host_registry = Arc::clone(&self.buffers);
+        ryujinx_graphics_gal::multithreading::DirectResourceHooks {
+            create_texture: Arc::new(move |info| {
+                let texture = VulkanTexture::from_create_info(Arc::clone(&tex_device), &info)
+                    .expect("create texture");
+                texture.with_buffer_registry(Arc::clone(&tex_registry))
+            }),
+            create_texture_sparse: Arc::new(move |info| {
+                let texture =
+                    VulkanTexture::from_create_info_sparse(Arc::clone(&sparse_device), &info)
+                        .expect("create sparse texture");
+                texture.with_buffer_registry(Arc::clone(&sparse_registry))
+            }),
+            create_sampler: Arc::new(move |info| {
+                VulkanSampler::new(Arc::clone(&sampler_device), &info).expect("create sampler")
+            }),
+            create_program: Arc::new(move |shaders, info| {
+                VulkanProgram::new_with_info(Arc::clone(&shader_device), shaders, Some(&info))
+                    .expect("create program")
+            }),
+            load_program_binary: Arc::new(move |program_binary, _has_frag, info| {
+                let sources = crate::program::deserialize_program_binary(program_binary);
+                VulkanProgram::new_with_info(Arc::clone(&binary_device), &sources, Some(&info))
+                    .expect("load_program_binary: module creation from cached SPIR-V")
+            }),
+            create_image_array: Arc::new(VulkanImageArray::new),
+            create_texture_array: Arc::new(VulkanTextureArray::new),
+            create_buffer: Arc::new(move |size, access| {
+                let size = usize::try_from(size).unwrap_or(0);
+                let sparse_compatible = access.contains(BufferAccess::SPARSE_COMPATIBLE);
+                alloc_registry
+                    .create_with_access(&alloc_device, size, sparse_compatible)
+                    .expect("create buffer")
+            }),
+            create_buffer_from_host_memory: Arc::new(move |host_ptr, size| {
+                let len = usize::try_from(size).unwrap_or(0);
+                if len == 0 || host_ptr == 0 {
+                    return BufferHandle::NULL;
+                }
+                host_registry.create_from_host_memory(&host_device, host_ptr, len)
             }),
         }
     }
@@ -274,6 +343,12 @@ impl BackendRenderer for VulkanRenderer {
 
     fn flush_caches(&self) {
         self.device.save_pipeline_cache();
+    }
+
+    fn dump_diag_stats(&self) {
+        BufferRegistry::dump_diag_stats();
+        crate::queries::dump_diag_stats();
+        self.device.dump_diag_stats();
     }
 
     // -- Buffers (functional: host-visible, mapped) --

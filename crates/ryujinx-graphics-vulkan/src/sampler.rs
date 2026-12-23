@@ -133,8 +133,24 @@ impl VulkanSampler {
         // the float-equality lint does not require an approximate margin.
         let anisotropy =
             max_aniso.to_bits() != 1.0f32.to_bits() && device.sampler_anisotropy_supported();
-        let (constrained_border, cant_constrain) = constrained_border_color(info.border_color);
-        let use_custom_border = cant_constrain && device.custom_border_color_supported();
+        let mag_vk = mag_filter_to_vk(info.mag_filter);
+        let addr_u = address_mode_to_vk(info.address_u, mirror_clamp);
+        let addr_v = address_mode_to_vk(info.address_v, mirror_clamp);
+        let addr_w = address_mode_to_vk(info.address_p, mirror_clamp);
+        // Vulkan ignores `borderColor` unless at least one address mode is
+        // `CLAMP_TO_BORDER`. Canonicalizing unused border colors prevents
+        // uninitialized guest TSC border words from blowing up `sampler_cache`
+        // with hundreds of thousands of spurious `vkCreateSampler` calls.
+        let uses_border = addr_u == vk::SamplerAddressMode::CLAMP_TO_BORDER
+            || addr_v == vk::SamplerAddressMode::CLAMP_TO_BORDER
+            || addr_w == vk::SamplerAddressMode::CLAMP_TO_BORDER;
+        let (constrained_border, cant_constrain) = if uses_border {
+            constrained_border_color(info.border_color)
+        } else {
+            (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, false)
+        };
+        let use_custom_border =
+            uses_border && cant_constrain && device.custom_border_color_supported();
         let mut custom_border = vk::SamplerCustomBorderColorCreateInfoEXT::default()
             .custom_border_color(vk::ClearColorValue {
                 float32: [
@@ -144,10 +160,6 @@ impl VulkanSampler {
                     info.border_color.alpha,
                 ],
             });
-        let mag_vk = mag_filter_to_vk(info.mag_filter);
-        let addr_u = address_mode_to_vk(info.address_u, mirror_clamp);
-        let addr_v = address_mode_to_vk(info.address_v, mirror_clamp);
-        let addr_w = address_mode_to_vk(info.address_p, mirror_clamp);
         let compare_enable = matches!(info.compare_mode, CompareMode::CompareRToTexture);
         let compare_op = compare_op_to_vk(info.compare_op);
         let border_color = if use_custom_border {

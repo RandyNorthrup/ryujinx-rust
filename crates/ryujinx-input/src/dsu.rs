@@ -61,9 +61,21 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 }
 
 /// Builds a 28-byte Cemuhook `MSG_PAD_DATA` subscription packet requesting
-/// motion/pad updates for controller `slot` (`0..=3`).
+/// motion/pad updates for controller `slot` (`0..=3`), or all slots when
+/// `all_slots` is `true` (`flags = 0`).
 #[must_use]
 pub fn build_pad_data_request(client_id: u32, slot: u8) -> [u8; 28] {
+    build_pad_data_request_inner(client_id, 1, slot & 0x3)
+}
+
+/// Builds a 28-byte Cemuhook `MSG_PAD_DATA` subscription packet requesting
+/// motion/pad updates for ALL 4 controller slots (`flags = 0`).
+#[must_use]
+pub fn build_pad_data_request_all(client_id: u32) -> [u8; 28] {
+    build_pad_data_request_inner(client_id, 0, 0)
+}
+
+fn build_pad_data_request_inner(client_id: u32, flags: u8, slot: u8) -> [u8; 28] {
     let mut pkt = [0u8; 28];
     pkt[0..4].copy_from_slice(&DSUC_MAGIC);
     pkt[4..6].copy_from_slice(&DSU_VERSION.to_le_bytes());
@@ -72,9 +84,9 @@ pub fn build_pad_data_request(client_id: u32, slot: u8) -> [u8; 28] {
     // CRC32 placeholder at [8..12] stays 0 while hashing.
     pkt[12..16].copy_from_slice(&client_id.to_le_bytes());
     pkt[16..20].copy_from_slice(&MSG_PAD_DATA.to_le_bytes());
-    pkt[20] = 1; // Register by slot index
-    pkt[21] = slot & 0x3;
-    // [22..28] = zero MAC address (unused when flag == 1).
+    pkt[20] = flags;
+    pkt[21] = slot;
+    // [22..28] = zero MAC address (unused when flag == 0 or 1).
     let crc = crc32_ieee(&pkt);
     pkt[8..12].copy_from_slice(&crc.to_le_bytes());
     pkt
@@ -130,10 +142,11 @@ pub fn parse_pad_data_response(packet: &[u8]) -> Option<(u8, DsuMotionSample)> {
     let gyro_yaw = read_f32(64);
     let gyro_roll = read_f32(68);
 
-    // Map Cemuhook right-handed coordinates to Switch Pro Controller HID axes.
+    // Map Cemuhook right-handed coordinates `(X=right, Y=up, Z=back)` to Switch
+    // Pro Controller HID axes `(X=right/pitch, Y=forward/roll = -Z, Z=up/yaw = Y)`.
     let sample = DsuMotionSample {
         acceleration: [accel_x, -accel_z, accel_y],
-        angular_velocity: [gyro_pitch, gyro_yaw, -gyro_roll],
+        angular_velocity: [gyro_pitch, -gyro_roll, gyro_yaw],
         timestamp_us,
         connected,
     };
@@ -180,13 +193,18 @@ impl DsuMotionClient {
         let thread = std::thread::Builder::new()
             .name("Ryujinx.DsuClient".to_owned())
             .spawn(move || {
+                // Subscribe to all 4 slots (flags=0) AND explicitly request `req_slot`
+                // so servers that only support single-slot registration still stream.
+                let req_all = build_pad_data_request_all(client_id);
                 let req = build_pad_data_request(client_id, req_slot);
                 let _ = socket.send(&req);
+                let _ = socket.send(&req_all);
                 let mut last_keepalive = Instant::now();
                 let mut buf = [0u8; 256];
                 while !bg_stop.load(Ordering::Acquire) {
                     if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
                         let _ = socket.send(&req);
+                        let _ = socket.send(&req_all);
                         last_keepalive = Instant::now();
                     }
                     match socket.recv(&mut buf) {
@@ -283,9 +301,10 @@ mod tests {
         assert!((sample.acceleration[0] - 0.1).abs() < 1e-5);
         assert!((sample.acceleration[1] - 1.0).abs() < 1e-5);
         assert!((sample.acceleration[2] - 0.2).abs() < 1e-5);
+        // Pitch -> X, -Roll -> Y, Yaw -> Z (Switch HID axis convention).
         assert!((sample.angular_velocity[0] - 15.0).abs() < 1e-5);
-        assert!((sample.angular_velocity[1] - (-30.0)).abs() < 1e-5);
-        assert!((sample.angular_velocity[2] - (-5.0)).abs() < 1e-5);
+        assert!((sample.angular_velocity[1] - (-5.0)).abs() < 1e-5);
+        assert!((sample.angular_velocity[2] - (-30.0)).abs() < 1e-5);
 
         // Corrupting a byte must fail CRC validation.
         resp[50] ^= 0xFF;
@@ -322,7 +341,8 @@ mod tests {
         }
         let sample = got.expect("expected live motion sample from mock DSU server");
         assert!((sample.angular_velocity[0] - 45.0).abs() < 1e-4);
-        assert!((sample.angular_velocity[1] - (-12.5)).abs() < 1e-4);
+        assert!((sample.angular_velocity[1] - (-3.0)).abs() < 1e-4);
+        assert!((sample.angular_velocity[2] - (-12.5)).abs() < 1e-4);
         drop(client);
     }
 }

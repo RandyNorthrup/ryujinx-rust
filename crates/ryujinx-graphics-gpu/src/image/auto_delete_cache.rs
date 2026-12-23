@@ -133,7 +133,9 @@ impl<R: Renderer> AutoDeleteCache<R> {
     /// the evicted texture if its reference count reached zero. Mirrors C#
     /// `AutoDeleteCache.Add`.
     pub fn add(&mut self, texture: &Arc<Texture<R>>) -> Option<Arc<Texture<R>>> {
-        self.total_size += texture.size();
+        let accounted = texture.cache_accounting_size();
+        texture.set_cached_accounting_size(accounted);
+        self.total_size = self.total_size.saturating_add(accounted);
 
         texture.increment_reference_count();
         let node = self.textures.push_back(Arc::clone(texture));
@@ -176,7 +178,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
     fn remove_least_used_texture(&mut self) -> Option<Arc<Texture<R>>> {
         let oldest = self.textures.front().map(Arc::clone)?;
 
-        self.total_size -= oldest.size();
+        let accounted = oldest.take_cached_accounting_size();
+        self.total_size = self.total_size.saturating_sub(accounted);
 
         // Execute any deferred GPU-to-GPU copies sourced from this texture and
         // flush GPU-modified data back to guest memory before disposal.
@@ -211,7 +214,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
         }
 
         self.textures.unlink(node);
-        self.total_size -= texture.size();
+        let accounted = texture.take_cached_accounting_size();
+        self.total_size = self.total_size.saturating_sub(accounted);
         texture.set_cache_node(None);
 
         texture.decrement_reference_count()

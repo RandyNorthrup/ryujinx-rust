@@ -13,16 +13,22 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliVramMode};
-use crate::config::{EmulatorConfig, VramUsageModeConfig, install_firmware, install_keys};
+use crate::config::{
+    EmulatorConfig, VramUsageModeConfig, install_cheat_archive_zip, install_firmware, install_keys,
+};
 use crate::crash_report::{
     DIAGNOSTIC_DUMP_API_URL, DISCORD_INVITE_URL, DiagnosticDumpBundle, DiagnosticDumpKind,
     RingLogLayer, clear_pending_crash_marker, configure_log_file, install_panic_hook,
     load_pending_crash_dump, set_active_session_context,
 };
 use crate::emulator::{
-    CliOverrides, LaunchOptions, run_headless, scan_game_library, verify_rom_package,
+    CliOverrides, LaunchOptions, quick_rom_title_id, run_headless, scan_game_library,
+    verify_rom_package,
 };
 use crate::gui::run_gui;
+use crate::save_manager::{
+    backup_title_save_to_zip, import_title_save_from_path, inspect_title_save, list_installed_saves,
+};
 use crate::test_harness::{InputScript, TestHarnessConfig};
 use crate::window::run_windowed;
 
@@ -75,6 +81,90 @@ pub fn run() -> Result<()> {
             "Installed {count} firmware NCA file(s) into {}",
             dest.display()
         );
+        return Ok(());
+    }
+
+    if let Some(ref cheats_zip) = args.import_cheats {
+        let rep = install_cheat_archive_zip(cheats_zip, &data_dir, None)?;
+        println!(
+            "Imported cheat archive {}: {} cheat file(s) ({} Switch 2, {} Switch 1 titles) and {} .pchtxt patch(es)",
+            cheats_zip.display(),
+            rep.cheat_files_installed,
+            rep.switch2_titles,
+            rep.switch1_titles,
+            rep.patch_files_installed,
+        );
+        return Ok(());
+    }
+
+    if args.list_saves {
+        let slots = list_installed_saves(&data_dir);
+        println!(
+            "{:<16}  {:<16}  {:<9}  {:>6}  {:>12}  COMMITTED_DIR",
+            "SAVE_DATA_ID", "TITLE_ID", "TYPE", "FILES", "BYTES"
+        );
+        for s in &slots {
+            println!(
+                "{:016x}  {:016x}  {:<9}  {:>6}  {:>12}  {}",
+                s.save_data_id,
+                s.program_id,
+                s.type_label(),
+                s.file_count,
+                s.total_bytes,
+                s.committed_dir.display(),
+            );
+        }
+        println!("Total: {} indexed user save slot(s)", slots.len());
+        return Ok(());
+    }
+
+    if args.import_save.is_some() || args.export_save.is_some() || args.inspect_save {
+        let tid = resolve_save_target_title_id(
+            args.save_title.as_deref(),
+            args.rom.as_deref(),
+            &config,
+            &data_dir,
+            args.keys.as_deref(),
+        )?;
+        if let Some(ref src) = args.import_save {
+            let rep = import_title_save_from_path(&data_dir, tid, src, args.device_save)?;
+            println!(
+                "Imported {} save file(s) ({} bytes) into SaveDataStore slot {:016x} for {:016x} (unwrapped {} wrapper dir(s)) -> {}",
+                rep.files_imported,
+                rep.bytes_imported,
+                rep.save_data_id,
+                rep.title_id,
+                rep.wrappers_unwrapped,
+                rep.committed_dir.display(),
+            );
+            if let Some(ref bak) = rep.pre_import_backup {
+                println!("Pre-import backup saved to {}", bak.display());
+            }
+        }
+        if let Some(ref maybe_dest) = args.export_save {
+            let (dest, count) = backup_title_save_to_zip(&data_dir, tid, maybe_dest.as_deref())?;
+            println!(
+                "Exported {count} save file(s) for {tid:016x} to {}",
+                dest.display()
+            );
+        }
+        if args.inspect_save {
+            let info = inspect_title_save(&data_dir, tid)?;
+            println!(
+                "Save Inspection: title={:016x} slot={:016x} type={} total_bytes={} dir={}",
+                info.title_id,
+                info.save_data_id,
+                info.save_type,
+                info.total_bytes,
+                info.committed_dir.display(),
+            );
+            for f in &info.files {
+                println!(
+                    "  {:<44} {:>10} B  [{}]  sha256={}  hdr={}",
+                    f.rel_path, f.size, f.detected_format, f.sha256_short, f.header_hex
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -293,4 +383,35 @@ pub fn run() -> Result<()> {
         args.firmware,
         args.big_picture,
     )
+}
+
+fn resolve_save_target_title_id(
+    save_title: Option<&str>,
+    rom: Option<&std::path::Path>,
+    config: &EmulatorConfig,
+    data_dir: &std::path::Path,
+    cli_keys: Option<&std::path::Path>,
+) -> Result<u64> {
+    if let Some(spec) = save_title {
+        let trimmed = spec
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        if trimmed.len() == 16 {
+            if let Ok(tid) = u64::from_str_radix(trimmed, 16) {
+                return Ok(tid);
+            }
+        }
+        let p = std::path::Path::new(spec);
+        if p.is_file() {
+            let keys_dir = config.resolve_keys_dir(data_dir, cli_keys);
+            return quick_rom_title_id(p, keys_dir.as_deref());
+        }
+        anyhow::bail!("--save-title must be a 16-hex Title ID or valid ROM path, got '{spec}'");
+    }
+    if let Some(rom_path) = rom {
+        let keys_dir = config.resolve_keys_dir(data_dir, cli_keys);
+        return quick_rom_title_id(rom_path, keys_dir.as_deref());
+    }
+    anyhow::bail!("specify --save-title <16-HEX-TID-OR-ROM> (or pass a ROM path)")
 }

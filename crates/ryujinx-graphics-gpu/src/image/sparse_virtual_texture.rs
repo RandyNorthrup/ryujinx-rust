@@ -57,6 +57,14 @@ pub fn bump_global_sparse_dirty_gen() {
 /// Number of currently registered sparse 64 KiB physical pages across all live
 /// sparse virtual textures (`0` -> O(1) zero-lock fast path for non-sparse workloads).
 static SPARSE_ACTIVE_PAGE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` if any native sparse virtual texture currently has resident
+/// 64 KiB physical pages that could alias other GPU writes.
+#[inline]
+#[must_use]
+pub fn has_active_sparse_pages() -> bool {
+    SPARSE_ACTIVE_PAGE_COUNT.load(Ordering::Acquire) > 0
+}
 /// Inclusive lower bound of registered sparse 64 KiB physical page numbers (`pa >> 16`).
 static SPARSE_PA_PAGE_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Inclusive upper bound of registered sparse 64 KiB physical page numbers (`pa >> 16`).
@@ -356,6 +364,7 @@ impl SparseVirtualTextureState {
         &mut self,
         mm: &MemoryManager,
         caps: &Capabilities,
+        enable_texture_recompression: bool,
         gpu_mod_pas: &[(u64, u64)],
         flush_pa_range: &mut impl FnMut(u64, u64),
     ) -> Vec<(i32, i32, Rectangle<i32>, Vec<u8>)> {
@@ -621,8 +630,14 @@ impl SparseVirtualTextureState {
                             self.info.ampere_gob,
                         );
                         if needs_conv {
-                            linear =
-                                convert_host_tile_if_needed(linear, &self.info, px_w, px_h, caps);
+                            linear = convert_host_tile_if_needed(
+                                linear,
+                                &self.info,
+                                px_w,
+                                px_h,
+                                caps,
+                                enable_texture_recompression,
+                            );
                         }
                         uploads.push((
                             layer,
@@ -658,7 +673,12 @@ impl SparseVirtualTextureState {
                         );
                         if needs_conv {
                             linear = convert_host_tile_if_needed(
-                                linear, &self.info, mip.mip_w, mip.mip_h, caps,
+                                linear,
+                                &self.info,
+                                mip.mip_w,
+                                mip.mip_h,
+                                caps,
+                                enable_texture_recompression,
                             );
                         }
                         uploads.push((
@@ -708,7 +728,12 @@ impl SparseVirtualTextureState {
                             );
                             if needs_conv {
                                 linear = convert_host_tile_if_needed(
-                                    linear, &self.info, mip.mip_w, px_h, caps,
+                                    linear,
+                                    &self.info,
+                                    mip.mip_w,
+                                    px_h,
+                                    caps,
+                                    enable_texture_recompression,
                                 );
                             }
                             uploads.push((

@@ -1,0 +1,284 @@
+{
+  "name": "SwitchEmu Curated Switch 2 & Switch 1 Cheat Archive",
+  "version": "0.3.0",
+  "license": "MIT",
+  "switch2_count": 17,
+  "switch1_count": 17,
+  "total_count": 34,
+  "switch2_titles": [
+    {
+      "title_id": "040015100B514001",
+      "name": "Super Mario Bros Wonder Nintendo Switch 2 Edition [010015100B514000]",
+      "build_id": "EC47E6F8846D2A7B",
+      "file": "atmosphere/contents/040015100B514001/cheats/EC47E6F8846D2A7B.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400245021D2C000",
+      "name": "Yoshi and the Mysterious Book [0400245021D2C000][v131072]",
+      "build_id": "893C30E75521AFB8",
+      "file": "atmosphere/contents/0400245021D2C000/cheats/893C30E75521AFB8.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "040032B023CA4000",
+      "name": "Orbitals [040032B023CA4000]",
+      "build_id": "D6EFCC0A51C1C792",
+      "file": "atmosphere/contents/040032B023CA4000/cheats/D6EFCC0A51C1C792.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400380020056000",
+      "name": "Splatoon Raiders + Update 1.1.0",
+      "build_id": "663C2E087A083F05",
+      "file": "atmosphere/contents/0400380020056000/cheats/663C2E087A083F05.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "04003F40232DE000",
+      "name": "Hyrule Warriors\ua789 Age of Imprisonment + Update 1.0.3 + DLC",
+      "build_id": "659CB288B5C5B2B4",
+      "file": "atmosphere/contents/04003F40232DE000/cheats/659CB288B5C5B2B4.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "040041E0212AE000",
+      "name": "Fast Fusion [040041E0212AE000]",
+      "build_id": "E76E60EF4FE21DEC",
+      "file": "atmosphere/contents/040041E0212AE000/cheats/E76E60EF4FE21DEC.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400486024DEC000",
+      "name": "The Legend of Zelda Ocarina of Time [0400486024dec000][v131072]",
+      "build_id": "E0F3CCFAF50065AE",
+      "file": "atmosphere/contents/0400486024DEC000/cheats/E0F3CCFAF50065AE.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "040057C02159A000",
+      "name": "Nintendo Switch 2 Welcome Tour [040057C02159A000][v262144]",
+      "build_id": "6E3D11763A988C6B",
+      "file": "atmosphere/contents/040057C02159A000/cheats/6E3D11763A988C6B.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "040074A01BF12000",
+      "name": "Donkey Kong Bananza + Update 3.2.0 + DLC",
+      "build_id": "E25C90C1C1366388",
+      "file": "atmosphere/contents/040074A01BF12000/cheats/E25C90C1C1366388.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "040077201BE50000",
+      "name": "Kirby Air Riders + Update 1.3.3",
+      "build_id": "9EDE03836568BCD3",
+      "file": "atmosphere/contents/040077201BE50000/cheats/9EDE03836568BCD3.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "04007EF01F8AE000",
+      "name": "Fire Emblem\ua789 Fortune's Weave + Update 1.1.1",
+      "build_id": "DB93B0125F485060",
+      "file": "atmosphere/contents/04007EF01F8AE000/cheats/DB93B0125F485060.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "04008E001F098000",
+      "name": "Nintendo Switch Sports Resort [04008E001F098000][v65536]",
+      "build_id": "3941550A42845731",
+      "file": "atmosphere/contents/04008E001F098000/cheats/3941550A42845731.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400A3A01EE4C000",
+      "name": "Pok\u00e9mon Pokopia + Update 2.0.1",
+      "build_id": "76A489F3BD3642FA",
+      "file": "atmosphere/contents/0400A3A01EE4C000/cheats/76A489F3BD3642FA.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400C3F00006E000",
+      "name": "Mario Kart World + Update 1.8.0",
+      "build_id": "D00E4F399E411D06",
+      "file": "atmosphere/contents/0400C3F00006E000/cheats/D00E4F399E411D06.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400D4201C6EA000",
+      "name": "Mario Tennis Fever + Update 1.1.1",
+      "build_id": "104BCE6874603701",
+      "file": "atmosphere/contents/0400D4201C6EA000/cheats/104BCE6874603701.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400E88025B1A000",
+      "name": "StarFox [0400E88025B1A000][v131072]",
+      "build_id": "A7730D0F74D168D9",
+      "file": "atmosphere/contents/0400E88025B1A000/cheats/A7730D0F74D168D9.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0400F2C0115B6001",
+      "name": "The Legend of Zelda_ Tears of the Kingdom - Switch 2 Edition [0400F2C0115B6001] [v1.4.3]",
+      "build_id": "6FC84352F8FF2990",
+      "file": "atmosphere/contents/0400F2C0115B6001/cheats/6FC84352F8FF2990.txt",
+      "cheats": 0,
+      "master_codes": 0
+    }
+  ],
+  "switch1_titles": [
+    {
+      "title_id": "0100000000010000",
+      "name": "Super Mario Odyssey",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100000000010000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "010012101468C000",
+      "name": "Metroid Prime Remastered",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/010012101468C000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "010015100B514000",
+      "name": "Super Mario Bros. Wonder",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/010015100B514000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0100152000022000",
+      "name": "Mario Kart 8 Deluxe",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100152000022000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "010042D00D900000",
+      "name": "LEGO Star Wars: The Skywalker Saga",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/010042D00D900000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0100453019AA8000",
+      "name": "Xenoblade Chronicles X: Definitive Edition",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100453019AA8000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "01004D300C5AE000",
+      "name": "Kirby and the Forgotten Land",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/01004D300C5AE000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0100535012974000",
+      "name": "Hades",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100535012974000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "01006A800016E000",
+      "name": "Super Smash Bros. Ultimate",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/01006A800016E000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "01006F8002326000",
+      "name": "Animal Crossing: New Horizons",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/01006F8002326000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "01007EF00011E000",
+      "name": "The Legend of Zelda: Breath of the Wild",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/01007EF00011E000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "010093801237C000",
+      "name": "Metroid Dread",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/010093801237C000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "01009EB00EBAA000",
+      "name": "The Witcher 3: Wild Hunt Complete Edition",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/01009EB00EBAA000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0100D71004694000",
+      "name": "Minecraft",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100D71004694000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0100DCA0064A6000",
+      "name": "Luigi's Mansion 3",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100DCA0064A6000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0100F2C0115B6000",
+      "name": "The Legend of Zelda: Tears of the Kingdom",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100F2C0115B6000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    },
+    {
+      "title_id": "0100F43008C44000",
+      "name": "Pok\u00e9mon Legends: Z-A",
+      "build_id": "DEFAULT",
+      "file": "atmosphere/contents/0100F43008C44000/cheats/DEFAULT.txt",
+      "cheats": 0,
+      "master_codes": 0
+    }
+  ]
+}

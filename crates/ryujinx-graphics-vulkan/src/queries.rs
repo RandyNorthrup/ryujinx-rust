@@ -10,8 +10,8 @@
 //! `AsyncCounterSpan` that resolves lock-free once its GPU fence retires.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 use ryujinx_graphics_gal::CounterType;
@@ -20,11 +20,46 @@ use crate::VulkanError;
 use crate::device::VulkanDevice;
 
 /// Number of chunks dividing each counter query pool for asynchronous ring reuse.
-const QUERY_NUM_CHUNKS: usize = 4;
-/// Number of query slots reset per chunk (`4096` draws per reset).
-const QUERY_CHUNK_SLOTS: u32 = 4096;
-/// Total query slots allocated per counter type (`16,384` slots = 4 chunks).
-const QUERY_POOL_SLOTS: u32 = QUERY_CHUNK_SLOTS * 4;
+const QUERY_NUM_CHUNKS: usize = 8;
+/// Number of query slots reset per chunk (`8192` draws per reset).
+const QUERY_CHUNK_SLOTS: u32 = 8192;
+/// Total query slots allocated per counter type (`65,536` slots = 8 chunks).
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) const QUERY_POOL_SLOTS: u32 = QUERY_CHUNK_SLOTS * (QUERY_NUM_CHUNKS as u32);
+
+fn qry_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+static QRY_WAIT_RESOLVE_CNT: AtomicU64 = AtomicU64::new(0);
+static QRY_WAIT_RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+static QRY_WAIT_WRAP_SPAN_CNT: AtomicU64 = AtomicU64::new(0);
+static QRY_WAIT_WRAP_SPAN_NS: AtomicU64 = AtomicU64::new(0);
+static QRY_WAIT_WRAP_OPEN_CNT: AtomicU64 = AtomicU64::new(0);
+static QRY_WAIT_WRAP_OPEN_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Emit query-wait diagnostic breakdown when `RYUJINX_DIAG_STATS=1`.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn dump_diag_stats() {
+    if !qry_diag_enabled() {
+        return;
+    }
+    let rc = QRY_WAIT_RESOLVE_CNT.swap(0, Ordering::Relaxed);
+    let rn = QRY_WAIT_RESOLVE_NS.swap(0, Ordering::Relaxed);
+    let sc = QRY_WAIT_WRAP_SPAN_CNT.swap(0, Ordering::Relaxed);
+    let sn = QRY_WAIT_WRAP_SPAN_NS.swap(0, Ordering::Relaxed);
+    let oc = QRY_WAIT_WRAP_OPEN_CNT.swap(0, Ordering::Relaxed);
+    let on = QRY_WAIT_WRAP_OPEN_NS.swap(0, Ordering::Relaxed);
+    if rc + sc + oc > 0 {
+        eprintln!(
+            "[diag-qry] resolve={rc}({:.1}ms) wrap_span={sc}({:.1}ms) wrap_open={oc}({:.1}ms)",
+            rn as f64 / 1e6,
+            sn as f64 / 1e6,
+            on as f64 / 1e6,
+        );
+    }
+}
 
 /// Detached unread open segments blocking the next query-pool chunk reset:
 /// `(pool, segments, last_draw_sub_id, reset_epoch)`.
@@ -373,6 +408,10 @@ pub(crate) struct AsyncCounterSpan {
     divisor: f64,
     resolved: AtomicBool,
     value: AtomicU64,
+    /// Optional pre-reduced `u32` predicate slot index (`>= QUERY_POOL_SLOTS + 1`)
+    /// inside `cond_pred_buf` populated during prepass end so multi-draw occlusion
+    /// conditional rendering binds with zero render-pass breaks.
+    reduced_pred_slot: AtomicU32,
     resolve_lock: Mutex<()>,
 }
 
@@ -390,8 +429,91 @@ impl AsyncCounterSpan {
             divisor: 1.0,
             resolved: AtomicBool::new(true),
             value: AtomicU64::new(value),
+            reduced_pred_slot: AtomicU32::new(0),
             resolve_lock: Mutex::new(()),
         })
+    }
+
+    /// Pre-reduced predicate slot inside `cond_pred_buf` (`0` if none yet).
+    #[inline]
+    #[must_use]
+    pub(crate) fn reduced_pred_slot(&self) -> u32 {
+        self.reduced_pred_slot.load(Ordering::Acquire)
+    }
+
+    /// Record the pre-reduced predicate slot index inside `cond_pred_buf`.
+    #[inline]
+    pub(crate) fn set_reduced_pred_slot(&self, slot: u32) {
+        self.reduced_pred_slot.store(slot, Ordering::Release);
+    }
+
+    /// Returns this span's own multi-slot occlusion segments (`total >= 2`,
+    /// `<= 4` segments, `<= 256` total slots) eligible for pre-reduction at
+    /// render-pass end (independent of `prev`, because conditional rendering
+    /// diffs `b` against `a = b.prev`).
+    #[must_use]
+    pub(crate) fn own_multi_occlusion_segments(&self) -> Option<(vk::QueryPool, Vec<(u32, u32)>)> {
+        if self.resolved.load(Ordering::Acquire)
+            || self.base_raw != 0
+            || self.segments.is_empty()
+            || self.segments.len() > 4
+        {
+            return None;
+        }
+        let pool = self.pool.as_ref()?;
+        if pool.query_type != vk::QueryType::OCCLUSION {
+            return None;
+        }
+        let mut total = 0u32;
+        for &(first, count) in &self.segments {
+            if count == 0 || first.saturating_add(count) > QUERY_POOL_SLOTS {
+                return None;
+            }
+            total = total.saturating_add(count);
+        }
+        if !(2..=256).contains(&total) {
+            return None;
+        }
+        Some((pool.handle(), self.segments.clone()))
+    }
+
+    /// Returns a pre-reduced predicate slot index when `a` and `b` are adjacent
+    /// spans in the same occlusion chain and the delta span was already reduced
+    /// on GPU at prepass close (zero render-pass breaks).
+    #[must_use]
+    pub(crate) fn diff_pre_reduced_slot(a: &Arc<Self>, b: &Arc<Self>) -> Option<u32> {
+        let delta = if b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)) {
+            b
+        } else if a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)) {
+            a
+        } else {
+            return None;
+        };
+        if delta.resolved.load(Ordering::Acquire) || delta.base_raw != 0 {
+            return None;
+        }
+        let slot = delta.reduced_pred_slot();
+        (slot > QUERY_POOL_SLOTS).then_some(slot)
+    }
+
+    /// Returns the single-hop delta span when `a` and `b` are adjacent spans
+    /// (`b.prev == a` or `a.prev == b`) with `base_raw == 0`.
+    #[must_use]
+    pub(crate) fn single_hop_delta<'a>(
+        a: &'a Arc<Self>,
+        b: &'a Arc<Self>,
+    ) -> Option<&'a Arc<Self>> {
+        let delta = if b.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, a)) {
+            b
+        } else if a.prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, b)) {
+            a
+        } else {
+            return None;
+        };
+        if delta.resolved.load(Ordering::Acquire) || delta.base_raw != 0 {
+            return None;
+        }
+        Some(delta)
     }
 
     /// Whether this span has already read and cached its final result.
@@ -450,7 +572,15 @@ impl AsyncCounterSpan {
         if !self.segments.is_empty() {
             if let Some(device) = &self.device {
                 if device.retired_submission_id_fast() < self.submission_id {
+                    let t0 = qry_diag_enabled().then(std::time::Instant::now);
                     let _ = device.wait_or_flush_submission_tagged(self.submission_id, 6);
+                    if let Some(t0) = t0 {
+                        QRY_WAIT_RESOLVE_CNT.fetch_add(1, Ordering::Relaxed);
+                        QRY_WAIT_RESOLVE_NS.fetch_add(
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                    }
                 }
             }
         }
@@ -527,6 +657,106 @@ impl AsyncCounterSpan {
         Some((pool.handle(), delta.segments[0].0))
     }
 
+    /// Returns `Some((pool, segments))` (1..=4 contiguous slot ranges, <= 256
+    /// total slots) when this span represents live unresolved occlusion queries
+    /// with zero base/previous contribution suitable for GPU-side OR-reduction
+    /// into `VK_EXT_conditional_rendering`.
+    #[must_use]
+    pub(crate) fn occlusion_segments(&self) -> Option<(vk::QueryPool, Vec<(u32, u32)>)> {
+        if self.resolved.load(Ordering::Acquire) || self.base_raw != 0 || self.segments.is_empty() {
+            return None;
+        }
+        let prev_zero = self
+            .prev
+            .as_ref()
+            .is_none_or(|p| p.try_resolve() == Some(0));
+        if !prev_zero || self.segments.len() > 4 {
+            return None;
+        }
+        let pool = self.pool.as_ref()?;
+        if pool.query_type != vk::QueryType::OCCLUSION {
+            return None;
+        }
+        let mut total = 0u32;
+        for &(first, count) in &self.segments {
+            if count == 0 || first.saturating_add(count) > QUERY_POOL_SLOTS {
+                return None;
+            }
+            total = total.saturating_add(count);
+        }
+        if total == 0 || total > 256 {
+            return None;
+        }
+        Some((pool.handle(), self.segments.clone()))
+    }
+
+    /// Returns `Some((pool, segments))` when `a` and `b` lie on the same live
+    /// occlusion query chain within 16 `prev` hops and all delta queries between
+    /// them fit in `<= 4` merged segments (`<= 256` total slots), so
+    /// `value(a) == value(b)` iff the bitwise OR of those slots is `0`.
+    #[must_use]
+    pub(crate) fn diff_occlusion_segments(
+        a: &Arc<Self>,
+        b: &Arc<Self>,
+    ) -> Option<(vk::QueryPool, Vec<(u32, u32)>)> {
+        fn collect_between(
+            hi: &Arc<AsyncCounterSpan>,
+            lo: &Arc<AsyncCounterSpan>,
+        ) -> Option<(vk::QueryPool, Vec<(u32, u32)>)> {
+            let mut pool_handle = vk::QueryPool::null();
+            let mut segs: Vec<(u32, u32)> = Vec::new();
+            let mut cur = hi;
+            let mut found = false;
+            for _ in 0..16 {
+                if Arc::ptr_eq(cur, lo) {
+                    found = true;
+                    break;
+                }
+                if cur.resolved.load(Ordering::Acquire) || cur.base_raw != 0 {
+                    return None;
+                }
+                if !cur.segments.is_empty() {
+                    let pool = cur.pool.as_ref()?;
+                    if pool.query_type != vk::QueryType::OCCLUSION {
+                        return None;
+                    }
+                    if pool_handle == vk::QueryPool::null() {
+                        pool_handle = pool.handle();
+                    } else if pool_handle != pool.handle() {
+                        return None;
+                    }
+                    segs.extend_from_slice(&cur.segments);
+                }
+                cur = cur.prev.as_ref()?;
+            }
+            if !found || segs.is_empty() || pool_handle == vk::QueryPool::null() {
+                return None;
+            }
+            segs.sort_unstable_by_key(|&(first, _)| first);
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(segs.len());
+            let mut total = 0u32;
+            for (first, count) in segs {
+                if count == 0 || first.saturating_add(count) > QUERY_POOL_SLOTS {
+                    return None;
+                }
+                total = total.saturating_add(count);
+                if let Some((prev_first, prev_cnt)) = merged.last_mut() {
+                    if prev_first.saturating_add(*prev_cnt) == first {
+                        *prev_cnt = prev_cnt.saturating_add(count);
+                        continue;
+                    }
+                }
+                merged.push((first, count));
+            }
+            if merged.is_empty() || merged.len() > 4 || total == 0 || total > 256 {
+                return None;
+            }
+            Some((pool_handle, merged))
+        }
+
+        collect_between(b, a).or_else(|| collect_between(a, b))
+    }
+
     /// Returns `true` when `a` and `b` are guaranteed to evaluate to the exact
     /// same counter value without stalling the GPU (same span or zero-segment
     /// successor).
@@ -564,6 +794,8 @@ pub struct VulkanCounters {
     device: Arc<VulkanDevice>,
     /// Lock-free fast-path flag: `false` until at least one counter is active.
     any_active: AtomicBool,
+    /// Immutable occlusion `VkQueryPool` handle for lock-free shadow predicate binding.
+    occlusion_pool_handle: vk::QueryPool,
     inner: Mutex<CountersInner>,
 }
 
@@ -781,6 +1013,7 @@ impl RegularCounter {
             divisor,
             resolved: AtomicBool::new(false),
             value: AtomicU64::new(0),
+            reduced_pred_slot: AtomicU32::new(0),
             resolve_lock: Mutex::new(()),
         });
         self.prune_resolved();
@@ -857,15 +1090,16 @@ impl VulkanCounters {
         } else {
             (make_pool(CounterType::PrimitivesGenerated)?, false)
         };
+        let occ_pool = make_pool(CounterType::SamplesPassed)?;
+        let occlusion_pool_handle = occ_pool
+            .as_ref()
+            .map_or(vk::QueryPool::null(), |p| p.handle());
         Ok(Self {
             device: Arc::clone(device),
             any_active: AtomicBool::new(false),
+            occlusion_pool_handle,
             inner: Mutex::new(CountersInner {
-                occlusion: new_counter(
-                    make_pool(CounterType::SamplesPassed)?,
-                    device.occlusion_query_precise_supported(),
-                    false,
-                ),
+                occlusion: new_counter(occ_pool, device.occlusion_query_precise_supported(), false),
                 primitives: new_counter(prims_pool, false, prims_indexed),
                 transform_feedback: new_counter(
                     make_pool(CounterType::TransformFeedbackPrimitivesWritten)?,
@@ -874,6 +1108,12 @@ impl VulkanCounters {
                 ),
             }),
         })
+    }
+
+    /// Lock-free handle of the hardware occlusion query pool, if supported.
+    #[must_use]
+    pub const fn occlusion_pool_handle(&self) -> vk::QueryPool {
+        self.occlusion_pool_handle
     }
 
     /// Reserve slots for one draw on the active batched command buffer.
@@ -919,13 +1159,29 @@ impl VulkanCounters {
         };
         for span in blocking_spans {
             if span.try_resolve().is_none() {
+                let t0 = qry_diag_enabled().then(std::time::Instant::now);
                 let _ = span.flush_and_resolve();
+                if let Some(t0) = t0 {
+                    QRY_WAIT_WRAP_SPAN_CNT.fetch_add(1, Ordering::Relaxed);
+                    QRY_WAIT_WRAP_SPAN_NS.fetch_add(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                }
             }
         }
         let drain_open = |open: Option<OpenQueryDrain>| -> Option<(u64, u64)> {
             let (pool, segs, draw_sub_id, epoch) = open?;
             if self.device.retired_submission_id_fast() < draw_sub_id {
+                let t0 = qry_diag_enabled().then(std::time::Instant::now);
                 let _ = self.device.wait_or_flush_submission_tagged(draw_sub_id, 6);
+                if let Some(t0) = t0 {
+                    QRY_WAIT_WRAP_OPEN_CNT.fetch_add(1, Ordering::Relaxed);
+                    QRY_WAIT_WRAP_OPEN_NS.fetch_add(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                }
             }
             let mut sum = 0u64;
             for (first, count) in segs {

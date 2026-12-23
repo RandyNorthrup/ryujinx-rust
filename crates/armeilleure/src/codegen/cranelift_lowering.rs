@@ -2083,10 +2083,28 @@ fn intrinsic_imm(cfg: &crate::translation::ControlFlowGraph, idx_id: OperandId) 
     cfg.operand(idx_id).value
 }
 
+/// Emit a native Cranelift 16-byte vector lane shuffle (`shuffle` -> single
+/// `shufps`/`pshufd`/`punpck*`/`palignr`/`psrldq`/`pshufb` on `x86_64`/`ARM64`).
+#[inline]
+fn emit_i8x16_shuffle(builder: &mut FunctionBuilder, a: Value, b: Value, mask: [u8; 16]) -> Value {
+    let imm = builder
+        .func
+        .dfg
+        .immediates
+        .push(cranelift_codegen::ir::ConstantData::from(mask.as_slice()));
+    builder.ins().shuffle(a, b, imm)
+}
+
+/// Emit an all-zero `I8X16` vector constant.
+#[inline]
+fn emit_zero_i8x16(builder: &mut FunctionBuilder) -> Value {
+    let z = builder.ins().iconst(types::I8, 0);
+    builder.ins().splat(types::I8X16, z)
+}
+
 /// Lower the x86 lane shuffle / unpack / byte-shift intrinsics with native
-/// Cranelift lane ops. Each reproduces the x86 instruction's lane permutation
-/// exactly, operating on the guest `I8X16` register representation. Returns
-/// `true` when `op.intrinsic` was handled.
+/// Cranelift `shuffle` ops (1 hardware SSE/AVX instruction instead of 8–32
+/// scalar lane extract/insert ops). Returns `true` when `op.intrinsic` was handled.
 fn lower_x86_shuffle(
     cfg: &crate::translation::ControlFlowGraph,
     builder: &mut FunctionBuilder,
@@ -2099,35 +2117,63 @@ fn lower_x86_shuffle(
         // SHUFPS: r[0..2] from a, r[2..4] from b, each lane selected by 2 bits
         // of the immediate.
         I::X86_SHUFPS => {
-            let a = resolve_operand(cfg, builder, state, op.get_source(0));
-            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a_raw = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b_raw = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a = vec_bitcast(builder, types::I8X16, a_raw);
+            let b = vec_bitcast(builder, types::I8X16, b_raw);
             let imm = intrinsic_imm(cfg, op.get_source(2));
-            let a32 = vec_bitcast(builder, types::I32X4, a);
-            let b32 = vec_bitcast(builder, types::I32X4, b);
-            // Start from `a32` and overwrite every lane (avoids a gpr->xmm
-            // `scalar_to_vector`, which x64 does not lower for narrow lanes).
-            let e0 = builder.ins().extractlane(a32, (imm & 0x3) as u8);
-            let mut r = builder.ins().insertlane(a32, e0, 0);
-            let e1 = builder.ins().extractlane(a32, ((imm >> 2) & 0x3) as u8);
-            r = builder.ins().insertlane(r, e1, 1);
-            let e2 = builder.ins().extractlane(b32, ((imm >> 4) & 0x3) as u8);
-            r = builder.ins().insertlane(r, e2, 2);
-            let e3 = builder.ins().extractlane(b32, ((imm >> 6) & 0x3) as u8);
-            r = builder.ins().insertlane(r, e3, 3);
-            vec_bitcast(builder, types::I8X16, r)
+            let l0 = ((imm & 0x3) as u8) * 4;
+            let l1 = (((imm >> 2) & 0x3) as u8) * 4;
+            let l2 = 16 + (((imm >> 4) & 0x3) as u8) * 4;
+            let l3 = 16 + (((imm >> 6) & 0x3) as u8) * 4;
+            let mask = [
+                l0,
+                l0 + 1,
+                l0 + 2,
+                l0 + 3,
+                l1,
+                l1 + 1,
+                l1 + 2,
+                l1 + 3,
+                l2,
+                l2 + 1,
+                l2 + 2,
+                l2 + 3,
+                l3,
+                l3 + 1,
+                l3 + 2,
+                l3 + 3,
+            ];
+            emit_i8x16_shuffle(builder, a, b, mask)
         }
         // SHUFPD: r[0] from a, r[1] from b, each selected by 1 bit of the imm.
         I::X86_SHUFPD => {
-            let a = resolve_operand(cfg, builder, state, op.get_source(0));
-            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a_raw = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b_raw = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a = vec_bitcast(builder, types::I8X16, a_raw);
+            let b = vec_bitcast(builder, types::I8X16, b_raw);
             let imm = intrinsic_imm(cfg, op.get_source(2));
-            let a64 = vec_bitcast(builder, types::I64X2, a);
-            let b64 = vec_bitcast(builder, types::I64X2, b);
-            let e0 = builder.ins().extractlane(a64, (imm & 1) as u8);
-            let e1 = builder.ins().extractlane(b64, ((imm >> 1) & 1) as u8);
-            let mut r = builder.ins().insertlane(a64, e0, 0);
-            r = builder.ins().insertlane(r, e1, 1);
-            vec_bitcast(builder, types::I8X16, r)
+            let l0 = ((imm & 1) as u8) * 8;
+            let l1 = 16 + (((imm >> 1) & 1) as u8) * 8;
+            let mask = [
+                l0,
+                l0 + 1,
+                l0 + 2,
+                l0 + 3,
+                l0 + 4,
+                l0 + 5,
+                l0 + 6,
+                l0 + 7,
+                l1,
+                l1 + 1,
+                l1 + 2,
+                l1 + 3,
+                l1 + 4,
+                l1 + 5,
+                l1 + 6,
+                l1 + 7,
+            ];
+            emit_i8x16_shuffle(builder, a, b, mask)
         }
         // Interleave the low halves at the given lane width.
         I::X86_PUNPCKLBW => unpack(builder, state, cfg, op, types::I8X16, 8, 0),
@@ -2141,18 +2187,32 @@ fn lower_x86_shuffle(
         I::X86_PUNPCKHQDQ | I::X86_UNPCKHPD => unpack(builder, state, cfg, op, types::I64X2, 1, 1),
         // PSHUFD: shuffle 32-bit lanes of a single source by 8-bit imm.
         I::X86_PSHUFD => {
-            let a = resolve_operand(cfg, builder, state, op.get_source(0));
+            let a_raw = resolve_operand(cfg, builder, state, op.get_source(0));
+            let a = vec_bitcast(builder, types::I8X16, a_raw);
             let imm = intrinsic_imm(cfg, op.get_source(1));
-            let a32 = vec_bitcast(builder, types::I32X4, a);
-            let e0 = builder.ins().extractlane(a32, (imm & 3) as u8);
-            let e1 = builder.ins().extractlane(a32, ((imm >> 2) & 3) as u8);
-            let e2 = builder.ins().extractlane(a32, ((imm >> 4) & 3) as u8);
-            let e3 = builder.ins().extractlane(a32, ((imm >> 6) & 3) as u8);
-            let mut r = builder.ins().insertlane(a32, e0, 0);
-            r = builder.ins().insertlane(r, e1, 1);
-            r = builder.ins().insertlane(r, e2, 2);
-            r = builder.ins().insertlane(r, e3, 3);
-            vec_bitcast(builder, types::I8X16, r)
+            let l0 = ((imm & 3) as u8) * 4;
+            let l1 = (((imm >> 2) & 3) as u8) * 4;
+            let l2 = (((imm >> 4) & 3) as u8) * 4;
+            let l3 = (((imm >> 6) & 3) as u8) * 4;
+            let mask = [
+                l0,
+                l0 + 1,
+                l0 + 2,
+                l0 + 3,
+                l1,
+                l1 + 1,
+                l1 + 2,
+                l1 + 3,
+                l2,
+                l2 + 1,
+                l2 + 2,
+                l2 + 3,
+                l3,
+                l3 + 1,
+                l3 + 2,
+                l3 + 3,
+            ];
+            emit_i8x16_shuffle(builder, a, a, mask)
         }
         // INSERTPS: insert single 32-bit lane from b[(imm>>6)&3] into a[(imm>>4)&3],
         // then zero any lane i where (imm & (1 << i)) != 0.
@@ -2176,43 +2236,41 @@ fn lower_x86_shuffle(
         }
         // PALIGNR: concatenate (a << 128) | b and right-shift by `imm` bytes.
         I::X86_PALIGNR => {
-            let a = resolve_operand(cfg, builder, state, op.get_source(0));
-            let b = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a_raw = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b_raw = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a8 = vec_bitcast(builder, types::I8X16, a_raw);
+            let b8 = vec_bitcast(builder, types::I8X16, b_raw);
             let count = (intrinsic_imm(cfg, op.get_source(2)) & 0xff) as usize;
-            let a8 = vec_bitcast(builder, types::I8X16, a);
-            let b8 = vec_bitcast(builder, types::I8X16, b);
-            let zero = builder.ins().iconst(types::I8, 0);
-            let mut r = b8;
-            for i in 0..16usize {
-                let idx = i + count;
-                let byte = if idx < 16 {
-                    builder
-                        .ins()
-                        .extractlane(b8, u8::try_from(idx).expect("lane < 16"))
-                } else if idx < 32 {
-                    builder
-                        .ins()
-                        .extractlane(a8, u8::try_from(idx - 16).expect("lane < 16"))
-                } else {
-                    zero
-                };
-                r = builder
-                    .ins()
-                    .insertlane(r, byte, u8::try_from(i).expect("lane < 16"));
+            if count == 0 {
+                b8
+            } else if count < 16 {
+                let mut mask = [0u8; 16];
+                for (i, slot) in mask.iter_mut().enumerate() {
+                    *slot = (i + count) as u8;
+                }
+                emit_i8x16_shuffle(builder, b8, a8, mask)
+            } else if count < 32 {
+                let shift = count - 16;
+                let zero = emit_zero_i8x16(builder);
+                let mut mask = [16u8; 16];
+                for (i, slot) in mask.iter_mut().enumerate() {
+                    if i + shift < 16 {
+                        *slot = (i + shift) as u8;
+                    }
+                }
+                emit_i8x16_shuffle(builder, a8, zero, mask)
+            } else {
+                emit_zero_i8x16(builder)
             }
-            r
         }
         // MOVHLPS: r.low64 = b.high64, r.high64 = a.high64.
         I::X86_MOVHLPS => {
-            let a = resolve_operand(cfg, builder, state, op.get_source(0));
-            let b = resolve_operand(cfg, builder, state, op.get_source(1));
-            let a64 = vec_bitcast(builder, types::I64X2, a);
-            let b64 = vec_bitcast(builder, types::I64X2, b);
-            let lo = builder.ins().extractlane(b64, 1u8);
-            let hi = builder.ins().extractlane(a64, 1u8);
-            let mut r = builder.ins().insertlane(a64, lo, 0);
-            r = builder.ins().insertlane(r, hi, 1);
-            vec_bitcast(builder, types::I8X16, r)
+            let a_raw = resolve_operand(cfg, builder, state, op.get_source(0));
+            let b_raw = resolve_operand(cfg, builder, state, op.get_source(1));
+            let a8 = vec_bitcast(builder, types::I8X16, a_raw);
+            let b8 = vec_bitcast(builder, types::I8X16, b_raw);
+            let mask = [24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15];
+            emit_i8x16_shuffle(builder, a8, b8, mask)
         }
         // PSRLDQ: shift the whole 128-bit register right by `imm` bytes, zero
         // filling. PSLLDQ shifts left.
@@ -2676,13 +2734,8 @@ fn lower_packed_shift(
 }
 
 /// Interleave `count` lanes of the two operands at `lane_ty`, starting at lane
-/// `base`: `r[2i] = a[base+i]`, `r[2i+1] = b[base+i]`. `base == 0` is the x86
-/// `PUNPCKL*` (low) form, `base == count` the `PUNPCKH*` (high) form.
-///
-/// Built by overwriting the lanes of one input vector with `insertlane` rather
-/// than a gpr->xmm `scalar_to_vector`, which x64 does not lower for narrow
-/// lanes. Since `2 * count` equals the lane count of `lane_ty`, every result
-/// lane is written.
+/// `base`: `r[2i] = a[base+i]`, `r[2i+1] = b[base+i]`. Lowered to a single
+/// native Cranelift `shuffle` (`punpckl*`/`punpckh*`).
 fn unpack(
     builder: &mut FunctionBuilder,
     state: &mut CodeGenState,
@@ -2692,23 +2745,28 @@ fn unpack(
     count: u8,
     base: u8,
 ) -> Value {
-    let a = resolve_operand(cfg, builder, state, op.get_source(0));
-    let b = resolve_operand(cfg, builder, state, op.get_source(1));
-    let av = vec_bitcast(builder, lane_ty, a);
-    let bv = vec_bitcast(builder, lane_ty, b);
-    let mut r = av;
-    for i in 0..count {
-        let ai = builder.ins().extractlane(av, base + i);
-        r = builder.ins().insertlane(r, ai, 2 * i);
-        let bi = builder.ins().extractlane(bv, base + i);
-        r = builder.ins().insertlane(r, bi, 2 * i + 1);
+    let a_raw = resolve_operand(cfg, builder, state, op.get_source(0));
+    let b_raw = resolve_operand(cfg, builder, state, op.get_source(1));
+    let a8 = vec_bitcast(builder, types::I8X16, a_raw);
+    let b8 = vec_bitcast(builder, types::I8X16, b_raw);
+    let lane_bytes = lane_ty.lane_type().bytes() as usize;
+    let mut mask = [0u8; 16];
+    for i in 0..usize::from(count) {
+        let src_lane = usize::from(base) + i;
+        let a_byte = src_lane * lane_bytes;
+        let b_byte = 16 + a_byte;
+        let dst_a = (2 * i) * lane_bytes;
+        let dst_b = (2 * i + 1) * lane_bytes;
+        for j in 0..lane_bytes {
+            mask[dst_a + j] = (a_byte + j) as u8;
+            mask[dst_b + j] = (b_byte + j) as u8;
+        }
     }
-    vec_bitcast(builder, types::I8X16, r)
+    emit_i8x16_shuffle(builder, a8, b8, mask)
 }
 
 /// Shift the whole 128-bit register by `imm` bytes, zero filling (x86
-/// `PSRLDQ`/`PSLLDQ`). `right` selects the shift direction. Built by
-/// overwriting the lanes of the input vector (no `scalar_to_vector`).
+/// `PSRLDQ`/`PSLLDQ`) using a single native Cranelift `shuffle`.
 fn byte_shift(
     cfg: &crate::translation::ControlFlowGraph,
     builder: &mut FunctionBuilder,
@@ -2716,26 +2774,29 @@ fn byte_shift(
     op: &crate::intermediate_repr::OperationData,
     right: bool,
 ) -> Value {
-    let a = resolve_operand(cfg, builder, state, op.get_source(0));
+    let a_raw = resolve_operand(cfg, builder, state, op.get_source(0));
+    let a8 = vec_bitcast(builder, types::I8X16, a_raw);
     let count = (intrinsic_imm(cfg, op.get_source(1)) & 0xff) as usize;
-    let a8 = vec_bitcast(builder, types::I8X16, a);
-    let zero = builder.ins().iconst(types::I8, 0);
-    // `src(i)` is the source byte feeding result byte `i` (None => zero fill).
-    let src = |i: usize| -> Option<u8> {
-        let s = if right {
+    if count == 0 {
+        return a8;
+    }
+    let zero = emit_zero_i8x16(builder);
+    if count >= 16 {
+        return zero;
+    }
+    let mut mask = [16u8; 16];
+    for (i, slot) in mask.iter_mut().enumerate() {
+        let src = if right {
             let s = i + count;
             (s < 16).then_some(s)
         } else {
             i.checked_sub(count)
         };
-        s.and_then(|s| u8::try_from(s).ok())
-    };
-    let mut r = a8;
-    for i in 0..16usize {
-        let v = src(i).map_or(zero, |s| builder.ins().extractlane(a8, s));
-        r = builder.ins().insertlane(r, v, u8::try_from(i).unwrap());
+        if let Some(s) = src {
+            *slot = s as u8;
+        }
     }
-    vec_bitcast(builder, types::I8X16, r)
+    emit_i8x16_shuffle(builder, a8, zero, mask)
 }
 
 /// Classify the lane shape of a scalar/packed FP intrinsic as
@@ -3225,6 +3286,37 @@ fn lower_branch_if(
     Ok(())
 }
 
+/// Returns `true` for constant `extern "C"` host helper functions that NEVER
+/// read or write `NativeContext` guest registers (so `lower_call` can keep all
+/// promoted guest registers live in host registers across the call).
+fn is_pure_host_call(fn_addr: u64) -> bool {
+    use crate::instructions::math_helper;
+    let addr = fn_addr as usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::instructions::arm_fp_mode;
+        if addr == arm_fp_mode::host_set_arm_fp_mode as *const () as usize
+            || addr == arm_fp_mode::host_reset_arm_fp_mode as *const () as usize
+            || addr == arm_fp_mode::host_get_mxcsr as *const () as usize
+            || addr == arm_fp_mode::host_set_mxcsr as *const () as usize
+        {
+            return true;
+        }
+    }
+    addr == math_helper::math_abs as *const () as usize
+        || addr == math_helper::math_ceiling as *const () as usize
+        || addr == math_helper::math_floor as *const () as usize
+        || addr == math_helper::math_round as *const () as usize
+        || addr == math_helper::math_truncate as *const () as usize
+        || addr == math_helper::math_abs_f as *const () as usize
+        || addr == math_helper::math_ceiling_f as *const () as usize
+        || addr == math_helper::math_floor_f as *const () as usize
+        || addr == math_helper::math_round_f as *const () as usize
+        || addr == math_helper::math_truncate_f as *const () as usize
+        || addr == math_helper::fp_compare_f32 as *const () as usize
+        || addr == math_helper::fp_compare_f64 as *const () as usize
+}
+
 /// Lower a Call instruction.
 ///
 /// Sources: `[address, arg0, arg1, ...]`
@@ -3341,15 +3433,22 @@ fn lower_call(
         resolve_operand(cfg, builder, state, addr_src)
     };
 
-    // Flush dirty promoted guest registers to `NativeContext` so host helpers
-    // (SVC handler, `SoftFloat` FPSR accumulation, synchronization checks) see
-    // exact guest state, then reload after the call in case the helper wrote
-    // guest registers back.
-    flush_guest_registers(builder, state);
+    // Flush dirty promoted guest registers to `NativeContext` only when the
+    // callee can inspect or mutate `NativeContext` (SVC, synchronization checks,
+    // indirect guest calls, SoftFloat FPSR). Pure leaf helpers (`arm_fp_mode`
+    // MXCSR updates and `math_helper` routines) never touch `NativeContext`, so
+    // skipping the 64-register spill/reload keeps all guest registers live in
+    // host registers across the call and avoids SSA phi bloat at FP prologues.
+    let pure_call = addr_op.kind == OperandKind::Constant && is_pure_host_call(addr_op.value);
+    if !pure_call {
+        flush_guest_registers(builder, state);
+    }
 
     let call_inst = builder.ins().call_indirect(sig_ref, addr_val, &arg_values);
 
-    reload_guest_registers(builder, state);
+    if !pure_call {
+        reload_guest_registers(builder, state);
+    }
 
     // Extract return value.
     if !dest_id.is_none() {

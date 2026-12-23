@@ -14,6 +14,15 @@ const VALID_STATUSES = new Set([
     "menus",
     "boots",
     "nothing",
+    "untested",
+]);
+const VALID_REPORT_STATUSES = new Set([
+    "perfect",
+    "playable",
+    "ingame",
+    "menus",
+    "boots",
+    "nothing",
 ]);
 const VALID_BACKENDS = new Set(["Vulkan", "OpenGL", "Null"]);
 const VALID_VSYNC = new Set(["Switch", "Unbounded", "Custom"]);
@@ -28,9 +37,11 @@ const MAX_DUMP_BODY_BYTES = 256 * 1024;
 const MAX_LOG_CHARS = 32 * 1024;
 const MAX_DUMP_LOG_CHARS = 64 * 1024;
 const RATE_LIMIT_MAX_PER_HOUR = 12;
+const CATALOG_ID_RE = /^([0-9a-f]{16}|nsuid-[0-9]{10,16})$/;
 
 interface GameRow {
     title_id: string;
+    nsuid: string;
     name: string;
     publisher: string;
     console: string;
@@ -48,8 +59,14 @@ interface GameRow {
     verified_resolution: string;
     verified_scene: string;
     screenshot_url: string | null;
+    box_art_url: string | null;
+    banner_url: string | null;
+    release_date: string;
+    genres: string;
     notes: string;
+    known_issues: string;
     verified_version: string;
+    tested: number;
     updated_at: string;
     report_count?: number;
 }
@@ -138,7 +155,7 @@ function securityHeaders(isApi: boolean): Headers {
     const h = new Headers();
     h.set("X-Content-Type-Options", "nosniff");
     h.set("X-Frame-Options", "DENY");
-    h.set("Referrer-Policy", "strict-origin-when-cross-origin");
+    h.set("Referrer-Policy", "no-referrer");
     h.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     if (isApi) {
         h.set("Content-Type", "application/json; charset=utf-8");
@@ -146,7 +163,7 @@ function securityHeaders(isApi: boolean): Headers {
     } else {
         h.set(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; img-src 'self' data: https://img-eshop.cdn.nintendo.net https://assets.nintendo.com https://atum-img-lp1.cdn.nintendo.net https://www.nintendo.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         );
     }
     return h;
@@ -244,25 +261,40 @@ async function checkRateLimit(db: D1Database, ipHash: string): Promise<boolean> 
 }
 
 async function handleStats(env: AppEnv): Promise<Response> {
-    const [totals, byConsole, byStatus, reportTotal, benchTotal] = await Promise.all([
-        env.DB.prepare("SELECT COUNT(*) AS count FROM games").first<{ count: number }>(),
-        env.DB.prepare("SELECT console, COUNT(*) AS count FROM games GROUP BY console").all<{
-            console: string;
-            count: number;
-        }>(),
-        env.DB.prepare("SELECT status, COUNT(*) AS count FROM games GROUP BY status").all<{
-            status: string;
-            count: number;
-        }>(),
-        env.DB.prepare("SELECT COUNT(*) AS count FROM reports").first<{ count: number }>(),
-        env.DB.prepare(
-            "SELECT COUNT(*) AS count FROM games WHERE verified_fps_unbounded IS NOT NULL OR screenshot_url IS NOT NULL"
-        ).first<{ count: number }>(),
-    ]);
+    const [totals, testedTotals, byConsole, byTestedConsole, byStatus, reportTotal, benchTotal, boxArtTotal] =
+        await Promise.all([
+            env.DB.prepare("SELECT COUNT(*) AS count FROM games").first<{ count: number }>(),
+            env.DB.prepare("SELECT COUNT(*) AS count FROM games WHERE status != 'untested'").first<{
+                count: number;
+            }>(),
+            env.DB.prepare("SELECT console, COUNT(*) AS count FROM games GROUP BY console").all<{
+                console: string;
+                count: number;
+            }>(),
+            env.DB.prepare(
+                "SELECT console, COUNT(*) AS count FROM games WHERE status != 'untested' GROUP BY console"
+            ).all<{ console: string; count: number }>(),
+            env.DB.prepare("SELECT status, COUNT(*) AS count FROM games GROUP BY status").all<{
+                status: string;
+                count: number;
+            }>(),
+            env.DB.prepare("SELECT COUNT(*) AS count FROM reports").first<{ count: number }>(),
+            env.DB.prepare(
+                "SELECT COUNT(*) AS count FROM games WHERE verified_fps_unbounded IS NOT NULL OR screenshot_url IS NOT NULL"
+            ).first<{ count: number }>(),
+            env.DB.prepare(
+                "SELECT COUNT(*) AS count FROM games WHERE box_art_url IS NOT NULL AND box_art_url != ''"
+            ).first<{ count: number }>(),
+        ]);
 
     const consoles: Record<string, number> = { switch1: 0, switch2: 0 };
     for (const row of byConsole.results) {
         consoles[row.console] = row.count;
+    }
+
+    const testedConsoles: Record<string, number> = { switch1: 0, switch2: 0 };
+    for (const row of byTestedConsole.results) {
+        testedConsoles[row.console] = row.count;
     }
 
     const statuses: Record<string, number> = {
@@ -272,6 +304,7 @@ async function handleStats(env: AppEnv): Promise<Response> {
         menus: 0,
         boots: 0,
         nothing: 0,
+        untested: 0,
     };
     for (const row of byStatus.results) {
         statuses[row.status] = row.count;
@@ -279,10 +312,13 @@ async function handleStats(env: AppEnv): Promise<Response> {
 
     return jsonResponse({
         total_games: totals?.count ?? 0,
+        tested_games: testedTotals?.count ?? 0,
         consoles,
+        tested_consoles: testedConsoles,
         statuses,
         total_reports: reportTotal?.count ?? 0,
         verified_media_count: benchTotal?.count ?? 0,
+        box_art_count: boxArtTotal?.count ?? 0,
         portal_version: env.PORTAL_VERSION ?? "0.3.0",
     });
 }
@@ -291,8 +327,14 @@ async function handleListGames(env: AppEnv, url: URL): Promise<Response> {
     const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
     const consoleFilter = (url.searchParams.get("console") ?? "all").toLowerCase();
     const statusFilter = (url.searchParams.get("status") ?? "all").toLowerCase();
+    const testedFilter = (url.searchParams.get("tested") ?? "all").toLowerCase();
     const gpuFilter = (url.searchParams.get("gpu") ?? "all").trim();
     const sort = (url.searchParams.get("sort") ?? "featured").toLowerCase();
+    const limitRaw = Number(url.searchParams.get("limit") ?? "48");
+    const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(12, Math.trunc(limitRaw))) : 48;
+    const pageRaw = Number(url.searchParams.get("page") ?? "1");
+    const page = Number.isFinite(pageRaw) ? Math.max(1, Math.trunc(pageRaw)) : 1;
+    const offset = (page - 1) * limit;
 
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -301,53 +343,73 @@ async function handleListGames(env: AppEnv, url: URL): Promise<Response> {
         params.push(consoleFilter);
         clauses.push(`g.console = ?${params.length}`);
     }
-    if (VALID_STATUSES.has(statusFilter)) {
+    if (statusFilter === "tested") {
+        clauses.push("g.status != 'untested'");
+    } else if (VALID_STATUSES.has(statusFilter)) {
         params.push(statusFilter);
         clauses.push(`g.status = ?${params.length}`);
+    }
+    if (testedFilter === "only") {
+        clauses.push("g.status != 'untested'");
     }
     if (q.length > 0) {
         params.push(`%${q}%`);
         const idx = params.length;
         clauses.push(
-            `(LOWER(g.name) LIKE ?${idx} OR LOWER(g.publisher) LIKE ?${idx} OR LOWER(g.title_id) LIKE ?${idx} OR LOWER(g.notes) LIKE ?${idx})`
+            `(LOWER(g.name) LIKE ?${idx} OR LOWER(g.publisher) LIKE ?${idx} OR LOWER(g.title_id) LIKE ?${idx} OR LOWER(g.nsuid) LIKE ?${idx})`
         );
     }
     if (gpuFilter && gpuFilter.toLowerCase() !== "all") {
         params.push(gpuFilter.toLowerCase());
         const idx = params.length;
         clauses.push(
-            `(EXISTS (SELECT 1 FROM reports r2 WHERE r2.title_id = g.title_id AND LOWER(r2.gpu_vendor) = ?${idx}) OR (?${idx} = 'intel' AND g.verified_version != ''))`
+            `(EXISTS (SELECT 1 FROM reports r2 WHERE r2.title_id = g.title_id AND LOWER(r2.gpu_vendor) = ?${idx}) OR (?${idx} = 'intel' AND g.tested = 1))`
         );
     }
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     let orderSql =
-        "ORDER BY (g.verified_fps_unbounded IS NOT NULL) DESC, (g.screenshot_url IS NOT NULL) DESC, (g.console = 'switch2') DESC, g.name COLLATE NOCASE ASC";
+        "ORDER BY g.tested DESC, (g.verified_fps_unbounded IS NOT NULL) DESC, (g.screenshot_url IS NOT NULL) DESC, (g.console = 'switch2') DESC, g.release_date DESC, g.name COLLATE NOCASE ASC";
     if (sort === "name") {
         orderSql = "ORDER BY g.name COLLATE NOCASE ASC";
     } else if (sort === "fps") {
         orderSql =
-            "ORDER BY COALESCE(g.verified_fps_unbounded, g.verified_fps_switch, 0) DESC, g.name COLLATE NOCASE ASC";
+            "ORDER BY (g.verified_fps_unbounded IS NOT NULL OR g.verified_fps_switch IS NOT NULL) DESC, COALESCE(g.verified_fps_unbounded, g.verified_fps_switch, 0) DESC, g.tested DESC, g.name COLLATE NOCASE ASC";
+    } else if (sort === "release") {
+        orderSql = "ORDER BY (g.release_date != '') DESC, g.release_date DESC, g.name COLLATE NOCASE ASC";
     } else if (sort === "updated") {
-        orderSql = "ORDER BY g.updated_at DESC, g.name COLLATE NOCASE ASC";
+        orderSql = "ORDER BY g.tested DESC, g.updated_at DESC, g.name COLLATE NOCASE ASC";
     } else if (sort === "console") {
-        orderSql = "ORDER BY g.console DESC, g.name COLLATE NOCASE ASC";
+        orderSql = "ORDER BY g.console DESC, g.tested DESC, g.release_date DESC, g.name COLLATE NOCASE ASC";
     }
 
+    const countSql = `SELECT COUNT(*) AS count FROM games g ${whereSql}`;
+    const countStmt = env.DB.prepare(countSql);
+    const totalRow = await (params.length > 0 ? countStmt.bind(...params) : countStmt).first<{
+        count: number;
+    }>();
+    const total = totalRow?.count ?? 0;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const dataParams = [...params, limit, offset];
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
     const sql = `
         SELECT g.*,
                (SELECT COUNT(*) FROM reports r WHERE r.title_id = g.title_id) AS report_count
         FROM games g
         ${whereSql}
         ${orderSql}
-        LIMIT 300
+        LIMIT ?${limitIdx} OFFSET ?${offsetIdx}
     `;
 
-    const stmt = env.DB.prepare(sql);
-    const bound = params.length > 0 ? stmt.bind(...params) : stmt;
-    const res = await bound.all<GameRow>();
+    const res = await env.DB.prepare(sql).bind(...dataParams).all<GameRow>();
 
     return jsonResponse({
+        total,
+        page,
+        limit,
+        total_pages: totalPages,
         count: res.results.length,
         games: res.results,
     });
@@ -355,8 +417,8 @@ async function handleListGames(env: AppEnv, url: URL): Promise<Response> {
 
 async function handleGameDetail(env: AppEnv, titleIdRaw: string): Promise<Response> {
     const titleId = titleIdRaw.trim().toLowerCase();
-    if (!/^[0-9a-f]{16}$/.test(titleId)) {
-        return jsonResponse({ error: "Invalid 16-hex Title ID" }, 400);
+    if (!CATALOG_ID_RE.test(titleId)) {
+        return jsonResponse({ error: "Invalid Title ID or Catalog ID" }, 400);
     }
 
     const game = await env.DB.prepare("SELECT * FROM games WHERE title_id = ?1")
@@ -468,8 +530,8 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
     const rawLog = typeof payload.sanitized_log === "string" ? payload.sanitized_log.trim() : "";
     const sanitizedLog = rawLog.length > 0 ? sanitizeUserText(rawLog, MAX_LOG_CHARS) : null;
 
-    if (!/^[0-9a-f]{16}$/.test(titleId)) {
-        return jsonResponse({ error: "title_id must be a 16-character hexadecimal ID" }, 400);
+    if (!CATALOG_ID_RE.test(titleId)) {
+        return jsonResponse({ error: "title_id must be a 16-hex Title ID or nsuid-..." }, 400);
     }
     if (titleName.length < 2) {
         return jsonResponse({ error: "title_name must be at least 2 characters" }, 400);
@@ -477,7 +539,7 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
     if (!VALID_CONSOLES.has(consoleFamily)) {
         return jsonResponse({ error: "console must be 'switch1' or 'switch2'" }, 400);
     }
-    if (!VALID_STATUSES.has(status)) {
+    if (!VALID_REPORT_STATUSES.has(status)) {
         return jsonResponse({ error: "Invalid compatibility status tier" }, 400);
     }
 
@@ -500,11 +562,15 @@ async function handleSubmitReport(request: Request, env: AppEnv): Promise<Respon
         ? new Date(Date.now() + 90 * 86_400_000).toISOString().replace("T", " ").slice(0, 19)
         : null;
 
-    // Ensure the title exists in `games` so community reports for brand-new titles appear immediately.
+    // Promote an 'untested' catalog title on first community report, or insert brand-new titles.
     await env.DB.prepare(
-        `INSERT INTO games (title_id, name, console, format, status, display_version, notes, verified_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(title_id) DO UPDATE SET updated_at = datetime('now')`
+        `INSERT INTO games (title_id, name, console, format, status, display_version, notes, verified_version, tested)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+         ON CONFLICT(title_id) DO UPDATE SET
+             status = CASE WHEN games.status = 'untested' THEN excluded.status ELSE games.status END,
+             tested = 1,
+             verified_version = CASE WHEN games.verified_version = '' THEN excluded.verified_version ELSE games.verified_version END,
+             updated_at = datetime('now')`
     )
         .bind(
             titleId,
@@ -608,7 +674,7 @@ async function handleSubmitDump(request: Request, env: AppEnv): Promise<Response
     const consoleRaw = String(payload.console ?? "unknown").trim().toLowerCase();
     const consoleFamily = VALID_CONSOLES.has(consoleRaw) ? consoleRaw : "unknown";
     const titleIdRaw = String(payload.title_id ?? "").trim().toLowerCase();
-    const titleId = /^[0-9a-f]{16}$/.test(titleIdRaw) ? titleIdRaw : "";
+    const titleId = CATALOG_ID_RE.test(titleIdRaw) ? titleIdRaw : "";
     const titleName = sanitizeUserText(String(payload.title_name ?? ""), 120);
     const gameVersion = sanitizeUserText(String(payload.game_version ?? ""), 32);
     const os = sanitizeUserText(String(payload.os ?? "Unknown"), 48);

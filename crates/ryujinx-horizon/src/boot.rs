@@ -739,7 +739,7 @@ impl ServiceHost {
             app.set_operation_mode(mode);
         }
         self.displays.lock().set_docked(docked);
-        self.hid_state.lock().npads.docked = docked;
+        self.hid_state.lock().set_docked(docked);
     }
 
     /// Registers mounted Add-On Content (DLC) title IDs reported by `aoc:u`.
@@ -1325,17 +1325,29 @@ fn register_audio_and_input(
         "audout:u",
         Box::new(AudioOutManager::new(Arc::clone(driver), Arc::clone(memory))),
     );
+    let audin_driver: Arc<dyn HardwareDeviceDriver> =
+        if driver.supports_direction(ryujinx_audio::integration::Direction::Input) {
+            Arc::clone(driver)
+        } else {
+            Arc::new(ryujinx_audio::backends::DummyHardwareDeviceDriver::new_paced())
+        };
     reg(
         "audin:u",
-        Box::new(AudioInManager::new(Arc::clone(driver), Arc::clone(memory))),
+        Box::new(AudioInManager::new(audin_driver, Arc::clone(memory))),
     );
     let audren = AudioRendererManager::new(Arc::clone(driver), Arc::clone(memory));
     let audren_tick = audren.tick_hook();
     let audren_shared = audren.shared_renderers();
     reg("audren:u", Box::new(audren));
+    let hwopus_shared = Arc::new(crate::services::hwopus::HwOpusV2Shared::new(Arc::clone(
+        memory,
+    )));
     reg(
         "hwopus",
-        Box::new(HardwareOpusDecoderManager::new(Arc::clone(memory))),
+        Box::new(HardwareOpusDecoderManager::with_shared(
+            Arc::clone(memory),
+            Arc::clone(&hwopus_shared),
+        )),
     );
     // The frontend's default input configuration (C# `ConfigurationState
     // .LoadDefault`): Player1 is the always-present keyboard mapped as a
@@ -1413,9 +1425,12 @@ fn register_audio_and_input(
         "auddmg:u",
         Box::new(|| Box::new(crate::services::switch2::AudioDeviceManagerService::default())),
     );
-    let audsmx_shared = Arc::new(crate::services::switch2::AudioSystemMixerShared::new(
-        Arc::clone(memory),
-    ));
+    let audsmx_shared = Arc::new(
+        crate::services::switch2::AudioSystemMixerShared::with_driver(
+            Arc::clone(memory),
+            Arc::clone(driver),
+        ),
+    );
     let audsmx_factory_shared = Arc::clone(&audsmx_shared);
     register_factory(
         server,
@@ -1448,6 +1463,7 @@ fn register_audio_and_input(
     server.register_tick_hook(Box::new(move || tick_hid.lock().tick_input()));
     server.register_tick_hook(audren_tick);
     server.register_tick_hook(Box::new(move || audsmx_shared.tick()));
+    server.register_tick_hook(Box::new(move || hwopus_shared.tick()));
 }
 
 /// Run the headless system boot: bring up all system services and register the

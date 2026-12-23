@@ -55,6 +55,23 @@ pub fn is_format_host_incompatible(
     to_host_compatible_format(info, caps, enable_texture_recompression).format != original
 }
 
+/// Returns `true` when software-decoded ASTC textures should be re-encoded to
+/// hardware BC7 (`Bc7Unorm` / `Bc7Srgb`) for 4x lower host VRAM and texture
+/// bandwidth on desktop GPUs without native ASTC support.
+#[inline]
+#[must_use]
+pub const fn can_recompress_astc_to_bc7(
+    target: Target,
+    caps: &Capabilities,
+    enable_texture_recompression: bool,
+) -> bool {
+    enable_texture_recompression
+        && !caps.supports_astc_compression
+        && caps.supports_bc67_compression
+        && !matches!(target, Target::TextureBuffer)
+        && (!matches!(target, Target::Texture3D) || caps.supports_3d_texture_compression)
+}
+
 /// Converts an incompatible format to a host compatible format, or returns
 /// the format directly if already host compatible.
 #[must_use]
@@ -66,8 +83,10 @@ pub fn to_host_compatible_format(
     let fmt = info.format_info.format;
 
     if !caps.supports_astc_compression {
+        let recompress_bc7 =
+            can_recompress_astc_to_bc7(info.target, caps, enable_texture_recompression);
         if fmt.is_astc_unorm() {
-            return if enable_texture_recompression {
+            return if recompress_bc7 {
                 FormatInfo::new(Format::Bc7Unorm, 4, 4, 16, 4)
             } else {
                 FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4)
@@ -75,7 +94,7 @@ pub fn to_host_compatible_format(
         }
 
         if fmt.is_astc_srgb() {
-            return if enable_texture_recompression {
+            return if recompress_bc7 {
                 FormatInfo::new(Format::Bc7Srgb, 4, 4, 16, 4)
             } else {
                 FormatInfo::new(Format::R8G8B8A8Srgb, 1, 1, 4, 4)
@@ -779,10 +798,23 @@ mod tests {
 
     #[test]
     fn astc_unorm_recompressed_to_bc7() {
-        let caps = make_caps_none();
+        let mut caps = make_caps_none();
         let info = make_info_with_format(Format::Astc4x4Unorm, 4, 4, 16, 4);
-        let result = to_host_compatible_format(&info, &caps, true);
-        assert_eq!(result.format, Format::Bc7Unorm);
+        // Without host BC6/BC7 support, safely falls back to RGBA8.
+        let result_no_bc7 = to_host_compatible_format(&info, &caps, true);
+        assert_eq!(result_no_bc7.format, Format::R8G8B8A8Unorm);
+
+        // With host BC6/BC7 support, recompresses to hardware BC7 (4x VRAM reduction).
+        caps.supports_bc67_compression = true;
+        let result_bc7 = to_host_compatible_format(&info, &caps, true);
+        assert_eq!(result_bc7.format, Format::Bc7Unorm);
+        assert_eq!(result_bc7.block_width, 4);
+        assert_eq!(result_bc7.block_height, 4);
+        assert_eq!(result_bc7.bytes_per_pixel, 16);
+
+        let srgb_info = make_info_with_format(Format::Astc8x8Srgb, 8, 8, 16, 4);
+        let result_srgb_bc7 = to_host_compatible_format(&srgb_info, &caps, true);
+        assert_eq!(result_srgb_bc7.format, Format::Bc7Srgb);
     }
 
     #[test]

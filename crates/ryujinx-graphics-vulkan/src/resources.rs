@@ -13,7 +13,7 @@
 //!   filters (Bilinear, Nearest, Area, FSR 1.0), crop/flip/letterbox blit, and
 //!   screenshot capture.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -103,8 +103,41 @@ pub(crate) struct ImageArraySlot {
     pub(crate) is_buffer: bool,
 }
 
-type ImageArrayState = (u64, usize, bool, Arc<BTreeMap<usize, ImageArraySlot>>);
-type TextureArrayState = (u64, usize, bool, Arc<BTreeMap<usize, TextureArraySlot>>);
+type ImageArrayState = (
+    u64,
+    usize,
+    bool,
+    Arc<BTreeMap<usize, ImageArraySlot>>,
+    Arc<HashMap<vk::Image, u32>>,
+);
+type TextureArrayState = (
+    u64,
+    usize,
+    bool,
+    Arc<BTreeMap<usize, TextureArraySlot>>,
+    Arc<HashMap<vk::Image, u32>>,
+);
+
+#[inline]
+fn image_ref_dec(live: &mut HashMap<vk::Image, u32>, img: vk::Image) {
+    if img == vk::Image::null() {
+        return;
+    }
+    if let Some(cnt) = live.get_mut(&img) {
+        if *cnt <= 1 {
+            live.remove(&img);
+        } else {
+            *cnt -= 1;
+        }
+    }
+}
+
+#[inline]
+fn image_ref_inc(live: &mut HashMap<vk::Image, u32>, img: vk::Image) {
+    if img != vk::Image::null() {
+        *live.entry(img).or_insert(0) += 1;
+    }
+}
 
 /// Bindable array of storage images or storage texel buffers (`IImageArray`).
 ///
@@ -131,7 +164,13 @@ impl VulkanImageArray {
         Self {
             id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new((1, len, is_buffer, Arc::new(BTreeMap::new()))),
+            slots: Mutex::new((
+                1,
+                len,
+                is_buffer,
+                Arc::new(BTreeMap::new()),
+                Arc::new(HashMap::new()),
+            )),
         }
     }
 
@@ -157,10 +196,26 @@ impl VulkanImageArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(id, version, has_buffers, sparse_slots)` for descriptor updates and caching.
-    pub(crate) fn snapshot_arc(&self) -> (u64, u64, bool, Arc<BTreeMap<usize, ImageArraySlot>>) {
+    /// O(1) shared snapshot including refcounted live `vk::Image` handles for
+    /// exact render-target feedback-loop detection (`general_subpass_mask`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn snapshot_arc_with_images(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        bool,
+        Arc<BTreeMap<usize, ImageArraySlot>>,
+        Arc<HashMap<vk::Image, u32>>,
+    ) {
         let guard = self.slots.lock().expect("image array lock");
-        (self.id, guard.0, guard.2, Arc::clone(&guard.3))
+        (
+            self.id,
+            guard.0,
+            guard.2,
+            Arc::clone(&guard.3),
+            Arc::clone(&guard.4),
+        )
     }
 
     /// Materialize a dense snapshot of the current array slots (used for small
@@ -229,23 +284,34 @@ impl ImageArray for VulkanImageArray {
             guard.1 = start + updates.len();
         }
         let mut any_buf = guard.2;
-        let slots = Arc::make_mut(&mut guard.3);
+        let state = &mut *guard;
+        let slots = Arc::make_mut(&mut state.3);
+        let live_imgs = Arc::make_mut(&mut state.4);
         for (offset, slot) in updates.into_iter().enumerate() {
             let idx = start + offset;
             if slot.image_view == vk::ImageView::null()
                 && slot.buffer_view == vk::BufferView::null()
             {
-                slots.remove(&idx);
+                if let Some(prev) = slots.remove(&idx) {
+                    image_ref_dec(live_imgs, prev.image);
+                }
             } else {
                 if slot.is_buffer && slot.buffer_handle != ryujinx_graphics_gal::BufferHandle::NULL
                 {
                     any_buf = true;
                 }
-                slots.insert(idx, slot);
+                let prev_img = slots
+                    .insert(idx, slot)
+                    .map_or(vk::Image::null(), |p| p.image);
+                if prev_img != slot.image {
+                    image_ref_dec(live_imgs, prev_img);
+                    image_ref_inc(live_imgs, slot.image);
+                }
             }
         }
-        guard.2 = any_buf;
-        guard.0 = guard.0.wrapping_add(1);
+        state.2 = any_buf;
+        state.0 = state.0.wrapping_add(1);
+        drop(guard);
     }
 }
 
@@ -285,7 +351,13 @@ impl VulkanTextureArray {
         Self {
             id: NEXT_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new((1, len, is_buffer, Arc::new(BTreeMap::new()))),
+            slots: Mutex::new((
+                1,
+                len,
+                is_buffer,
+                Arc::new(BTreeMap::new()),
+                Arc::new(HashMap::new()),
+            )),
         }
     }
 
@@ -311,10 +383,26 @@ impl VulkanTextureArray {
         self.len() == 0
     }
 
-    /// O(1) shared snapshot `(id, version, has_buffers, sparse_slots)` for descriptor updates and caching.
-    pub(crate) fn snapshot_arc(&self) -> (u64, u64, bool, Arc<BTreeMap<usize, TextureArraySlot>>) {
+    /// O(1) shared snapshot including refcounted live `vk::Image` handles for
+    /// exact render-target feedback-loop detection (`general_subpass_mask`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn snapshot_arc_with_images(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        bool,
+        Arc<BTreeMap<usize, TextureArraySlot>>,
+        Arc<HashMap<vk::Image, u32>>,
+    ) {
         let guard = self.slots.lock().expect("texture array lock");
-        (self.id, guard.0, guard.2, Arc::clone(&guard.3))
+        (
+            self.id,
+            guard.0,
+            guard.2,
+            Arc::clone(&guard.3),
+            Arc::clone(&guard.4),
+        )
     }
 
     /// Materialize a dense snapshot of the current array slots (used for small
@@ -437,7 +525,9 @@ impl TextureArray for VulkanTextureArray {
             guard.1 = start + updates.len();
         }
         let mut any_buf = guard.2;
-        let slots = Arc::make_mut(&mut guard.3);
+        let state = &mut *guard;
+        let slots = Arc::make_mut(&mut state.3);
+        let live_imgs = Arc::make_mut(&mut state.4);
         for (offset, (iv, img, bv, bh, is_buf)) in updates.into_iter().enumerate() {
             let idx = start + offset;
             let sampler = slots.get(&idx).map_or(vk::Sampler::null(), |s| s.sampler);
@@ -445,26 +535,34 @@ impl TextureArray for VulkanTextureArray {
                 && bv == vk::BufferView::null()
                 && sampler == vk::Sampler::null()
             {
-                slots.remove(&idx);
+                if let Some(prev) = slots.remove(&idx) {
+                    image_ref_dec(live_imgs, prev.image);
+                }
             } else {
                 if is_buf && bh != ryujinx_graphics_gal::BufferHandle::NULL {
                     any_buf = true;
                 }
-                slots.insert(
-                    idx,
-                    TextureArraySlot {
-                        image_view: iv,
-                        image: img,
-                        buffer_view: bv,
-                        buffer_handle: bh,
-                        sampler,
-                        is_buffer: is_buf,
-                    },
-                );
+                let prev_img = slots
+                    .insert(
+                        idx,
+                        TextureArraySlot {
+                            image_view: iv,
+                            image: img,
+                            buffer_view: bv,
+                            buffer_handle: bh,
+                            sampler,
+                            is_buffer: is_buf,
+                        },
+                    )
+                    .map_or(vk::Image::null(), |p| p.image);
+                if prev_img != img {
+                    image_ref_dec(live_imgs, prev_img);
+                    image_ref_inc(live_imgs, img);
+                }
             }
         }
-        guard.2 = any_buf;
-        guard.0 = guard.0.wrapping_add(1);
+        state.2 = any_buf;
+        state.0 = state.0.wrapping_add(1);
         drop(guard);
     }
 }
@@ -626,6 +724,9 @@ pub struct VulkanWindow {
     /// Count of frames actually presented through the swapchain (diagnostics +
     /// test observability).
     presented_frames: AtomicU64,
+    /// Sliding 3-frame window of headless submission IDs to cap GPU queue depth
+    /// cleanly (matching triple-buffered swapchain pacing without 16-frame lag).
+    headless_inflight: parking_lot::Mutex<std::collections::VecDeque<u64>>,
 }
 
 impl VulkanWindow {
@@ -637,6 +738,9 @@ impl VulkanWindow {
             state: Mutex::new(WindowState::new()),
             hud: parking_lot::Mutex::new(HudOverlay::new()),
             presented_frames: AtomicU64::new(0),
+            headless_inflight: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(
+                4,
+            )),
         }
     }
 
@@ -874,10 +978,27 @@ impl VulkanWindow {
             }
             drop(st);
             // Flush the active frame's command buffer asynchronously on every
-            // headless present (matching windowed swapchain submission) so
-            // multi-frame workloads (especially heavy Ampere compute/DLSS passes)
-            // never batch dozens of frames into one WDDM TDR-exceeding submit.
-            let _ = self.device.flush();
+            // headless present (matching windowed swapchain submission) and cap
+            // in-flight queue depth to 3 frames so CPU/GPU stay 100% pipelined
+            // without snowballing a 16-frame (1s+) backlog or staging-ring stalls.
+            // If a prior strict sync point already flushed this frame, still
+            // track the latest submitted CB id so pacing never lapses.
+            let sub_id = match self.device.flush() {
+                Ok(Some(id)) => id,
+                _ => self.device.current_submission_id_fast().saturating_sub(1),
+            };
+            if sub_id > 0 {
+                let wait_sub = {
+                    let mut q = self.headless_inflight.lock();
+                    if q.back().copied() != Some(sub_id) {
+                        q.push_back(sub_id);
+                    }
+                    if q.len() > 3 { q.pop_front() } else { None }
+                };
+                if let Some(old_sub) = wait_sub {
+                    let _ = self.device.wait_submission(old_sub);
+                }
+            }
             return Ok(false);
         }
 
@@ -1381,17 +1502,18 @@ mod tests {
         assert_eq!(tex_snap[2].image_view, tex.sampled_view());
         assert_eq!(tex_snap[2].sampler, sampler.handle());
 
-        // Large bindless pools (e.g. 524,288 entries) remain sparse in `snapshot_arc`.
+        // Large bindless pools (e.g. 524,288 entries) remain sparse in `snapshot_arc_with_images`.
         let big = VulkanTextureArray::new(524_288, false);
         assert_eq!(big.len(), 524_288);
         big.set_textures(500_000, &[&tex]);
-        let (_id, ver1, _, sparse) = big.snapshot_arc();
+        let (_id, ver1, _, sparse, live_imgs) = big.snapshot_arc_with_images();
         assert_eq!(sparse.len(), 1);
         assert_eq!(sparse[&500_000].image_view, tex.sampled_view());
+        assert_eq!(live_imgs.get(&tex.image()).copied(), Some(1));
 
         // Re-binding identical handles must be a no-op so descriptor set caches stay hot.
         big.set_textures(500_000, &[&tex]);
-        let (_id, ver2, _, _) = big.snapshot_arc();
+        let (_id, ver2, _, _, _) = big.snapshot_arc_with_images();
         assert_eq!(ver1, ver2, "identical set_textures must not bump version");
     }
 

@@ -143,6 +143,11 @@ pub struct GpuContext<R: Renderer> {
     /// dispatched, allowing `MMEv2` DMA reads to synchronize with GPU memory ONCE
     /// per GPU-write batch instead of stalling on every read.
     gpu_write_epoch: AtomicU64,
+    /// Monotonic counter incremented ONLY when a shader using raw 64-bit BDA
+    /// (`PhysicalStorageBuffer64`) runs, so `MMEv2` DMA reads outside
+    /// `BufferCache` (e.g. NVN conditional-render report semaphores) never stall
+    /// the GPU queue after ordinary SSBO-only compute dispatches.
+    bda_write_epoch: AtomicU64,
 }
 
 impl<R: Renderer> GpuContext<R> {
@@ -175,6 +180,7 @@ impl<R: Renderer> GpuContext<R> {
             window: PresentationWindow::new(),
             is_ampere: AtomicBool::new(false),
             gpu_write_epoch: AtomicU64::new(0),
+            bda_write_epoch: AtomicU64::new(0),
         }
     }
 
@@ -211,9 +217,45 @@ impl<R: Renderer> GpuContext<R> {
         self.gpu_write_epoch.load(Ordering::Acquire)
     }
 
+    /// Increments the global-BDA write epoch (and `gpu_write_epoch`) when a
+    /// shader with raw `PhysicalStorageBuffer64` memory access executes.
+    pub fn bump_bda_write_epoch(&self) -> u64 {
+        self.gpu_write_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bda_write_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Current global-BDA write epoch.
+    #[must_use]
+    pub fn bda_write_epoch(&self) -> u64 {
+        self.bda_write_epoch.load(Ordering::Acquire)
+    }
+
     /// Returns a reference to the host renderer.
     pub fn renderer(&self) -> &R {
         &self.renderer
+    }
+
+    /// Print live GPU resource and synchronization diagnostics (`RYUJINX_DIAG_STATS=1`).
+    pub fn dump_diag_stats(&self)
+    where
+        R: 'static,
+    {
+        self.renderer.dump_diag_stats();
+        crate::engine::channel_context::dump_mme_dma_diag();
+        crate::memory::buffer::dump_ext_flush_diag();
+        crate::image::texture_bindings_manager::dump_ctex_diag();
+        crate::image::sampler_pool::dump_sp_diag();
+        crate::image::texture_pool::dump_tp_diag();
+        let caches: Vec<Arc<ProcessGpuCaches<R>>> = {
+            let map = self.process_caches.lock();
+            map.values()
+                .filter_map(|c| Arc::clone(c).downcast::<ProcessGpuCaches<R>>().ok())
+                .collect()
+        };
+        for c in caches {
+            c.texture_cache.lock().dump_diag_stats();
+            c.buffer_cache.lock().dump_diag_stats();
+        }
     }
 
     /// Returns a shared handle to the one live renderer instance (for owners
@@ -577,7 +619,14 @@ impl<R: Renderer> GpuContext<R> {
         let mut ticks = convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds())
             - self.first_timestamp;
 
-        if self.config.fast_gpu_time {
+        static FAST_GPU_TIME_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+        let fast_gpu_time = (*FAST_GPU_TIME_OVERRIDE.get_or_init(|| {
+            std::env::var("RYUJINX_FAST_GPU_TIME")
+                .ok()
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        }))
+        .unwrap_or(self.config.fast_gpu_time);
+        if fast_gpu_time {
             ticks /= 256;
         }
 
@@ -639,10 +688,17 @@ impl<R: Renderer> GpuContext<R> {
         let has_syncpoint_actions = syncpoint && !self.syncpoint_actions.lock().is_empty();
 
         if force || pending || has_syncpoint_actions {
+            let mut effective_strict = strict;
             // Run pre-actions on sync_actions.
             {
                 let mut actions = self.sync_actions.lock();
-                actions.retain_mut(|action| !action.sync_pre_action(syncpoint));
+                actions.retain_mut(|action| {
+                    let remove = action.sync_pre_action(syncpoint);
+                    if !remove && !effective_strict && action.prefers_strict_sync() {
+                        effective_strict = true;
+                    }
+                    !remove
+                });
             }
             // Run pre-actions on syncpoint_actions.
             {
@@ -653,7 +709,7 @@ impl<R: Renderer> GpuContext<R> {
             }
 
             let current_sync = self.sync_number.load(Ordering::Acquire);
-            self.renderer.create_sync(current_sync, strict);
+            self.renderer.create_sync(current_sync, effective_strict);
             self.sync_number.fetch_add(1, Ordering::AcqRel);
 
             // Run post-actions on sync_actions.

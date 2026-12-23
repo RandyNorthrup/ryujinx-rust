@@ -217,6 +217,7 @@ fn release_semaphore<R: Renderer>(
         return;
     }
     context.create_host_sync_if_needed(HostSyncFlags::NONE);
+    memory_manager.mark_report_page(gpu_va);
     if four_words {
         let counter_data = CounterData {
             counter: u64::from(semaphore_payload as u32),
@@ -225,7 +226,7 @@ fn release_semaphore<R: Renderer>(
         write_counter_data(memory_manager, gpu_va, counter_data);
     } else {
         let data = semaphore_payload.to_le_bytes();
-        memory_manager.write(gpu_va, &data);
+        memory_manager.write_tracked_resource(gpu_va, &data);
     }
     context.advance_sequence();
 }
@@ -423,6 +424,7 @@ fn write_ampere_release<R: Renderer>(
     structure_size: u32,
 ) {
     context.create_host_sync_if_needed(HostSyncFlags::NONE);
+    memory_manager.mark_report_page(gpu_va);
     match structure_size {
         // 0 = FOUR_WORDS (16 bytes: payload + timestamp)
         0 => {
@@ -434,14 +436,14 @@ fn write_ampere_release<R: Renderer>(
         }
         // 2 = TWO_WORDS (8 bytes)
         2 => {
-            memory_manager.write(gpu_va, &payload.to_le_bytes());
+            memory_manager.write_tracked_resource(gpu_va, &payload.to_le_bytes());
         }
         // 1 = ONE_WORD (4 bytes, or 8 bytes if payload64)
         _ => {
             if payload64 {
-                memory_manager.write(gpu_va, &payload.to_le_bytes());
+                memory_manager.write_tracked_resource(gpu_va, &payload.to_le_bytes());
             } else {
-                memory_manager.write(gpu_va, &(payload as u32).to_le_bytes());
+                memory_manager.write_tracked_resource(gpu_va, &(payload as u32).to_le_bytes());
             }
         }
     }
@@ -458,6 +460,7 @@ fn report_counter<R: Renderer + 'static>(
     render_target_scale: f32,
 ) {
     let gpu_va = semaphore_address.pack();
+    memory_manager.mark_report_page(gpu_va);
     let ticks = context.get_timestamp();
 
     match report_type {
@@ -530,10 +533,10 @@ fn register_counter<E: ryujinx_graphics_gal::CounterEvent + 'static>(
 
 /// Writes `CounterData` to GPU virtual address.
 fn write_counter_data(memory_manager: &MemoryManager, gpu_va: u64, data: CounterData) {
-    // SAFETY: CounterData is repr(C) with two u64 fields, Copy.
-    unsafe {
-        memory_manager.write_val(gpu_va, data);
-    }
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&data.counter.to_le_bytes());
+    bytes[8..16].copy_from_slice(&data.timestamp.to_le_bytes());
+    memory_manager.write_tracked_resource(gpu_va, &bytes);
 }
 
 #[cfg(test)]

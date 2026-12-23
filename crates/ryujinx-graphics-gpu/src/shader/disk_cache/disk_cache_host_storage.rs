@@ -39,7 +39,8 @@ const FILE_FORMAT_VERSION_MAJOR: u16 = 1;
 const FILE_FORMAT_VERSION_MINOR: u16 = 2;
 const FILE_FORMAT_VERSION_PACKED: u32 =
     ((FILE_FORMAT_VERSION_MAJOR as u32) << 16) | FILE_FORMAT_VERSION_MINOR as u32;
-const CODEGEN_VERSION: u32 = 7377;
+/// Shader codegen version; changing this invalidates cached host SPIR-V & PSOs.
+pub const CODEGEN_VERSION: u32 = 7381;
 
 const SHARED_TOC_FILE_NAME: &str = "shared.toc";
 const SHARED_DATA_FILE_NAME: &str = "shared.data";
@@ -102,7 +103,8 @@ struct DataShaderInfo {
     fragment_output_map: i32,
     uses_draw_parameters: u8,
     uses_global_bda: u8,
-    _padding: [u8; 2],
+    uses_hmma: u8,
+    uses_global_bda_write: u8,
 }
 
 /// Buffer descriptor in serialization format.
@@ -873,6 +875,8 @@ pub fn read_shader_program_info<R: Read>(
         clip_distances_written: data_info.clip_distances_written,
         fragment_output_map: data_info.fragment_output_map,
         uses_global_bda: data_info.uses_global_bda != 0,
+        uses_global_bda_write: data_info.uses_global_bda_write != 0,
+        uses_hmma: data_info.uses_hmma != 0,
     })
 }
 
@@ -904,7 +908,8 @@ pub fn write_shader_program_info<W: Write>(
         fragment_output_map: info.fragment_output_map,
         uses_draw_parameters: u8::from(info.uses_draw_parameters),
         uses_global_bda: u8::from(info.uses_global_bda),
-        _padding: [0; 2],
+        uses_hmma: u8::from(info.uses_hmma),
+        uses_global_bda_write: u8::from(info.uses_global_bda_write),
     };
 
     writer.write_with_magic_and_size(&data_info, SHDI_MAGIC)?;
@@ -1048,6 +1053,8 @@ mod tests {
             clip_distances_written: 0x0F,
             fragment_output_map: 0x76543210,
             uses_global_bda: false,
+            uses_global_bda_write: false,
+            uses_hmma: false,
         };
 
         // Write
@@ -1256,6 +1263,8 @@ mod tests {
             clip_distances_written: 0,
             fragment_output_map: -1,
             uses_global_bda: false,
+            uses_global_bda_write: false,
+            uses_hmma: false,
         };
 
         struct DummyProgram;

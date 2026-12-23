@@ -1,0 +1,28 @@
+// SwitchEmu Curated Cheat Pack — Donkey Kong Bananza + Update 3.2.0 + DLC (Switch 2 v1.0.0)
+// Title ID: 040074A01BF12000 | Build ID: E25C90C1C1366388
+// License: MIT (Clean-Room Atmosphère dmnt:cht VM Bytecode)
+// Toggle live anytime in SwitchEmu Desktop GUI, Big Picture Mode, or F2 hot-reload.
+
+{SwitchEmu Master Init}
+40000000 00000000 00000000
+40010000 00000000 00000001
+
+[Photo Mode: Hold L+R+Minus to Freeze Frame]
+800008C0
+FF000000
+21000000
+FF100000
+20000000
+
+[Precision Frame Pause: Hold ZL+ZR+DpadDown]
+80008300
+FF000000
+21000000
+FF100000
+20000000
+
+[Cheat VM Diagnostics: Hold L+R+L3 to Log Frame Counter]
+800000D0
+74000000 00000001
+FFF44000
+20000000

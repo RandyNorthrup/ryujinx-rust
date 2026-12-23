@@ -150,7 +150,14 @@ impl RenderPassCache {
                 } else {
                     vk::AttachmentLoadOp::LOAD
                 };
-                let subpass_layout = if (key.general_subpass_mask & (1u16 << i)) != 0 {
+                // Keep `B10G11R11_UFLOAT_PACK32` and mixed feedback-loop
+                // subpasses in `GENERAL` layout to avoid Intel Gen12 `CCS_E`
+                // render-pass compression corruption (random quadrant NaNs on
+                // stencil-tested HDR lighting passes).
+                let subpass_layout = if (key.general_subpass_mask & (1u16 << i)) != 0
+                    || key.general_subpass_mask != 0
+                    || fmt == vk::Format::B10G11R11_UFLOAT_PACK32
+                {
                     vk::ImageLayout::GENERAL
                 } else {
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL

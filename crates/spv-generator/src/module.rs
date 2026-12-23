@@ -58,6 +58,26 @@ struct ConstantKey {
 pub struct Module {
     builder: dr::Builder,
     glsl_ext_id: Option<Word>,
+    /// O(1) caches for SPIR-V types (avoids `rspirv::dr::Builder`'s O(N) linear
+    /// scan over `types_global_values` on every `type_*` lookup).
+    void_ty: Option<Word>,
+    bool_ty: Option<Word>,
+    sampler_ty: Option<Word>,
+    int_types: HashMap<(u32, u32), Word>,
+    float_types: HashMap<u32, Word>,
+    vec_types: HashMap<(Word, u32), Word>,
+    mat_types: HashMap<(Word, u32), Word>,
+    ptr_types: HashMap<(spirv::StorageClass, Word), Word>,
+    arr_types: HashMap<(Word, Word), Word>,
+    rt_arr_types: HashMap<Word, Word>,
+    sampled_img_types: HashMap<Word, Word>,
+    /// Zero-allocation O(1) caches for scalar constants.
+    const_b32: HashMap<(Word, u32), Word>,
+    const_b64: HashMap<(Word, u64), Word>,
+    const_true: HashMap<Word, Word>,
+    const_false: HashMap<Word, Word>,
+    const_null: HashMap<Word, Word>,
+    /// Deduplication cache for composite constants.
     constants: HashMap<ConstantKey, Word>,
 }
 
@@ -73,6 +93,22 @@ impl Module {
         Self {
             builder,
             glsl_ext_id: None,
+            void_ty: None,
+            bool_ty: None,
+            sampler_ty: None,
+            int_types: HashMap::new(),
+            float_types: HashMap::new(),
+            vec_types: HashMap::new(),
+            mat_types: HashMap::new(),
+            ptr_types: HashMap::new(),
+            arr_types: HashMap::new(),
+            rt_arr_types: HashMap::new(),
+            sampled_img_types: HashMap::new(),
+            const_b32: HashMap::new(),
+            const_b64: HashMap::new(),
+            const_true: HashMap::new(),
+            const_false: HashMap::new(),
+            const_null: HashMap::new(),
             constants: HashMap::new(),
         }
     }
@@ -176,36 +212,48 @@ impl Module {
         );
     }
 
-    // -- Type declarations (auto-deduplicated by rspirv) -------------------
+    // -- Type declarations (O(1) cached over rspirv) -----------------------
 
     /// `OpTypeVoid`
     pub fn type_void(&mut self) -> Word {
-        self.builder.type_void()
+        *self.void_ty.get_or_insert_with(|| self.builder.type_void())
     }
 
     /// `OpTypeBool`
     pub fn type_bool(&mut self) -> Word {
-        self.builder.type_bool()
+        *self.bool_ty.get_or_insert_with(|| self.builder.type_bool())
     }
 
     /// `OpTypeInt`
     pub fn type_int(&mut self, width: u32, signedness: u32) -> Word {
-        self.builder.type_int(width, signedness)
+        *self
+            .int_types
+            .entry((width, signedness))
+            .or_insert_with(|| self.builder.type_int(width, signedness))
     }
 
     /// `OpTypeFloat`
     pub fn type_float(&mut self, width: u32) -> Word {
-        self.builder.type_float(width)
+        *self
+            .float_types
+            .entry(width)
+            .or_insert_with(|| self.builder.type_float(width))
     }
 
     /// `OpTypeVector`
     pub fn type_vector(&mut self, component_type: Word, count: u32) -> Word {
-        self.builder.type_vector(component_type, count)
+        *self
+            .vec_types
+            .entry((component_type, count))
+            .or_insert_with(|| self.builder.type_vector(component_type, count))
     }
 
     /// `OpTypeMatrix`
     pub fn type_matrix(&mut self, column_type: Word, count: u32) -> Word {
-        self.builder.type_matrix(column_type, count)
+        *self
+            .mat_types
+            .entry((column_type, count))
+            .or_insert_with(|| self.builder.type_matrix(column_type, count))
     }
 
     /// `OpTypeImage`
@@ -235,22 +283,33 @@ impl Module {
 
     /// `OpTypeSampler`
     pub fn type_sampler(&mut self) -> Word {
-        self.builder.type_sampler()
+        *self
+            .sampler_ty
+            .get_or_insert_with(|| self.builder.type_sampler())
     }
 
     /// `OpTypeSampledImage`
     pub fn type_sampled_image(&mut self, image_type: Word) -> Word {
-        self.builder.type_sampled_image(image_type)
+        *self
+            .sampled_img_types
+            .entry(image_type)
+            .or_insert_with(|| self.builder.type_sampled_image(image_type))
     }
 
     /// `OpTypeArray`
     pub fn type_array(&mut self, element_type: Word, length: Word) -> Word {
-        self.builder.type_array(element_type, length)
+        *self
+            .arr_types
+            .entry((element_type, length))
+            .or_insert_with(|| self.builder.type_array(element_type, length))
     }
 
     /// `OpTypeRuntimeArray`
     pub fn type_runtime_array(&mut self, element_type: Word) -> Word {
-        self.builder.type_runtime_array(element_type)
+        *self
+            .rt_arr_types
+            .entry(element_type)
+            .or_insert_with(|| self.builder.type_runtime_array(element_type))
     }
 
     /// `OpTypeStruct`
@@ -266,6 +325,12 @@ impl Module {
         storage_class: spirv::StorageClass,
         pointee_type: Word,
     ) -> Word {
+        if result_id.is_none() {
+            return *self
+                .ptr_types
+                .entry((storage_class, pointee_type))
+                .or_insert_with(|| self.builder.type_pointer(None, storage_class, pointee_type));
+        }
         self.builder
             .type_pointer(result_id, storage_class, pointee_type)
     }
@@ -276,50 +341,38 @@ impl Module {
             .type_function(return_type, param_types.as_ref().to_vec())
     }
 
-    // -- Constants (deduplicated) ------------------------------------------
+    // -- Constants (O(1) zero-allocation deduplication) --------------------
 
     /// `OpConstantTrue`
     pub fn constant_true(&mut self, result_type: Word) -> Word {
-        dedup_const!(
-            self,
-            spirv::Op::ConstantTrue,
-            Some(result_type),
-            vec![],
-            self.builder.constant_true(result_type)
-        )
+        *self
+            .const_true
+            .entry(result_type)
+            .or_insert_with(|| self.builder.constant_true(result_type))
     }
 
     /// `OpConstantFalse`
     pub fn constant_false(&mut self, result_type: Word) -> Word {
-        dedup_const!(
-            self,
-            spirv::Op::ConstantFalse,
-            Some(result_type),
-            vec![],
-            self.builder.constant_false(result_type)
-        )
+        *self
+            .const_false
+            .entry(result_type)
+            .or_insert_with(|| self.builder.constant_false(result_type))
     }
 
     /// `OpConstant` with a 32-bit value.
     pub fn constant_bit32(&mut self, result_type: Word, value: u32) -> Word {
-        dedup_const!(
-            self,
-            spirv::Op::Constant,
-            Some(result_type),
-            vec![Operand::LiteralBit32(value)],
-            self.builder.constant_bit32(result_type, value)
-        )
+        *self
+            .const_b32
+            .entry((result_type, value))
+            .or_insert_with(|| self.builder.constant_bit32(result_type, value))
     }
 
     /// `OpConstant` with a 64-bit value.
     pub fn constant_bit64(&mut self, result_type: Word, value: u64) -> Word {
-        dedup_const!(
-            self,
-            spirv::Op::Constant,
-            Some(result_type),
-            vec![Operand::LiteralBit64(value)],
-            self.builder.constant_bit64(result_type, value)
-        )
+        *self
+            .const_b64
+            .entry((result_type, value))
+            .or_insert_with(|| self.builder.constant_bit64(result_type, value))
     }
 
     /// `OpConstantComposite`
@@ -346,13 +399,10 @@ impl Module {
 
     /// `OpConstantNull`
     pub fn constant_null(&mut self, result_type: Word) -> Word {
-        dedup_const!(
-            self,
-            spirv::Op::ConstantNull,
-            Some(result_type),
-            vec![],
-            self.builder.constant_null(result_type)
-        )
+        *self
+            .const_null
+            .entry(result_type)
+            .or_insert_with(|| self.builder.constant_null(result_type))
     }
 
     // -- Variables ---------------------------------------------------------

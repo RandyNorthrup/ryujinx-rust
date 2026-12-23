@@ -205,10 +205,11 @@ impl AmpereMeshDraw {
 
         let pipeline = renderer.pipeline();
 
-        // Reset indirect command word 0 inline on the GPU (zero CPU/GPU stall).
-        pipeline.clear_buffer(self.sb1_indirect_work, 0, 4, 0);
+        // Reset indirect command word 0 via coalesced `vkCmdUpdateBuffer` batch
+        // (avoids 4 separate `fill` barriers across sb1 + sb2).
+        renderer.set_buffer_data(self.sb1_indirect_work, 0, &[0u8; 4]);
         if task_prog.is_some() {
-            pipeline.clear_buffer(self.sb2_task_payload, 0, 4, 0);
+            renderer.set_buffer_data(self.sb2_task_payload, 0, &[0u8; 4]);
         }
 
         pipeline.set_uniform_buffers(&[BufferAssignment::new(
@@ -234,7 +235,8 @@ impl AmpereMeshDraw {
             ),
         ]);
 
-        if std::env::var_os("RYUJINX_GTS_TRACE").is_some() {
+        static GTS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *GTS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GTS_TRACE").is_some()) {
             static DRAW_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = DRAW_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 24 {

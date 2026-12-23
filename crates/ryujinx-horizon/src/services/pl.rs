@@ -30,10 +30,9 @@ use crate::services::UNKNOWN_COMMAND;
 use crate::sf::memory::{MemorySource, ServiceMemory};
 use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
-/// Number of shared font types (C# `SharedFontType.Count`). The build order is
-/// `JapanUsEurope, SimplifiedChinese, SimplifiedChineseEx, TraditionalChinese,
-/// Korean, NintendoEx`.
-pub const SHARED_FONT_COUNT: usize = 6;
+/// Number of shared font types (`JapanUsEurope, SimplifiedChinese,
+/// SimplifiedChineseEx, TraditionalChinese, Korean, NintendoEx, NintendoExtended2`).
+pub const SHARED_FONT_COUNT: usize = 7;
 
 /// The font shared-memory region size (C# `Horizon.FontSize`).
 pub const FONT_SHARED_MEM_SIZE: usize = 0x0110_0000;
@@ -90,21 +89,34 @@ impl SharedFont {
         Self::default()
     }
 
-    /// Build the block from the six raw BFTTF font archives, in `SharedFontType`
-    /// order. Each archive is key-decrypted, then laid out `[magic | size][data]`
-    /// exactly as C# `SharedFontManager.EnsureInitialized`: `magic` is the BFTTF
-    /// magic and `size` is the byte-swapped `data.len() ^ SIZE_KEY`. Fonts that
-    /// would overflow the [`FONT_SHARED_MEM_SIZE`] block are skipped.
+    /// Build the block from up to [`SHARED_FONT_COUNT`] raw BFTTF or plain
+    /// TTF/OTF font archives in `SharedFontType` order (`0..=6`, including
+    /// `NintendoExtended2`). Each archive is decrypted (or passed through
+    /// untouched if already plain TTF/OTF), then laid out `[magic | size][data]`.
+    /// Grows the block cleanly beyond [`FONT_SHARED_MEM_SIZE`] if needed so
+    /// extended Switch 2 font packs are never truncated.
     #[must_use]
-    pub fn from_bfttf(raw_fonts: [&[u8]; SHARED_FONT_COUNT]) -> Self {
-        let mut block = vec![0u8; FONT_SHARED_MEM_SIZE];
+    pub fn from_bfttf_slice(raw_fonts: &[&[u8]]) -> Self {
+        let mut decrypted: Vec<Vec<u8>> = Vec::with_capacity(SHARED_FONT_COUNT);
+        let mut total_needed = 0usize;
+        for i in 0..SHARED_FONT_COUNT {
+            let data = raw_fonts
+                .get(i)
+                .map_or_else(Vec::new, |raw| decrypt_bfttf(raw));
+            if !data.is_empty() {
+                total_needed = total_needed.saturating_add(8).saturating_add(data.len());
+            }
+            decrypted.push(data);
+        }
+        let block_len = total_needed
+            .next_multiple_of(0x1000)
+            .max(FONT_SHARED_MEM_SIZE);
+        let mut block = vec![0u8; block_len];
         let mut fonts = [FontInfo::default(); SHARED_FONT_COUNT];
         let mut offset: usize = 0;
-        for (slot, raw) in fonts.iter_mut().zip(raw_fonts) {
-            let data = decrypt_bfttf(raw);
-            // The 8-byte header plus the data must fit the remaining block.
-            if offset + 8 + data.len() > block.len() {
-                break;
+        for (slot, data) in fonts.iter_mut().zip(decrypted) {
+            if data.is_empty() {
+                continue;
             }
             let size = u32::try_from(data.len()).unwrap_or(0);
             write_u32(&mut block, offset, BFTTF_MAGIC);
@@ -120,6 +132,12 @@ impl SharedFont {
         Self { block, fonts }
     }
 
+    /// Build the block from an array of [`SHARED_FONT_COUNT`] raw font archives.
+    #[must_use]
+    pub fn from_bfttf(raw_fonts: [&[u8]; SHARED_FONT_COUNT]) -> Self {
+        Self::from_bfttf_slice(&raw_fonts)
+    }
+
     /// The decrypted size in bytes of font `index` (C# `GetFontSize`), or `0` for
     /// an absent font / out-of-range index.
     fn font_size(&self, index: usize) -> u32 {
@@ -128,11 +146,20 @@ impl SharedFont {
 
     /// The in-block offset of font `index`'s data (C#
     /// `GetSharedMemoryAddressOffset` = header offset + 8), or `0` for an absent
-    /// font / out-of-range index.
+    /// font (`size == 0`) or out-of-range index.
     fn font_data_offset(&self, index: usize) -> u32 {
-        self.fonts
-            .get(index)
-            .map_or(0, |f| f.offset.wrapping_add(8))
+        self.fonts.get(index).map_or(0, |f| {
+            if f.size == 0 {
+                0
+            } else {
+                f.offset.wrapping_add(8)
+            }
+        })
+    }
+
+    /// Total allocated size of the shared font block (at least [`FONT_SHARED_MEM_SIZE`]).
+    fn block_size(&self) -> usize {
+        self.block.len().max(FONT_SHARED_MEM_SIZE)
     }
 }
 
@@ -140,7 +167,12 @@ impl SharedFont {
 /// laid-out `SharedFont::block`.
 impl MemorySource for Mutex<SharedFont> {
     fn read(&self) -> Vec<u8> {
-        self.lock().block.clone()
+        let guard = self.lock();
+        if guard.block.is_empty() {
+            vec![0u8; FONT_SHARED_MEM_SIZE]
+        } else {
+            guard.block.clone()
+        }
     }
 
     fn is_static(&self) -> bool {
@@ -151,20 +183,51 @@ impl MemorySource for Mutex<SharedFont> {
         let guard = self.lock();
         let n = guard.block.len().min(dst.len());
         dst[..n].copy_from_slice(&guard.block[..n]);
+        drop(guard);
+        if n < dst.len() {
+            dst[n..].fill(0);
+        }
     }
 }
 
-/// Decrypt a raw BFTTF archive: each `u32` after the 8-byte header is combined by
-/// XOR with [`FONT_KEY`]. The header (`magic ^ key`, then a size field) is dropped
-/// -- the result is the plain TTF payload. A short/invalid archive yields no data.
+/// Decrypt a raw BFTTF archive or pass through an already-unencrypted TrueType
+/// / OpenType (`.ttf`, `.otf`, `.ttc`) font untouched.
+///
+/// For BFTTF containers:
+/// - Verifies `u32::from_le_bytes(raw[0..4]) ^ FONT_KEY == BFTTF_MAGIC`.
+/// - Decrypts all payload bytes including any final 1–3 byte tail.
+/// - Honors the header's obfuscated byte length `(u32::from_be_bytes(raw[4..8]) ^ SIZE_KEY)`
+///   when non-zero and in bounds so trailing XOR padding is never appended to the TTF.
 fn decrypt_bfttf(raw: &[u8]) -> Vec<u8> {
+    if raw.len() >= 4 {
+        let magic4 = &raw[0..4];
+        if magic4 == [0x00, 0x01, 0x00, 0x00]
+            || magic4 == b"OTTO"
+            || magic4 == b"true"
+            || magic4 == b"ttcf"
+        {
+            return raw.to_vec();
+        }
+    }
     if raw.len() < 8 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(raw.len() - 8);
-    for chunk in raw[8..].chunks_exact(4) {
-        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ FONT_KEY;
-        out.extend_from_slice(&word.to_le_bytes());
+    let dec_magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) ^ FONT_KEY;
+    if dec_magic != BFTTF_MAGIC {
+        return Vec::new();
+    }
+    let key_bytes = FONT_KEY.to_le_bytes();
+    let payload = &raw[8..];
+    let mut out = Vec::with_capacity(payload.len());
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ key_bytes[i & 3]);
+    }
+    let raw_size_word = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if raw_size_word != 0 {
+        let declared = (raw_size_word.swap_bytes() ^ SIZE_KEY) as usize;
+        if declared > 0 && declared <= out.len() {
+            out.truncate(declared);
+        }
     }
     out
 }
@@ -212,7 +275,7 @@ impl SharedFontManager {
             let guard = state.lock();
             (guard.font_data_offset(idx), guard.font_size(idx))
         };
-        let loaded = u8::from(idx < SHARED_FONT_COUNT);
+        let loaded = u8::from(idx < SHARED_FONT_COUNT && size > 0);
         let mut out = [0u8; 16];
         out[0] = loaded;
         out[4] = font_type;
@@ -240,10 +303,14 @@ impl SharedFontManager {
                 if idx >= SHARED_FONT_COUNT {
                     continue;
                 }
+                let size = guard.font_size(idx);
+                if size == 0 {
+                    continue;
+                }
                 let mut entry = [0u8; 12];
                 entry[0] = ty;
                 entry[4..8].copy_from_slice(&guard.font_data_offset(idx).to_le_bytes());
-                entry[8..12].copy_from_slice(&guard.font_size(idx).to_le_bytes());
+                entry[8..12].copy_from_slice(&size.to_le_bytes());
                 recv_data.extend_from_slice(&entry);
                 count += 1;
             }
@@ -285,19 +352,26 @@ impl SharedFontManager {
             .unwrap_or(lang_raw.len());
         let lang = std::str::from_utf8(&lang_raw[..lang_end]).unwrap_or("");
         let order: [usize; SHARED_FONT_COUNT] = if lang.starts_with("zh-Hans") || lang == "zh-CN" {
-            [1, 2, 0, 5, 3, 4]
+            [1, 2, 0, 5, 3, 4, 6]
         } else if lang.starts_with("zh-Hant") || lang == "zh-TW" {
-            [3, 0, 5, 1, 2, 4]
+            [3, 0, 5, 1, 2, 4, 6]
         } else if lang.starts_with("ko") {
-            [4, 0, 5, 1, 2, 3]
+            [4, 0, 5, 1, 2, 3, 6]
         } else {
-            [0, 5, 1, 2, 3, 4]
+            [0, 5, 1, 2, 3, 4, 6]
         };
 
+        let any_present = metadata.iter().any(|&(_, sz)| sz > 0);
         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut loaded: u32 = 0;
         for (slot, &ty) in order.iter().enumerate() {
             let (offset, size) = metadata[ty];
+            // Skip absent 7th slot (`NintendoExtended2`) when a Switch 1 firmware
+            // didn't include it, while keeping the 6 classic slots ordered for
+            // Switch 1 titles that inspect all 6 entries.
+            if ty >= 6 && size == 0 {
+                continue;
+            }
             let off = u64::try_from(slot).unwrap_or(0) * 4;
             if off + 4 > types_size || off + 4 > offsets_size || off + 4 > sizes_size {
                 break;
@@ -309,11 +383,10 @@ impl SharedFontManager {
             loaded += 1;
         }
 
-        // First return value is `bool fonts_are_loaded` (`u8` padded to `u32` = 1),
-        // followed by `u32 font_count` (`loaded`). Writing `loaded` in the bool slot
-        // breaks SDK builds that strictly validate `fonts_are_loaded == 1`
-        // (mirrors Ryubing 1.4.8 `PlatformSharedResourceManager.cs:96-99`).
-        let mut output = 1u32.to_le_bytes().to_vec();
+        // First return value is `bool fonts_are_loaded` (`u8` padded to `u32`),
+        // followed by `u32 font_count` (`loaded`).
+        let loaded_flag = u32::from(any_present && loaded > 0);
+        let mut output = loaded_flag.to_le_bytes().to_vec();
         output.extend_from_slice(&loaded.to_le_bytes());
         ServiceReply {
             guest_writes: writes,
@@ -352,9 +425,9 @@ impl IpcService for SharedFontManager {
             }
             // Switch 2 (`Ounce`): GetBuiltInFontSharedMemory() -> (u32 size, handle<copy>).
             cmd::GET_BUILT_IN_FONT_SHARED_MEMORY => {
+                let size = u32::try_from(self.state.lock().block_size()).unwrap_or(0x0110_0000);
                 let mem = ServiceMemory::shared(Arc::clone(&self.state) as Arc<dyn MemorySource>);
                 self.pending.push(mem);
-                let size = u32::try_from(FONT_SHARED_MEM_SIZE).unwrap_or(0x0110_0000);
                 ServiceReply::ok(size.to_le_bytes().to_vec())
             }
             // Switch 2 (`Ounce`): GetBuiltInFontData(u8 font_type, u8 flag) ->
@@ -509,7 +582,7 @@ mod tests {
         let a0 = encrypt_bfttf(&f0);
         let a1 = encrypt_bfttf(&f1);
         let empty = encrypt_bfttf(&[]);
-        let font = SharedFont::from_bfttf([&a0, &a1, &empty, &empty, &empty, &empty]);
+        let font = SharedFont::from_bfttf([&a0, &a1, &empty, &empty, &empty, &empty, &empty]);
 
         // Font 0: header at offset 0, data at offset 8.
         assert_eq!(font.font_size(0), 64);
@@ -542,7 +615,7 @@ mod tests {
         let a0 = encrypt_bfttf(&f0);
         let empty = encrypt_bfttf(&[]);
         let state = Arc::new(Mutex::new(SharedFont::from_bfttf([
-            &a0, &empty, &empty, &empty, &empty, &empty,
+            &a0, &empty, &empty, &empty, &empty, &empty, &empty,
         ])));
         let mut server = ServerManager::new();
         server.register_service("pl:u", Box::new(SharedFontManager::new(Arc::clone(&state))));
@@ -588,7 +661,7 @@ mod tests {
         use crate::sf::service::{IpcService, ServiceContext};
 
         let f0 = encrypt_bfttf(&[0xABu8; 64]);
-        let font = SharedFont::from_bfttf([&f0, &[], &[], &[], &[], &[]]);
+        let font = SharedFont::from_bfttf([&f0, &[], &[], &[], &[], &[], &[]]);
         let mut mgr = SharedFontManager::new(Arc::new(Mutex::new(font)));
 
         let lang_code = 1u64.to_le_bytes(); // en-US

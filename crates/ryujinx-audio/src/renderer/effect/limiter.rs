@@ -71,12 +71,17 @@ impl LimiterEffect {
     #[must_use]
     pub fn new(params: LimiterParameters) -> Self {
         let channels = params.channel_count;
+        let delay_max = params.delay_sample_count_max;
+        let clamped_params = LimiterParameters {
+            delay_sample_count: params.delay_sample_count.min(delay_max),
+            ..params
+        };
         Self {
             detector: vec![ExponentialMovingAverage::new(0.0); channels],
             compression_gain: vec![ExponentialMovingAverage::new(1.0); channels],
-            delay_buffer: vec![0.0; channels * params.delay_sample_count_max],
+            delay_buffer: vec![0.0; channels.saturating_mul(delay_max)],
             delay_position: vec![0; channels],
-            params,
+            params: clamped_params,
         }
     }
 
@@ -111,7 +116,7 @@ impl LimiterEffect {
 
     fn process_channel(&mut self, channel: usize, buffer: &mut [f32]) {
         let delay_max = self.params.delay_sample_count_max;
-        let delay_len = self.params.delay_sample_count.max(1);
+        let delay_len = self.params.delay_sample_count.min(delay_max);
 
         for sample in buffer.iter_mut() {
             let input = (*sample / I16_SCALE) * self.params.input_gain;
@@ -125,7 +130,7 @@ impl LimiterEffect {
             };
             let detector_value = self.detector[channel].update(level, detector_alpha);
 
-            let attenuation = if detector_value > self.params.threshold {
+            let attenuation = if detector_value > self.params.threshold && detector_value > 0.0 {
                 self.params.threshold / detector_value
             } else {
                 1.0
@@ -139,15 +144,17 @@ impl LimiterEffect {
             };
             let compression_gain = self.compression_gain[channel].update(attenuation, gain_alpha);
 
-            // Output the look-ahead-delayed sample with the computed gain.
-            let slot = channel * delay_max + self.delay_position[channel];
-            let delayed = self.delay_buffer[slot];
-            *sample = delayed * compression_gain * self.params.output_gain * I16_SCALE;
+            if delay_max == 0 || delay_len == 0 {
+                *sample = input * compression_gain * self.params.output_gain * I16_SCALE;
+            } else {
+                // Output the look-ahead-delayed sample with the computed gain.
+                let pos = self.delay_position[channel] % delay_len;
+                let slot = channel * delay_max + pos;
+                let delayed = self.delay_buffer[slot];
+                *sample = delayed * compression_gain * self.params.output_gain * I16_SCALE;
 
-            self.delay_buffer[slot] = input;
-            self.delay_position[channel] += 1;
-            while self.delay_position[channel] >= delay_len {
-                self.delay_position[channel] -= delay_len;
+                self.delay_buffer[slot] = input;
+                self.delay_position[channel] = (pos + 1) % delay_len;
             }
         }
     }

@@ -35,7 +35,8 @@ pub fn format_float(value: f32) -> String {
     try_format_float(value).expect("Failed to convert float value to string")
 }
 
-/// Attempts to format a float as a GLSL literal.
+/// Attempts to format a float as a GLSL literal with exact `f32` round-trip
+/// precision (including subnormals, `FLT_MIN`, and `2^-32` scaling factors).
 ///
 /// Returns `None` for NaN or Infinity.
 #[must_use]
@@ -44,22 +45,24 @@ pub fn try_format_float(value: f32) -> Option<String> {
         return None;
     }
 
-    // Use enough precision to round-trip.
-    let mut s = format!("{value:.9}");
-
-    // Trim trailing zeros but keep at least one decimal digit.
-    if let Some(dot_pos) = s.find('.') {
-        let trimmed = s.trim_end_matches('0');
-        // Keep at least "X.0"
-        let min_len = dot_pos + 2;
-        if trimmed.len() < min_len {
-            s.truncate(min_len);
+    if value == 0.0 {
+        return Some(if value.is_sign_negative() {
+            "-0.0".to_owned()
         } else {
-            s.truncate(trimmed.len());
-        }
+            "0.0".to_owned()
+        });
     }
 
-    // Ensure there is always a decimal point or exponent.
+    let abs = value.abs();
+    let mut s = if (1e-4..1e7).contains(&abs) {
+        // Shortest exact round-trip decimal representation.
+        format!("{value}")
+    } else {
+        // Shortest exact round-trip scientific notation (e.g. `1.1754944e-38`).
+        format!("{value:e}")
+    };
+
+    // Ensure there is always a decimal point or exponent for valid GLSL float syntax.
     if !(s.contains('.') || s.contains('e') || s.contains('E')) {
         s.push_str(".0");
     }
@@ -118,6 +121,36 @@ mod tests {
     #[test]
     fn format_float_nan_returns_none() {
         assert!(try_format_float(f32::NAN).is_none());
+    }
+
+    #[test]
+    fn format_float_exact_round_trip() {
+        let cases = [
+            0.0_f32,
+            -0.0_f32,
+            1.0_f32,
+            -1.0_f32,
+            f32::from_bits(0x0080_0000), // FLT_MIN (1.1754944e-38)
+            f32::from_bits(0x2F80_0000), // 2^-32 (2.3283064e-10)
+            f32::from_bits(0x0000_0001), // smallest positive subnormal
+            1e-12_f32,
+            1e20_f32,
+            f32::MAX,
+            f32::MIN,
+        ];
+        for v in cases {
+            let s = format_float(v);
+            assert!(
+                s.contains('.') || s.contains('e') || s.contains('E'),
+                "GLSL float literal missing '.' or 'e': {s}"
+            );
+            let parsed: f32 = s.parse().expect("valid float literal");
+            assert_eq!(
+                parsed.to_bits(),
+                v.to_bits(),
+                "round-trip mismatch for {v:?} -> {s:?} -> {parsed:?}"
+            );
+        }
     }
 
     #[test]

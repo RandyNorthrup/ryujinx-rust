@@ -11,7 +11,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use ryujinx_audio::integration::AudioMemoryManager;
+use ryujinx_audio::backends::DummyHardwareDeviceDriver;
+use ryujinx_audio::common::{AudioBuffer, SampleFormat};
+use ryujinx_audio::integration::{
+    AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession,
+};
 
 use crate::boot::NullAudioMemory;
 use crate::services::UNKNOWN_COMMAND;
@@ -240,6 +244,15 @@ impl IpcService for AudioDeviceManagerUserSession {
             .request
             .out_buffer(0)
             .map_or(0, |(_, s)| usize::try_from(s).unwrap_or(0));
+        let in_buf_len = ctx.request.send_data.first().map_or(0, Vec::len);
+        tracing::debug!(
+            cmd = ctx.command_id,
+            in_len = ctx.input.len(),
+            in_hex = format_args!("{:02x?}", &ctx.input[..ctx.input.len().min(32)]),
+            in_buf_len,
+            out_len,
+            "auddmg IUserSession dispatch"
+        );
         match ctx.command_id {
             // 0 GetDefaultVirtualDeviceName -> 0x100-byte NUL-terminated device name.
             0 => {
@@ -323,19 +336,33 @@ impl IpcService for AudioDeviceManagerUserSession {
 /// Shared state for all active `audsmx:u` (`nn::audio::sysmix`) streams.
 ///
 /// Pumped from `ServerManager::tick` so client ring buffers drain at real-time
-/// sample rate and signal `StreamDataEvent` for A/V playback synchronization.
+/// sample rate, forward real PCM samples to the host audio backend, and signal
+/// `StreamDataEvent` for A/V playback synchronization.
 pub struct AudioSystemMixerShared {
     memory: Arc<dyn AudioMemoryManager>,
+    driver: Arc<dyn HardwareDeviceDriver>,
     next_stream_id: Mutex<u32>,
     streams: Mutex<Vec<Arc<Mutex<SysmixStreamState>>>>,
 }
 
 impl AudioSystemMixerShared {
-    /// Creates shared `audsmx:u` state backed by guest memory `memory`.
+    /// Creates shared `audsmx:u` state backed by guest memory `memory` and a
+    /// default silent host audio driver (useful for unit tests).
     #[must_use]
     pub fn new(memory: Arc<dyn AudioMemoryManager>) -> Self {
+        Self::with_driver(memory, Arc::new(DummyHardwareDeviceDriver::new()))
+    }
+
+    /// Creates shared `audsmx:u` state backed by guest memory `memory` and
+    /// real host audio output `driver`.
+    #[must_use]
+    pub fn with_driver(
+        memory: Arc<dyn AudioMemoryManager>,
+        driver: Arc<dyn HardwareDeviceDriver>,
+    ) -> Self {
         Self {
             memory,
+            driver,
             next_stream_id: Mutex::new(1),
             streams: Mutex::new(Vec::new()),
         }
@@ -352,9 +379,10 @@ impl AudioSystemMixerShared {
         self.streams.lock().push(stream);
     }
 
-    /// Advances all open output streams according to elapsed wall-clock time,
-    /// consuming frames from each client's ring buffer (`+0x1004` `write_index` ->
-    /// `+0x0044` `read_index`) and signaling `StreamDataEvent`.
+    /// Advances all open output streams according to elapsed time, reads real
+    /// PCM spans from each client's ring buffer (`buffer_va + 0x2000`,
+    /// `+0x1004` `write_index` -> `+0x0044` `read_index`), forwards them to
+    /// the host audio device session, and signals `StreamDataEvent`.
     pub fn tick(&self) {
         self.tick_at(Instant::now());
     }
@@ -370,6 +398,7 @@ impl AudioSystemMixerShared {
             let mut st = stream_arc.lock();
             if st.closed
                 || !st.opened
+                || st.disengaged
                 || !st.is_output
                 || st.buffer_va == 0
                 || st.buffer_size < 0x2000
@@ -415,6 +444,88 @@ impl AudioSystemMixerShared {
             };
             let consume = filled.min(frames_due);
             if consume > 0 {
+                // Read interleaved PCM frames from `buffer_va + 0x2000` (handling
+                // circular ring wrap at `cap`) and forward them to the host audio session.
+                let sample_bytes = match st.sample_format {
+                    SampleFormat::PcmInt8 => 1usize,
+                    SampleFormat::PcmInt24 => 3usize,
+                    SampleFormat::PcmInt32 | SampleFormat::PcmFloat => 4usize,
+                    _ => 2usize,
+                };
+                let frame_bytes = sample_bytes.saturating_mul(st.channel_count.max(1) as usize);
+                let data_region_size =
+                    usize::try_from(st.buffer_size.saturating_sub(0x2000)).unwrap_or(0);
+                let consume_usize = usize::try_from(consume).unwrap_or(0);
+                let total_bytes = consume_usize.saturating_mul(frame_bytes);
+                if let Some(hw) = st.hw_session.clone() {
+                    let data_frames = data_region_size / frame_bytes.max(1);
+                    if total_bytes > 0 && data_frames > 0 {
+                        let data_base = st.buffer_va.wrapping_add(0x2000);
+                        let mut pcm = vec![0u8; total_bytes];
+                        let start_slot = (read_idx as usize) % data_frames;
+                        let first_frames = consume_usize.min(data_frames - start_slot);
+                        let first_bytes = first_frames.saturating_mul(frame_bytes);
+                        let first_off = start_slot.saturating_mul(frame_bytes);
+                        if first_bytes > 0
+                            && first_off.saturating_add(first_bytes) <= data_region_size
+                        {
+                            self.memory.read(
+                                data_base.wrapping_add(first_off as u64),
+                                &mut pcm[..first_bytes],
+                            );
+                        }
+                        let second_bytes = total_bytes.saturating_sub(first_bytes);
+                        if second_bytes > 0 && second_bytes <= data_region_size {
+                            self.memory
+                                .read(data_base, &mut pcm[first_bytes..first_bytes + second_bytes]);
+                        }
+                        let first_bytes_nonzero = pcm.iter().any(|&b| b != 0);
+                        if tracing::enabled!(tracing::Level::DEBUG) && st.next_tag % 500 == 0 {
+                            let scan_len =
+                                usize::try_from(st.buffer_size).unwrap_or(0).min(0x40000);
+                            let mut scan = vec![0u8; scan_len];
+                            self.memory.read(st.buffer_va, &mut scan);
+                            let mut nonzero_pages = Vec::new();
+                            for (pg, chunk) in scan.chunks(0x1000).enumerate() {
+                                if let Some(pos) = chunk.iter().position(|&b| b != 0) {
+                                    let off = pg * 0x1000 + pos;
+                                    let sample_hex: Vec<u8> =
+                                        scan[off..(off + 16).min(scan.len())].to_vec();
+                                    nonzero_pages.push((off, sample_hex));
+                                    if nonzero_pages.len() >= 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                            tracing::debug!(
+                                stream_id = st.stream_id,
+                                va = format_args!("{:#x}", st.buffer_va),
+                                size = format_args!("{:#x}", st.buffer_size),
+                                fmt = ?st.sample_format,
+                                ch = st.channel_count,
+                                sr = st.sample_rate,
+                                cap,
+                                read_idx,
+                                write_idx,
+                                consume,
+                                pcm_nonzero = first_bytes_nonzero,
+                                ?nonzero_pages,
+                                "audsmx tick snapshot"
+                            );
+                        }
+                        st.next_tag = st.next_tag.wrapping_add(1);
+                        let mut buf = AudioBuffer {
+                            buffer_tag: st.next_tag,
+                            data_pointer: 1,
+                            data_size: u64::try_from(pcm.len()).unwrap_or(0),
+                            played_timestamp: 0,
+                            data: pcm,
+                        };
+                        hw.register_buffer(&mut buf);
+                        hw.queue_buffer(buf);
+                    }
+                }
+
                 let new_read = read_idx.wrapping_add(consume) % cap;
                 self.memory
                     .write(st.buffer_va.wrapping_add(0x0044), &new_read.to_le_bytes());
@@ -447,12 +558,17 @@ struct SysmixStreamState {
     opened: bool,
     closed: bool,
     engaged: bool,
+    disengaged: bool,
+    sample_format: SampleFormat,
+    channel_count: u32,
     sample_rate: u32,
     capacity: u32,
     notify_threshold: u32,
     last_tick: Instant,
     frac_cycles: u128,
     total_consumed: u64,
+    next_tag: u64,
+    hw_session: Option<Arc<dyn HardwareDeviceSession>>,
     data_event: Option<ServiceEvent>,
 }
 
@@ -525,6 +641,16 @@ impl IpcService for AudioSystemMixerUserSession {
                 let buffer_size = read_le_u64(ctx.input, 24);
                 let stream_id = self.shared.alloc_stream_id();
                 let is_output = (creation_flags & 7) == 4 || creation_flags == 0;
+                tracing::debug!(
+                    stream_id,
+                    dev = read_le_u32(ctx.input, 0),
+                    creation_flags,
+                    is_output,
+                    va = format_args!("{buffer_va:#x}"),
+                    size = format_args!("{buffer_size:#x}"),
+                    raw_in_len = ctx.input.len(),
+                    "audsmx OpenExternalStreamSession"
+                );
                 let state = Arc::new(Mutex::new(SysmixStreamState {
                     stream_id,
                     buffer_va,
@@ -533,17 +659,23 @@ impl IpcService for AudioSystemMixerUserSession {
                     opened: false,
                     closed: false,
                     engaged: false,
+                    disengaged: false,
+                    sample_format: SampleFormat::PcmInt16,
+                    channel_count: 2,
                     sample_rate: 48_000,
                     capacity: 0,
                     notify_threshold: 1,
                     last_tick: Instant::now(),
                     frac_cycles: 0,
                     total_consumed: 0,
+                    next_tag: 0,
+                    hw_session: None,
                     data_event: None,
                 }));
                 self.shared.register_stream(Arc::clone(&state));
                 self.pending_objects
                     .push(Box::new(AudioSystemMixerExternalStreamSession {
+                        shared: Arc::clone(&self.shared),
                         state,
                         pending_events: Vec::new(),
                     }));
@@ -553,6 +685,11 @@ impl IpcService for AudioSystemMixerUserSession {
             2 | 3 => {
                 let engage = ctx.command_id == 2;
                 let ids_bytes = ctx.request.send_data.first().map_or(&[][..], Vec::as_slice);
+                tracing::debug!(
+                    engage,
+                    id_count = ids_bytes.len() / 4,
+                    "audsmx Engage/DisengageStreams"
+                );
                 let streams = self.shared.streams.lock().clone();
                 for chunk in ids_bytes.chunks_exact(4) {
                     let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -560,8 +697,18 @@ impl IpcService for AudioSystemMixerUserSession {
                         let mut st = s.lock();
                         if st.stream_id == id {
                             st.engaged = engage;
+                            st.disengaged = !engage;
                             if engage {
                                 st.last_tick = Instant::now();
+                            }
+                            let hw = st.hw_session.clone();
+                            drop(st);
+                            if let Some(hw) = hw {
+                                if engage {
+                                    hw.start();
+                                } else {
+                                    hw.stop();
+                                }
                             }
                         }
                     }
@@ -579,13 +726,18 @@ impl IpcService for AudioSystemMixerUserSession {
 
 /// `nn::audio::sysmix::IExternalStreamSession`.
 struct AudioSystemMixerExternalStreamSession {
+    shared: Arc<AudioSystemMixerShared>,
     state: Arc<Mutex<SysmixStreamState>>,
     pending_events: Vec<ServiceEvent>,
 }
 
 impl Drop for AudioSystemMixerExternalStreamSession {
     fn drop(&mut self) {
-        self.state.lock().closed = true;
+        let mut st = self.state.lock();
+        st.closed = true;
+        if let Some(hw) = st.hw_session.take() {
+            hw.stop();
+        }
     }
 }
 
@@ -595,17 +747,60 @@ impl IpcService for AudioSystemMixerExternalStreamSession {
             // 0 OpenStream(u32 sample_format, u32 channels, u32 sample_rate,
             //   u32 frame_count, u32 initial_prime_frames, u32 open_flags).
             0 => {
+                let raw_fmt = read_le_u32(ctx.input, 0);
+                let raw_ch = read_le_u32(ctx.input, 4);
                 let sample_rate = read_le_u32(ctx.input, 8);
                 let frame_count = read_le_u32(ctx.input, 12);
+                tracing::debug!(
+                    raw_fmt,
+                    raw_ch,
+                    sample_rate,
+                    frame_count,
+                    prime = read_le_u32(ctx.input, 16),
+                    flags = read_le_u32(ctx.input, 20),
+                    "audsmx OpenStream"
+                );
+                let sample_format = match raw_fmt {
+                    1 => SampleFormat::PcmInt8,
+                    3 => SampleFormat::PcmInt24,
+                    4 => SampleFormat::PcmInt32,
+                    5 => SampleFormat::PcmFloat,
+                    _ => SampleFormat::PcmInt16,
+                };
+                let channel_count = if matches!(raw_ch, 1 | 2 | 4 | 6) {
+                    raw_ch
+                } else {
+                    2
+                };
                 let mut st = self.state.lock();
+                st.sample_format = sample_format;
+                st.channel_count = channel_count;
                 if sample_rate > 0 {
                     st.sample_rate = sample_rate;
                 }
+                let eff_rate = st.sample_rate.max(8_000);
+                let is_output = st.is_output;
                 st.capacity = frame_count.saturating_add(1);
                 st.opened = true;
                 st.closed = false;
+                st.disengaged = false;
                 st.last_tick = Instant::now();
                 st.frac_cycles = 0;
+                if is_output {
+                    if let Some(prev) = st.hw_session.take() {
+                        prev.stop();
+                    }
+                    if let Ok(hw) = self.shared.driver.open_device_session(
+                        Direction::Output,
+                        Arc::clone(&self.shared.memory),
+                        sample_format,
+                        eff_rate,
+                        channel_count,
+                    ) {
+                        hw.start();
+                        st.hw_session = Some(hw);
+                    }
+                }
                 drop(st);
                 ServiceReply::ok(vec![])
             }
@@ -614,6 +809,10 @@ impl IpcService for AudioSystemMixerExternalStreamSession {
                 let mut st = self.state.lock();
                 st.opened = false;
                 st.engaged = false;
+                st.disengaged = false;
+                if let Some(hw) = st.hw_session.take() {
+                    hw.stop();
+                }
                 drop(st);
                 ServiceReply::ok(vec![])
             }
@@ -652,7 +851,22 @@ impl IpcService for AudioSystemMixerExternalStreamSession {
                 self.state.lock().data_event = None;
                 ServiceReply::ok(vec![])
             }
-            3..=6 | 9..=12 => ServiceReply::ok(vec![0u8; 8]),
+            3..=6 | 9..=12 => {
+                let in_buf_len = ctx.request.send_data.first().map_or(0, Vec::len);
+                let out_len = ctx
+                    .request
+                    .out_buffer(0)
+                    .map_or(0, |(_, s)| usize::try_from(s).unwrap_or(0));
+                tracing::debug!(
+                    cmd = ctx.command_id,
+                    in_len = ctx.input.len(),
+                    in_hex = format_args!("{:02x?}", &ctx.input[..ctx.input.len().min(32)]),
+                    in_buf_len,
+                    out_len,
+                    "audsmx IExternalStreamSession unhandled cmd"
+                );
+                ServiceReply::ok(vec![0u8; 8])
+            }
             _ => ServiceReply::err(UNKNOWN_COMMAND),
         }
     }

@@ -14,7 +14,36 @@
 //! before reading back, and `delete` defers destruction until fence retirement.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+/// Diagnostic breakdown of `end_render_pass_reason(8)` (`bcp`) callers,
+/// enabled only when `RYUJINX_DIAG_STATS=1`.
+fn diag_rpe_bcp_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+static RPE_BCP_SPARSE: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_GET: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_FILL_GPU: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_FILL_FAST: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_COPY_GPU: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_COPY_FAST: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_COPY_SRC_GPU: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_COPY_DST_BUSY: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_COPY_TOO_BIG: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_COPY_OTHER: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_FILL_BYTES: AtomicU64 = AtomicU64::new(0);
+static RPE_BCP_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+static RPE_BUF_MIRROR_OK: AtomicU64 = AtomicU64::new(0);
+static RPE_BUF_BREAK_BIG: AtomicU64 = AtomicU64::new(0);
+static RPE_BUF_BREAK_QUAD: AtomicU64 = AtomicU64::new(0);
+static RPE_BUF_BREAK_SPARSE: AtomicU64 = AtomicU64::new(0);
+static RPE_BUF_BREAK_GPU_WR: AtomicU64 = AtomicU64::new(0);
+static RPE_BUF_BREAK_STG: AtomicU64 = AtomicU64::new(0);
+static RPE_BUF_BREAK_BYTES: AtomicU64 = AtomicU64::new(0);
 
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -1396,6 +1425,9 @@ impl BufferRegistry {
             }
         }
         if any_mirror {
+            if diag_rpe_bcp_enabled() {
+                RPE_BCP_SPARSE.fetch_add(1, AtomicOrdering::Relaxed);
+            }
             device.end_render_pass_reason(8);
         }
         let buffer = VulkanBuffer::new_sparse(device, total_size, &binds, backings.into())?;
@@ -1471,25 +1503,41 @@ impl BufferRegistry {
                 0
             };
             let res = if buffer.is_sparse() {
-                Some((buffer.handle(), len, current_sub, false, false))
+                Some((buffer.handle(), len, current_sub, false, 3u8))
             } else if let Some((max_sub, covered_in_current)) =
                 buffer.range_in_use_state(retired, current_sub, offset, len)
             {
                 let eff_sub = max_sub.max(bda_active_sub);
-                let can_mirror = len <= 65_536
-                    && !buffer.is_quad_index_source
-                    && !buffer.is_sparse_aliased
-                    && bda_active_sub == 0
-                    && buffer.real_gpu_written_sub_for_range(retired, offset, len) == 0;
+                // Mid-pass staging mirrors NEVER mutate canonical `vk_buf` on CPU
+                // until `end_render_pass_reason` drains them with a full shader->transfer
+                // barrier, `try_composite_mirror` guards partial composites against
+                // `real_gpu_written` ranges, and `VulkanPipeline::execute_draw` drains
+                // mirrors before any BDA/writable-SSBO draw. Allowing mirroring up to
+                // 1 MiB (even on prior `real_gpu_written` buffers) eliminates tens of
+                // thousands of mid-pass render-pass shatters in MKW/DKB/TotK/Wonder.
+                let mirror_code = if len > 1_048_576 {
+                    1u8
+                } else if buffer.is_sparse_aliased {
+                    3u8
+                } else {
+                    0u8
+                };
                 Some((
                     buffer.handle(),
                     len,
                     eff_sub,
                     covered_in_current,
-                    can_mirror,
+                    mirror_code,
                 ))
             } else if bda_active_sub > 0 {
-                Some((buffer.handle(), len, bda_active_sub, false, false))
+                let mirror_code = if len > 1_048_576 {
+                    1u8
+                } else if buffer.is_sparse_aliased {
+                    3u8
+                } else {
+                    0u8
+                };
+                Some((buffer.handle(), len, bda_active_sub, false, mirror_code))
             } else {
                 if buffer.is_quad_index_source {
                     buffer.prune_pending_updates(retired);
@@ -1506,7 +1554,7 @@ impl BufferRegistry {
             res
         };
 
-        if let (Some((vk_buf, len, max_sub, covered_in_current, can_mirror)), Some(device)) =
+        if let (Some((vk_buf, len, max_sub, covered_in_current, mirror_code)), Some(device)) =
             (in_use_info, dev)
         {
             // Only poll fences when every referencing submission is already
@@ -1549,6 +1597,7 @@ impl BufferRegistry {
             // 256-byte-aligned staging slice WITHOUT ending the open render pass;
             // subsequent read-only draws bind the mirror directly and the copy
             // back to `vk_buf` is batched automatically when the pass ends.
+            let can_mirror = mirror_code == 0;
             if can_mirror {
                 let mirror = device.recorder().try_alloc_mirror_upload(
                     &device,
@@ -1557,6 +1606,9 @@ impl BufferRegistry {
                     slice,
                 );
                 if let Some((sub_id, stg_buf, stg_off, _stg_ptr, cur_epoch)) = mirror {
+                    if diag_rpe_bcp_enabled() {
+                        RPE_BUF_MIRROR_OK.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                     let mut buffers = self.buffers.lock().expect("buffers");
                     if let Some(buffer) = buffers.get_mut(handle) {
                         buffer.update_shadow_pages_for_gpu_write(new_retired, offset, slice);
@@ -1576,6 +1628,16 @@ impl BufferRegistry {
                     }
                     return;
                 }
+            }
+            if diag_rpe_bcp_enabled() && device.recorder().has_active_render_pass() {
+                RPE_BUF_BREAK_BYTES.fetch_add(len as u64, AtomicOrdering::Relaxed);
+                match mirror_code {
+                    1 => RPE_BUF_BREAK_BIG.fetch_add(1, AtomicOrdering::Relaxed),
+                    2 => RPE_BUF_BREAK_QUAD.fetch_add(1, AtomicOrdering::Relaxed),
+                    3 => RPE_BUF_BREAK_SPARSE.fetch_add(1, AtomicOrdering::Relaxed),
+                    4 => RPE_BUF_BREAK_GPU_WR.fetch_add(1, AtomicOrdering::Relaxed),
+                    _ => RPE_BUF_BREAK_STG.fetch_add(1, AtomicOrdering::Relaxed),
+                };
             }
 
             let sub_id = Self::record_gpu_buffer_update(&device, vk_buf, offset as u64, slice);
@@ -1823,20 +1885,17 @@ impl BufferRegistry {
             let retired = attached
                 .as_ref()
                 .map_or(u64::MAX, |d| d.retired_submission_id_fast());
-            let cur_epoch = attached.as_ref().map_or(0, |d| d.mirror_epoch_fast());
             let mut buffers = self.buffers.lock().expect("buffers");
             let Some(buffer) = buffers.get_mut(handle) else {
                 return;
             };
             let was_tracked = buffer.is_quad_index_source;
-            let has_mirrors = buffer.has_active_mirrors(cur_epoch);
             buffer.is_quad_index_source = true;
             let real_sub = buffer.real_gpu_written_sub_for_range(retired, offset, size);
             let upd_sub = buffer.gpu_update_submission;
             let need_sync = if real_sub > retired {
                 Some(real_sub.max(upd_sub))
-            } else if (has_mirrors || !was_tracked || buffer.pending_overflow) && upd_sub > retired
-            {
+            } else if (!was_tracked || buffer.pending_overflow) && upd_sub > retired {
                 Some(upd_sub)
             } else {
                 None
@@ -1939,6 +1998,9 @@ impl BufferRegistry {
                 })
             };
             if has_mirrors {
+                if diag_rpe_bcp_enabled() {
+                    RPE_BCP_GET.fetch_add(1, AtomicOrdering::Relaxed);
+                }
                 device.end_render_pass_reason(8);
             }
             if gpu_written_sub > 0 {
@@ -2008,17 +2070,90 @@ impl BufferRegistry {
     }
 
     /// Fill `size` bytes at `offset` of `handle` with the 32-bit `value`
-    /// (little-endian, repeated). Uses `vkCmdFillBuffer` on the active command
-    /// buffer when attached to a device, or writes mapped memory directly in
-    /// standalone tests.
+    /// (little-endian, repeated). Uses a zero-barrier host-mapped write when the
+    /// target range is completely idle on the GPU, or `vkCmdFillBuffer` on the
+    /// active command buffer otherwise.
+    #[allow(clippy::too_many_lines)]
     pub fn fill(&self, handle: BufferHandle, offset: usize, size: usize, value: u32) {
         if size == 0 {
             return;
         }
         if let Some(device) = self.attached_device() {
+            let retired = device.retired_submission_id_fast();
+            let cur_epoch = device.mirror_epoch_fast();
+            let last_bda_sub = device.last_bda_submission_fast();
             let target = {
-                let buffers = self.buffers.lock().expect("buffers");
-                buffers.get(handle).map(|b| (b.handle(), b.size))
+                let mut buffers = self.buffers.lock().expect("buffers");
+                if let Some(b) = buffers.get_mut(handle) {
+                    let end = offset.saturating_add(size).min(b.size);
+                    let total_len = end.saturating_sub(offset);
+                    if total_len == 0 {
+                        return;
+                    }
+                    let bda_busy = b.bda_exposed && last_bda_sub > retired;
+                    let can_host_fill = total_len <= 1024 * 1024
+                        && !b.is_sparse()
+                        && !b.is_sparse_aliased
+                        && !bda_busy
+                        && b.allocation
+                            .as_ref()
+                            .and_then(Allocation::mapped_ptr)
+                            .is_some()
+                        && !b.is_range_in_use(retired, offset, total_len)
+                        && b.real_gpu_written_sub_for_range(retired, offset, total_len) == 0
+                        && b.gpu_update_sub_for_range(retired, offset, total_len) == 0
+                        && !b.has_overlapping_mirror(cur_epoch, offset, total_len);
+                    if can_host_fill {
+                        if b.is_quad_index_source {
+                            b.prune_pending_updates(retired);
+                        }
+                        if let Some(alloc) = b.allocation.as_ref() {
+                            if let Some(ptr) = alloc.mapped_ptr() {
+                                let dst = ptr.as_ptr().cast::<u8>();
+                                let bytes = value.to_le_bytes();
+                                // SAFETY: `[offset..offset + total_len)` is within the mapped
+                                // host-visible allocation and completely idle on the GPU.
+                                unsafe {
+                                    let base = dst.add(offset);
+                                    if offset % 4 == 0 {
+                                        let words = total_len / 4;
+                                        #[allow(clippy::cast_ptr_alignment)]
+                                        let wptr = base.cast::<u32>();
+                                        for i in 0..words {
+                                            wptr.add(i).write_unaligned(value);
+                                        }
+                                        let rem_off = words * 4;
+                                        for (i, &byte) in
+                                            bytes.iter().take(total_len - rem_off).enumerate()
+                                        {
+                                            base.add(rem_off + i).write(byte);
+                                        }
+                                    } else {
+                                        for i in 0..total_len {
+                                            base.add(i).write(bytes[i % 4]);
+                                        }
+                                    }
+                                }
+                                device.flush_allocation(alloc, offset as u64, total_len as u64);
+                                if !b.shadow_pages.is_empty() {
+                                    // SAFETY: written slice is within mapped memory and does not alias `shadow_pages`.
+                                    let filled = unsafe {
+                                        std::slice::from_raw_parts(dst.add(offset), total_len)
+                                    };
+                                    b.update_existing_shadow_pages(retired, offset, filled);
+                                }
+                                b.write_gen = b.write_gen.wrapping_add(1);
+                                if diag_rpe_bcp_enabled() {
+                                    RPE_BCP_FILL_FAST.fetch_add(1, AtomicOrdering::Relaxed);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Some((b.handle(), b.size))
+                } else {
+                    None
+                }
             };
             if let Some((vk_buf, buf_size)) = target {
                 let end = offset.saturating_add(size).min(buf_size);
@@ -2030,6 +2165,7 @@ impl BufferRegistry {
                 let tail_len = total_len - fill_size;
                 if fill_size > 0 && offset % 4 == 0 {
                     let dev = device.device();
+                    let stages = buffer_pipeline_stages(&device);
                     let pre = vk::BufferMemoryBarrier::default()
                         .src_access_mask(
                             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
@@ -2051,6 +2187,10 @@ impl BufferRegistry {
                         .offset(offset as u64)
                         .size(fill_size as u64);
                     let mut rec = device.recorder();
+                    if diag_rpe_bcp_enabled() {
+                        RPE_BCP_FILL_GPU.fetch_add(1, AtomicOrdering::Relaxed);
+                        RPE_BCP_FILL_BYTES.fetch_add(fill_size as u64, AtomicOrdering::Relaxed);
+                    }
                     rec.end_render_pass_reason(&device, 8);
                     if let Ok((_, cmd)) = rec.ensure_recording(&device) {
                         let sub_id = rec.current_submission_id();
@@ -2059,7 +2199,7 @@ impl BufferRegistry {
                         unsafe {
                             dev.cmd_pipeline_barrier(
                                 cmd,
-                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                stages,
                                 vk::PipelineStageFlags::TRANSFER,
                                 vk::DependencyFlags::empty(),
                                 &[],
@@ -2076,7 +2216,7 @@ impl BufferRegistry {
                             dev.cmd_pipeline_barrier(
                                 cmd,
                                 vk::PipelineStageFlags::TRANSFER,
-                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                stages,
                                 vk::DependencyFlags::empty(),
                                 &[],
                                 &[post],
@@ -2163,17 +2303,215 @@ impl BufferRegistry {
             return;
         }
         if let Some(device) = self.attached_device() {
+            let retired = device.retired_submission_id_fast();
+            let cur_epoch = device.mirror_epoch_fast();
+            let last_bda_sub = device.last_bda_submission_fast();
             let pair = {
-                let buffers = self.buffers.lock().expect("buffers");
-                buffers.get(src).zip(buffers.get(dst)).map(|(s, d)| {
+                let mut buffers = self.buffers.lock().expect("buffers");
+                let info = buffers.get(src).zip(buffers.get(dst)).map(|(s, d)| {
                     let s_avail = s.size.saturating_sub(src_offset);
                     let d_avail = d.size.saturating_sub(dst_offset);
                     (s.handle(), d.handle(), size.min(s_avail).min(d_avail))
-                })
+                });
+                if let Some((src_buf, dst_buf, copy_size)) = info {
+                    if copy_size == 0 {
+                        return;
+                    }
+                    // Host-mapped zero-barrier copy fast path when `src` has no pending
+                    // GPU writes/mirrors and `dst` is completely idle on the GPU.
+                    let mut host_done = false;
+                    let mut miss_reason: u8 = 0; // 1=too_big, 2=src_gpu, 3=dst_busy, 4=other
+                    if copy_size > 256 * 1024 {
+                        miss_reason = 1;
+                    } else if src == dst {
+                        if let Some(b) = buffers.get_mut(src) {
+                            let bda_busy = b.bda_exposed && last_bda_sub > retired;
+                            let mapped = b.allocation.as_ref().and_then(Allocation::mapped_ptr);
+                            let eligible = !b.is_sparse()
+                                && !b.is_sparse_aliased
+                                && b.is_host_cached
+                                && !bda_busy
+                                && mapped.is_some();
+                            if !eligible {
+                                miss_reason = 4;
+                            } else if b
+                                .real_gpu_written_sub_for_range(retired, src_offset, copy_size)
+                                != 0
+                                || b.gpu_update_sub_for_range(retired, src_offset, copy_size) != 0
+                                || b.has_overlapping_mirror(cur_epoch, src_offset, copy_size)
+                            {
+                                miss_reason = 2;
+                            } else if b.is_range_in_use(retired, dst_offset, copy_size)
+                                || b.real_gpu_written_sub_for_range(retired, dst_offset, copy_size)
+                                    != 0
+                                || b.gpu_update_sub_for_range(retired, dst_offset, copy_size) != 0
+                                || b.has_overlapping_mirror(cur_epoch, dst_offset, copy_size)
+                            {
+                                miss_reason = 3;
+                            } else if let Some(alloc) = b.allocation.as_ref() {
+                                if let Some(ptr) = alloc.mapped_ptr() {
+                                    device.invalidate_allocation(
+                                        alloc,
+                                        src_offset as u64,
+                                        copy_size as u64,
+                                    );
+                                    let base = ptr.as_ptr().cast::<u8>();
+                                    // SAFETY: both slices are in-bounds of mapped memory; `std::ptr::copy` handles overlap.
+                                    unsafe {
+                                        std::ptr::copy(
+                                            base.add(src_offset),
+                                            base.add(dst_offset),
+                                            copy_size,
+                                        );
+                                    }
+                                    device.flush_allocation(
+                                        alloc,
+                                        dst_offset as u64,
+                                        copy_size as u64,
+                                    );
+                                    if !b.shadow_pages.is_empty() {
+                                        let copied = unsafe {
+                                            std::slice::from_raw_parts(
+                                                base.add(dst_offset),
+                                                copy_size,
+                                            )
+                                        };
+                                        b.update_existing_shadow_pages(retired, dst_offset, copied);
+                                    }
+                                    if b.is_quad_index_source {
+                                        b.prune_pending_updates(retired);
+                                    }
+                                    b.write_gen = b.write_gen.wrapping_add(1);
+                                    host_done = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let src_ok: Result<*const u8, u8> = match buffers.get_mut(src) {
+                            Some(s) => {
+                                let bda_busy = s.bda_exposed && last_bda_sub > retired;
+                                if s.is_sparse()
+                                    || s.is_sparse_aliased
+                                    || !s.is_host_cached
+                                    || bda_busy
+                                {
+                                    Err(4)
+                                } else if s
+                                    .real_gpu_written_sub_for_range(retired, src_offset, copy_size)
+                                    != 0
+                                    || s.gpu_update_sub_for_range(retired, src_offset, copy_size)
+                                        != 0
+                                    || s.has_overlapping_mirror(cur_epoch, src_offset, copy_size)
+                                {
+                                    Err(2)
+                                } else if let Some(alloc) = s.allocation.as_ref() {
+                                    alloc.mapped_ptr().map_or(Err(4), |ptr| {
+                                        device.invalidate_allocation(
+                                            alloc,
+                                            src_offset as u64,
+                                            copy_size as u64,
+                                        );
+                                        Ok(ptr.as_ptr().cast::<u8>().cast_const())
+                                    })
+                                } else {
+                                    Err(4)
+                                }
+                            }
+                            None => Err(4),
+                        };
+                        match src_ok {
+                            Err(reason) => miss_reason = reason,
+                            Ok(src_base) => {
+                                if let Some(d) = buffers.get_mut(dst) {
+                                    let bda_busy = d.bda_exposed && last_bda_sub > retired;
+                                    if d.is_sparse() || d.is_sparse_aliased || bda_busy {
+                                        miss_reason = 4;
+                                    } else if d.is_range_in_use(retired, dst_offset, copy_size)
+                                        || d.real_gpu_written_sub_for_range(
+                                            retired, dst_offset, copy_size,
+                                        ) != 0
+                                        || d.gpu_update_sub_for_range(
+                                            retired, dst_offset, copy_size,
+                                        ) != 0
+                                        || d.has_overlapping_mirror(
+                                            cur_epoch, dst_offset, copy_size,
+                                        )
+                                    {
+                                        miss_reason = 3;
+                                    } else if let Some(alloc) = d.allocation.as_ref() {
+                                        if let Some(ptr) = alloc.mapped_ptr() {
+                                            let dst_base = ptr.as_ptr().cast::<u8>();
+                                            // SAFETY: distinct buffers held under `buffers` lock,
+                                            // both slices in-bounds, `src` clean, `dst` idle on GPU.
+                                            unsafe {
+                                                std::ptr::copy_nonoverlapping(
+                                                    src_base.add(src_offset),
+                                                    dst_base.add(dst_offset),
+                                                    copy_size,
+                                                );
+                                            }
+                                            device.flush_allocation(
+                                                alloc,
+                                                dst_offset as u64,
+                                                copy_size as u64,
+                                            );
+                                            if !d.shadow_pages.is_empty() {
+                                                let copied = unsafe {
+                                                    std::slice::from_raw_parts(
+                                                        dst_base.add(dst_offset),
+                                                        copy_size,
+                                                    )
+                                                };
+                                                d.update_existing_shadow_pages(
+                                                    retired, dst_offset, copied,
+                                                );
+                                            }
+                                            if d.is_quad_index_source {
+                                                d.prune_pending_updates(retired);
+                                            }
+                                            d.write_gen = d.write_gen.wrapping_add(1);
+                                            host_done = true;
+                                        } else {
+                                            miss_reason = 4;
+                                        }
+                                    } else {
+                                        miss_reason = 4;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if host_done {
+                        if diag_rpe_bcp_enabled() {
+                            RPE_BCP_COPY_FAST.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        return;
+                    }
+                    if diag_rpe_bcp_enabled() {
+                        match miss_reason {
+                            1 => {
+                                RPE_BCP_COPY_TOO_BIG.fetch_add(1, AtomicOrdering::Relaxed);
+                            }
+                            2 => {
+                                RPE_BCP_COPY_SRC_GPU.fetch_add(1, AtomicOrdering::Relaxed);
+                            }
+                            3 => {
+                                RPE_BCP_COPY_DST_BUSY.fetch_add(1, AtomicOrdering::Relaxed);
+                            }
+                            _ => {
+                                RPE_BCP_COPY_OTHER.fetch_add(1, AtomicOrdering::Relaxed);
+                            }
+                        }
+                    }
+                    Some((src_buf, dst_buf, copy_size))
+                } else {
+                    None
+                }
             };
             if let Some((src_buf, dst_buf, copy_size)) = pair {
                 if copy_size > 0 {
                     let dev = device.device();
+                    let stages = buffer_pipeline_stages(&device);
                     let overlaps = src_buf == dst_buf
                         && src_offset < dst_offset.saturating_add(copy_size)
                         && dst_offset < src_offset.saturating_add(copy_size);
@@ -2226,6 +2564,10 @@ impl BufferRegistry {
                         .offset(dst_offset as u64)
                         .size(copy_size as u64);
                     let mut rec = device.recorder();
+                    if diag_rpe_bcp_enabled() {
+                        RPE_BCP_COPY_GPU.fetch_add(1, AtomicOrdering::Relaxed);
+                        RPE_BCP_COPY_BYTES.fetch_add(copy_size as u64, AtomicOrdering::Relaxed);
+                    }
                     rec.end_render_pass_reason(&device, 8);
                     if let Ok((_, cmd)) = rec.ensure_recording(&device) {
                         let sub_id = rec.current_submission_id();
@@ -2234,7 +2576,7 @@ impl BufferRegistry {
                         unsafe {
                             dev.cmd_pipeline_barrier(
                                 cmd,
-                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                stages,
                                 vk::PipelineStageFlags::TRANSFER,
                                 vk::DependencyFlags::empty(),
                                 &[],
@@ -2275,7 +2617,7 @@ impl BufferRegistry {
                             dev.cmd_pipeline_barrier(
                                 cmd,
                                 vk::PipelineStageFlags::TRANSFER,
-                                vk::PipelineStageFlags::ALL_COMMANDS,
+                                stages,
                                 vk::DependencyFlags::empty(),
                                 &[],
                                 &[post],
@@ -2497,8 +2839,51 @@ impl BufferRegistry {
         }
     }
 
+    /// Emit diagnostic `bcp` (render-pass break reason 8) statistics when
+    /// `RYUJINX_DIAG_STATS=1`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn dump_diag_stats() {
+        if !diag_rpe_bcp_enabled() {
+            return;
+        }
+        let sp = RPE_BCP_SPARSE.swap(0, AtomicOrdering::Relaxed);
+        let gt = RPE_BCP_GET.swap(0, AtomicOrdering::Relaxed);
+        let fg = RPE_BCP_FILL_GPU.swap(0, AtomicOrdering::Relaxed);
+        let ff = RPE_BCP_FILL_FAST.swap(0, AtomicOrdering::Relaxed);
+        let fb = RPE_BCP_FILL_BYTES.swap(0, AtomicOrdering::Relaxed);
+        let cg = RPE_BCP_COPY_GPU.swap(0, AtomicOrdering::Relaxed);
+        let cf = RPE_BCP_COPY_FAST.swap(0, AtomicOrdering::Relaxed);
+        let cb = RPE_BCP_COPY_BYTES.swap(0, AtomicOrdering::Relaxed);
+        let cs = RPE_BCP_COPY_SRC_GPU.swap(0, AtomicOrdering::Relaxed);
+        let cd = RPE_BCP_COPY_DST_BUSY.swap(0, AtomicOrdering::Relaxed);
+        let ct = RPE_BCP_COPY_TOO_BIG.swap(0, AtomicOrdering::Relaxed);
+        let co = RPE_BCP_COPY_OTHER.swap(0, AtomicOrdering::Relaxed);
+        if sp + gt + fg + ff + cg + cf > 0 {
+            eprintln!(
+                "[diag-rpe-bcp] sparse={sp} get={gt} fill_gpu={fg} ({:.1}MiB) fill_fast={ff} copy_gpu={cg} ({:.1}MiB src_gpu={cs} dst_busy={cd} big={ct} other={co}) copy_fast={cf}",
+                fb as f64 / (1024.0 * 1024.0),
+                cb as f64 / (1024.0 * 1024.0),
+            );
+        }
+        let mok = RPE_BUF_MIRROR_OK.swap(0, AtomicOrdering::Relaxed);
+        let bbig = RPE_BUF_BREAK_BIG.swap(0, AtomicOrdering::Relaxed);
+        let bquad = RPE_BUF_BREAK_QUAD.swap(0, AtomicOrdering::Relaxed);
+        let bsp = RPE_BUF_BREAK_SPARSE.swap(0, AtomicOrdering::Relaxed);
+        let bgw = RPE_BUF_BREAK_GPU_WR.swap(0, AtomicOrdering::Relaxed);
+        let bstg = RPE_BUF_BREAK_STG.swap(0, AtomicOrdering::Relaxed);
+        let bbytes = RPE_BUF_BREAK_BYTES.swap(0, AtomicOrdering::Relaxed);
+        if mok + bbig + bquad + bsp + bgw + bstg > 0 {
+            eprintln!(
+                "[diag-rpe-buf] mirror_ok={mok} breaks={} ({:.1}MiB big={bbig} quad={bquad} sparse={bsp} gpu_wr={bgw} stg={bstg})",
+                bbig + bquad + bsp + bgw + bstg,
+                bbytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
+
     /// Free all remaining buffers (called when the renderer is dropped).
     pub fn clear(&self, device: &VulkanDevice) {
+        Self::dump_diag_stats();
         device.bump_buf_resolve_gen();
         device.bump_buf_delete_gen();
         let _ = device.flush_and_wait();

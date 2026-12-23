@@ -16,6 +16,7 @@
 // classification logic below is exercised (by tests).
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 
 use ryujinx_common::utilities::bit_utils::{align_down_i32, align_up_i32};
@@ -82,6 +83,9 @@ pub struct CopyTextureParams {
     pub prefer_scaling: bool,
     /// Minimum used-width hint, fed to the GOB-minimum-width heuristic.
     pub size_hint_width: i32,
+    /// When `true`, caller will immediately overwrite or manually synchronize
+    /// the returned texture (skips redundant CPU->GPU upload before full 2D overwrite).
+    pub skip_sync: bool,
 }
 
 /// The central texture cache: indexes textures by guest memory range (for
@@ -110,12 +114,20 @@ pub struct TextureCache<R: Renderer> {
     last_sparse_remap_gen: u64,
     /// Last `global_sparse_dirty_gen()` observed by `sync_sparse_textures`.
     last_sparse_dirty_gen: u64,
+    /// Bounded LRU queue of pool-owned sampled storage textures for VRAM
+    /// pressure eviction (non-direct-bindless stale textures >= 64 KiB).
+    sampler_lru: VecDeque<(Weak<Texture<R>>, u64)>,
+    /// Approximate total host bytes tracked in `sampler_lru`.
+    sampler_lru_bytes: u64,
+    /// Soft host VRAM budget for sampled pool textures (tuned by `VramUsageMode`).
+    sampler_budget_bytes: u64,
 }
 
 impl<R: Renderer> TextureCache<R> {
     /// Create an empty texture cache for the given context/memory.
     #[must_use]
     pub fn new(context: Arc<GpuContext<R>>, physical_memory: Arc<PhysicalMemory>) -> Self {
+        let sampler_budget_bytes = Self::sampler_budget_for_mode(context.config().vram_usage_mode);
         Self {
             context,
             physical_memory,
@@ -126,6 +138,69 @@ impl<R: Renderer> TextureCache<R> {
             sparse_textures: Vec::new(),
             last_sparse_remap_gen: u64::MAX,
             last_sparse_dirty_gen: u64::MAX,
+            sampler_lru: VecDeque::new(),
+            sampler_lru_bytes: 0,
+            sampler_budget_bytes,
+        }
+    }
+
+    const fn sampler_budget_for_mode(mode: crate::graphics_config::VramUsageMode) -> u64 {
+        const MIB: u64 = 1024 * 1024;
+        match mode {
+            crate::graphics_config::VramUsageMode::Conservative => 1536 * MIB,
+            crate::graphics_config::VramUsageMode::Balanced => 3584 * MIB,
+            crate::graphics_config::VramUsageMode::Aggressive => 5120 * MIB,
+            crate::graphics_config::VramUsageMode::HighEnd => 10240 * MIB,
+        }
+    }
+
+    /// Track a newly created sampled storage texture and evict stale
+    /// non-bindless sampled textures from their texture pools when host VRAM
+    /// exceeds `sampler_budget_bytes`.
+    fn track_sampled_texture(&mut self, texture: &Arc<Texture<R>>) {
+        let bytes = texture.cache_accounting_size();
+        if bytes < 64 * 1024 {
+            return;
+        }
+        let cur_seq = self.context.sequence_number();
+        texture.touch_used_seq(cur_seq);
+        self.sampler_lru.push_back((Arc::downgrade(texture), bytes));
+        self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_add(bytes);
+
+        if self.sampler_lru_bytes <= self.sampler_budget_bytes {
+            return;
+        }
+        let target_bytes = (self.sampler_budget_bytes * 7) / 8;
+        let min_idle_seqs: i32 = if self.sampler_lru_bytes > (self.sampler_budget_bytes * 3) / 2 {
+            60
+        } else {
+            300
+        };
+        let mut scanned = 0usize;
+        let max_scan = self.sampler_lru.len().min(256);
+        while self.sampler_lru_bytes > target_bytes && scanned < max_scan {
+            let Some((weak, entry_bytes)) = self.sampler_lru.pop_front() else {
+                break;
+            };
+            scanned += 1;
+            let Some(tex) = weak.upgrade() else {
+                self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(entry_bytes);
+                continue;
+            };
+            if tex.is_disposed() {
+                self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(entry_bytes);
+                continue;
+            }
+            if tex.is_direct_bindless()
+                || tex.is_actively_bound()
+                || tex.is_gpu_modified()
+                || cur_seq.wrapping_sub(tex.last_used_seq()) < min_idle_seqs
+            {
+                self.sampler_lru.push_back((weak, entry_bytes));
+                continue;
+            }
+            self.sampler_lru_bytes = self.sampler_lru_bytes.saturating_sub(entry_bytes);
+            tex.remove_from_pools();
         }
     }
 
@@ -388,6 +463,7 @@ impl<R: Renderer> TextureCache<R> {
     pub fn initialize(&mut self, cpu_memory_size: u64) {
         let maximum_gpu_memory = self.context.capabilities().maximum_gpu_memory;
         let mode = self.context.config().vram_usage_mode;
+        self.sampler_budget_bytes = Self::sampler_budget_for_mode(mode);
         self.cache
             .initialize_with_mode(maximum_gpu_memory, cpu_memory_size, mode);
     }
@@ -486,6 +562,91 @@ impl<R: Renderer> TextureCache<R> {
         self.textures.count()
     }
 
+    /// Print a live `TextureCache` breakdown to stderr (`RYUJINX_DIAG_STATS=1`).
+    pub fn dump_diag_stats(&self) {
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut total_cnt = 0usize;
+        let mut sparse_cnt = 0usize;
+        let mut direct_bindless_cnt = 0usize;
+        let mut total_guest = 0u64;
+        let mut total_host = 0u64;
+        let mut by_fmt: std::collections::HashMap<String, (usize, u64)> =
+            std::collections::HashMap::new();
+        let mut largest: Vec<(u64, String)> = Vec::new();
+
+        let mut visit = |tex: &Arc<Texture<R>>, guest_bytes: u64| {
+            if tex.is_disposed() {
+                return;
+            }
+            let ptr = Arc::as_ptr(tex) as usize;
+            if !seen.insert(ptr) {
+                return;
+            }
+            total_cnt += 1;
+            let host_bytes = tex.cache_accounting_size();
+            total_guest = total_guest.saturating_add(guest_bytes);
+            total_host = total_host.saturating_add(host_bytes);
+            if tex.is_sparse_virtual() {
+                sparse_cnt += 1;
+            }
+            if tex.is_direct_bindless() {
+                direct_bindless_cnt += 1;
+            }
+            let info = tex.info();
+            let fmt_key = format!("{:?}", info.format_info.format);
+            let e = by_fmt.entry(fmt_key.clone()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = e.1.saturating_add(host_bytes);
+            if host_bytes >= 8 * 1024 * 1024 {
+                largest.push((
+                    host_bytes,
+                    format!(
+                        "{}x{}x{}x{}({fmt_key},lin={},sp={},db={})={}MiB",
+                        info.width,
+                        info.height,
+                        info.depth_or_layers,
+                        info.levels,
+                        u8::from(info.is_linear),
+                        u8::from(tex.is_sparse_virtual()),
+                        u8::from(tex.is_direct_bindless()),
+                        host_bytes / (1024 * 1024),
+                    ),
+                ));
+            }
+        };
+
+        self.textures.for_each_overlap_range(0, u64::MAX, |c| {
+            visit(&c.texture, Self::range_byte_size(&c.range));
+        });
+        for w in &self.sparse_textures {
+            if let Some(t) = w.upgrade() {
+                visit(&t, 0);
+            }
+        }
+        let mut fmts: Vec<(u64, usize, String)> =
+            by_fmt.into_iter().map(|(k, (c, s))| (s, c, k)).collect();
+        fmts.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let fmt_str: Vec<String> = fmts
+            .iter()
+            .take(10)
+            .map(|(s, c, k)| format!("{k}:{c}={}MiB", s / (1024 * 1024)))
+            .collect();
+        largest.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let top_str: Vec<String> = largest.into_iter().take(12).map(|(_, s)| s).collect();
+        eprintln!(
+            "[diag-tex] live={total_cnt} (sparse={sparse_cnt} db={direct_bindless_cnt}) guest={}MiB host={}MiB | auto_del={}/{}MiB | samp_lru={}({}MiB/{}MiB) | fmts=[{}] | top=[{}]",
+            total_guest / (1024 * 1024),
+            total_host / (1024 * 1024),
+            self.cache.total_size() / (1024 * 1024),
+            self.cache.max_cache_memory_usage() / (1024 * 1024),
+            self.sampler_lru.len(),
+            self.sampler_lru_bytes / (1024 * 1024),
+            self.sampler_budget_bytes / (1024 * 1024),
+            fmt_str.join(", "),
+            top_str.join(", "),
+        );
+    }
+
     /// Lift a texture to the most-recently-used position of the deletion cache,
     /// keeping it alive (and removing any evicted texture from the range index).
     /// Mirrors C# `TextureCache.Lift`.
@@ -533,6 +694,52 @@ impl<R: Renderer> TextureCache<R> {
                     }
                 } else if overlap.info().gpu_address != info.gpu_address
                     || overlap.changed_mapping()
+                {
+                    return;
+                }
+
+                let sequence = overlap
+                    .with_group(TextureGroup::modified_sequence)
+                    .unwrap_or(0);
+                if best.is_none() || sequence > best_sequence {
+                    best_sequence = sequence;
+                    best = Some(Arc::clone(overlap));
+                }
+            });
+
+        best
+    }
+
+    /// Fast exact-match cache lookup using the first physical page `address`
+    /// and a lock-free GPU VA page-table generation check, completely bypassing
+    /// per-page `MemoryManager::get_physical_regions` walks on ring-buffer TIC
+    /// hits (returns `None` on any miss or page-table change).
+    #[must_use]
+    pub fn find_matching_texture_fast(
+        &self,
+        address: u64,
+        info: &TextureInfo,
+        flags: TextureSearchFlags,
+        memory_manager: &crate::memory::MemoryManager,
+    ) -> Option<Arc<Texture<R>>> {
+        let mut best: Option<Arc<Texture<R>>> = None;
+        let mut best_sequence = 0;
+
+        self.textures
+            .for_each_overlap_range(address, 1, |candidate| {
+                let overlap = &candidate.texture;
+
+                if overlap.is_disposed() {
+                    return;
+                }
+
+                if overlap.is_exact_match(info, flags) == TextureMatchQuality::NoMatch {
+                    return;
+                }
+
+                if overlap.info().gpu_address != info.gpu_address
+                    || overlap.changed_mapping()
+                    || !overlap.is_va_mapping_unchanged(memory_manager)
                 {
                     return;
                 }
@@ -791,10 +998,10 @@ impl<R: Renderer> TextureCache<R> {
                     }
                 }
 
-                if !is_sampler {
-                    if let Some(evicted) = self.cache.add(&texture) {
-                        self.remove_texture_from_cache(&evicted);
-                    }
+                if is_sampler {
+                    self.track_sampled_texture(&texture);
+                } else if let Some(evicted) = self.cache.add(&texture) {
+                    self.remove_texture_from_cache(&evicted);
                 }
                 self.add_to_index(&texture);
                 return Some(texture);
@@ -845,7 +1052,9 @@ impl<R: Renderer> TextureCache<R> {
             let mut set_data =
                 is_sampler || overlaps.is_empty() || flags.contains(TextureSearchFlags::FOR_COPY);
             let mut to_evict: Vec<usize> = Vec::new();
+            let mut to_clear_modified: Vec<usize> = Vec::new();
             let mut to_remove_from_pools: Vec<usize> = Vec::new();
+            let retain_transient_aliases = overlaps.len() <= 32;
             for (idx, (overlap, &(rev_compat, _, _))) in
                 overlaps.iter().zip(rev_info.iter()).enumerate()
             {
@@ -862,7 +1071,18 @@ impl<R: Renderer> TextureCache<R> {
                         overlap_in_cache && !cpu_modified && overlap.always_flush_on_overlap();
                     set_data |= cpu_modified || flush;
                     if overlap_in_cache && !overlap.is_actively_bound() {
-                        to_evict.push(idx);
+                        // Keep a small working set of CPU-unmodified GPU-only
+                        // transient pool aliases (e.g. shadow maps and G-buffer
+                        // targets sharing one NVN2 alias heap) alive in the
+                        // auto-delete cache so ping-ponging passes don't destroy
+                        // and re-upload 64 MiB textures every frame. Clear their
+                        // GPU-modified flag below so superseded aliases can never
+                        // flush stale bytes over the newly created texture.
+                        if cpu_modified || flush || !retain_transient_aliases {
+                            to_evict.push(idx);
+                        } else {
+                            to_clear_modified.push(idx);
+                        }
                     }
                 }
                 // Mirrors C# `TextureCache.FindOrCreateTexture` lines 1045-1057:
@@ -923,6 +1143,12 @@ impl<R: Renderer> TextureCache<R> {
                     self.remove_texture_from_cache(overlap);
                 }
             }
+            for idx in to_clear_modified {
+                if linked_indices.contains(&idx) {
+                    continue;
+                }
+                overlaps[idx].with_group(TextureGroup::clear_modified_all);
+            }
             for idx in to_remove_from_pools {
                 if !linked_indices.contains(&idx) {
                     overlaps[idx].remove_from_pools();
@@ -933,10 +1159,10 @@ impl<R: Renderer> TextureCache<R> {
                 texture.synchronize_full();
             }
 
-            if !is_sampler {
-                if let Some(evicted) = self.cache.add(&texture) {
-                    self.remove_texture_from_cache(&evicted);
-                }
+            if is_sampler {
+                self.track_sampled_texture(&texture);
+            } else if let Some(evicted) = self.cache.add(&texture) {
+                self.remove_texture_from_cache(&evicted);
             }
             self.add_to_index(&texture);
             return Some(texture);
@@ -959,16 +1185,33 @@ impl<R: Renderer> TextureCache<R> {
             texture.synchronize_memory();
         }
 
-        // Sampler textures are owned by the texture pool; all others by the
+        // Sampler textures are owned by the texture pool (with bounded VRAM
+        // pressure tracking for non-bindless stale textures); all others by the
         // automatic-deletion cache.
-        if !is_sampler {
-            if let Some(evicted) = self.cache.add(&texture) {
-                self.remove_texture_from_cache(&evicted);
-            }
+        if is_sampler {
+            self.track_sampled_texture(&texture);
+        } else if let Some(evicted) = self.cache.add(&texture) {
+            self.remove_texture_from_cache(&evicted);
         }
         self.add_to_index(&texture);
 
         Some(texture)
+    }
+
+    /// Returns `true` if any live cached texture overlaps `[address, address + size)`.
+    #[must_use]
+    pub fn has_overlap_range(&self, address: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let mut found = false;
+        self.textures
+            .for_each_overlap_range(address, size, |cached| {
+                if !cached.texture.is_disposed() {
+                    found = true;
+                }
+            });
+        found
     }
 
     /// Flush GPU-modified textures overlapping `[address, address + size)` back
@@ -980,6 +1223,38 @@ impl<R: Renderer> TextureCache<R> {
         self.textures
             .for_each_overlap_range(address, size, |cached| {
                 if !cached.texture.is_disposed() {
+                    cached.texture.flush_if_modified();
+                }
+            });
+    }
+
+    /// Flush ONLY GPU-modified textures that *partially* overlap
+    /// `[address, address + size)` (extending outside the overwritten region),
+    /// skipping any texture completely enclosed within `[address, address + size)`
+    /// because all of its texels are about to be overwritten and invalidated.
+    pub fn flush_partially_overlapping_range(&self, address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let write_end = address.saturating_add(size);
+        self.textures
+            .for_each_overlap_range(address, size, |cached| {
+                if cached.texture.is_disposed() {
+                    return;
+                }
+                let range = cached.texture.range();
+                let mut fully_enclosed = range.count() > 0;
+                for i in 0..range.count() {
+                    let sub = range.get_sub_range(i);
+                    let sub_start = ryujinx_memory::range::AddressRange::address(&sub);
+                    let sub_end =
+                        sub_start.saturating_add(ryujinx_memory::range::AddressRange::size(&sub));
+                    if sub_start < address || sub_end > write_end {
+                        fully_enclosed = false;
+                        break;
+                    }
+                }
+                if !fully_enclosed {
                     cached.texture.flush_if_modified();
                 }
             });
@@ -1123,14 +1398,20 @@ impl<R: Renderer> TextureCache<R> {
             ..TextureInfo::default()
         };
         let size_info = info.calculate_size_info(0);
+        let map_stamp =
+            memory_manager.snapshot_va_mapping_stamp(gpu_va, size_info.total_size as u64);
         let range = memory_manager.get_physical_regions(gpu_va, size_info.total_size as u64);
-        self.find_or_create_texture(
+        let tex = self.find_or_create_texture(
             address,
             info,
             TextureSearchFlags::FOR_COPY | TextureSearchFlags::DISCARD_DATA,
             Some(range),
             0,
-        )
+        )?;
+        if tex.info().gpu_address == gpu_va && !tex.changed_mapping() {
+            tex.set_va_mapping_stamp(map_stamp);
+        }
+        Some(tex)
     }
 
     /// Whether the parent GPU context is running Switch 2 Ampere (`GA10B`) classes.
@@ -1206,12 +1487,106 @@ impl<R: Renderer> TextureCache<R> {
             return None;
         }
         let size_info = info.calculate_size_info(0);
+        let map_stamp =
+            memory_manager.snapshot_va_mapping_stamp(info.gpu_address, size_info.total_size as u64);
         let range =
             memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
 
         let texture = self.find_or_create_texture(cpu_va, info, flags, Some(range), 0)?;
-        texture.synchronize_memory();
+        if texture.info().gpu_address == info.gpu_address && !texture.changed_mapping() {
+            texture.set_va_mapping_stamp(map_stamp);
+        }
+        if !params.skip_sync {
+            texture.synchronize_memory();
+        }
         Some(texture)
+    }
+
+    /// Find an already-cached single-level, single-layer uncompressed color 2D
+    /// texture at `copy_texture.address + offset` whose memory layout,
+    /// dimensions, and `bytes_per_pixel` match `format_info` even when the
+    /// format differs (e.g. `R8G8B8A8Srgb` or `R11G11B10Float` copied bitwise
+    /// via the 2D engine as raw `R8G8B8A8Unorm`).
+    ///
+    /// Keeping raw bitwise 2D copies on the GPU via `vkCmdCopyImage` avoids
+    /// synchronous CPU readback stalls and multi-gigabyte re-uploads.
+    #[must_use]
+    pub fn find_same_bpp_texture_for_copy(
+        &self,
+        memory_manager: &crate::memory::MemoryManager,
+        copy_texture: &TwodTexture,
+        offset: u64,
+        format_info: FormatInfo,
+        size_hint_width: i32,
+        skip_sync: bool,
+    ) -> Option<Arc<Texture<R>>> {
+        if format_info.is_compressed() || format_info.format.is_depth_or_stencil() {
+            return None;
+        }
+        let gpu_va = copy_texture.address.pack().wrapping_add(offset);
+        let cpu_va = memory_manager.translate(gpu_va);
+        if cpu_va == crate::memory::PTE_UNMAPPED {
+            return None;
+        }
+        let gob_y = copy_texture.memory_layout.unpack_gob_blocks_in_y() as i32;
+        let gob_z = copy_texture.memory_layout.unpack_gob_blocks_in_z() as i32;
+        let is_linear = bool::from(copy_texture.linear_layout);
+        let bpp = i32::from(format_info.bytes_per_pixel);
+        let raw_w = if is_linear {
+            copy_texture.stride / bpp.max(1)
+        } else {
+            copy_texture.width
+        };
+        let want_w = get_minimum_width_in_gob(raw_w, size_hint_width, bpp, is_linear);
+        let want_h = copy_texture.height;
+
+        let mut best: Option<Arc<Texture<R>>> = None;
+        let mut best_key: (bool, i64) = (false, i64::MIN);
+        self.textures
+            .for_each_overlap_range(cpu_va, 1, |candidate| {
+                let tex = &candidate.texture;
+                if tex.is_disposed() {
+                    return;
+                }
+                if tex.range().base_address() != cpu_va {
+                    return;
+                }
+                let info = tex.info();
+                if info.target != Target::Texture2D
+                    || info.levels < 1
+                    || info.get_slices() != 1
+                    || info.samples() != 1
+                    || info.is_linear != is_linear
+                    || info.width != want_w
+                    || info.height != want_h
+                    || info.format_info.is_compressed()
+                    || info.format_info.format.is_depth_or_stencil()
+                    || info.format_info.bytes_per_pixel != format_info.bytes_per_pixel
+                {
+                    return;
+                }
+                if is_linear {
+                    if info.stride != copy_texture.stride {
+                        return;
+                    }
+                } else if info.gob_blocks_in_y != gob_y || info.gob_blocks_in_z != gob_z {
+                    return;
+                }
+                let gpu_mod = tex.is_gpu_modified();
+                let seq = tex.with_group(TextureGroup::modified_sequence).unwrap_or(0);
+                let key = (gpu_mod, seq);
+                if best.is_none() || key > best_key {
+                    best_key = key;
+                    best = Some(Arc::clone(tex));
+                }
+            });
+
+        if !skip_sync {
+            if let Some(ref tex) = best {
+                tex.synchronize_memory();
+            }
+        }
+        best
     }
 
     /// Remove a texture from the range index (not from the deletion cache).
@@ -1513,6 +1888,7 @@ mod tests {
             should_create: true,
             prefer_scaling: false,
             size_hint_width: 64,
+            skip_sync: false,
         };
 
         let mut cache = make_cache();

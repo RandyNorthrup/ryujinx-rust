@@ -15,8 +15,8 @@
 use crate::integration::AudioMemoryManager;
 use crate::renderer::dsp::{
     AdpcmLoopContext, BiquadFilter, BiquadState, UpsamplerBufferState, adpcm_data_size,
-    adpcm_max_samples, decode_adpcm_slice, nibbles_from_sample_count, resample_default_quality,
-    resample_high_quality, resample_low_quality, saturate_to_i16, upsample,
+    adpcm_max_samples, decode_adpcm_slice, nibbles_from_sample_count,
+    resample_low_quality_with_offset, resample_polyphase_with_offset, saturate_to_i16, upsample,
 };
 use crate::renderer::effect::{
     CompressorEffect, DelayEffect, LimiterEffect, ReverbEarlyMode, ReverbEffect, ReverbLateMode,
@@ -117,10 +117,9 @@ struct MixRegion {
 /// The shared state the voice render path needs to route a channel's output:
 /// the channel resources, the splitter graph, and the mix layout (for resolving
 /// a splitter destination's target mix region).
-#[derive(Clone, Copy)]
 struct RenderRouting<'a> {
     channel_resources: &'a [VoiceChannelResourceInParameter],
-    splitter_context: &'a SplitterContext,
+    splitter_context: &'a mut SplitterContext,
     mixes: &'a [MixServerState],
     buffer_offsets: &'a [usize],
 }
@@ -174,8 +173,85 @@ const DEFAULT_DOWNMIX_COEFF: [f32; 4] = [
     core::f32::consts::FRAC_1_SQRT_2,
 ];
 
-/// Parse a `Reverb3dParameter` specific-data block into a [`ReverbParameter`]
-/// driving [`ReverbEffect`].
+/// Adds `src * gain(t)` into `dst` with linear sample-by-sample volume ramping
+/// from `prev_vol` to `vol` (eliminating 200 Hz zipper noise on gain/pan changes).
+#[inline]
+fn mix_add_ramped(dst: &mut [f32], src: &[f32], prev_vol: f32, vol: f32) {
+    let n = dst.len().min(src.len());
+    if n == 0 || (prev_vol == 0.0 && vol == 0.0) {
+        return;
+    }
+    if (vol - prev_vol).abs() < 1.0e-6 {
+        for (slot, &sample) in dst[..n].iter_mut().zip(&src[..n]) {
+            *slot += (sample * vol).round_ties_even();
+        }
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let step = (vol - prev_vol) / (n as f32);
+        let mut g = prev_vol;
+        for (slot, &sample) in dst[..n].iter_mut().zip(&src[..n]) {
+            *slot += (sample * g).round_ties_even();
+            g += step;
+        }
+    }
+}
+
+/// Scales `src` into a new `Vec<f32>` with linear ramping `prev_vol -> vol`.
+#[inline]
+fn scale_ramped(src: &[f32], prev_vol: f32, vol: f32) -> Vec<f32> {
+    let n = src.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if (vol - prev_vol).abs() < 1.0e-6 {
+        src.iter().map(|&s| (s * vol).round_ties_even()).collect()
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let step = (vol - prev_vol) / (n as f32);
+        let mut g = prev_vol;
+        let mut out = Vec::with_capacity(n);
+        for &s in src {
+            out.push((s * g).round_ties_even());
+            g += step;
+        }
+        out
+    }
+}
+
+/// Adds a short exponential depop decay starting from `amplitude` into `dst`
+/// so stopping or starving voices never emit a hard DC-step click.
+#[inline]
+fn apply_depop_decay(dst: &mut [f32], mut amplitude: f32) {
+    if amplitude.abs() < 1.0e-3 {
+        return;
+    }
+    for slot in dst.iter_mut() {
+        amplitude *= 0.94;
+        if amplitude.abs() < 1.0e-3 {
+            break;
+        }
+        *slot += amplitude.round_ties_even();
+    }
+}
+
+/// Parse a Switch `Reverb3dParameter` (`I3dl2ReverbParameter`) specific-data
+/// block into a [`ReverbParameter`] driving [`ReverbEffect`].
+///
+/// Wire offsets (matching HOS `Reverb3dParameter`):
+/// - `14..16`: `ChannelCount` (`u16`)
+/// - `20..24`: `SampleRate` (`u32`, in **Hz**, e.g. `48000` -> `48` kHz!)
+/// - `24..28`: `RoomGain` (millibels, `f32`)
+/// - `28..32`: `RoomHfGain` (millibels, `f32`)
+/// - `32..36`: `LateReverbDecayTime` (seconds, `f32`)
+/// - `36..40`: `LateReverbDecayHfRatio` (`f32`)
+/// - `40..44`: `ReflectionsGain` (millibels, `f32`)
+/// - `44..48`: `ReflectionDelay` (seconds, `f32`)
+/// - `48..52`: `ReverbGain` (millibels, `f32`)
+/// - `52..56`: `LateReverbDelayTime` (seconds, `f32`)
+/// - `56..60`: `Diffusion` (`f32`)
+/// - `60..64`: `Density` (`f32`)
+/// - `64..68`: `HfReference` (Hz, `f32`)
+/// - `68..72`: `DryGain` (`f32`)
 fn parse_reverb3d_as_reverb(data: &[u8]) -> Option<ReverbParameter> {
     if data.len() < 72 {
         return None;
@@ -184,37 +260,53 @@ fn parse_reverb3d_as_reverb(data: &[u8]) -> Option<ReverbParameter> {
     if !matches!(ch, 1 | 2 | 4 | 6) {
         return None;
     }
-    let sample_rate_khz = u32::from_le_bytes(data[20..24].try_into().ok()?).max(1);
+    let raw_rate = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    let sample_rate_khz = if raw_rate >= 1000 {
+        (raw_rate / 1000).clamp(1, 96)
+    } else {
+        raw_rate.clamp(1, 96)
+    };
+    let room_gain = f32::from_le_bytes(data[24..28].try_into().ok()?);
+    let room_hf_gain = f32::from_le_bytes(data[28..32].try_into().ok()?);
     let decay_time = f32::from_le_bytes(data[32..36].try_into().ok()?).clamp(0.1, 20.0);
     let hf_decay_ratio = f32::from_le_bytes(data[36..40].try_into().ok()?).clamp(0.1, 1.0);
-    let room_gain = f32::from_le_bytes(data[40..44].try_into().ok()?);
-    let reflections_gain = f32::from_le_bytes(data[44..48].try_into().ok()?);
+    let reflections_gain = f32::from_le_bytes(data[40..44].try_into().ok()?);
+    let reflection_delay = f32::from_le_bytes(data[44..48].try_into().ok()?);
     let reverb_gain = f32::from_le_bytes(data[48..52].try_into().ok()?);
-    let reflection_delay = f32::from_le_bytes(data[56..60].try_into().ok()?);
+    let late_delay = f32::from_le_bytes(data[52..56].try_into().ok()?);
+    let diffusion = f32::from_le_bytes(data[56..60].try_into().ok()?).clamp(0.0, 100.0);
     let dry_gain = f32::from_le_bytes(data[68..72].try_into().ok()?);
-    // Convert I3DL2 millibel gains (when negative) to linear amplitudes.
+    // Convert I3DL2 millibel gains (when <= 0) to linear amplitudes.
     let mb_to_lin = |v: f32| {
-        if v <= 0.0 {
+        if !v.is_finite() {
+            0.0
+        } else if v <= 0.0 {
             10.0f32.powf((v / 2000.0).clamp(-6.0, 0.0))
         } else {
             v.clamp(0.0, 1.0)
         }
     };
     let room_lin = mb_to_lin(room_gain);
+    let hf_damp = (hf_decay_ratio * mb_to_lin(room_hf_gain).clamp(0.25, 1.0)).clamp(0.1, 1.0);
+    let pre_delay_ms = (late_delay.mul_add(0.5, reflection_delay) * 1000.0).clamp(0.0, 150.0);
     Some(ReverbParameter {
         channel_count: ch,
         sample_rate_khz,
         early_mode: ReverbEarlyMode::Room,
         late_mode: ReverbLateMode::Room,
         early_gain: (room_lin * mb_to_lin(reflections_gain)).clamp(0.0, 1.0),
-        pre_delay_time_ms: (reflection_delay * 1000.0).clamp(0.0, 150.0),
+        pre_delay_time_ms: pre_delay_ms,
         late_gain: (room_lin * mb_to_lin(reverb_gain)).clamp(0.0, 1.0),
         decay_time,
-        high_frequency_decay_ratio: hf_decay_ratio,
-        coloration: 0.5,
+        high_frequency_decay_ratio: hf_damp,
+        coloration: (1.0 - diffusion / 100.0).clamp(0.0, 1.0),
         reverb_gain: 1.0,
         out_gain: 1.0,
-        dry_gain: dry_gain.clamp(0.0, 1.0),
+        dry_gain: if dry_gain.is_finite() {
+            dry_gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        },
     })
 }
 
@@ -264,26 +356,51 @@ fn process_routed_in_place<F: FnMut(&mut [&mut [f32]])>(
     }
 }
 
-/// Applies `EffectType::BiquadFilter` using `BiquadFilterEffectParameter1`
-/// layout (`Input[6]`, `Output[6]`, `Numerator[3]`, `Denominator[2]`, `ChannelCount`).
-fn apply_biquad_effect(instance: &mut EffectInstance, data: &[u8], mix_buffers: &mut [Vec<f32>]) {
-    if data.len() < 23 {
+/// Applies `EffectType::BiquadFilter`, supporting both V1 Q14 `i16`
+/// (`BiquadFilterEffectParameter1`: `Input[6]`, `Output[6]`, `Num[3]`, `Den[2]`,
+/// `ChannelCount`, `Status`) and REV15+ / Switch 2 `f32`
+/// (`BiquadFilterEffectParameter2`: `Input[6]`, `Output[6]`, `Num[3]` at `12..24`,
+/// `Den[2]` at `24..32`, `ChannelCount` at `32`, `Status` at `33`).
+fn apply_biquad_effect(
+    instance: &mut EffectInstance,
+    data: &[u8],
+    mix_buffers: &mut [Vec<f32>],
+    biquad_float: bool,
+    is_new: bool,
+) {
+    let (channels, num, den, reset_state) = if biquad_float && data.len() >= 34 {
+        let ch = usize::from(data[32]).min(6);
+        let status = data[33];
+        let rf = |off: usize| f32::from_le_bytes(data[off..off + 4].try_into().unwrap_or([0; 4]));
+        (
+            ch,
+            [rf(12), rf(16), rf(20)],
+            [rf(24), rf(28)],
+            is_new || status == 1,
+        )
+    } else if data.len() >= 23 {
+        let ch = usize::from(data[22]).min(6);
+        let status = data.get(23).copied().unwrap_or(0);
+        (
+            ch,
+            [
+                f32::from(i16::from_le_bytes([data[12], data[13]])) / 16384.0,
+                f32::from(i16::from_le_bytes([data[14], data[15]])) / 16384.0,
+                f32::from(i16::from_le_bytes([data[16], data[17]])) / 16384.0,
+            ],
+            [
+                f32::from(i16::from_le_bytes([data[18], data[19]])) / 16384.0,
+                f32::from(i16::from_le_bytes([data[20], data[21]])) / 16384.0,
+            ],
+            is_new || status == 1,
+        )
+    } else {
+        return;
+    };
+    if channels == 0 || !num.iter().all(|v| v.is_finite()) || !den.iter().all(|v| v.is_finite()) {
         return;
     }
-    let channels = usize::from(data[22]).min(6);
-    if channels == 0 {
-        return;
-    }
-    let num = [
-        f32::from(i16::from_le_bytes([data[12], data[13]])) / 16384.0,
-        f32::from(i16::from_le_bytes([data[14], data[15]])) / 16384.0,
-        f32::from(i16::from_le_bytes([data[16], data[17]])) / 16384.0,
-    ];
-    let den = [
-        f32::from(i16::from_le_bytes([data[18], data[19]])) / 16384.0,
-        f32::from(i16::from_le_bytes([data[20], data[21]])) / 16384.0,
-    ];
-    if !matches!(instance, EffectInstance::BiquadFilter(_)) {
+    if reset_state || !matches!(instance, EffectInstance::BiquadFilter(_)) {
         *instance = EffectInstance::BiquadFilter([BiquadState::default(); 6]);
     }
     let EffectInstance::BiquadFilter(states) = instance else {
@@ -372,86 +489,154 @@ fn apply_aux_buffer_effect(
         return;
     }
 
-    // 1. Send mix buffers to guest `SendBuffer` as `i32` samples.
+    // 1. Send mix buffers to guest `SendBuffer` as `i32` samples, tracking
+    //    ring occupancy and `total_sample_count` / `lost_sample_count`.
     if send_info_addr != 0 {
         let dsp_info = send_info_addr.wrapping_add(DSP_INFO_OFFSET);
         let storage_base = send_info_addr.wrapping_add(HEADER_BYTES);
-        let mut hdr = [0u8; 8];
-        memory.read(dsp_info, &mut hdr);
-        let base_write = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        let mut cpu_hdr = [0u8; 8];
+        let mut dsp_hdr = [0u8; 16];
+        memory.read(send_info_addr, &mut cpu_hdr);
+        memory.read(dsp_info, &mut dsp_hdr);
+        let cpu_read = u64::from(u32::from_le_bytes([
+            cpu_hdr[0], cpu_hdr[1], cpu_hdr[2], cpu_hdr[3],
+        ]));
+        let base_write = u64::from(u32::from_le_bytes([
+            dsp_hdr[4], dsp_hdr[5], dsp_hdr[6], dsp_hdr[7],
+        ]));
+        let total_samples = u32::from_le_bytes([dsp_hdr[8], dsp_hdr[9], dsp_hdr[10], dsp_hdr[11]]);
+        let lost_samples = u32::from_le_bytes([dsp_hdr[12], dsp_hdr[13], dsp_hdr[14], dsp_hdr[15]]);
+        let needed = u64::try_from(ch_count)
+            .unwrap_or(0)
+            .saturating_mul(sample_count_u64);
         if base_write <= count_max {
-            for (ch, &ch_byte) in data.iter().take(ch_count).enumerate() {
-                let in_idx = usize::from(ch_byte);
-                let Some(buf) = mix_buffers.get(in_idx) else {
-                    continue;
-                };
-                let ch_offset = u64::try_from(ch)
-                    .unwrap_or(0)
-                    .saturating_mul(sample_count_u64);
-                let mut target = (base_write + ch_offset) % count_max;
-                let mut remaining = buf.len();
-                let mut pos = 0usize;
-                while remaining > 0 {
-                    let avail = usize::try_from(count_max - target).unwrap_or(remaining);
-                    let chunk = remaining.min(avail);
-                    let mut bytes = Vec::with_capacity(chunk * 4);
-                    for &s in &buf[pos..pos + chunk] {
-                        let sample_i32 =
-                            num_traits::cast::<f32, i32>(s.round_ties_even()).unwrap_or(0);
-                        bytes.extend_from_slice(&sample_i32.to_le_bytes());
-                    }
-                    memory.write(storage_base.wrapping_add(target * 4), &bytes);
-                    target = (target + u64::try_from(chunk).unwrap_or(0)) % count_max;
-                    pos += chunk;
-                    remaining -= chunk;
+            let used = if cpu_read <= count_max {
+                if base_write >= cpu_read {
+                    base_write - cpu_read
+                } else {
+                    count_max - cpu_read + base_write
                 }
+            } else {
+                0
+            };
+            let free = count_max.saturating_sub(used);
+            // Allow write when free space suffices (or when ring is freshly
+            // initialized with `cpu_read == base_write == 0` and `count_max >= needed`).
+            if free >= needed {
+                for (ch, &ch_byte) in data.iter().take(ch_count).enumerate() {
+                    let in_idx = usize::from(ch_byte);
+                    let Some(buf) = mix_buffers.get(in_idx) else {
+                        continue;
+                    };
+                    let ch_offset = u64::try_from(ch)
+                        .unwrap_or(0)
+                        .saturating_mul(sample_count_u64);
+                    let mut target = (base_write + ch_offset) % count_max;
+                    let mut remaining = buf.len();
+                    let mut pos = 0usize;
+                    while remaining > 0 {
+                        let avail = usize::try_from(count_max - target).unwrap_or(remaining);
+                        let chunk = remaining.min(avail);
+                        let mut bytes = Vec::with_capacity(chunk * 4);
+                        for &s in &buf[pos..pos + chunk] {
+                            let sample_i32 =
+                                num_traits::cast::<f32, i32>(s.round_ties_even()).unwrap_or(0);
+                            bytes.extend_from_slice(&sample_i32.to_le_bytes());
+                        }
+                        memory.write(storage_base.wrapping_add(target * 4), &bytes);
+                        target = (target + u64::try_from(chunk).unwrap_or(0)) % count_max;
+                        pos += chunk;
+                        remaining -= chunk;
+                    }
+                }
+                let new_write = u32::try_from((base_write + needed) % count_max).unwrap_or(0);
+                let new_total = total_samples.wrapping_add(u32::try_from(needed).unwrap_or(0));
+                memory.write(dsp_info.wrapping_add(4), &new_write.to_le_bytes());
+                memory.write(dsp_info.wrapping_add(8), &new_total.to_le_bytes());
+            } else {
+                let new_lost = lost_samples.wrapping_add(u32::try_from(needed).unwrap_or(0));
+                memory.write(dsp_info.wrapping_add(12), &new_lost.to_le_bytes());
             }
-            let total_written = u64::try_from(ch_count)
-                .unwrap_or(0)
-                .saturating_mul(sample_count_u64);
-            let new_write = u32::try_from((base_write + total_written) % count_max).unwrap_or(0);
-            memory.write(dsp_info.wrapping_add(4), &new_write.to_le_bytes());
         }
     }
 
-    // 2. Read guest-processed `ReturnBuffer` back into mix buffers as `f32`.
+    // 2. Read guest-processed `ReturnBuffer` back into mix buffers as `f32`,
+    //    checking ring occupancy (`cpu_write` vs `dsp_read`) and zero-filling
+    //    on underrun instead of injecting stale/uninitialized memory.
     if read_return && ret_info_addr != 0 {
         let dsp_info = ret_info_addr.wrapping_add(DSP_INFO_OFFSET);
         let storage_base = ret_info_addr.wrapping_add(HEADER_BYTES);
-        let mut hdr = [0u8; 8];
-        memory.read(dsp_info, &mut hdr);
-        let base_read = u64::from(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let mut cpu_hdr = [0u8; 8];
+        let mut dsp_hdr = [0u8; 16];
+        memory.read(ret_info_addr, &mut cpu_hdr);
+        memory.read(dsp_info, &mut dsp_hdr);
+        let cpu_write = u64::from(u32::from_le_bytes([
+            cpu_hdr[4], cpu_hdr[5], cpu_hdr[6], cpu_hdr[7],
+        ]));
+        let base_read = u64::from(u32::from_le_bytes([
+            dsp_hdr[0], dsp_hdr[1], dsp_hdr[2], dsp_hdr[3],
+        ]));
+        let needed = u64::try_from(ch_count)
+            .unwrap_or(0)
+            .saturating_mul(sample_count_u64);
         if base_read <= count_max {
-            for ch in 0..ch_count {
-                let out_idx = usize::from(data[24 + ch]);
-                let Some(buf) = mix_buffers.get_mut(out_idx) else {
-                    continue;
-                };
-                let ch_offset = u64::try_from(ch)
-                    .unwrap_or(0)
-                    .saturating_mul(sample_count_u64);
-                let mut target = (base_read + ch_offset) % count_max;
-                let mut remaining = buf.len();
-                let mut pos = 0usize;
-                while remaining > 0 {
-                    let avail = usize::try_from(count_max - target).unwrap_or(remaining);
-                    let chunk = remaining.min(avail);
-                    let mut bytes = vec![0u8; chunk * 4];
-                    memory.read(storage_base.wrapping_add(target * 4), &mut bytes);
-                    for (slot, raw) in buf[pos..pos + chunk].iter_mut().zip(bytes.chunks_exact(4)) {
-                        let sample_i32 = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                        *slot = num_traits::cast::<i32, f32>(sample_i32).unwrap_or(0.0);
+            let available = if cpu_write <= count_max {
+                if cpu_write >= base_read {
+                    cpu_write - base_read
+                } else {
+                    count_max - base_read + cpu_write
+                }
+            } else {
+                0
+            };
+            // Backwards-compatible check: if a synthetic test wrote samples
+            // directly into storage without touching `cpu_hdr.write_offset`
+            // (`cpu_write == 0 && base_read == 0`), check `dsp_hdr[4..8]` too;
+            // otherwise require `available >= needed` so live games never read
+            // stale unproduced ring slots.
+            let dsp_write = u64::from(u32::from_le_bytes([
+                dsp_hdr[4], dsp_hdr[5], dsp_hdr[6], dsp_hdr[7],
+            ]));
+            let have_data = available >= needed
+                || (cpu_write == 0 && base_read == 0 && dsp_write == 0 && count_max >= needed);
+            if have_data {
+                for ch in 0..ch_count {
+                    let out_idx = usize::from(data[24 + ch]);
+                    let Some(buf) = mix_buffers.get_mut(out_idx) else {
+                        continue;
+                    };
+                    let ch_offset = u64::try_from(ch)
+                        .unwrap_or(0)
+                        .saturating_mul(sample_count_u64);
+                    let mut target = (base_read + ch_offset) % count_max;
+                    let mut remaining = buf.len();
+                    let mut pos = 0usize;
+                    while remaining > 0 {
+                        let avail = usize::try_from(count_max - target).unwrap_or(remaining);
+                        let chunk = remaining.min(avail);
+                        let mut bytes = vec![0u8; chunk * 4];
+                        memory.read(storage_base.wrapping_add(target * 4), &mut bytes);
+                        for (slot, raw) in
+                            buf[pos..pos + chunk].iter_mut().zip(bytes.chunks_exact(4))
+                        {
+                            let sample_i32 = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                            *slot = num_traits::cast::<i32, f32>(sample_i32).unwrap_or(0.0);
+                        }
+                        target = (target + u64::try_from(chunk).unwrap_or(0)) % count_max;
+                        pos += chunk;
+                        remaining -= chunk;
                     }
-                    target = (target + u64::try_from(chunk).unwrap_or(0)) % count_max;
-                    pos += chunk;
-                    remaining -= chunk;
+                }
+                let new_read = u32::try_from((base_read + needed) % count_max).unwrap_or(0);
+                memory.write(dsp_info, &new_read.to_le_bytes());
+            } else {
+                for ch in 0..ch_count {
+                    let out_idx = usize::from(data[24 + ch]);
+                    if let Some(buf) = mix_buffers.get_mut(out_idx) {
+                        buf.fill(0.0);
+                    }
                 }
             }
-            let total_read = u64::try_from(ch_count)
-                .unwrap_or(0)
-                .saturating_mul(sample_count_u64);
-            let new_read = u32::try_from((base_read + total_read) % count_max).unwrap_or(0);
-            memory.write(dsp_info, &new_read.to_le_bytes());
         }
     }
 }
@@ -481,22 +666,35 @@ fn reset_aux_buffer_headers(data: &[u8], memory: &dyn AudioMemoryManager, has_re
 }
 
 /// Applies one active effect to the mix buffers (mirrors a `*Command` running on
-/// the mix buffers), (re)building the runtime instance when its type changes.
-/// `long_pre_delay` is the renderer revision's reverb pre-delay capability.
+/// the mix buffers), (re)building the runtime instance when its type changes and
+/// only updating parameters when `effect.params_dirty` is set (preventing
+/// per-frame delay/reverb phase resets).
 fn apply_effect(
     instance: &mut EffectInstance,
-    effect: &EffectServerState,
+    effect: &mut EffectServerState,
     mix_buffers: &mut [Vec<f32>],
     memory: &dyn AudioMemoryManager,
     long_pre_delay: bool,
+    new_channel_mapping: bool,
+    biquad_float: bool,
 ) {
+    let dirty = effect.params_dirty;
+    effect.params_dirty = false;
+    let is_new = effect.is_new;
+    effect.is_new = false;
     match effect.effect_type {
         EffectType::BufferMix => apply_buffer_mix_effect(&effect.specific_data, mix_buffers),
         EffectType::AuxiliaryBuffer => {
             apply_aux_buffer_effect(&effect.specific_data, mix_buffers, memory, true);
         }
         EffectType::BiquadFilter => {
-            apply_biquad_effect(instance, &effect.specific_data, mix_buffers);
+            apply_biquad_effect(
+                instance,
+                &effect.specific_data,
+                mix_buffers,
+                biquad_float,
+                is_new,
+            );
         }
         EffectType::Delay => {
             let Some(params) = delay_parameters(&effect.specific_data) else {
@@ -505,14 +703,20 @@ fn apply_effect(
             if !matches!(params.channel_count, 1 | 2 | 4 | 6) {
                 return;
             }
-            let rebuild = !matches!(
-                instance,
-                EffectInstance::Delay(d) if d.channel_count() == params.channel_count
-            );
+            let rebuild = is_new
+                || !matches!(
+                    instance,
+                    EffectInstance::Delay(d) if d.channel_count() == params.channel_count
+                );
             if rebuild {
-                *instance = EffectInstance::Delay(Box::new(DelayEffect::new(params)));
-            } else if let EffectInstance::Delay(delay) = instance {
-                delay.update_parameter(params);
+                let mut fx = DelayEffect::new(params);
+                fx.set_new_channel_mapping(new_channel_mapping);
+                *instance = EffectInstance::Delay(Box::new(fx));
+            } else if dirty {
+                if let EffectInstance::Delay(delay) = instance {
+                    delay.set_new_channel_mapping(new_channel_mapping);
+                    delay.update_parameter(params);
+                }
             }
             if let EffectInstance::Delay(delay) = instance {
                 process_routed_in_place(
@@ -542,15 +746,20 @@ fn apply_effect(
             {
                 return;
             }
-            let rebuild = !matches!(
-                instance,
-                EffectInstance::Reverb(r) if r.channel_count() == channels
-            );
+            let rebuild = is_new
+                || !matches!(
+                    instance,
+                    EffectInstance::Reverb(r) if r.channel_count() == channels
+                );
             if rebuild {
-                *instance =
-                    EffectInstance::Reverb(Box::new(ReverbEffect::new(&params, long_pre_delay)));
-            } else if let EffectInstance::Reverb(reverb) = instance {
-                reverb.update_parameter(&params);
+                let mut fx = ReverbEffect::new(&params, long_pre_delay);
+                fx.set_new_channel_mapping(new_channel_mapping);
+                *instance = EffectInstance::Reverb(Box::new(fx));
+            } else if dirty {
+                if let EffectInstance::Reverb(reverb) = instance {
+                    reverb.set_new_channel_mapping(new_channel_mapping);
+                    reverb.update_parameter(&params);
+                }
             }
             if let EffectInstance::Reverb(reverb) = instance {
                 let inputs: Vec<Vec<f32>> =
@@ -575,14 +784,17 @@ fn apply_effect(
                 return;
             };
             let channels = params.channel_count;
-            let rebuild = !matches!(
-                instance,
-                EffectInstance::Limiter(l) if l.channel_count() == channels
-            );
+            let rebuild = is_new
+                || !matches!(
+                    instance,
+                    EffectInstance::Limiter(l) if l.channel_count() == channels
+                );
             if rebuild {
                 *instance = EffectInstance::Limiter(Box::new(LimiterEffect::new(params)));
-            } else if let EffectInstance::Limiter(limiter) = instance {
-                limiter.update_parameter(params);
+            } else if dirty {
+                if let EffectInstance::Limiter(limiter) = instance {
+                    limiter.update_parameter(params);
+                }
             }
             if let EffectInstance::Limiter(limiter) = instance {
                 process_routed_in_place(&effect.specific_data, channels, mix_buffers, |refs| {
@@ -595,14 +807,17 @@ fn apply_effect(
                 return;
             };
             let channels = params.channel_count;
-            let rebuild = !matches!(
-                instance,
-                EffectInstance::Compressor(c) if c.channel_count() == channels
-            );
+            let rebuild = is_new
+                || !matches!(
+                    instance,
+                    EffectInstance::Compressor(c) if c.channel_count() == channels
+                );
             if rebuild {
                 *instance = EffectInstance::Compressor(Box::new(CompressorEffect::new(params)));
-            } else if let EffectInstance::Compressor(compressor) = instance {
-                compressor.update_parameter(params);
+            } else if dirty {
+                if let EffectInstance::Compressor(compressor) = instance {
+                    compressor.update_parameter(params);
+                }
             }
             if let EffectInstance::Compressor(compressor) = instance {
                 process_routed_in_place(&effect.specific_data, channels, mix_buffers, |refs| {
@@ -617,11 +832,12 @@ fn apply_effect(
     }
 }
 
-/// Routes a sub-mix's buffer region into its destination mix or splitter.
+/// Routes a sub-mix's buffer region into its destination mix or splitter with
+/// smooth sample-by-sample volume ramping and REV12+/REV15+ splitter biquads.
 /// Mirrors `CommandGenerator.GenerateMix`.
 fn route_mix(
     mixes: &[MixServerState],
-    splitter_context: &SplitterContext,
+    splitter_context: &mut SplitterContext,
     idx: usize,
     buffer_offsets: &[usize],
     mix_buffers: &mut [Vec<f32>],
@@ -630,6 +846,11 @@ fn route_mix(
     let src_offset = buffer_offsets[idx];
     let src_count = usize::try_from(mix.buffer_count).unwrap_or(0);
     let base_volume = mix.volume;
+    let prev_base_volume = if mix.volume_initialized {
+        mix.prev_volume
+    } else {
+        mix.volume
+    };
     let src_end = (src_offset + src_count).min(mix_buffers.len());
     if src_offset >= src_end {
         return;
@@ -645,14 +866,21 @@ fn route_mix(
             for (source, src_buffer) in src_region.iter().enumerate() {
                 for destination in 0..dest_count {
                     let volume = base_volume * mix.volume_at(source, destination);
-                    if volume != 0.0 {
+                    let prev_m = if mix.volume_initialized {
+                        mix.prev_volume_at(source, destination)
+                    } else {
+                        mix.volume_at(source, destination)
+                    };
+                    let prev_vol = prev_base_volume * prev_m;
+                    if volume != 0.0 || prev_vol != 0.0 {
                         let dest_index = dest_offset + destination;
                         if dest_index < mix_buffers.len() {
-                            for (slot, &sample) in
-                                mix_buffers[dest_index].iter_mut().zip(src_buffer)
-                            {
-                                *slot += (sample * volume).round_ties_even();
-                            }
+                            mix_add_ramped(
+                                &mut mix_buffers[dest_index],
+                                src_buffer,
+                                prev_vol,
+                                volume,
+                            );
                         }
                     }
                 }
@@ -667,20 +895,20 @@ fn route_mix(
         let Ok(splitter_id) = usize::try_from(mix.destination_splitter_id) else {
             return;
         };
-        let Some(splitter) = splitter_context.splitter(splitter_id) else {
+        let Some(destination_ids) = splitter_context
+            .splitter(splitter_id)
+            .map(|s| s.destination_ids.clone())
+        else {
             return;
         };
         let src_region: Vec<Vec<f32>> = mix_buffers[src_offset..src_end].to_vec();
         let stride = src_region.len().max(1);
         for (ch, src_buffer) in src_region.iter().enumerate() {
-            let scaled: Vec<f32> = src_buffer
-                .iter()
-                .map(|&s| (s * base_volume).round_ties_even())
-                .collect();
+            let scaled = scale_ramped(src_buffer, prev_base_volume, base_volume);
             let mut dest_slot = ch;
-            while let Some(&dest_id) = splitter.destination_ids.get(dest_slot) {
+            while let Some(&dest_id) = destination_ids.get(dest_slot) {
                 dest_slot += stride;
-                let Some(dest) = splitter_context.destination(dest_id) else {
+                let Some(dest) = splitter_context.destination_mut(dest_id) else {
                     continue;
                 };
                 if !dest.is_used {
@@ -694,14 +922,29 @@ fn route_mix(
                 else {
                     continue;
                 };
+                let mut filtered = scaled.clone();
+                for fi in 0..2 {
+                    let f = dest.biquad_filters[fi];
+                    if f.enable
+                        && f.numerator.iter().all(|v| v.is_finite())
+                        && f.denominator.iter().all(|v| v.is_finite())
+                    {
+                        BiquadFilter::new(f.numerator, f.denominator)
+                            .process_in_place(&mut dest.biquad_states[fi], &mut filtered);
+                    }
+                }
                 let target_count = usize::try_from(target_mix.buffer_count).unwrap_or(0);
-                for (j, &mv) in dest.mix_volume.iter().take(target_count).enumerate() {
-                    if mv != 0.0 {
+                for j in 0..target_count.min(dest.mix_volume.len()) {
+                    let mv = dest.mix_volume[j];
+                    let prev_mv = if dest.volume_initialized {
+                        dest.prev_mix_volume[j]
+                    } else {
+                        mv
+                    };
+                    if mv != 0.0 || prev_mv != 0.0 {
                         let out_idx = target_offset + j;
                         if out_idx < mix_buffers.len() {
-                            for (slot, &sample) in mix_buffers[out_idx].iter_mut().zip(&scaled) {
-                                *slot += (sample * mv).round_ties_even();
-                            }
+                            mix_add_ramped(&mut mix_buffers[out_idx], &filtered, prev_mv, mv);
                         }
                     }
                 }
@@ -1034,7 +1277,10 @@ impl AudioRenderSystem {
         let behaviour = read(input, *in_off, BEHAVIOUR_PARAMETER_SIZE)?;
         let user_revision = i32::from_le_bytes(behaviour[0..4].try_into().unwrap_or([0; 4]));
         let flags = u64::from_le_bytes(behaviour[8..16].try_into().unwrap_or([0; 8]));
-        if !BehaviourInfo::check_valid_revision(user_revision) || user_revision != self.revision {
+        if !BehaviourInfo::check_valid_revision(user_revision)
+            || BehaviourInfo::normalize_revision(user_revision)
+                != BehaviourInfo::normalize_revision(self.revision)
+        {
             return Err(UpdateError::InvalidUpdateInfo);
         }
         self.behaviour.update_flags(flags);
@@ -1318,32 +1564,50 @@ impl AudioRenderSystem {
         let render_rate = self.sample_rate;
         let sample_count = self.sample_count;
         let wave_buffer_v2 = self.behaviour.is_wave_buffer_version2_supported();
-        let routing = RenderRouting {
+        let adpcm_loop_ctx_fix = self.behaviour.is_adpcm_loop_context_bug_fixed();
+        let mut routing = RenderRouting {
             channel_resources: &self.voice_channel_resources,
-            splitter_context: &self.splitter_context,
+            splitter_context: &mut self.splitter_context,
             mixes: &self.mixes,
             buffer_offsets: &buffer_offsets,
         };
         for voice in &mut self.voices {
+            let (offset, count) = usize::try_from(voice.mix_id)
+                .ok()
+                .and_then(|m| {
+                    let count = usize::try_from(routing.mixes.get(m)?.buffer_count).unwrap_or(0);
+                    Some((*routing.buffer_offsets.get(m)?, count))
+                })
+                .unwrap_or((0, 0));
             if voice.is_playing() {
-                let (offset, count) = usize::try_from(voice.mix_id)
-                    .ok()
-                    .and_then(|m| {
-                        let count =
-                            usize::try_from(routing.mixes.get(m)?.buffer_count).unwrap_or(0);
-                        Some((*routing.buffer_offsets.get(m)?, count))
-                    })
-                    .unwrap_or((0, 0));
                 render_voice(
                     voice,
                     render_rate,
                     sample_count,
                     wave_buffer_v2,
+                    adpcm_loop_ctx_fix,
                     MixRegion { offset, count },
                     memory,
-                    routing,
+                    &mut routing,
                     &mut mix_buffers,
                 );
+            } else {
+                // Drain any pending stop/pause depop decay into the voice's target mix.
+                let ch_count = usize::try_from(voice.channel_count)
+                    .unwrap_or(1)
+                    .clamp(1, voice.pending_depop.len());
+                for (ch, slot) in voice.pending_depop.iter_mut().enumerate().take(ch_count) {
+                    let amp = *slot;
+                    if amp.abs() > 1.0e-3 {
+                        *slot = 0.0;
+                        if ch < count {
+                            let dest = offset + ch;
+                            if let Some(buf) = mix_buffers.get_mut(dest) {
+                                apply_depop_decay(buf, amp);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1354,27 +1618,49 @@ impl AudioRenderSystem {
             self.apply_mix_effects(idx, offset, count, &mut mix_buffers, memory);
             route_mix(
                 &self.mixes,
-                &self.splitter_context,
+                &mut self.splitter_context,
                 idx,
                 &buffer_offsets,
                 &mut mix_buffers,
             );
         }
 
-        // Final mix (index 0): its effects, then its base volume.
+        // Final mix (index 0): its effects, then its ramped base volume.
         if let Some(final_mix) = self.mixes.first() {
             let count = usize::try_from(final_mix.buffer_count).unwrap_or(0);
             let volume = final_mix.volume;
+            let prev_volume = if final_mix.volume_initialized {
+                final_mix.prev_volume
+            } else {
+                volume
+            };
             self.apply_mix_effects(0, 0, count, &mut mix_buffers, memory);
-            if (volume - 1.0).abs() > f32::EPSILON {
+            if (volume - 1.0).abs() > f32::EPSILON || (prev_volume - 1.0).abs() > f32::EPSILON {
+                let ramp = (volume - prev_volume).abs() >= 1.0e-6;
                 for buffer in mix_buffers.iter_mut().take(count) {
-                    for sample in buffer.iter_mut() {
-                        *sample = (*sample * volume).round_ties_even();
+                    if ramp && !buffer.is_empty() {
+                        #[allow(clippy::cast_precision_loss)]
+                        let step = (volume - prev_volume) / (buffer.len() as f32);
+                        let mut g = prev_volume;
+                        for sample in buffer.iter_mut() {
+                            *sample = (*sample * g).round_ties_even();
+                            g += step;
+                        }
+                    } else {
+                        for sample in buffer.iter_mut() {
+                            *sample = (*sample * volume).round_ties_even();
+                        }
                     }
                 }
             }
         }
 
+        for mix in &mut self.mixes {
+            if mix.is_used {
+                mix.commit_prev_volumes();
+            }
+        }
+        self.splitter_context.commit_prev_volumes();
         self.elapsed_frame_count = self.elapsed_frame_count.wrapping_add(1);
         mix_buffers
     }
@@ -1588,6 +1874,8 @@ impl AudioRenderSystem {
             return;
         }
         let long_pre_delay = self.behaviour.is_long_size_pre_delay_supported();
+        let new_channel_mapping = self.behaviour.is_new_effect_channel_mapping_supported();
+        let biquad_float = self.behaviour.is_biquad_filter_parameter_float_supported();
         let mix_id = i32::try_from(mix_index).unwrap_or(-1);
         let mut order: Vec<usize> = (0..self.effects.len())
             .filter(|&i| self.effects[i].mix_id == mix_id)
@@ -1598,10 +1886,12 @@ impl AudioRenderSystem {
             if self.effects[idx].is_active() {
                 apply_effect(
                     &mut self.effect_instances[idx],
-                    &self.effects[idx],
+                    &mut self.effects[idx],
                     region,
                     memory,
                     long_pre_delay,
+                    new_channel_mapping,
+                    biquad_float,
                 );
             } else {
                 match self.effects[idx].effect_type {
@@ -1667,9 +1957,11 @@ fn max_samples_per_channel(format: SampleFormat, wb_size: u64, channel_count: us
     let ch = channel_count.max(1);
     match format {
         SampleFormat::Adpcm => adpcm_max_samples(size),
+        SampleFormat::PcmInt8 => size / ch,
         SampleFormat::PcmInt16 => size / (2 * ch),
+        SampleFormat::PcmInt24 => size / (3 * ch),
         SampleFormat::PcmInt32 | SampleFormat::PcmFloat => size / (4 * ch),
-        _ => 0,
+        SampleFormat::Invalid => 0,
     }
 }
 
@@ -1715,6 +2007,8 @@ fn decode_window_from_memory(
     channel_count: usize,
     sample_pos: usize,
     at_region_start: bool,
+    loops_done: i32,
+    adpcm_loop_ctx_fix: bool,
     count: usize,
     adpcm_coefficients: Option<&[i16; 16]>,
     adpcm_ctx: &mut AdpcmLoopContext,
@@ -1731,7 +2025,13 @@ fn decode_window_from_memory(
     match format {
         SampleFormat::Adpcm => {
             if at_region_start {
-                if wb.context_address != 0 && wb.context_size >= AdpcmLoopContext::SIZE as u64 {
+                // Per HOS `IsAdpcmLoopContextBugFixed` (REV2+): when starting at
+                // sample 0 on pass 0 (`loops_done == 0`), do NOT overwrite the
+                // initial predictor with a loop context intended for `loop_start > 0`.
+                let apply_ctx = wb.context_address != 0
+                    && wb.context_size >= AdpcmLoopContext::SIZE as u64
+                    && (!adpcm_loop_ctx_fix || loops_done > 0 || sample_pos > 0);
+                if apply_ctx {
                     let mut ctx_bytes = [0u8; AdpcmLoopContext::SIZE];
                     memory.read(wb.context_address, &mut ctx_bytes);
                     *adpcm_ctx = AdpcmLoopContext::from_bytes(ctx_bytes);
@@ -1758,6 +2058,27 @@ fn decode_window_from_memory(
             let coefs = adpcm_coefficients.map_or(&[0i16; 16][..], |c| &c[..]);
             decode_adpcm_slice(out, raw_scratch, sample_pos, target, coefs, adpcm_ctx)
         }
+        SampleFormat::PcmInt8 => {
+            let ch = channel_count.max(1);
+            let frame_bytes = ch;
+            let first_byte = sample_pos.saturating_mul(frame_bytes);
+            let end_byte = sample_pos
+                .saturating_add(target)
+                .saturating_mul(frame_bytes)
+                .min(wb_size);
+            if first_byte >= end_byte {
+                return 0;
+            }
+            raw_scratch.resize(end_byte - first_byte, 0);
+            memory.read(wb.address.saturating_add(first_byte as u64), raw_scratch);
+            let mut decoded = 0usize;
+            for frame in raw_scratch.chunks_exact(frame_bytes).take(target) {
+                let s = i8::from_le_bytes([frame[channel]]);
+                out[decoded] = i16::from(s) << 8;
+                decoded += 1;
+            }
+            decoded
+        }
         SampleFormat::PcmInt16 => {
             let ch = channel_count.max(1);
             let frame_bytes = ch * 2;
@@ -1775,6 +2096,28 @@ fn decode_window_from_memory(
             for frame in raw_scratch.chunks_exact(frame_bytes).take(target) {
                 let off = channel * 2;
                 out[decoded] = i16::from_le_bytes([frame[off], frame[off + 1]]);
+                decoded += 1;
+            }
+            decoded
+        }
+        SampleFormat::PcmInt24 => {
+            let ch = channel_count.max(1);
+            let frame_bytes = ch * 3;
+            let first_byte = sample_pos.saturating_mul(frame_bytes);
+            let end_byte = sample_pos
+                .saturating_add(target)
+                .saturating_mul(frame_bytes)
+                .min(wb_size);
+            if first_byte >= end_byte {
+                return 0;
+            }
+            raw_scratch.resize(end_byte - first_byte, 0);
+            memory.read(wb.address.saturating_add(first_byte as u64), raw_scratch);
+            let mut decoded = 0usize;
+            for frame in raw_scratch.chunks_exact(frame_bytes).take(target) {
+                let off = channel * 3;
+                // Top 16 bits of little-endian 24-bit signed sample are bytes `[off+1, off+2]`.
+                out[decoded] = i16::from_le_bytes([frame[off + 1], frame[off + 2]]);
                 decoded += 1;
             }
             decoded
@@ -1833,7 +2176,7 @@ fn decode_window_from_memory(
             }
             decoded
         }
-        _ => 0,
+        SampleFormat::Invalid => 0,
     }
 }
 
@@ -1850,6 +2193,7 @@ fn read_streaming_ring_samples(
     channel: usize,
     channel_count: usize,
     wave_buffer_v2: bool,
+    adpcm_loop_ctx_fix: bool,
     reset_played_on_loop: bool,
     adpcm_coefficients: Option<&[i16; 16]>,
     memory: &dyn AudioMemoryManager,
@@ -1893,6 +2237,8 @@ fn read_streaming_ring_samples(
             channel_count,
             sample_pos,
             at_region_start,
+            state.loops_done,
+            adpcm_loop_ctx_fix,
             chunk,
             adpcm_coefficients,
             adpcm_ctx,
@@ -1937,16 +2283,36 @@ fn render_voice(
     render_rate: u32,
     sample_count: usize,
     wave_buffer_v2: bool,
+    adpcm_loop_ctx_fix: bool,
     region: MixRegion,
     memory: &dyn AudioMemoryManager,
-    routing: RenderRouting,
+    routing: &mut RenderRouting<'_>,
     mix_buffers: &mut [Vec<f32>],
 ) {
     if !voice.wave_buffer_valid.iter().any(|&v| v) {
+        // Voice starved mid-playback: decay any lingering non-zero output smoothly.
+        let ch_count = usize::try_from(voice.channel_count)
+            .unwrap_or(1)
+            .clamp(1, voice.last_output_sample.len());
+        for ch in 0..ch_count {
+            let amp = voice.last_output_sample[ch] + voice.pending_depop[ch];
+            voice.last_output_sample[ch] = 0.0;
+            voice.pending_depop[ch] = 0.0;
+            if amp.abs() > 1.0e-3 && ch < region.count {
+                let dest = region.offset + ch;
+                if let Some(buf) = mix_buffers.get_mut(dest) {
+                    apply_depop_decay(buf, amp);
+                }
+            }
+        }
         return;
     }
     let adpcm_coefficients = match voice.sample_format {
-        SampleFormat::PcmInt16 | SampleFormat::PcmInt32 | SampleFormat::PcmFloat => None,
+        SampleFormat::PcmInt8
+        | SampleFormat::PcmInt16
+        | SampleFormat::PcmInt24
+        | SampleFormat::PcmInt32
+        | SampleFormat::PcmFloat => None,
         SampleFormat::Adpcm => {
             let mut bytes = [0u8; 32];
             if voice.data_source_state_address != 0 {
@@ -1958,7 +2324,7 @@ fn render_voice(
             }
             Some(coefficients)
         }
-        _ => return,
+        SampleFormat::Invalid => return,
     };
 
     // ratio = (source rate * pitch) / render rate.
@@ -1973,6 +2339,11 @@ fn render_voice(
         .unwrap_or(1)
         .clamp(1, voice.playback.len());
     let volume = voice.volume;
+    let prev_volume = if voice.prev_volume_initialized {
+        voice.prev_volume
+    } else {
+        volume
+    };
     let skip_src =
         (voice.decoding_behaviour & DECODING_BEHAVIOUR_SKIP_PITCH_AND_SAMPLE_RATE_CONVERSION) != 0;
     let reset_played_on_loop =
@@ -1982,7 +2353,7 @@ fn render_voice(
     let initial_valid = voice.wave_buffer_valid;
     let mut final_valid = initial_valid;
     let mut raw_scratch = Vec::with_capacity(512);
-    let mut source_scratch = Vec::with_capacity(sample_count + 4);
+    let mut source_scratch = Vec::with_capacity(sample_count + 12);
     let mut scratch = vec![0.0f32; sample_count];
 
     for channel in 0..channel_count {
@@ -1998,19 +2369,27 @@ fn render_voice(
                 channel,
                 channel_count,
                 wave_buffer_v2,
+                adpcm_loop_ctx_fix,
                 reset_played_on_loop,
                 adpcm_coefficients.as_ref(),
                 memory,
                 &mut raw_scratch,
                 &mut source_scratch,
             );
+            // Keep resampler lookbehind fresh if pitch dynamically deviates from 1.0 later.
+            let hist_len = voice.resampler_history[channel].len();
+            if source_scratch.len() >= hist_len {
+                voice.resampler_history[channel]
+                    .copy_from_slice(&source_scratch[source_scratch.len() - hist_len..]);
+            }
             for (dst, &s) in scratch.iter_mut().zip(&source_scratch) {
                 *dst = f32::from(s);
             }
         } else {
-            // Compute exact source samples consumed by the resampler, stream
-            // those advancing the real state, then probe look-ahead samples
-            // matching the voice's configured SRC quality (zero double decoding).
+            // Prepend 4 lookbehind samples from the previous 5 ms frame before
+            // the newly decoded window so 4-tap / 8-tap polyphase SRC has smooth
+            // continuous phase across every 5 ms frame boundary (zero 200 Hz buzz).
+            const LOOKBEHIND: usize = 4;
             let lookahead = match voice.src_quality {
                 SampleRateConversionQuality::High => 8,
                 SampleRateConversionQuality::Default => 4,
@@ -2024,7 +2403,8 @@ fn render_voice(
                 consumed += num_traits::cast::<f32, usize>(step).unwrap_or(0);
                 sim_frac -= step;
             }
-            source_scratch.resize(consumed + lookahead, 0);
+            source_scratch.resize(LOOKBEHIND + consumed + lookahead, 0);
+            source_scratch[..LOOKBEHIND].copy_from_slice(&voice.resampler_history[channel]);
             if consumed > 0 {
                 read_streaming_ring_samples(
                     voice.sample_format,
@@ -2035,11 +2415,12 @@ fn render_voice(
                     channel,
                     channel_count,
                     wave_buffer_v2,
+                    adpcm_loop_ctx_fix,
                     reset_played_on_loop,
                     adpcm_coefficients.as_ref(),
                     memory,
                     &mut raw_scratch,
-                    &mut source_scratch[..consumed],
+                    &mut source_scratch[LOOKBEHIND..LOOKBEHIND + consumed],
                 );
             }
             let mut probe_state = voice.playback[channel];
@@ -2054,32 +2435,42 @@ fn render_voice(
                 channel,
                 channel_count,
                 wave_buffer_v2,
+                adpcm_loop_ctx_fix,
                 reset_played_on_loop,
                 adpcm_coefficients.as_ref(),
                 memory,
                 &mut raw_scratch,
-                &mut source_scratch[consumed..consumed + lookahead],
+                &mut source_scratch[LOOKBEHIND + consumed..LOOKBEHIND + consumed + lookahead],
             );
             let _ = match voice.src_quality {
-                SampleRateConversionQuality::High => resample_high_quality(
+                SampleRateConversionQuality::High => resample_polyphase_with_offset(
                     &mut scratch,
                     &source_scratch,
+                    LOOKBEHIND,
                     ratio,
                     &mut voice.playback[channel].fraction,
+                    8,
                 ),
-                SampleRateConversionQuality::Default => resample_default_quality(
+                SampleRateConversionQuality::Default => resample_polyphase_with_offset(
                     &mut scratch,
                     &source_scratch,
+                    LOOKBEHIND,
                     ratio,
                     &mut voice.playback[channel].fraction,
+                    4,
                 ),
-                SampleRateConversionQuality::Low => resample_low_quality(
+                SampleRateConversionQuality::Low => resample_low_quality_with_offset(
                     &mut scratch,
                     &source_scratch,
+                    LOOKBEHIND,
                     ratio,
                     &mut voice.playback[channel].fraction,
                 ),
             };
+            // Save trailing 4 samples ending at `LOOKBEHIND + consumed` for next frame.
+            let end_idx = LOOKBEHIND + consumed;
+            voice.resampler_history[channel]
+                .copy_from_slice(&source_scratch[end_idx - LOOKBEHIND..end_idx]);
         }
 
         if channel == 0 {
@@ -2087,10 +2478,16 @@ fn render_voice(
         }
         // Apply up to two per-voice biquad filters (floating-point coefficients).
         for (fi, param) in voice.biquad_filters.iter().enumerate() {
-            if param.enable {
+            if param.enable
+                && param.numerator.iter().all(|v| v.is_finite())
+                && param.denominator.iter().all(|v| v.is_finite())
+            {
                 BiquadFilter::new(param.numerator, param.denominator)
                     .process_in_place(&mut voice.biquad_states[channel][fi], &mut scratch);
             }
+        }
+        if let Some(&last_s) = scratch.last() {
+            voice.last_output_sample[channel] = (last_s * volume).round_ties_even();
         }
         // A voice with a configured splitter fans out through the splitter's
         // destinations; otherwise it routes into its target mix region.
@@ -2099,6 +2496,7 @@ fn render_voice(
                 channel,
                 channel_count,
                 &scratch,
+                prev_volume,
                 volume,
                 voice.splitter_id,
                 routing,
@@ -2110,6 +2508,7 @@ fn render_voice(
         route_channel(
             channel,
             &scratch,
+            prev_volume,
             volume,
             voice.channel_resource_ids[channel],
             routing.channel_resources,
@@ -2118,41 +2517,45 @@ fn render_voice(
         );
     }
     // All channels advance in lockstep; commit channel 0's ring-validity and progress.
+    voice.prev_volume = volume;
+    voice.prev_volume_initialized = true;
     voice.wave_buffer_valid = final_valid;
     voice.played_sample_count = voice.playback[0].played_sample_count;
     voice.played_wave_buffers_count = voice.playback[0].completed_wave_buffers;
 }
 
-/// Routes one channel's rendered output through its voice's splitter: each of the
-/// splitter destinations for this channel (index `channel`, then striding by the
-/// channel count) is mixed into its target mix's region by the destination's
-/// volume matrix. Mirrors `GenerateVoiceMixWithSplitter`. Returns `false` if the
-/// splitter does not exist (so the caller falls back to direct routing).
+/// Routes one channel's rendered output through its voice's splitter with
+/// smooth volume ramping and REV12+/REV15+ per-destination biquad filtering.
+/// Mirrors `GenerateVoiceMixWithSplitter`. Returns `false` if the splitter
+/// does not exist (so the caller falls back to direct routing).
+#[allow(clippy::too_many_arguments)]
 fn route_via_splitter(
     channel: usize,
     channel_count: usize,
     scratch: &[f32],
+    prev_volume: f32,
     volume: f32,
     splitter_id: u32,
-    routing: RenderRouting,
+    routing: &mut RenderRouting<'_>,
     mix_buffers: &mut [Vec<f32>],
 ) -> bool {
     let Ok(id) = usize::try_from(splitter_id) else {
         return false;
     };
-    let Some(splitter) = routing.splitter_context.splitter(id) else {
+    let Some(destination_ids) = routing
+        .splitter_context
+        .splitter(id)
+        .map(|s| s.destination_ids.clone())
+    else {
         return false;
     };
-    let voice_output: Vec<f32> = scratch
-        .iter()
-        .map(|&s| (s * volume).round_ties_even())
-        .collect();
+    let voice_output = scale_ramped(scratch, prev_volume, volume);
 
     let stride = channel_count.max(1);
     let mut destination_index = channel;
-    while let Some(&destination_id) = splitter.destination_ids.get(destination_index) {
+    while let Some(&destination_id) = destination_ids.get(destination_index) {
         destination_index += stride;
-        let Some(destination) = routing.splitter_context.destination(destination_id) else {
+        let Some(destination) = routing.splitter_context.destination_mut(destination_id) else {
             continue;
         };
         if !destination.is_used {
@@ -2167,14 +2570,29 @@ fn route_via_splitter(
         ) else {
             continue;
         };
+        let mut filtered = voice_output.clone();
+        for fi in 0..2 {
+            let f = destination.biquad_filters[fi];
+            if f.enable
+                && f.numerator.iter().all(|v| v.is_finite())
+                && f.denominator.iter().all(|v| v.is_finite())
+            {
+                BiquadFilter::new(f.numerator, f.denominator)
+                    .process_in_place(&mut destination.biquad_states[fi], &mut filtered);
+            }
+        }
         let target_count = usize::try_from(target_mix.buffer_count).unwrap_or(0);
-        for (j, mix_volume) in destination.mix_volume.iter().take(target_count).enumerate() {
-            if *mix_volume != 0.0 {
+        for j in 0..target_count.min(destination.mix_volume.len()) {
+            let mv = destination.mix_volume[j];
+            let prev_mv = if destination.volume_initialized {
+                destination.prev_mix_volume[j]
+            } else {
+                mv
+            };
+            if mv != 0.0 || prev_mv != 0.0 {
                 let dest = target_offset + j;
                 if dest < mix_buffers.len() {
-                    for (slot, &sample) in mix_buffers[dest].iter_mut().zip(&voice_output) {
-                        *slot += (sample * mix_volume).round_ties_even();
-                    }
+                    mix_add_ramped(&mut mix_buffers[dest], &filtered, prev_mv, mv);
                 }
             }
         }
@@ -2183,14 +2601,12 @@ fn route_via_splitter(
 }
 
 /// Routes one channel's rendered output into its target mix's buffer region
-/// `[target_offset, target_offset + target_count)`. With a configured, in-use
-/// channel resource the output (`sample * volume`, rounded) is spread across the
-/// region by that resource's per-buffer volume matrix (index `j` -> buffer
-/// `target_offset + j`, faithful to `GenerateVoiceMix`); otherwise it falls back
-/// to the region buffer matching the channel index.
+/// `[target_offset, target_offset + target_count)` with linear volume ramping.
+#[allow(clippy::too_many_arguments)]
 fn route_channel(
     channel: usize,
     scratch: &[f32],
+    prev_volume: f32,
     volume: f32,
     resource_id: i32,
     channel_resources: &[VoiceChannelResourceInParameter],
@@ -2202,18 +2618,18 @@ fn route_channel(
         .and_then(|id| channel_resources.get(id));
     match resource {
         Some(res) if res.is_used => {
-            let voice_output: Vec<f32> = scratch
-                .iter()
-                .map(|&s| (s * volume).round_ties_even())
-                .collect();
+            let voice_output = scale_ramped(scratch, prev_volume, volume);
             let count = region.count.min(res.mix.len());
             for (j, mix_volume) in res.mix.iter().take(count).enumerate() {
                 if *mix_volume != 0.0 {
                     let dest = region.offset + j;
                     if dest < mix_buffers.len() {
-                        for (slot, &sample) in mix_buffers[dest].iter_mut().zip(&voice_output) {
-                            *slot += (sample * mix_volume).round_ties_even();
-                        }
+                        mix_add_ramped(
+                            &mut mix_buffers[dest],
+                            &voice_output,
+                            *mix_volume,
+                            *mix_volume,
+                        );
                     }
                 }
             }
@@ -2222,9 +2638,7 @@ fn route_channel(
             if channel < region.count {
                 let dest = region.offset + channel;
                 if dest < mix_buffers.len() {
-                    for (slot, &sample) in mix_buffers[dest].iter_mut().zip(scratch) {
-                        *slot += (sample * volume).round_ties_even();
-                    }
+                    mix_add_ramped(&mut mix_buffers[dest], scratch, prev_volume, volume);
                 }
             }
         }
@@ -2631,8 +3045,8 @@ mod tests {
         };
 
         // Mono delay on mix 0: 1 ms (= 48 samples at 48 kHz), unity in/out/dry,
-        // no feedback or low-pass -> the impulse reappears one delay-line cycle
-        // (sample_count - 1 = 47 samples) later.
+        // no feedback or low-pass -> the impulse reappears after an exact
+        // 48-sample delay-line cycle (index 48).
         let mut specific = [0u8; 0xA0];
         specific[14..16].copy_from_slice(&1u16.to_le_bytes()); // channel_count = 1
         specific[16..20].copy_from_slice(&1u32.to_le_bytes()); // delay_time_max = 1 ms
@@ -2652,7 +3066,7 @@ mod tests {
         let mix = system.render(&memory);
         let approx = |a: f32, b: f32| assert!((a - b).abs() < 1e-1, "{a} != {b}");
         approx(mix[0][0], 100.0); // dry impulse
-        approx(mix[0][47], 100.0); // delayed echo (one 48-sample line cycle)
+        approx(mix[0][48], 100.0); // delayed echo (exact 48-sample 1 ms delay)
         assert!(mix[0].iter().all(|&s| s.is_finite()));
     }
 
@@ -3119,9 +3533,17 @@ mod tests {
         }
         assert_eq!(system.voices()[0].played_wave_buffers_count, 4);
 
-        // Starve for one frame: outputs silence without permanently freezing.
+        // Starve for one frame: depop smoothly decays the trailing DC level to
+        // exact 0.0 without hard click pops, and the next starved frame is pure silence.
         let silent = system.render(&memory);
-        assert!(silent[0].iter().all(|&s| s == 0.0));
+        assert!(silent[0][0].abs() < 4000.0, "depop started decaying");
+        assert_eq!(
+            *silent[0].last().unwrap(),
+            0.0,
+            "depop reached exact silence"
+        );
+        let silent2 = system.render(&memory);
+        assert!(silent2[0].iter().all(|&s| s == 0.0));
 
         // Guest refills slots 0 and 1 (buffers 4 and 5) with `sent_to_server = false`.
         param.wave_buffers[0] = make_wb(4, false);

@@ -287,11 +287,13 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 };
             }
             if sem_type == 1 {
-                mm.write(address, &payload64.to_le_bytes());
+                mm.mark_report_page(address);
+                mm.write_tracked_resource(address, &payload64.to_le_bytes());
             } else {
+                mm.mark_report_page(address);
                 let timestamp = self.context.get_timestamp();
-                mm.write(address + 8, &timestamp.to_le_bytes());
-                mm.write(address, &payload64.to_le_bytes());
+                mm.write_tracked_resource(address + 8, &timestamp.to_le_bytes());
+                mm.write_tracked_resource(address, &payload64.to_le_bytes());
             }
         } else {
             let mut payload32 = payload_lo;
@@ -334,14 +336,15 @@ impl<R: Renderer + 'static> DmaClass<R> {
                     _ => payload32,
                 };
             }
+            mm.mark_report_page(address);
             if sem_type == 1 {
                 // ReleaseOneWordSemaphore
-                mm.write(address, &payload32.to_le_bytes());
+                mm.write_tracked_resource(address, &payload32.to_le_bytes());
             } else {
                 // ReleaseFourWordSemaphore
                 let timestamp = self.context.get_timestamp();
-                mm.write(address + 8, &timestamp.to_le_bytes());
-                mm.write(address, &u64::from(payload32).to_le_bytes());
+                mm.write_tracked_resource(address + 8, &timestamp.to_le_bytes());
+                mm.write_tracked_resource(address, &u64::from(payload32).to_le_bytes());
             }
         }
         self.context.advance_sequence();
@@ -629,15 +632,108 @@ impl<R: Renderer + 'static> DmaClass<R> {
         let src_start_va = src_gpu_va.wrapping_add(src_base_offset as u64);
         let dst_start_va = dst_gpu_va.wrapping_add(dst_base_offset as u64);
 
+        // Async GPU-side block-linear texture -> linear buffer readback fast
+        // path (e.g. 1x1 auto-exposure / luminance readbacks to a CPU-readable
+        // staging ring buffer): records a batched `vkCmdCopyImageToBuffer` into
+        // `BufferCache` and marks the destination range GPU-modified so guest
+        // CPU reads resolve lazily via `BufferSyncAction` / `external_flush`
+        // without stalling the GPU pipeline with `one_time_submit` +
+        // `vkWaitForFences`.
+        if complete_source
+            && !src_linear
+            && dst_linear
+            && is_identity_remap
+            && x_count > 0
+            && y_count > 0
+            && dst_stride >= 0
+        {
+            if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
+                if let Some(source) = texture_cache.find_texture_for_dma(
+                    mm, src_gpu_va, src_bpp, src_stride, src.height, x_count, y_count, false,
+                    src_gob_y, src_gob_z,
+                ) {
+                    if source.height() == y_count
+                        && source.is_gpu_modified()
+                        && source.supports_direct_buffer_copy()
+                    {
+                        let s_info = source.info();
+                        let tex_bpp = i32::from(s_info.format_info.bytes_per_pixel).max(1);
+                        let row_bytes = x_count.saturating_mul(src_bpp);
+                        let eff_stride = if y_count == 1 { row_bytes } else { dst_stride };
+                        let copy_bytes = if y_count == 1 {
+                            row_bytes as u64
+                        } else {
+                            (eff_stride as u64).saturating_mul(y_count as u64)
+                        };
+                        if eff_stride >= row_bytes
+                            && eff_stride % tex_bpp == 0
+                            && copy_bytes > 0
+                            && i32::try_from(copy_bytes).is_ok()
+                        {
+                            let dst_pa = mm.translate(dst_start_va);
+                            if dst_pa != PTE_UNMAPPED
+                                && !texture_cache.has_overlap_range(dst_pa, copy_bytes)
+                            {
+                                if let Some((dst_addr, dst_buf, dst_range)) = buffer_cache
+                                    .prepare_copy_dst_buffer_gpu_va(mm, dst_start_va, copy_bytes)
+                                {
+                                    if (dst_range.offset as u32) % (tex_bpp as u32) == 0 {
+                                        source.synchronize_memory();
+                                        let copied = source.with_host_texture(|src_host| {
+                                            if let Some(s) = src_host {
+                                                s.copy_to_buffer(dst_range, 0, 0, eff_stride);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
+                                        if copied {
+                                            dst_buf.signal_modified(
+                                                dst_addr,
+                                                copy_bytes,
+                                                crate::memory::BufferStage::Copy,
+                                            );
+                                            dst_buf.copy_to_dependant_virtual_buffers(
+                                                dst_addr, copy_bytes,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let dma_diag_t0 =
+            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
+
         // Flush GPU-modified source buffers & textures before CPU read.
+        let mut fl_src_buf_ms = 0.0f64;
+        let mut fl_src_tex_ms = 0.0f64;
         if let Some((ref buffer_cache, ref texture_cache)) = caches {
-            flush_gpu_va_caches(
+            let (b_ms, t_ms) = flush_gpu_va_caches_timed(
                 mm,
                 src_start_va,
                 src_size as u64,
                 buffer_cache,
                 texture_cache,
+                dma_diag_t0.is_some(),
             );
+            fl_src_buf_ms = b_ms;
+            fl_src_tex_ms = t_ms;
+            if b_ms + t_ms > 2.0 {
+                static DMA_SRC_FL_CNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if DMA_SRC_FL_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    eprintln!(
+                        "[diag-dma2d-srcfl] fl_src=({b_ms:.1}b,{t_ms:.1}t) src={src_gpu_va:#x}(lin={src_linear},{}x{}x{},r={src_region_x},{src_region_y},{src_region_z},gy={src_gob_y},gz={src_gob_z}) dst={dst_gpu_va:#x}(lin={dst_linear},{}x{}x{},r={dst_region_x},{dst_region_y},{dst_region_z},gy={dst_gob_y},gz={dst_gob_z}) cnt=({x_count}x{y_count}) bpp=({src_bpp},{dst_bpp}) stride=({src_stride},{dst_stride}) comp=({complete_source},{complete_dest}) src_sz={src_size} dst_sz={dst_size}",
+                        src.width, src.height, src.depth, dst.width, dst.height, dst.depth,
+                    );
+                }
+            }
         }
 
         // Read guest source bytes into a reusable pre-faulted thread-local
@@ -663,7 +759,11 @@ impl<R: Renderer + 'static> DmaClass<R> {
                         && x_count * src_bpp == target_row_bytes
                         && y_count == t_info.height
                         && src_span.len() == (target_row_bytes * t_info.height) as usize;
-                    target.synchronize_memory();
+                    if t_info.levels == 1 && t_info.get_layers() == 1 {
+                        target.reprotect_without_upload();
+                    } else {
+                        target.synchronize_memory();
+                    }
                     let uploaded = if tightly_packed_linear {
                         target.set_data_linear_slice(src_span)
                     } else if src_linear {
@@ -703,6 +803,19 @@ impl<R: Renderer + 'static> DmaClass<R> {
                     if uploaded {
                         target.signal_modified();
                     }
+                    if let Some(t0) = dma_diag_t0 {
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if ms > 2.0 {
+                            static DMA_SD_CNT: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if DMA_SD_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                                eprintln!(
+                                    "[diag-dma2d] path=set_data slow={ms:.1}ms fl_src=({fl_src_buf_ms:.1}b,{fl_src_tex_ms:.1}t) src={src_gpu_va:#x}(lin={src_linear},{}x{},r={src_region_x},{src_region_y},{src_region_z},gy={src_gob_y},gz={src_gob_z}) dst={dst_gpu_va:#x}(lin={dst_linear},{}x{},r={dst_region_x},{dst_region_y},{dst_region_z},gy={dst_gob_y},gz={dst_gob_z}) cnt=({x_count}x{y_count}) bpp=({src_bpp},{dst_bpp}) src_sz={src_size} dst_sz={dst_size}",
+                                    src.width, src.height, dst.width, dst.height,
+                                );
+                            }
+                        }
+                    }
                     return;
                 }
             }
@@ -724,21 +837,175 @@ impl<R: Renderer + 'static> DmaClass<R> {
             }
         }
 
-        // Flush GPU-modified destination before partial read-modify-write.
-        if let Some((ref buffer_cache, ref texture_cache)) = caches {
-            flush_gpu_va_caches(
-                mm,
-                dst_start_va,
-                dst_size as u64,
-                buffer_cache,
-                texture_cache,
-            );
+        // Fast linear-to-linear full-row overwrite path (even when `complete_source` or
+        // `complete_dest` is false due to stride alignment): avoids redundant destination
+        // GPU cache flushes and avoids reading `dst_size` bytes that are 100% overwritten.
+        if src_linear
+            && dst_linear
+            && is_identity_remap
+            && src_bpp == dst_bpp
+            && x_count > 0
+            && y_count > 0
+            && src_stride > 0
+            && dst_stride > 0
+        {
+            let row_bytes = (x_count as usize).saturating_mul(src_bpp as usize);
+            let dst_stride_u = dst_stride as usize;
+            let src_stride_u = src_stride as usize;
+            if dst_stride_u == row_bytes {
+                let dst_len = dst_size as usize;
+                if src_stride_u == row_bytes && src_span.len() >= dst_len {
+                    mm.write(dst_start_va, &src_span[..dst_len]);
+                    drop(src_scratch);
+                } else {
+                    let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, dst_len);
+                    let dst_span = dst_scratch.as_mut_slice(dst_len);
+                    for y in 0..y_count as usize {
+                        let s_off = y.saturating_mul(src_stride_u);
+                        let d_off = y.saturating_mul(row_bytes);
+                        if s_off + row_bytes <= src_span.len()
+                            && d_off + row_bytes <= dst_span.len()
+                        {
+                            dst_span[d_off..d_off + row_bytes]
+                                .copy_from_slice(&src_span[s_off..s_off + row_bytes]);
+                        }
+                    }
+                    drop(src_scratch);
+                    mm.write(dst_start_va, dst_span);
+                }
+                if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
+                    invalidate_gpu_va_caches(
+                        mm,
+                        dst_start_va,
+                        dst_size as u64,
+                        buffer_cache,
+                        texture_cache,
+                    );
+                }
+                return;
+            }
         }
 
-        let dst_len = dst_size as usize;
-        let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, dst_len);
-        mm.read_bytes_into(dst_start_va, dst_scratch.as_mut_slice(dst_len), false);
-        let dst_span = dst_scratch.as_mut_slice(dst_len);
+        // Narrow destination byte range for partial block-linear subrect writes:
+        // within any fixed `y`, Tegra block-linear GOB base offset is monotonically
+        // non-decreasing in `x_block` and every intra-GOB byte lies in `[gob, gob+512)`.
+        // Computing the exact touched `[sub_min, sub_max)` avoids reading, writing, and
+        // invalidating megabytes of untouched GOB rows (e.g. a 256 KiB band inside a
+        // 4 MiB texture) and skips guest readback altogether when the slice is 100%
+        // overwritten.
+        let mut sub_dst_start_va = dst_start_va;
+        let mut sub_dst_base_offset = dst_base_offset;
+        let mut sub_dst_len = dst_size as usize;
+        let mut skip_dst_readback = false;
+        if !dst_linear && x_count > 0 && y_count > 0 && dst_size > 65_536 {
+            let mut probe = dst_calculator.clone();
+            let mut min_rel = usize::MAX;
+            let mut max_rel = 0usize;
+            let x_end = dst_region_x + x_count - 1;
+            let full_len = dst_size as usize;
+            for y in 0..y_count {
+                probe.set_y(dst_region_y + y);
+                let lo = probe.get_offset(dst_region_x) - dst_base_offset;
+                let hi = probe.get_offset(x_end) - dst_base_offset;
+                if lo >= 0 && hi >= 0 {
+                    let lo_gob = (lo as usize) & !511;
+                    let hi_gob = (((hi as usize) & !511) + 512).min(full_len);
+                    if lo_gob < min_rel {
+                        min_rel = lo_gob;
+                    }
+                    if hi_gob > max_rel {
+                        max_rel = hi_gob;
+                    }
+                } else {
+                    min_rel = 0;
+                    max_rel = full_len;
+                    break;
+                }
+            }
+            if min_rel < max_rel && max_rel <= full_len {
+                sub_dst_start_va = dst_start_va.wrapping_add(min_rel as u64);
+                sub_dst_base_offset = dst_base_offset + (min_rel as i32);
+                sub_dst_len = max_rel - min_rel;
+                let written_bytes = (x_count as usize)
+                    .saturating_mul(dst_bpp as usize)
+                    .saturating_mul(y_count as usize);
+                if written_bytes == sub_dst_len {
+                    skip_dst_readback = true;
+                }
+            }
+        }
+
+        // Flush GPU-modified destination before partial read-modify-write.
+        // When `complete_dest` overwrites the entire logical `[0..dst.width,
+        // 0..dst.height]` 2D surface (with `skip_dst_readback == false` solely
+        // due to dead GOB padding rows past `dst.height`), skip flushing
+        // GPU-modified textures completely enclosed inside `[sub_dst_start_va,
+        // sub_dst_start_va + sub_dst_len)` — e.g. transient depth/render
+        // targets being recycled by a new full-surface DMA upload — while
+        // still flushing any larger texture that partially overlaps.
+        let full_surface_overwrite = complete_dest
+            && is_identity_remap
+            && !dst_linear
+            && dst.depth <= 1
+            && dst_region_x == 0
+            && dst_region_y == 0
+            && dst_region_z == 0
+            && x_count == dst.width
+            && y_count == dst.height;
+        let mut fl_dst_buf_ms = 0.0f64;
+        let mut fl_dst_tex_ms = 0.0f64;
+        if !skip_dst_readback {
+            if let Some((ref buffer_cache, ref texture_cache)) = caches {
+                let (b_ms, t_ms) = if full_surface_overwrite {
+                    flush_gpu_va_caches_partial_tex_timed(
+                        mm,
+                        sub_dst_start_va,
+                        sub_dst_len as u64,
+                        buffer_cache,
+                        texture_cache,
+                        dma_diag_t0.is_some(),
+                    )
+                } else {
+                    flush_gpu_va_caches_timed(
+                        mm,
+                        sub_dst_start_va,
+                        sub_dst_len as u64,
+                        buffer_cache,
+                        texture_cache,
+                        dma_diag_t0.is_some(),
+                    )
+                };
+                fl_dst_buf_ms = b_ms;
+                fl_dst_tex_ms = t_ms;
+            }
+        }
+
+        let mut dst_scratch = DmaScratch::take(&DMA_DST_SCRATCH, sub_dst_len);
+        if !skip_dst_readback && !full_surface_overwrite {
+            mm.read_bytes_into(
+                sub_dst_start_va,
+                dst_scratch.as_mut_slice(sub_dst_len),
+                false,
+            );
+        } else if full_surface_overwrite && !skip_dst_readback {
+            // Clear dead GOB tail padding bytes past `dst.height` without
+            // reading back from guest RAM or stalling on recycled RTs.
+            dst_scratch.as_mut_slice(sub_dst_len).fill(0);
+        }
+        let dst_span = dst_scratch.as_mut_slice(sub_dst_len);
+        if let Some(t0) = dma_diag_t0 {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ms > 2.0 {
+                static DMA_SLOW_CNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if DMA_SLOW_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                    eprintln!(
+                        "[diag-dma2d] path=slow slow={ms:.1}ms fl_src=({fl_src_buf_ms:.1}b,{fl_src_tex_ms:.1}t) fl_dst=({fl_dst_buf_ms:.1}b,{fl_dst_tex_ms:.1}t) src={src_gpu_va:#x}(lin={src_linear},{}x{}x{},r={src_region_x},{src_region_y},{src_region_z},gy={src_gob_y},gz={src_gob_z}) dst={dst_gpu_va:#x}(lin={dst_linear},{}x{}x{},r={dst_region_x},{dst_region_y},{dst_region_z},gy={dst_gob_y},gz={dst_gob_z}) remap={remap} id={is_identity_remap} bpp=({src_bpp},{dst_bpp}) cnt=({x_count}x{y_count}) stride=({src_stride},{dst_stride}) comp=({complete_source},{complete_dest}) src_sz={src_size} dst_sz={dst_size} sub={sub_dst_len} skip_rd={skip_dst_readback}",
+                        src.width, src.height, src.depth, dst.width, dst.height, dst.depth,
+                    );
+                }
+            }
+        }
 
         let src_params = TextureParams {
             region_x: src_region_x,
@@ -751,7 +1018,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
         let dst_params = TextureParams {
             region_x: dst_region_x,
             region_y: dst_region_y,
-            base_offset: dst_base_offset,
+            base_offset: sub_dst_base_offset,
             bpp: dst_bpp,
             linear: dst_linear,
             calculator: dst_calculator,
@@ -859,14 +1126,14 @@ impl<R: Renderer + 'static> DmaClass<R> {
             }
         }
 
-        mm.write(dst_start_va, dst_span);
+        mm.write_tracked_resource(sub_dst_start_va, dst_span);
         drop(dst_scratch);
         drop(src_scratch);
         if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
             invalidate_gpu_va_caches(
                 mm,
-                dst_start_va,
-                dst_size as u64,
+                sub_dst_start_va,
+                sub_dst_len as u64,
                 buffer_cache,
                 texture_cache,
             );
@@ -1019,6 +1286,76 @@ impl<R: Renderer + 'static> DmaClass<R> {
 // Free functions
 // ===========================================================================
 
+/// Flush GPU-modified buffers and *partially* overlapping textures for a fully
+/// overwritten destination GPU VA range, skipping textures completely enclosed
+/// inside the overwritten region.
+fn flush_gpu_va_caches_partial_tex_timed<R: Renderer>(
+    mm: &crate::memory::MemoryManager,
+    gpu_va: u64,
+    size: u64,
+    buffer_cache: &BufferCache,
+    texture_cache: &TextureCache<R>,
+    timed: bool,
+) -> (f64, f64) {
+    if size == 0 {
+        return (0.0, 0.0);
+    }
+    let mut buf_ns = 0u64;
+    let mut tex_ns = 0u64;
+    let range = mm.get_physical_regions(gpu_va, size);
+    for i in 0..range.count() {
+        let sub = range.get_sub_range(i);
+        if sub.address() != PTE_UNMAPPED {
+            let t0 = timed.then(std::time::Instant::now);
+            buffer_cache.flush_range(sub.address(), sub.size());
+            if let Some(t) = t0 {
+                buf_ns = buf_ns.saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
+            }
+            let t1 = timed.then(std::time::Instant::now);
+            texture_cache.flush_partially_overlapping_range(sub.address(), sub.size());
+            if let Some(t) = t1 {
+                tex_ns = tex_ns.saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
+            }
+        }
+    }
+    (buf_ns as f64 / 1e6, tex_ns as f64 / 1e6)
+}
+
+/// Flush GPU-modified buffers and textures overlapping a GPU VA range back to
+/// guest physical memory before a CPU-side DMA read, optionally returning
+/// `(buffer_flush_ms, texture_flush_ms)` for profiling.
+fn flush_gpu_va_caches_timed<R: Renderer>(
+    mm: &crate::memory::MemoryManager,
+    gpu_va: u64,
+    size: u64,
+    buffer_cache: &BufferCache,
+    texture_cache: &TextureCache<R>,
+    timed: bool,
+) -> (f64, f64) {
+    if size == 0 {
+        return (0.0, 0.0);
+    }
+    let mut buf_ns = 0u64;
+    let mut tex_ns = 0u64;
+    let range = mm.get_physical_regions(gpu_va, size);
+    for i in 0..range.count() {
+        let sub = range.get_sub_range(i);
+        if sub.address() != PTE_UNMAPPED {
+            let t0 = timed.then(std::time::Instant::now);
+            buffer_cache.flush_range(sub.address(), sub.size());
+            if let Some(t) = t0 {
+                buf_ns = buf_ns.saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
+            }
+            let t1 = timed.then(std::time::Instant::now);
+            texture_cache.flush_overlapping_range(sub.address(), sub.size());
+            if let Some(t) = t1 {
+                tex_ns = tex_ns.saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
+            }
+        }
+    }
+    (buf_ns as f64 / 1e6, tex_ns as f64 / 1e6)
+}
+
 /// Flush GPU-modified buffers and textures overlapping a GPU VA range back to
 /// guest physical memory before a CPU-side DMA read.
 fn flush_gpu_va_caches<R: Renderer>(
@@ -1028,17 +1365,7 @@ fn flush_gpu_va_caches<R: Renderer>(
     buffer_cache: &BufferCache,
     texture_cache: &TextureCache<R>,
 ) {
-    if size == 0 {
-        return;
-    }
-    let range = mm.get_physical_regions(gpu_va, size);
-    for i in 0..range.count() {
-        let sub = range.get_sub_range(i);
-        if sub.address() != PTE_UNMAPPED {
-            buffer_cache.flush_range(sub.address(), sub.size());
-            texture_cache.flush_overlapping_range(sub.address(), sub.size());
-        }
-    }
+    let _ = flush_gpu_va_caches_timed(mm, gpu_va, size, buffer_cache, texture_cache, false);
 }
 
 /// Flush only overlapping GPU-modified textures for a GPU VA range.

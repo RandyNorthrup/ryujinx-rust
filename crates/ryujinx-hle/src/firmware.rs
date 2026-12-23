@@ -300,24 +300,88 @@ pub fn load_program_romfs(
     Ok(Some(romfs))
 }
 
-/// The six shared system fonts, in `SharedFontType` order, as
-/// `(system data title id, BFTTF filename within that title's RomFS)` -- the C#
-/// `ContentManager` `_sharedFontTitleDictionary` / `_sharedFontFilenameDictionary`
-/// mapping for the `SharedFontManager.EnsureInitialized` build order.
-const SHARED_FONTS: [(u64, &str); SHARED_FONT_COUNT] = [
-    (0x0100_0000_0000_0811, "nintendo_udsg-r_std_003.bfttf"), // JapanUsEurope (FontStandard)
-    (0x0100_0000_0000_0814, "nintendo_udsg-r_org_zh-cn_003.bfttf"), // SimplifiedChinese
-    (0x0100_0000_0000_0814, "nintendo_udsg-r_ext_zh-cn_003.bfttf"), // SimplifiedChineseEx
-    (0x0100_0000_0000_0813, "nintendo_udjxh-db_zh-tw_003.bfttf"), // TraditionalChinese
-    (0x0100_0000_0000_0812, "nintendo_udsg-r_ko_003.bfttf"),  // Korean
-    (0x0100_0000_0000_0810, "nintendo_ext_003.bfttf"),        // NintendoEx
+/// The seven shared system fonts, in `SharedFontType` order, as
+/// `(system data title id, filename prefix within that title's RomFS)` —
+/// matching both Switch 1 (`_003.bfttf`) and Switch 2 (newer revision `.bfttf`
+/// or plain `.ttf`, plus slot 6 `NintendoExtended2` for Switch 2 C-button /
+/// Joy-Con 2 / mouse icons).
+const SHARED_FONTS: [(u64, &str, &str); SHARED_FONT_COUNT] = [
+    (
+        0x0100_0000_0000_0811,
+        "nintendo_udsg-r_std_003.bfttf",
+        "nintendo_udsg-r_std_",
+    ), // 0: JapanUsEurope (FontStandard)
+    (
+        0x0100_0000_0000_0814,
+        "nintendo_udsg-r_org_zh-cn_003.bfttf",
+        "nintendo_udsg-r_org_zh-cn_",
+    ), // 1: SimplifiedChinese
+    (
+        0x0100_0000_0000_0814,
+        "nintendo_udsg-r_ext_zh-cn_003.bfttf",
+        "nintendo_udsg-r_ext_zh-cn_",
+    ), // 2: SimplifiedChineseEx
+    (
+        0x0100_0000_0000_0813,
+        "nintendo_udjxh-db_zh-tw_003.bfttf",
+        "nintendo_udjxh-db_zh-tw_",
+    ), // 3: TraditionalChinese
+    (
+        0x0100_0000_0000_0812,
+        "nintendo_udsg-r_ko_003.bfttf",
+        "nintendo_udsg-r_ko_",
+    ), // 4: Korean
+    (
+        0x0100_0000_0000_0810,
+        "nintendo_ext_003.bfttf",
+        "nintendo_ext_",
+    ), // 5: NintendoEx
+    (
+        0x0100_0000_0000_0815,
+        "nintendo_ext2_003.bfttf",
+        "nintendo_ext2_",
+    ), // 6: NintendoExtended2 (FW 14+ / Switch 2 extended symbols)
 ];
 
-/// Load the six shared system fonts from a firmware directory into the
+/// Load one shared font archive from its system-data title `RomFS`, falling back
+/// from the exact filename to any prefix-matched `.bfttf`/`.ttf` entry so
+/// newer Switch 1 / Switch 2 firmware revisions never fail font loading.
+fn load_shared_font_entry(
+    firmware_dir: &Path,
+    key_set: &KeySet,
+    titles: &[TitleMeta],
+    title_id: u64,
+    exact_filename: &str,
+    prefix: &str,
+) -> Option<Vec<u8>> {
+    let (romfs, romfs_bytes) = open_system_data_romfs(firmware_dir, key_set, titles, title_id)?;
+    if let Some(bytes) = romfs
+        .open(&romfs_bytes, &format!("/{exact_filename}"))
+        .or_else(|| romfs.open(&romfs_bytes, exact_filename))
+    {
+        return Some(bytes.to_vec());
+    }
+    for file in romfs.files() {
+        let base = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let lower = base.to_ascii_lowercase();
+        let has_font_ext = Path::new(base)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("bfttf") || e.eq_ignore_ascii_case("ttf"));
+        if lower.starts_with(prefix) && has_font_ext {
+            if let Some(bytes) = romfs.open(&romfs_bytes, &file.path) {
+                return Some(bytes.to_vec());
+            }
+        }
+    }
+    None
+}
+
+/// Load the shared system fonts from a firmware directory into the
 /// `pl:u`/`pl:s` font shared-memory block.
 ///
-/// The role of C# `SharedFontManager`: returns `None` if any font title/NCA/file
-/// is missing -- the firmware lacks the font archives.
+/// Tolerates partial font packs (e.g. Switch 1 firmware without slot 6
+/// `NintendoExtended2`) instead of discarding all fonts when one archive is
+/// absent; returns `None` only when zero firmware fonts could be loaded.
 ///
 /// # Errors
 ///
@@ -328,12 +392,19 @@ pub fn load_shared_font(
 ) -> Result<Option<SharedFont>, FirmwareError> {
     let titles = scan_titles(firmware_dir, key_set)?;
     let mut raws: Vec<Vec<u8>> = Vec::with_capacity(SHARED_FONT_COUNT);
-    for (title_id, filename) in SHARED_FONTS {
-        let Some(raw) = load_system_data_file(firmware_dir, key_set, &titles, title_id, filename)
-        else {
-            return Ok(None);
-        };
-        raws.push(raw);
+    let mut any_loaded = false;
+    for (title_id, filename, prefix) in SHARED_FONTS {
+        if let Some(raw) =
+            load_shared_font_entry(firmware_dir, key_set, &titles, title_id, filename, prefix)
+        {
+            any_loaded = true;
+            raws.push(raw);
+        } else {
+            raws.push(Vec::new());
+        }
+    }
+    if !any_loaded {
+        return Ok(None);
     }
     let refs: [&[u8]; SHARED_FONT_COUNT] = std::array::from_fn(|i| raws[i].as_slice());
     Ok(Some(SharedFont::from_bfttf(refs)))
@@ -436,7 +507,7 @@ pub struct FirmwareBootBundle {
     pub system_data_loader: SystemDataStorageLoader,
 }
 
-const FW_CACHE_MAGIC: &[u8; 8] = b"RYUFWC01";
+const FW_CACHE_MAGIC: &[u8; 8] = b"RYUFWC02";
 
 /// Fast deterministic fingerprint over the firmware directory's entry names and
 /// file sizes so the firmware boot cache automatically invalidates on any
@@ -892,14 +963,16 @@ pub fn load_firmware_assets(
         }
     }
 
-    // Decrypt the 6 shared fonts and TimeZoneBinary in parallel on cold boot.
+    // Decrypt the 7 shared fonts (including Switch 2 NintendoExtended2) and
+    // TimeZoneBinary in parallel on cold boot without discarding loaded fonts
+    // if an optional slot is absent.
     let (font_raws, time_zone_db) = std::thread::scope(|s| {
         let font_handles: Vec<_> = SHARED_FONTS
             .iter()
-            .map(|&(tid, filename)| {
+            .map(|&(tid, filename, prefix)| {
                 let titles_ref = &titles;
                 s.spawn(move || {
-                    load_system_data_file(firmware_dir, key_set, titles_ref, tid, filename)
+                    load_shared_font_entry(firmware_dir, key_set, titles_ref, tid, filename, prefix)
                 })
             })
             .collect();
@@ -927,16 +1000,17 @@ pub fn load_firmware_assets(
             })
         });
         let mut raws = Vec::with_capacity(SHARED_FONT_COUNT);
-        let mut all_fonts_ok = true;
+        let mut any_font_ok = false;
         for h in font_handles {
             if let Ok(Some(bytes)) = h.join() {
+                any_font_ok = true;
                 raws.push(bytes);
             } else {
-                all_fonts_ok = false;
+                raws.push(Vec::new());
             }
         }
         let tz = tz_handle.join().ok().flatten();
-        (all_fonts_ok.then_some(raws), tz)
+        (any_font_ok.then_some(raws), tz)
     });
 
     let firmware = Firmware {

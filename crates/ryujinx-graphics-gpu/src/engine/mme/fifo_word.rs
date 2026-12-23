@@ -4,7 +4,7 @@
 //! FIFO word -- GPU virtual address + value pair for macro argument queues.
 
 /// A word read from the GPU FIFO, paired with its GPU virtual address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FifoWord {
     /// GPU virtual address where the word is located in memory.
     pub gpu_va: u64,

@@ -69,7 +69,7 @@ test("wrangler.jsonc enables observability logs, traces, and current compatibili
     assert.ok(Array.isArray(cfg.d1_databases) && cfg.d1_databases.length === 1);
 });
 
-test("SQL schema defines games, reports, rate_limits, and log expiration index", () => {
+test("SQL schema defines games, reports, rate_limits, dumps, honest tiers, and box art", () => {
     const sql = fs.readFileSync(path.join(rootDir, "migrations", "0001_init.sql"), "utf8");
     assert.ok(sql.includes("CREATE TABLE IF NOT EXISTS games"));
     assert.ok(sql.includes("CREATE TABLE IF NOT EXISTS reports"));
@@ -85,7 +85,31 @@ test("SQL schema defines games, reports, rate_limits, and log expiration index",
     assert.ok(dumpSql.includes("panic_info"));
     assert.ok(dumpSql.includes("idx_dumps_expires"));
 
+    const m4 = fs.readFileSync(
+        path.join(rootDir, "migrations", "0004_full_catalog_and_honest_tiers.sql"),
+        "utf8"
+    );
+    assert.ok(m4.includes("'untested'"));
+    assert.ok(m4.includes("box_art_url"));
+    assert.ok(m4.includes("known_issues"));
+
+    const m5 = fs.readFileSync(
+        path.join(rootDir, "migrations", "0005_honest_verified_statuses.sql"),
+        "utf8"
+    );
+    assert.ok(!m5.includes(", 'perfect',"), "No unproven 'perfect' claims allowed in verified seed");
+    assert.ok(m5.includes("'playable'"));
+    assert.ok(m5.includes("'ingame'"));
+    assert.ok(m5.includes("'menus'"));
+
+    const workerSrc = fs.readFileSync(path.join(rootDir, "src", "index.ts"), "utf8");
+    assert.ok(workerSrc.includes("https://img-eshop.cdn.nintendo.net"));
+    assert.ok(workerSrc.includes("https://assets.nintendo.com"));
+    assert.ok(workerSrc.includes("total_pages"));
+
     const html = fs.readFileSync(path.join(rootDir, "public", "index.html"), "utf8");
     assert.ok(html.includes("https://discord.gg/UJwzDaa5aY"));
     assert.ok(html.includes('id="dumpModal"'));
+    assert.ok(html.includes('data-status="untested"'));
+    assert.ok(html.includes('class="tier-guide"'));
 });

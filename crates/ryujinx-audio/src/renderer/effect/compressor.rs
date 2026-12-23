@@ -112,7 +112,7 @@ impl CompressorEffect {
     #[must_use]
     pub fn new(params: CompressorParameters) -> Self {
         assert!(params.channel_count <= CHANNEL_COUNT_MAX);
-        let ratio_inverse = 1.0 / params.ratio;
+        let ratio_inverse = 1.0 / params.ratio.max(1.0e-4);
         let makeup_gain = if params.makeup_gain_enabled {
             (params.threshold * 0.5).mul_add(ratio_inverse - 1.0, -3.0)
         } else {

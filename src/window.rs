@@ -273,6 +273,9 @@ impl WindowRunner {
     }
 
     fn set_mouse_panning(&mut self, enabled: bool) {
+        if enabled && self.joycon2_mouse_mode {
+            self.set_joycon2_mouse_mode(false);
+        }
         self.mouse_panning = enabled;
         {
             let mut hid = self.hid_state.lock();
@@ -426,7 +429,7 @@ impl WindowRunner {
             app.set_operation_mode(mode);
         }
         self.displays.lock().set_docked(self.docked);
-        self.hid_state.lock().npads.docked = self.docked;
+        self.hid_state.lock().set_docked(self.docked);
         self.sync_hud_metadata();
         self.refresh_title(self.gpu.presented_frames());
     }
@@ -503,7 +506,11 @@ impl WindowRunner {
         }
     }
 
-    fn update_mouse_touch(&self) {
+    fn update_mouse_touch(&self, is_start: bool) {
+        const MOUSE_FINGER_ID: u32 = 15;
+        if self.docked {
+            return;
+        }
         let Some(ref win) = self.window else {
             return;
         };
@@ -512,19 +519,30 @@ impl WindowRunner {
         let h = f64::from(size.height.max(1));
         let (tx, ty) = scale_to_touchscreen(self.cursor_pos.0, self.cursor_pos.1, w, h);
         let mut hid = self.hid_state.lock();
+        hid.touches.retain(|t| t.finger_id != MOUSE_FINGER_ID);
         if self.left_mouse_down {
-            hid.touches = vec![TouchPoint {
+            hid.touches.push(TouchPoint {
                 delta_time: 0,
-                attributes: 0,
-                finger_id: 0,
+                attributes: u32::from(is_start),
+                finger_id: MOUSE_FINGER_ID,
                 x: tx,
                 y: ty,
                 diameter_x: 20,
                 diameter_y: 20,
                 angle: 0,
-            }];
+            });
         } else {
-            hid.touches.clear();
+            // Emit one clean `End` (bit 1) sample so games detect touch release.
+            hid.touches.push(TouchPoint {
+                delta_time: 0,
+                attributes: 2,
+                finger_id: MOUSE_FINGER_ID,
+                x: tx,
+                y: ty,
+                diameter_x: 20,
+                diameter_y: 20,
+                angle: 0,
+            });
         }
     }
 
@@ -595,6 +613,9 @@ impl ApplicationHandler for WindowRunner {
         }
 
         self.window = Some(window);
+        if self.joycon2_mouse_mode {
+            self.set_joycon2_mouse_mode(true);
+        }
 
         if let Some(session) = self.pending_session.take() {
             match session.spawn() {
@@ -636,59 +657,64 @@ impl ApplicationHandler for WindowRunner {
                     if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
                         self.ctrl_held = pressed;
                     }
+                    if matches!(
+                        code,
+                        KeyCode::F1
+                            | KeyCode::F2
+                            | KeyCode::F3
+                            | KeyCode::F4
+                            | KeyCode::F5
+                            | KeyCode::F6
+                            | KeyCode::F7
+                            | KeyCode::F8
+                            | KeyCode::F9
+                            | KeyCode::F10
+                            | KeyCode::F11
+                            | KeyCode::F12
+                    ) {
+                        if pressed && !key_ev.repeat {
+                            match code {
+                                KeyCode::F1 => self.cycle_vsync(),
+                                KeyCode::F2 => self.reload_cheats(),
+                                KeyCode::F3 => self.toggle_hud(),
+                                KeyCode::F4 => self.toggle_turbo(),
+                                KeyCode::F5 => self.toggle_pause(),
+                                KeyCode::F6 => self.toggle_amiibo(),
+                                KeyCode::F7 => self.set_mouse_panning(!self.mouse_panning),
+                                KeyCode::F8 => {
+                                    if let Some(ref vw) = self.vulkan_window {
+                                        vw.request_screenshot();
+                                    }
+                                }
+                                KeyCode::F9 => self.toggle_docked(),
+                                KeyCode::F10 => self.toggle_mute(),
+                                KeyCode::F11 => {
+                                    if let Some(ref win) = self.window {
+                                        let next = if win.fullscreen().is_some() {
+                                            None
+                                        } else {
+                                            Some(Fullscreen::Borderless(None))
+                                        };
+                                        win.set_fullscreen(next);
+                                    }
+                                }
+                                KeyCode::F12 => {
+                                    self.set_joycon2_mouse_mode(!self.joycon2_mouse_mode);
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Do not leak emulator F1..F12 hotkeys to the guest USB keyboard.
+                        return;
+                    }
                     if pressed && !key_ev.repeat {
                         match code {
-                            KeyCode::F1 => {
-                                self.cycle_vsync();
-                            }
-                            KeyCode::F2 => {
-                                self.reload_cheats();
-                            }
-                            KeyCode::F3 => {
-                                self.toggle_hud();
-                            }
-                            KeyCode::F4 => {
-                                self.toggle_turbo();
-                            }
-                            KeyCode::F5 => {
-                                self.toggle_pause();
-                            }
-                            KeyCode::F6 => {
-                                self.toggle_amiibo();
-                            }
-                            KeyCode::F7 => {
-                                self.set_mouse_panning(!self.mouse_panning);
-                            }
                             KeyCode::KeyR if self.ctrl_held => {
                                 tracing::info!("Ctrl+R instant restart requested");
                                 if !self.restart_session(0) {
                                     event_loop.exit();
                                 }
                                 return;
-                            }
-                            KeyCode::F11 => {
-                                if let Some(ref win) = self.window {
-                                    let next = if win.fullscreen().is_some() {
-                                        None
-                                    } else {
-                                        Some(Fullscreen::Borderless(None))
-                                    };
-                                    win.set_fullscreen(next);
-                                }
-                            }
-                            KeyCode::F8 => {
-                                if let Some(ref vw) = self.vulkan_window {
-                                    vw.request_screenshot();
-                                }
-                            }
-                            KeyCode::F9 => {
-                                self.toggle_docked();
-                            }
-                            KeyCode::F10 => {
-                                self.toggle_mute();
-                            }
-                            KeyCode::F12 => {
-                                self.set_joycon2_mouse_mode(!self.joycon2_mouse_mode);
                             }
                             KeyCode::Escape => {
                                 if self.mouse_panning {
@@ -718,6 +744,14 @@ impl ApplicationHandler for WindowRunner {
                 if self.joycon2_mouse_mode {
                     self.set_joycon2_mouse_mode(false);
                 }
+                self.ctrl_held = false;
+                self.left_mouse_down = false;
+                let mut hid = self.hid_state.lock();
+                hid.keyboard = ryujinx_input::KeyboardStateSnapshot::default();
+                let pos = hid.mouse.position;
+                hid.mouse = ryujinx_input::MouseStateSnapshot::default();
+                hid.mouse.position = pos;
+                hid.touches.clear();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
@@ -728,28 +762,32 @@ impl ApplicationHandler for WindowRunner {
                     },
                     |win| {
                         let size = win.inner_size();
-                        scale_to_switch2_mouse(
-                            position.x,
-                            position.y,
-                            f64::from(size.width.max(1)),
-                            f64::from(size.height.max(1)),
-                        )
+                        let w = f64::from(size.width.max(1));
+                        let h = f64::from(size.height.max(1));
+                        if self.joycon2_mouse_mode || self.title_id >= 0x0400_0000_0000_0000 {
+                            scale_to_switch2_mouse(position.x, position.y, w, h)
+                        } else {
+                            let (tx, ty) = scale_to_touchscreen(position.x, position.y, w, h);
+                            #[allow(clippy::cast_precision_loss)]
+                            (tx as f32, ty as f32)
+                        }
                     },
                 );
                 if !self.joycon2_mouse_mode {
                     self.hid_state.lock().mouse.position = (mx, my);
                 }
                 if self.left_mouse_down && !self.mouse_panning && !self.joycon2_mouse_mode {
-                    self.update_mouse_touch();
+                    self.update_mouse_touch(false);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 let mapped = match button {
                     WinitMouseButton::Left => {
+                        let was_down = self.left_mouse_down;
                         self.left_mouse_down = pressed;
-                        if !self.mouse_panning && !self.joycon2_mouse_mode {
-                            self.update_mouse_touch();
+                        if !self.mouse_panning && !self.joycon2_mouse_mode && pressed != was_down {
+                            self.update_mouse_touch(pressed);
                         }
                         Some(MouseButton::Button1)
                     }
@@ -777,21 +815,24 @@ impl ApplicationHandler for WindowRunner {
                     let w = f64::from(size.width.max(1));
                     let h = f64::from(size.height.max(1));
                     let (tx, ty) = scale_to_touchscreen(touch.location.x, touch.location.y, w, h);
-                    let fid = u32::try_from(touch.id & 0xF).unwrap_or(0);
+                    let fid = u32::try_from(touch.id % 15).unwrap_or(0);
                     let mut hid = self.hid_state.lock();
                     hid.touches.retain(|t| t.finger_id != fid);
-                    if matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved) {
-                        hid.touches.push(TouchPoint {
-                            delta_time: 0,
-                            attributes: u32::from(touch.phase == TouchPhase::Started),
-                            finger_id: fid,
-                            x: tx,
-                            y: ty,
-                            diameter_x: 24,
-                            diameter_y: 24,
-                            angle: 0,
-                        });
-                    }
+                    let attr = match touch.phase {
+                        TouchPhase::Started => 1,
+                        TouchPhase::Moved => 0,
+                        TouchPhase::Ended | TouchPhase::Cancelled => 2,
+                    };
+                    hid.touches.push(TouchPoint {
+                        delta_time: 0,
+                        attributes: attr,
+                        finger_id: fid,
+                        x: tx,
+                        y: ty,
+                        diameter_x: 24,
+                        diameter_y: 24,
+                        angle: 0,
+                    });
                 }
             }
             _ => {}
@@ -815,6 +856,8 @@ impl ApplicationHandler for WindowRunner {
             if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
                 let mut hid = self.hid_state.lock();
                 hid.mouse.position = apply_joycon2_optical_delta(hid.mouse.position, dx, dy);
+                #[allow(clippy::cast_possible_truncation)]
+                hid.apply_mouse_optical_delta(dx as f32, dy as f32);
             }
         }
     }
@@ -873,12 +916,35 @@ impl ApplicationHandler for WindowRunner {
     }
 }
 
+/// Maps a window pixel coordinate `(x, y)` inside `width x height` into the
+/// normalized `[0.0, 1.0]` coordinates of the active 16:9 letterboxed/pillarboxed
+/// Switch viewport.
+fn viewport_normalized_16_9(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let target_aspect = 16.0 / 9.0;
+    let win_aspect = w / h;
+    let (vx, vy, vw, vh) = if win_aspect > target_aspect + 1e-3 {
+        let vw = h * target_aspect;
+        ((w - vw) * 0.5, 0.0, vw, h)
+    } else if win_aspect < target_aspect - 1e-3 {
+        let vh = w / target_aspect;
+        (0.0, (h - vh) * 0.5, w, vh)
+    } else {
+        (0.0, 0.0, w, h)
+    };
+    (
+        ((x - vx) / vw.max(1.0)).clamp(0.0, 1.0),
+        ((y - vy) / vh.max(1.0)).clamp(0.0, 1.0),
+    )
+}
+
 /// Scales a window pixel coordinate `(x, y)` inside `width x height` into the
-/// Switch touchscreen coordinate range `(0..=1279, 0..=719)`.
+/// Switch touchscreen coordinate range `(0..=1279, 0..=719)`, accounting for
+/// 16:9 letterboxing/pillarboxing on non-16:9 windows.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn scale_to_touchscreen(x: f64, y: f64, width: f64, height: f64) -> (u32, u32) {
-    let nx = (x / width.max(1.0)).clamp(0.0, 1.0);
-    let ny = (y / height.max(1.0)).clamp(0.0, 1.0);
+    let (nx, ny) = viewport_normalized_16_9(x, y, width, height);
     let tx = (nx * (TOUCH_SCREEN_W - 1.0)).round() as u32;
     let ty = (ny * (TOUCH_SCREEN_H - 1.0)).round() as u32;
     (tx, ty)
@@ -888,8 +954,7 @@ fn scale_to_touchscreen(x: f64, y: f64, width: f64, height: f64) -> (u32, u32) {
 /// Switch 2 `Nmouse` (`1920x1080`) HID pointer space `(0..=1919, 0..=1079)`.
 #[allow(clippy::cast_possible_truncation)]
 fn scale_to_switch2_mouse(x: f64, y: f64, width: f64, height: f64) -> (f32, f32) {
-    let nx = (x / width.max(1.0)).clamp(0.0, 1.0);
-    let ny = (y / height.max(1.0)).clamp(0.0, 1.0);
+    let (nx, ny) = viewport_normalized_16_9(x, y, width, height);
     (
         (nx * (SWITCH2_MOUSE_W - 1.0)) as f32,
         (ny * (SWITCH2_MOUSE_H - 1.0)) as f32,
@@ -1014,6 +1079,47 @@ const fn map_keycode(code: KeyCode) -> Option<Key> {
         KeyCode::F10 => Key::F10,
         KeyCode::F11 => Key::F11,
         KeyCode::F12 => Key::F12,
+        KeyCode::Backquote => Key::Grave,
+        KeyCode::Minus => Key::Minus,
+        KeyCode::Equal => Key::Plus,
+        KeyCode::BracketLeft => Key::BracketLeft,
+        KeyCode::BracketRight => Key::BracketRight,
+        KeyCode::Backslash => Key::BackSlash,
+        KeyCode::Semicolon => Key::Semicolon,
+        KeyCode::Quote => Key::Quote,
+        KeyCode::Comma => Key::Comma,
+        KeyCode::Period => Key::Period,
+        KeyCode::Slash => Key::Slash,
+        KeyCode::Insert => Key::Insert,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::CapsLock => Key::CapsLock,
+        KeyCode::NumLock => Key::NumLock,
+        KeyCode::ScrollLock => Key::ScrollLock,
+        KeyCode::PrintScreen => Key::PrintScreen,
+        KeyCode::Pause => Key::Pause,
+        KeyCode::SuperLeft => Key::WinLeft,
+        KeyCode::SuperRight => Key::WinRight,
+        KeyCode::ContextMenu => Key::Menu,
+        KeyCode::Numpad0 => Key::Keypad0,
+        KeyCode::Numpad1 => Key::Keypad1,
+        KeyCode::Numpad2 => Key::Keypad2,
+        KeyCode::Numpad3 => Key::Keypad3,
+        KeyCode::Numpad4 => Key::Keypad4,
+        KeyCode::Numpad5 => Key::Keypad5,
+        KeyCode::Numpad6 => Key::Keypad6,
+        KeyCode::Numpad7 => Key::Keypad7,
+        KeyCode::Numpad8 => Key::Keypad8,
+        KeyCode::Numpad9 => Key::Keypad9,
+        KeyCode::NumpadDivide => Key::KeypadDivide,
+        KeyCode::NumpadMultiply => Key::KeypadMultiply,
+        KeyCode::NumpadSubtract => Key::KeypadSubtract,
+        KeyCode::NumpadAdd => Key::KeypadAdd,
+        KeyCode::NumpadDecimal => Key::KeypadDecimal,
+        KeyCode::NumpadEnter => Key::KeypadEnter,
         _ => return None,
     })
 }

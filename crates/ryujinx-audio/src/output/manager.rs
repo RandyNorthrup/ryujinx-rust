@@ -115,14 +115,23 @@ impl AudioOutputManager {
         channel_count: u32,
     ) -> Result<(Arc<AudioOutputSystem>, AudioOutputConfiguration), AudioSessionResult> {
         buffer_event.clear();
+        // Coerce channel count consistently with `AudioOutputSystem::open`
+        // (1 -> 2 stereo, 0 -> 2, 6 -> 6) BEFORE opening the hardware session so
+        // mono requests never open a 1ch hardware sink while reporting 2ch to the guest.
+        let resolved_channels = if channel_count == 6 { 6 } else { 2 };
+        let resolved_rate = if sample_rate == 0 {
+            crate::constants::TARGET_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
         let hardware = self
             .driver
             .open_device_session(
                 Direction::Output,
                 memory_manager,
                 sample_format,
-                sample_rate,
-                channel_count,
+                resolved_rate,
+                resolved_channels,
             )
             .map_err(|_| AudioSessionResult::DeviceNotFound)?;
 

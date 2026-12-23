@@ -15,6 +15,6 @@ pub use nsz::{NCZ_HEADER_SIZE, Ncz, NczCompression, NczSection, Nsz, NszError};
 pub use nup::{
     NUP_MAGIC, NUP_NO_DIR, NUP_SUPERBLOCK_SIZE, NUP_TOC_MAGIC, Nup, NupChild, NupCodec, NupDir,
     NupError, NupFile, NupMeta, NupPackage, NupPackageKind, NupSuperblock, VirtualRomFsExtent,
-    VirtualRomFsLayout, copy_nup_extent_to_writer, read_nup_extent,
+    VirtualRomFsLayout, copy_nup_extent_from_reader, copy_nup_extent_to_writer, read_nup_extent,
 };
 pub use xci::{Xci, XciError};

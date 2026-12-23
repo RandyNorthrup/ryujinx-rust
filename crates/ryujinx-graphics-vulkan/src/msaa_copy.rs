@@ -35,6 +35,7 @@ use crate::shaders::{
     MSAA_COLOR_COPY_TO_NON_MS_COMP_SPV, MSAA_COLOR_DRAW_TO_MS_FRAG_SPV,
     MSAA_DEPTH_DRAW_TO_MS_FRAG_SPV, MSAA_DEPTH_DRAW_TO_NON_MS_FRAG_SPV, MSAA_DRAW_VERT_SPV,
     MSAA_STENCIL_DRAW_TO_MS_FRAG_SPV, MSAA_STENCIL_DRAW_TO_NON_MS_FRAG_SPV,
+    SRGB_TO_LINEAR_BLIT_COMP_SPV,
 };
 
 /// Stride in bytes between pre-populated `sample_counts_log2` UBO slots.
@@ -93,7 +94,16 @@ struct MsaaGraphicsPipeKey {
     samples: vk::SampleCountFlags,
 }
 
-/// Cached Vulkan objects for MSAA <-> Non-MSAA sample pack/unpack passes.
+struct SrgbBlitResources {
+    sampler_linear: vk::Sampler,
+    dsl: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    shader: vk::ShaderModule,
+    pipe: vk::Pipeline,
+}
+
+/// Cached Vulkan objects for MSAA <-> Non-MSAA sample pack/unpack passes and
+/// auxiliary compute blit helpers.
 pub struct MsaaCopyCache {
     params_buf: vk::Buffer,
     params_alloc: Option<Allocation>,
@@ -113,6 +123,7 @@ pub struct MsaaCopyCache {
     frag_stencil_to_non_ms: Option<vk::ShaderModule>,
     pipe_color_to_non_ms: vk::Pipeline,
     graphics_pipelines: HashMap<MsaaGraphicsPipeKey, vk::Pipeline>,
+    srgb_blit: Option<SrgbBlitResources>,
 }
 
 /// Map a guest sample count to `(samples_in_x_log2, samples_in_y_log2)` matching
@@ -315,7 +326,90 @@ impl MsaaCopyCache {
             frag_stencil_to_non_ms,
             pipe_color_to_non_ms,
             graphics_pipelines: HashMap::new(),
+            srgb_blit: None,
         })
+    }
+
+    fn get_or_create_srgb_blit(
+        &mut self,
+        device: &VulkanDevice,
+    ) -> Result<
+        (
+            vk::Sampler,
+            vk::DescriptorSetLayout,
+            vk::PipelineLayout,
+            vk::Pipeline,
+        ),
+        VulkanError,
+    > {
+        if let Some(ref res) = self.srgb_blit {
+            return Ok((res.sampler_linear, res.dsl, res.layout, res.pipe));
+        }
+        let dev = device.device();
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .max_lod(0.0);
+        // SAFETY: valid create info; destroyed in `Self::destroy`.
+        let sampler_linear = unsafe { dev.create_sampler(&sampler_info, None) }?;
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        // SAFETY: valid bindings; destroyed in `Self::destroy`.
+        let dsl = unsafe {
+            dev.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+        }?;
+        let set_layouts = [dsl];
+        let pc_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(8)];
+        // SAFETY: `dsl` is live; destroyed in `Self::destroy`.
+        let layout = unsafe {
+            dev.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&pc_ranges),
+                None,
+            )
+        }?;
+        let shader = device.create_shader_module(SRGB_TO_LINEAR_BLIT_COMP_SPV)?;
+        let cp_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(shader)
+                    .name(c"main"),
+            )
+            .layout(layout)];
+        // SAFETY: shader module and pipeline layout are live; destroyed in `Self::destroy`.
+        let pipe =
+            unsafe { dev.create_compute_pipelines(device.pipeline_cache_handle(), &cp_info, None) }
+                .map_err(|(_, e)| VulkanError::Vk(e))?[0];
+        self.srgb_blit = Some(SrgbBlitResources {
+            sampler_linear,
+            dsl,
+            layout,
+            shader,
+            pipe,
+        });
+        Ok((sampler_linear, dsl, layout, pipe))
     }
 
     /// Look up or compile the graphics pipeline for `(kind, render_pass, samples)`.
@@ -434,6 +528,13 @@ impl MsaaCopyCache {
         let dev = device.device();
         // SAFETY: GPU is idle; every handle belongs to `dev` and is destroyed once.
         unsafe {
+            if let Some(sb) = self.srgb_blit.take() {
+                dev.destroy_pipeline(sb.pipe, None);
+                dev.destroy_shader_module(sb.shader, None);
+                dev.destroy_pipeline_layout(sb.layout, None);
+                dev.destroy_descriptor_set_layout(sb.dsl, None);
+                dev.destroy_sampler(sb.sampler_linear, None);
+            }
             for (_, pipe) in self.graphics_pipelines.drain() {
                 dev.destroy_pipeline(pipe, None);
             }
@@ -1322,5 +1423,197 @@ fn copy_depth_stencil_ms(
         );
     }
     rec.clear_bound_graphics_pipeline();
+    rec.note_command(device)
+}
+
+/// Bilinearly upscales a 2D sRGB-encoded source image view into a linear 2D
+/// storage destination image view while applying the exact IEEE sRGB -> Linear
+/// EOTF (`c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)`).
+///
+/// Both `src_view` and `dst_view` are read/written using their view formats
+/// directly, cleanly preserving format-reinterpreted views (such as an
+/// `A2B10G10R10_UNORM_PACK32` view over a `B10G11R11_UFLOAT_PACK32` backing
+/// image) with full 10-bit+ precision and zero intermediate scratch copies.
+///
+/// # Errors
+///
+/// Returns [`VulkanError`] if pipeline initialization, descriptor allocation,
+/// or command recording fails.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_srgb_to_linear(
+    device: &VulkanDevice,
+    src_img: vk::Image,
+    src_layout: vk::ImageLayout,
+    src_view: vk::ImageView,
+    src_level: u32,
+    src_layer: u32,
+    src_is_3d: bool,
+    dst_img: vk::Image,
+    dst_layout: vk::ImageLayout,
+    dst_view: vk::ImageView,
+    dst_level: u32,
+    dst_layer: u32,
+    dst_is_3d: bool,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<(), VulkanError> {
+    let (sampler_linear, dsl, layout, pipe) =
+        with_cache(device, |c| c.get_or_create_srgb_blit(device))?;
+
+    let dev = device.device();
+    let mut rec = device.recorder();
+    rec.end_render_pass(device);
+    let (_, cmd) = rec.ensure_recording(device)?;
+
+    let ds = rec.allocate_descriptor_set(
+        device,
+        dsl,
+        1,
+        false,
+        &[
+            (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1),
+            (vk::DescriptorType::STORAGE_IMAGE, 1),
+        ],
+        None,
+    )?;
+
+    let same_img = src_img == dst_img;
+    let src_read_layout = if same_img {
+        vk::ImageLayout::GENERAL
+    } else {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    };
+    let src_img_info = [vk::DescriptorImageInfo::default()
+        .sampler(sampler_linear)
+        .image_view(src_view)
+        .image_layout(src_read_layout)];
+    let dst_img_info = [vk::DescriptorImageInfo::default()
+        .image_view(dst_view)
+        .image_layout(vk::ImageLayout::GENERAL)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(ds)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&src_img_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(ds)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&dst_img_info),
+    ];
+    // SAFETY: descriptor set and referenced views/sampler are live for this submission.
+    unsafe { dev.update_descriptor_sets(&writes, &[]) };
+
+    let mk_barrier = |image: vk::Image,
+                      level: u32,
+                      layer: u32,
+                      is_3d: bool,
+                      old_layout: vk::ImageLayout,
+                      new_layout: vk::ImageLayout,
+                      src_access: vk::AccessFlags,
+                      dst_access: vk::AccessFlags| {
+        vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(level)
+                    .level_count(1)
+                    .base_array_layer(if is_3d { 0 } else { layer })
+                    .layer_count(1),
+            )
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)
+    };
+
+    let pre_barriers = [
+        mk_barrier(
+            src_img,
+            src_level,
+            src_layer,
+            src_is_3d,
+            src_layout,
+            src_read_layout,
+            vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        ),
+        mk_barrier(
+            dst_img,
+            dst_level,
+            dst_layer,
+            dst_is_3d,
+            dst_layout,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::SHADER_WRITE,
+        ),
+    ];
+    let post_barriers = [
+        mk_barrier(
+            src_img,
+            src_level,
+            src_layer,
+            src_is_3d,
+            src_read_layout,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::SHADER_READ,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        ),
+        mk_barrier(
+            dst_img,
+            dst_level,
+            dst_layer,
+            dst_is_3d,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        ),
+    ];
+    let pc_words = [dst_w, dst_h];
+    let pc_bytes: [u8; 8] = [
+        pc_words[0].to_le_bytes()[0],
+        pc_words[0].to_le_bytes()[1],
+        pc_words[0].to_le_bytes()[2],
+        pc_words[0].to_le_bytes()[3],
+        pc_words[1].to_le_bytes()[0],
+        pc_words[1].to_le_bytes()[1],
+        pc_words[1].to_le_bytes()[2],
+        pc_words[1].to_le_bytes()[3],
+    ];
+    let groups_x = dst_w.div_ceil(8).max(1);
+    let groups_y = dst_h.div_ceil(8).max(1);
+    let sets = [ds];
+    // SAFETY: `cmd` is recording outside a render pass; pipeline and descriptors are live.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &pre_barriers,
+        );
+        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+        dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &sets, &[]);
+        dev.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc_bytes);
+        dev.cmd_dispatch(cmd, groups_x, groups_y, 1);
+        dev.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &post_barriers,
+        );
+    }
+    rec.clear_bound_compute_pipeline();
     rec.note_command(device)
 }

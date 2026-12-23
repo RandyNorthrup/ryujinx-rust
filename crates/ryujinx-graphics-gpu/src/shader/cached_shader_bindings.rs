@@ -199,6 +199,8 @@ mod tests {
                 clip_distances_written: 0,
                 fragment_output_map: 0,
                 uses_global_bda: false,
+                uses_global_bda_write: false,
+                uses_hmma: false,
             }),
             code: None,
             cb1_data: None,
@@ -304,8 +306,8 @@ mod tests {
         let bindings = CachedShaderBindings::new(false, &stages);
 
         for i in 0..constants::SHADER_STAGES {
-            assert!(bindings.texture_bindings[i].is_empty());
-            assert!(bindings.image_bindings[i].is_empty());
+            assert_eq!(bindings.texture_bindings[i], [] as [TextureBindingInfo; 0]);
+            assert_eq!(bindings.image_bindings[i], [] as [TextureBindingInfo; 0]);
             assert_eq!(
                 bindings.constant_buffer_bindings[i],
                 [] as [ryujinx_graphics_shader::descriptors::BufferDescriptor; 0]

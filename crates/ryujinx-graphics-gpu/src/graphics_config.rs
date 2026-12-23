@@ -84,7 +84,7 @@ impl Default for GraphicsConfig {
             enable_async_shader_compile: true,
             skip_draw_while_compiling: false,
             enable_spirv_compilation_on_vulkan: true,
-            enable_texture_recompression: false,
+            enable_texture_recompression: true,
             enable_color_space_passthrough: false,
             vram_usage_mode: VramUsageMode::Balanced,
             aspect_ratio: AspectRatio::Fixed16x9,

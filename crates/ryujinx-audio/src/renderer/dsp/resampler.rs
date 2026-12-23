@@ -15,6 +15,30 @@
 
 use core::f32::consts::PI;
 
+/// Resamples `input` (`i16` source samples) into `output` at `ratio` starting
+/// at `start_offset` using fast 2-point linear interpolation.
+pub fn resample_low_quality_with_offset(
+    output: &mut [f32],
+    input: &[i16],
+    start_offset: usize,
+    ratio: f32,
+    fraction: &mut f32,
+) -> usize {
+    let mut index = start_offset;
+    for slot in output.iter_mut() {
+        let s0 = f32::from(input.get(index).copied().unwrap_or(0));
+        let s1 = f32::from(input.get(index + 1).copied().unwrap_or(0));
+        let t = fraction.clamp(0.0, 1.0);
+        *slot = (s1 - s0).mul_add(t, s0);
+
+        *fraction += ratio;
+        let step = fraction.trunc();
+        index += num_traits::cast::<f32, usize>(step).unwrap_or(0);
+        *fraction -= step;
+    }
+    index.saturating_sub(start_offset)
+}
+
 /// Resamples `input` (`i16` source samples) into `output` at `ratio` using
 /// fast 2-point linear interpolation (`SampleRateConversionQuality::Low`).
 ///
@@ -27,19 +51,7 @@ pub fn resample_low_quality(
     ratio: f32,
     fraction: &mut f32,
 ) -> usize {
-    let mut index = 0usize;
-    for slot in output.iter_mut() {
-        let s0 = f32::from(input.get(index).copied().unwrap_or(0));
-        let s1 = f32::from(input.get(index + 1).copied().unwrap_or(0));
-        let t = fraction.clamp(0.0, 1.0);
-        *slot = (s1 - s0).mul_add(t, s0);
-
-        *fraction += ratio;
-        let step = fraction.trunc();
-        index += num_traits::cast::<f32, usize>(step).unwrap_or(0);
-        *fraction -= step;
-    }
-    index
+    resample_low_quality_with_offset(output, input, 0, ratio, fraction)
 }
 
 /// Evaluates a normalized Blackman-windowed sinc kernel for a `taps`-point
@@ -50,8 +62,8 @@ fn polyphase_sinc_sample(input: &[i16], index: usize, frac: f32, taps: usize, cu
     let mut acc = 0.0f32;
     let mut weight_sum = 0.0f32;
     for k in 0..taps {
-        // Center the kernel around `index + frac` using available look-ahead /
-        // clamping cleanly at buffer boundaries.
+        // Center the kernel around `index + frac` using available look-behind
+        // and look-ahead samples, clamping cleanly at buffer boundaries.
         let rel = i32::try_from(k).unwrap_or(0) - (half - 1);
         let pos = index
             .saturating_add_signed(isize::try_from(rel).unwrap_or(0))
@@ -86,15 +98,15 @@ fn polyphase_sinc_sample(input: &[i16], index: usize, frac: f32, taps: usize, cu
     }
 }
 
-/// Resamples `input` into `output` using an `N`-tap Blackman-windowed sinc
-/// polyphase filter (`taps = 4` for `Default`, `taps = 8` for `High`).
+/// Resamples `input` starting at `start_offset` with an `N`-tap sinc filter.
 ///
-/// Automatically scales the low-pass cutoff `min(1.0, 0.92 / ratio)` when
-/// downsampling (`ratio > 1.0`) to suppress high-frequency aliasing while
-/// preserving exact DC unity gain and exact sample consumption.
-pub fn resample_polyphase(
+/// Allowing `start_offset` lookbehind samples from the preceding 5 ms frame
+/// prevents polyphase taps from clamping across frame boundaries (`taps = 4`
+/// for `Default`, `taps = 8` for `High`).
+pub fn resample_polyphase_with_offset(
     output: &mut [f32],
     input: &[i16],
+    start_offset: usize,
     ratio: f32,
     fraction: &mut f32,
     taps: usize,
@@ -105,7 +117,7 @@ pub fn resample_polyphase(
     } else {
         1.0
     };
-    let mut index = 0usize;
+    let mut index = start_offset;
     for slot in output.iter_mut() {
         let frac = fraction.clamp(0.0, 1.0);
         *slot = if input.is_empty() {
@@ -119,7 +131,23 @@ pub fn resample_polyphase(
         index += num_traits::cast::<f32, usize>(step).unwrap_or(0);
         *fraction -= step;
     }
-    index
+    index.saturating_sub(start_offset)
+}
+
+/// Resamples `input` into `output` using an `N`-tap Blackman-windowed sinc
+/// polyphase filter (`taps = 4` for `Default`, `taps = 8` for `High`).
+///
+/// Automatically scales the low-pass cutoff `min(1.0, 0.92 / ratio)` when
+/// downsampling (`ratio > 1.0`) to suppress high-frequency aliasing while
+/// preserving exact DC unity gain and exact sample consumption.
+pub fn resample_polyphase(
+    output: &mut [f32],
+    input: &[i16],
+    ratio: f32,
+    fraction: &mut f32,
+    taps: usize,
+) -> usize {
+    resample_polyphase_with_offset(output, input, 0, ratio, fraction, taps)
 }
 
 /// 4-point windowed-sinc resampling (`SampleRateConversionQuality::Default`).

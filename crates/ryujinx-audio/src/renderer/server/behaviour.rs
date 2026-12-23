@@ -115,10 +115,11 @@ impl BehaviourInfo {
         self.flags = flags;
     }
 
-    /// Whether `revision` is valid (no newer than the supported revision).
+    /// Whether `revision` is valid (in `1..=max_supported_revision`).
     #[must_use]
     pub const fn check_valid_revision(revision: i32) -> bool {
-        Self::revision_number(revision) <= Self::revision_number(PROCESS_REVISION)
+        let num = Self::revision_number(revision);
+        num >= 1 && num <= Self::revision_number(PROCESS_REVISION)
     }
 
     /// Whether `revision` is at or above `supported_revision`. Mirrors
@@ -126,12 +127,13 @@ impl BehaviourInfo {
     /// to `1`).
     #[must_use]
     pub const fn check_feature_supported(revision: i32, supported_revision: i32) -> bool {
+        let max_rev = Self::revision_number(PROCESS_REVISION);
         let mut rev_a = Self::revision_number(revision);
         let mut rev_b = Self::revision_number(supported_revision);
-        if rev_a > LAST_REVISION {
+        if rev_a < 1 || rev_a > max_rev {
             rev_a = 1;
         }
-        if rev_b > LAST_REVISION {
+        if rev_b < 1 || rev_b > max_rev {
             rev_b = 1;
         }
         rev_a >= rev_b

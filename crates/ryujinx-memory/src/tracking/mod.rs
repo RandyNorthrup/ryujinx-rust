@@ -615,13 +615,40 @@ impl MemoryTracking {
 
         drop(lock);
 
+        if !pending_actions.is_empty() {
+            static VME_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static VME_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if *VME_DIAG.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some()) {
+                let n = VME_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 15 {
+                    eprintln!(
+                        "[diag-vme] #{n} addr={address:#x}+{size} write={write} precise={precise} guest={guest} acts={}",
+                        pending_actions.len(),
+                    );
+                }
+            }
+        }
+
+        let mut completed_handles = Vec::with_capacity(pending_actions.len());
         for work in pending_actions {
-            work.run();
+            completed_handles.push(work.run());
         }
 
         let _relock = self.inner.tracking_lock.lock();
         for handle in handles_to_dirty {
             handle.complete_write_signal(true);
+        }
+        // Guarantee forward progress on guest page faults: if `GPU.MainThread`
+        // concurrently re-armed `pre_action` on a handle while its unlocked
+        // flush was running, clear that re-armed action before updating page
+        // protection so the page lifts from `NONE` and the faulting guest
+        // instruction retires without livelocking. Any newer GPU-modified range
+        // (`sync_number > wait_sync`) remains tracked in `BufferModifiedRangeList`
+        // and re-arms page protection at the next syncpoint/fence release.
+        if guest {
+            for handle in &completed_handles {
+                handle.clear_rearmed_pre_action_if_idle();
+            }
         }
         for region in regions_to_update {
             region.update_protection(&self.inner);

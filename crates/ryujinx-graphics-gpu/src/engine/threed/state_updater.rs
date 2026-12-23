@@ -94,6 +94,44 @@ pub const RENDER_TARGET_STATE_INDEX: usize = 27;
 /// Total number of registered state groups.
 const STATE_GROUP_COUNT: usize = 28;
 
+/// Short diagnostic labels for the 28 state groups (matches registration order).
+const STATE_GROUP_NAMES: [&str; STATE_GROUP_COUNT] = [
+    "VB",
+    "VAttrib",
+    "Blend",
+    "Face",
+    "Stencil",
+    "Depth",
+    "Tess",
+    "Viewport",
+    "LogicOp",
+    "DepthClamp",
+    "PolyMode",
+    "DepthBias",
+    "PrimRst",
+    "Line",
+    "RtMask",
+    "Rast",
+    "Scissor",
+    "TF",
+    "Clip",
+    "AlphaTest",
+    "SampPool",
+    "TexPool",
+    "Point",
+    "IB",
+    "MSAA",
+    "EarlyZ",
+    "Shader",
+    "RT",
+];
+
+/// Whether per-group state updater diagnostics are enabled (`RYUJINX_DIAG_STATS=1`).
+fn diag_groups_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
 /// Vertex buffers larger than this size will be clamped to the mapped size.
 /// (C# `StateUpdater.VertexBufferSizeToMappedSizeThreshold`, 256 MB.)
 const VERTEX_BUFFER_SIZE_TO_MAPPED_SIZE_THRESHOLD: u64 = 256 * 1024 * 1024;
@@ -144,6 +182,73 @@ pub struct StateUpdaterDeps<'a, R: Renderer + 'static> {
 // StateUpdater
 // ---------------------------------------------------------------------------
 
+/// Number of direct-mapped entries in the per-channel color render-target lookup cache.
+const RT_COLOR_CACHE_LEN: usize = 32;
+/// Number of direct-mapped entries in the per-channel depth-stencil lookup cache.
+const RT_DS_CACHE_LEN: usize = 16;
+
+/// Full register key for a color render-target lookup in [`StateUpdater`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RtColorLookupKey {
+    gpu_address: u64,
+    width_or_stride: i32,
+    height: i32,
+    depth: i32,
+    format_raw: u32,
+    layout_packed: u32,
+    layer_size: i32,
+    layered: bool,
+    fixed_layer: i32,
+    samples_in_x: i32,
+    samples_in_y: i32,
+    size_hint_width: i32,
+    remap_gen: u64,
+    inv_gen: u64,
+}
+
+/// Full register key for a depth-stencil render-target lookup in [`StateUpdater`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RtDsLookupKey {
+    gpu_address: u64,
+    width: i32,
+    height: i32,
+    depth: u16,
+    ds_is_layered: bool,
+    format_raw: u32,
+    layout_packed: u32,
+    ds_layer_size: i32,
+    layered: bool,
+    fixed_layer: i32,
+    samples_in_x: i32,
+    samples_in_y: i32,
+    size_hint_width: i32,
+    remap_gen: u64,
+    inv_gen: u64,
+}
+
+/// Cached vertex-buffer slot register snapshot to skip unchanged/disabled VB
+/// slots inside `update_vertex_buffer_state`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachedVbSlot {
+    enable: bool,
+    address: u64,
+    vb_size: u64,
+    stride: i32,
+    divisor: i32,
+    instanced: bool,
+    size_ctx: (u32, u32, u32, bool, bool, bool, i32, i32),
+    remap_gen: u64,
+    buf_cache_gen: u64,
+    is_mapped: bool,
+}
+
+#[inline]
+const fn rt_addr_hash(addr: u64, extra: u32, mask: usize) -> usize {
+    let h = addr.wrapping_shr(12).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (extra as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
 /// GPU state updater. Mirrors C# `StateUpdater`.
 pub struct StateUpdater<R: Renderer + 'static> {
     /// Maps register offsets to the 28 state groups and tracks dirtiness.
@@ -186,10 +291,54 @@ pub struct StateUpdater<R: Renderer + 'static> {
     is_ampere: bool,
     /// Last bound `(vs_or_mesh_va, fs_va)` for `RYUJINX_FRAME_DUMP`.
     last_shader_vas: (u64, u64),
+    /// Per-group cumulative time (ns) when `RYUJINX_DIAG_STATS=1`.
+    diag_group_ns: [u64; STATE_GROUP_COUNT],
+    /// Per-group invocation count when `RYUJINX_DIAG_STATS=1`.
+    diag_group_calls: [u64; STATE_GROUP_COUNT],
+    /// Direct-mapped cache for color render target lookups (avoids per-clear/per-pass
+    /// page-table walks and `TextureCache` range searches when rebinding RTs).
+    rt_color_cache: [Option<(RtColorLookupKey, Arc<Texture<R>>, i32)>; RT_COLOR_CACHE_LEN],
+    /// Direct-mapped cache for depth-stencil render target lookups.
+    rt_ds_cache: [Option<(RtDsLookupKey, Arc<Texture<R>>, i32)>; RT_DS_CACHE_LEN],
+    /// Per-slot cached vertex buffer register state to skip unchanged/disabled slots.
+    vb_slot_cache: [Option<CachedVbSlot>; TOTAL_VERTEX_BUFFERS],
 
     /// The updater itself stores no renderer objects; `R` only flows through
     /// the per-call [`StateUpdaterDeps`].
     _renderer: core::marker::PhantomData<fn() -> R>,
+}
+
+impl<R: Renderer + 'static> Drop for StateUpdater<R> {
+    fn drop(&mut self) {
+        if !diag_groups_enabled() {
+            return;
+        }
+        let total_ns: u64 = self.diag_group_ns.iter().sum();
+        if total_ns == 0 {
+            return;
+        }
+        let mut items: Vec<(usize, u64, u64)> = (0..STATE_GROUP_COUNT)
+            .filter_map(|i| {
+                let ns = self.diag_group_ns[i];
+                (ns > 0).then_some((i, ns, self.diag_group_calls[i]))
+            })
+            .collect();
+        items.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        let mut summary = String::new();
+        for (idx, ns, calls) in items.iter().take(12) {
+            use core::fmt::Write as _;
+            let _ = write!(
+                summary,
+                " g{idx}({})={:.1}ms({calls})",
+                STATE_GROUP_NAMES[*idx],
+                *ns as f64 / 1e6,
+            );
+        }
+        eprintln!(
+            "[diag-groups] total={:.1}ms{summary}",
+            total_ns as f64 / 1e6
+        );
+    }
 }
 
 impl<R: Renderer + 'static> Default for StateUpdater<R> {
@@ -409,6 +558,11 @@ where
             prev_rt_no_alpha_mask: 0,
             is_ampere: false,
             last_shader_vas: (0, 0),
+            diag_group_ns: [0; STATE_GROUP_COUNT],
+            diag_group_calls: [0; STATE_GROUP_COUNT],
+            rt_color_cache: [const { None }; RT_COLOR_CACHE_LEN],
+            rt_ds_cache: [const { None }; RT_DS_CACHE_LEN],
+            vb_slot_cache: [None; TOTAL_VERTEX_BUFFERS],
             _renderer: core::marker::PhantomData,
         }
     }
@@ -425,6 +579,12 @@ where
             self.is_ampere = enabled;
             self.set_all_dirty();
         }
+    }
+
+    /// Whether this channel is operating in Ampere (`0xC797`) mode.
+    #[must_use]
+    pub const fn is_ampere(&self) -> bool {
+        self.is_ampere
     }
 
     // -----------------------------------------------------------------------
@@ -447,6 +607,7 @@ where
         // re-installs shader texture/buffer bindings after a channel switch or
         // `TextureManager::rebind` / `BufferManager::rebind` cleared them.
         self.current_shader = None;
+        self.vb_slot_cache = [None; TOTAL_VERTEX_BUFFERS];
     }
 
     /// Forces the shaders to be rebound on the next draw. Mirrors C#
@@ -683,6 +844,7 @@ where
         blend_manager: &AdvancedBlendManager,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        let t0 = diag_groups_enabled().then(std::time::Instant::now);
         match group_index {
             0 => self.update_vertex_buffer_state(state, draw_state, spec, deps),
             1 => self.update_vertex_attrib_state(state, spec, deps),
@@ -722,6 +884,13 @@ where
             // The tracker registers exactly STATE_GROUP_COUNT groups, so no
             // other index can be dispatched.
             _ => unreachable!("state group index {group_index} out of range"),
+        }
+        if let Some(t0) = t0 {
+            if group_index < STATE_GROUP_COUNT {
+                self.diag_group_ns[group_index] +=
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+                self.diag_group_calls[group_index] += 1;
+            }
         }
     }
 
@@ -1629,6 +1798,27 @@ where
 
         let first_vertex = state.field::<u32>(offset_of!(ThreedClassState, first_vertex));
         let first_instance = state.field::<u32>(offset_of!(ThreedClassState, first_instance));
+        let remap_gen = deps.memory_manager.remap_generation();
+        let buf_cache_gen = deps.buffer_cache.generation();
+        let has_inline_ib = draw_state.ib_streamer.has_inline_index_data();
+        let size_ctx = (
+            index_type_raw,
+            first_vertex,
+            first_instance,
+            has_inline_ib,
+            draw_state.draw_indexed,
+            draw_state.draw_indirect,
+            if draw_state.draw_indexed {
+                0
+            } else {
+                draw_state.draw_first_vertex
+            },
+            if draw_state.draw_indexed {
+                0
+            } else {
+                draw_state.draw_vertex_count
+            },
+        );
         let mut vb_enable_mask = 0u32;
 
         for index in 0..TOTAL_VERTEX_BUFFERS {
@@ -1638,6 +1828,11 @@ where
             );
 
             if !vertex_buffer.unpack_enable() {
+                if self.vb_slot_cache[index].is_some_and(|c| {
+                    !c.enable && c.remap_gen == remap_gen && c.buf_cache_gen == buf_cache_gen
+                }) {
+                    continue;
+                }
                 self.pipeline.vertex_buffers[index] = BufferPipelineDescriptor {
                     enable: false,
                     stride: 0,
@@ -1652,22 +1847,23 @@ where
                     0,
                     0,
                 );
+                self.vb_slot_cache[index] = Some(CachedVbSlot {
+                    enable: false,
+                    address: 0,
+                    vb_size: 0,
+                    stride: 0,
+                    divisor: 0,
+                    instanced: false,
+                    size_ctx,
+                    remap_gen,
+                    buf_cache_gen: deps.buffer_cache.generation(),
+                    is_mapped: false,
+                });
 
                 continue;
             }
 
-            let end_address = state.field::<GpuVa>(
-                offset_of!(ThreedClassState, vertex_buffer_end_address)
-                    + index * size_of::<GpuVa>(),
-            );
-
             let address = vertex_buffer.address.pack();
-            let is_mapped = deps.memory_manager.is_mapped(address);
-
-            if is_mapped {
-                vb_enable_mask |= 1u32 << index;
-            }
-
             let stride = vertex_buffer.unpack_stride();
 
             let instanced = read_bool(
@@ -1693,11 +1889,44 @@ where
                 if stream_size != 0 {
                     stream_size
                 } else {
+                    let end_address = state.field::<GpuVa>(
+                        offset_of!(ThreedClassState, vertex_buffer_end_address)
+                            + index * size_of::<GpuVa>(),
+                    );
                     end_address.pack().wrapping_sub(address).wrapping_add(1)
                 }
             } else {
+                let end_address = state.field::<GpuVa>(
+                    offset_of!(ThreedClassState, vertex_buffer_end_address)
+                        + index * size_of::<GpuVa>(),
+                );
                 end_address.pack().wrapping_sub(address).wrapping_add(1)
             };
+
+            if let Some(c) = self.vb_slot_cache[index] {
+                if c.enable
+                    && c.address == address
+                    && c.vb_size == vb_size
+                    && c.stride == stride
+                    && c.divisor == divisor
+                    && c.instanced == instanced
+                    && c.size_ctx == size_ctx
+                    && c.remap_gen == remap_gen
+                    && c.buf_cache_gen == buf_cache_gen
+                {
+                    if c.is_mapped {
+                        vb_enable_mask |= 1u32 << index;
+                    }
+                    continue;
+                }
+            }
+
+            let is_mapped = deps.memory_manager.is_mapped(address);
+
+            if is_mapped {
+                vb_enable_mask |= 1u32 << index;
+            }
+
             let size = compute_vertex_buffer_size(
                 deps.memory_manager,
                 address,
@@ -1724,6 +1953,18 @@ where
                 stride,
                 divisor,
             );
+            self.vb_slot_cache[index] = Some(CachedVbSlot {
+                enable: true,
+                address,
+                vb_size,
+                stride,
+                divisor,
+                instanced,
+                size_ctx,
+                remap_gen,
+                buf_cache_gen: deps.buffer_cache.generation(),
+                is_mapped,
+            });
         }
 
         if self.vb_enable_mask != vb_enable_mask {
@@ -1871,31 +2112,41 @@ where
                 );
                 let base =
                     offset_of!(ThreedClassState, blend_state) + index * size_of::<BlendRegs>();
+                let separate_alpha = read_bool(state, base + offset_of!(BlendRegs, separate_alpha));
 
+                let color_op =
+                    blend_op_from_raw(state.field::<u32>(base + offset_of!(BlendRegs, color_op)));
                 let color_src = blend_factor_from_raw(
                     state.field::<u32>(base + offset_of!(BlendRegs, color_src_factor)),
                 );
                 let color_dst = blend_factor_from_raw(
                     state.field::<u32>(base + offset_of!(BlendRegs, color_dst_factor)),
                 );
-                let alpha_src = blend_factor_from_raw(
-                    state.field::<u32>(base + offset_of!(BlendRegs, alpha_src_factor)),
-                );
-                let alpha_dst = blend_factor_from_raw(
-                    state.field::<u32>(base + offset_of!(BlendRegs, alpha_dst_factor)),
-                );
+                // On Maxwell/Ampere hardware, when `separate_alpha == false`, the RGB
+                // blend op/factors apply to alpha as well (stale `alpha_*` regs are ignored).
+                let (alpha_op, alpha_src, alpha_dst) = if separate_alpha {
+                    (
+                        blend_op_from_raw(
+                            state.field::<u32>(base + offset_of!(BlendRegs, alpha_op)),
+                        ),
+                        blend_factor_from_raw(
+                            state.field::<u32>(base + offset_of!(BlendRegs, alpha_src_factor)),
+                        ),
+                        blend_factor_from_raw(
+                            state.field::<u32>(base + offset_of!(BlendRegs, alpha_dst_factor)),
+                        ),
+                    )
+                } else {
+                    (color_op, color_src, color_dst)
+                };
 
                 let descriptor = BlendDescriptor {
                     enable,
                     blend_constant,
-                    color_op: blend_op_from_raw(
-                        state.field::<u32>(base + offset_of!(BlendRegs, color_op)),
-                    ),
+                    color_op,
                     color_src_factor: filter_blend_factor(state, color_src, index),
                     color_dst_factor: filter_blend_factor(state, color_dst, index),
-                    alpha_op: blend_op_from_raw(
-                        state.field::<u32>(base + offset_of!(BlendRegs, alpha_op)),
-                    ),
+                    alpha_op,
                     alpha_src_factor: filter_blend_factor(state, alpha_src, index),
                     alpha_dst_factor: filter_blend_factor(state, alpha_dst, index),
                 };
@@ -1916,38 +2167,49 @@ where
                     .set_blend_state(index as i32, descriptor);
             }
         } else {
-            let enable = read_bool(state, offset_of!(ThreedClassState, blend_enable));
-
+            let separate_alpha =
+                read_bool(state, COMMON + offset_of!(BlendCommonRegs, separate_alpha));
+            let color_op = blend_op_from_raw(
+                state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, color_op)),
+            );
             let color_src = blend_factor_from_raw(
                 state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, color_src_factor)),
             );
             let color_dst = blend_factor_from_raw(
                 state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, color_dst_factor)),
             );
-            let alpha_src = blend_factor_from_raw(
-                state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_src_factor)),
-            );
-            let alpha_dst = blend_factor_from_raw(
-                state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_dst_factor)),
-            );
+            let (alpha_op, alpha_src, alpha_dst) = if separate_alpha {
+                (
+                    blend_op_from_raw(
+                        state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_op)),
+                    ),
+                    blend_factor_from_raw(
+                        state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_src_factor)),
+                    ),
+                    blend_factor_from_raw(
+                        state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_dst_factor)),
+                    ),
+                )
+            } else {
+                (color_op, color_src, color_dst)
+            };
 
-            if enable
-                && (color_src.is_dual_source()
-                    || color_dst.is_dual_source()
-                    || alpha_src.is_dual_source()
-                    || alpha_dst.is_dual_source())
-            {
-                dual_source_blend_enabled = true;
-            }
-
-            let color_op = blend_op_from_raw(
-                state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, color_op)),
-            );
-            let alpha_op = blend_op_from_raw(
-                state.field::<u32>(COMMON + offset_of!(BlendCommonRegs, alpha_op)),
-            );
+            let uses_dual_src = color_src.is_dual_source()
+                || color_dst.is_dual_source()
+                || alpha_src.is_dual_source()
+                || alpha_dst.is_dual_source();
 
             for index in 0..TOTAL_RENDER_TARGETS {
+                // On Maxwell/Ampere, `SET_BLEND[index]` (`blend_enable[index]`) is
+                // per-render-target even when blend equations are shared via
+                // `blend_state_common`.
+                let enable = read_bool(
+                    state,
+                    offset_of!(ThreedClassState, blend_enable) + index * 4,
+                );
+                if enable && uses_dual_src {
+                    dual_source_blend_enabled = true;
+                }
                 let descriptor = BlendDescriptor {
                     enable,
                     blend_constant,
@@ -2118,6 +2380,16 @@ where
         const MAX_W: i32 = 0xffff;
         const MAX_H: i32 = 0xffff;
 
+        let screen_scissor =
+            state.field::<ScreenScissorState>(offset_of!(ThreedClassState, screen_scissor_state));
+        let has_screen_scissor = screen_scissor.width > 0 && screen_scissor.height > 0;
+        let ss_x1 = i32::from(screen_scissor.x);
+        let ss_y1 = i32::from(screen_scissor.y);
+        let ss_x2 = ss_x1.saturating_add(i32::from(screen_scissor.width));
+        let ss_y2 = ss_y1.saturating_add(i32::from(screen_scissor.height));
+        let y_control =
+            YControl::from_bits_retain(state.field::<u32>(offset_of!(ThreedClassState, y_control)));
+
         std::array::from_fn(|index| {
             let scissor = state.field::<ScissorState>(
                 offset_of!(ThreedClassState, scissor_state) + index * size_of::<ScissorState>(),
@@ -2132,23 +2404,27 @@ where
             if enable {
                 let mut x = i32::from(scissor.x1);
                 let mut y = i32::from(scissor.y1);
-                let mut width = i32::from(scissor.x2) - x;
-                let mut height = i32::from(scissor.y2) - y;
+                let mut width = (i32::from(scissor.x2) - x).max(0);
+                let mut height = (i32::from(scissor.y2) - y).max(0);
 
-                let y_control = YControl::from_bits_retain(
-                    state.field::<u32>(offset_of!(ThreedClassState, y_control)),
-                );
                 if y_control.contains(YControl::NEGATE_Y) {
-                    let screen_scissor = state.field::<ScreenScissorState>(offset_of!(
-                        ThreedClassState,
-                        screen_scissor_state
-                    ));
                     y = i32::from(screen_scissor.height) - height - y;
 
                     if y < 0 {
-                        height += y;
+                        height = (height + y).max(0);
                         y = 0;
                     }
+                }
+
+                // Maxwell `SET_SCREEN_SCISSOR` clips all rasterization even when
+                // per-viewport scissor is active; intersect cleanly via endpoints.
+                if has_screen_scissor {
+                    let x2 = (x + width).min(ss_x2);
+                    let y2 = (y + height).min(ss_y2);
+                    x = x.max(ss_x1);
+                    y = y.max(ss_y1);
+                    width = (x2 - x).max(0);
+                    height = (y2 - y).max(0);
                 }
 
                 let scale = render_target_scale;
@@ -2159,6 +2435,24 @@ where
                     height = (height as f32 * scale).ceil() as i32;
                 }
 
+                Rectangle::new(x, y, width, height)
+            } else if has_screen_scissor
+                && (ss_x1 != MIN_X
+                    || ss_y1 != MIN_Y
+                    || i32::from(screen_scissor.width) != MAX_W
+                    || i32::from(screen_scissor.height) != MAX_H)
+            {
+                let mut x = ss_x1;
+                let mut y = ss_y1;
+                let mut width = i32::from(screen_scissor.width);
+                let mut height = i32::from(screen_scissor.height);
+                let scale = render_target_scale;
+                if scale != 1.0 {
+                    x = (x as f32 * scale) as i32;
+                    y = (y as f32 * scale) as i32;
+                    width = (width as f32 * scale).ceil() as i32;
+                    height = (height as f32 * scale).ceil() as i32;
+                }
                 Rectangle::new(x, y, width, height)
             } else {
                 Rectangle::new(MIN_X, MIN_Y, MAX_W, MAX_H)
@@ -2229,6 +2523,10 @@ where
         let mut clip_region_width = i32::MAX;
         let mut clip_region_height = i32::MAX;
 
+        let remap_gen = deps.memory_manager.remap_generation();
+        let inv_gen = crate::image::texture::global_texture_invalidate_gen();
+        let rt_layered = self.vtg_writes_rt_layer || layered;
+
         let mut changed_scale = false;
         let mut rt_no_alpha_mask = 0u32;
 
@@ -2256,17 +2554,65 @@ where
                 rt_no_alpha_mask |= 1u32 << index;
             }
 
-            let color = find_or_create_rt_color(
-                deps.texture_cache,
-                deps.memory_manager,
-                &color_regs,
-                self.vtg_writes_rt_layer || layered,
+            let color_key = RtColorLookupKey {
+                gpu_address: color_regs.address.pack(),
+                width_or_stride: color_regs.width_or_stride,
+                height: color_regs.height,
+                depth: color_regs.depth,
+                format_raw: color_regs.format_raw,
+                layout_packed: color_regs.memory_layout.packed,
+                layer_size: color_regs.layer_size,
+                layered: rt_layered,
                 fixed_layer,
-                discard,
                 samples_in_x,
                 samples_in_y,
                 size_hint_width,
+                remap_gen,
+                inv_gen,
+            };
+            let color_slot = rt_addr_hash(
+                color_key.gpu_address,
+                color_key.format_raw ^ (fixed_layer as u32),
+                RT_COLOR_CACHE_LEN - 1,
             );
+            let cached_color = if discard {
+                None
+            } else {
+                self.rt_color_cache[color_slot]
+                    .as_ref()
+                    .and_then(|(k, t, iseq)| {
+                        if *k == color_key && !t.is_disposed() && t.invalidated_sequence() == *iseq
+                        {
+                            t.synchronize_memory();
+                            Some(Arc::clone(t))
+                        } else {
+                            None
+                        }
+                    })
+            };
+            let color = if cached_color.is_some() {
+                cached_color
+            } else {
+                let found = find_or_create_rt_color(
+                    deps.texture_cache,
+                    deps.memory_manager,
+                    &color_regs,
+                    rt_layered,
+                    fixed_layer,
+                    discard,
+                    samples_in_x,
+                    samples_in_y,
+                    size_hint_width,
+                );
+                if let Some(ref tex) = found {
+                    let cur_inv_gen = crate::image::texture::global_texture_invalidate_gen();
+                    let mut store_key = color_key;
+                    store_key.inv_gen = cur_inv_gen;
+                    self.rt_color_cache[color_slot] =
+                        Some((store_key, Arc::clone(tex), tex.invalidated_sequence()));
+                }
+                found
+            };
 
             changed_scale |=
                 deps.texture_manager
@@ -2293,21 +2639,71 @@ where
         let mut depth_stencil: Option<Arc<Texture<R>>> = None;
 
         if ds_enable && update_flags.contains(RenderTargetUpdateFlags::UPDATE_DEPTH_STENCIL) {
+            type DsRegs = super::state_gal_structs::RtDepthStencilState;
+            const DS: usize = offset_of!(ThreedClassState, rt_depth_stencil_state);
             let ds_size =
                 state.field::<Size3D>(offset_of!(ThreedClassState, rt_depth_stencil_size));
-
-            depth_stencil = find_or_create_rt_depth_stencil(
-                deps.texture_cache,
-                deps.memory_manager,
-                state,
-                ds_size,
-                self.vtg_writes_rt_layer || layered,
+            let ds_addr = state
+                .field::<GpuVa>(DS + offset_of!(DsRegs, address))
+                .pack();
+            let ds_fmt = state.field::<u32>(DS + offset_of!(DsRegs, format));
+            let ds_layout = state.field::<u32>(DS + offset_of!(DsRegs, memory_layout));
+            let ds_layer_size = state.field::<i32>(DS + offset_of!(DsRegs, layer_size));
+            let cur_inv_gen = crate::image::texture::global_texture_invalidate_gen();
+            let ds_key = RtDsLookupKey {
+                gpu_address: ds_addr,
+                width: ds_size.width,
+                height: ds_size.height,
+                depth: ds_size.depth,
+                ds_is_layered: ds_size.unpack_is_layered(),
+                format_raw: ds_fmt,
+                layout_packed: ds_layout,
+                ds_layer_size,
+                layered: rt_layered,
                 fixed_layer,
-                discard,
                 samples_in_x,
                 samples_in_y,
                 size_hint_width,
-            );
+                remap_gen,
+                inv_gen: cur_inv_gen,
+            };
+            let ds_slot = rt_addr_hash(ds_addr, ds_fmt ^ (fixed_layer as u32), RT_DS_CACHE_LEN - 1);
+            let cached_ds = if discard {
+                None
+            } else {
+                self.rt_ds_cache[ds_slot].as_ref().and_then(|(k, t, iseq)| {
+                    if *k == ds_key && !t.is_disposed() && t.invalidated_sequence() == *iseq {
+                        t.synchronize_memory();
+                        Some(Arc::clone(t))
+                    } else {
+                        None
+                    }
+                })
+            };
+            depth_stencil = if cached_ds.is_some() {
+                cached_ds
+            } else {
+                let found = find_or_create_rt_depth_stencil(
+                    deps.texture_cache,
+                    deps.memory_manager,
+                    state,
+                    ds_size,
+                    rt_layered,
+                    fixed_layer,
+                    discard,
+                    samples_in_x,
+                    samples_in_y,
+                    size_hint_width,
+                );
+                if let Some(ref tex) = found {
+                    let post_inv_gen = crate::image::texture::global_texture_invalidate_gen();
+                    let mut store_key = ds_key;
+                    store_key.inv_gen = post_inv_gen;
+                    self.rt_ds_cache[ds_slot] =
+                        Some((store_key, Arc::clone(tex), tex.invalidated_sequence()));
+                }
+                found
+            };
 
             if let Some(depth_stencil) = &depth_stencil {
                 if clip_region_width > depth_stencil.width() / samples_in_x {
@@ -3037,13 +3433,20 @@ const fn compute_index_buffer_size(first_index: i32, index_count: i32, index_typ
 /// will replace destination alpha factor with a constant factor of one or
 /// zero. Mirrors C# `StateUpdater.FilterBlendFactor`.
 fn filter_blend_factor(state: &State, factor: BlendFactor, index: usize) -> BlendFactor {
-    // If any color target format without alpha is being used, we need to make
-    // sure that if blend is active, it will not use destination alpha as a
-    // factor. That is required because RGBX formats are emulated using host
-    // RGBA formats.
+    // Honor `rt_control` RT permutation (matching `update_render_target_state`
+    // and `update_blend_zero_mask`) so permuted UI/deferred passes inspect the
+    // right render target's format when clamping RGBX `DstAlpha` factors.
+    let rt_control = state.field::<RtControl>(offset_of!(ThreedClassState, rt_control));
+    let rt_index = if rt_control.unpack_count() > 0 {
+        usize::try_from(rt_control.unpack_permutation_index(index as i32))
+            .unwrap_or(index)
+            .min(TOTAL_RENDER_TARGETS - 1)
+    } else {
+        index.min(TOTAL_RENDER_TARGETS - 1)
+    };
     let format_raw = state.field::<u32>(
         offset_of!(ThreedClassState, rt_color_state)
-            + index * size_of::<RtColorState>()
+            + rt_index * size_of::<RtColorState>()
             + offset_of!(RtColorState, format),
     );
 
@@ -3279,10 +3682,15 @@ fn find_or_create_rt_color<R: Renderer + 'static>(
         return None;
     }
     let size_info = info.calculate_size_info(layer_size);
+    let map_stamp =
+        memory_manager.snapshot_va_mapping_stamp(info.gpu_address, size_info.total_size as u64);
     let range = memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
 
     let texture =
         texture_cache.find_or_create_texture(cpu_va, info, flags, Some(range), layer_size)?;
+    if texture.info().gpu_address == info.gpu_address && !texture.changed_mapping() {
+        texture.set_va_mapping_stamp(map_stamp);
+    }
     texture.synchronize_memory();
     Some(texture)
 }
@@ -3385,10 +3793,15 @@ fn find_or_create_rt_depth_stencil<R: Renderer + 'static>(
         return None;
     }
     let size_info = info.calculate_size_info(layer_size);
+    let map_stamp =
+        memory_manager.snapshot_va_mapping_stamp(info.gpu_address, size_info.total_size as u64);
     let range = memory_manager.get_physical_regions(info.gpu_address, size_info.total_size as u64);
 
     let texture =
         texture_cache.find_or_create_texture(cpu_va, info, flags, Some(range), layer_size)?;
+    if texture.info().gpu_address == info.gpu_address && !texture.changed_mapping() {
+        texture.set_va_mapping_stamp(map_stamp);
+    }
     texture.synchronize_memory();
     Some(texture)
 }
@@ -4335,8 +4748,15 @@ mod tests {
         let mut fx = make_fx();
         const COMMON: usize = offset_of!(ThreedClassState, blend_state_common);
 
-        // blend_independent stays 0.
-        wr(&mut fx.state, offset_of!(ThreedClassState, blend_enable), 1);
+        // blend_independent stays 0; enable all targets except target 1 to verify
+        // shared equations honor per-RT `blend_enable[index]`.
+        for index in 0..TOTAL_RENDER_TARGETS {
+            wr(
+                &mut fx.state,
+                offset_of!(ThreedClassState, blend_enable) + index * 4,
+                u32::from(index != 1),
+            );
+        }
         wr(
             &mut fx.state,
             COMMON + offset_of!(BlendCommonRegs, color_op),
@@ -4372,10 +4792,14 @@ mod tests {
 
         for index in 0..TOTAL_RENDER_TARGETS {
             let descriptor = fx.updater.pipeline_state().blend_descriptors[index];
-            assert!(descriptor.enable, "target {index}");
+            assert_eq!(descriptor.enable, index != 1, "target {index}");
             assert_eq!(descriptor.color_op, BlendOp::Subtract);
             assert_eq!(descriptor.color_src_factor, BlendFactor::SrcAlpha);
             assert_eq!(descriptor.color_dst_factor, BlendFactor::OneMinusSrcAlpha);
+            // `separate_alpha == 0` -> alpha factors mirror RGB factors.
+            assert_eq!(descriptor.alpha_op, BlendOp::Subtract);
+            assert_eq!(descriptor.alpha_src_factor, BlendFactor::SrcAlpha);
+            assert_eq!(descriptor.alpha_dst_factor, BlendFactor::OneMinusSrcAlpha);
         }
     }
 

@@ -38,6 +38,8 @@ pub mod controller_type {
     pub const JOYCON_LEFT: u32 = 1 << 3;
     /// Single right Joy-Con.
     pub const JOYCON_RIGHT: u32 = 1 << 4;
+    /// `GameCube` controller (`NpadStyleTag::GC`).
+    pub const GC_CONTROLLER: u32 = 1 << 5;
     /// Poké Ball Plus.
     pub const POKEBALL: u32 = 1 << 6;
 }
@@ -294,6 +296,7 @@ impl NpadDevices {
             controller_type::JOYCON_PAIR => NpadStyleTag::JOY_DUAL,
             controller_type::JOYCON_LEFT => NpadStyleTag::JOY_LEFT,
             controller_type::JOYCON_RIGHT => NpadStyleTag::JOY_RIGHT,
+            controller_type::GC_CONTROLLER => NpadStyleTag::GC,
             controller_type::POKEBALL => NpadStyleTag::PALMA,
             _ => NpadStyleTag::empty(),
         };
@@ -374,6 +377,12 @@ impl NpadDevices {
                 } else {
                     applet_footer_ui_type::HANDHELD_JOY_CON_RIGHT_ONLY
                 };
+            }
+            controller_type::GC_CONTROLLER => {
+                npad.style_set = NpadStyleTag::GC;
+                npad.device_type = DeviceType::FULL_KEY;
+                npad.system_properties |= abxy_plus_minus;
+                npad.applet_footer_ui_type = applet_footer_ui_type::SWITCH_PRO_CONTROLLER;
             }
             _ => {
                 // Pokeball (the only remaining connectable type here).
@@ -535,22 +544,45 @@ impl NpadDevices {
                 state.buttons |= NpadButton::SR_LEFT;
             }
             if horizontal {
+                let orig = state.buttons;
+                state.buttons.remove(
+                    NpadButton::A
+                        | NpadButton::B
+                        | NpadButton::X
+                        | NpadButton::Y
+                        | NpadButton::L_STICK_LEFT
+                        | NpadButton::L_STICK_UP
+                        | NpadButton::L_STICK_RIGHT
+                        | NpadButton::L_STICK_DOWN,
+                );
                 let lx = state.analog_stick_l.x;
                 let ly = state.analog_stick_l.y;
                 state.analog_stick_l.x = ly;
                 state.analog_stick_l.y = lx.saturating_neg();
-            }
-            if state.buttons.contains(NpadButton::A) {
-                state.buttons |= NpadButton::DPAD_DOWN;
-            }
-            if state.buttons.contains(NpadButton::B) {
-                state.buttons |= NpadButton::DPAD_LEFT;
-            }
-            if state.buttons.contains(NpadButton::X) {
-                state.buttons |= NpadButton::DPAD_RIGHT;
-            }
-            if state.buttons.contains(NpadButton::Y) {
-                state.buttons |= NpadButton::DPAD_UP;
+                if orig.contains(NpadButton::L_STICK_UP) {
+                    state.buttons |= NpadButton::L_STICK_RIGHT;
+                }
+                if orig.contains(NpadButton::L_STICK_RIGHT) {
+                    state.buttons |= NpadButton::L_STICK_DOWN;
+                }
+                if orig.contains(NpadButton::L_STICK_DOWN) {
+                    state.buttons |= NpadButton::L_STICK_LEFT;
+                }
+                if orig.contains(NpadButton::L_STICK_LEFT) {
+                    state.buttons |= NpadButton::L_STICK_UP;
+                }
+                if orig.contains(NpadButton::A) {
+                    state.buttons |= NpadButton::DPAD_DOWN;
+                }
+                if orig.contains(NpadButton::B) {
+                    state.buttons |= NpadButton::DPAD_LEFT;
+                }
+                if orig.contains(NpadButton::X) {
+                    state.buttons |= NpadButton::DPAD_RIGHT;
+                }
+                if orig.contains(NpadButton::Y) {
+                    state.buttons |= NpadButton::DPAD_UP;
+                }
             }
         }
 
@@ -630,20 +662,29 @@ impl NpadDevices {
     }
 
     /// C# `SetSixAxisState` (+ the dual-right handling) for a connected pad:
-    /// writes live motion (or neutral zero-motion) flagged `IsConnected` into
-    /// the style's ring, empty entries into the other five, and the dual-right
-    /// ring served either way.
+    /// writes live motion (or physically valid rest gravity `(0, 0, -1)` +
+    /// orthonormal identity orientation) flagged `IsConnected` into the style's
+    /// ring, empty entries into the other five, and the dual-right ring served
+    /// either way.
     fn update_six_axis(npad: &mut NpadInternalState, motion: Option<MotionInput>) {
         let Some(active) = Self::six_ring_index(npad.style_set) else {
             return;
         };
         let connected = motion.map_or_else(
-            || SixAxisSensorState {
-                attributes: SixAxisSensorAttribute::IS_CONNECTED,
-                ..SixAxisSensorState::default()
+            || {
+                let rest = MotionInput::default();
+                SixAxisSensorState {
+                    delta_time: 5_000, // 200 Hz HID tick step in microseconds
+                    sampling_number: 0,
+                    acceleration: rest.acceleration,
+                    angular_velocity: rest.angular_velocity,
+                    angle: rest.angle,
+                    direction: rest.direction,
+                    attributes: SixAxisSensorAttribute::IS_CONNECTED,
+                }
             },
             |m| SixAxisSensorState {
-                delta_time: 16_666_667, // ~60 Hz frame step in ns
+                delta_time: 5_000, // 200 Hz HID tick step in microseconds
                 sampling_number: 0,
                 acceleration: m.acceleration,
                 angular_velocity: m.angular_velocity,

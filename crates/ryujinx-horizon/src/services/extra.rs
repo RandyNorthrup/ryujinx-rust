@@ -983,32 +983,68 @@ impl IpcService for NfpInterface {
             }
             // Mount(5)
             5 => {
+                let guard = self.bridge.lock();
+                let Some(tag) = guard.active_tag() else {
+                    drop(guard);
+                    // Module 115 (NFP), Desc 115 (TagNotFound)
+                    return ServiceReply::err((115 << 9) | 0x0073);
+                };
                 self.device_state = 3; // TagMounted
-                if let Some(tag) = self.bridge.lock().active_tag() {
-                    self.app_area.clone_from(&tag.app_area);
-                }
+                self.app_area.clone_from(&tag.app_area);
+                drop(guard);
                 ServiceReply::ok(vec![])
             }
-            // Unmount(6) / OpenApplicationArea(7) / Flush(10) / Restore(11)
-            6 | 7 | 10 | 11 => {
-                if ctx.command_id == 6 {
-                    self.device_state = 2;
-                } else if ctx.command_id == 10 {
-                    let mut b = self.bridge.lock();
+            // Unmount(6)
+            6 => {
+                self.device_state = if self.bridge.lock().active_tag().is_some() {
+                    2 // TagFound
+                } else {
+                    4 // TagRemoved
+                };
+                ServiceReply::ok(vec![])
+            }
+            // OpenApplicationArea(7)
+            7 => {
+                let access_id = ctx
+                    .input
+                    .get(8..12)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .map_or(0, u32::from_le_bytes);
+                let guard = self.bridge.lock();
+                let Some(tag) = guard.active_tag() else {
+                    drop(guard);
+                    return ServiceReply::err((115 << 9) | 0x0073); // TagNotFound
+                };
+                if !tag.app_area_initialized {
+                    drop(guard);
+                    // Module 115 (NFP), Desc 128 (ApplicationAreaDoesNotExist)
+                    return ServiceReply::err((128 << 9) | 0x0073);
+                }
+                if access_id != 0 && tag.app_area_id != 0 && tag.app_area_id != access_id {
+                    drop(guard);
+                    // Module 115 (NFP), Desc 152 (AccessIdMismatch)
+                    return ServiceReply::err((152 << 9) | 0x0073);
+                }
+                self.app_area.clone_from(&tag.app_area);
+                drop(guard);
+                ServiceReply::ok(vec![])
+            }
+            // Flush(10) / Restore(11)
+            10 | 11 => {
+                let mut b = self.bridge.lock();
+                if b.active_tag().is_none() {
+                    drop(b);
+                    return ServiceReply::err((115 << 9) | 0x0073); // TagNotFound
+                }
+                if ctx.command_id == 10 {
                     if let Some(tag) = b.active_tag_mut() {
                         tag.app_area.clone_from(&self.app_area);
                     }
                     b.flush_active_tag();
-                } else if ctx.command_id == 7 {
-                    if let Some(id_bytes) = ctx.input.get(8..12) {
-                        let access_id = u32::from_le_bytes(id_bytes.try_into().expect("4 bytes"));
-                        if let Some(tag) = self.bridge.lock().active_tag_mut() {
-                            if tag.app_area_id == 0 {
-                                tag.app_area_id = access_id;
-                            }
-                        }
-                    }
+                } else if let Some(tag) = b.active_tag() {
+                    self.app_area.clone_from(&tag.app_area);
                 }
+                drop(b);
                 ServiceReply::ok(vec![])
             }
             // GetApplicationArea(8) / GetExtendedApplicationArea(302) -> (u32 size, buf)
@@ -1024,6 +1060,14 @@ impl IpcService for NfpInterface {
             // SetApplicationArea(9) / CreateApplicationArea(12) / RecreateApplicationArea(24)
             // / SetExtendedApplicationArea(303)
             9 | 12 | 24 | 303 => {
+                let access_id = if matches!(ctx.command_id, 12 | 24) {
+                    ctx.input
+                        .get(8..12)
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        .map_or(0, u32::from_le_bytes)
+                } else {
+                    0
+                };
                 let raw = ctx.request.send_data.first().cloned().unwrap_or_else(|| {
                     memory.map_or_else(Vec::new, |mem| {
                         ctx.request.send_buffers.first().map_or_else(Vec::new, |d| {
@@ -1031,62 +1075,84 @@ impl IpcService for NfpInterface {
                         })
                     })
                 });
+                let mut b = self.bridge.lock();
+                if b.active_tag().is_none() {
+                    drop(b);
+                    return ServiceReply::err((115 << 9) | 0x0073); // TagNotFound
+                }
                 if !raw.is_empty() {
                     self.app_area = raw;
                     self.app_area.resize(0xD8, 0);
-                    let mut b = self.bridge.lock();
-                    if let Some(tag) = b.active_tag_mut() {
-                        tag.app_area.clone_from(&self.app_area);
-                        tag.app_area_initialized = true;
-                    }
-                    if ctx.command_id == 12 || ctx.command_id == 24 {
-                        b.flush_active_tag();
-                    }
+                } else if matches!(ctx.command_id, 12 | 24) {
+                    self.app_area = vec![0u8; 0xD8];
                 }
+                if let Some(tag) = b.active_tag_mut() {
+                    tag.app_area.clone_from(&self.app_area);
+                    if access_id != 0 {
+                        tag.app_area_id = access_id;
+                    }
+                    tag.app_area_initialized = true;
+                }
+                if matches!(ctx.command_id, 12 | 24) {
+                    b.flush_active_tag();
+                }
+                drop(b);
                 ServiceReply::ok(vec![])
             }
             // GetTagInfo(13) -> 0x58 bytes
             13 => {
+                let data = {
+                    let guard = self.bridge.lock();
+                    let Some(tag) = guard.active_tag() else {
+                        drop(guard);
+                        return ServiceReply::err((115 << 9) | 0x0073);
+                    };
+                    tag.encode_tag_info().to_vec()
+                };
                 let mut reply = ServiceReply::ok(vec![]);
-                let bytes = self
-                    .bridge
-                    .lock()
-                    .active_tag()
-                    .map_or_else(|| vec![0u8; 0x58], |t| t.encode_tag_info().to_vec());
-                reply.recv_data = bytes;
+                reply.recv_data = data;
                 reply
             }
             // GetRegisterInfo(14) / GetRegisterInfo2(102) -> 0x100 bytes
             14 | 102 => {
+                let data = {
+                    let guard = self.bridge.lock();
+                    let Some(tag) = guard.active_tag() else {
+                        drop(guard);
+                        return ServiceReply::err((115 << 9) | 0x0073);
+                    };
+                    tag.encode_register_info().to_vec()
+                };
                 let mut reply = ServiceReply::ok(vec![]);
-                let bytes = self
-                    .bridge
-                    .lock()
-                    .active_tag()
-                    .map_or_else(|| vec![0u8; 0x100], |t| t.encode_register_info().to_vec());
-                reply.recv_data = bytes;
+                reply.recv_data = data;
                 reply
             }
             // GetCommonInfo(15) -> 0x40 bytes
             15 => {
+                let data = {
+                    let guard = self.bridge.lock();
+                    let Some(tag) = guard.active_tag() else {
+                        drop(guard);
+                        return ServiceReply::err((115 << 9) | 0x0073);
+                    };
+                    tag.encode_common_info().to_vec()
+                };
                 let mut reply = ServiceReply::ok(vec![]);
-                let bytes = self
-                    .bridge
-                    .lock()
-                    .active_tag()
-                    .map_or_else(|| vec![0u8; 0x40], |t| t.encode_common_info().to_vec());
-                reply.recv_data = bytes;
+                reply.recv_data = data;
                 reply
             }
             // GetModelInfo(16) -> 0x40 bytes
             16 => {
+                let data = {
+                    let guard = self.bridge.lock();
+                    let Some(tag) = guard.active_tag() else {
+                        drop(guard);
+                        return ServiceReply::err((115 << 9) | 0x0073);
+                    };
+                    tag.encode_model_info().to_vec()
+                };
                 let mut reply = ServiceReply::ok(vec![]);
-                let bytes = self
-                    .bridge
-                    .lock()
-                    .active_tag()
-                    .map_or_else(|| vec![0u8; 0x40], |t| t.encode_model_info().to_vec());
-                reply.recv_data = bytes;
+                reply.recv_data = data;
                 reply
             }
             // AttachActivateEvent(17) / AttachDeactivateEvent(18) / AttachAvailabilityChangeEvent(23)
@@ -1112,18 +1178,62 @@ impl IpcService for NfpInterface {
             19 => ServiceReply::ok(u32::from(self.initialized).to_le_bytes().to_vec()),
             // GetDeviceState(20) -> u32
             20 => {
-                let state = if self.device_state == 1 && self.bridge.lock().active_tag().is_some() {
+                let has_tag = self.bridge.lock().active_tag().is_some();
+                if self.device_state == 1 && has_tag {
                     self.device_state = 2; // TagFound
-                    2
-                } else {
-                    self.device_state
-                };
-                ServiceReply::ok(state.to_le_bytes().to_vec())
+                } else if matches!(self.device_state, 2 | 3) && !has_tag {
+                    self.device_state = 4; // TagRemoved
+                } else if self.device_state == 4 && has_tag {
+                    self.device_state = 2; // TagFound
+                }
+                ServiceReply::ok(self.device_state.to_le_bytes().to_vec())
             }
             // GetNpadId(21) -> u32 (Player 1 = 0)
             21 => ServiceReply::ok(0u32.to_le_bytes().to_vec()),
             // GetApplicationAreaSize(22) -> u32 (0xD8 = 216 bytes)
             22 => ServiceReply::ok(0xD8u32.to_le_bytes().to_vec()),
+            // nfp:sys Format(100) / DeleteRegisterInfo(104) / DeleteApplicationArea(105)
+            100 | 104 | 105 => {
+                let mut b = self.bridge.lock();
+                if let Some(tag) = b.active_tag_mut() {
+                    if matches!(ctx.command_id, 100 | 105) {
+                        tag.app_area.fill(0);
+                        tag.app_area_id = 0;
+                        tag.app_area_initialized = false;
+                        self.app_area.fill(0);
+                    }
+                    if matches!(ctx.command_id, 100 | 104) {
+                        "Amiibo".clone_into(&mut tag.nickname);
+                    }
+                }
+                drop(b);
+                ServiceReply::ok(vec![])
+            }
+            // nfp:sys GetAdminInfo(101) -> 0x40 bytes
+            101 => {
+                let mut out = vec![0u8; 0x40];
+                let guard = self.bridge.lock();
+                if let Some(tag) = guard.active_tag() {
+                    out[0x08..0x0C].copy_from_slice(&tag.app_area_id.to_le_bytes());
+                    out[0x0C..0x0E].copy_from_slice(&tag.write_counter.to_le_bytes());
+                    out[0x10] = u8::from(tag.app_area_initialized);
+                }
+                drop(guard);
+                let mut reply = ServiceReply::ok(vec![]);
+                reply.recv_data = out;
+                reply
+            }
+            // nfp:sys SetRegisterInfoPrivate(103)
+            103 => ServiceReply::ok(vec![]),
+            // nfp:sys ExistsApplicationArea(106) -> bool
+            106 => {
+                let exists = self
+                    .bridge
+                    .lock()
+                    .active_tag()
+                    .is_some_and(|t| t.app_area_initialized);
+                ServiceReply::ok(vec![u8::from(exists)])
+            }
             // GetExtendedApplicationAreaInfo(301) [20.0.0+/S2] -> (u32 size, u32 flags)
             301 => {
                 let mut out = Vec::with_capacity(8);
@@ -1949,7 +2059,13 @@ impl IpcService for NfcUserInterface {
                 self.pending_events.push(self.availability_event.clone());
                 ServiceReply::ok(vec![])
             }
-            408 | 409 => ServiceReply::ok(vec![]),
+            408 => {
+                if self.amiibo.lock().active_tag().is_some() {
+                    self.activate_event.signal();
+                }
+                ServiceReply::ok(vec![])
+            }
+            409 => ServiceReply::ok(vec![]),
             410 => {
                 let out = self
                     .amiibo
@@ -1962,10 +2078,16 @@ impl IpcService for NfcUserInterface {
                 }
             }
             411 => {
+                self.amiibo
+                    .lock()
+                    .register_activate_event(self.activate_event.clone());
                 self.pending_events.push(self.activate_event.clone());
                 ServiceReply::ok(vec![])
             }
             412 => {
+                self.amiibo
+                    .lock()
+                    .register_deactivate_event(self.deactivate_event.clone());
                 self.pending_events.push(self.deactivate_event.clone());
                 ServiceReply::ok(vec![])
             }

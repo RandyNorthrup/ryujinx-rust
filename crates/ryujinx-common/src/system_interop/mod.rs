@@ -382,6 +382,157 @@ pub fn process_resident_memory_mib() -> u64 {
     }
 }
 
+/// Prints a live breakdown of OS working set, commit charge, and top committed
+/// virtual-memory reservations grouped by `allocation_base` (`RYUJINX_DIAG_STATS=1`).
+pub fn dump_process_memory_diag() {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[repr(C)]
+        struct MemoryBasicInformation {
+            base_address: usize,
+            allocation_base: usize,
+            allocation_protect: u32,
+            partition_id: u16,
+            _pad0: u16,
+            region_size: usize,
+            state: u32,
+            protect: u32,
+            type_: u32,
+            _pad1: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+            fn VirtualQuery(
+                lp_address: *const core::ffi::c_void,
+                lp_buffer: *mut MemoryBasicInformation,
+                dw_length: usize,
+            ) -> usize;
+        }
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_PRIVATE: u32 = 0x20000;
+        const MEM_MAPPED: u32 = 0x40000;
+        const MEM_IMAGE: u32 = 0x100_0000;
+        let mut counters = ProcessMemoryCounters {
+            cb: u32::try_from(core::mem::size_of::<ProcessMemoryCounters>()).unwrap_or(0),
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        #[allow(unsafe_code)]
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
+        if ok != 0 {
+            eprintln!(
+                "[diag-os-mem] ws={}MiB peak_ws={}MiB commit={}MiB peak_commit={}MiB",
+                counters.working_set_size / (1024 * 1024),
+                counters.peak_working_set_size / (1024 * 1024),
+                counters.pagefile_usage / (1024 * 1024),
+                counters.peak_pagefile_usage / (1024 * 1024),
+            );
+        }
+        let mut by_base: std::collections::HashMap<usize, (u64, u32, u32)> =
+            std::collections::HashMap::new();
+        let mut priv_bytes = 0u64;
+        let mut map_bytes = 0u64;
+        let mut img_bytes = 0u64;
+        let mut addr: usize = 0;
+        let mbi_size = core::mem::size_of::<MemoryBasicInformation>();
+        let mut iters = 0usize;
+        while iters < 2_000_000 {
+            iters += 1;
+            let mut mbi = MemoryBasicInformation {
+                base_address: 0,
+                allocation_base: 0,
+                allocation_protect: 0,
+                partition_id: 0,
+                _pad0: 0,
+                region_size: 0,
+                state: 0,
+                protect: 0,
+                type_: 0,
+                _pad1: 0,
+            };
+            #[allow(unsafe_code)]
+            let ret =
+                unsafe { VirtualQuery(addr as *const core::ffi::c_void, &raw mut mbi, mbi_size) };
+            if ret == 0 || mbi.region_size == 0 {
+                break;
+            }
+            if mbi.state == MEM_COMMIT {
+                let sz = mbi.region_size as u64;
+                match mbi.type_ {
+                    MEM_PRIVATE => priv_bytes = priv_bytes.saturating_add(sz),
+                    MEM_MAPPED => map_bytes = map_bytes.saturating_add(sz),
+                    MEM_IMAGE => img_bytes = img_bytes.saturating_add(sz),
+                    _ => {}
+                }
+                let e = by_base
+                    .entry(mbi.allocation_base)
+                    .or_insert((0, mbi.type_, mbi.protect));
+                e.0 = e.0.saturating_add(sz);
+            }
+            let Some(next) = mbi.base_address.checked_add(mbi.region_size) else {
+                break;
+            };
+            if next <= addr {
+                break;
+            }
+            addr = next;
+        }
+        let mut regions: Vec<(u64, usize, u32, u32)> = by_base
+            .into_iter()
+            .map(|(base, (sz, ty, prot))| (sz, base, ty, prot))
+            .collect();
+        regions.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let top: Vec<String> = regions
+            .iter()
+            .take(15)
+            .map(|(sz, base, ty, prot)| {
+                let kind = match *ty {
+                    MEM_PRIVATE => "PRIV",
+                    MEM_MAPPED => "MAP",
+                    MEM_IMAGE => "IMG",
+                    _ => "OTH",
+                };
+                format!("{base:#x}:{}MiB({kind},p={prot:#x})", sz / (1024 * 1024))
+            })
+            .collect();
+        eprintln!(
+            "[diag-os-vm] commit_priv={}MiB commit_map={}MiB commit_img={}MiB bases={} | top=[{}]",
+            priv_bytes / (1024 * 1024),
+            map_bytes / (1024 * 1024),
+            img_bytes / (1024 * 1024),
+            regions.len(),
+            top.join(", "),
+        );
+    }
+}
+
 /// Returns the host system's total physical RAM in bytes (or `0` if unavailable).
 #[must_use]
 pub fn total_physical_memory_bytes() -> u64 {

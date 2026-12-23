@@ -14,7 +14,43 @@
 // then only the decoder below is exercised (by tests).
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
+
+fn tp_diag_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+static TP_GET_SYNC_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_GET_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+static TP_GET_HIT_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_GET_FAST_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_GET_FAST_NS: AtomicU64 = AtomicU64::new(0);
+static TP_GET_SLOW_CNT: AtomicU64 = AtomicU64::new(0);
+static TP_GET_SLOW_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Emit `TexturePool::get` diagnostic breakdown when `RYUJINX_DIAG_STATS=1`.
+pub(crate) fn dump_tp_diag() {
+    if !tp_diag_enabled() {
+        return;
+    }
+    let sc = TP_GET_SYNC_CNT.swap(0, AtomicOrdering::Relaxed);
+    let sn = TP_GET_SYNC_NS.swap(0, AtomicOrdering::Relaxed);
+    let hc = TP_GET_HIT_CNT.swap(0, AtomicOrdering::Relaxed);
+    let fc = TP_GET_FAST_CNT.swap(0, AtomicOrdering::Relaxed);
+    let fn_ = TP_GET_FAST_NS.swap(0, AtomicOrdering::Relaxed);
+    let lc = TP_GET_SLOW_CNT.swap(0, AtomicOrdering::Relaxed);
+    let ln = TP_GET_SLOW_NS.swap(0, AtomicOrdering::Relaxed);
+    if sc + hc + fc + lc > 0 {
+        eprintln!(
+            "[diag-tp] hit={hc} sync={sc}({:.1}ms) fast={fc}({:.1}ms) slow={lc}({:.1}ms)",
+            sn as f64 / 1e6,
+            fn_ as f64 / 1e6,
+            ln as f64 / 1e6,
+        );
+    }
+}
 
 use ryujinx_graphics_gal::{DepthStencilMode, Format, Renderer, SwizzleComponent, Target};
 use ryujinx_graphics_texture::size_calculator;
@@ -300,6 +336,31 @@ pub struct TexturePool<R: Renderer> {
     /// Pool slot indices whose syntactically valid descriptor pointed to an
     /// unmapped sparse reservation; cleared from `invalid_map` on GPU remaps.
     unmapped_sparse_slots: Vec<usize>,
+    /// Persistent sorted `(slot_idx, texture)` snapshot for direct-from-pool
+    /// bindless arrays so multiple shaders/targets/stages reuse one pool scan
+    /// per modification sequence with zero allocations or `Arc::clone`s.
+    direct_populated: Vec<(i32, Arc<Texture<R>>)>,
+    /// Pool `modified_sequence_number` at which `direct_populated` was built.
+    direct_populated_seq: i32,
+    /// Exclusive upper slot bound for which `direct_populated` was scanned.
+    direct_populated_limit: usize,
+    /// `global_texture_invalidate_gen()` when `direct_populated` was last validated.
+    direct_populated_inv_gen: u64,
+    /// Pool slot indices dirtied since `direct_populated_seq` for O(changed)
+    /// incremental direct-pool updates (bypassing 4,096-slot full rescans).
+    direct_dirty_slots: Vec<usize>,
+    /// Set when too many slots or a full remap invalidated incremental tracking.
+    direct_dirty_overflow: bool,
+    /// Bounded log of `(modified_seq, slot_idx, new_tex)` updates applied to
+    /// `direct_populated`, enabling direct-bindless `CachedArrayEntry` instances
+    /// to patch only changed slots in O(changed) instead of rescanning all 3,500+
+    /// textures across 6-10 descriptor arrays.
+    direct_deltas: Vec<(i32, i32, Option<Arc<Texture<R>>>)>,
+    /// Oldest `modified_sequence_number` from which `direct_deltas` is complete
+    /// (`i32::MAX` when no incremental history is available).
+    direct_delta_base_seq: i32,
+    /// Reusable 32 KiB scratch buffer for bulk descriptor reads during direct scans.
+    direct_chunk_buf: Vec<u8>,
     /// Linked-list timestamp for the pool cache (`IPool` equivalent).
     pub cache_timestamp: u64,
 }
@@ -321,6 +382,15 @@ impl<R: Renderer + 'static> TexturePool<R> {
             last_remap_gen: 0,
             partially_mapped_slots: Vec::new(),
             unmapped_sparse_slots: Vec::new(),
+            direct_populated: Vec::new(),
+            direct_populated_seq: i32::MIN,
+            direct_populated_limit: 0,
+            direct_populated_inv_gen: 0,
+            direct_dirty_slots: Vec::new(),
+            direct_dirty_overflow: true,
+            direct_deltas: Vec::new(),
+            direct_delta_base_seq: i32::MAX,
+            direct_chunk_buf: Vec::new(),
             cache_timestamp: 0,
         }
     }
@@ -390,6 +460,53 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.pool.get_descriptor(id)
     }
 
+    /// Return the already-cached [`TextureDescriptor`] for a populated pool
+    /// slot without re-reading guest physical memory, falling back to
+    /// [`Self::get_descriptor`] only when the slot is unpopulated.
+    #[inline]
+    #[must_use]
+    pub fn get_cached_descriptor(&self, id: i32) -> TextureDescriptor {
+        if self.pool.is_valid_id(id) {
+            let idx = id as usize;
+            if self.pool.items()[idx].is_some() {
+                return self.pool.descriptor_cache()[idx];
+            }
+        }
+        self.pool.get_descriptor(id)
+    }
+
+    #[inline]
+    fn note_direct_dirty_slot(&mut self, idx: usize) {
+        if self.direct_dirty_overflow {
+            return;
+        }
+        if self.direct_dirty_slots.len() >= 256 {
+            self.direct_dirty_overflow = true;
+            self.direct_dirty_slots.clear();
+        } else {
+            self.direct_dirty_slots.push(idx);
+        }
+    }
+
+    /// Returns the recorded `(modified_seq, slot_idx, new_tex)` delta log if it
+    /// covers every pool modification since `since_seq` and `direct_populated`
+    /// is currently up-to-date.
+    #[inline]
+    #[must_use]
+    pub fn direct_delta_since(
+        &self,
+        since_seq: i32,
+    ) -> Option<&[(i32, i32, Option<Arc<Texture<R>>>)]> {
+        if since_seq != i32::MIN
+            && since_seq >= self.direct_delta_base_seq
+            && self.direct_populated_seq == self.pool.modified_sequence_number()
+        {
+            Some(&self.direct_deltas)
+        } else {
+            None
+        }
+    }
+
     /// Drain any cross-thread unmap/remap or overlap slot invalidations queued
     /// against this pool (mirrors C# `TexturePool.ProcessDereferenceQueue`).
     fn process_invalidations(&mut self, cache: &mut TextureCache<R>) {
@@ -410,6 +527,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
             if let Some(old) = self.pool.items_mut()[idx].take() {
                 any_changed = true;
+                self.note_direct_dirty_slot(idx);
                 if !old.is_disposed() && old.decrement_pool_reference(pool_addr, id) {
                     cache.remove_texture_from_cache(&old);
                 }
@@ -427,6 +545,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.process_invalidations(cache);
         let removed: std::cell::RefCell<Vec<(i32, Arc<Texture<R>>)>> =
             std::cell::RefCell::new(Vec::new());
+        let touched: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+        let touched_overflow = std::cell::Cell::new(self.direct_dirty_overflow);
         let invalid_map = std::cell::RefCell::new(std::mem::take(&mut self.invalid_map));
         self.pool.synchronize_memory(&|pool, addr, size| {
             Self::invalidate_range_impl(
@@ -435,13 +555,38 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 addr,
                 size,
                 &mut removed.borrow_mut(),
+                &mut touched.borrow_mut(),
+                &touched_overflow,
             );
         });
         self.invalid_map = invalid_map.into_inner();
+        if touched_overflow.get() {
+            self.direct_dirty_overflow = true;
+            self.direct_dirty_slots.clear();
+        } else {
+            for idx in touched.into_inner() {
+                self.note_direct_dirty_slot(idx);
+            }
+        }
         let pool_addr = self.pool.address();
         for (id, old) in removed.into_inner() {
-            if !old.is_disposed() && old.decrement_pool_reference(pool_addr, id) {
-                cache.remove_texture_from_cache(&old);
+            if !old.is_disposed() {
+                // Keep clean non-sparse, non-buffer textures evicted from
+                // transient ring-buffer TIC slots alive in `AutoDeleteCache`
+                // (bounded by VRAM budget) so static textures are not destroyed
+                // and re-uploaded every frame on slot wrap-around.
+                if old.has_one_reference()
+                    && old.cache_node().is_none()
+                    && !old.is_sparse_virtual()
+                    && !old.changed_mapping()
+                    && old.info().target != Target::TextureBuffer
+                    && !old.check_modified(false)
+                {
+                    cache.lift(&old);
+                }
+                if old.decrement_pool_reference(pool_addr, id) {
+                    cache.remove_texture_from_cache(&old);
+                }
             }
         }
     }
@@ -467,8 +612,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.last_remap_gen = remap_gen;
 
         let mut any_changed = false;
+        let mut changed_slots: Vec<usize> = Vec::new();
         for idx in self.unmapped_sparse_slots.drain(..) {
             Self::clear_invalid_slot(&mut self.invalid_map, idx);
+            changed_slots.push(idx);
             any_changed = true;
         }
 
@@ -481,6 +628,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             };
             if tex.is_disposed() {
                 self.pool.items_mut()[idx] = None;
+                changed_slots.push(idx);
                 any_changed = true;
                 continue;
             }
@@ -491,6 +639,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 if tex.decrement_pool_reference(pool_addr, idx as i32) {
                     cache.remove_texture_from_cache(&tex);
                 }
+                changed_slots.push(idx);
                 any_changed = true;
             } else if range_is_partially_mapped(&new_range) {
                 keep.push(idx);
@@ -499,6 +648,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
         self.partially_mapped_slots = keep;
 
         if any_changed {
+            for idx in changed_slots {
+                self.note_direct_dirty_slot(idx);
+            }
             self.pool.bump_modified_sequence();
         }
     }
@@ -519,6 +671,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         let raw_gpu_va = descriptor.unpack_address();
         if raw_gpu_va == 0 || raw_gpu_va >= (1u64 << 40) {
             self.set_invalid_slot(idx);
+            self.pool.descriptor_cache_mut()[idx] = descriptor;
             return None;
         }
         // Validate format unconditionally before decoding or allocating so
@@ -529,6 +682,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if fmt == 0 || format_table::try_get_texture_format(fmt, descriptor.unpack_srgb()).is_none()
         {
             self.set_invalid_slot(idx);
+            self.pool.descriptor_cache_mut()[idx] = descriptor;
             return None;
         }
         let (info, layer_size) = get_info_with_ampere(&descriptor, self.pool.context().is_ampere());
@@ -546,12 +700,14 @@ impl<R: Renderer + 'static> TexturePool<R> {
             ) && info.depth_or_layers < 1)
         {
             self.set_invalid_slot(idx);
+            self.pool.descriptor_cache_mut()[idx] = descriptor;
             return None;
         }
         let size_info = info.calculate_size_info(layer_size);
         let total_size_u64 = size_info.total_size_u64;
         if total_size_u64 == 0 {
             self.set_invalid_slot(idx);
+            self.pool.descriptor_cache_mut()[idx] = descriptor;
             return None;
         }
 
@@ -599,34 +755,87 @@ impl<R: Renderer + 'static> TexturePool<R> {
             self.set_invalid_slot(idx);
             return None;
         }
+        let diag = tp_diag_enabled();
+        let t_res = diag.then(std::time::Instant::now);
         let mut address = memory_manager.translate(info.gpu_address);
-        if address == crate::memory::PTE_UNMAPPED {
+        // Fast O(1) cache hit for transient/ring-buffer TIC slots pointing to
+        // an already-cached texture whose GPU VA mapping is unchanged, avoiding
+        // multi-thousand-page `get_physical_regions` walks on every bind.
+        let (texture, is_partially_mapped) = if address == crate::memory::PTE_UNMAPPED {
             address = memory_manager.translate_first_mapped(info.gpu_address, total_size_u64);
-        }
-        if address == crate::memory::PTE_UNMAPPED {
-            self.set_invalid_slot(idx);
-            if !self.unmapped_sparse_slots.contains(&idx) {
-                self.unmapped_sparse_slots.push(idx);
+            if address == crate::memory::PTE_UNMAPPED {
+                self.set_invalid_slot(idx);
+                if !self.unmapped_sparse_slots.contains(&idx) {
+                    self.unmapped_sparse_slots.push(idx);
+                }
+                return None;
             }
-            return None;
-        }
-        let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
-        let is_partially_mapped = range_is_partially_mapped(&range);
-        // Pool-owned textures use `ForSampler` so the auto-delete cache does
-        // not also take ownership (the pool keeps them alive via its own
-        // reference count, mirroring C# `TexturePool.GetInternal`).
-        let Some(texture) = cache.find_or_create_texture(
+            let map_stamp =
+                memory_manager.snapshot_va_mapping_stamp(info.gpu_address, total_size_u64);
+            let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
+            let is_pm = range_is_partially_mapped(&range);
+            let Some(tex) = cache.find_or_create_texture(
+                address,
+                info,
+                TextureSearchFlags::FOR_SAMPLER,
+                Some(range),
+                layer_size,
+            ) else {
+                self.set_invalid_slot(idx);
+                return None;
+            };
+            if tex.info().gpu_address == info.gpu_address && !tex.changed_mapping() {
+                tex.set_va_mapping_stamp(map_stamp);
+            }
+            (tex, is_pm)
+        } else if let Some(existing) = cache.find_matching_texture_fast(
             address,
-            info,
+            &info,
             TextureSearchFlags::FOR_SAMPLER,
-            Some(range),
-            layer_size,
-        ) else {
-            self.set_invalid_slot(idx);
-            return None;
+            memory_manager,
+        ) {
+            existing.synchronize_memory();
+            let pm = existing.is_partially_mapped();
+            if let Some(t0) = t_res {
+                TP_GET_FAST_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                TP_GET_FAST_NS.fetch_add(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    AtomicOrdering::Relaxed,
+                );
+            }
+            (existing, pm)
+        } else {
+            let map_stamp =
+                memory_manager.snapshot_va_mapping_stamp(info.gpu_address, total_size_u64);
+            let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
+            let is_pm = range_is_partially_mapped(&range);
+            let Some(tex) = cache.find_or_create_texture(
+                address,
+                info,
+                TextureSearchFlags::FOR_SAMPLER,
+                Some(range),
+                layer_size,
+            ) else {
+                self.set_invalid_slot(idx);
+                return None;
+            };
+            if tex.info().gpu_address == info.gpu_address && !tex.changed_mapping() {
+                tex.set_va_mapping_stamp(map_stamp);
+            }
+            if let Some(t0) = t_res {
+                TP_GET_SLOW_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                TP_GET_SLOW_NS.fetch_add(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    AtomicOrdering::Relaxed,
+                );
+            }
+            (tex, is_pm)
         };
-        if raw_gpu_va >= 0xc0_0000_0000
-            || (std::env::var_os("RYUJINX_VDEC_TRACE").is_some()
+        static GSV_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static VDEC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if (raw_gpu_va >= 0xc0_0000_0000
+            && *GSV_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GSV_TRACE").is_some()))
+            || (*VDEC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_VDEC_TRACE").is_some())
                 && info.width == 1920
                 && info.height == 1080
                 && !info.format_info.format.is_depth_or_stencil())
@@ -677,6 +886,31 @@ impl<R: Renderer + 'static> TexturePool<R> {
         Some(texture)
     }
 
+    /// Fast slot validation: after syncing pool modifications and remaps, check
+    /// whether slot `id` still holds the exact live `expected` texture so single
+    /// texture bindings survive unrelated TIC updates elsewhere in the pool.
+    #[inline]
+    pub fn is_slot_unchanged(
+        &mut self,
+        id: i32,
+        expected: &Arc<Texture<R>>,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> bool {
+        if !self.pool.is_valid_id(id) {
+            return false;
+        }
+        self.sync_if_needed(cache);
+        self.sync_remaps(memory_manager, cache);
+        if let Some(tex) = &self.pool.items()[id as usize] {
+            if Arc::ptr_eq(tex, expected) && !tex.is_disposed() {
+                tex.touch_used_seq(self.pool.context().sequence_number());
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resolve descriptor `id` to its cached texture, creating it through
     /// `cache` on a miss (translating the descriptor's GPU address via
     /// `memory_manager`). Synchronizes the pool with guest memory once per
@@ -691,7 +925,19 @@ impl<R: Renderer + 'static> TexturePool<R> {
             return None;
         }
 
+        let diag = tp_diag_enabled();
+        let t_sync = diag.then(std::time::Instant::now);
+        let prev_seq = self.pool.sequence_number();
         self.sync_if_needed(cache);
+        if let Some(t0) = t_sync {
+            if prev_seq != self.pool.sequence_number() {
+                TP_GET_SYNC_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                TP_GET_SYNC_NS.fetch_add(
+                    u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    AtomicOrdering::Relaxed,
+                );
+            }
+        }
         self.sync_remaps(memory_manager, cache);
 
         let idx = id as usize;
@@ -700,6 +946,10 @@ impl<R: Renderer + 'static> TexturePool<R> {
         // re-resolve from the cache.
         if let Some(tex) = &self.pool.items()[idx] {
             if !tex.is_disposed() {
+                if diag {
+                    TP_GET_HIT_CNT.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                tex.touch_used_seq(self.pool.context().sequence_number());
                 return Some(Arc::clone(tex));
             }
             self.pool.items_mut()[idx] = None;
@@ -714,36 +964,148 @@ impl<R: Renderer + 'static> TexturePool<R> {
     }
 
     /// Bulk-scan `[0, count)` for a direct-from-pool bindless texture/image
-    /// array, returning only populated `(slot_idx, texture)` pairs.
+    /// array, returning a borrowed sorted slice of populated `(slot_idx, texture)`
+    /// pairs (callers should stop at `slot_idx >= count`).
     ///
-    /// Uses `invalid_map` bitmask skipping (64 slots per `u64` check) and
-    /// 32 KiB contiguous physical-memory chunk reads instead of per-slot
-    /// `get_descriptor` calls, making 524,288-slot bindless pool scans run in
-    /// milliseconds on first touch and sub-millisecond on incremental updates.
-    pub fn scan_populated_direct(
+    /// Caches the populated snapshot on the pool keyed by
+    /// `(modified_sequence_number, limit, global_texture_invalidate_gen)` so
+    /// multiple graphics/compute stages and bindless array targets share a single
+    /// pool scan per TIC modification with zero heap allocations or `Arc::clone`s.
+    pub fn scan_populated_direct_ref(
         &mut self,
         count: i32,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
-    ) -> Vec<(i32, Arc<Texture<R>>)> {
+    ) -> &[(i32, Arc<Texture<R>>)] {
         let limit = (count.max(0) as usize).min(self.pool.items().len());
         if limit == 0 {
-            return Vec::new();
+            return &[];
         }
 
         self.sync_if_needed(cache);
         self.sync_remaps(memory_manager, cache);
 
+        let cur_seq = self.pool.modified_sequence_number();
+        let cur_inv_gen = super::texture::global_texture_invalidate_gen();
+        if self.direct_populated_seq == cur_seq && self.direct_populated_limit >= limit {
+            if self.direct_populated_inv_gen == cur_inv_gen {
+                return &self.direct_populated;
+            }
+            if self.direct_populated.iter().all(|(_, t)| !t.is_disposed()) {
+                self.direct_populated_inv_gen = cur_inv_gen;
+                return &self.direct_populated;
+            }
+        }
+
+        // Incremental O(changed) patch path when `direct_populated` is already
+        // populated and only a bounded set of slots (or zero slots on a no-op
+        // TIC page touch) changed since the last scan.
+        let can_patch = self.direct_populated_seq != i32::MIN
+            && self.direct_populated_limit >= limit
+            && !self.direct_dirty_overflow
+            && (self.direct_populated_inv_gen == cur_inv_gen
+                || self.direct_populated.iter().all(|(_, t)| !t.is_disposed()));
+        if can_patch {
+            if self.direct_dirty_slots.is_empty() {
+                // Page was touched by CPU without modifying any live or valid
+                // descriptor: advance sequence in O(1) while preserving
+                // `direct_deltas` so bindless arrays never fall back to a full rebuild.
+                self.direct_populated_seq = cur_seq;
+                self.direct_populated_inv_gen = cur_inv_gen;
+                return &self.direct_populated;
+            }
+            let mut dirty = std::mem::take(&mut self.direct_dirty_slots);
+            dirty.sort_unstable();
+            dirty.dedup();
+            if self.direct_deltas.len() + dirty.len() > 4096 {
+                self.direct_deltas.clear();
+                self.direct_delta_base_seq = cur_seq;
+            }
+            let scan_limit = self.direct_populated_limit;
+            for slot in dirty {
+                if slot >= scan_limit {
+                    continue;
+                }
+                let slot_i32 = slot as i32;
+                let resolved = if let Some(tex) = &self.pool.items()[slot] {
+                    if tex.is_disposed() {
+                        self.pool.items_mut()[slot] = None;
+                        if self.is_invalid_slot(slot) {
+                            None
+                        } else {
+                            let desc = self.pool.get_descriptor(slot_i32);
+                            let t = self.resolve_slot_from_descriptor(
+                                slot,
+                                desc,
+                                memory_manager,
+                                cache,
+                            );
+                            if let Some(ref tex) = t {
+                                tex.mark_direct_bindless();
+                            }
+                            t
+                        }
+                    } else {
+                        tex.mark_direct_bindless();
+                        Some(Arc::clone(tex))
+                    }
+                } else if self.is_invalid_slot(slot) {
+                    None
+                } else {
+                    let desc = self.pool.get_descriptor(slot_i32);
+                    let t = self.resolve_slot_from_descriptor(slot, desc, memory_manager, cache);
+                    if let Some(ref tex) = t {
+                        tex.mark_direct_bindless();
+                    }
+                    t
+                };
+
+                let changed = match self
+                    .direct_populated
+                    .binary_search_by_key(&slot_i32, |(s, _)| *s)
+                {
+                    Ok(pos) => {
+                        if let Some(new_tex) = &resolved {
+                            if Arc::ptr_eq(&self.direct_populated[pos].1, new_tex) {
+                                false
+                            } else {
+                                self.direct_populated[pos].1 = Arc::clone(new_tex);
+                                true
+                            }
+                        } else {
+                            self.direct_populated.remove(pos);
+                            true
+                        }
+                    }
+                    Err(pos) => match &resolved {
+                        Some(new_tex) => {
+                            self.direct_populated
+                                .insert(pos, (slot_i32, Arc::clone(new_tex)));
+                            true
+                        }
+                        None => false,
+                    },
+                };
+                if changed && self.direct_delta_base_seq != cur_seq {
+                    self.direct_deltas.push((cur_seq, slot_i32, resolved));
+                }
+            }
+            self.direct_populated_seq = cur_seq;
+            self.direct_populated_inv_gen = super::texture::global_texture_invalidate_gen();
+            return &self.direct_populated;
+        }
+
         const CHUNK_SLOTS: usize = 1024; // 1024 * 32B = 32 KiB per bulk read
         const DESC_BYTES: usize = DESCRIPTOR_SIZE as usize;
 
-        let mut populated = Vec::new();
-        let mut chunk_buf: Vec<u8> = Vec::new();
+        let scan_limit = limit.max(self.direct_populated_limit);
+        self.direct_populated.clear();
+        let mut chunk_buf = std::mem::take(&mut self.direct_chunk_buf);
         let pool_base = self.pool.address();
 
         let mut chunk_start = 0usize;
-        while chunk_start < limit {
-            let chunk_end = (chunk_start + CHUNK_SLOTS).min(limit);
+        while chunk_start < scan_limit {
+            let chunk_end = (chunk_start + CHUNK_SLOTS).min(scan_limit);
 
             // Fast check: skip 64-slot words where every slot is already marked
             // invalid, and determine whether any slot in this chunk requires a
@@ -777,7 +1139,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     let items = self.pool.items();
                     for (slot, item) in items[chunk_start..chunk_end].iter().enumerate() {
                         if let Some(tex) = item {
-                            populated.push(((chunk_start + slot) as i32, Arc::clone(tex)));
+                            tex.mark_direct_bindless();
+                            self.direct_populated
+                                .push(((chunk_start + slot) as i32, Arc::clone(tex)));
                         }
                     }
                 }
@@ -798,7 +1162,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
             for slot in chunk_start..chunk_end {
                 if let Some(tex) = &self.pool.items()[slot] {
                     if !tex.is_disposed() {
-                        populated.push((slot as i32, Arc::clone(tex)));
+                        tex.mark_direct_bindless();
+                        self.direct_populated.push((slot as i32, Arc::clone(tex)));
                         continue;
                     }
                     self.pool.items_mut()[slot] = None;
@@ -811,14 +1176,39 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 if let Some(tex) =
                     self.resolve_slot_from_descriptor(slot, desc, memory_manager, cache)
                 {
-                    populated.push((slot as i32, tex));
+                    tex.mark_direct_bindless();
+                    self.direct_populated.push((slot as i32, tex));
                 }
             }
 
             chunk_start = chunk_end;
         }
 
-        populated
+        self.direct_chunk_buf = chunk_buf;
+        self.direct_populated_seq = cur_seq;
+        self.direct_populated_limit = scan_limit;
+        self.direct_populated_inv_gen = super::texture::global_texture_invalidate_gen();
+        self.direct_dirty_slots.clear();
+        self.direct_dirty_overflow = false;
+        self.direct_deltas.clear();
+        self.direct_delta_base_seq = cur_seq;
+        &self.direct_populated
+    }
+
+    /// Owned-`Vec` wrapper around [`Self::scan_populated_direct_ref`] returning
+    /// populated `(slot_idx, texture)` pairs in `[0, count)`.
+    pub fn scan_populated_direct(
+        &mut self,
+        count: i32,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+    ) -> Vec<(i32, Arc<Texture<R>>)> {
+        let limit = count.max(0);
+        self.scan_populated_direct_ref(count, memory_manager, cache)
+            .iter()
+            .take_while(|(slot_idx, _)| *slot_idx < limit)
+            .cloned()
+            .collect()
     }
 
     /// Check if the pool was modified, returning the last sequence number
@@ -839,6 +1229,8 @@ impl<R: Renderer + 'static> TexturePool<R> {
         address: u64,
         size: u64,
         removed: &mut Vec<(i32, Arc<Texture<R>>)>,
+        touched: &mut Vec<usize>,
+        touched_overflow: &std::cell::Cell<bool>,
     ) {
         let pool_address = pool.address();
         let end_address = address + size;
@@ -846,6 +1238,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
 
         while addr < end_address {
             let id = ((addr - pool_address) / DESCRIPTOR_SIZE) as usize;
+            let mut slot_changed = false;
 
             if pool.items().get(id).is_some_and(Option::is_some) {
                 let descriptor = pool.get_descriptor(id as i32);
@@ -855,16 +1248,51 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     if let Some(old) = pool.items_mut()[id].take() {
                         removed.push((id as i32, old));
                     }
+                    slot_changed = true;
+                }
+            } else {
+                // Slot was empty or invalid. Only mark it changed (and clear its
+                // `invalid_map` bit) if guest memory actually contains a non-zero
+                // texture address that differs from the cached invalid descriptor;
+                // otherwise touching 1 slot on a 4 KiB page with 120 empty/garbage
+                // slots would re-dirty all of them and overflow delta tracking.
+                let desc = pool.get_descriptor(id as i32);
+                let word = id >> 6;
+                let was_invalid =
+                    word < invalid_map.len() && ((invalid_map[word] >> (id & 63)) & 1) != 0;
+                if desc.unpack_address() != 0
+                    && (!was_invalid || desc != pool.descriptor_cache()[id])
+                {
+                    slot_changed = true;
+                    Self::clear_invalid_slot(invalid_map, id);
                 }
             }
 
-            Self::clear_invalid_slot(invalid_map, id);
+            if slot_changed && !touched_overflow.get() {
+                if touched.len() >= 1024 {
+                    touched_overflow.set(true);
+                    touched.clear();
+                } else {
+                    touched.push(id);
+                }
+            }
+
+            if pool.items().get(id).is_some_and(Option::is_some) {
+                Self::clear_invalid_slot(invalid_map, id);
+            }
             addr += DESCRIPTOR_SIZE;
         }
     }
 
     /// Release all pooled texture references.
     pub fn dispose(&mut self) {
+        self.direct_populated.clear();
+        self.direct_populated_seq = i32::MIN;
+        self.direct_populated_limit = 0;
+        self.direct_dirty_slots.clear();
+        self.direct_dirty_overflow = true;
+        self.direct_deltas.clear();
+        self.direct_delta_base_seq = i32::MAX;
         self.pool.dispose(&|texture: &mut Arc<Texture<R>>| {
             if !texture.is_disposed() {
                 let _ = texture.decrement_reference_count();

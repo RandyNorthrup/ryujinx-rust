@@ -210,6 +210,8 @@ pub enum BigPictureOverlay {
     None,
     /// Per-title Game Options (`+` or `X` button).
     GameOptions,
+    /// Per-title Switch 2 & Switch 1 Atmosphère Cheats overlay.
+    Cheats,
     /// Quick Settings overlay (`Y` button or Dock -> Settings).
     QuickSettings,
     /// Connected controllers status overlay (Dock -> Controllers).
@@ -265,6 +267,12 @@ pub enum BigPictureCommand {
     OpenDiscordCommunity,
     /// Switch to Desktop Properties tab for library index `usize`.
     ManageTitleDesktop(usize),
+    /// Toggle a named Atmosphère cheat for `(tid_hex, cheat_name)`.
+    ToggleCheat(String, String),
+    /// Import a Switch 2 / Switch 1 cheat `.zip` archive (optionally scoped to a title ID).
+    ImportCheatArchive(Option<u64>),
+    /// Download and install the official `SwitchEmu` Switch 2 + Switch 1 Cheat Archive.
+    DownloadCheatArchive,
     /// Toggle Docked vs Handheld console mode.
     ToggleDocked,
     /// Cycle Vulkan / OpenGL backend.
@@ -286,7 +294,7 @@ pub enum BigPictureCommand {
 }
 
 /// Number of selectable rows inside the Game Options overlay.
-const GAME_OPTIONS_COUNT: usize = 8;
+const GAME_OPTIONS_COUNT: usize = 9;
 /// Number of selectable rows inside the Quick Settings overlay.
 const QUICK_SETTINGS_COUNT: usize = 8;
 
@@ -305,6 +313,8 @@ pub struct BigPictureState {
     pub overlay: BigPictureOverlay,
     /// Highlighted menu row inside the active modal overlay.
     pub overlay_index: usize,
+    /// Discovered regular cheat names for the focused title when [`BigPictureOverlay::Cheats`] is open.
+    pub overlay_cheats: Vec<String>,
     /// Optional inline banner message displayed inside Big Picture Mode.
     pub banner: Option<String>,
 }
@@ -318,6 +328,7 @@ impl Default for BigPictureState {
             selected_dock: 0,
             overlay: BigPictureOverlay::None,
             overlay_index: 0,
+            overlay_cheats: Vec::new(),
             banner: None,
         }
     }
@@ -372,6 +383,9 @@ impl BigPictureState {
         match self.overlay {
             BigPictureOverlay::GameOptions => {
                 return self.handle_game_options_nav(action, &filtered, games);
+            }
+            BigPictureOverlay::Cheats => {
+                return self.handle_cheats_nav(action, &filtered, games);
             }
             BigPictureOverlay::QuickSettings => {
                 return self.handle_quick_settings_nav(action);
@@ -613,13 +627,18 @@ impl BigPictureState {
                     }
                     1 => Some(BigPictureCommand::ToggleFavorite(tid_hex)),
                     2 => Some(BigPictureCommand::VerifyRom(game_idx)),
-                    3 => Some(BigPictureCommand::SubmitCompatReport(game_idx)),
-                    4 => Some(BigPictureCommand::ExportCompatReport(game_idx)),
-                    5 => {
+                    3 => {
+                        self.overlay = BigPictureOverlay::Cheats;
+                        self.overlay_index = 0;
+                        None
+                    }
+                    4 => Some(BigPictureCommand::SubmitCompatReport(game_idx)),
+                    5 => Some(BigPictureCommand::ExportCompatReport(game_idx)),
+                    6 => {
                         self.overlay = BigPictureOverlay::None;
                         Some(BigPictureCommand::OpenBugReport(Some(game_idx)))
                     }
-                    6 => {
+                    7 => {
                         self.overlay = BigPictureOverlay::None;
                         Some(BigPictureCommand::ManageTitleDesktop(game_idx))
                     }
@@ -627,6 +646,56 @@ impl BigPictureState {
                         self.overlay = BigPictureOverlay::None;
                         None
                     }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_cheats_nav(
+        &mut self,
+        action: NavAction,
+        filtered: &[usize],
+        games: &[LibraryEntry],
+    ) -> Option<BigPictureCommand> {
+        let total_rows = self.overlay_cheats.len() + 3; // cheats + Download + Import + Back
+        match action {
+            NavAction::Up => {
+                self.overlay_index = if self.overlay_index == 0 {
+                    total_rows.saturating_sub(1)
+                } else {
+                    self.overlay_index - 1
+                };
+                None
+            }
+            NavAction::Down => {
+                self.overlay_index = (self.overlay_index + 1) % total_rows.max(1);
+                None
+            }
+            NavAction::Back => {
+                self.overlay = BigPictureOverlay::GameOptions;
+                self.overlay_index = 3;
+                None
+            }
+            NavAction::Confirm | NavAction::Left | NavAction::Right => {
+                let entry = filtered
+                    .get(self.selected_card)
+                    .and_then(|&idx| games.get(idx))?;
+                let tid_hex = format!("{:016x}", entry.meta.title_id);
+                let n = self.overlay_cheats.len();
+                if self.overlay_index < n {
+                    let name = self.overlay_cheats[self.overlay_index].clone();
+                    Some(BigPictureCommand::ToggleCheat(tid_hex, name))
+                } else if self.overlay_index == n {
+                    Some(BigPictureCommand::DownloadCheatArchive)
+                } else if self.overlay_index == n + 1 {
+                    Some(BigPictureCommand::ImportCheatArchive(Some(
+                        entry.meta.title_id,
+                    )))
+                } else {
+                    self.overlay = BigPictureOverlay::GameOptions;
+                    self.overlay_index = 3;
+                    None
                 }
             }
             _ => None,
@@ -968,6 +1037,7 @@ pub fn view_big_picture<'a, M: Clone + 'a>(props: &BigPictureViewProps<'a, M>) -
         BigPictureOverlay::GameOptions => {
             render_game_options_overlay(props, &filtered, selected, pal)
         }
+        BigPictureOverlay::Cheats => render_cheats_overlay(props, &filtered, selected, pal),
         BigPictureOverlay::QuickSettings => render_quick_settings_overlay(props, pal),
         BigPictureOverlay::Controllers => render_controllers_overlay(props, pal),
     };
@@ -1384,6 +1454,7 @@ fn render_game_options_overlay<'a, M: Clone + 'a>(
             "Add to Favorites".to_owned()
         },
         "Verify ROM Integrity (Header + TOC + SHA-256)".to_owned(),
+        "Cheats (Switch 2 / Switch 1 Atmosphère)".to_owned(),
         "Submit Compatibility Report (compat.switchemu.dev)".to_owned(),
         "Export Privacy-Sanitized Report JSON".to_owned(),
         "Report Bug / Send Crash or App Dump".to_owned(),
@@ -1394,6 +1465,56 @@ fn render_game_options_overlay<'a, M: Clone + 'a>(
     render_overlay_card(
         &entry.meta.name,
         &format!("Title ID: {tid_hex}  •  {}", entry.meta.format),
+        &rows,
+        props.state.overlay_index,
+        props.on_overlay_row,
+        pal,
+    )
+}
+
+fn render_cheats_overlay<'a, M: Clone + 'a>(
+    props: &BigPictureViewProps<'a, M>,
+    filtered: &[usize],
+    selected: usize,
+    pal: Switch2Palette,
+) -> Element<'a, M> {
+    let Some(&game_idx) = filtered.get(selected) else {
+        return text("No title selected").color(pal.text_primary).into();
+    };
+    let entry = &props.games[game_idx];
+    let tid_hex = format!("{:016x}", entry.meta.title_id);
+    let enabled = props.config.enabled_cheats.get(&tid_hex);
+    let family = ConsoleFamily::detect(entry.meta.title_id, entry.meta.format);
+
+    let mut rows: Vec<String> = props
+        .state
+        .overlay_cheats
+        .iter()
+        .map(|name| {
+            let on = enabled.is_some_and(|v| v.contains(name));
+            format!("[{}] {name}", if on { "ON " } else { "OFF" })
+        })
+        .collect();
+    rows.push("Download Official SwitchEmu Cheat Archive (S2 + S1)".to_owned());
+    rows.push("Import Local Cheat Archive (.zip)...".to_owned());
+    rows.push("Back to Game Options".to_owned());
+
+    let subtitle = if props.state.overlay_cheats.is_empty() {
+        format!(
+            "{} ({tid_hex})  •  No cheats installed yet — download or import a .zip archive below",
+            family.as_str()
+        )
+    } else {
+        format!(
+            "{} ({tid_hex})  •  {} cheat(s) available (press A to toggle, F2 hot-reloads in-game)",
+            family.as_str(),
+            props.state.overlay_cheats.len()
+        )
+    };
+
+    render_overlay_card(
+        &format!("Cheats — {}", entry.meta.name),
+        &subtitle,
         &rows,
         props.state.overlay_index,
         props.on_overlay_row,

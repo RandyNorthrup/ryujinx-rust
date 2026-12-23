@@ -105,6 +105,9 @@ pub struct TextureGroup<R: Renderer> {
     /// dirtied by a CPU write or forced dirty, shared with the owning `Texture`
     /// so `Texture::synchronize_memory` fast-paths clean textures in ~1 ns.
     any_dirty: Arc<AtomicBool>,
+    /// Shared flag from owning `Texture` indicating whether this storage is
+    /// exposed in a direct-from-pool bindless table.
+    in_direct_bindless: Arc<AtomicBool>,
 }
 
 impl<R: Renderer> TextureGroup<R> {
@@ -130,10 +133,12 @@ impl<R: Renderer> TextureGroup<R> {
             capabilities,
             incompatible_overlaps,
             Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
         )
     }
 
-    /// Create a new texture group sharing `any_dirty` with its owning [`Texture`].
+    /// Create a new texture group sharing `any_dirty` and `in_direct_bindless`
+    /// with its owning [`Texture`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_dirty_flag(
         context: Arc<GpuContext<R>>,
@@ -145,6 +150,7 @@ impl<R: Renderer> TextureGroup<R> {
         capabilities: &Capabilities,
         _incompatible_overlaps: Vec<TextureIncompatibleOverlap<R>>,
         any_dirty: Arc<AtomicBool>,
+        in_direct_bindless: Arc<AtomicBool>,
     ) -> Self {
         let is_3d = storage_target == Target::Texture3D;
         let is_buffer = storage_target == Target::TextureBuffer;
@@ -179,6 +185,7 @@ impl<R: Renderer> TextureGroup<R> {
             flush_buffer_invalid: Mutex::new(false),
             modified_sequence: Mutex::new(0),
             any_dirty,
+            in_direct_bindless,
         }
     }
 
@@ -471,6 +478,9 @@ impl<R: Renderer> TextureGroup<R> {
     pub(crate) fn signal_all_dirty(&self) {
         self.any_dirty.store(true, Ordering::Release);
         super::texture::bump_global_texture_dirty_gen();
+        if self.in_direct_bindless.load(Ordering::Acquire) {
+            super::texture::bump_global_direct_bindless_dirty_gen();
+        }
         for group in self.handles.lock().iter() {
             for handle in group.handles() {
                 handle.force_dirty();
@@ -507,6 +517,9 @@ impl<R: Renderer> TextureGroup<R> {
             if overlaps {
                 self.any_dirty.store(true, Ordering::Release);
                 super::texture::bump_global_texture_dirty_gen();
+                if self.in_direct_bindless.load(Ordering::Acquire) {
+                    super::texture::bump_global_direct_bindless_dirty_gen();
+                }
                 group.set_modified(false);
                 for handle in group.handles() {
                     handle.force_dirty();
@@ -842,6 +855,9 @@ impl<R: Renderer> TextureGroup<R> {
         *self.load_needed.lock() = load_needed;
         self.any_dirty.store(true, Ordering::Release);
         super::texture::bump_global_texture_dirty_gen();
+        if self.in_direct_bindless.load(Ordering::Acquire) {
+            super::texture::bump_global_direct_bindless_dirty_gen();
+        }
     }
 
     /// Generate a `TextureGroupHandle` covering a specified range of views.
@@ -891,9 +907,13 @@ impl<R: Renderer> TextureGroup<R> {
             RegionFlags::NONE,
         );
         let flag = Arc::clone(&self.any_dirty);
+        let db_flag = Arc::clone(&self.in_direct_bindless);
         handle.register_dirty_event(Box::new(move || {
             flag.store(true, Ordering::Release);
             super::texture::bump_global_texture_dirty_gen();
+            if db_flag.load(Ordering::Acquire) {
+                super::texture::bump_global_direct_bindless_dirty_gen();
+            }
         }));
         handle
     }

@@ -270,6 +270,36 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         }
     }
 
+    fn copy_to_region_srgb_to_linear(
+        &self,
+        dest: &Self,
+        src_region: Extents2D,
+        dst_region: Extents2D,
+        linear_filter: bool,
+    ) {
+        let src = Arc::clone(self.inner());
+        let target_tex = Arc::clone(dest.inner());
+        match &self.target {
+            DispatchTarget::Stream(s) => s.push(RenderCmd::TextureCopyToRegionSrgbToLinear {
+                src,
+                dst: target_tex,
+                src_region,
+                dst_region,
+                linear_filter,
+            }),
+            DispatchTarget::Thread(t) => {
+                t.run(move |_| {
+                    src.copy_to_region_srgb_to_linear(
+                        &target_tex,
+                        src_region,
+                        dst_region,
+                        linear_filter,
+                    );
+                });
+            }
+        }
+    }
+
     fn copy_to_buffer(&self, range: BufferRange, layer: i32, level: i32, stride: i32) {
         let src = Arc::clone(self.inner());
         match &self.target {
@@ -289,9 +319,12 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
     fn create_view(&self, info: TextureCreateInfo, first_layer: i32, first_level: i32) -> Self {
         let (width, height) = (info.width, info.height);
         let inner = Arc::clone(self.inner());
-        let view = self
-            .target
-            .invoke(move |_| inner.create_view(info, first_layer, first_level));
+        let view = if self.target.direct_reads_safe() {
+            inner.create_view(info, first_layer, first_level)
+        } else {
+            self.target
+                .invoke(move |_| inner.create_view(info, first_layer, first_level))
+        };
         Self {
             inner: Some(Arc::new(view)),
             target: self.target.clone(),
@@ -437,6 +470,12 @@ impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
 
     fn ubo_used_sizes(&self) -> Option<&[u32]> {
         self.inner().ubo_used_sizes()
+    }
+
+    fn prewarm_compute_pipeline(&self) {
+        if self.target.direct_reads_safe() {
+            self.inner().prewarm_compute_pipeline();
+        }
     }
 
     fn as_any(&self) -> &dyn core::any::Any {

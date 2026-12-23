@@ -207,6 +207,41 @@ struct ThreedMacroTarget<'a, R: Renderer + 'static> {
     deps: StateUpdaterDeps<'a, R>,
 }
 
+static MME_DMA_DIAG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static MME_DMA_WAIT_SYNC_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MME_DMA_WAIT_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MME_DMA_WAIT_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MME_DMA_WAIT_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MME_DMA_BUF_FLUSH_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MME_DMA_BUF_FLUSH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MME_DMA_MOD_FLUSH_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MME_DMA_MOD_FLUSH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn mme_dma_diag_enabled() -> bool {
+    *MME_DMA_DIAG_ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+/// Prints `sync_mme_dma_read` synchronization breakdown (`RYUJINX_DIAG_STATS=1`).
+#[allow(clippy::cast_precision_loss)]
+pub fn dump_mme_dma_diag() {
+    use std::sync::atomic::Ordering;
+    let ws_c = MME_DMA_WAIT_SYNC_CNT.load(Ordering::Relaxed);
+    let ws_ns = MME_DMA_WAIT_SYNC_NS.load(Ordering::Relaxed);
+    let ws_chg = MME_DMA_WAIT_CHANGED.load(Ordering::Relaxed);
+    let ws_same = MME_DMA_WAIT_SAME.load(Ordering::Relaxed);
+    let bf_c = MME_DMA_BUF_FLUSH_CNT.load(Ordering::Relaxed);
+    let bf_ns = MME_DMA_BUF_FLUSH_NS.load(Ordering::Relaxed);
+    let mf_c = MME_DMA_MOD_FLUSH_CNT.load(Ordering::Relaxed);
+    let mf_ns = MME_DMA_MOD_FLUSH_NS.load(Ordering::Relaxed);
+    eprintln!(
+        "[diag-mme-dma] wait_sync={ws_c}({:.1}ms, changed={ws_chg}, same={ws_same}) bda_buf_flush={bf_c}({:.1}ms) ssbo_mod_flush={mf_c}({:.1}ms)",
+        ws_ns as f64 / 1e6,
+        bf_ns as f64 / 1e6,
+        mf_ns as f64 / 1e6,
+    );
+}
+
 /// Synchronizes GPU-side writes into guest physical memory before an Ampere
 /// `MMEv2` DMA read (`MME_DMA_READ` / `MME_DMA_READ_FIFOED` / `MME_DMA_REDUCTION`),
 /// amortizing host readbacks across back-to-back reads within one GPU-write epoch.
@@ -242,12 +277,15 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
     }
     let cur_epoch = deps.context.gpu_write_epoch();
     let epoch_changed = shared.synced_gpu_write_epoch != cur_epoch;
-    if epoch_changed {
+    let cur_bda_epoch = deps.context.bda_write_epoch();
+    let bda_epoch_changed = shared.synced_bda_write_epoch != cur_bda_epoch;
+    if epoch_changed || bda_epoch_changed {
         shared.flushed_pa_ranges.clear();
     }
 
     let end_pa = pa.saturating_add(byte_len);
     if !epoch_changed
+        && !bda_epoch_changed
         && shared
             .flushed_pa_ranges
             .iter()
@@ -256,24 +294,44 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
         return;
     }
 
+    let diag = mme_dma_diag_enabled();
     let overlaps = deps
         .buffer_cache
         .find_physical_buffer_overlaps(pa, byte_len);
+    let overlaps_len = overlaps.len();
     if !overlaps.is_empty() {
         let mut did_gpu_flush = false;
+        let mut all_cpu_dirty_clean_gpu = true;
         for buf in overlaps {
             buf.copy_from_dependant_virtual_buffers();
             if buf.is_modified(pa, byte_len) {
+                all_cpu_dirty_clean_gpu = false;
+                let t0 = diag.then(std::time::Instant::now);
                 // SSBO-written buffer: flush all GPU-modified ranges in this buffer at once.
                 buf.flush_modified_range(buf.address(), buf.size());
+                if let Some(t0) = t0 {
+                    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let n =
+                        MME_DMA_MOD_FLUSH_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    MME_DMA_MOD_FLUSH_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    if n < 12 {
+                        eprintln!(
+                            "[diag-mme-dma] mod_flush #{n} va={gpu_va:#x} pa={pa:#x} len={byte_len} buf={:#x}+{} dt={:.2}ms",
+                            buf.address(),
+                            buf.size(),
+                            ns as f64 / 1e6,
+                        );
+                    }
+                }
                 shared
                     .flushed_pa_ranges
                     .push((buf.address(), buf.end_address()));
                 did_gpu_flush = true;
-            } else if !buf.has_dirty() && cur_epoch > 0 {
+            } else if !buf.has_dirty() && bda_epoch_changed && cur_bda_epoch > 0 {
+                all_cpu_dirty_clean_gpu = false;
                 // Buffer may have been written via BDA (`PhysicalStorageBuffer64`)
                 // through `BdaPageTable`'s priority BufferCache overlay. Flush a
-                // bounded window around `pa` once per epoch so 300+ consecutive
+                // bounded window around `pa` once per BDA epoch so 300+ consecutive
                 // visibility reads share a single GPU readback.
                 let (win_start, win_end) = if buf.size() <= 4 * 1024 * 1024 {
                     (buf.address(), buf.end_address())
@@ -283,25 +341,100 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
                     (s, e)
                 };
                 if win_start < win_end {
+                    let t0 = diag.then(std::time::Instant::now);
                     buf.flush(win_start, win_end - win_start, deps.context.sync_number());
+                    if let Some(t0) = t0 {
+                        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        let n = MME_DMA_BUF_FLUSH_CNT
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        MME_DMA_BUF_FLUSH_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                        if n < 12 {
+                            eprintln!(
+                                "[diag-mme-dma] bda_buf_flush #{n} va={gpu_va:#x} pa={pa:#x} len={byte_len} win={} bda_ep={cur_bda_epoch} dt={:.2}ms",
+                                win_end - win_start,
+                                ns as f64 / 1e6,
+                            );
+                        }
+                    }
                     shared.flushed_pa_ranges.push((win_start, win_end));
                     did_gpu_flush = true;
                 }
+            } else if !buf.has_dirty() {
+                all_cpu_dirty_clean_gpu = false;
             }
         }
         if did_gpu_flush {
             shared.synced_gpu_write_epoch = cur_epoch;
+            if bda_epoch_changed {
+                shared.synced_bda_write_epoch = cur_bda_epoch;
+            }
+            return;
+        }
+        // Every overlapping buffer was just written by the CPU (`has_dirty()`)
+        // and has no GPU-modified bytes in `[pa, pa + byte_len)`: CPU memory is
+        // already authoritative, so do NOT drain the GPU queue with `wait_sync`.
+        if all_cpu_dirty_clean_gpu {
             return;
         }
     }
 
-    // No BufferCache overlap (or buffer was CPU-dirty): synchronize the GPU queue
-    // ONCE per GPU-write epoch so zero-copy BDA writes to host DRAM are visible.
-    if epoch_changed && cur_epoch > 0 {
+    // No BufferCache overlap: synchronize the GPU queue ONCE per BDA-write epoch
+    // so zero-copy `PhysicalStorageBuffer64` writes to host DRAM are visible.
+    // Non-BDA SSBO shaders cannot write outside registered `BufferCache` ranges,
+    // and dedicated 64 KiB NVN report-semaphore pools (`ReportSemaphore` /
+    // `CounterCache`) are written on the GPU thread rather than via BDA shaders.
+    if bda_epoch_changed && cur_bda_epoch > 0 {
+        if deps.memory_manager.is_report_page(pa) {
+            if epoch_changed {
+                shared.synced_gpu_write_epoch = cur_epoch;
+            }
+            return;
+        }
+        let before = diag.then(|| {
+            let mut b = [0u8; 24];
+            let n = usize::try_from(byte_len.min(24)).unwrap_or(24);
+            crate::memory::memory_manager::PhysicalMemoryOps::read(
+                &**deps.physical_memory,
+                pa,
+                &mut b[..n],
+            );
+            (b, n)
+        });
+        let t0 = diag.then(std::time::Instant::now);
         let sync_id = deps.context.sync_number();
         deps.context
             .create_host_sync_if_needed(HostSyncFlags::FORCE | HostSyncFlags::STRICT);
         deps.context.renderer().wait_sync(sync_id);
+        if let Some(t0) = t0 {
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let n = MME_DMA_WAIT_SYNC_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MME_DMA_WAIT_SYNC_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+            if let Some((bef, slen)) = before {
+                let mut after_b = [0u8; 24];
+                crate::memory::memory_manager::PhysicalMemoryOps::read(
+                    &**deps.physical_memory,
+                    pa,
+                    &mut after_b[..slen],
+                );
+                let changed = bef[..slen] != after_b[..slen];
+                if changed {
+                    MME_DMA_WAIT_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    MME_DMA_WAIT_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if n < 15 {
+                    eprintln!(
+                        "[diag-mme-dma] wait_sync #{n} va={gpu_va:#x} pa={pa:#x} len={byte_len} ov={overlaps_len} bda_ep={cur_bda_epoch} chg={changed} bef={:02x?} aft={:02x?} dt={:.2}ms",
+                        &bef[..slen.min(16)],
+                        &after_b[..slen.min(16)],
+                        ns as f64 / 1e6,
+                    );
+                }
+            }
+        }
+        shared.synced_gpu_write_epoch = cur_epoch;
+        shared.synced_bda_write_epoch = cur_bda_epoch;
+    } else if epoch_changed {
         shared.synced_gpu_write_epoch = cur_epoch;
     }
 }
@@ -336,6 +469,9 @@ where
     }
 
     fn notify_dma_write(&mut self, gpu_va: u64, byte_len: u64) {
+        if byte_len <= 64 {
+            self.deps.memory_manager.mark_report_page(gpu_va);
+        }
         self.deps
             .buffer_cache
             .force_dirty_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
@@ -369,6 +505,7 @@ struct ComputeMacroTarget<'a, R: Renderer + 'static> {
     compute: &'a Mutex<ComputeClass<R>>,
     deps: StateUpdaterDeps<'a, R>,
     dispatched: bool,
+    indirect_grid_gpu_va: Option<u64>,
 }
 
 impl<R: Renderer + 'static> IDeviceState for ComputeMacroTarget<'_, R>
@@ -404,7 +541,9 @@ where
                 self.dispatched = true;
             }
             ComputeClassAction::DispatchInlineQmd => {
-                self.compute.lock().dispatch_inline_qmd(&mut self.deps);
+                self.compute
+                    .lock()
+                    .dispatch_inline_qmd_indirect(self.indirect_grid_gpu_va.take(), &mut self.deps);
                 self.dispatched = true;
             }
             ComputeClassAction::ReportAmpereSemaphore(arg) => {
@@ -436,6 +575,9 @@ where
     }
 
     fn notify_dma_write(&mut self, gpu_va: u64, byte_len: u64) {
+        if byte_len <= 64 {
+            self.deps.memory_manager.mark_report_page(gpu_va);
+        }
         self.deps
             .buffer_cache
             .force_dirty_gpu_va(self.deps.memory_manager, gpu_va, byte_len);
@@ -1041,18 +1183,42 @@ where
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         match subchannel {
             0 => {
-                if !fifo_class.execute_pending_hle(macro_index, |hle_fn, arg0, fifo| {
-                    let mut threed = self.threed.lock();
-                    let mut guards = self.lock_deps();
-                    let mut deps = guards.deps();
-                    crate::engine::mme::macro_hle::execute(
-                        hle_fn,
-                        arg0,
-                        fifo,
-                        &mut threed,
-                        &mut deps,
-                    );
-                }) {
+                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
+                if !fifo_class.execute_pending_hle_with_va(
+                    macro_index,
+                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
+                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
+                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                            let gy = fifo.pop_front().unwrap_or_default();
+                            let gz = fifo.pop_front().unwrap_or_default();
+                            let contiguous = arg0_va != u64::MAX
+                                && gy.gpu_va == arg0_va.wrapping_add(4)
+                                && gz.gpu_va == arg0_va.wrapping_add(8);
+                            let use_buf = contiguous
+                                && self
+                                    .buffer_cache
+                                    .lock()
+                                    .check_modified_gpu_va(&self.memory_manager, arg0_va, 12)
+                                    .0;
+                            hle_indirect = Some((
+                                use_buf.then_some(arg0_va),
+                                [arg0 as u32, gy.word as u32, gz.word as u32],
+                            ));
+                        }
+                        _ => {
+                            let mut threed = self.threed.lock();
+                            let mut guards = self.lock_deps();
+                            let mut deps = guards.deps();
+                            crate::engine::mme::macro_hle::execute(
+                                hle_fn,
+                                arg0,
+                                fifo,
+                                &mut threed,
+                                &mut deps,
+                            );
+                        }
+                    },
+                ) {
                     let mut threed = self.threed.lock();
                     let mut guards = self.lock_deps();
                     let mut target = ThreedMacroTarget {
@@ -1065,28 +1231,83 @@ where
                         Some(&self.memory_manager),
                         Some(self.context.synchronization()),
                     );
+                } else if let Some((ind_va, grid)) = hle_indirect {
+                    fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
                 }
             }
             1 => {
-                self.perform_deferred_draws();
-                self.flush_ubo_dirty();
-                let dispatched = {
-                    let mut guards = self.lock_deps();
-                    let mut target = ComputeMacroTarget {
-                        compute: &self.compute,
-                        deps: guards.deps(),
-                        dispatched: false,
+                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
+                let handled = fifo_class.execute_pending_hle_with_va(
+                    macro_index,
+                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
+                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
+                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                            let gy = fifo.pop_front().unwrap_or_default();
+                            let gz = fifo.pop_front().unwrap_or_default();
+                            let contiguous = arg0_va != u64::MAX
+                                && gy.gpu_va == arg0_va.wrapping_add(4)
+                                && gz.gpu_va == arg0_va.wrapping_add(8);
+                            let use_buf = contiguous
+                                && self
+                                    .buffer_cache
+                                    .lock()
+                                    .check_modified_gpu_va(&self.memory_manager, arg0_va, 12)
+                                    .0;
+                            hle_indirect = Some((
+                                use_buf.then_some(arg0_va),
+                                [arg0 as u32, gy.word as u32, gz.word as u32],
+                            ));
+                        }
+                        _ => {}
+                    },
+                );
+                if handled {
+                    if let Some((ind_va, grid)) = hle_indirect {
+                        fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
+                    }
+                } else {
+                    self.perform_deferred_draws();
+                    self.flush_ubo_dirty();
+                    let indirect_grid_gpu_va = fifo_class.mme2_shared().indirect_grid_gpu_va();
+                    let is_indirect_ubo_macro = indirect_grid_gpu_va.is_some()
+                        && fifo_class.is_ampere_compute_indirect_ubo_macro(macro_index);
+                    let dispatched = {
+                        let mut guards = self.lock_deps();
+                        let mut target = ComputeMacroTarget {
+                            compute: &self.compute,
+                            deps: guards.deps(),
+                            dispatched: false,
+                            indirect_grid_gpu_va,
+                        };
+                        fifo_class.call_mme_with_context(
+                            macro_index,
+                            &mut target,
+                            Some(&self.memory_manager),
+                            Some(self.context.synchronization()),
+                        );
+                        if is_indirect_ubo_macro {
+                            if let Some(grid_va) = indirect_grid_gpu_va {
+                                let (hi, lo) = {
+                                    let c = self.compute.lock();
+                                    (c.read(0x0188) as u32, c.read(0x018C) as u32)
+                                };
+                                let dst_va = ((u64::from(hi & 0x1_FFFF)) << 32) | u64::from(lo);
+                                if dst_va != 0 {
+                                    target.deps.buffer_cache.copy_buffer_gpu_va(
+                                        target.deps.memory_manager,
+                                        grid_va,
+                                        dst_va.wrapping_add(4),
+                                        12,
+                                    );
+                                }
+                            }
+                        }
+                        target.dispatched
                     };
-                    fifo_class.call_mme_with_context(
-                        macro_index,
-                        &mut target,
-                        Some(&self.memory_manager),
-                        Some(self.context.synchronization()),
-                    );
-                    target.dispatched
-                };
-                if dispatched {
-                    self.threed.lock().force_shader_update();
+                    if dispatched {
+                        fifo_class.mme2_shared_mut().clear_indirect_grid();
+                        self.threed.lock().force_shader_update();
+                    }
                 }
             }
             3 => {
@@ -1627,11 +1848,55 @@ where
         let t0 = self.prof.then(std::time::Instant::now);
         match subchannel {
             0 => {
-                if !fifo_class.execute_pending_hle(macro_index, |hle_fn, arg0, fifo| {
-                    self.with_threed_and_deps(|td, deps| {
-                        crate::engine::mme::macro_hle::execute(hle_fn, arg0, fifo, td, deps);
-                    });
-                }) {
+                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
+                if !fifo_class.execute_pending_hle_with_va(
+                    macro_index,
+                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
+                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
+                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                            let gy = fifo.pop_front().unwrap_or_default();
+                            let gz = fifo.pop_front().unwrap_or_default();
+                            let contiguous = arg0_va != u64::MAX
+                                && gy.gpu_va == arg0_va.wrapping_add(4)
+                                && gz.gpu_va == arg0_va.wrapping_add(8);
+                            let use_buf = if contiguous {
+                                let mut sc_opt = self.shared_caches.borrow_mut();
+                                if let Some(sc) = sc_opt.as_mut() {
+                                    sc.buffer_cache
+                                        .check_modified_gpu_va(
+                                            &self.channel.memory_manager,
+                                            arg0_va,
+                                            12,
+                                        )
+                                        .0
+                                } else {
+                                    self.channel
+                                        .buffer_cache
+                                        .lock()
+                                        .check_modified_gpu_va(
+                                            &self.channel.memory_manager,
+                                            arg0_va,
+                                            12,
+                                        )
+                                        .0
+                                }
+                            } else {
+                                false
+                            };
+                            hle_indirect = Some((
+                                use_buf.then_some(arg0_va),
+                                [arg0 as u32, gy.word as u32, gz.word as u32],
+                            ));
+                        }
+                        _ => {
+                            self.with_threed_and_deps(|td, deps| {
+                                crate::engine::mme::macro_hle::execute(
+                                    hle_fn, arg0, fifo, td, deps,
+                                );
+                            });
+                        }
+                    },
+                ) {
                     let mut threed = self.threed.borrow_mut();
                     let mut bm = self.buffer_manager.borrow_mut();
                     let mut tm = self.texture_manager.borrow_mut();
@@ -1670,55 +1935,128 @@ where
                         Some(&self.channel.memory_manager),
                         Some(self.channel.context.synchronization()),
                     );
+                } else if let Some((ind_va, grid)) = hle_indirect {
+                    fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
                 }
             }
             1 => {
-                self.perform_deferred_draws();
-                self.flush_ubo_dirty();
-                self.release_shared_caches();
-                let dispatched = {
-                    let mut bm = self.buffer_manager.borrow_mut();
-                    let mut tm = self.texture_manager.borrow_mut();
-                    let mut tpc = self.texture_pool_cache.borrow_mut();
-                    let mut spc = self.sampler_pool_cache.borrow_mut();
-                    let mut sc_opt = self.shared_caches.borrow_mut();
-                    let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards {
-                        buffer_cache: self.channel.buffer_cache.lock(),
-                        texture_cache: self.channel.texture_cache.lock(),
-                        shader_cache: self.channel.shader_cache.lock(),
-                        support_buffer_updater: self
-                            .channel
-                            .context
-                            .support_buffer_updater()
-                            .lock(),
-                    });
-                    let mut target = ComputeMacroTarget {
-                        compute: &self.channel.compute,
-                        deps: StateUpdaterDeps {
-                            context: &self.channel.context,
-                            memory_manager: &self.channel.memory_manager,
-                            physical_memory: &self.channel.physical_memory,
-                            buffer_manager: &mut bm,
-                            buffer_cache: &mut sc.buffer_cache,
-                            texture_manager: &mut tm,
-                            texture_cache: &mut sc.texture_cache,
-                            texture_pool_cache: &mut tpc,
-                            sampler_pool_cache: &mut spc,
-                            shader_cache: &mut sc.shader_cache,
-                            support_buffer_updater: &mut sc.support_buffer_updater,
-                        },
-                        dispatched: false,
+                let mut hle_indirect: Option<(Option<u64>, [u32; 3])> = None;
+                let handled = fifo_class.execute_pending_hle_with_va(
+                    macro_index,
+                    |hle_fn, arg0, arg0_va, fifo| match hle_fn {
+                        crate::engine::mme::MacroHleFunctionName::NoOp => {}
+                        crate::engine::mme::MacroHleFunctionName::SetComputeIndirectGrid => {
+                            let gy = fifo.pop_front().unwrap_or_default();
+                            let gz = fifo.pop_front().unwrap_or_default();
+                            let contiguous = arg0_va != u64::MAX
+                                && gy.gpu_va == arg0_va.wrapping_add(4)
+                                && gz.gpu_va == arg0_va.wrapping_add(8);
+                            let use_buf = if contiguous {
+                                let mut sc_opt = self.shared_caches.borrow_mut();
+                                if let Some(sc) = sc_opt.as_mut() {
+                                    sc.buffer_cache
+                                        .check_modified_gpu_va(
+                                            &self.channel.memory_manager,
+                                            arg0_va,
+                                            12,
+                                        )
+                                        .0
+                                } else {
+                                    self.channel
+                                        .buffer_cache
+                                        .lock()
+                                        .check_modified_gpu_va(
+                                            &self.channel.memory_manager,
+                                            arg0_va,
+                                            12,
+                                        )
+                                        .0
+                                }
+                            } else {
+                                false
+                            };
+                            hle_indirect = Some((
+                                use_buf.then_some(arg0_va),
+                                [arg0 as u32, gy.word as u32, gz.word as u32],
+                            ));
+                        }
+                        _ => {}
+                    },
+                );
+                if handled {
+                    if let Some((ind_va, grid)) = hle_indirect {
+                        fifo_class.mme2_shared_mut().set_indirect_grid(ind_va, grid);
+                    }
+                } else {
+                    self.perform_deferred_draws();
+                    self.flush_ubo_dirty();
+                    self.release_shared_caches();
+                    let indirect_grid_gpu_va = fifo_class.mme2_shared().indirect_grid_gpu_va();
+                    let is_indirect_ubo_macro = indirect_grid_gpu_va.is_some()
+                        && fifo_class.is_ampere_compute_indirect_ubo_macro(macro_index);
+                    let dispatched = {
+                        let mut bm = self.buffer_manager.borrow_mut();
+                        let mut tm = self.texture_manager.borrow_mut();
+                        let mut tpc = self.texture_pool_cache.borrow_mut();
+                        let mut spc = self.sampler_pool_cache.borrow_mut();
+                        let mut sc_opt = self.shared_caches.borrow_mut();
+                        let sc = sc_opt.get_or_insert_with(|| SharedCacheGuards {
+                            buffer_cache: self.channel.buffer_cache.lock(),
+                            texture_cache: self.channel.texture_cache.lock(),
+                            shader_cache: self.channel.shader_cache.lock(),
+                            support_buffer_updater: self
+                                .channel
+                                .context
+                                .support_buffer_updater()
+                                .lock(),
+                        });
+                        let mut target = ComputeMacroTarget {
+                            compute: &self.channel.compute,
+                            deps: StateUpdaterDeps {
+                                context: &self.channel.context,
+                                memory_manager: &self.channel.memory_manager,
+                                physical_memory: &self.channel.physical_memory,
+                                buffer_manager: &mut bm,
+                                buffer_cache: &mut sc.buffer_cache,
+                                texture_manager: &mut tm,
+                                texture_cache: &mut sc.texture_cache,
+                                texture_pool_cache: &mut tpc,
+                                sampler_pool_cache: &mut spc,
+                                shader_cache: &mut sc.shader_cache,
+                                support_buffer_updater: &mut sc.support_buffer_updater,
+                            },
+                            dispatched: false,
+                            indirect_grid_gpu_va,
+                        };
+                        fifo_class.call_mme_with_context(
+                            macro_index,
+                            &mut target,
+                            Some(&self.channel.memory_manager),
+                            Some(self.channel.context.synchronization()),
+                        );
+                        if is_indirect_ubo_macro {
+                            if let Some(grid_va) = indirect_grid_gpu_va {
+                                let (hi, lo) = {
+                                    let c = self.channel.compute.lock();
+                                    (c.read(0x0188) as u32, c.read(0x018C) as u32)
+                                };
+                                let dst_va = ((u64::from(hi & 0x1_FFFF)) << 32) | u64::from(lo);
+                                if dst_va != 0 {
+                                    target.deps.buffer_cache.copy_buffer_gpu_va(
+                                        target.deps.memory_manager,
+                                        grid_va,
+                                        dst_va.wrapping_add(4),
+                                        12,
+                                    );
+                                }
+                            }
+                        }
+                        target.dispatched
                     };
-                    fifo_class.call_mme_with_context(
-                        macro_index,
-                        &mut target,
-                        Some(&self.channel.memory_manager),
-                        Some(self.channel.context.synchronization()),
-                    );
-                    target.dispatched
-                };
-                if dispatched {
-                    self.threed.borrow_mut().force_shader_update();
+                    if dispatched {
+                        fifo_class.mme2_shared_mut().clear_indirect_grid();
+                        self.threed.borrow_mut().force_shader_update();
+                    }
                 }
             }
             3 => {

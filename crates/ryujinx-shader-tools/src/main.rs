@@ -88,6 +88,14 @@ struct Cli {
     #[arg(long)]
     vertex_as_compute: bool,
 
+    /// Decode input binary as Switch 2 Ampere (`SM_86`) 128-bit SASS instructions.
+    #[arg(long)]
+    ampere: bool,
+
+    /// Emulate Vulkan host capabilities (`BDA=true`, `FP16=true`, `FP64=false`, `non_uniform=true`, `cb_use=0x3FFFF`).
+    #[arg(long)]
+    vulkan_caps: bool,
+
     /// Target output shading language (`glsl` or `spirv`).
     #[arg(long, value_enum, default_value_t = CliTargetLanguage::Glsl)]
     target_language: CliTargetLanguage,
@@ -111,12 +119,13 @@ struct BinaryGpuAccessor {
     words: Vec<u64>,
     textures_count: AtomicI32,
     images_count: AtomicI32,
+    vulkan_caps: bool,
 }
 
 impl BinaryGpuAccessor {
     const DEFAULT_ARRAY_LENGTH: i32 = 32;
 
-    fn from_bytes(bytes: &[u8]) -> Self {
+    fn from_bytes(bytes: &[u8], vulkan_caps: bool) -> Self {
         let mut words = Vec::with_capacity(bytes.len().div_ceil(8));
         let mut iter = bytes.chunks_exact(8);
         for chunk in &mut iter {
@@ -132,6 +141,7 @@ impl BinaryGpuAccessor {
             words,
             textures_count: AtomicI32::new(0),
             images_count: AtomicI32::new(0),
+            vulkan_caps,
         }
     }
 }
@@ -171,13 +181,36 @@ impl GpuAccessor for BinaryGpuAccessor {
     fn query_texture_array_length_from_pool(&self) -> i32 {
         Self::DEFAULT_ARRAY_LENGTH
     }
+
+    fn query_constant_buffer_use(&self) -> u32 {
+        if self.vulkan_caps { 0x3_FFFF } else { 0 }
+    }
+
+    fn query_host_supports_buffer_device_address(&self) -> bool {
+        self.vulkan_caps
+    }
+
+    fn query_host_supports_shader_float16(&self) -> bool {
+        self.vulkan_caps
+    }
+
+    fn query_host_supports_shader_float64(&self) -> bool {
+        !self.vulkan_caps
+    }
+
+    fn query_host_supports_shader_non_uniform_indexing(&self) -> bool {
+        self.vulkan_caps
+    }
 }
 
 /// Translates a raw Maxwell shader binary with the supplied options.
+#[allow(clippy::fn_params_excessive_bools)]
 fn translate_bytes(
     data: &[u8],
     compute: bool,
     vertex_as_compute: bool,
+    ampere: bool,
+    vulkan_caps: bool,
     language: TargetLanguage,
     api: TargetApi,
 ) -> (ShaderProgram, i32) {
@@ -185,13 +218,19 @@ fn translate_bytes(
     if compute {
         flags = flags | TranslationFlags::COMPUTE;
     }
+    if ampere {
+        flags = flags | TranslationFlags::AMPERE;
+    }
     let options = TranslationOptions {
         target_language: language,
         target_api: api,
         flags,
     };
-    let mut ctx =
-        translator::create_context(0, Box::new(BinaryGpuAccessor::from_bytes(data)), options);
+    let mut ctx = translator::create_context(
+        0,
+        Box::new(BinaryGpuAccessor::from_bytes(data, vulkan_caps)),
+        options,
+    );
     let size = ctx.size();
     let program = ctx.translate(vertex_as_compute);
     (program, size)
@@ -217,6 +256,8 @@ fn run_batch(dir: &Path, cli: &Cli) {
                 &bytes,
                 cli.compute,
                 cli.vertex_as_compute,
+                cli.ampere,
+                cli.vulkan_caps,
                 cli.target_language.to_shader(),
                 cli.target_api.to_shader(),
             )
@@ -272,6 +313,8 @@ fn main() -> Result<()> {
         &data,
         cli.compute,
         cli.vertex_as_compute,
+        cli.ampere,
+        cli.vulkan_caps,
         cli.target_language.to_shader(),
         cli.target_api.to_shader(),
     );
@@ -328,13 +371,27 @@ mod tests {
     #[test]
     fn translates_compute_shader_to_glsl_and_spirv() {
         let bin = minimal_compute_shader();
-        let (glsl_prog, _) =
-            translate_bytes(&bin, true, false, TargetLanguage::Glsl, TargetApi::OpenGl);
+        let (glsl_prog, _) = translate_bytes(
+            &bin,
+            true,
+            false,
+            false,
+            false,
+            TargetLanguage::Glsl,
+            TargetApi::OpenGl,
+        );
         let code = glsl_prog.code.expect("GLSL output");
         assert!(code.contains("void main()"), "expected GLSL main(): {code}");
 
-        let (spv_prog, _) =
-            translate_bytes(&bin, true, false, TargetLanguage::Spirv, TargetApi::Vulkan);
+        let (spv_prog, _) = translate_bytes(
+            &bin,
+            true,
+            false,
+            false,
+            true,
+            TargetLanguage::Spirv,
+            TargetApi::Vulkan,
+        );
         let spv = spv_prog.binary_code.expect("SPIR-V output");
         assert!(spv.len() >= 20, "valid SPIR-V header");
         assert_eq!(&spv[0..4], &0x0723_0203_u32.to_le_bytes(), "SPIR-V magic");

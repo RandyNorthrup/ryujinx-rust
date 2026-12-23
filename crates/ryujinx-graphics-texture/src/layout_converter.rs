@@ -98,6 +98,89 @@ pub fn deswizzle_block_linear_tile(
     dst
 }
 
+/// Convert a sub-rectangle `(x0..x0+rect_w, y0..y0+rect_h)` of a single-level,
+/// single-layer 2D block-linear texture into tightly-packed linear bytes
+/// (`rect_w * bytes_per_pixel` bytes per row × `rect_h` rows).
+///
+/// `x0` must be GOB-aligned (`(x0 * bytes_per_pixel) % 64 == 0`), matching the
+/// block-linear GOB tile grid so interior 64-byte chunks copy via the fast
+/// 4×16B path without touching unmodified regions of the texture.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn deswizzle_block_linear_rect(
+    full_width: i32,
+    full_height: i32,
+    x0: i32,
+    y0: i32,
+    rect_w: i32,
+    rect_h: i32,
+    bytes_per_pixel: i32,
+    gob_blocks_in_y: i32,
+    data: &[u8],
+    ampere_gob: bool,
+) -> Vec<u8> {
+    if rect_w <= 0 || rect_h <= 0 || bytes_per_pixel <= 0 {
+        return Vec::new();
+    }
+    let bpp = bytes_per_pixel as usize;
+    let row_bytes = (rect_w as usize) * bpp;
+    let mut dst = vec![0u8; row_bytes * (rect_h as usize)];
+
+    let alignment = GOB_STRIDE / bytes_per_pixel;
+    let w_aligned = align_up_i32(full_width, alignment);
+    let mut layout = BlockLinearLayout::new_with_order(
+        w_aligned,
+        full_height,
+        gob_blocks_in_y.max(1),
+        1,
+        bytes_per_pixel,
+        ampere_gob,
+    );
+    let x4_stride: usize = if ampere_gob { 0x40 } else { 0x20 };
+
+    let x_byte_start = x0 * bytes_per_pixel;
+    let x_byte_end = (x0 + rect_w) * bytes_per_pixel;
+    let x_byte_trunc64 = x_byte_start + align_down_i32(x_byte_end - x_byte_start, 64);
+    let x_byte_trunc16 = x_byte_start + align_down_i32(x_byte_end - x_byte_start, 16);
+    let px_tail_start = x_byte_trunc16 / bytes_per_pixel;
+    let px_end = x0 + rect_w;
+
+    let mut out_pos = 0usize;
+    for y in y0..(y0 + rect_h) {
+        layout.set_y(y);
+        let mut xb = x_byte_start;
+        while xb < x_byte_trunc64 {
+            let offset = layout.get_offset_with_line_offset64(xb) as usize;
+            if offset + 0x100 + x4_stride + 16 <= data.len() {
+                copy_16(&mut dst, &mut out_pos, data, offset);
+                copy_16(&mut dst, &mut out_pos, data, offset + x4_stride);
+                copy_16(&mut dst, &mut out_pos, data, offset + 0x100);
+                copy_16(&mut dst, &mut out_pos, data, offset + 0x100 + x4_stride);
+            } else {
+                out_pos += 64;
+            }
+            xb += 64;
+        }
+        while xb < x_byte_trunc16 {
+            let offset = layout.get_offset_with_line_offset16(xb) as usize;
+            if offset + 16 <= data.len() {
+                copy_16(&mut dst, &mut out_pos, data, offset);
+            } else {
+                out_pos += 16;
+            }
+            xb += 16;
+        }
+        for px in px_tail_start..px_end {
+            let offset = layout.get_offset(px) as usize;
+            if offset + bpp <= data.len() {
+                dst[out_pos..out_pos + bpp].copy_from_slice(&data[offset..offset + bpp]);
+            }
+            out_pos += bpp;
+        }
+    }
+    dst
+}
+
 /// Convert a single-level block-linear texture to linear layout (in-place into `dst`).
 #[allow(clippy::too_many_arguments)]
 pub fn convert_block_linear_to_linear(
@@ -863,6 +946,88 @@ mod tests {
                         assert_eq!(
                             got, expected,
                             "tile ({tx},{ty}) row {row} mismatch (ampere_gob={ampere_gob})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deswizzle_block_linear_rect_matches_full_mip_ampere_and_maxwell() {
+        for &(width, height, bpp, gob_y) in &[
+            (256, 128, 4, 16),
+            (300, 170, 4, 8),
+            (192, 96, 1, 4),
+            (111, 73, 2, 2),
+        ] {
+            let mut eff_gob_y = gob_y;
+            while height <= (eff_gob_y >> 1) * 8 && eff_gob_y != 1 {
+                eff_gob_y >>= 1;
+            }
+            let size_info =
+                get_block_linear_texture_size(width, height, 1, 1, 1, 1, 1, bpp, gob_y, 1, 1, 0);
+            let stride = align_up_i32(width * bpp, HOST_STRIDE_ALIGNMENT) as usize;
+            let mut linear_src = vec![0u8; stride * (height as usize)];
+            for y in 0..height as usize {
+                for x in 0..(width * bpp) as usize {
+                    linear_src[y * stride + x] =
+                        ((x.wrapping_mul(17) ^ y.wrapping_mul(31) ^ (x >> 3)) & 0xFF) as u8;
+                }
+            }
+            let px_per_gob = 64 / bpp;
+            for ampere_gob in [false, true] {
+                let mut swizzled = Vec::new();
+                convert_linear_to_block_linear_multilevel_with_order(
+                    &mut swizzled,
+                    width,
+                    height,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    bpp,
+                    gob_y,
+                    1,
+                    1,
+                    &size_info,
+                    &linear_src,
+                    ampere_gob,
+                );
+                // Test interior, right-edge (clipped odd width), and bottom-edge rects.
+                let rects = [
+                    (0, 0, px_per_gob.min(width), 8.min(height)),
+                    (
+                        px_per_gob.min(width - 1) / px_per_gob * px_per_gob,
+                        8.min(height - 1),
+                        (px_per_gob * 2)
+                            .min(width - px_per_gob.min(width - 1) / px_per_gob * px_per_gob),
+                        24.min(height - 8.min(height - 1)),
+                    ),
+                    (
+                        ((width - 1) / px_per_gob) * px_per_gob,
+                        ((height - 1) / 8) * 8,
+                        width - ((width - 1) / px_per_gob) * px_per_gob,
+                        height - ((height - 1) / 8) * 8,
+                    ),
+                ];
+                for &(x0, y0, rw, rh) in &rects {
+                    if rw <= 0 || rh <= 0 {
+                        continue;
+                    }
+                    let got = deswizzle_block_linear_rect(
+                        width, height, x0, y0, rw, rh, bpp, eff_gob_y, &swizzled, ampere_gob,
+                    );
+                    let row_bytes = (rw * bpp) as usize;
+                    assert_eq!(got.len(), row_bytes * (rh as usize));
+                    for ry in 0..rh as usize {
+                        let expected_off = (y0 as usize + ry) * stride + (x0 * bpp) as usize;
+                        assert_eq!(
+                            &got[ry * row_bytes..(ry + 1) * row_bytes],
+                            &linear_src[expected_off..expected_off + row_bytes],
+                            "rect ({x0},{y0},{rw},{rh}) row {ry} mismatch (w={width},h={height},bpp={bpp},gob_y={gob_y},amp={ampere_gob})"
                         );
                     }
                 }

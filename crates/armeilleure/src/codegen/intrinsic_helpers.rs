@@ -49,8 +49,67 @@ unsafe fn write_v128(ptr: *mut u8, v: V128) {
 }
 
 // =========================================================================
-// AES-NI helpers
+// AES-NI helpers (hardware-accelerated on x86_64 CPUs with AES-NI)
 // =========================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hw_aesenc(out: *mut u8, state: *const u8, key: *const u8) {
+    use core::arch::x86_64::{_mm_aesenc_si128, _mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: Caller guarantees valid 16-byte buffers; `aes` feature verified.
+    unsafe {
+        let s = _mm_loadu_si128(state.cast());
+        let k = _mm_loadu_si128(key.cast());
+        _mm_storeu_si128(out.cast(), _mm_aesenc_si128(s, k));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hw_aesenclast(out: *mut u8, state: *const u8, key: *const u8) {
+    use core::arch::x86_64::{_mm_aesenclast_si128, _mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: Caller guarantees valid 16-byte buffers; `aes` feature verified.
+    unsafe {
+        let s = _mm_loadu_si128(state.cast());
+        let k = _mm_loadu_si128(key.cast());
+        _mm_storeu_si128(out.cast(), _mm_aesenclast_si128(s, k));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hw_aesdec(out: *mut u8, state: *const u8, key: *const u8) {
+    use core::arch::x86_64::{_mm_aesdec_si128, _mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: Caller guarantees valid 16-byte buffers; `aes` feature verified.
+    unsafe {
+        let s = _mm_loadu_si128(state.cast());
+        let k = _mm_loadu_si128(key.cast());
+        _mm_storeu_si128(out.cast(), _mm_aesdec_si128(s, k));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hw_aesdeclast(out: *mut u8, state: *const u8, key: *const u8) {
+    use core::arch::x86_64::{_mm_aesdeclast_si128, _mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: Caller guarantees valid 16-byte buffers; `aes` feature verified.
+    unsafe {
+        let s = _mm_loadu_si128(state.cast());
+        let k = _mm_loadu_si128(key.cast());
+        _mm_storeu_si128(out.cast(), _mm_aesdeclast_si128(s, k));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hw_aesimc(out: *mut u8, state: *const u8) {
+    use core::arch::x86_64::{_mm_aesimc_si128, _mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: Caller guarantees valid 16-byte buffers; `aes` feature verified.
+    unsafe {
+        let s = _mm_loadu_si128(state.cast());
+        _mm_storeu_si128(out.cast(), _mm_aesimc_si128(s));
+    }
+}
 
 /// Intel `AESENC(state, round_key)`: `MixColumns(SubBytes(ShiftRows(state))) ^ key`.
 ///
@@ -58,6 +117,12 @@ unsafe fn write_v128(ptr: *mut u8, v: V128) {
 ///
 /// `out`, `state`, and `key` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_aesenc(out: *mut u8, state: *const u8, key: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: AES-NI verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_aesenc(out, state, key) };
+        return;
+    }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let s = unsafe { read_v128(state) };
     // SAFETY: Caller guarantees valid 16-byte buffers.
@@ -75,6 +140,12 @@ pub unsafe extern "C" fn x86_aesenc(out: *mut u8, state: *const u8, key: *const 
 ///
 /// `out`, `state`, and `key` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_aesenclast(out: *mut u8, state: *const u8, key: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: AES-NI verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_aesenclast(out, state, key) };
+        return;
+    }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let s = unsafe { read_v128(state) };
     // SAFETY: Caller guarantees valid 16-byte buffers.
@@ -90,6 +161,12 @@ pub unsafe extern "C" fn x86_aesenclast(out: *mut u8, state: *const u8, key: *co
 ///
 /// `out`, `state`, and `key` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_aesdec(out: *mut u8, state: *const u8, key: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: AES-NI verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_aesdec(out, state, key) };
+        return;
+    }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let s = unsafe { read_v128(state) };
     // SAFETY: Caller guarantees valid 16-byte buffers.
@@ -107,6 +184,12 @@ pub unsafe extern "C" fn x86_aesdec(out: *mut u8, state: *const u8, key: *const 
 ///
 /// `out`, `state`, and `key` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_aesdeclast(out: *mut u8, state: *const u8, key: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: AES-NI verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_aesdeclast(out, state, key) };
+        return;
+    }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let s = unsafe { read_v128(state) };
     // SAFETY: Caller guarantees valid 16-byte buffers.
@@ -122,6 +205,12 @@ pub unsafe extern "C" fn x86_aesdeclast(out: *mut u8, state: *const u8, key: *co
 ///
 /// `out` and `state` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_aesimc(out: *mut u8, state: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("aes") {
+        // SAFETY: AES-NI verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_aesimc(out, state) };
+        return;
+    }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let s = unsafe { read_v128(state) };
     let res = crypto_helper::aes_inv_mix_columns(s);
@@ -275,27 +364,71 @@ pub unsafe extern "C" fn x86_pclmulqdq(out: *mut u8, a: *const u8, b: *const u8,
     unsafe { write_v128(out, res) };
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn hw_crc32_8(crc: u32, value: u8) -> u32 {
+    core::arch::x86_64::_mm_crc32_u8(crc, value)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn hw_crc32_16(crc: u32, value: u16) -> u32 {
+    core::arch::x86_64::_mm_crc32_u16(crc, value)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn hw_crc32_32(crc: u32, value: u32) -> u32 {
+    core::arch::x86_64::_mm_crc32_u32(crc, value)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn hw_crc32_64(crc: u64, value: u64) -> u64 {
+    core::arch::x86_64::_mm_crc32_u64(crc, value)
+}
+
 /// SSE4.2 `CRC32 r32, r8` (Castagnoli).
 #[must_use]
 pub extern "C" fn x86_crc32_8(crc: u32, value: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: SSE4.2 verified by CPUID.
+        return unsafe { hw_crc32_8(crc, value as u8) };
+    }
     soft_fallback::sf_crc32cb(crc, value as u8)
 }
 
 /// SSE4.2 `CRC32 r32, r16` (Castagnoli).
 #[must_use]
 pub extern "C" fn x86_crc32_16(crc: u32, value: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: SSE4.2 verified by CPUID.
+        return unsafe { hw_crc32_16(crc, value as u16) };
+    }
     soft_fallback::sf_crc32ch(crc, value as u16)
 }
 
 /// SSE4.2 `CRC32 r32, r32` (Castagnoli).
 #[must_use]
 pub extern "C" fn x86_crc32_32(crc: u32, value: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: SSE4.2 verified by CPUID.
+        return unsafe { hw_crc32_32(crc, value) };
+    }
     soft_fallback::sf_crc32cw(crc, value)
 }
 
 /// SSE4.2 `CRC32 r64, r64` (Castagnoli; zero-extends 32-bit result to 64 bits).
 #[must_use]
 pub extern "C" fn x86_crc32_64(crc: u64, value: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: SSE4.2 verified by CPUID.
+        return unsafe { hw_crc32_64(crc, value) };
+    }
     u64::from(soft_fallback::sf_crc32cx(crc as u32, value))
 }
 
@@ -428,12 +561,48 @@ fn f32_to_f16_bits(bits: u32, round_mode: u32) -> u16 {
     sign | (h_frac + inc)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+unsafe fn hw_vcvtph2ps(out: *mut u8, src: *const u8) {
+    use core::arch::x86_64::{_mm_cvtph_ps, _mm_loadu_si128, _mm_storeu_ps};
+    // SAFETY: Caller guarantees valid 16-byte buffers; F16C verified by CPUID.
+    unsafe {
+        let h = _mm_loadu_si128(src.cast());
+        let f = _mm_cvtph_ps(h);
+        _mm_storeu_ps(out.cast(), f);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+unsafe fn hw_vcvtps2ph(out: *mut u8, src: *const u8, imm: u32) {
+    use core::arch::x86_64::{_mm_cvtps_ph, _mm_loadu_ps, _mm_storeu_si128};
+    // SAFETY: Caller guarantees valid 16-byte buffers; F16C verified by CPUID.
+    unsafe {
+        let f = _mm_loadu_ps(src.cast());
+        let h = match imm & 7 {
+            0 => _mm_cvtps_ph::<0>(f),
+            1 => _mm_cvtps_ph::<1>(f),
+            2 => _mm_cvtps_ph::<2>(f),
+            3 => _mm_cvtps_ph::<3>(f),
+            _ => _mm_cvtps_ph::<4>(f),
+        };
+        _mm_storeu_si128(out.cast(), h);
+    }
+}
+
 /// Intel `VCVTPH2PS(src)`: converts 4 low f16 lanes to 4 f32 lanes.
 ///
 /// # Safety
 ///
 /// `out` and `src` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_vcvtph2ps(out: *mut u8, src: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: F16C verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_vcvtph2ps(out, src) };
+        return;
+    }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let v = unsafe { read_v128(src) };
     let mut res = V128::ZERO;
@@ -455,6 +624,12 @@ pub unsafe extern "C" fn x86_vcvtph2ps(out: *mut u8, src: *const u8) {
 ///
 /// `out` and `src` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_vcvtps2ph(out: *mut u8, src: *const u8, imm: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: F16C verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_vcvtps2ph(out, src, imm) };
+        return;
+    }
     let effective_rm = if (imm & 4) != 0 {
         #[cfg(target_arch = "x86_64")]
         {

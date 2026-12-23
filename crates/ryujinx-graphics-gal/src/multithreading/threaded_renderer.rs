@@ -47,6 +47,9 @@ pub struct DirectBackendHooks {
     /// already guaranteed GPU completion, bypassing the render-thread command
     /// stream and avoiding mid-frame flushes.
     pub get_buffer_data_synced: Arc<dyn Fn(BufferHandle, i32, i32) -> Vec<u8> + Send + Sync>,
+    /// Query a buffer's immutable Vulkan 64-bit device address directly on the
+    /// calling thread without flushing or synchronizing the render thread.
+    pub get_buffer_device_address: Arc<dyn Fn(BufferHandle) -> u64 + Send + Sync>,
 }
 
 /// A render-thread-backed window proxy.
@@ -112,18 +115,50 @@ impl<R: BackendRenderer + 'static> Window for ThreadedWindow<R> {
     }
 }
 
+/// Optional direct thread-safe resource-creation hooks.
+///
+/// Used by backends whose resource constructors (e.g. Vulkan `VkSampler`,
+/// `VkImage`, `VkBuffer`, `VkShaderModule`, descriptor-array wrappers) are
+/// safe to execute off the render thread without draining the command stream.
+#[allow(clippy::type_complexity)]
+pub struct DirectResourceHooks<R: BackendRenderer + 'static> {
+    /// Direct off-thread `BackendRenderer::create_texture`.
+    pub create_texture: Arc<dyn Fn(TextureCreateInfo) -> R::Texture + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_texture_sparse`.
+    pub create_texture_sparse: Arc<dyn Fn(TextureCreateInfo) -> R::Texture + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_sampler`.
+    pub create_sampler: Arc<dyn Fn(SamplerCreateInfo) -> R::Sampler + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_program`.
+    pub create_program: Arc<dyn Fn(&[ShaderSource], ShaderInfo) -> R::Program + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::load_program_binary`.
+    pub load_program_binary: Arc<dyn Fn(&[u8], bool, ShaderInfo) -> R::Program + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_image_array`.
+    pub create_image_array: Arc<dyn Fn(i32, bool) -> R::ImageArray + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_texture_array`.
+    pub create_texture_array: Arc<dyn Fn(i32, bool) -> R::TextureArray + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_buffer`.
+    pub create_buffer: Arc<dyn Fn(i32, BufferAccess) -> BufferHandle + Send + Sync>,
+    /// Direct off-thread `BackendRenderer::create_buffer_from_host_memory`.
+    pub create_buffer_from_host_memory: Arc<dyn Fn(usize, i32) -> BufferHandle + Send + Sync>,
+}
+
 /// The top-level threaded renderer proxy.
 pub struct ThreadedRenderer<R: BackendRenderer + 'static> {
     stream: Arc<BatchStream<R>>,
     pipeline: ThreadedPipeline<R>,
     window: ThreadedWindow<R>,
     hooks: Option<DirectBackendHooks>,
+    direct_resources: Option<DirectResourceHooks<R>>,
     cached_caps: OnceLock<Capabilities>,
     cached_hw_info: OnceLock<HardwareInfo>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
-    fn from_thread(thread: Arc<RenderThread<R>>, hooks: Option<DirectBackendHooks>) -> Self {
+    fn from_thread(
+        thread: Arc<RenderThread<R>>,
+        hooks: Option<DirectBackendHooks>,
+        direct_resources: Option<DirectResourceHooks<R>>,
+    ) -> Self {
         let direct_reads = hooks.is_some();
         let stream = Arc::new(BatchStream::new(thread, direct_reads));
         Self {
@@ -131,6 +166,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
             window: ThreadedWindow::with_stream(Arc::clone(&stream)),
             stream,
             hooks,
+            direct_resources,
             cached_caps: OnceLock::new(),
             cached_hw_info: OnceLock::new(),
         }
@@ -143,7 +179,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     where
         F: FnOnce() -> R + Send + 'static,
     {
-        Self::from_thread(Arc::new(RenderThread::new(factory)), None)
+        Self::from_thread(Arc::new(RenderThread::new(factory)), None, None)
     }
 
     /// Spawn the render thread taking ownership of an already-constructed `Send`
@@ -153,7 +189,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     where
         R: Send + 'static,
     {
-        Self::from_thread(Arc::new(RenderThread::from_existing(renderer)), None)
+        Self::from_thread(Arc::new(RenderThread::from_existing(renderer)), None, None)
     }
 
     /// Spawn the render thread taking ownership of `renderer` with optional
@@ -164,7 +200,25 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
     where
         R: Send + 'static,
     {
-        Self::from_thread(Arc::new(RenderThread::from_existing(renderer)), hooks)
+        Self::from_thread(Arc::new(RenderThread::from_existing(renderer)), hooks, None)
+    }
+
+    /// Spawn the render thread taking ownership of `renderer` with both direct
+    /// synchronization hooks and direct off-thread resource-creation hooks.
+    #[must_use]
+    pub fn from_existing_with_direct(
+        renderer: R,
+        hooks: Option<DirectBackendHooks>,
+        direct_resources: Option<DirectResourceHooks<R>>,
+    ) -> Self
+    where
+        R: Send + 'static,
+    {
+        Self::from_thread(
+            Arc::new(RenderThread::from_existing(renderer)),
+            hooks,
+            direct_resources,
+        )
     }
 
     /// Spawn the render thread with a fallible `factory`, returning its error
@@ -179,7 +233,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
         E: Send + 'static,
     {
         let thread = Arc::new(RenderThread::try_new(factory)?);
-        Ok(Self::from_thread(thread, None))
+        Ok(Self::from_thread(thread, None, None))
     }
 
     /// The render thread handle (for direct command submission / shutdown).
@@ -240,38 +294,60 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
 
     fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture {
         let (width, height) = (info.width, info.height);
-        let backend = self.stream.invoke(move |r| r.create_texture(info));
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_texture)(info)
+        } else {
+            self.stream.invoke(move |r| r.create_texture(info))
+        };
         ThreadedTexture::with_stream(Arc::new(backend), Arc::clone(&self.stream), width, height)
     }
 
     fn create_texture_sparse(&self, info: TextureCreateInfo) -> Self::Texture {
         let (width, height) = (info.width, info.height);
-        let backend = self.stream.invoke(move |r| r.create_texture_sparse(info));
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_texture_sparse)(info)
+        } else {
+            self.stream.invoke(move |r| r.create_texture_sparse(info))
+        };
         ThreadedTexture::with_stream(Arc::new(backend), Arc::clone(&self.stream), width, height)
     }
 
     fn create_sampler(&self, info: SamplerCreateInfo) -> Self::Sampler {
-        let backend = self.stream.invoke(move |r| r.create_sampler(info));
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_sampler)(info)
+        } else {
+            self.stream.invoke(move |r| r.create_sampler(info))
+        };
         ThreadedSampler::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
 
     fn create_program(&self, shaders: &[ShaderSource], info: ShaderInfo) -> Self::Program {
-        let owned = shaders.to_vec();
-        let backend = self.stream.invoke(move |r| r.create_program(&owned, info));
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_program)(shaders, info)
+        } else {
+            let owned = shaders.to_vec();
+            self.stream.invoke(move |r| r.create_program(&owned, info))
+        };
         ThreadedProgram::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
 
     fn create_image_array(&self, size: i32, is_buffer: bool) -> Self::ImageArray {
-        let backend = self
-            .stream
-            .invoke(move |r| r.create_image_array(size, is_buffer));
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_image_array)(size, is_buffer)
+        } else {
+            self.stream
+                .invoke(move |r| r.create_image_array(size, is_buffer))
+        };
         ThreadedImageArray::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
 
     fn create_texture_array(&self, size: i32, is_buffer: bool) -> Self::TextureArray {
-        let backend = self
-            .stream
-            .invoke(move |r| r.create_texture_array(size, is_buffer));
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.create_texture_array)(size, is_buffer)
+        } else {
+            self.stream
+                .invoke(move |r| r.create_texture_array(size, is_buffer))
+        };
         ThreadedTextureArray::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
 
@@ -297,10 +373,13 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         has_fragment_shader: bool,
         info: ShaderInfo,
     ) -> Self::Program {
-        let owned = program_binary.to_vec();
-        let backend = self
-            .stream
-            .invoke(move |r| r.load_program_binary(&owned, has_fragment_shader, info));
+        let backend = if let Some(ref direct) = self.direct_resources {
+            (direct.load_program_binary)(program_binary, has_fragment_shader, info)
+        } else {
+            let owned = program_binary.to_vec();
+            self.stream
+                .invoke(move |r| r.load_program_binary(&owned, has_fragment_shader, info))
+        };
         ThreadedProgram::with_stream(Arc::new(backend), Arc::clone(&self.stream))
     }
 
@@ -331,11 +410,20 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
     }
 
     fn get_buffer_device_address(&self, buffer: BufferHandle) -> u64 {
+        if let Some(ref hooks) = self.hooks {
+            let addr = (hooks.get_buffer_device_address)(buffer);
+            if addr != 0 {
+                return addr;
+            }
+        }
         self.stream
             .invoke(move |r| r.get_buffer_device_address(buffer))
     }
 
     fn create_buffer_from_host_memory(&self, host_ptr: usize, size: i32) -> BufferHandle {
+        if let Some(ref direct) = self.direct_resources {
+            return (direct.create_buffer_from_host_memory)(host_ptr, size);
+        }
         self.stream
             .invoke(move |r| r.create_buffer_from_host_memory(host_ptr, size))
     }
@@ -350,6 +438,10 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
 
     fn flush_commands(&self) {
         self.stream.flush();
+    }
+
+    fn dump_diag_stats(&self) {
+        self.stream.invoke(|r| r.dump_diag_stats());
     }
 
     // -- Lifecycle hooks --
@@ -390,6 +482,9 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
     // -- Buffers --
 
     fn create_buffer(&self, size: i32, access: BufferAccess) -> BufferHandle {
+        if let Some(ref direct) = self.direct_resources {
+            return (direct.create_buffer)(size, access);
+        }
         self.stream.invoke(move |r| r.create_buffer(size, access))
     }
 
@@ -398,6 +493,15 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
     #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
     fn create_buffer_from_host(&self, pointer: *const u8, size: i32) -> BufferHandle {
         let len = usize::try_from(size).unwrap_or(0);
+        if let Some(ref direct) = self.direct_resources {
+            let handle = (direct.create_buffer)(size, BufferAccess::DEFAULT);
+            if len > 0 && !pointer.is_null() {
+                // SAFETY: the caller guarantees `pointer` is valid for `len` bytes.
+                let slice = unsafe { std::slice::from_raw_parts(pointer, len) };
+                self.set_buffer_data(handle, 0, slice);
+            }
+            return handle;
+        }
         let data = if len > 0 && !pointer.is_null() {
             // SAFETY: the caller guarantees `pointer` is valid for `len` bytes.
             unsafe { std::slice::from_raw_parts(pointer, len) }.to_vec()

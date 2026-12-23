@@ -3205,6 +3205,46 @@ impl IpcService for GsvVideoDecoderSession {
             //     -> 32 bytes (rep_w=9: Result + 16B syncpt fence).
             314 => {
                 let out = if let Some(h) = read_u32(ctx.input, 0).filter(|&v| v != 0) {
+                    // Honor incoming GPU `pre_fence` (`ctx.input[4..12]` = `(syncpt_id, threshold)`)
+                    // so the video decoder never overwrites a display/compositor surface
+                    // while the GPU is still sampling it.
+                    let pre_sp = read_u32(ctx.input, 4).unwrap_or(u32::MAX);
+                    let pre_thresh = read_u32(ctx.input, 8).unwrap_or(0);
+                    if pre_sp < 512 && pre_thresh != 0 {
+                        if let Some(sp) = self
+                            .state
+                            .bridge
+                            .as_ref()
+                            .and_then(|b| b.syncpoints.as_ref())
+                        {
+                            let sp_idx = pre_sp as usize;
+                            if sp.wait(sp_idx, pre_thresh)
+                                == crate::services::syncpoints::WaitResult::Pending
+                            {
+                                let pair = Arc::new((Mutex::new(false), Condvar::new()));
+                                let pair_cb = Arc::clone(&pair);
+                                if let Some(waiter) = sp.register_callback(
+                                    sp_idx,
+                                    pre_thresh,
+                                    Box::new(move || {
+                                        *pair_cb.0.lock() = true;
+                                        pair_cb.1.notify_all();
+                                    }),
+                                ) {
+                                    let mut done = pair.0.lock();
+                                    if !*done {
+                                        let _ = pair.1.wait_for(
+                                            &mut done,
+                                            std::time::Duration::from_millis(25),
+                                        );
+                                    }
+                                    if !*done {
+                                        sp.unregister_callback(sp_idx, waiter);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !self.bound_frames.contains(&h) {
                         self.bound_frames.push(h);
                     }
@@ -3266,7 +3306,7 @@ impl IpcService for GsvVideoDecoderSession {
                         let len = usize::try_from(buf.size).unwrap_or(0).min(16 * 1024 * 1024);
                         mem.read(buf.address, len)
                     }
-                    _ => Vec::new(),
+                    _ => ctx.request.send_data.first().cloned().unwrap_or_default(),
                 };
                 self.packets_received = self.packets_received.saturating_add(1);
                 let queued_before = self
@@ -3313,7 +3353,21 @@ impl IpcService for GsvVideoDecoderSession {
             //   +0x18: u64 timestamp_us (microseconds), +0x20: u8 flag.
             213 => {
                 let completed = if let Some((ref shared, _)) = self.worker {
-                    let popped = shared.inner.lock().completed_frames.pop_front();
+                    let popped = {
+                        let mut st = shared.inner.lock();
+                        if st.completed_frames.is_empty()
+                            && !st.pending_packets.is_empty()
+                            && !st.eos_reached
+                        {
+                            // Wait briefly for the background FFmpeg decode thread
+                            // to produce the real decoded frame instead of returning
+                            // a stale fabricated PTS/surface pair.
+                            let _ = shared
+                                .cvar
+                                .wait_for(&mut st, std::time::Duration::from_millis(40));
+                        }
+                        st.completed_frames.pop_front()
+                    };
                     if let Some(done) = popped {
                         done
                     } else {

@@ -446,7 +446,10 @@ fn dispatch(
     } else if op == Instruction::FLOOR.opcode() {
         gen_unary_fp(ctx, inst, sources, Module::glsl_floor)
     } else if op == Instruction::FUSED_MULTIPLY_ADD.opcode() {
-        gen_ternary_fp(ctx, inst, sources, force_precise, Module::glsl_fma)
+        // `GLSL.std.450 Fma` is already a single-rounding fused multiply-add;
+        // skipping redundant `NoContraction` lets Intel IGC / AMD ACO / NVIDIA
+        // fold `.sat`/sign modifiers and schedule FMA freely without precision loss.
+        gen_ternary_fp_unconstrained(ctx, inst, sources, Module::glsl_fma)
     } else if op == Instruction::GROUP_MEMORY_BARRIER.opcode() {
         let u32_ty = ctx.type_u32();
         let scope = ctx
@@ -484,14 +487,7 @@ fn dispatch(
     } else if op == Instruction::LOOP_CONTINUE.opcode() {
         gen_loop_continue(ctx)
     } else if op == Instruction::MAXIMUM.opcode() {
-        gen_binary(
-            ctx,
-            inst,
-            sources,
-            force_precise,
-            Module::glsl_n_max,
-            Module::glsl_s_max,
-        )
+        gen_binary_unconstrained(ctx, inst, sources, Module::glsl_n_max, Module::glsl_s_max)
     } else if op == Instruction::MAXIMUM_U32.opcode() {
         gen_binary_u32(ctx, sources, Module::glsl_u_max)
     } else if op == Instruction::MEMORY_BARRIER.opcode() {
@@ -505,14 +501,7 @@ fn dispatch(
             .expect("memory_barrier");
         OperationResult::INVALID
     } else if op == Instruction::MINIMUM.opcode() {
-        gen_binary(
-            ctx,
-            inst,
-            sources,
-            force_precise,
-            Module::glsl_n_min,
-            Module::glsl_s_min,
-        )
+        gen_binary_unconstrained(ctx, inst, sources, Module::glsl_n_min, Module::glsl_s_min)
     } else if op == Instruction::MINIMUM_U32.opcode() {
         gen_binary_u32(ctx, sources, Module::glsl_u_min)
     } else if op == Instruction::MODULO.opcode() {
@@ -822,21 +811,73 @@ fn gen_binary_bool(
 /// Using `NMin`/`NMax` instead of `GLSL.std.450 FClamp` avoids Intel Windows
 /// Vulkan driver miscompilations of `OpFClamp` AND matches Maxwell `.SAT`
 /// IEEE-754 `minNum`/`maxNum` semantics (`saturate(NaN) == 0.0`).
+fn gen_binary_unconstrained(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    emit_f: BinaryFn,
+    emit_i: BinaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let b = ctx.get_fp64(sources[1]);
+        let rt = ctx.type_fp64();
+        let r = emit_f(&mut ctx.module, rt, a, b).expect("binary");
+        OperationResult::new(AggregateType::FP64, r)
+    } else if inst.contains(Instruction::FP32) {
+        let a = ctx.get_fp32(sources[0]);
+        let b = ctx.get_fp32(sources[1]);
+        let rt = ctx.type_fp32();
+        let r = emit_f(&mut ctx.module, rt, a, b).expect("binary");
+        OperationResult::new(AggregateType::FP32, r)
+    } else {
+        let a = ctx.get_s32(sources[0]);
+        let b = ctx.get_s32(sources[1]);
+        let rt = ctx.type_s32();
+        OperationResult::new(
+            AggregateType::S32,
+            emit_i(&mut ctx.module, rt, a, b).expect("binary"),
+        )
+    }
+}
+
+fn gen_ternary_fp_unconstrained(
+    ctx: &mut CodeGenContext<'_>,
+    inst: Instruction,
+    sources: &[NodeId],
+    emit_f: TernaryFn,
+) -> OperationResult {
+    if inst.contains(Instruction::FP64) {
+        let a = ctx.get_fp64(sources[0]);
+        let b = ctx.get_fp64(sources[1]);
+        let c = ctx.get_fp64(sources[2]);
+        let rt = ctx.type_fp64();
+        let r = emit_f(&mut ctx.module, rt, a, b, c).expect("ternary_fp");
+        OperationResult::new(AggregateType::FP64, r)
+    } else {
+        let a = ctx.get_fp32(sources[0]);
+        let b = ctx.get_fp32(sources[1]);
+        let c = ctx.get_fp32(sources[2]);
+        let rt = ctx.type_fp32();
+        let r = emit_f(&mut ctx.module, rt, a, b, c).expect("ternary_fp");
+        OperationResult::new(AggregateType::FP32, r)
+    }
+}
+
 fn gen_clamp(
     ctx: &mut CodeGenContext<'_>,
     inst: Instruction,
     sources: &[NodeId],
     force_precise: bool,
 ) -> OperationResult {
+    let _ = force_precise;
     if inst.contains(Instruction::FP64) {
         let a = ctx.get_fp64(sources[0]);
         let lo = ctx.get_fp64(sources[1]);
         let hi = ctx.get_fp64(sources[2]);
         let rt = ctx.type_fp64();
         let clamped_lo = ctx.module.glsl_n_max(rt, a, lo).expect("n_max");
-        maybe_no_contraction(ctx, clamped_lo, force_precise);
         let r = ctx.module.glsl_n_min(rt, clamped_lo, hi).expect("n_min");
-        maybe_no_contraction(ctx, r, force_precise);
         OperationResult::new(AggregateType::FP64, r)
     } else if inst.contains(Instruction::FP32) {
         let a = ctx.get_fp32(sources[0]);
@@ -844,9 +885,7 @@ fn gen_clamp(
         let hi = ctx.get_fp32(sources[2]);
         let rt = ctx.type_fp32();
         let clamped_lo = ctx.module.glsl_n_max(rt, a, lo).expect("n_max");
-        maybe_no_contraction(ctx, clamped_lo, force_precise);
         let r = ctx.module.glsl_n_min(rt, clamped_lo, hi).expect("n_min");
-        maybe_no_contraction(ctx, r, force_precise);
         OperationResult::new(AggregateType::FP32, r)
     } else {
         let a = ctx.get_s32(sources[0]);
@@ -908,6 +947,7 @@ fn gen_ternary(
     }
 }
 
+#[allow(dead_code)]
 fn gen_ternary_fp(
     ctx: &mut CodeGenContext<'_>,
     inst: Instruction,

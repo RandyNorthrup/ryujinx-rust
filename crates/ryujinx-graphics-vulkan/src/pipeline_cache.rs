@@ -97,7 +97,7 @@ impl PipelineLayoutKey {
     pub fn from_resource_layout(layout: &ResourceLayout) -> Self {
         if !layout.set_usages.is_empty() {
             let mut sets = Vec::with_capacity(layout.set_usages.len());
-            for set in &layout.set_usages {
+            for (set_idx, set) in layout.set_usages.iter().enumerate() {
                 let mut bindings: Vec<BindingSpec> = Vec::new();
                 for usage in &set.usages {
                     let Ok(binding) = u32::try_from(usage.binding) else {
@@ -105,7 +105,14 @@ impl PipelineLayoutKey {
                     };
                     let count = u32::try_from(usage.array_length).unwrap_or(1).max(1);
                     let ty = resource_type_to_vk(usage.resource_type);
-                    let stages = resource_stages_to_vk(usage.stages);
+                    // Normalize Set 4+ bindless array stage masks to `ALL` so
+                    // Vertex+Fragment, Fragment-only, and Compute shaders share
+                    // identical `VkDescriptorSetLayout` handles and persistent sets.
+                    let stages = if set_idx >= 4 {
+                        vk::ShaderStageFlags::ALL
+                    } else {
+                        resource_stages_to_vk(usage.stages)
+                    };
                     if let Some(existing) = bindings.iter_mut().find(|b| b.binding == binding) {
                         existing.stage_flags_raw |= stages.as_raw();
                         existing.count = existing.count.max(count);
@@ -119,7 +126,7 @@ impl PipelineLayoutKey {
             return Self { sets };
         }
         let mut sets = Vec::with_capacity(layout.sets.len());
-        for set in &layout.sets {
+        for (set_idx, set) in layout.sets.iter().enumerate() {
             let mut bindings: Vec<BindingSpec> = Vec::new();
             for desc in &set.descriptors {
                 let Ok(binding) = u32::try_from(desc.binding) else {
@@ -127,7 +134,11 @@ impl PipelineLayoutKey {
                 };
                 let count = u32::try_from(desc.count).unwrap_or(1).max(1);
                 let ty = resource_type_to_vk(desc.resource_type);
-                let stages = resource_stages_to_vk(desc.stages);
+                let stages = if set_idx >= 4 {
+                    vk::ShaderStageFlags::ALL
+                } else {
+                    resource_stages_to_vk(desc.stages)
+                };
                 if let Some(existing) = bindings.iter_mut().find(|b| b.binding == binding) {
                     existing.stage_flags_raw |= stages.as_raw();
                     existing.count = existing.count.max(count);
@@ -164,18 +175,81 @@ pub struct PipelineLayoutEntry {
     pub pipeline_layout: vk::PipelineLayout,
 }
 
+/// Per-stage/per-set non-`UPDATE_AFTER_BIND` descriptor ceilings.
+///
+/// Derived from `VkPhysicalDeviceLimits` and capped to standard pool friendly
+/// bounds for inline sets `0..=3` so inline descriptor arrays stay eligible for
+/// persistent pools.
+#[derive(Clone, Copy, Debug)]
+pub struct NonUabDescriptorLimits {
+    /// Max non-UAB samplers per set/stage.
+    pub samplers: u32,
+    /// Max non-UAB sampled images / texel buffers per set/stage.
+    pub sampled_images: u32,
+    /// Max non-UAB storage images / storage texel buffers per set/stage.
+    pub storage_images: u32,
+    /// Max non-UAB uniform buffers per set/stage.
+    pub ubos: u32,
+    /// Max non-UAB storage buffers per set/stage.
+    pub ssbos: u32,
+}
+
+impl NonUabDescriptorLimits {
+    /// Conservative Vulkan 1.0 baseline limits (used for Set 4+ bindless arrays
+    /// so large arrays still receive `UPDATE_AFTER_BIND` + `VARIABLE_DESCRIPTOR_COUNT`).
+    pub const CONSERVATIVE: Self = Self {
+        samplers: 16,
+        sampled_images: 16,
+        storage_images: 8,
+        ubos: 12,
+        ssbos: 8,
+    };
+
+    /// Derive inline non-UAB limits from `VkPhysicalDeviceLimits`, bounded to
+    /// `256` descriptors per type so standard descriptor pools stay compact.
+    #[must_use]
+    pub fn from_vk_limits(limits: &vk::PhysicalDeviceLimits) -> Self {
+        const INLINE_CAP: u32 = 256;
+        Self {
+            samplers: limits
+                .max_per_stage_descriptor_samplers
+                .min(limits.max_descriptor_set_samplers)
+                .clamp(16, INLINE_CAP),
+            sampled_images: limits
+                .max_per_stage_descriptor_sampled_images
+                .min(limits.max_descriptor_set_sampled_images)
+                .clamp(16, INLINE_CAP),
+            storage_images: limits
+                .max_per_stage_descriptor_storage_images
+                .min(limits.max_descriptor_set_storage_images)
+                .clamp(8, INLINE_CAP),
+            ubos: limits
+                .max_per_stage_descriptor_uniform_buffers
+                .min(limits.max_descriptor_set_uniform_buffers)
+                .clamp(12, INLINE_CAP),
+            ssbos: limits
+                .max_per_stage_descriptor_storage_buffers
+                .min(limits.max_descriptor_set_storage_buffers)
+                .clamp(8, INLINE_CAP),
+        }
+    }
+}
+
 /// Cache of `VkDescriptorSetLayout` and `VkPipelineLayout` objects.
 #[derive(Default)]
 pub struct PipelineLayoutCache {
-    set_layouts: HashMap<(bool, bool, Vec<BindingSpec>), vk::DescriptorSetLayout>,
+    set_layouts: HashMap<(bool, bool, bool, Vec<BindingSpec>), vk::DescriptorSetLayout>,
     pipeline_layouts: HashMap<PipelineLayoutKey, Arc<PipelineLayoutEntry>>,
 }
 
-/// Returns `true` if `bindings` exceed conservative non-`UPDATE_AFTER_BIND`
-/// per-stage descriptor limits, so the layout must use an `UPDATE_AFTER_BIND`
-/// descriptor pool. Small arrays stay in regular pools to preserve the finite
-/// device-global `maxUpdateAfterBindDescriptorsInAllPools` heap (1M on Intel).
-fn bindings_exceed_non_uab_limits(bindings: &[BindingSpec]) -> bool {
+/// Returns `true` if `bindings` exceed `limits`, so the layout must use an
+/// `UPDATE_AFTER_BIND` descriptor pool. Small arrays stay in regular pools to
+/// preserve the finite device-global `maxUpdateAfterBindDescriptorsInAllPools`
+/// heap (1M on Intel) and keep inline sets eligible for cross-frame caching.
+fn bindings_exceed_non_uab_limits(
+    bindings: &[BindingSpec],
+    limits: NonUabDescriptorLimits,
+) -> bool {
     let mut samplers = 0u32;
     let mut sampled_images = 0u32;
     let mut storage_images = 0u32;
@@ -206,7 +280,11 @@ fn bindings_exceed_non_uab_limits(bindings: &[BindingSpec]) -> bool {
             _ => {}
         }
     }
-    samplers > 16 || sampled_images > 16 || storage_images > 8 || ubos > 12 || ssbos > 8
+    samplers > limits.samplers
+        || sampled_images > limits.sampled_images
+        || storage_images > limits.storage_images
+        || ubos > limits.ubos
+        || ssbos > limits.ssbos
 }
 
 impl PipelineLayoutCache {
@@ -215,6 +293,7 @@ impl PipelineLayoutCache {
     /// # Errors
     ///
     /// Returns [`VulkanError`] if layout creation fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn get_or_create(
         &mut self,
         device: &ash::Device,
@@ -223,6 +302,7 @@ impl PipelineLayoutCache {
         partially_bound_supported: bool,
         variable_count_supported: bool,
         max_push_descriptors: u32,
+        inline_non_uab_limits: NonUabDescriptorLimits,
     ) -> Result<Arc<PipelineLayoutEntry>, VulkanError> {
         if let Some(entry) = self.pipeline_layouts.get(&key) {
             return Ok(Arc::clone(entry));
@@ -234,9 +314,14 @@ impl PipelineLayoutCache {
         let mut set0_is_push_descriptor = false;
         for (set_idx, bindings) in key.sets.iter().enumerate() {
             let has_array = bindings.iter().any(|b| b.count > 1);
+            let non_uab_limits = if set_idx < 4 {
+                inline_non_uab_limits
+            } else {
+                NonUabDescriptorLimits::CONSERVATIVE
+            };
             let use_uab = update_after_bind_supported
                 && has_array
-                && bindings_exceed_non_uab_limits(bindings);
+                && bindings_exceed_non_uab_limits(bindings, non_uab_limits);
             let use_var = set_idx >= 4
                 && use_uab
                 && variable_count_supported
@@ -266,7 +351,7 @@ impl PipelineLayoutCache {
             }
             set_update_after_bind.push(use_uab);
             set_variable_count.push(use_var);
-            let cache_key = (use_push, use_var, bindings.clone());
+            let cache_key = (use_push, use_uab, use_var, bindings.clone());
             let dsl = if let Some(&existing) = self.set_layouts.get(&cache_key) {
                 existing
             } else {
@@ -1078,13 +1163,22 @@ impl PipelineCacheStore {
             .back(key.stencil_back.to_vk());
 
         let color_count = usize::from(key.render_pass_key.color_count).min(MAX_COLOR_ATTACHMENTS);
+        let dual_src_ok = device.dual_src_blend_supported();
         let mut blend_attachments = Vec::with_capacity(color_count);
         for i in 0..color_count {
-            let att = if !device.independent_blend_supported() && i > 0 {
+            let mut att = if !device.independent_blend_supported() && i > 0 {
                 key.color_blends[0].to_vk()
             } else {
                 key.color_blends[i].to_vk()
             };
+            // Prevent `VUID-VkPipelineColorBlendStateCreateInfo-pAttachments-00605`:
+            // dual-source blend factors (`SRC1_*`) are illegal on attachment indices
+            // `>= maxFragmentDualSrcAttachments` (1 on virtually all GPUs) or when
+            // `dualSrcBlend` is unavailable, which previously caused subpixel font/UI
+            // pipelines to fail compilation and permanently drop draws.
+            if !dual_src_ok || i >= 1 {
+                sanitize_dual_src_attachment(&mut att);
+            }
             blend_attachments.push(att);
         }
         let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
@@ -1665,13 +1759,17 @@ impl PipelineCacheStore {
                 .alpha_to_one_enable(key.alpha_to_one_enable && device.alpha_to_one_supported());
             let color_count =
                 usize::from(key.render_pass_key.color_count).min(MAX_COLOR_ATTACHMENTS);
+            let dual_src_ok = device.dual_src_blend_supported();
             let mut blend_attachments = Vec::with_capacity(color_count);
             for i in 0..color_count {
-                let att = if !device.independent_blend_supported() && i > 0 {
+                let mut att = if !device.independent_blend_supported() && i > 0 {
                     key.color_blends[0].to_vk()
                 } else {
                     key.color_blends[i].to_vk()
                 };
+                if !dual_src_ok || i >= 1 {
+                    sanitize_dual_src_attachment(&mut att);
+                }
                 blend_attachments.push(att);
             }
             let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
@@ -1772,6 +1870,12 @@ impl PipelineCacheStore {
         let info = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(key.pipeline_layout)];
+        let perf_on = ryujinx_common::performance_counter::perf_prof::enabled();
+        let diag_on = {
+            static DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *DIAG.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+        };
+        let t0 = (perf_on || diag_on).then(std::time::Instant::now);
         // SAFETY: `module` and `key.pipeline_layout` are live.
         let pipeline = unsafe {
             device
@@ -1785,6 +1889,20 @@ impl PipelineCacheStore {
                 key.program_id
             )
         })?[0];
+        if let Some(t0) = t0 {
+            let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            if perf_on {
+                ryujinx_common::performance_counter::perf_prof::record_vk_pso_compile(elapsed_ns);
+            }
+            if diag_on && elapsed_ns >= 50_000_000 {
+                #[allow(clippy::cast_precision_loss)]
+                let duration_ms = elapsed_ns as f64 / 1e6;
+                eprintln!(
+                    "[diag-comp-pso] prog_id={} ms={duration_ms:.1}",
+                    key.program_id
+                );
+            }
+        }
 
         if pipeline == vk::Pipeline::null() {
             return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
@@ -1793,6 +1911,29 @@ impl PipelineCacheStore {
         self.compute.insert(key, pipeline);
         device.record_pipeline_compiled();
         Ok(pipeline)
+    }
+
+    /// Returns whether a compute `VkPipeline` for `key` is already cached.
+    #[must_use]
+    pub fn contains_compute(&self, key: ComputePipelineKey) -> bool {
+        self.compute.contains_key(&key)
+    }
+
+    /// Inserts a compute `VkPipeline` pre-compiled off-lock during disk shader
+    /// cache loading, returning `Some(duplicate)` if another thread already
+    /// populated the entry so the caller can destroy the duplicate handle.
+    pub fn insert_prewarmed_compute(
+        &mut self,
+        key: ComputePipelineKey,
+        pipeline: vk::Pipeline,
+    ) -> Option<vk::Pipeline> {
+        match self.compute.entry(key) {
+            std::collections::hash_map::Entry::Occupied(_) => Some(pipeline),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(pipeline);
+                None
+            }
+        }
     }
 
     /// Evict all cached graphics and compute pipelines referencing `program_id`
@@ -1935,6 +2076,29 @@ impl PipelineCacheStore {
             unsafe { dev.destroy_pipeline(pipe, None) };
         }
     }
+}
+
+/// Replace dual-source blend factors (`SRC1_*`) with single-source equivalents
+/// when dual-source blending is unsupported or disallowed for attachment `i >= 1`.
+#[inline]
+const fn sanitize_dual_src_factor(factor: vk::BlendFactor) -> vk::BlendFactor {
+    match factor {
+        vk::BlendFactor::SRC1_COLOR => vk::BlendFactor::SRC_COLOR,
+        vk::BlendFactor::ONE_MINUS_SRC1_COLOR => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        vk::BlendFactor::SRC1_ALPHA => vk::BlendFactor::SRC_ALPHA,
+        vk::BlendFactor::ONE_MINUS_SRC1_ALPHA => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        other => other,
+    }
+}
+
+/// Sanitize a color blend attachment so it never references `SRC1_*` factors
+/// when dual-source blending is unavailable or disallowed for that attachment.
+#[inline]
+const fn sanitize_dual_src_attachment(att: &mut vk::PipelineColorBlendAttachmentState) {
+    att.src_color_blend_factor = sanitize_dual_src_factor(att.src_color_blend_factor);
+    att.dst_color_blend_factor = sanitize_dual_src_factor(att.dst_color_blend_factor);
+    att.src_alpha_blend_factor = sanitize_dual_src_factor(att.src_alpha_blend_factor);
+    att.dst_alpha_blend_factor = sanitize_dual_src_factor(att.dst_alpha_blend_factor);
 }
 
 /// Convert a GAL [`ShaderStage`] to its Vulkan stage flag.
@@ -2255,6 +2419,7 @@ mod tests {
                 false,
                 false,
                 0,
+                crate::pipeline_cache::NonUabDescriptorLimits::CONSERVATIVE,
             )
             .unwrap();
         let mut color_formats = [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS];
@@ -2391,6 +2556,7 @@ mod tests {
                 false,
                 false,
                 0,
+                crate::pipeline_cache::NonUabDescriptorLimits::CONSERVATIVE,
             )
             .expect("empty layout");
         let mut color_formats = [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS];

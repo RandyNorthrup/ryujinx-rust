@@ -140,7 +140,10 @@ fn decode_ampere_pass(
         loop {
             while let Some(curr) = work_queue.pop_front() {
                 if order.len() >= MAX_DECODED_BLOCKS {
-                    gpu_accessor.log("Ampere shader decoder hit block limit; truncating decode.");
+                    gpu_accessor.log(&format!(
+                        "Ampere shader decoder hit block limit (start={start_address:#x}, curr={:#x}); truncating decode.",
+                        arena[curr].address
+                    ));
                     work_queue.clear();
                     break;
                 }
@@ -168,7 +171,7 @@ fn decode_ampere_pass(
                     }
                 }
 
-                fill_block_ampere(
+                let terminated_by_zeros = fill_block_ampere(
                     definitions,
                     gpu_accessor,
                     &mut context,
@@ -187,22 +190,29 @@ fn decode_ampere_pass(
 
                     if last_opcode == ampere_opcodes::CALL && !jump_call {
                         let target = ampere_target(&last_op);
-                        enqueue_function(&mut functions_visited, &mut functions_queue, target);
-                        if let Some(func) = functions_visited.get_mut(&target) {
-                            func.add_caller(current_addr);
+                        if target <= 4 * 1024 * 1024 {
+                            enqueue_function(&mut functions_visited, &mut functions_queue, target);
+                            if let Some(func) = functions_visited.get_mut(&target) {
+                                func.add_caller(current_addr);
+                            }
                         }
                     } else if last_opcode == ampere_opcodes::BRA || jump_call {
                         let target_addr = ampere_target(&last_op);
-                        let succ =
-                            get_block(&mut arena, &mut work_queue, &mut visited, target_addr);
-                        arena[curr].successors.push(succ);
-                        arena[succ].predecessors.push(curr);
+                        if target_addr <= 4 * 1024 * 1024 {
+                            let succ =
+                                get_block(&mut arena, &mut work_queue, &mut visited, target_addr);
+                            arena[curr].successors.push(succ);
+                            arena[succ].predecessors.push(curr);
+                        }
                     }
 
                     let uncond_jump_call = jump_call
                         && last.pred() == register_consts::PREDICATE_TRUE_INDEX
                         && !last.pred_inv();
-                    if !is_unconditional_branch(&last_op) && !uncond_jump_call {
+                    if !terminated_by_zeros
+                        && !is_unconditional_branch(&last_op)
+                        && !uncond_jump_call
+                    {
                         let end_addr = arena[curr].end_address;
                         let succ = get_block(&mut arena, &mut work_queue, &mut visited, end_addr);
                         arena[curr].successors.insert(0, succ);
@@ -272,9 +282,10 @@ fn fill_block_ampere(
     block: &mut Block,
     limit_address: u64,
     start_address: u64,
-) {
+) -> bool {
     let mut address = block.address;
     let mut consecutive_zeros = 0u32;
+    let mut terminated_by_zeros = false;
 
     loop {
         if address.saturating_add(AMPERE_INST_SIZE - 1) >= limit_address
@@ -286,6 +297,7 @@ fn fill_block_ampere(
         let words =
             gpu_accessor.get_code(start_address.wrapping_add(address), AMPERE_INST_SIZE as i32);
         if words.len() < 2 {
+            terminated_by_zeros = true;
             break;
         }
 
@@ -294,6 +306,9 @@ fn fill_block_ampere(
         if lo == 0 && hi == 0 {
             consecutive_zeros += 1;
             if consecutive_zeros >= 8 {
+                let pop_n = (consecutive_zeros as usize - 1).min(block.op_codes.len());
+                block.op_codes.truncate(block.op_codes.len() - pop_n);
+                terminated_by_zeros = true;
                 break;
             }
         } else {
@@ -379,6 +394,7 @@ fn fill_block_ampere(
     }
 
     block.end_address = address;
+    terminated_by_zeros
 }
 
 struct BrxTableAmpere {
@@ -454,6 +470,7 @@ fn find_brx_targets_ampere(
         }
 
         while table.base + table.entry * 4 + 4 <= table_end {
+            const MAX_BRX_TARGET_OFFSET: u64 = 4 * 1024 * 1024;
             let entry_word = context.constant_buffer_1_read(table.base + table.entry * 4) as i32;
             let target = next.wrapping_add(i64::from(entry_word));
             table.entry += 1;
@@ -463,15 +480,17 @@ fn find_brx_targets_ampere(
             }
 
             if target < 0
+                || (target as u64) > MAX_BRX_TARGET_OFFSET
                 || (target as u64) % AMPERE_INST_SIZE != 0
-                || gpu_accessor
-                    .get_code(
-                        start_address.wrapping_add(target as u64),
-                        AMPERE_INST_SIZE as i32,
-                    )
-                    .len()
-                    < 2
             {
+                table.ended = true;
+                break;
+            }
+            let target_words = gpu_accessor.get_code(
+                start_address.wrapping_add(target as u64),
+                AMPERE_INST_SIZE as i32,
+            );
+            if target_words.len() < 2 || (target_words[0] == 0 && target_words[1] == 0) {
                 table.ended = true;
                 break;
             }

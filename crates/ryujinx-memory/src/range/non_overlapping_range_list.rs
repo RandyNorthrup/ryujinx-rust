@@ -176,6 +176,15 @@ impl<T: NonOverlappingRange> NonOverlappingRangeList<T> {
             .map(f)
     }
 
+    /// Visit every item in sorted order while holding the shared read lock
+    /// without allocating or cloning a `Vec<T>`.
+    pub fn for_each(&self, mut f: impl FnMut(&T)) {
+        let items = self.items.read();
+        for item in items.iter() {
+            f(item);
+        }
+    }
+
     /// Get a snapshot of all items.
     #[must_use]
     pub fn to_vec(&self) -> Vec<T> {

@@ -245,19 +245,46 @@ impl<R: Renderer + 'static> TwodClass<R> {
         // (depth formats cannot be blit between).
         let src_depth_alias = src_copy_texture.format == dst_copy_texture.format;
 
-        let src_texture = texture_cache.find_or_create_texture_for_copy(
-            memory,
-            &src_copy_texture,
-            CopyTextureParams {
-                offset,
-                format_info: src_format,
-                depth_alias: src_depth_alias,
-                should_create: !can_direct_copy,
-                prefer_scaling: false,
-                size_hint_width: src_x2,
-            },
-        );
+        let diag_twod_t0 = {
+            static TWOD_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            (*TWOD_DIAG.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some()))
+                .then(std::time::Instant::now)
+        };
+        let mut bitwise_same_bpp = false;
+        let src_texture = texture_cache
+            .find_or_create_texture_for_copy(
+                memory,
+                &src_copy_texture,
+                CopyTextureParams {
+                    offset,
+                    format_info: src_format,
+                    depth_alias: src_depth_alias,
+                    should_create: !can_direct_copy,
+                    prefer_scaling: false,
+                    size_hint_width: src_x2,
+                    skip_sync: false,
+                },
+            )
+            .or_else(|| {
+                if can_direct_copy && src_copy_texture.format == dst_copy_texture.format {
+                    let found = texture_cache.find_same_bpp_texture_for_copy(
+                        memory,
+                        &src_copy_texture,
+                        offset,
+                        src_format,
+                        src_x2,
+                        false,
+                    );
+                    if found.is_some() {
+                        bitwise_same_bpp = true;
+                    }
+                    found
+                } else {
+                    None
+                }
+            });
 
+        let src_ms = diag_twod_t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
         let Some(src_texture) = src_texture else {
             if can_direct_copy {
                 self.unscaled_full_copy(
@@ -269,6 +296,31 @@ impl<R: Renderer + 'static> TwodClass<R> {
                     src_y2,
                     src_bpp,
                 );
+                if let Some(t0) = diag_twod_t0 {
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    if ms >= 0.5 {
+                        static TWOD_CPU_LOG: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        let n = TWOD_CPU_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 12 {
+                            eprintln!(
+                                "[diag-twod] cpu_full #{n} {ms:.2}ms src={:#x}({}x{} lin={} gy={} {:?}) -> dst={:#x}({}x{} lin={} gy={} {:?}) rect=({src_x1},{src_y1})->({src_x2},{src_y2})",
+                                src_copy_texture.address.pack(),
+                                src_copy_texture.width,
+                                src_copy_texture.height,
+                                bool::from(src_copy_texture.linear_layout),
+                                src_copy_texture.memory_layout.unpack_gob_blocks_in_y(),
+                                src_copy_texture.format,
+                                dst_copy_texture.address.pack(),
+                                dst_copy_texture.width,
+                                dst_copy_texture.height,
+                                bool::from(dst_copy_texture.linear_layout),
+                                dst_copy_texture.memory_layout.unpack_gob_blocks_in_y(),
+                                dst_copy_texture.format,
+                            );
+                        }
+                    }
+                }
             }
             return;
         };
@@ -276,28 +328,82 @@ impl<R: Renderer + 'static> TwodClass<R> {
         texture_cache.lift(&src_texture);
 
         // A depth/stencil source forces the destination to the exact same format
-        // (depth<->colour copies are not allowed).
-        let dst_format = if src_texture.format().is_depth_or_stencil() {
+        // (depth<->colour copies are not allowed). For a bitwise same-bpp copy
+        // across color formats (e.g. R8G8B8A8Srgb or R11G11B10Float copied as raw
+        // R8G8B8A8Unorm), first reuse any already-cached same-bpp destination
+        // texture, or create it with `src_texture`'s format so the entire copy
+        // executes on the GPU via `vkCmdCopyImage`.
+        let dst_format = if src_texture.format().is_depth_or_stencil() || bitwise_same_bpp {
             src_texture.info().format_info
         } else {
             dst_copy_texture.format.convert()
         };
 
         let prefer_scaling = src_texture.scale_mode() == crate::image::TextureScaleMode::Scaled;
-        let Some(dst_texture) = texture_cache.find_or_create_texture_for_copy(
-            memory,
-            &dst_copy_texture,
-            CopyTextureParams {
-                offset: 0,
-                format_info: dst_format,
-                depth_alias: false,
-                should_create: true,
-                prefer_scaling,
-                size_hint_width: dst_x2,
-            },
-        ) else {
+        let dst_texture = if bitwise_same_bpp {
+            texture_cache
+                .find_same_bpp_texture_for_copy(
+                    memory,
+                    &dst_copy_texture,
+                    0,
+                    dst_format,
+                    dst_x2,
+                    true,
+                )
+                .or_else(|| {
+                    texture_cache.find_or_create_texture_for_copy(
+                        memory,
+                        &dst_copy_texture,
+                        CopyTextureParams {
+                            offset: 0,
+                            format_info: dst_format,
+                            depth_alias: false,
+                            should_create: true,
+                            prefer_scaling,
+                            size_hint_width: dst_x2,
+                            skip_sync: true,
+                        },
+                    )
+                })
+        } else {
+            texture_cache.find_or_create_texture_for_copy(
+                memory,
+                &dst_copy_texture,
+                CopyTextureParams {
+                    offset: 0,
+                    format_info: dst_format,
+                    depth_alias: false,
+                    should_create: true,
+                    prefer_scaling,
+                    size_hint_width: dst_x2,
+                    skip_sync: true,
+                },
+            )
+        };
+        let Some(dst_texture) = dst_texture else {
             return;
         };
+
+        // Only synchronize `dst_texture` from guest RAM when the 2D blit does NOT
+        // overwrite 100% of its pixels; full-surface overwrites of a single-mip,
+        // single-layer, non-sparse color texture simply reprotect without uploading
+        // stale CPU pixels that `copy_to_layer` / `copy_to_region` immediately clobber.
+        {
+            let di = dst_texture.info();
+            let dst_full_overwrite = !dst_texture.is_sparse_virtual()
+                && !di.format_info.format.is_depth_or_stencil()
+                && di.levels == 1
+                && di.get_slices() == 1
+                && dst_x1 == 0
+                && dst_y1 == 0
+                && dst_x2 == di.width
+                && dst_y2 == di.height;
+            if dst_full_overwrite {
+                dst_texture.reprotect_without_upload();
+            } else {
+                dst_texture.synchronize_memory();
+            }
+        }
 
         if src_texture.info().samples() > 1 || dst_texture.info().samples() > 1 {
             src_texture.propagate_scale(&dst_texture);
@@ -327,7 +433,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
         if crate::frame_dump::is_active() {
             let pid = crate::frame_dump::next_pass_id();
             eprintln!(
-                "[frame-dump] PASS #{pid} TWOD src={:#x}({}x{} {:?}) ({src_x1},{src_y1})->({src_x2},{src_y2}) => dst={:#x}({}x{} {:?}) ({dst_x1},{dst_y1})->({dst_x2},{dst_y2}) filter={linear_filter}",
+                "[frame-dump] PASS #{pid} TWOD src={:#x}({}x{} {:?}) ({src_x1},{src_y1})->({src_x2},{src_y2}) => dst={:#x}({}x{} {:?}) ({dst_x1},{dst_y1})->({dst_x2},{dst_y2}) filter={linear_filter} bitwise={bitwise_same_bpp}",
                 src_info.gpu_address,
                 src_info.width,
                 src_info.height,
@@ -340,18 +446,62 @@ impl<R: Renderer + 'static> TwodClass<R> {
         }
 
         // Issue the host region copy, passing both host textures by reference
-        // (avoids requiring `R::Texture: Clone`).
+        // (avoids requiring `R::Texture: Clone`). When performing a full-surface
+        // 1:1 bitwise same-bpp copy across distinct uncompressed color formats,
+        // use `copy_to` (`vkCmdCopyImage`) so Vulkan performs a raw bit copy
+        // without sRGB/float conversion.
+        let use_bitwise_copy_to = bitwise_same_bpp
+            && src_x1 == 0
+            && src_y1 == 0
+            && dst_x1 == 0
+            && dst_y1 == 0
+            && src_x2 == src_info.width
+            && src_y2 == src_info.height
+            && dst_x2 == dst_info.width
+            && dst_y2 == dst_info.height
+            && (scale - dst_scale).abs() <= f32::EPSILON;
         src_texture.with_host_texture(|src_host| {
             if let Some(src_host) = src_host {
                 dst_texture.with_host_texture(|dst_host| {
                     if let Some(dst_host) = dst_host {
-                        src_host.copy_to_region(dst_host, src_region, dst_region, linear_filter);
+                        if use_bitwise_copy_to {
+                            src_host.copy_to_layer(dst_host, 0, 0, 0, 0);
+                        } else {
+                            src_host.copy_to_region(
+                                dst_host,
+                                src_region,
+                                dst_region,
+                                linear_filter,
+                            );
+                        }
                     }
                 });
             }
         });
 
+        let dst_ms = diag_twod_t0.map_or(0.0, |t| t.elapsed().as_secs_f64().mul_add(1e3, -src_ms));
         dst_texture.signal_modified();
+        if let Some(t0) = diag_twod_t0 {
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if ms >= 1.0 {
+                static TWOD_GPU_LOG: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let n = TWOD_GPU_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 16 {
+                    eprintln!(
+                        "[diag-twod] gpu #{n} {ms:.2}ms(src={src_ms:.2},dst+cp={dst_ms:.2}) bitwise={bitwise_same_bpp} src={:#x}({}x{} {:?})({src_x1},{src_y1})->({src_x2},{src_y2}) -> dst={:#x}({}x{} {:?})({dst_x1},{dst_y1})->({dst_x2},{dst_y2})",
+                        src_info.gpu_address,
+                        src_info.width,
+                        src_info.height,
+                        src_info.format_info.format,
+                        dst_info.gpu_address,
+                        dst_info.width,
+                        dst_info.height,
+                        dst_info.format_info.format,
+                    );
+                }
+            }
+        }
         if crate::frame_dump::is_active() {
             crate::frame_dump::dump_texture(
                 crate::frame_dump::current_pass().saturating_sub(1),
@@ -390,16 +540,6 @@ impl<R: Renderer + 'static> TwodClass<R> {
         let src_gpu_va = src.address.pack();
         let dst_gpu_va = dst.address.pack();
 
-        // Flush any overlapping GPU-modified textures on source before CPU read
-        // and on destination before overwriting/patching (mirrors C#
-        // `memoryManager.GetSpan(..., tracked: true)` / `Write` /
-        // `GetWritableRegion(..., tracked: true)` triggering `FlushAction`
-        // before the guest memory access).
-        flush_texture_range_gpu_va(memory, src_gpu_va, src_size as u64, texture_cache);
-        flush_texture_range_gpu_va(memory, dst_gpu_va, src_size as u64, texture_cache);
-
-        let src_span = memory.get_span(src_gpu_va, src_size, true);
-
         let height = src.height;
         let width = if src_linear {
             src.stride / bpp
@@ -407,9 +547,27 @@ impl<R: Renderer + 'static> TwodClass<R> {
             src.width
         };
 
+        // Flush any overlapping GPU-modified textures on source before CPU read.
+        // For full-surface overwrites (`w == width && h == height`), skip
+        // flushing destination textures completely enclosed within `[dst, dst+src_size)`
+        // since all their bytes are overwritten immediately below.
+        flush_texture_range_gpu_va(memory, src_gpu_va, src_size as u64, texture_cache);
+        if w == width && h == height {
+            flush_partially_overlapping_texture_range_gpu_va(
+                memory,
+                dst_gpu_va,
+                src_size as u64,
+                texture_cache,
+            );
+        } else {
+            flush_texture_range_gpu_va(memory, dst_gpu_va, src_size as u64, texture_cache);
+        }
+
+        let src_span = memory.get_span(src_gpu_va, src_size, true);
+
         if w == width && h == height {
             // Full copy: write the source span straight to the destination.
-            memory.write(dst_gpu_va, &src_span);
+            memory.write_tracked_resource(dst_gpu_va, &src_span);
         } else {
             // Partial copy: read-modify-write the destination region (the C#
             // `GetWritableRegion`), copying only the covered bytes.
@@ -455,7 +613,7 @@ impl<R: Renderer + 'static> TwodClass<R> {
                 }
             }
 
-            memory.write(dst_gpu_va, &dst_buf);
+            memory.write_tracked_resource(dst_gpu_va, &dst_buf);
         }
 
         // Invalidate cached textures overlapping the written destination so
@@ -482,6 +640,27 @@ fn flush_texture_range_gpu_va<R: Renderer>(
         let sub = range.get_sub_range(i);
         if sub.address() != PTE_UNMAPPED {
             texture_cache.flush_overlapping_range(sub.address(), sub.size());
+        }
+    }
+}
+
+/// Flush ONLY GPU-modified cached textures that *partially* overlap a fully
+/// overwritten destination GPU VA range, skipping textures completely enclosed
+/// inside the overwritten region.
+fn flush_partially_overlapping_texture_range_gpu_va<R: Renderer>(
+    memory: &MemoryManager,
+    gpu_va: u64,
+    size: u64,
+    texture_cache: &TextureCache<R>,
+) {
+    if size == 0 {
+        return;
+    }
+    let range = memory.get_physical_regions(gpu_va, size);
+    for i in 0..range.count() {
+        let sub = range.get_sub_range(i);
+        if sub.address() != PTE_UNMAPPED {
+            texture_cache.flush_partially_overlapping_range(sub.address(), sub.size());
         }
     }
 }

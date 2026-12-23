@@ -1440,6 +1440,89 @@ pub fn copy_nup_extent_to_writer<W: std::io::Write>(
     }
 }
 
+/// Streams a single stored `.nup` extent from an arbitrary [`std::io::Read`]
+/// source directly into `writer` without memory-mapping or loading the entire
+/// container into host RAM.
+///
+/// # Errors
+///
+/// Returns [`NupError`] if the stream ends prematurely, fails to decompress,
+/// or `writer` returns an I/O error.
+pub fn copy_nup_extent_from_reader<R: std::io::Read, W: std::io::Write>(
+    mut reader: R,
+    extent_size: u64,
+    uncompressed_size: u64,
+    codec: NupCodec,
+    writer: &mut W,
+) -> Result<(), NupError> {
+    if uncompressed_size == 0 {
+        return Ok(());
+    }
+    match codec {
+        NupCodec::Raw => {
+            if extent_size != uncompressed_size {
+                return Err(NupError::Truncated);
+            }
+            let mut limited = reader.take(extent_size);
+            let copied = std::io::copy(&mut limited, writer)
+                .map_err(|e| NupError::Decompress(e.to_string()))?;
+            if copied != uncompressed_size {
+                return Err(NupError::Truncated);
+            }
+            Ok(())
+        }
+        NupCodec::Zstd => {
+            let limited = reader.take(extent_size);
+            let mut decoder = zstd::stream::read::Decoder::new(limited)
+                .map_err(|e| NupError::Decompress(e.to_string()))?;
+            let mut chunk = vec![0u8; 1024 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = decoder
+                    .read(&mut chunk)
+                    .map_err(|e| NupError::Decompress(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&chunk[..n])
+                    .map_err(|e| NupError::Decompress(e.to_string()))?;
+                total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                if total > uncompressed_size {
+                    return Err(NupError::Decompress(format!(
+                        "decompressed stream exceeded expected {uncompressed_size} bytes"
+                    )));
+                }
+            }
+            if total != uncompressed_size {
+                return Err(NupError::Decompress(format!(
+                    "expected {uncompressed_size} bytes, got {total}"
+                )));
+            }
+            Ok(())
+        }
+        NupCodec::Lz4Block => {
+            let stored_len = usize::try_from(extent_size).map_err(|_| NupError::Truncated)?;
+            let expected = usize::try_from(uncompressed_size).map_err(|_| NupError::Truncated)?;
+            let mut raw = vec![0u8; stored_len];
+            reader
+                .read_exact(&mut raw)
+                .map_err(|_| NupError::Truncated)?;
+            let out = lz4_flex::block::decompress(&raw, expected)
+                .map_err(|e| NupError::Decompress(e.to_string()))?;
+            if out.len() != expected {
+                return Err(NupError::Decompress(format!(
+                    "expected {expected} bytes, got {}",
+                    out.len()
+                )));
+            }
+            writer
+                .write_all(&out)
+                .map_err(|e| NupError::Decompress(e.to_string()))
+        }
+    }
+}
+
 /// Decompresses (or slices) a single stored extent from a `.nup` container.
 ///
 /// # Errors

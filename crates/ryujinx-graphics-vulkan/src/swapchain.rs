@@ -97,10 +97,10 @@ impl HudGpuResources {
     }
 }
 
-/// Number of recycled `acquire_next_image` semaphores kept in a ring so
-/// pipelined presentation never blocks waiting on the previous frame's
-/// semaphore while the GPU renders ahead.
-const ACQUIRE_SEM_COUNT: usize = 8;
+/// Number of recycled `acquire_next_image` semaphores kept in a ring (3 =
+/// standard triple-buffered frame pacing: keeps CPU/GPU 100% pipelined without
+/// letting unbounded mode build an 8-frame GPU backlog or staging-ring stalls).
+const ACQUIRE_SEM_COUNT: usize = 3;
 
 /// Cached Vulkan shader-blit presentation pipeline and per-image targets.
 struct PresentResources {

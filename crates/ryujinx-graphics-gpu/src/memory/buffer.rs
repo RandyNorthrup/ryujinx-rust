@@ -41,6 +41,23 @@ pub trait VirtualBufferDependency: Send + Sync {
 use super::resource_kind::ResourceKind;
 use super::{BufferStage, PAGE_SIZE};
 
+static EXT_FLUSH_DIAG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static EXT_FLUSH_WAIT_CNT: AtomicU64 = AtomicU64::new(0);
+static EXT_FLUSH_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn ext_flush_diag_enabled() -> bool {
+    *EXT_FLUSH_DIAG_ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+/// Prints `Buffer::external_flush` `wait_sync` summary (`RYUJINX_DIAG_STATS=1`).
+#[allow(clippy::cast_precision_loss)]
+pub fn dump_ext_flush_diag() {
+    let cnt = EXT_FLUSH_WAIT_CNT.load(Ordering::Relaxed);
+    let ns = EXT_FLUSH_WAIT_NS.load(Ordering::Relaxed);
+    eprintln!("[diag-ext-flush] wait_sync={cnt}({:.1}ms)", ns as f64 / 1e6);
+}
+
 // ---------------------------------------------------------------------------
 // Renderer operations trait
 // ---------------------------------------------------------------------------
@@ -139,6 +156,12 @@ impl crate::synchronization::SyncActionHandler for BufferSyncAction {
         false
     }
 
+    fn prefers_strict_sync(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|b| b.has_external_flushed.load(Ordering::Acquire))
+    }
+
     fn sync_action(&mut self, _syncpoint: bool) -> bool {
         let Some(buf) = self.0.upgrade() else {
             return true;
@@ -162,36 +185,10 @@ impl crate::synchronization::SyncActionHandler for BufferSyncAction {
                 collected.into_inner()
             };
             for (addr, sz) in spans {
-                if (addr & !0xFFF) == 0x19_8652_7000 {
-                    static SA: AtomicU64 = AtomicU64::new(0);
-                    let n = SA.fetch_add(1, Ordering::Relaxed);
-                    if n < 20 {
-                        eprintln!(
-                            "[hist-syncact] #{n} granular buf=({:#x}..{:#x}) span=({addr:#x},+{sz:#x}) sync={} seq={}",
-                            buf.address,
-                            buf.end_address(),
-                            buf.context.sync_number(),
-                            buf.context.sequence_number(),
-                        );
-                    }
-                }
                 buf.register_external_flush_range(addr, sz);
                 buf.synchronize_memory(addr, sz);
             }
         } else {
-            if buf.overlaps_with(0x19_8652_7000, 0x19_8652_8000) {
-                static SA2: AtomicU64 = AtomicU64::new(0);
-                let n = SA2.fetch_add(1, Ordering::Relaxed);
-                if n < 20 {
-                    eprintln!(
-                        "[hist-syncact] #{n} simple buf=({:#x}..{:#x}) sync={} seq={}",
-                        buf.address,
-                        buf.end_address(),
-                        buf.context.sync_number(),
-                        buf.context.sequence_number(),
-                    );
-                }
-            }
             buf.register_external_flush_range(buf.address, buf.size());
             buf.synchronize_memory(buf.address, buf.size());
         }
@@ -312,6 +309,9 @@ pub struct Buffer {
     sequence_number: AtomicI32,
     /// Whether a sync action is registered.
     sync_action_registered: AtomicBool,
+    /// Whether this buffer has ever waited on a GPU sync in `external_flush`
+    /// (marks genuine CPU-readback buffers for early async queue submission).
+    has_external_flushed: AtomicBool,
     /// Whether this buffer was inherited (replaced by a merged buffer).
     buffer_inherited: AtomicBool,
     /// Reference count.
@@ -330,6 +330,9 @@ pub struct Buffer {
     granular_fdg: AtomicU64,
     /// Bitmask of `BOUND_KIND_*` flags indicating which binding slots hold this buffer.
     bound_kinds: AtomicU8,
+    /// Cached host Vulkan 64-bit buffer device address (`0` until resolved;
+    /// cleared automatically in `change_backing` / `dispose_data`).
+    cached_host_bda: AtomicU64,
 
     // -- External references --
     /// Renderer operations.
@@ -476,6 +479,7 @@ impl Buffer {
                 modified_ranges: RwLock::new(None),
                 sequence_number: AtomicI32::new(context_clone.sequence_number().wrapping_sub(1)),
                 sync_action_registered: AtomicBool::new(false),
+                has_external_flushed: AtomicBool::new(false),
                 buffer_inherited: AtomicBool::new(false),
                 reference_count: AtomicI32::new(1),
                 dirty_start: AtomicU64::new(NO_DIRTY),
@@ -484,6 +488,7 @@ impl Buffer {
                 force_dirty_gen: AtomicU64::new(0),
                 granular_fdg: AtomicU64::new(0),
                 bound_kinds: AtomicU8::new(0),
+                cached_host_bda: AtomicU64::new(0),
                 renderer: renderer_clone,
                 physical_memory: phys_clone,
                 context: context_clone,
@@ -594,6 +599,41 @@ impl Buffer {
     // Memory synchronization
     // -----------------------------------------------------------------------
 
+    /// Returns the cached host Vulkan 64-bit buffer device address, querying
+    /// `renderer` once per backing handle and caching the immutable address.
+    #[inline]
+    pub fn cached_host_bda<R: ryujinx_graphics_gal::Renderer>(&self, renderer: &R) -> u64 {
+        let cached = self.cached_host_bda.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached;
+        }
+        let addr = renderer.get_buffer_device_address(self.handle());
+        if addr != 0 {
+            self.cached_host_bda.store(addr, Ordering::Release);
+        }
+        addr
+    }
+
+    /// Cheap lock-free check for whether this buffer may have pending CPU-dirty
+    /// pages or inline dirty bytes to upload on BDA draws.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_cpu_sync(&self) -> bool {
+        if self.dirty_start.load(Ordering::Acquire) != NO_DIRTY {
+            return true;
+        }
+        if self.use_granular {
+            return true;
+        }
+        let ctx_seq = self.context.sequence_number();
+        if ctx_seq == self.sequence_number.load(Ordering::Acquire) {
+            return false;
+        }
+        self.memory_tracking
+            .as_ref()
+            .is_some_and(ryujinx_memory::tracking::RegionHandle::dirty_or_volatile)
+    }
+
     /// Synchronize guest-to-host memory for the given range.
     ///
     /// Overwrites buffer data if CPU writes were detected since last sync.
@@ -647,7 +687,7 @@ impl Buffer {
                             with_sync_bytes(&self.physical_memory, self.address, len, |bytes| {
                                 self.renderer.set_buffer_data(handle, 0, bytes);
                             });
-                            if !self.context.supports_sparse_buffer() {
+                            if self.has_virtual_deps.load(Ordering::Acquire) {
                                 self.copy_to_dependant_virtual_buffers(self.address, buf_size);
                             }
                         }
@@ -720,7 +760,7 @@ impl Buffer {
         with_sync_bytes(&self.physical_memory, m_address, len, |bytes| {
             self.renderer.set_buffer_data(handle, offset, bytes);
         });
-        if !self.context.supports_sparse_buffer() {
+        if self.has_virtual_deps.load(Ordering::Acquire) {
             self.copy_to_dependant_virtual_buffers(m_address, m_size);
         }
     }
@@ -779,6 +819,18 @@ impl Buffer {
 
     /// Signal that a region was modified by the GPU.
     pub fn signal_modified(&self, address: u64, size: u64, stage: BufferStage) {
+        if ext_flush_diag_enabled() {
+            static SIG_LOG: AtomicU64 = AtomicU64::new(0);
+            let n = SIG_LOG.fetch_add(1, Ordering::Relaxed);
+            if n < 20 {
+                eprintln!(
+                    "[diag-buf-mod] #{n} buf={:#x}+{} mod={address:#x}+{size} stage={stage:?} sync={}",
+                    self.address,
+                    self.size(),
+                    self.context.sync_number(),
+                );
+            }
+        }
         self.ensure_range_list();
 
         if self
@@ -1001,33 +1053,67 @@ impl Buffer {
 
     /// Flush modified ranges from another thread.
     ///
-    /// Flushes all modifications before the active sync number.
+    /// Flushes all modifications before the active sync number, coalescing
+    /// sibling pages within the same completed syncpoint (up to 256 KiB) in one
+    /// readback and clearing their granular `pre_action` callbacks so sequential
+    /// CPU reads across multi-page buffers avoid per-page SEH fault storms.
     pub fn external_flush(&self, address: u64, size: u64) {
-        let modified_ranges = self.modified_ranges.read();
-        if let Some(ref ranges) = *modified_ranges {
-            let page_mask = PAGE_MASK;
-            let aligned_addr = address & !page_mask;
-            let aligned_size = ((address + size + page_mask) & !page_mask) - aligned_addr;
+        const COALESCE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+        let has_newer = {
+            let modified_ranges = self.modified_ranges.read();
+            if let Some(ref ranges) = *modified_ranges {
+                let page_mask = PAGE_MASK;
+                let aligned_addr = address & !page_mask;
+                let aligned_size = ((address + size + page_mask) & !page_mask) - aligned_addr;
 
-            let current_sync = self.context.sync_number();
-            if aligned_addr <= 0x19_8652_7000 && aligned_addr + aligned_size > 0x19_8652_7000 {
-                static EF: AtomicU64 = AtomicU64::new(0);
-                let n = EF.fetch_add(1, Ordering::Relaxed);
-                if n < 20 {
-                    let spans = std::cell::RefCell::new(Vec::new());
-                    ranges.get_ranges(aligned_addr, aligned_size, &|a, s| {
-                        spans.borrow_mut().push((a, s));
-                    });
-                    eprintln!(
-                        "[hist-eflush] #{n} req=({address:#x},+{size:#x}) cur_sync={current_sync} spans={:#x?}",
-                        spans.into_inner()
-                    );
+                let current_sync = self.context.sync_number();
+                let renderer = &self.renderer;
+                let diag = ext_flush_diag_enabled();
+                let buf_addr = self.address;
+                let buf_size = self.size();
+                let (removed_spans, has_newer) = ranges.wait_for_and_flush_ranges_coalesced(
+                    aligned_addr,
+                    aligned_size,
+                    COALESCE_MAX_BYTES,
+                    current_sync,
+                    &|sync| {
+                        self.has_external_flushed.store(true, Ordering::Release);
+                        let t0 = diag.then(std::time::Instant::now);
+                        renderer.wait_sync(sync);
+                        if let Some(t0) = t0 {
+                            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            let n = EXT_FLUSH_WAIT_CNT.fetch_add(1, Ordering::Relaxed);
+                            EXT_FLUSH_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+                            if n < 15 {
+                                eprintln!(
+                                    "[diag-ext-flush] wait_sync #{n} buf={buf_addr:#x}+{buf_size} req={address:#x}+{size} sync={sync} dt={:.2}ms",
+                                    ns as f64 / 1e6,
+                                );
+                            }
+                        }
+                    },
+                );
+                if let Some(ref granular) = self.memory_tracking_granular {
+                    for (span_addr, span_size) in removed_spans {
+                        let clear_start = span_addr & !page_mask;
+                        let clear_end =
+                            (span_addr.saturating_add(span_size) + page_mask) & !page_mask;
+                        if clear_end > clear_start {
+                            granular.clear_pre_actions_in_range(
+                                clear_start,
+                                clear_end - clear_start,
+                                &|p_addr, p_sz| !ranges.has_range(p_addr, p_sz),
+                            );
+                        }
+                    }
                 }
+                has_newer
+            } else {
+                false
             }
-            let renderer = &self.renderer;
-            ranges.wait_for_and_flush_ranges(aligned_addr, aligned_size, current_sync, &|sync| {
-                renderer.wait_sync(sync);
-            });
+        };
+        if has_newer {
+            self.try_register_sync_action();
         }
     }
 
@@ -1181,6 +1267,7 @@ impl Buffer {
         }
 
         self.handle.store(new_handle.as_raw(), Ordering::Release);
+        self.cached_host_bda.store(0, Ordering::Release);
         if !migrated {
             self.renderer.delete_buffer(old_handle);
         }
@@ -1208,6 +1295,7 @@ impl Buffer {
         if let Some(ref ranges) = *self.modified_ranges.read() {
             ranges.clear_all();
         }
+        self.cached_host_bda.store(0, Ordering::Release);
         self.renderer.delete_buffer(self.handle());
         self.unmapped_sequence.fetch_add(1, Ordering::AcqRel);
     }

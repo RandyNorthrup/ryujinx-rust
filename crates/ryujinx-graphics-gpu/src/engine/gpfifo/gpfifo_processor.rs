@@ -335,6 +335,30 @@ impl GPFifoProcessor {
                         self.dma_state.method_count = meth.method_count();
                         self.dma_state.increment_once = meth.sec_op() == SecOp::OneInc;
                         self.dma_state.non_incrementing = meth.sec_op() == SecOp::NonIncMethod;
+
+                        // If this method header starts a macro at the very end
+                        // of the current GPFIFO entry and its argument words
+                        // live in the next entry (e.g. NVN2 `slot=0x3a`
+                        // `SetComputeIndirectGrid` reading a 12-byte GPU-written
+                        // dispatch grid), arm `SkipFlush` before the next entry
+                        // is read so we never stall on `wait_sync`.
+                        if self.dma_state.method >= 0xe00
+                            && (self.dma_state.method & 1) == 0
+                            && self.dma_state.method_count > 0
+                            && index + 1 == command_buffer.len()
+                        {
+                            let macro_index =
+                                ((self.dma_state.method >> 1) & MACRO_INDEX_MASK) as usize;
+                            if let MacroStartResult::SkipFlush(count) =
+                                self.fifo_class.peek_macro_skip_flush(
+                                    macro_index,
+                                    ctx.capabilities(),
+                                    ctx.enable_macro_hle(),
+                                )
+                            {
+                                ctx.set_flush_skips(count);
+                            }
+                        }
                     }
                     SecOp::ImmdDataMethod => {
                         let sem_mode = if force_first_sem {
@@ -502,10 +526,11 @@ impl GPFifoProcessor {
                 self.fifo_class
                     .mme_push_argument(macro_index, gpu_va, argument);
             } else {
-                let result = self.fifo_class.mme_start(
+                let result = self.fifo_class.mme_start_with_va(
                     macro_index,
                     ctx.capabilities(),
                     ctx.enable_macro_hle(),
+                    gpu_va,
                     argument,
                 );
                 if let MacroStartResult::SkipFlush(count) = result {
@@ -514,6 +539,7 @@ impl GPFifoProcessor {
             }
 
             if is_last_call {
+                ctx.set_flush_skips(0);
                 ctx.execute_macro(sub_channel, macro_index, &mut self.fifo_class);
                 ctx.perform_deferred_draws();
             }

@@ -210,7 +210,10 @@ impl StreamDecoder {
         let ctx = guard.0;
         let mut packet = Packet::copy(data);
         packet.set_pts(Some(pts));
-        packet.set_dts(Some(pts));
+        // Leave DTS unset (`AV_NOPTS_VALUE`) so H.264/HEVC/AV1 streams with
+        // B-frames (non-monotonic presentation order) are never rejected or
+        // stuttered by FFmpeg's DTS monotonicity checks.
+        packet.set_dts(None);
 
         // SAFETY: `ctx` is an opened `AVCodecContext` exclusively accessed via
         // `&mut self`, and `packet.as_ptr()` points to a valid `AVPacket`.

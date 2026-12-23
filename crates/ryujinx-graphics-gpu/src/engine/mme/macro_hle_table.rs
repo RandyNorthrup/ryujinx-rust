@@ -93,6 +93,74 @@ static TABLE: &[TableEntry] = &[
     ),
 ];
 
+/// Known Turing/Ampere `MMEv2` (96-bit VLIW, 12 bytes/inst) NVN2 macro HLE entries.
+static AMPERE_TABLE: &[TableEntry] = &[
+    // ClearColor (6 insts = 72 bytes): reads COLOR_LAYER_COUNT_OFFSET and clears all layers.
+    TableEntry::new(
+        MacroHleFunctionName::ClearColor,
+        Hash128::new(0xb7ae5745dfa26b82, 0x18108ee0b19e586b),
+        72,
+    ),
+    // ClearDepthStencil (5 insts = 60 bytes): reads ZETA_LAYER_COUNT_OFFSET (low 16 bits) and clears all layers.
+    TableEntry::new(
+        MacroHleFunctionName::ClearDepthStencil,
+        Hash128::new(0x7a53d1199e7304e1, 0xf73f3aa380e2bf00),
+        60,
+    ),
+    // DrawElements (4 insts = 48 bytes): binds index buffer & draws `count` indices.
+    TableEntry::new(
+        MacroHleFunctionName::DrawElements,
+        Hash128::new(0x362ee38011a21291, 0x1035a34f183f7f89),
+        48,
+    ),
+    // DrawElementsIndirect / DrawElementsInstancedBaseVertexBaseInstance (14 insts = 168 bytes):
+    // NVN2 slots 0x28 & 0x50 — unlocks GPU-driven `vkCmdDrawIndexedIndirect` + `SkipFlush(1)`
+    // and eliminates per-draw `c[0][0x640]` UBO uploads via `DrawParametersReplace`.
+    TableEntry::new(
+        MacroHleFunctionName::DrawElementsIndirect,
+        Hash128::new(0xbc3308e172479c6e, 0x1bd3ef333cfc2ab5),
+        168,
+    ),
+    // DrawElementsInstanced / DrawElementsIndirect (10 insts = 120 bytes):
+    // NVN2 slot 0x29 — single instanced/indirect draw without per-instance MME2 looping.
+    TableEntry::new(
+        MacroHleFunctionName::DrawElementsIndirect,
+        Hash128::new(0x5161753c1b8306f6, 0x7eb776ac420feeff),
+        120,
+    ),
+    // ConditionalRenderCompare (9 insts = 108 bytes):
+    // NVN2 slot 0x16 — software 64-bit report comparison at `[va]` vs `[va+16]` routed
+    // directly into hardware `SET_RENDER_ENABLE_A/B/C` (`VK_EXT_conditional_rendering`).
+    TableEntry::new(
+        MacroHleFunctionName::ConditionalRenderCompare,
+        Hash128::new(0x746962c10a8bc5fc, 0x8cf133828557fb1d),
+        108,
+    ),
+    // DrawArraysInstanced (8 insts = 96 bytes):
+    // NVN2 slot 0x27 — single instanced non-indexed draw without per-instance MME2 looping.
+    TableEntry::new(
+        MacroHleFunctionName::DrawArraysInstanced,
+        Hash128::new(0x8fe310bad88eaffb, 0x3ce1fc4005de89a6),
+        96,
+    ),
+    // SetComputeIndirectGrid (2 insts = 24 bytes):
+    // NVN2 slot 0x3a — writes (grid_x, grid_y, grid_z) to MME2 DRAM 0x20..=0x22;
+    // returns `SkipFlush(1)` so GPU-written 12-byte indirect dispatch buffers run
+    // via `vkCmdDispatchIndirect` with zero `wait_sync` CPU readback stalls.
+    TableEntry::new(
+        MacroHleFunctionName::SetComputeIndirectGrid,
+        Hash128::new(0xf39471b2112fbac0, 0xd4d2aa81771fd76a),
+        24,
+    ),
+    // NoOp (2 insts = 24 bytes):
+    // NVN2 slot 0x46 — `ZERO = ADD(LOAD0, ZERO); NOP` marker macro (~500k calls/run).
+    TableEntry::new(
+        MacroHleFunctionName::NoOp,
+        Hash128::new(0x4e6c8d748975c594, 0x8e8763441c360b20),
+        24,
+    ),
+];
+
 /// Returns whether the host supports the given HLE macro.
 const fn is_macro_hle_supported(caps: &Capabilities, name: MacroHleFunctionName) -> bool {
     match name {
@@ -102,7 +170,7 @@ const fn is_macro_hle_supported(caps: &Capabilities, name: MacroHleFunctionName)
     }
 }
 
-/// Tries to find a HLE implementation for the given macro code.
+/// Tries to find a HLE implementation for the given Maxwell `MMEv1` macro code.
 ///
 /// Returns `Some(name)` if a matching, supported HLE function exists,
 /// or `None` otherwise.
@@ -111,12 +179,30 @@ pub fn try_get_macro_hle_function(
     code: &[i32],
     caps: &Capabilities,
 ) -> Option<MacroHleFunctionName> {
+    try_match_table(code, caps, TABLE)
+}
+
+/// Tries to find a HLE implementation for the given Ampere `MMEv2` macro code
+/// (sliced starting at `position * 3`).
+#[must_use]
+pub fn try_get_ampere_macro_hle_function(
+    code: &[i32],
+    caps: &Capabilities,
+) -> Option<MacroHleFunctionName> {
+    try_match_table(code, caps, AMPERE_TABLE)
+}
+
+fn try_match_table(
+    code: &[i32],
+    caps: &Capabilities,
+    table: &[TableEntry],
+) -> Option<MacroHleFunctionName> {
     // Safety: i32 and u8 are both POD types, reinterpret is always valid.
     let mc = unsafe {
         std::slice::from_raw_parts(code.as_ptr().cast::<u8>(), std::mem::size_of_val(code))
     };
 
-    for entry in TABLE {
+    for entry in table {
         if entry.length <= mc.len() {
             let hash = Hash128::compute(&mc[..entry.length]);
             if hash == entry.hash {

@@ -442,45 +442,58 @@ impl<'a> CodeGenContext<'a> {
 
     /// Get a SPIR-V value from an AST node, bitcasting to the requested type.
     pub fn get(&mut self, req_type: AggregateType, node: NodeId) -> Word {
-        let data = self.arena.get(node).clone();
-        match &data {
-            // Texture operations are operations too (the C# `AstOperation`
-            // match covers its `AstTextureOperation` subclass).
-            AstNodeData::Operation { .. } | AstNodeData::TextureOperation { .. } => {
+        enum Kind {
+            Op,
+            Operand(crate::ir::OperandType, i32, AggregateType),
+        }
+        let kind = match self.arena.get(node) {
+            AstNodeData::Operation { .. } | AstNodeData::TextureOperation { .. } => Kind::Op,
+            AstNodeData::Operand(op_data) => {
+                Kind::Operand(op_data.op_type, op_data.value, op_data.var_type)
+            }
+            other => panic!("unexpected AST node type for Get(): {other:?}"),
+        };
+        match kind {
+            Kind::Op => {
                 let result = super::instructions::generate(self, node);
                 self.bitcast_if_needed(req_type, result.result_type, result.value.unwrap_or(0))
             }
-            AstNodeData::Operand(op_data) => match op_data.op_type {
+            Kind::Operand(op_type, value, var_type) => match op_type {
                 crate::ir::OperandType::Argument => {
-                    self.get_argument(req_type, op_data.value as usize, op_data.var_type)
+                    self.get_argument(req_type, value as usize, var_type)
                 }
-                crate::ir::OperandType::Constant => self.get_constant(req_type, op_data.value),
-                crate::ir::OperandType::LocalVariable => {
-                    self.get_local(req_type, node, op_data.var_type)
-                }
+                crate::ir::OperandType::Constant => self.get_constant(req_type, value),
+                crate::ir::OperandType::LocalVariable => self.get_local(req_type, node, var_type),
                 crate::ir::OperandType::Undefined => self.get_undefined(req_type),
-                _ => panic!("invalid operand type {:?}", op_data.op_type),
+                _ => panic!("invalid operand type {op_type:?}"),
             },
-            _ => panic!("unexpected AST node type for Get(): {data:?}"),
         }
     }
 
     /// Get a value and also return its type.
     pub fn get_with_type(&mut self, node: NodeId) -> (Word, AggregateType) {
-        let data = self.arena.get(node).clone();
-        match &data {
-            AstNodeData::Operation { .. } | AstNodeData::TextureOperation { .. } => {
-                let result = super::instructions::generate(self, node);
-                (result.value.unwrap_or(0), result.result_type)
-            }
+        enum Kind {
+            Op,
+            Local(AggregateType),
+        }
+        let kind = match self.arena.get(node) {
+            AstNodeData::Operation { .. } | AstNodeData::TextureOperation { .. } => Kind::Op,
             AstNodeData::Operand(op_data)
                 if op_data.op_type == crate::ir::OperandType::LocalVariable =>
             {
-                let var_type = op_data.var_type;
+                Kind::Local(op_data.var_type)
+            }
+            _ => panic!("unexpected AST node for GetWithType"),
+        };
+        match kind {
+            Kind::Op => {
+                let result = super::instructions::generate(self, node);
+                (result.value.unwrap_or(0), result.result_type)
+            }
+            Kind::Local(var_type) => {
                 let val = self.get_local(var_type, node, var_type);
                 (val, var_type)
             }
-            _ => panic!("unexpected AST node for GetWithType"),
         }
     }
 
@@ -743,8 +756,7 @@ impl<'a> CodeGenContext<'a> {
     /// Check if a block's last child is a control-flow terminator.
     #[must_use]
     pub fn is_last_cf(&self, block: NodeId) -> bool {
-        let children = self.arena.block_children(block);
-        if let Some(&last) = children.last() {
+        if let Some(last) = self.arena.block_last_child(block) {
             if let AstNodeData::Operation { inst, .. } = self.arena.get(last) {
                 let op = inst.opcode();
                 return op == Instruction::DISCARD.bits()
@@ -759,22 +771,10 @@ impl<'a> CodeGenContext<'a> {
     /// Check if a block has a sibling that is an `Else` or `ElseIf`.
     #[must_use]
     pub fn has_else_sibling(&self, block: NodeId) -> bool {
-        // Check if the next sibling is Else or ElseIf
-        if let Some(parent) = self.arena.parent(block) {
-            let siblings = self.arena.block_children(parent);
-            let mut found_self = false;
-            for &sib in &siblings {
-                if sib == block {
-                    found_self = true;
-                    continue;
-                }
-                if found_self {
-                    if self.arena.is_block(sib) {
-                        let bt = self.arena.block_type(sib);
-                        return matches!(bt, AstBlockType::Else | AstBlockType::ElseIf);
-                    }
-                    return false;
-                }
+        if let Some(sib) = self.arena.next_sibling(block) {
+            if self.arena.is_block(sib) {
+                let bt = self.arena.block_type(sib);
+                return matches!(bt, AstBlockType::Else | AstBlockType::ElseIf);
             }
         }
         false

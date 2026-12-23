@@ -11,15 +11,18 @@
 //! folded into this context, which the render path reads to route splitter
 //! sources.
 
-use crate::renderer::parameter::{SplitterInParameter, SplitterInParameterHeader};
+use crate::renderer::dsp::BiquadState;
+use crate::renderer::parameter::{
+    BiquadFilterParameter1, BiquadFilterParameter2, SplitterInParameter, SplitterInParameterHeader,
+};
 use crate::renderer::server::mix::MIX_BUFFER_COUNT_MAX;
 
 /// `"SNDD"` little-endian -- the magic prefixing each destination parameter.
 const DESTINATION_MAGIC: u32 = 0x4444_4E53;
 
-/// One splitter destination: the target mix and the per-mix-buffer volume matrix
-/// the source is scaled by into that mix. Mirrors the persistent fields of C#
-/// `SplitterDestination`.
+/// One splitter destination: the target mix, per-mix-buffer volume matrix
+/// (with previous-frame state for click-free ramping), and REV12+/REV15+
+/// biquad filter state. Mirrors C# `SplitterDestination`.
 #[derive(Debug, Clone)]
 pub struct SplitterDestinationState {
     /// The mix that receives this destination's output (`-1` = none).
@@ -28,6 +31,14 @@ pub struct SplitterDestinationState {
     pub is_used: bool,
     /// The per-mix-buffer volume matrix applied into the destination mix.
     pub mix_volume: [f32; MIX_BUFFER_COUNT_MAX],
+    /// Previous frame's mix-buffer volume matrix for linear volume ramping.
+    pub prev_mix_volume: [f32; MIX_BUFFER_COUNT_MAX],
+    /// Whether `prev_mix_volume` has been initialized.
+    pub volume_initialized: bool,
+    /// Up to two REV12+/REV15+ per-destination biquad filters (normalized to `f32`).
+    pub biquad_filters: [BiquadFilterParameter2; 2],
+    /// Persistent filter state for the destination's two biquad filters.
+    pub biquad_states: [BiquadState; 2],
 }
 
 impl Default for SplitterDestinationState {
@@ -36,6 +47,10 @@ impl Default for SplitterDestinationState {
             destination_mix_id: -1,
             is_used: false,
             mix_volume: [0.0; MIX_BUFFER_COUNT_MAX],
+            prev_mix_volume: [0.0; MIX_BUFFER_COUNT_MAX],
+            volume_initialized: false,
+            biquad_filters: [BiquadFilterParameter2::default(); 2],
+            biquad_states: [BiquadState::default(); 2],
         }
     }
 }
@@ -58,29 +73,42 @@ pub struct DestinationLayout {
     pub size: usize,
     /// Byte offset of the `IsUsed` flag within the parameter.
     pub is_used_offset: usize,
+    /// Whether REV12+ splitter destination biquads are present in the wire layout.
+    pub biquad_for_splitter: bool,
+    /// Whether REV15+ float biquads (24 bytes each) are used instead of V1 `i16` (12 bytes each).
+    pub biquad_float: bool,
 }
 
 impl DestinationLayout {
     /// The layout for the given revision capabilities.
+    ///
+    /// Wire sizes match HOS / `nn::audio` packed structs:
+    /// - V1 (pre-REV12): `108 + is_used(1) + reset_prev(1) + reserved(2) = 112`
+    /// - V2a (REV12-14): `108 + 2*Biquad1(24) + is_used(1) + reset_prev(1) + reserved(10) = 144`
+    /// - V2b (REV15+):   `108 + 2*Biquad2(48) + is_used(1) + reset_prev(1) + reserved(10) = 168`
     #[must_use]
     pub const fn new(biquad_for_splitter: bool, biquad_float: bool) -> Self {
-        // Common prefix: magic(4) + id(4) + mix_volume(96) + destination_id(4) =
-        // 108, then optional biquad filters, then is_used + reset_prev.
         if !biquad_for_splitter {
             Self {
-                size: 110,
+                size: 112,
                 is_used_offset: 108,
-            } // V1: no biquad
+                biquad_for_splitter: false,
+                biquad_float: false,
+            } // V1: no biquad + 2-byte reserved tail
         } else if biquad_float {
             Self {
-                size: 158,
+                size: 168,
                 is_used_offset: 156,
-            } // V2b: 2x f32 biquads (48)
+                biquad_for_splitter: true,
+                biquad_float: true,
+            } // V2b: 2x f32 biquads (48) + 10-byte reserved tail
         } else {
             Self {
-                size: 134,
+                size: 144,
                 is_used_offset: 132,
-            } // V2a: 2x i16 biquads (24)
+                biquad_for_splitter: true,
+                biquad_float: false,
+            } // V2a: 2x i16 biquads (24) + 10-byte reserved tail
         }
     }
 }
@@ -114,6 +142,22 @@ impl SplitterContext {
         self.destinations.get(index)
     }
 
+    /// Mutable access to destination `index` (for biquad state & prev-volume updates).
+    #[must_use]
+    pub fn destination_mut(&mut self, index: usize) -> Option<&mut SplitterDestinationState> {
+        self.destinations.get_mut(index)
+    }
+
+    /// Commits current volumes as previous volumes on all active destinations.
+    pub fn commit_prev_volumes(&mut self) {
+        for dest in &mut self.destinations {
+            if dest.is_used {
+                dest.prev_mix_volume = dest.mix_volume;
+                dest.volume_initialized = true;
+            }
+        }
+    }
+
     /// Folds the update blob's splitter `section` (the bytes the header sized) into
     /// this context. `layout` is the revision's destination-parameter layout.
     /// Faithful to `SplitterContext.Update` (header -> per-splitter state with its
@@ -124,6 +168,36 @@ impl SplitterContext {
         };
         if !header.is_magic_valid() {
             return;
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if header.splitter_count > 0
+                && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+            {
+                let info_offs: Vec<usize> = section
+                    .windows(4)
+                    .enumerate()
+                    .filter_map(|(i, w)| (w == b"SNDI").then_some(i))
+                    .take(6)
+                    .collect();
+                let dest_offs: Vec<usize> = section
+                    .windows(4)
+                    .enumerate()
+                    .filter_map(|(i, w)| (w == b"SNDD").then_some(i))
+                    .take(6)
+                    .collect();
+                let dest_strides: Vec<usize> = dest_offs.windows(2).map(|w| w[1] - w[0]).collect();
+                tracing::debug!(
+                    sec_len = section.len(),
+                    splitters = header.splitter_count,
+                    dests = header.splitter_destination_count,
+                    layout_size = layout.size,
+                    ?info_offs,
+                    ?dest_offs,
+                    ?dest_strides,
+                    "SplitterContext::update wire layout"
+                );
+            }
         }
         let mut offset = SplitterInParameterHeader::SIZE;
         self.update_splitters(section, &mut offset, header.splitter_count);
@@ -187,16 +261,61 @@ impl SplitterContext {
             let id = read_i32(block, 4);
             let destination_mix_id = read_i32(block, 104);
             let is_used = block.get(layout.is_used_offset).is_some_and(|&b| b != 0);
+            let reset_prev_volume = block
+                .get(layout.is_used_offset + 1)
+                .is_some_and(|&b| b != 0);
             let mut mix_volume = [0.0f32; MIX_BUFFER_COUNT_MAX];
             for (i, slot) in mix_volume.iter_mut().enumerate() {
                 *slot = read_f32(block, 8 + i * 4);
             }
+            let mut biquad_filters = [BiquadFilterParameter2::default(); 2];
+            if layout.biquad_for_splitter {
+                if layout.biquad_float {
+                    if let Some(f0) = block
+                        .get(108..132)
+                        .and_then(BiquadFilterParameter2::from_bytes)
+                    {
+                        biquad_filters[0] = f0;
+                    }
+                    if let Some(f1) = block
+                        .get(132..156)
+                        .and_then(BiquadFilterParameter2::from_bytes)
+                    {
+                        biquad_filters[1] = f1;
+                    }
+                } else {
+                    if let Some(f0) = block
+                        .get(108..120)
+                        .and_then(BiquadFilterParameter1::from_bytes)
+                    {
+                        biquad_filters[0] = f0.to_float();
+                    }
+                    if let Some(f1) = block
+                        .get(120..132)
+                        .and_then(BiquadFilterParameter1::from_bytes)
+                    {
+                        biquad_filters[1] = f1.to_float();
+                    }
+                }
+            }
 
             if let Ok(index) = usize::try_from(id) {
                 if let Some(destination) = self.destinations.get_mut(index) {
+                    let newly_used = is_used && !destination.is_used;
                     destination.destination_mix_id = destination_mix_id;
                     destination.is_used = is_used;
                     destination.mix_volume = mix_volume;
+                    if newly_used || !destination.volume_initialized || reset_prev_volume {
+                        destination.prev_mix_volume = mix_volume;
+                        destination.volume_initialized = is_used;
+                    }
+                    for fi in 0..2 {
+                        let was_enabled = destination.biquad_filters[fi].enable;
+                        destination.biquad_filters[fi] = biquad_filters[fi];
+                        if !was_enabled && biquad_filters[fi].enable {
+                            destination.biquad_states[fi] = BiquadState::default();
+                        }
+                    }
                 }
             }
             *offset += layout.size;
@@ -279,8 +398,24 @@ mod tests {
 
     #[test]
     fn version_layouts() {
-        assert_eq!(DestinationLayout::new(false, false).size, 110); // V1
-        assert_eq!(DestinationLayout::new(true, false).size, 134); // V2a
-        assert_eq!(DestinationLayout::new(true, true).size, 158); // V2b
+        assert_eq!(DestinationLayout::new(false, false).size, 112); // V1 (0x70)
+        assert_eq!(DestinationLayout::new(true, false).size, 144); // V2a (0x90)
+        assert_eq!(DestinationLayout::new(true, true).size, 168); // V2b (0xA8)
+    }
+
+    #[test]
+    fn parses_multiple_destinations_across_all_revisions() {
+        for layout in [
+            DestinationLayout::new(false, false),
+            DestinationLayout::new(true, false),
+            DestinationLayout::new(true, true),
+        ] {
+            let mut context = SplitterContext::new(1, 2);
+            context.update(&section(layout), layout);
+            let d0 = context.destination(0).expect("dest 0");
+            let d1 = context.destination(1).expect("dest 1");
+            assert!(d0.is_used && d0.destination_mix_id == 3);
+            assert!(d1.is_used && d1.destination_mix_id == 5);
+        }
     }
 }

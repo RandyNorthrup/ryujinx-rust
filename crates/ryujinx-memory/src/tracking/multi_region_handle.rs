@@ -667,6 +667,33 @@ impl MultiRegionHandle {
         }
     }
 
+    /// Clear pending `pre_action` callbacks on idle granular handles covered by
+    /// `[address, address + size)` for which `should_clear(h_addr, h_size)` holds,
+    /// lifting page protection so subsequent CPU reads avoid redundant page faults.
+    pub fn clear_pre_actions_in_range(
+        &self,
+        address: u64,
+        size: u64,
+        should_clear: &dyn Fn(u64, u64) -> bool,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let clamped_start = address.max(self.address);
+        let clamped_end = address
+            .saturating_add(size)
+            .min(self.address.saturating_add(self.size));
+        if clamped_start >= clamped_end {
+            return;
+        }
+        let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
+        for handle in &self.handles[start..=last] {
+            let h_addr = handle.real_address();
+            let h_size = handle.real_size();
+            handle.clear_pre_action_if_idle(&|| should_clear(h_addr, h_size));
+        }
+    }
+
     /// Register a precise action on all handles within the given address range.
     ///
     /// Mirrors C# `RegisterPreciseAction(ulong, ulong, PreciseRegionSignal)`.

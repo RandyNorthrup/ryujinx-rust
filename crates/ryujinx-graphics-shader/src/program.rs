@@ -164,4 +164,8 @@ pub struct ShaderProgramInfo {
     pub fragment_output_map: i32,
     /// Whether this stage uses `PhysicalStorageBuffer64` BDA page-table global memory ops.
     pub uses_global_bda: bool,
+    /// Whether this stage writes or executes atomics via `PhysicalStorageBuffer64` BDA.
+    pub uses_global_bda_write: bool,
+    /// Whether this stage uses Ampere Tensor-Core matrix instructions (`HMMA` / `IMMA`).
+    pub uses_hmma: bool,
 }

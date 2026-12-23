@@ -318,6 +318,18 @@ fn decode_pixel(fmt: Format, data: &[u8], off: usize) -> Option<([f32; 4], bool)
             let a = f32::from(u16::from_le_bytes([data[off + 6], data[off + 7]])) / 65535.0;
             Some(([r, g, b, a], false))
         }
+        Format::R16G16B16A16Snorm => {
+            if off + 8 > data.len() {
+                return None;
+            }
+            let dec =
+                |lo: u8, hi: u8| (f32::from(i16::from_le_bytes([lo, hi])) / 32767.0).max(-1.0);
+            let r = dec(data[off], data[off + 1]);
+            let g = dec(data[off + 2], data[off + 3]);
+            let b = dec(data[off + 4], data[off + 5]);
+            let a = dec(data[off + 6], data[off + 7]);
+            Some(([r, g, b, a], false))
+        }
         Format::R32G32B32A32Float => {
             if off + 16 > data.len() {
                 return None;
@@ -406,7 +418,10 @@ fn format_bpp(fmt: Format) -> Option<usize> {
         | Format::R16G16Float
         | Format::R32Float
         | Format::D32Float => Some(4),
-        Format::R16G16B16A16Float | Format::R16G16B16A16Unorm | Format::R32G32Float => Some(8),
+        Format::R16G16B16A16Float
+        | Format::R16G16B16A16Unorm
+        | Format::R16G16B16A16Snorm
+        | Format::R32G32Float => Some(8),
         Format::R32G32B32A32Float => Some(16),
         _ => None,
     }

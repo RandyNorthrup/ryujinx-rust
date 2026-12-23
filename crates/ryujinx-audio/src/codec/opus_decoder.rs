@@ -418,6 +418,13 @@ where
         return Err(CodecError::InvalidLength);
     }
     let opus_data = &input[OpusPacketHeader::SIZE..total];
+    // Handle empty / DTX packets cleanly instead of failing `get_nb_samples` with `InvalidPacket`.
+    if opus_data.is_empty() {
+        return Ok(DecodeResult {
+            consumed: total,
+            samples: 0,
+        });
+    }
     let num_samples =
         opus::packet::get_nb_samples(opus_data, sample_rate).map_err(|e| map_opus_error(&e))?;
     let needed = num_samples
@@ -426,7 +433,12 @@ where
     if needed > output.len() {
         return Err(CodecError::InvalidLength);
     }
-    let samples = decode(opus_data, output)?;
+    // libopus requires the output buffer length to be an exact multiple of `channel_count`.
+    let aligned_len = output
+        .len()
+        .checked_div(channel_count)
+        .map_or(output.len(), |frames| frames * channel_count);
+    let samples = decode(opus_data, &mut output[..aligned_len])?;
     Ok(DecodeResult {
         consumed: total,
         samples,

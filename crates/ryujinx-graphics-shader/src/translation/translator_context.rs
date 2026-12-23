@@ -202,11 +202,11 @@ impl TranslatorContext {
 
     // -- Depth register ---------------------------------------------------
 
-    /// Register index at which the depth output lives (two past the last
-    /// color target).
+    /// Register index at which the depth output lives (`4 * active_rts + 1`,
+    /// immediately past the 4-register color blocks and the sample-mask slot).
     #[must_use]
     pub fn get_depth_register(&self) -> i32 {
-        (self.definitions.omap_targets as u32).count_ones() as i32 + 1
+        depth_output_register(self.definitions.omap_targets)
     }
 
     // -- Layer output -----------------------------------------------------
@@ -602,6 +602,15 @@ impl TranslatorContext {
         clip_distances_written: u8,
         as_compute: bool,
     ) -> ShaderProgram {
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF.get_or_init(|| std::env::var_os("RYUJINX_SHADER_PROF").is_some());
+        let t_total = prof.then(std::time::Instant::now);
+        let mut t_cfg_us = 0u128;
+        let mut t_dom_us = 0u128;
+        let mut t_ssa_us = 0u128;
+        let mut t_opt_us = 0u128;
+        let mut t_xform_us = 0u128;
+
         if as_compute {
             used_features |= FeatureFlags::VTG_AS_COMPUTE;
         }
@@ -612,12 +621,16 @@ impl TranslatorContext {
             Vec::with_capacity(func_count);
 
         for (i, fc) in functions.into_iter().enumerate() {
+            let t0 = prof.then(std::time::Instant::now);
             let mut cfg = ControlFlowGraph::create(fc.code);
             let fru = if i != 0 {
                 Some(register_usage::run_pass(&mut cfg))
             } else {
                 None
             };
+            if let Some(t) = t0 {
+                t_cfg_us += t.elapsed().as_micros();
+            }
             cfgs.push(cfg);
             frus.push(fru);
         }
@@ -661,10 +674,18 @@ impl TranslatorContext {
             if !cfg.blocks.is_empty() {
                 register_usage::fixup_calls(&mut cfg.blocks, &fru_vec);
 
+                let t0 = prof.then(std::time::Instant::now);
                 dominance::find_dominators(cfg);
                 dominance::find_dominance_frontiers(&mut cfg.blocks);
+                if let Some(t) = t0 {
+                    t_dom_us += t.elapsed().as_micros();
+                }
 
+                let t0 = prof.then(std::time::Instant::now);
                 ssa::rename(&mut cfg.blocks);
+                if let Some(t) = t0 {
+                    t_ssa_us += t.elapsed().as_micros();
+                }
 
                 let mut ctx = TransformContext {
                     hfm: &mut hfm,
@@ -679,8 +700,16 @@ impl TranslatorContext {
                     is_ampere: self.options.flags.contains(TranslationFlags::AMPERE),
                 };
 
+                let t0 = prof.then(std::time::Instant::now);
                 optimizer::run_pass(&mut ctx);
+                if let Some(t) = t0 {
+                    t_opt_us += t.elapsed().as_micros();
+                }
+                let t0 = prof.then(std::time::Instant::now);
                 transform_passes::run_pass(&mut ctx);
+                if let Some(t) = t0 {
+                    t_xform_us += t.elapsed().as_micros();
+                }
             }
 
             hfm.function_list_mut()[i] = IrFunction::new(
@@ -695,7 +724,8 @@ impl TranslatorContext {
         // Real functions + the helper functions appended during optimization.
         let mut funcs = hfm.into_function_list();
 
-        self.generate(
+        let t0 = prof.then(std::time::Instant::now);
+        let program = self.generate(
             &mut funcs,
             &self.program.attribute_usage,
             &self.get_definitions(as_compute),
@@ -703,7 +733,25 @@ impl TranslatorContext {
             resource_manager,
             used_features,
             clip_distances_written,
-        )
+        );
+        if let Some(t_all) = t_total {
+            let total_ms = t_all.elapsed().as_millis();
+            if total_ms >= 20 {
+                let gen_us = t0.map_or(0, |t| t.elapsed().as_micros());
+                eprintln!(
+                    "[shader-prof] size={}B total={}ms cfg={}ms dom={}ms ssa={}ms opt={}ms xform={}ms gen={}ms",
+                    self.size,
+                    total_ms,
+                    t_cfg_us / 1000,
+                    t_dom_us / 1000,
+                    t_ssa_us / 1000,
+                    t_opt_us / 1000,
+                    t_xform_us / 1000,
+                    gen_us / 1000,
+                );
+            }
+        }
+        program
     }
 
     // -- Code generation --------------------------------------------------
@@ -721,6 +769,9 @@ impl TranslatorContext {
     ) -> ShaderProgram {
         use crate::enums::OutputTopology;
 
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF.get_or_init(|| std::env::var_os("RYUJINX_SHADER_PROF").is_some());
+        let t_struct = prof.then(std::time::Instant::now);
         let (s_info, arena) = structured_program::make_structured_program(
             funcs,
             attribute_usage,
@@ -729,12 +780,18 @@ impl TranslatorContext {
             self.options.target_language,
             self.options.flags.contains(TranslationFlags::DEBUG_MODE),
         );
+        let struct_ms = t_struct.map_or(0, |t| t.elapsed().as_millis());
 
         let geom_verts = match original_definitions.output_topology {
             OutputTopology::LineStrip => 2,
             OutputTopology::TriangleStrip => 3,
             OutputTopology::PointList => 1,
         };
+
+        let uses_hmma = s_info
+            .functions
+            .iter()
+            .any(|f| f.name.starts_with("Hmma") || f.name.starts_with("Imma"));
 
         let info = ShaderProgramInfo {
             c_buffers: resource_manager.get_constant_buffer_descriptors(),
@@ -752,6 +809,8 @@ impl TranslatorContext {
             clip_distances_written,
             fragment_output_map: original_definitions.omap_targets,
             uses_global_bda: resource_manager.uses_global_bda,
+            uses_global_bda_write: resource_manager.uses_global_bda_write,
+            uses_hmma,
         };
 
         let host_caps = HostCapabilities {
@@ -800,7 +859,20 @@ impl TranslatorContext {
             }
             TargetLanguage::Spirv => {
                 let mut s_info_mut = s_info;
+                let t_spv = prof.then(std::time::Instant::now);
                 let binary = spirv::generate(&mut s_info_mut, &arena, &parameters);
+                if let Some(t) = t_spv {
+                    let spv_ms = t.elapsed().as_millis();
+                    if struct_ms >= 20 || spv_ms >= 20 {
+                        eprintln!(
+                            "  [gen-split] struct={}ms spirv={}ms funcs={} out={}B",
+                            struct_ms,
+                            spv_ms,
+                            s_info_mut.functions.len(),
+                            binary.len(),
+                        );
+                    }
+                }
                 ShaderProgram::from_spirv(info, binary)
             }
             TargetLanguage::Arb => panic!(
@@ -1285,5 +1357,45 @@ impl TranslatorContext {
             FeatureFlags::RT_LAYER,
             0,
         )
+    }
+}
+
+/// Computes the fragment shader GPR index holding `oDepth` (`gl_FragDepth`).
+///
+/// On NVIDIA Maxwell through Ampere, each render target with at least one
+/// enabled component bit in `omap_targets` occupies a full 4-register color
+/// block (`R[base..base+3]`), followed by the sample-mask slot (`R[base]`)
+/// and the depth register (`R[base + 1]`). Counting set bits instead of
+/// enabled render targets reads the wrong register whenever any target has a
+/// partial component mask (e.g. `0x7` RGB-only or `0x1000f0f0` RT1+RT3+RT7.r).
+#[must_use]
+pub(crate) const fn depth_output_register(omap_targets: i32) -> i32 {
+    let mask = omap_targets as u32;
+    let mut active_targets = 0i32;
+    let mut rt = 0u32;
+    while rt < 8 {
+        if (mask & (0xfu32 << (rt * 4))) != 0 {
+            active_targets += 1;
+        }
+        rt += 1;
+    }
+    active_targets * 4 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::depth_output_register;
+
+    #[test]
+    fn depth_output_register_counts_four_regs_per_active_render_target() {
+        assert_eq!(depth_output_register(0x0000_0000), 1);
+        assert_eq!(depth_output_register(0x0000_000f), 5);
+        // Partial component mask on RT0 (RGB-only) still reserves 4 color regs.
+        assert_eq!(depth_output_register(0x0000_0007), 5);
+        assert_eq!(depth_output_register(0x0000_0030), 5);
+        assert_eq!(depth_output_register(0x0000_010f), 9);
+        // TotK S2 far-terrain MRT (RT1=RGBA, RT3=RGBA, RT7=R -> 3 active RTs -> R13).
+        assert_eq!(depth_output_register(0x1000_f0f0), 13);
+        assert_eq!(depth_output_register(-1), 33);
     }
 }
